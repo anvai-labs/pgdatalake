@@ -198,6 +198,9 @@ struct ProjectedChunk {
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
     chunk_groups: OnceLock<Vec<usize>>,
+    // Drop both vectors before their credit, on the last shared reader.
+    #[cfg(feature = "host-integration")]
+    chunk_credit: OnceLock<ExecutionPermit>,
     touching_pairs: OnceLock<Vec<TouchingPair>>,
     footer_start: OnceLock<u64>,
     footer_prefix: Mutex<Option<ReadWindow>>,
@@ -1353,18 +1356,20 @@ fn prepend_range(mut suffix: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
     suffix
 }
 
-/// Index physical chunks inside the data section. Keep the ordinary reader
-/// if a speculative read cannot stay inside a proved column chunk.
-pub(crate) fn projected_chunks_with_groups(
+type PhysicalChunk = (Range<u64>, usize, bool);
+
+/// Visit all nonempty physical chunks, including unprojected ones.
+/// An invalid offset or an external file disables the entire index.
+fn visit_chunks(
     metadata: &ParquetMetaData,
     projection: &ProjectionMask,
     data_end: u64,
-) -> (Vec<Range<u64>>, Vec<usize>) {
-    let mut chunks = Vec::new();
+    mut visit: impl FnMut(PhysicalChunk),
+) -> bool {
     for (group_index, group) in metadata.row_groups().iter().enumerate() {
         for (index, column) in group.columns().iter().enumerate() {
             if column.file_path().is_some() {
-                return (Vec::new(), Vec::new());
+                return false;
             }
             let offset = column
                 .dictionary_page_offset()
@@ -1373,35 +1378,138 @@ pub(crate) fn projected_chunks_with_groups(
                 u64::try_from(offset),
                 u64::try_from(column.compressed_size()),
             ) else {
-                return (Vec::new(), Vec::new());
+                return false;
             };
             let Some(end) = start.checked_add(size) else {
-                return (Vec::new(), Vec::new());
+                return false;
             };
             if start < 4 || end > data_end {
-                return (Vec::new(), Vec::new());
+                return false;
             }
             if start < end {
-                chunks.push((start..end, group_index, projection.leaf_included(index)));
+                visit((start..end, group_index, projection.leaf_included(index)));
             }
         }
+    }
+    true
+}
+
+fn sorted_chunks(
+    metadata: &ParquetMetaData,
+    projection: &ProjectionMask,
+    data_end: u64,
+    capacity: usize,
+) -> Vec<PhysicalChunk> {
+    let mut chunks = Vec::with_capacity(capacity);
+    if !visit_chunks(metadata, projection, data_end, |chunk| chunks.push(chunk)) {
+        return Vec::new();
     }
     chunks.sort_unstable_by_key(|(range, _, _)| range.start);
     if chunks
         .windows(2)
         .any(|pair| pair[0].0.end > pair[1].0.start)
     {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
+    chunks
+}
+
+/// Index physical chunks inside the data section. Keep the ordinary reader
+/// if a speculative read cannot stay inside a proved column chunk.
+pub(crate) fn projected_chunks_with_groups(
+    metadata: &ParquetMetaData,
+    projection: &ProjectionMask,
+    data_end: u64,
+) -> (Vec<Range<u64>>, Vec<usize>) {
     let mut ranges = Vec::new();
     let mut groups = Vec::new();
-    for (range, group, included) in chunks {
+    for (range, group, included) in sorted_chunks(metadata, projection, data_end, 0) {
         if included {
             ranges.push(range);
             groups.push(group);
         }
     }
     (ranges, groups)
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_chunk_bytes(scratch: usize, projected: usize) -> Option<(u64, u64)> {
+    use std::alloc::Layout;
+    let temporary = Layout::array::<PhysicalChunk>(scratch).ok()?.size();
+    let ranges = Layout::array::<Range<u64>>(projected).ok()?.size();
+    let groups = Layout::array::<usize>(projected).ok()?.size();
+    Some((
+        u64::try_from(temporary).ok()?,
+        u64::try_from(ranges.checked_add(groups)?).ok()?,
+    ))
+}
+
+impl ReadAhead {
+    fn install_chunks(&self, (ranges, groups): (Vec<Range<u64>>, Vec<usize>)) -> &[Range<u64>] {
+        let _ = self.chunk_groups.set(groups);
+        self.projected_chunks.get_or_init(|| ranges)
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn helper_chunks(
+        &self,
+        metadata: &ParquetMetaData,
+        projection: &ProjectionMask,
+        data_end: u64,
+    ) -> Result<&[Range<u64>], StorageError> {
+        let duplicate = || StorageError::Decode("helper chunk map already initialized".into());
+        if self.projected_chunks.get().is_some() {
+            return Err(duplicate());
+        }
+        let mut physical = 0usize;
+        let mut projected = 0usize;
+        let mut ordered = true;
+        let mut previous_end = 0;
+        let valid = visit_chunks(metadata, projection, data_end, |(range, _, included)| {
+            // A saturated count fails its layout check before allocation.
+            physical = physical.saturating_add(1);
+            projected = projected.saturating_add(usize::from(included));
+            ordered &= previous_end <= range.start;
+            previous_end = range.end;
+        });
+        if !valid || projected == 0 {
+            return Ok(self.install_chunks(Default::default()));
+        }
+        // Already ordered, disjoint chunks need no temporary array. Otherwise
+        // sort every nonempty range to detect overlap with hidden columns.
+        let (scratch, retained) = helper_chunk_bytes(if ordered { 0 } else { physical }, projected)
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper chunk map too large".into())
+            })?;
+        let _scratch = ExecutionPermit::take(scratch)?;
+        let sorted = if ordered {
+            None
+        } else {
+            let sorted = sorted_chunks(metadata, projection, data_end, physical);
+            if sorted.is_empty() {
+                return Ok(self.install_chunks(Default::default()));
+            }
+            Some(sorted)
+        };
+        self.chunk_credit
+            .set(ExecutionPermit::take(retained)?)
+            .map_err(|_| duplicate())?;
+        let mut ranges = Vec::with_capacity(projected);
+        let mut groups = Vec::with_capacity(projected);
+        let append = |(range, group, included): PhysicalChunk| {
+            if included {
+                ranges.push(range);
+                groups.push(group);
+            }
+        };
+        if let Some(sorted) = sorted {
+            sorted.into_iter().for_each(append);
+        } else {
+            // The immutable footer and mask were validated above.
+            visit_chunks(metadata, projection, data_end, append);
+        }
+        Ok(self.install_chunks((ranges, groups)))
+    }
 }
 
 #[cfg(test)]
@@ -2417,6 +2525,34 @@ pub(crate) enum Absence {
     Default(arrow::datatypes::DataType, CellValue),
 }
 
+/// A missing numeric field has one value per physical row and no nulls.
+/// A funded helper owns the aligned vector through the last Arrow slice.
+#[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+fn numeric_default<T: arrow::datatypes::ArrowPrimitiveType>(
+    value: T::Native,
+    rows: usize,
+) -> Result<ArrayRef, StorageError>
+where
+    arrow::array::PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+{
+    use arrow::array::PrimitiveArray;
+
+    #[cfg(feature = "host-integration")]
+    if front::on_helper() && front::enabled() {
+        let bytes = std::alloc::Layout::array::<T::Native>(rows)
+            .ok()
+            .and_then(|layout| u64::try_from(layout.size()).ok())
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("numeric default too large".into())
+            })?;
+        let permit = Arc::new(ExecutionPermit::take(bytes)?);
+        let values = arrow::buffer::Buffer::from_vec(vec![value; rows]);
+        let buffer = crate::retained_batch::retain_buffer(values, &permit);
+        return Ok(Arc::new(PrimitiveArray::<T>::new(buffer.into(), None)));
+    }
+    Ok(Arc::new(PrimitiveArray::<T>::from(vec![Some(value); rows])))
+}
+
 impl Absence {
     fn data_type(&self) -> &arrow::datatypes::DataType {
         match self {
@@ -2429,29 +2565,26 @@ impl Absence {
     /// NULL: the column map refuses to build such a pair, and a reader
     /// handed one must not invent values.
     fn column(&self, rows: usize) -> Result<arrow::array::ArrayRef, StorageError> {
-        use arrow::array::{BooleanArray, Int32Array, Int64Array, StringArray};
-        use arrow::datatypes::DataType;
+        use arrow::array::{BooleanArray, StringArray};
+        use arrow::datatypes::{DataType, Float32Type, Float64Type, Int32Type, Int64Type};
         Ok(match self {
             Absence::Null(ty) => arrow::array::new_null_array(ty, rows),
             Absence::Default(DataType::Boolean, CellValue::Bool(b)) => {
                 Arc::new(BooleanArray::from(vec![Some(*b); rows]))
             }
             Absence::Default(DataType::Int32, CellValue::Int64(v)) if i32::try_from(*v).is_ok() => {
-                Arc::new(Int32Array::from(vec![Some(*v as i32); rows]))
+                numeric_default::<Int32Type>(*v as i32, rows)?
             }
             Absence::Default(DataType::Int64, CellValue::Int64(v)) => {
-                Arc::new(Int64Array::from(vec![Some(*v); rows]))
+                numeric_default::<Int64Type>(*v, rows)?
             }
             Absence::Default(DataType::Float32, CellValue::Float64(f))
                 if (*f as f32).is_finite() =>
             {
-                Arc::new(arrow::array::Float32Array::from(vec![
-                    Some(*f as f32);
-                    rows
-                ]))
+                numeric_default::<Float32Type>(*f as f32, rows)?
             }
             Absence::Default(DataType::Float64, CellValue::Float64(f)) => {
-                Arc::new(arrow::array::Float64Array::from(vec![Some(*f); rows]))
+                numeric_default::<Float64Type>(*f, rows)?
             }
             Absence::Default(DataType::Utf8, CellValue::Str(value)) => {
                 if value
@@ -3377,11 +3510,21 @@ impl ParquetRows {
         );
         let io = &ranged.io;
         let proj_mask = physical.single_file_mask(builder.metadata())?;
-        let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
-        );
         let budgeted = ranged.read_budget.is_some();
+        let chunks = match ranged.ahead.footer_start.get() {
+            None => ranged.ahead.install_chunks(Default::default()),
+            #[cfg(feature = "host-integration")]
+            Some(&end) if budgeted && front::on_helper() => {
+                ranged
+                    .ahead
+                    .helper_chunks(builder.metadata(), &proj_mask, end)?
+            }
+            Some(&end) => ranged.ahead.install_chunks(projected_chunks_with_groups(
+                builder.metadata(),
+                &proj_mask,
+                end,
+            )),
+        };
         let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
             None
         } else {
@@ -3426,7 +3569,7 @@ impl ParquetRows {
                     && single_unindexed()
             }) {
                 *ranged.ahead.funded.lock().unwrap() =
-                    FundedWindow::plan(&chunks, io.read_coalescing, window.bytes_per_slot);
+                    FundedWindow::plan(chunks, io.read_coalescing, window.bytes_per_slot);
             }
         }
         let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
@@ -3444,7 +3587,7 @@ impl ParquetRows {
             if let (Some(&footer), Some(ordinary)) =
                 (ranged.ahead.footer_start.get(), budget.as_mut())
             {
-                let mut runs = touching_pairs(&chunks, footer, ordinary, io.range_ceiling());
+                let mut runs = touching_pairs(chunks, footer, ordinary, io.range_ceiling());
                 if let Some(prefix) = prefix {
                     for run in &mut runs {
                         if let Some((_, bytes)) = prefix.intersection(run.range.clone()) {
@@ -3467,8 +3610,6 @@ impl ParquetRows {
                     .all(|column| column.index_page_offset().is_none())
             });
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
-        let _ = ranged.ahead.chunk_groups.set(chunk_groups);
-        let _ = ranged.ahead.projected_chunks.set(chunks);
         if let Some(budget) = budget.filter(|_| promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
@@ -5424,7 +5565,9 @@ mod tests {
             let copies = (2 * 2 * size_of::<usize>()) as u64;
             let runs = size_of::<Range<u64>>() as u64;
             let retained = (3 * (size_of::<usize>() + size_of::<String>()) + 7) as u64;
-            let total = front::MINIMUM_WINDOW + original + copies + runs;
+            // The map covers all groups, including those pruned later.
+            let map = (40 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + original + copies + runs + map;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let held = front::ExecutionPermit::take(1).unwrap();
@@ -5455,13 +5598,13 @@ mod tests {
 
             // No predicate and no projected leaves: Arrow still needs the
             // original list during build, but no page iterator retains it.
-            let hold = front::ExecutionPermit::take(copies + runs + 1).unwrap();
+            let hold = front::ExecutionPermit::take(copies + runs + map + 1).unwrap();
             assert!(matches!(
                 ParquetRows::open(&io, "groups.parquet", &[]),
                 Err(StorageError::MemoryBudgetExhausted(_))
             ));
             drop(hold);
-            let hold = front::ExecutionPermit::take(copies + runs).unwrap();
+            let hold = front::ExecutionPermit::take(copies + runs + map).unwrap();
             let empty = ParquetRows::open(&io, "groups.parquet", &[]).unwrap();
             assert_eq!(credit.free(), original);
             drop(empty);
@@ -5494,7 +5637,8 @@ mod tests {
             let retained = (2 * size_of::<Vec<usize>>() + 3 * size_of::<usize>()) as u64;
             // Both private leaves retain one group index.
             let copies = (2 * size_of::<usize>()) as u64;
-            let total = front::MINIMUM_WINDOW + retained + copies;
+            let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copies + map;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let open =
@@ -5514,7 +5658,7 @@ mod tests {
             assert!(rows.next().unwrap());
             assert_eq!(rows.row, 1);
             assert!(!rows.next().unwrap());
-            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copies);
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copies + map);
             drop(rows);
             assert_eq!(credit.free(), total);
         })
@@ -5562,7 +5706,8 @@ mod tests {
             let retained = (2 * (size_of::<String>() + 5 + size_of::<usize>())) as u64;
             // Duplicate outputs share one physical leaf iterator.
             let copy = size_of::<usize>() as u64;
-            let total = front::MINIMUM_WINDOW + retained + copy;
+            let map = (size_of::<Range<u64>>() + size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copy + map;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let open = |names: &[&str]| ParquetRows::open(&io, "test.parquet", names);
@@ -5580,12 +5725,12 @@ mod tests {
             rows.discard_batches();
             assert_eq!(rows.column_names(), names);
             assert_eq!(rows.column_indices, [0, 0]);
-            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copy);
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copy + map);
             // The empty cursor can spend the window but no projection bytes.
             let empty = open(&[]).unwrap();
-            assert_eq!(credit.free(), copy);
+            assert_eq!(credit.free(), copy + map);
             drop(rows);
-            assert_eq!(credit.free(), retained + copy);
+            assert_eq!(credit.free(), retained + copy + map);
             drop(empty);
             assert_eq!(credit.free(), total);
         })
@@ -9749,6 +9894,130 @@ mod pos_delete_applicability_tests {
                 assert_eq!(stats[1], stats[0], "{projection:?}");
             }
         }
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_chunks_overlap_sort_storage_and_follow_the_last_reader() {
+        assert_eq!(helper_chunk_bytes(usize::MAX, 1), None);
+        assert_eq!(helper_chunk_bytes(1, usize::MAX), None);
+        assert_eq!(helper_chunk_bytes(0, 0), Some((0, 0)));
+        std::thread::spawn(|| {
+            let data = Bytes::from(advance_failure_fixture(2048));
+            let len = data.len() as u64;
+            let decoded = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+            let metadata = decoded.metadata();
+            assert_eq!(metadata.num_row_groups(), 2);
+            let fixture = RangeFixture::new(data.to_vec());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            // Both groups have a hidden chunk. Even unprojected ranges
+            // must be checked for overlap with projected ones.
+            let scratch = (4 * size_of::<(Range<u64>, usize, bool)>()) as u64;
+            let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let full = front::MINIMUM_WINDOW + scratch + map;
+            let credit = ReadBudget::for_test(full);
+            front::install_helper(Some(credit.clone()));
+            let open = |indices: [usize; 2]| {
+                let metadata = Arc::new(ParquetMetaData::new(
+                    metadata.file_metadata().clone(),
+                    indices.map(|i| metadata.row_group(i).clone()).into(),
+                ));
+                let metadata =
+                    ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new()).unwrap();
+                let mut ranged = RangedReader::new(&fixture.io, cache, "data", len);
+                ranged.observe_footer(len, &data);
+                ranged.read_budget = ReadBudget::start(None)?;
+                let ahead = ranged.ahead.clone();
+                let rows = ParquetRows::open_with_metadata(
+                    ranged,
+                    metadata,
+                    &["id"],
+                    RowDeletes::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok::<_, StorageError>((rows, ahead))
+            };
+
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open([1, 0]), Err(StorageError::MemoryBudgetExhausted(_))),
+                "out-of-order chunk map opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), full);
+            let (mut rows, ahead) = open([1, 0]).unwrap();
+            assert_eq!(ahead.chunk_groups.get().unwrap(), &[1, 0]);
+            assert_eq!(ahead.projected_chunks.get().unwrap().len(), 2);
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(1024));
+            drop(rows);
+            assert_eq!(credit.free(), full - map);
+            drop(ahead);
+            assert_eq!(credit.free(), full);
+
+            let (rows, ahead) = open([0, 0]).unwrap();
+            assert_eq!(ahead.projected_chunks.get().unwrap().len(), 0);
+            assert_eq!(ahead.chunk_groups.get().unwrap().len(), 0);
+            drop(rows);
+            assert_eq!(credit.free(), full);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_chunks_skip_empty_ranges_and_reject_hidden_overlap() {
+        std::thread::spawn(|| {
+            let data = Bytes::from(advance_failure_fixture(64));
+            let end = data.len() as u64;
+            let decoded = ParquetRecordBatchReaderBuilder::try_new(data).unwrap();
+            let metadata = decoded.metadata();
+            let mask = ProjectionMask::leaves(decoded.parquet_schema(), [0]);
+            let group = metadata.row_group(0);
+            let start = group.column(0).data_page_offset();
+            let map = (size_of::<Range<u64>>() + size_of::<usize>()) as u64;
+            let full = (2 * size_of::<(Range<u64>, usize, bool)>()) as u64;
+            let credit = ReadBudget::for_test(full);
+            front::install_helper(Some(credit.clone()));
+            for (offset, size, count) in
+                [(start, 0, 1), (start, 1, 0), (3, 1, 0), (end as i64, 1, 0)]
+            {
+                let mut columns = group.columns().to_vec();
+                columns[1] = columns[1]
+                    .clone()
+                    .into_builder()
+                    .set_data_page_offset(offset)
+                    .set_total_compressed_size(size)
+                    .build()
+                    .unwrap();
+                let altered = group
+                    .clone()
+                    .into_builder()
+                    .set_column_metadata(columns)
+                    .build()
+                    .unwrap();
+                let footer = ParquetMetaData::new(metadata.file_metadata().clone(), vec![altered]);
+                let expected = projected_chunks_with_groups(&footer, &mask, end);
+                let ahead = ReadAhead::default();
+                let ranges = ahead.helper_chunks(&footer, &mask, end).unwrap();
+                assert_eq!(ranges.len(), count);
+                assert_eq!(ranges, expected.0);
+                assert_eq!(ahead.chunk_groups.get().unwrap(), &expected.1);
+                assert!(matches!(
+                    ahead.helper_chunks(&footer, &mask, end),
+                    Err(StorageError::Decode(_))
+                ));
+                assert_eq!(credit.free(), full - map * count as u64);
+                drop(ahead);
+                assert_eq!(credit.free(), full);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -246,7 +246,8 @@ mod tests {
             let key = (size_of::<Vec<usize>>() + size_of::<usize>()) as u64;
             // One group index in each of the score and label iterators.
             let copies = (2 * size_of::<usize>()) as u64;
-            let total = front::MINIMUM_WINDOW + bytes + retained + key + copies;
+            let map = (2 * (size_of::<std::ops::Range<u64>>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + bytes + retained + key + copies + map;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 

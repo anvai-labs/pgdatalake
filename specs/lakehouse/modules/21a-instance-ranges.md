@@ -2016,6 +2016,28 @@ Exact funding returns on EOF, early discard or terminal decode error.
 This covers the deque's requested storage only. Account for its overlap
 with the group index list during reader construction.
 
+### Fund numeric initial defaults on a helper
+
+When a funded helper [augments a batch](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+with an absent field's numeric initial default, check the typed vector
+layout and reserve local execution credit before allocation. Count
+physical rows before deletes, including private equality keys. Use four
+bytes per Int32 or Float32 value and eight per Int64 or Float64 value.
+Build the aligned Arrow values directly without a temporary vector of
+optional values. Repeated projections share the same missing field.
+
+The [buffer owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
+keeps the debit through the last clone or slice, including after worker
+exit. A later refusal releases earlier columns and fails the cursor.
+Detached queue copies still need their own simultaneous funding.
+
+The [helper tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/helper_view_tests.rs)
+require 16 bytes for two Int64 rows and another eight for a private
+Int32 delete key. Each case refuses one byte short. This covers numeric
+value storage only. Boolean, text and all-null arrays, metadata and
+decoder scratch need separate bounds. Real funded helper plans remain
+ineligible.
+
 ### Fund row-group indices on a helper
 
 A funded helper uses the [synchronous Parquet reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs).
@@ -2038,6 +2060,31 @@ checks one byte short, exact funding, early discard and EOF. This covers
 requested index storage only. Other decoder scratch, shared Arrow
 buffers and plan storage still need independent bounds. Real budgeted
 helper plans remain ineligible.
+
+### Fund projected chunk ranges on a helper
+
+Before allocating a [chunk index](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs),
+a funded helper checks the footer's physical ranges, including unprojected
+columns. Count nonempty ranges and the projected subset. Already ordered,
+disjoint ranges need no sort storage. Otherwise check the layout and
+reserve a temporary entry for each nonempty physical chunk before sorting.
+As in the serial reader, external chunks, invalid offsets or overlap
+disable the index. A refused allocation fails the open.
+
+Check both output layouts and reserve one range and one group ordinal per
+projected chunk before allocating either vector. These cover every file
+group, including those later pruned. The sort reservation overlaps both
+vectors during construction. Release it after the temporary array drops.
+Hold the map reservation until the final shared read-ahead state drops
+both vectors. An empty projection needs neither vector nor sort storage.
+
+The cursor tests cover reversed groups, one byte short during construction,
+a retained map after cursor close, repeated projections and private delete
+columns. Hidden overlaps and empty chunks match the ordinary index. This
+accounts for requested vector storage only. The budgeted path disables
+touching-pair prefetch and continued groups. Their storage, footer
+metadata, Arrow buffers, other decoder scratch and plans remain outside
+this proof. Helper admission and read policies stay unchanged.
 
 ### Decision evidence
 

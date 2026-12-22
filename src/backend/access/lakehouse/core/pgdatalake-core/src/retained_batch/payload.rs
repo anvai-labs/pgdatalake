@@ -226,7 +226,10 @@ impl<T> AsRef<[u8]> for BufferOwner<T> {
     }
 }
 
-fn retain_buffer<T: Send + Sync + 'static>(buffer: Buffer, reservation: &Arc<T>) -> Buffer {
+pub(crate) fn retain_buffer<T: Send + Sync + 'static>(
+    buffer: Buffer,
+    reservation: &Arc<T>,
+) -> Buffer {
     // The owner follows Arrow's shared allocation through any shallow clone or
     // slice. Each buffer shares the whole batch reservation to bound retained
     // batches even when callers keep just one buffer from each.
