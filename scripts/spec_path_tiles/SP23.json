@@ -385,6 +385,42 @@
           "gone.md"
         ]
       ]
+    },
+    "pipe_edge": {
+      "reason": "An escaped pipe can change the cell count of a possible definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: gone.md#x|y\\|\n|---|\n\n[x][r]",
+          "control": "[r]: #x|y\\|\n\n|---|\n\n[x][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: an escaped pipe makes the table header ambiguous; leave a blank line after the definition or reword the header"
+    },
+    "pipe_pair": {
+      "reason": "An escaped pipe can change the cell count of a possible definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: gone.md#x\\\\|y\n---|---\n\n[x][r]",
+          "control": "[r]: #x\\\\|y\n\n---|---\n\n[x][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: an escaped pipe makes the table header ambiguous; leave a blank line after the definition or reword the header"
+    },
+    "quote_code": {
+      "reason": "Indentation after the quote marker can change a reference boundary",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> [r]: #ok\\\n>     p\n> [s]: gone.md\n\n[y][s]",
+          "control": "> [r]: #ok\\\n>\n>     p\n> [s]: #ok\n\n[y][s]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: possible indented code immediately after a reference definition; leave a blank line before code or unindent prose"
     }
   }
 }

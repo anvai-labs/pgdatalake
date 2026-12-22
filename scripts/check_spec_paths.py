@@ -655,7 +655,7 @@ def paragraphs(blocks, extra):
         after_extra = line is not None and line.number - 1 in extra
         adjacent = after_extra or (found and isinstance(found[-1], Definition) and line is not None
                                    and found[-1].number + 1 == line.number)
-        if adjacent and not quiet and (code or indented >= 4):
+        if adjacent and not quiet and (indented >= 4 or markdown_blocks.code_after_marker(text)):
             # cmark-gfm can keep reading the definition's paragraph where
             # markdown-it starts code. Pairing spans across that boundary
             # or skipping the apparent code can both hide a live link.
@@ -763,6 +763,12 @@ def paragraphs(blocks, extra):
         # now would let backticks pair across cells and hide live links.
         header = (label and "|" in text and position + 1 < len(blocks)
                   and table_ends(blocks, position + 1, place(text, state or fresh, after_code), [line]))
+        if header and "\\|" in text:
+            # Escapes can change both the cell count and whether the final
+            # pipe closes a cell. Do not discard a target on that evidence.
+            raise CannotRun(cannot_read("an escaped pipe makes the table header ambiguous; "
+                                        "leave a blank line after the definition or reword the header")
+                            .format(number=line.number))
         if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.

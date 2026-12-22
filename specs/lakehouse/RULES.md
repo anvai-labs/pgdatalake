@@ -461,8 +461,9 @@ way, so that it never passes text GitHub shows differently:
   not close there. It also refuses a definition title on the next line,
   even if indented or spread across several lines. A definition with a
   title on its own line takes no second title. The check refuses apparent
-  indented code or an ordered marker other than 1 immediately after a
-  definition. Leave a blank line before code or a list, or unindent prose.
+  indented code (including after a quote marker) or an ordered marker
+  other than 1 immediately after a definition. Leave a blank line before
+  code or a list, or unindent prose.
   Indented code after a list marker defines no link. After an indented,
   quoted or list definition, leave a blank line before a second definition
   if its indentation or markers change. Otherwise the check cannot tell
@@ -481,7 +482,9 @@ way, so that it never passes text GitHub shows differently:
   other than tabs from definitions. A lone caret is an ordinary label.
   Spaces and tabs alone start no definition. A table header takes
   precedence over a definition. Backticks in a table pair within a cell.
-  A row cannot define a reference across cells.
+  A row cannot define a reference across cells. If an escaped pipe makes
+  a possible definition look like a table header, leave a blank line
+  after the definition or reword the header.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash
