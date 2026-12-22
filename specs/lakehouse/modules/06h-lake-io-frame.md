@@ -245,9 +245,9 @@ Letters there remain valid.
 | 1 | This spec, 00, 06a, 06e, 06g and 01k amendments, the embedded benchmark specification ([06f](06f-portable-planning.md#embedded-demonstration-contract)), and ProximaDB ADR proposals below | None | Reviewed decisions for F1, F2, F5 |
 | 2 | Baselines before refactoring: Python against DuckDB ([06f](06f-portable-planning.md#embedded-demonstration-contract)), the PostgreSQL SF10 rig, the ProximaDB native path. Record build size and compile time of the Reader profile. | None | Retained samples and build hashes, with [RULES §10.1](../RULES.md#101-benchmark-cost-reporting-2026-12-15) cost receipts |
 | 3 | Contracts crate: pins, refusals, capabilities, ScanUnit, expression subset. Fixture files for every vector below. `anvai-io-plan` already exists. | 1 | A dependency-graph check forbids host, Arrow-major or I/O dependencies |
-| 4 | Ports: Admission (generalizing `ReaderAdmission`, with the 21a ledger as one implementation, per decision 3), Authority, Cancel, ObjectIo, Spawn, Isolate, Meter | 1, 3 | Each host implements the ports it uses and passes the F5 and F6 vectors |
-| 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs per host, 02d oracle on each, and the F2 acceptance vectors below |
-| 6 | Frame crate F3, F4, F7, F8, F10, `run_partition`, Python Frame | 5 | The F3, F4, F7, F8, F10 and Coverage acceptance vectors below; the 06h F9 vector gates Frame `write` in 8F |
+| 4 | Ports: Admission (generalizing `ReaderAdmission`, with the 21a ledger as one implementation, per decision 3), Authority, Cancel, ObjectIo, Spawn, Meter | 1, 3 | Embedded Rust and PostgreSQL implement the ports they use and pass the F5 and F6 vectors. ProximaDB follows in its own pull requests. |
+| 5 | Reader and Writer crates, Writer separated from commit preparation, compatibility re-exports in pgdatalake-core | 3, 4 | Separate locked graphs per host, 02d oracle on each, and the F2 acceptance vectors below in embedded Rust |
+| 6 | Frame crate F3, F4, F7, F8, F10, the `Isolate` port, `run_partition`, Python Frame | 5 | The F3, F4, F7, F8, F10 and Coverage acceptance vectors below; the 06h F9 vector gates Frame `write` in 8F |
 | 7 | Reader performance comparison before and after extraction, kept as a CI ratchet | 2, 5 | No regression beyond noise on matched inputs, with RULES §10.1 cost receipts |
 | 8 | Reader release: versioned artifacts, Arrow-major matrix, C ABI with the Arrow C Stream export and import, the Python binding's `__arrow_c_stream__`, and qualification of every Reader consumer ([06a](06a-release-contract.md)). The Writer follows its own 06e track. | 7 | Reader release gate: the F1 vector through the released C ABI and Python binding (C Stream), and the F2, F5 and F6 vectors rerun on the released artifacts |
 | 8F | Frame release line: its own artifacts, receipts and qualification (06a). `write` and the F9 sink ship only once the Writer has its own release receipts ([06a](06a-release-contract.md), [06e](06e-lake-io-transition.md)) and the 06h F9 vector passes on the Writer's released artifacts; until then the Frame declines `write`. | 6, 8; the Writer track for `write` | Frame release gate |
@@ -338,10 +338,10 @@ records are private.
 | --- | --- | --- | --- | --- | --- |
 | Reader is a native reader, not an engine | 06h | ADR-102 D1 | positioning quotes the claim | no engine claim; hosted transform wording gated on hosted vectors | Proposed |
 | Crate layers and host ports | 06h, 06e | ADR-102 D2 | none until a hosted profile | commercial crates depend on OSS crates only | Proposed |
-| Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | per-image receipt; no Rust-type crossing between majors | records the pinned revision with each image | Proposed |
-| ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | Proposed |
+| Arrow contract F1 | 06h | ADR-102 D3, TD-LAKEIO-2 | per-image receipt; no Rust-type crossing between majors | records the pinned revision with each image | [Accepted 2026-12-22](#group-5-preparation-ports-and-module-order-2026-12-22) |
+| ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | [Accepted 2026-12-22](#group-5-preparation-ports-and-module-order-2026-12-22) |
 | Expression subset F4 | 06h, 02g, 06g | TD-LAKEIO-5 | none | none | Proposed |
-| Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | Proposed |
+| Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | [Accepted 2026-12-22](#group-5-preparation-ports-and-module-order-2026-12-22) |
 | Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | [Recorded object I/O](#f6-recorded-object-runtime-2026-12-21), [worker admission](#f6-worker-admission-and-progress-2026-12-21), host adoption pending |
 | Frame F3, F7, F8, F10 | 06h, 06g | TD-LAKEIO-5 | none; the PostgreSQL product runs no customer callbacks | hosted jobs a separate profile with its own receipts | Proposed |
 | Writer sink F9 | 06h, 05d, 07 | ADR-102 D2; ADR-097 D3 writer unchanged | none | none | Proposed |
@@ -480,6 +480,128 @@ compile-time check ties them to the values here.
 
 Pins, refusals, capabilities, `ScanUnit` and the fixture files of Group 3
 remain open.
+
+## Group 5 preparation: ports and module order (2026-12-22)
+
+F1, F2 and F5 are accepted as written above. This section fixes the shapes
+that Groups 3 to 5 implement, so that the Reader can leave
+`pgdatalake-core` as the crate `anvai-io-reader`.
+
+Three gates change:
+
+* `Isolate` serves the Frame only. It moves from Group 4 to Group 6.
+* The Reader crate may land once the ports pass their vectors in embedded
+  Rust and in PostgreSQL. ProximaDB adopts them in its own pull requests
+  and keeps its own receipts.
+* PostgreSQL parallel workers keep reading the leader's plan export. The
+  first ScanUnit executor is the embedded Rust Reader. The PostgreSQL part
+  of the F2 vector stays open until its workers consume ScanUnits.
+
+### Module order
+
+A module may use the ones to its left. Nothing points back.
+
+```text
+contracts, plan -> memory -> storage -> cache -> catalog -> reuse
+  -> parquet -> read root -> scan -> read binding -> published reader
+  -> host: ffi, session, scan helpers, statistics head, managed tables,
+     publication, writers
+```
+
+The read root is the checked way to open one object of a bound table: its
+path rules, limits and errors. `reuse`, `scan` and `catalog` open objects
+through it, and it knows no scan plan. Code that only PostgreSQL uses in
+`reuse` and `memory` stays with the Reader behind `host-integration`. That
+is the smaller first step, and the default build does not contain it.
+
+### Internal ports
+
+These replace upward references. They are private to the Reader, and none
+of them is a public extension point.
+
+| Port | Owner | Contract |
+| --- | --- | --- |
+| `RangeLease` | storage | Answers whether a handle must read for itself, states the object's length and reads one range. It is `Send` and `Sync`, and so is its use: several threads may read through one lease, and the read future is `Send`. Dropping a pending read cancels it and lets a waiting reader take over. It resolves the host's live reuse switch at each read, never when it is bound. |
+| `HandleScope` | storage | Ends with the last clone of a handle. In this order it removes the handle's entries from each cache, returns their credit with no cache lock held, flushes, and only then drops its leases. |
+| `ScopedEntries` | storage | One cache's part of that: forget a scope's entries and return the credit that funded them. |
+| `CreditOwner` | memory | Registers with the ledger owner, reserves credit and flushes releases. A process registers one constructor. The owner's address, its epoch, the pending releases and the budget switch belong to the backend thread. A helper thread never reaches the owner. |
+| Marker store | memory | The host passes the atomic store that commits a memory table. A host build without one does not compile. It never falls back to a plain write. |
+
+Credit returns to the ledger that granted it, whichever thread drops the
+last reference. Today a helper cannot be last: helpers do not start while
+the memory budget is on, and the statement's handle outlives them on the
+backend thread. A test must pin that before either reason changes.
+
+One rule stays out of `CreditOwner`, because it concerns reuse and not
+credit: while the budget is on, a helper gets no exchange with the
+instance cache. The instance client keeps that check.
+
+### ScanUnit v1
+
+The record lives in the contracts crate. That crate has no clock, digest
+or key, so the host supplies them.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | 1. Any other value refuses. |
+| `audience` | The enrollment that may execute the unit |
+| `statement`, `epoch` | Statement or job ID, and its attempt |
+| `partition` | Stable partition ID within the statement |
+| `pin` | The snapshot pin, with 64-bit IDs as decimal strings |
+| `inventory`, `tasks` | SHA-256 of the ordered authorized inventory, and its number of tasks |
+| `limits`, `start`, `end` | The tile limits and a half-open task interval |
+| `projection` | Field IDs in output order |
+| `predicate` | SHA-256 of the predicate evidence, or absent |
+| `grant` | Grant generation reference |
+| `expires_at_ms` | Expiry on the minting host's clock |
+| `tag` | The host's binding tag, opaque to the crate |
+
+The tag covers a canonical byte string: a fixed domain label, then every
+field except the tag in the order above, each with its length. It does not
+depend on JSON spelling. Unknown, duplicate and missing fields refuse, as
+does an interval that is empty, reversed or past `tasks`.
+
+An executor makes these checks in order, before any data-object request:
+
+1. Record, version, audience and expiry
+2. Tag and live grant, through the Authority port
+3. Pin and inventory digest, against an inventory it trusts
+4. Both interval ends on the tile boundaries that `limits` gives for that
+   inventory
+5. Projection and predicate evidence against the bound schema
+
+The minting host refuses a set with overlapping or duplicate intervals
+before dispatch. It can also require that the set covers every task.
+Row order and the retry policy stay with the host.
+
+### Admission port
+
+The port extends `ReaderAdmission`. `new` and `funded` keep their meaning.
+
+* **Reserve** names a resource class and a number of bytes. It answers at
+  once, with credit or with a refusal that leaves nothing allocated.
+* **Shrink** returns part of a credit after the exact size is known. It
+  never grows one.
+* **Release** happens once, when the last buffer of the batch is dropped,
+  on any thread.
+* **Evict** asks a consumer to give back bytes it does not need. The
+  consumer answers with the bytes it released and may answer zero. Nobody
+  waits for it.
+
+Retained output stays in `ReaderAdmission`. In PostgreSQL only the classes
+that [21a](21a-instance-ranges.md) tracks go to its ledger, through
+`CreditOwner`. A helper thread spends credit that the backend thread
+reserved before it started.
+
+### Order of work
+
+1. Values and the read root move down, pins move to the contracts crate,
+   and the F1, F2, F5 and F6 vectors become fixture files.
+2. The internal ports replace the remaining upward references.
+3. The embedded Reader executes ScanUnits, and both hosts use the
+   admission port.
+4. The files move to `anvai-io-reader`. `pgdatalake_core` keeps the old
+   paths as re-exports. SQL and the C header do not change.
 
 ## Group 4 scoped S3 request accounting (2026-12-21)
 
