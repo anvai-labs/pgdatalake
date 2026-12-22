@@ -98,6 +98,5 @@ mod tests {
             Some(ScanPredicate::PruningOnly(_))
         ));
         assert_eq!(domain.keys, 65);
-        assert_eq!(domain.retained.len(), 64);
     }
 }

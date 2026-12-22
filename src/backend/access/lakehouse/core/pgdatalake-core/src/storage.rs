@@ -292,7 +292,7 @@ impl ReadCancellation {
         thread_local! {
             static ACTIVE: std::cell::RefCell<(usize, Weak<Semaphore>)> = std::cell::RefCell::default();
         }
-        if !(1..=crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX).contains(&limit) {
+        if !(1..=anvai_io_contracts::read_policy::RANGE_PREFETCH_MAX).contains(&limit) {
             return None;
         }
         ACTIVE.with_borrow_mut(|(capacity, current)| {
@@ -1659,10 +1659,10 @@ mod tests {
     fn scan_helpers_limit_each_provider_operation() {
         use futures_util::FutureExt;
         assert!(ReadCancellation::for_helpers(0).is_none());
-        assert!(
-            ReadCancellation::for_helpers(crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX + 1)
-                .is_none()
-        );
+        assert!(ReadCancellation::for_helpers(
+            anvai_io_contracts::read_policy::RANGE_PREFETCH_MAX + 1
+        )
+        .is_none());
         let io = StorageIo::test_handle(Box::new(object_store::memory::InMemory::new()), "helper")
             .with_cancellation(ReadCancellation::for_helpers(1).unwrap());
         // The empty in-memory store answers immediately with a miss.

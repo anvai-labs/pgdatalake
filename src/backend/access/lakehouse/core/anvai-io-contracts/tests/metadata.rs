@@ -62,6 +62,9 @@ fn only_an_empty_table_can_name_minus_one_as_its_head() {
 fn a_write_needs_one_resolved_head() {
     let unresolved = Err("unresolved Iceberg write head");
     assert_eq!(table(None, &[]).write_head(), Ok(None));
+    let mut empty = table(None, &[]);
+    empty.current_snapshot_id = Some(-1);
+    assert_eq!(empty.write_head(), Ok(None));
     assert_eq!(
         table(Some(7), &[(5, None), (7, None)]).write_head(),
         Ok(Some(7))
@@ -95,7 +98,7 @@ fn a_replacement_needs_unique_sequence_numbers() {
     };
     assert!(valid(Some(2), &[Some(1), Some(2)]));
     // Snapshots from before version 2 share zero.
-    assert!(valid(Some(2), &[None, Some(0), Some(2)]));
+    assert!(valid(Some(2), &[None, None, Some(0), Some(2)]));
     assert!(!valid(None, &[Some(1)]));
     assert!(!valid(Some(2), &[Some(1), Some(1)]));
     assert!(!valid(Some(2), &[Some(3)]));

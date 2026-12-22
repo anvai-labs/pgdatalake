@@ -17,6 +17,8 @@ use crate::parquet::{ScopedFieldMode, ScopedFields};
 use crate::read_binding::{ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
+use anvai_io_contracts::predicate::IntegerSet;
+pub use anvai_io_contracts::predicate::ScanPredicate;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
@@ -340,55 +342,6 @@ impl ScanPlan {
     }
 }
 
-/// A scan predicate. Slice 8: Eq over identity-transform partitions
-/// (conservative — non-identity transforms are never pruned). Slice 14:
-/// Eq/Lt/Le/Gt/Ge bounds pruning over parquet column stats; non-identity
-/// transforms, unknown fields and missing bounds always KEEP the file.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ScanPredicate {
-    /// Restrict physical coverage only. The host retains the exact join.
-    PruningOnly(Box<ScanPredicate>),
-    And(Vec<ScanPredicate>),
-    /// Membership is coverage only. The host checks the original list.
-    IntegerIn {
-        field: String,
-        keys: crate::published_reader::IntegerSet,
-    },
-    Eq {
-        field: String,
-        value: serde_json::Value,
-    },
-    Lt {
-        field: String,
-        value: serde_json::Value,
-    },
-    Le {
-        field: String,
-        value: serde_json::Value,
-    },
-    Gt {
-        field: String,
-        value: serde_json::Value,
-    },
-    Ge {
-        field: String,
-        value: serde_json::Value,
-    },
-}
-
-impl ScanPredicate {
-    /// True when this predicate restricts physical file/row-group coverage only
-    /// and compiles to no row-level filter inside the Parquet decoder.
-    #[must_use]
-    pub fn is_pruning_only(&self) -> bool {
-        match self {
-            Self::PruningOnly(_) | Self::IntegerIn { .. } => true,
-            Self::And(parts) => !parts.is_empty() && parts.iter().all(Self::is_pruning_only),
-            _ => false,
-        }
-    }
-}
-
 /// Only data files can be excluded. Each source needs its own proof.
 fn file_may_match(
     file: &DataFile,
@@ -648,7 +601,7 @@ pub(crate) fn join_range_narrowed(
     hi: i64,
     is_date: bool,
 ) -> Option<ScanPredicate> {
-    let range = crate::published_reader::IntegerBuildDomain::range(lo, hi);
+    let range = anvai_io_contracts::predicate::IntegerBuildDomain::range(lo, hi);
     join_domain_narrowed(schema, hint, field, &range, is_date)
 }
 
@@ -657,7 +610,7 @@ pub(crate) fn join_domain_narrowed(
     schema: &Schema,
     hint: Option<ScanPredicate>,
     field: &str,
-    domain: &crate::published_reader::IntegerBuildDomain,
+    domain: &anvai_io_contracts::predicate::IntegerBuildDomain,
     is_date: bool,
 ) -> Option<ScanPredicate> {
     use crate::catalog::metadata::IcebergType as IT;
@@ -719,8 +672,7 @@ pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, Strin
     match op {
         "in" => Ok(ScanPredicate::IntegerIn {
             field: field()?,
-            keys: crate::published_reader::IntegerSet::from_json(&value()?)
-                .ok_or("expected a bounded integer list")?,
+            keys: IntegerSet::from_json(&value()?).ok_or("expected a bounded integer list")?,
         }),
         "eq" => Ok(ScanPredicate::Eq {
             field: field()?,
