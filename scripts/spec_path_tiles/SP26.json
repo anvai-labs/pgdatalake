@@ -80,6 +80,30 @@
       ],
       "known": [],
       "desired": "line 1: ambiguous reference destination; percent-encode the backslash"
+    },
+    "caret_title_live": {
+      "reason": "A definition following a caret label must still check the next line for a title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^]: #ok\n[a]: #ok\n\"Title\"\n [x]: gone.md\n\n[y][x]",
+          "control": "[^]: #ok\n[a]: #ok \"Title\"\n\n [x]: #ok\n\n[y][x]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: the title of a link reference definition on the line after it; write the definition on one line"
+    },
+    "caret_title_retired": {
+      "reason": "A definition following a caret label must still check the next line for a title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "## Superseded\n\n[^]: #ok\n[a]: #ok\n\"Title\"\n[x]: gone.md\n\n## Current\n\n[y][x]",
+          "control": "## Superseded\n\n[^]: #ok\n[a]: #ok \"Title\"\n\n[x]: #ok\n\n## Current\n\n[y][x]"
+        }
+      ],
+      "known": [],
+      "desired": "line 5: the title of a link reference definition on the line after it; write the definition on one line"
     }
   }
 }

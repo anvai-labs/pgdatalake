@@ -485,8 +485,9 @@ way, so that it never passes text GitHub shows differently:
   If the line contains a backtick or superseded note marker, use a plain
   label or put the example in a code fence. After a caret-only label,
   leave a blank line before a second definition unless it is plain text
-  at column zero. A table header takes
-  precedence over a definition. Backticks in a table pair within a cell.
+  at column zero. The same label and title checks apply to the second
+  definition. A table header takes precedence over a definition.
+  Backticks in a table pair within a cell.
   A row cannot define a reference across cells. The check refuses an
   escaped pipe in a possible header, even without a valid label. In a data
   row, use an entity for a literal pipe after multiple backslashes. A

@@ -795,23 +795,20 @@ def paragraphs(blocks, extra):
                             .format(number=line.number))
         # An escaped or split label can define a reference without matching
         # DEFINITION_LABEL. A simple use such as [y][r] is unambiguous.
-        if (after_extra and not header and body.startswith("[")
-                and not re.match(r"\[[^\\\[\]]*\](?!:)", body)):
+        following = (after_extra and not header and body.startswith("[")
+                     and not re.match(r"\[[^\\\[\]]*\](?!:)", body))
+        if following:
             if extra[line.number - 1].endswith("\\"):
                 raise CannotRun(cannot_read("possible second definition after a literal trailing "
                                             "backslash; leave a blank line between definitions")
                                 .format(number=line.number))
-            # A plain column-zero definition following a lone caret is
-            # still part of the same paragraph here. Keep its target even
-            # in a superseded section, without changing the span input.
-            following = REFERENCE.match(text)
-            if (not following or not DEFINITION.match(text) or blank
-                    or "`" in text or NOTE.search(text)):
+            if not DEFINITION.match(text) or blank or "`" in text or NOTE.search(text):
                 raise CannotRun(cannot_read("possible second definition after a caret-only "
                                             "label; leave a blank line between definitions")
                                 .format(number=line.number))
-            extra[line.number] = target_of(following)
-        if begins != CODE and (not paragraph or begins) and not header:
+        # Check plain definitions after a caret label with the same label,
+        # target and title rules. Only a real block can end the paragraph.
+        if begins != CODE and (not paragraph or begins or following) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.
             mixed = definition_label_mixed(body)
@@ -822,12 +819,13 @@ def paragraphs(blocks, extra):
                                             "definition on one line").format(number=line.number))
             start = DEFINITION_START.match(body)
             reference = REFERENCE.match(body)
-            if DEFINITION.match(body):
+            definition = DEFINITION.match(body)
+            if definition and not reference:
                 # A tab absorbed by the older grammar can make part of an
                 # unfinished title look like the end of a destination.
-                if not reference:
-                    raise CannotRun(cannot_read("ambiguous reference destination; "
-                                                "percent-encode the backslash").format(number=line.number))
+                raise CannotRun(cannot_read("ambiguous reference destination; "
+                                            "percent-encode the backslash").format(number=line.number))
+            if definition and not following:
                 if paragraph:
                     found.append(paragraph)
                 found.append(Definition(line.number, body))
