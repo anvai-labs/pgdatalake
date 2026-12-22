@@ -7123,7 +7123,7 @@ _PG_init(void)
 
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
 							"Sleep between staged-delta publisher cycles; no age deadline is enforced (spec 17 §4).",
-							NULL,
+							"The publisher sleeps at least one second, and follows a configuration reload.",
 							&lakehouse_publish_max_lag,
 							30, 0, PG_INT32_MAX / 2,
 							PGC_SUSET,

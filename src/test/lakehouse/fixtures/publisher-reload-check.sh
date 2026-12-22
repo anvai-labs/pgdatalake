@@ -1,0 +1,237 @@
+#!/bin/sh
+# Publisher worker acceptance (module 04, spec 15 §4): the background worker
+#
+#   1. follows a configuration reload: a worker sleeping a LONG
+#      lakehouse.publish_max_lag wakes on SIGHUP, publishes, and sleeps the new
+#      lag from then on (a background worker ignores SIGHUP unless it installs
+#      a handler; before the fix the tables below stayed unpublished for the
+#      whole long lag);
+#   2. takes tables oldest unpublished segment first: the table staged first
+#      gets the earlier catalog snapshot, although its relation is the newer
+#      one (a higher OID);
+#   3. logs WHY a publish failed: the line for a table attached to a remote
+#      table that does not exist carries the error it raised;
+#   4. never spins: with publish_max_lag = 0 the failing table is retried
+#      about once a second, not in a tight loop.
+#
+# Runs against the LIVE fixture stack (Lakekeeper + SeaweedFS). Python 3
+# stdlib only. Requires a postgres with the lakehouse extension PRELOADED, the
+# publisher ENABLED and a LONG lag, on its own cluster, with its log file.
+# The lag goes in postgresql.conf, NOT on the command line: a -c setting
+# outranks the configuration files, so no reload could change it.
+#   echo "lakehouse.publish_max_lag = 600" >> "$PGDATA/postgresql.conf"
+#   pg_ctl ... -l "$SERVER_LOG" -o "-c shared_preload_libraries=lakehouse \
+#                    -c lakehouse.publisher_enabled=on \
+#                    -c lakehouse.publish_database=$PGDATABASE"
+# The fixture changes lakehouse.publish_max_lag with ALTER SYSTEM and resets
+# it before it exits, pass or fail. Re-runnable: cleans up first.
+set -eu
+
+PGHOST=${PGHOST:-localhost}
+PGPORT=${PGPORT:-52018}
+PGUSER=${PGUSER:-postgres}
+PGDATABASE=${PGDATABASE:-postgres}
+PSQL=${PSQL:-psql}
+CAT_URI=${CAT_URI:-http://localhost:8181/catalog}
+S3_URI=${S3_URI:-http://localhost:9000}
+RELOAD_WAIT=${RELOAD_WAIT:-30}
+SERVER_LOG=${SERVER_LOG:?SERVER_LOG must name the postmaster log of this server}
+
+NS=pubreload
+REM_OLD="$NS.staged_first"
+REM_NEW="$NS.staged_second"
+REM_BAD="$NS.never_created"
+
+# usage: rest create <ns.table> | drop <ns.table> | first_ms <ns.table>
+# first_ms prints "<snapshot count> <timestamp-ms of the oldest snapshot>"
+rest() {
+    python3 - "$CAT_URI" "$@" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+uri, verb, name = sys.argv[1], sys.argv[2], sys.argv[3]
+ns, tbl = name.split(".", 1)
+
+
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(f"{uri}{path}", data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+cfg = call("GET", "/v1/config?warehouse=smoke")[1]
+prefix = cfg.get("defaults", {}).get("prefix") or cfg.get("overrides", {}).get("prefix")
+assert prefix, f"catalog config carries no warehouse prefix: {cfg}"
+base = f"/v1/{prefix}/namespaces/{ns}"
+
+if verb == "create":
+    status, _ = call("POST", f"/v1/{prefix}/namespaces",
+                     {"namespace": [ns], "properties": {}})
+    assert status in (200, 201, 409), f"namespace create: HTTP {status}"
+    status, _ = call("POST", f"{base}/tables", {
+        "name": tbl,
+        "schema": {"type": "struct", "fields": [
+            {"id": 1, "name": "id", "type": "long", "required": False},
+            {"id": 2, "name": "val", "type": "string", "required": False}]},
+        "properties": {"format-version": "2"},
+        "write": {"order": {"order-id": 0, "fields": []}}})
+    assert status == 200, f"table create {name}: HTTP {status}"
+elif verb == "drop":
+    status, _ = call("DELETE", f"{base}/tables/{tbl}?purge=true")
+    assert status in (204, 404), f"table drop {name}: HTTP {status}"
+elif verb == "first_ms":
+    status, body = call("GET", f"{base}/tables/{tbl}")
+    assert status == 200, f"load {name}: HTTP {status}"
+    snaps = (body.get("metadata") or {}).get("snapshots", [])
+    stamps = sorted(s["timestamp-ms"] for s in snaps)
+    print(len(snaps), stamps[0] if stamps else -1)
+else:
+    raise SystemExit(f"unknown rest verb {verb}")
+PY
+}
+
+psql_run() {
+    "$PSQL" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
+        -v ON_ERROR_STOP=1 "$@"
+}
+psql_val() {
+    psql_run -tAq -c "$1"
+}
+set_lag() {
+    psql_run -q -c "ALTER SYSTEM SET lakehouse.publish_max_lag = $1"
+    psql_run -q -c "SELECT pg_reload_conf()" >/dev/null
+}
+reset_lag() {
+    psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_max_lag" || true
+    psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
+}
+trap reset_lag EXIT
+# the failed-publish lines for one relation written after log line $1
+failed_lines() {
+    tail -n +$(($1 + 1)) "$SERVER_LOG" | grep -c "publish of $2 failed" || true
+}
+
+echo "== publisher reload, order, cause and floor =="
+[ -f "$SERVER_LOG" ] || { echo "FAIL: no server log at the given path"; exit 1; }
+psql_run -q -c "CREATE EXTENSION IF NOT EXISTS lakehouse"
+reset_lag
+LAG=$(psql_val "SHOW lakehouse.publish_max_lag")
+[ "$LAG" = "10min" ] || { echo "FAIL: the server must start with lakehouse.publish_max_lag=600, it shows $LAG"; exit 1; }
+[ "$(psql_val "SELECT source FROM pg_settings WHERE name = 'lakehouse.publish_max_lag'")" = "configuration file" ] \
+    || { echo "FAIL: lakehouse.publish_max_lag must come from postgresql.conf, a command-line value cannot be reloaded"; exit 1; }
+
+rest drop "$REM_OLD" || true
+rest drop "$REM_NEW" || true
+rest drop "$REM_BAD" || true
+rest create "$REM_OLD"
+rest create "$REM_NEW"
+
+psql_run -q <<EOF
+DROP TABLE IF EXISTS pub_reload_new, pub_reload_old, pub_reload_bad CASCADE;
+DROP FOREIGN DATA WRAPPER IF EXISTS pubreload_wrapper CASCADE;
+CREATE FOREIGN DATA WRAPPER pubreload_wrapper
+    HANDLER lakehouse.lakehouse_fdw_handler;
+CREATE SERVER pubreload_srv FOREIGN DATA WRAPPER pubreload_wrapper
+    OPTIONS (endpoint '$CAT_URI',
+             warehouse 'smoke',
+             s3_endpoint '$S3_URI');
+CREATE USER MAPPING FOR CURRENT_USER SERVER pubreload_srv
+    OPTIONS (s3_access_key 'lakehouse-test',
+             s3_secret_key 'lakehouse-test-password');
+-- created FIRST (the lower OID), staged LAST
+CREATE TABLE pub_reload_new (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+CREATE TABLE pub_reload_old (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+CREATE TABLE pub_reload_bad (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+SELECT lakehouse.attach_table('pub_reload_new'::regclass, '$REM_NEW', 'pubreload_srv');
+SELECT lakehouse.attach_table('pub_reload_old'::regclass, '$REM_OLD', 'pubreload_srv');
+SELECT lakehouse.attach_table('pub_reload_bad'::regclass, '$REM_BAD', 'pubreload_srv');
+EOF
+[ "$(psql_val "SELECT 'pub_reload_new'::regclass::oid < 'pub_reload_old'::regclass::oid")" = "t" ] \
+    || { echo "FAIL: the table staged last must be the older relation"; exit 1; }
+BAD_RELID=$(psql_val "SELECT 'pub_reload_bad'::regclass::oid")
+
+# The worker must be asleep in its long lag before anything is staged: start
+# it, then wait until it reports itself and has finished its first cycle.
+psql_run -q -c "SELECT lakehouse.start_publisher()" >/dev/null
+deadline=$(( $(date +%s) + 20 ))
+while [ "$(psql_val "SELECT count(*) FROM pg_stat_activity
+        WHERE backend_type = 'lakehouse publisher' AND wait_event = 'Extension'")" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no sleeping lakehouse publisher"; exit 1; }
+    sleep 1
+done
+
+psql_run -q -c "INSERT INTO pub_reload_old VALUES (1, 'staged-first')"
+sleep 1
+psql_run -q -c "INSERT INTO pub_reload_bad VALUES (2, 'no-remote-table')"
+psql_run -q -c "INSERT INTO pub_reload_new VALUES (3, 'staged-second')"
+[ "$(psql_val "SELECT (SELECT min(staged_at) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_reload_old'::regclass)
+     < (SELECT min(staged_at) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_reload_new'::regclass)")" = "t" ] \
+    || { echo "FAIL: staging order was not recorded"; exit 1; }
+# control: the sleeping worker has not taken them
+sleep 3
+[ "$(psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments
+    WHERE relid IN ('pub_reload_old'::regclass, 'pub_reload_new'::regclass, 'pub_reload_bad'::regclass)
+      AND NOT published")" = "3" ] \
+    || { echo "FAIL: a worker in its 600 s sleep published before the reload"; exit 1; }
+echo "three tables staged while the worker sleeps its 600 s lag OK"
+
+# --- 1. the reload wakes the worker and shortens its lag ----------------------
+MARK=$(wc -l < "$SERVER_LOG")
+set_lag 1
+[ "$(psql_val "SHOW lakehouse.publish_max_lag")" = "1s" ] \
+    || { echo "FAIL: the reload did not change lakehouse.publish_max_lag"; exit 1; }
+deadline=$(( $(date +%s) + RELOAD_WAIT ))
+while [ "$(psql_val "SELECT count(*) = 2 AND bool_and(published AND published_snapshot_id IS NOT NULL)
+        FROM lakehouse.lakehouse_delta_segments
+        WHERE relid IN ('pub_reload_old'::regclass, 'pub_reload_new'::regclass)")" != "t" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the worker did not follow the reload within ${RELOAD_WAIT}s"; exit 1; }
+    sleep 1
+done
+echo "reload: the sleeping worker woke and published both tables OK"
+
+# --- 2. oldest unpublished segment first --------------------------------------
+OLD=$(rest first_ms "$REM_OLD")
+NEW=$(rest first_ms "$REM_NEW")
+[ "${OLD%% *}" = "1" ] && [ "${NEW%% *}" = "1" ] \
+    || { echo "FAIL: expected one snapshot per table, got '$OLD' and '$NEW'"; exit 1; }
+[ "${OLD##* }" -lt "${NEW##* }" ] \
+    || { echo "FAIL: the table staged first was not published first (${OLD##* } vs ${NEW##* })"; exit 1; }
+echo "order: the table staged first has the earlier snapshot OK"
+
+# --- 3. the failure names its cause -------------------------------------------
+deadline=$(( $(date +%s) + RELOAD_WAIT ))
+while [ "$(failed_lines "$MARK" "$BAD_RELID")" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no failed-publish line for the table without a remote"; exit 1; }
+    sleep 1
+done
+tail -n +$((MARK + 1)) "$SERVER_LOG" | grep -A1 "publish of $BAD_RELID failed" \
+    | grep -qE "DETAIL: +The publish raised [0-9A-Z]{5}: .+" \
+    || { echo "FAIL: the failed-publish line carries no cause"; exit 1; }
+[ "$(psql_val "SELECT published FROM lakehouse.lakehouse_delta_segments WHERE relid = $BAD_RELID::oid")" = "f" ] \
+    || { echo "FAIL: the failing table's segment was marked published"; exit 1; }
+echo "cause: the failed publish logs its SQLSTATE and message OK"
+
+# --- 4. a zero lag does not spin ----------------------------------------------
+set_lag 0
+sleep 2
+MARK=$(wc -l < "$SERVER_LOG")
+sleep 5
+N=$(failed_lines "$MARK" "$BAD_RELID")
+[ "$N" -ge 2 ] || { echo "FAIL: only $N retries in 5 s at lag 0, the worker is not cycling"; exit 1; }
+[ "$N" -le 8 ] || { echo "FAIL: $N retries in 5 s at lag 0, the worker spins"; exit 1; }
+echo "floor: $N retries in 5 s at lag 0 OK"
+
+reset_lag
+psql_run -q -c "DROP TABLE pub_reload_new, pub_reload_old, pub_reload_bad CASCADE"
+rest drop "$REM_OLD"
+rest drop "$REM_NEW"
+
+echo "publisher reload acceptance: ALL CHECKS PASSED"
