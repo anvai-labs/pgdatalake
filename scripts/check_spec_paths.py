@@ -758,7 +758,13 @@ def paragraphs(blocks, extra):
                 "a footnote definition, with which GitHub ends a paragraph wherever the line "
                 "stands; this check cannot read the note; write it in the text")
                 .format(number=line.number))
-        if begins != CODE and (not paragraph or begins):
+        # Leave a possible table header in the paragraph. The delimiter row
+        # will split it into cells on the next iteration. Consuming the header
+        # now would let backticks pair across cells and hide live links.
+        header = (label and "|" in text and position + 1 < len(blocks)
+                  and (body.startswith("[^]:") or not DEFINITION.match(body))
+                  and table_ends(blocks, position + 1, place(text, state or fresh, after_code), [line]))
+        if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.
             mixed = definition_label_mixed(body)
@@ -1274,7 +1280,9 @@ def citations(lines):
         text = blank_spans(line, spans)
         targets = [target_of(match) for match in LINK.finditer(text)]
         defined = DEFINITION.match(text)
-        if defined:
+        # The column-zero fallback never included caret labels. Only
+        # collect one when the block reader actually found a definition.
+        if defined and (kind == "definition" or not text.startswith("[^]:")):
             # The old bare grammar can consume a tab after a backslash.
             # For an actual definition prefer the target before a title.
             if kind == "definition":

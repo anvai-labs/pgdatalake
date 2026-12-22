@@ -313,6 +313,42 @@
       ],
       "known": [],
       "desired": "line 2: possible second definition after a literal trailing backslash; leave a blank line between definitions"
+    },
+    "caret_header": {
+      "reason": "A table header takes precedence over a caret-only definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^]: #x|y\n---|---\n`a|[y](gone.md)`",
+          "control": "[^]: #x|y\n---|---\n`a|[y](#ok)`"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [
+          3,
+          "link",
+          "gone.md"
+        ]
+      ]
+    },
+    "backslash_header": {
+      "reason": "A table header with a final backslash cannot add a target",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[x | y]: gone.md\\\n---|---\na|b",
+          "control": "[x | y]: #ok\\\n---|---\na|b"
+        }
+      ],
+      "known": [
+        [
+          1,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": []
     }
   }
 }

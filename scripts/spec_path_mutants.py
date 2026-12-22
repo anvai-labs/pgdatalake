@@ -148,7 +148,7 @@ MUTATIONS = [
     ('table rows are read together', '        if table and not leaves_table(text, open_items[-1] if open_items else None, quoted):', '        if False and not leaves_table(text, open_items[-1] if open_items else None, quoted):'),
     ('no table ends a paragraph', '        if paragraph and table_ends(blocks, position, state, paragraph):', '        if False and table_ends(blocks, position, state, paragraph):'),
     ("the table's header joins the rows", '            found.extend([cell] for cell in cells_of(header))', '            found.extend([])'),
-    ('a link reference definition is a paragraph', '        if begins != CODE and (not paragraph or begins):', '        if False:'),
+    ('a link reference definition is a paragraph', '        if begins != CODE and (not paragraph or begins) and not header:', '        if False:'),
     ('a line after code starts an unsure paragraph', '            state = place(text, state or fresh, after_code)', '            state = place(text, state or fresh, False)'),
     ('the item is forgotten after a paragraph line', '        after_code = False\n        open_items = state[4]', '        after_code = False\n        open_items = ()'),
     ("a block begins a paragraph's first line unread", '        begins = begins_block(blocks, position, state or fresh, bool(paragraph))', '        begins = begins_block(blocks, position, state or fresh, False)'),
