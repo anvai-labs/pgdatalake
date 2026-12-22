@@ -185,21 +185,37 @@ impl PreparedReadPlan {
         Ok(prepared)
     }
 
+    /// Check the original admission before any host input preparation.
+    /// A statement handle belongs to an unbound scan. Pairing it with
+    /// a bound root would silently switch to independent object opens.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn permits_helpers(&self) -> bool {
+        self.direct_managed
+            && !self.static_data_grant
+            && self.instance.is_none()
+            && matches!(
+                self.authority,
+                ReadAuthority::PerOpen | ReadAuthority::Scan { .. }
+            )
+            && self.scope.as_ref().is_some_and(|scope| {
+                scope.recorded_cache.is_none()
+                    && !matches!(
+                        scope.root.interrupt,
+                        Some(crate::storage::ReadInterrupt::Token(_))
+                    )
+            })
+    }
+
     /// The root checks for interrupts before the task can attach its token.
     /// Replace the admission probe here, while still on the admitting thread.
     #[cfg(feature = "host-integration")]
     pub(crate) fn helper_read(&self, token: &ReadCancellation) -> Option<Self> {
         use crate::storage::ReadInterrupt;
 
-        let scope = self.scope.as_ref()?;
-        if !self.direct_managed
-            || scope.recorded_cache.is_some()
-            || matches!(scope.root.interrupt, Some(ReadInterrupt::Token(_)))
-            || self.static_data_grant
-            || self.instance.is_some()
-        {
+        if !self.permits_helpers() {
             return None;
         }
+        let scope = self.scope.as_ref()?;
         // Keep the caller available for serial fallback. The two roots can
         // be interrupted independently while indexing the same files.
         let mut root = scope.root.clone();
@@ -1125,6 +1141,86 @@ mod v3_position_tests {
             .unwrap()
             .2;
         leader.with_static_data_grant(true)
+    }
+
+    #[test]
+    fn helper_admission_never_substitutes_statement_authority_for_a_bound_root() {
+        let leader = worker_range_leader();
+        assert!(matches!(leader.authority, ReadAuthority::Shared { .. }));
+        let mut read = scoped_plan(AbsentFields::default());
+        read.direct_managed = true;
+        read.authority = leader.authority;
+        read.s3 = leader.s3;
+        // This combination cannot be made by a normal bound admission.
+        // Refuse it before falling through to a per-object open.
+        assert!(
+            read.helper_read(&ReadCancellation::default()).is_none(),
+            "mixed statement and bound authority entered the helper"
+        );
+    }
+
+    #[test]
+    fn helper_clone_keeps_the_scan_handle_and_checks_each_open() {
+        use crate::storage::test_remote_opens;
+        let mut read = scoped_plan(AbsentFields::default());
+        read.direct_managed = true;
+        read.s3 = S3Options {
+            endpoint: Some("http://127.0.0.1:9".into()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some("test".into()),
+            path_style: true,
+        };
+        let handle = Arc::new(
+            read.scope
+                .as_ref()
+                .unwrap()
+                .root
+                .open_handle(PLAIN, &read.s3)
+                .unwrap(),
+        );
+        read.authority = ReadAuthority::Scan {
+            handle: Arc::clone(&handle),
+        };
+        let token = ReadCancellation::default();
+        let first = read.helper_read(&token).unwrap();
+        let sibling = read.helper_read(&ReadCancellation::default()).unwrap();
+        drop(read);
+        std::thread::spawn(move || {
+            let before = test_remote_opens();
+            let open = |plan: &PreparedReadPlan, uri: &str| {
+                let ReadAuthority::Scan { handle: used } = &plan.authority else {
+                    panic!("lost scan authority");
+                };
+                assert!(Arc::ptr_eq(used, &handle));
+                let root = &plan.scope.as_ref().unwrap().root;
+                plan.authority.open(uri, Some(&plan.s3), Some(root))
+            };
+            assert!(matches!(
+                open(&first, "s3://warehouse/ns/other/data/x.parquet"),
+                Err(StorageError::ReadDenied(_))
+            ));
+            assert!(matches!(
+                open(&first, "s3://other/ns/events/data/a.parquet"),
+                Err(StorageError::ReadDenied(_))
+            ));
+            let (io, _) = open(&first, PLAIN).unwrap();
+            token.cancel();
+            assert!(matches!(
+                io.read_interrupt().unwrap().check(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            assert!(matches!(
+                open(&first, PLAIN),
+                Err(StorageError::ReadInterrupted)
+            ));
+            let (other, _) = open(&sibling, VECTORED).unwrap();
+            other.read_interrupt().unwrap().check().unwrap();
+            assert!(handle.read_interrupt().is_none());
+            assert_eq!(test_remote_opens(), before);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

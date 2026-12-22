@@ -861,3 +861,37 @@ fn empty_pruned_pass_and_rewound_pass_have_independent_counts() {
     assert_eq!(stats(second), Some((0, 1, 1, 0)));
     assert_eq!(err.stop(second), 0);
 }
+
+#[test]
+fn unsupported_helper_admissions_decline_before_input_setup() {
+    use scan_helpers::BEGIN_STEPS;
+
+    extern "C" fn cancelled() -> bool {
+        true
+    }
+
+    let (mut read, requests) = ffi_fixture(false, None);
+    let before = requests();
+    let worker = PreparedReadPlan::from_export(read.to_export()).unwrap();
+    read.set_recorded_cache(crate::reuse::ranges::RecordedData {
+        owner: crate::ReaderCache::new(0, 0),
+        domain: [0; 32],
+        validators: None,
+    })
+    .unwrap();
+    for (name, source) in [("worker import", worker), ("recorded read", read)] {
+        let session = ScanSession::from_read_plan(source);
+        let mut err = Error::default();
+        assert_eq!(err.begin(&session, c"not JSON", Some(cancelled)), 0);
+        assert_eq!(err.text(), "scan helper cancelled");
+        assert_eq!(err.begin(&session, c"not JSON", None), 0);
+        assert_eq!(err.text(), "scan helper admission refused", "{name}");
+        let limit = session.preferences.resolve(true).range_prefetch_concurrency;
+        let other = ReadCancellation::for_helpers(if limit == 1 { 2 } else { 1 }).unwrap();
+        assert_eq!(err.begin(&session, c"[]", None), 0);
+        assert_eq!(err.text(), "scan helper admission refused", "{name}");
+        assert_eq!(BEGIN_STEPS.take(), [] as [&str; 0], "{name}");
+        assert_eq!(requests(), before);
+        drop(other);
+    }
+}

@@ -221,7 +221,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
         if probe.is_some_and(|f| f()) {
             return Err(describe(UnitError::Cancelled).into());
         }
-        if !HelperPlan::budget_allows_start() {
+        if !HelperPlan::budget_allows_start() || !session.read.permits_helpers() {
             return Err(REFUSED.into());
         }
         let names: Vec<String> = if projection.is_null() {
