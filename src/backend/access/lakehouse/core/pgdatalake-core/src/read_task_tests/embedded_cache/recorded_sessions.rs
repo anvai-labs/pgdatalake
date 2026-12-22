@@ -354,3 +354,69 @@ fn funded_recorded_stream_release_follows_last_buffer() {
     assert_eq!(owner.retained_bytes(), 0);
     f.read().unwrap();
 }
+
+#[test]
+fn attempt_events_reconcile_with_signed_origin_after_reuse_retry_and_refusal() {
+    use crate::published_reader::{S3Operation, S3ResponseBytes};
+    for rest in [false, true] {
+        let f = verified_fixture(rest, 1 << 20);
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        let meter = S3RequestMeter::forwarding(tx);
+        let read = |allowed| f.with_stream(f.key, &f.token, &meter, || grant(allowed), consume_all);
+        let mut summary = S3RequestMetrics::default();
+        let mut data_gets = Vec::new();
+        for warm in [false, true] {
+            if warm {
+                f.origin.script(DATA_MANIFEST, Answer::Status(503));
+            }
+            let start = f.origin.mark();
+            read(true).unwrap();
+            let calls: Vec<_> = f
+                .origin
+                .since(start)
+                .into_iter()
+                .filter(|r| r.path.starts_with("/warehouse/"))
+                .collect();
+            let mut expected = Vec::new();
+            for call in &calls {
+                let kind = if call.method == Method::Head {
+                    S3Operation::Head
+                } else if call.byte_range.is_some() {
+                    S3Operation::RangeGet
+                } else {
+                    S3Operation::WholeGet
+                };
+                expected.push((kind, Some(call.status)));
+            }
+            let mut actual = Vec::new();
+            for event in rx.try_iter() {
+                actual.push((event.operation, event.status));
+                summary.record_attempt(event);
+                if event.status == Some(206) {
+                    assert!(matches!(event.response_bytes,S3ResponseBytes::Declared(n) if n>0));
+                }
+            }
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+            assert_eq!(summary, meter.snapshot());
+            data_gets.push(
+                calls
+                    .iter()
+                    .filter(|c| [FIRST_PATH, SECOND_PATH].contains(&c.path.as_str()))
+                    .count(),
+            );
+        }
+        assert!(data_gets[1] < data_gets[0]);
+        assert_eq!(summary.range_get.http_5xx, 1);
+        let before = f.origin.mark();
+        assert!(matches!(
+            read(false),
+            Err(VisibleReadError::PermissionDenied(_))
+        ));
+        assert_eq!(before, f.origin.mark());
+        assert_eq!(summary, meter.snapshot());
+        assert!(rx.try_recv().is_err());
+        assert!(!meter.attempts_lost());
+    }
+}

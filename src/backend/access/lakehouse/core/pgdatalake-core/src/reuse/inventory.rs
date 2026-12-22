@@ -718,7 +718,8 @@ mod tests {
             bucket: "fixture".into(),
             key: "table/list.avro".into(),
         };
-        let meter = S3RequestMeter::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let meter = S3RequestMeter::forwarding(tx);
         let token = ReadCancellation::default();
         let io = StorageIo::open_bound_s3_metered(&loc, &s3, &meter)
             .unwrap()
@@ -776,6 +777,11 @@ mod tests {
         assert!(matches!(result, Err(StorageError::ReadInterrupted)));
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.stats().hits, 0);
+        let events = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.status.is_none()
+            && event.operation == crate::published_reader::S3Operation::RangeGet));
+        assert!(!meter.attempts_lost());
         assert_eq!(meter.snapshot().range_get.unknown, 2);
         assert_eq!(meter.snapshot().range_get.in_flight, 0);
     }
