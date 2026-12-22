@@ -14,6 +14,7 @@
 #include "port/atomics.h"
 #include "utils/relcache.h"
 #include "utils/uuid.h"
+#include "helper_source.h"
 #include "lakehouse.h"
 #include "lakehouse_rowcodec.h"
 
@@ -159,7 +160,8 @@ lakehouse_commit_errcode(LakehouseWriteEntry *entry)
 extern Oid	lakehouse_am_oid(void);
 extern void install_lakehouse_count_exec(void);
 struct RowsHandle;
-extern void lakehouse_telemetry_managed_file_open(struct RowsHandle *rows);
+extern void lakehouse_telemetry_managed_file_open(uint64 files, uint64 groups,
+												  uint64 pruned);
 extern void install_lakehouse_telemetry(void);
 extern Oid	lakehouse_stats_destination_owner(Oid oid, const char *name, Oid extid);
 extern MemoryContext lakehouse_executor_context(void);
@@ -233,6 +235,14 @@ extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim
 
 /* join_filter.h: the runtime join filter a managed CustomScan's scan asks */
 struct LakehouseJoinFilter;
+
+/*
+ * Let CPU helpers read this scan's files (helper_source.h). Before a rescan
+ * or anything else that changes what they read, stop them.
+ */
+extern void lakehouse_scan_offer_helpers(TableScanDesc scan, LakehouseHelperPlan plan);
+extern void lakehouse_scan_stop_helpers(TableScanDesc scan);
+extern const LakehouseHelperSource *lakehouse_scan_helper_source(TableScanDesc scan);
 
 /* NULL clears it */
 extern void lakehouse_scan_set_join_filter(TableScanDesc scan,

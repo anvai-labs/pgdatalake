@@ -1,5 +1,5 @@
-//! Main-thread handles for module 21a. Only test admissions qualify until
-//! the backend's signal, resource and exit gates have been proved.
+//! Main-thread handles for scan helpers. An ordinary read qualifies, a bound
+//! one only in the fixtures. The host decides whether to ask.
 use super::{
     batch_parts_for_c, panic_message, set_err, PgDatalakeBatchColumn, PgDatalakeRowBatch,
     ScanSession,
@@ -221,9 +221,25 @@ pub extern "C" fn pg_datalake_scan_helpers_capacity(files: u64, batches: u32, by
     Limits::capacity(files, batches as usize, bytes) as u32
 }
 
+/// Why this session must read without helpers, as a short static phrase, or
+/// NULL when helpers may read it. It takes no permit and sends no request.
+///
+/// # Safety
+/// A non-null session must be live during this call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_refusal(
+    session: *const ScanSession,
+) -> *const c_char {
+    let refusal = match session.as_ref() {
+        None => Some(c"no planned files"),
+        Some(_) if !HelperPlan::budget_allows_start() => Some(c"memory budget"),
+        Some(session) => session.read.helper_refusal(),
+    };
+    refusal.map_or(std::ptr::null(), CStr::as_ptr)
+}
+
 /// Begin on first demand. Returns a nonzero thread-local handle or zero on
 /// refusal or error. The original session remains owned by its caller.
-/// Production admissions remain disabled pending the host safety gates.
 ///
 /// # Safety
 /// A non-null session must be live during this call. Projection is null or
@@ -254,7 +270,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
         if probe.is_some_and(|f| f()) {
             return Err(describe(UnitError::Cancelled).into());
         }
-        if !HelperPlan::budget_allows_start() || !session.read.permits_helpers() {
+        if !HelperPlan::budget_allows_start() || session.read.helper_refusal().is_some() {
             return Err(REFUSED.into());
         }
         let names: Vec<String> = if projection.is_null() {
@@ -341,6 +357,48 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_next_batch(
         set_err(err_buf, err_len, &message);
         2
     })
+}
+
+/// Give the pool the join bounds its session holds now. Call between pulls
+/// when bounds were installed after begin. Files already open are unaffected.
+/// An unknown handle is ignored.
+///
+/// # Safety
+/// Call on the owning thread. A non-null session must be live, the one the
+/// handle began with and not mutably borrowed.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_narrow(id: u64, session: *const ScanSession) {
+    let Some(session) = session.as_ref() else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        registry(|scans| {
+            if let Some(scan) = scans.get(&id) {
+                scan.pool.narrow(session.join_hint.as_ref());
+            }
+            Ok(())
+        })
+    }));
+}
+
+/// After an error from this handle: 1 when a file could not be opened, 2 when
+/// an opened file could not be read, with its index in `file`. Returns 0 and
+/// leaves `file` alone when no single file is to blame. Ask before stop.
+///
+/// # Safety
+/// Call on the owning thread. A non-null `file` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_failed_file(id: u64, file: *mut u64) -> i32 {
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        registry(|scans| Ok(scans.get(&id).and_then(|scan| scan.pool.failed_file())))
+    }));
+    let Ok(Ok(Some(failed))) = failed else {
+        return 0;
+    };
+    if !file.is_null() {
+        *file = failed.file;
+    }
+    1 + i32::from(failed.opened)
 }
 
 /// Text for one non-null live cell of the current private helper batch.

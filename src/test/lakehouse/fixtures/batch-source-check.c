@@ -77,6 +77,12 @@ errcode(int code)
 }
 
 int
+errmsg_internal(const char *fmt,...)
+{
+	return 0;
+}
+
+int
 errmsg(const char *fmt,...)
 {
 	va_list		args;
@@ -172,6 +178,13 @@ pg_datalake_rows_row_groups_pruned(RowsHandle *rows)
 	return groups_hidden;
 }
 
+uint64_t
+pg_datalake_rows_row_groups_total(const RowsHandle *rows)
+{
+	assert(rows->open && rows->pulls == 0);
+	return groups_hidden + 1;
+}
+
 int
 lakehouse_next_nonempty_batch(RowsHandle *rows, PgDatalakeRowBatch *batch,
 							  char *err, size_t err_len)
@@ -232,15 +245,69 @@ lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter, bool row_group
 	return true;
 }
 
+/* --- a scripted provider: tasks in reverse, one batch each --- */
+
+static bool refusing;
+static int	passes;				/* passes that ask for another one */
+static int	remaining;
+
+static bool
+provider_start(LakehouseBatchSource *source)
+{
+	note("start ");
+	remaining = TASKS;
+	return !refusing;
+}
+
+static LakehouseBatchPull
+provider_next(LakehouseBatchSource *source)
+{
+	assert(!source->valid);
+	if (remaining == 0)
+	{
+		if (passes == 0)
+			return LAKEHOUSE_PULL_END;
+		passes--;
+		return LAKEHOUSE_PULL_AGAIN;
+	}
+	source->task = --remaining;
+	source->file = pg_datalake_scan_task_file(session, source->task);
+	source->batch = (PgDatalakeRowBatch)
+	{
+		.live_count = 1
+	};
+	return LAKEHOUSE_PULL_BATCH;
+}
+
+static const char *
+provider_text(LakehouseBatchSource *source, int column, uint32 row)
+{
+	return "provided";
+}
+
+static void
+provider_stop(LakehouseBatchSource *source)
+{
+	assert(source->pass == LAKEHOUSE_PASS_STOPPED && !source->valid);
+	note("stop ");
+}
+
+static const LakehouseBatchProvider provider = {
+	.start = provider_start, .next = provider_next,
+	.cell_text = provider_text, .stop = provider_stop
+};
+
 /* --- the checks --- */
 
 static LakehouseFileOpen file_open;
 
 static void
-observe(RowsHandle *rows)
+observe(uint64 files, uint64 groups, uint64 pruned)
 {
-	assert(rows->open && rows->pulls == 0);
-	note("seen%d ", (int) rows->task);
+	assert(files == 1 && pruned == groups_hidden && groups == pruned + 1);
+	for (int i = 0; i < TASKS; i++)
+		if (readers[i].open)
+			note("seen%d ", i);
 }
 
 static uint64
@@ -278,7 +345,8 @@ drain(LakehouseBatchSource *source)
 {
 	while (lakehouse_batch_source_next(source))
 	{
-		assert(source->valid && source->rows != NULL);
+		assert(source->valid);
+		assert((source->rows != NULL) == (source->pass != LAKEHOUSE_PASS_PROVIDED));
 		assert(strcmp(source->file, pg_datalake_scan_task_file(session, source->task)) == 0);
 		note("%d:%d ", (int) source->task, (int) source->batch.start_abs);
 	}
@@ -391,6 +459,61 @@ main(void)
 		abort();
 	}
 	assert(strcmp(message, "lakehouse: row read failed in task 0: unknown error") == 0);
+
+	/* A provider reads the pass, in its own order, and opens nothing here. */
+	source = start();
+	source.provider = &provider;
+	drain(&source);
+	expect("start 3:0 2:0 1:0 0:0 ");
+	calls[0] = '\0';
+	assert(!lakehouse_batch_source_next(&source));
+	lakehouse_batch_source_close(&source);
+	expect("");					/* the end is final, nothing is left to stop */
+	lakehouse_batch_source_rewind(&source);
+	assert(lakehouse_batch_source_next(&source) && source.task == 3);
+	assert(strcmp(lakehouse_batch_source_cell_text(&source, 0, 0), "provided") == 0);
+	lakehouse_batch_source_close(&source);
+	lakehouse_batch_source_close(&source);
+	expect("rewind start stop ");
+
+	/* It can ask for the pass again: an unpruned retry. */
+	source = start();
+	source.provider = &provider;
+	passes = 1;
+	drain(&source);
+	expect("start 3:0 2:0 1:0 0:0 start 3:0 2:0 1:0 0:0 ");
+
+	/* A refusal holds for the pass, and is asked again after a rewind. */
+	source = start();
+	source.provider = &provider;
+	refusing = true;
+	dropped = 0x7;
+	drain(&source);
+	assert(strcmp(calls, "start open3 seen3 3:0 close3 ") == 0);
+	refusing = false;
+	calls[0] = '\0';
+	lakehouse_batch_source_stop_provider(&source);
+	lakehouse_batch_source_rewind(&source);
+	assert(lakehouse_batch_source_next(&source));
+	expect("rewind start ");
+
+	/* Stopped in the middle, it must be rewound: no silent short answer. */
+	lakehouse_batch_source_stop_provider(&source);
+	assert(!source.valid);
+	if (sigsetjmp(raised, 1) == 0)
+	{
+		(void) lakehouse_batch_source_next(&source);
+		abort();
+	}
+	lakehouse_batch_source_rewind(&source);
+	assert(lakehouse_batch_source_next(&source) && source.task == 3);
+
+	/* A face that withdraws every task ends the pass. */
+	calls[0] = '\0';
+	source.tasks = 0;
+	assert(!lakehouse_batch_source_next(&source));
+	assert(!lakehouse_batch_source_next(&source));
+	expect("stop ");
 
 	puts("batch source passed");
 	return 0;

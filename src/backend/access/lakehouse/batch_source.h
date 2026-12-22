@@ -15,7 +15,41 @@
 #include "join_filter.h"
 #include "lakehouse.h"
 
-typedef struct LakehouseBatchSource
+typedef struct LakehouseBatchSource LakehouseBatchSource;
+
+/* What a provider's pull returned. */
+typedef enum LakehouseBatchPull
+{
+	LAKEHOUSE_PULL_BATCH,		/* task, file and batch are set */
+	LAKEHOUSE_PULL_END,			/* every task was read */
+	LAKEHOUSE_PULL_AGAIN		/* read the session again from its start */
+} LakehouseBatchPull;
+
+/*
+ * Another way to read a session's batches. The source asks at the first
+ * demand of each pass and reads the files itself when "start" declines. A
+ * provider returns the batches of the same tasks in any order, and raises
+ * its own errors. "stop" ends the pass, if one runs, and never throws.
+ */
+typedef struct LakehouseBatchProvider
+{
+	bool		(*start) (LakehouseBatchSource *source);
+	LakehouseBatchPull (*next) (LakehouseBatchSource *source);
+	const char *(*cell_text) (LakehouseBatchSource *source, int column, uint32 row);
+	void		(*stop) (LakehouseBatchSource *source);
+} LakehouseBatchProvider;
+
+/* Who reads the current pass. */
+typedef enum LakehouseBatchPass
+{
+	LAKEHOUSE_PASS_NEW,			/* not decided until the first demand */
+	LAKEHOUSE_PASS_OWN,			/* this process opens the files */
+	LAKEHOUSE_PASS_PROVIDED,
+	LAKEHOUSE_PASS_DONE,		/* the provider read every task */
+	LAKEHOUSE_PASS_STOPPED		/* needs a rewind before the next pull */
+} LakehouseBatchPass;
+
+struct LakehouseBatchSource
 {
 	/* Set by the face. The session and the strings stay the face's own. */
 	ScanSession *session;
@@ -29,7 +63,12 @@ typedef struct LakehouseBatchSource
 	 */
 	uint64		(*claim) (void *claim_state);
 	void	   *claim_state;
-	void		(*opened) (RowsHandle *rows);	/* optional observer */
+	/* Optional observer of opened files and their row groups. */
+	void		(*opened) (uint64 files, uint64 groups, uint64 pruned);
+
+	const LakehouseBatchProvider *provider; /* NULL: read in this process */
+	void	   *provider_state;
+	LakehouseBatchPass pass;
 
 	uint64		tasks;
 
@@ -39,15 +78,15 @@ typedef struct LakehouseBatchSource
 	const char *file;
 
 	/*
-	 * The current batch, while "valid". It borrows from "rows" and ends at
-	 * the next pull, rewind or close.
+	 * The current batch, while "valid". It borrows from "rows" or from the
+	 * provider and ends at the next pull, stop, rewind or close.
 	 */
 	PgDatalakeRowBatch batch;
 	bool		valid;
 
 	/* Row groups that statistics hid in the files opened so far. */
 	uint64		groups_pruned;
-} LakehouseBatchSource;
+};
 
 /* Read this session from its first task. No file may be open. */
 extern void lakehouse_batch_source_bind(LakehouseBatchSource *source, ScanSession *session);
@@ -59,10 +98,24 @@ extern bool lakehouse_batch_source_next(LakehouseBatchSource *source);
 extern const char *lakehouse_batch_source_cell_text(LakehouseBatchSource *source,
 													int column, uint32 row);
 
+/*
+ * Raise the error of a file that could not be opened or read. Providers use
+ * them too, so a failure is worded and classified alike whoever read it.
+ */
+pg_noreturn extern void lakehouse_batch_source_open_failed(const LakehouseBatchSource *source,
+														   uint64 task, const char *err);
+pg_noreturn extern void lakehouse_batch_source_read_failed(uint64 task, const char *err);
+
 /* Start the same session again from its first task. */
 extern void lakehouse_batch_source_rewind(LakehouseBatchSource *source);
 
-/* Close the open file, if any. Safe to repeat and during error cleanup. */
+/*
+ * End a provider's pass before something it reads changes. The source must
+ * be rewound before the next pull. A pass this process reads is untouched.
+ */
+extern void lakehouse_batch_source_stop_provider(LakehouseBatchSource *source);
+
+/* Close the open file or end the provider's pass, if any. Safe to repeat and during error cleanup. */
 extern void lakehouse_batch_source_close(LakehouseBatchSource *source);
 
 #endif							/* LAKEHOUSE_BATCH_SOURCE_H */

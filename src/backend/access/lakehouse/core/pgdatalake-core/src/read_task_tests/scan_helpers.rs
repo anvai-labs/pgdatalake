@@ -929,6 +929,51 @@ fn join_skip_polls_long_gaps_and_joins_without_an_open() {
     assert_eq!(fixture.requests(), before);
 }
 
+/// A hash join can take one probe row before it builds the side that bounds
+/// the rest, so the bound arrives between two pulls.
+#[test]
+fn a_bound_after_the_first_row_skips_the_files_not_opened_yet() {
+    use crate::scan_helpers::{Limits, ScanPool};
+    let (read, requests) = join_gap_fixture();
+    let equals = |value: i64| ScanPredicate::Eq {
+        field: "prefix".into(),
+        value: json!(value),
+    };
+    let plan = HelperPlan::new(
+        &read,
+        vec!["prefix".into()],
+        ReadTaskOptions {
+            join_predicate: Some(&equals(12)),
+            ..Default::default()
+        },
+        ReadCancellation::default(),
+    )
+    .unwrap();
+    let mut pool = ScanPool::start(
+        plan,
+        Limits {
+            workers: 3,
+            batches: 3,
+            bytes: BYTE_BUDGET,
+            caller_bytes: 0,
+            execution_bytes: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(pool.next().unwrap().unwrap().file, 1);
+    // Only file 5 can hold this value: its manifest entry has no bounds.
+    pool.narrow(Some(&equals(100)));
+    while let Some(batch) = pool.next().unwrap() {
+        assert_eq!(batch.file, 5);
+    }
+    let read = requests();
+    assert!(read.contains(&"keep5.parquet"), "{read:?}");
+    for skipped in ["keep4.parquet", "keep6.parquet", "keep8.parquet"] {
+        assert!(!read.contains(&skipped), "{read:?}");
+    }
+    assert_eq!(pool.pruning_stats().unwrap().files_skipped, 8);
+}
+
 #[test]
 fn join_skip_keeps_physical_ordinals_at_every_width() {
     use crate::scan_helpers::{Limits, ScanPool};

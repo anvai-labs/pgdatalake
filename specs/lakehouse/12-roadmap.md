@@ -105,10 +105,10 @@ at fixed statistics. [Runtime evidence and follow-up](modules/fixtures/sf10-gap/
 In parallel, the helper pool that lets one backend decode several files at
 once has landed with its C interface (#454 to #456), its PostgreSQL
 admission, cancellation and rescan (through #551), and unordered delivery
-from one shared queue (#556). No SQL scan starts a helper yet: only direct
-managed preparation in tests grants admission. The remaining order is
-managed scans, foreign scans, live counters, then reads through the
-instance cache. Budgeted scans keep refusing helpers until the plan, the
+from one shared queue (#556). An ordinary managed scan now uses it when
+`lakehouse.scan_helpers` asks, which it does not by default. The remaining
+order is foreign scans, live counters, then reads through the instance
+cache. Budgeted scans keep refusing helpers until the plan, the
 decoder, queued batches and retained results are all covered. [Status and rules](modules/06m-scan-helpers.md#status).
 Then compare serial execution, PostgreSQL workers and helpers on the
 same pins under equal CPU and memory limits. Use observed worker launches

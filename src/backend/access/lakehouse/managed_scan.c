@@ -898,6 +898,17 @@ managed_session_of(PlanState *node)
 	return lakehouse_scan_session(((LakehouseManagedScanState *) node)->scan);
 }
 
+/* A sibling's build starts over: helpers still read under its old bounds. */
+static bool
+managed_stop_bound_probe(PlanState *node)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	if (state->scan != NULL)
+		lakehouse_scan_stop_helpers(state->scan);
+	return true;
+}
+
 static LakehouseJoinFilterShared *
 managed_shared_of(PlanState *node)
 {
@@ -917,6 +928,7 @@ static const LakehouseJoinFilterFace managed_join_face = {
 	.range_projection_exact = managed_range_projection_exact,
 	.session_of = managed_session_of,
 	.shared_of = managed_shared_of,
+	.stop_bound_probe = managed_stop_bound_probe,
 };
 
 static Node *
@@ -1058,6 +1070,9 @@ lakehouse_managed_rescan_custom_scan(CustomScanState *node)
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 
+	/* Helpers read under the join bounds this resets. End them first. */
+	if (state->scan != NULL)
+		lakehouse_scan_stop_helpers(state->scan);
 	lakehouse_join_filter_rescan(&state->join);
 	if (state->scan != NULL)
 		table_rescan(state->scan, NULL);
@@ -1080,6 +1095,21 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 
 		if (plan)
 			ExplainPropertyText("Lakehouse Helper Plan", plan, es);
+	}
+	if (es->analyze && state->scan != NULL)
+	{
+		const LakehouseHelperSource *helpers = lakehouse_scan_helper_source(state->scan);
+
+		if (helpers->requested > 0)
+		{
+			ExplainPropertyInteger("Lakehouse Helpers Requested", NULL,
+								   helpers->requested, es);
+			ExplainPropertyInteger("Lakehouse Helpers Started", NULL,
+								   helpers->started, es);
+			if (helpers->declined != NULL)
+				ExplainPropertyText("Lakehouse Helpers Declined",
+									helpers->declined, es);
+		}
 	}
 	if (state->pred_json != NULL && state->pred_json[0] != '\0')
 		ExplainPropertyText(state->cut_candidate
@@ -1317,6 +1347,7 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
 													  state->pred_json,
 													  state->projection_attrs, state->cut_candidate);
 	lakehouse_scan_set_join_filter(state->scan, &state->join);
+	lakehouse_scan_offer_helpers(state->scan, state->helper_plan);
 
 	MemoryContextSwitchTo(oldcxt);
 

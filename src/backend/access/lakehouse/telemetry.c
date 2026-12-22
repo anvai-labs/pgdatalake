@@ -202,13 +202,13 @@ static ManagedGroupCoverage managed_lifetime;
 static unsigned int managed_capture_depth;
 
 void
-lakehouse_telemetry_managed_file_open(RowsHandle *rows)
+lakehouse_telemetry_managed_file_open(uint64 files, uint64 groups, uint64 pruned)
 {
 	if (managed_capture_depth == 0)
 		return;
-	managed_lifetime.file_opens++;
-	managed_lifetime.groups += pg_datalake_rows_row_groups_total(rows);
-	managed_lifetime.pruned += pg_datalake_rows_row_groups_pruned(rows);
+	managed_lifetime.file_opens += files;
+	managed_lifetime.groups += groups;
+	managed_lifetime.pruned += pruned;
 }
 
 /*

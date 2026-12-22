@@ -335,7 +335,7 @@ jobs:
           # warm one up). This couples every fixture in the job to
           # library load success; the publisher worker stays off so
           # publication fixtures keep controlling its lifecycle.
-          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off -c lakehouse.scan_helper_server_limit=2" -w start
           trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
           python3 src/test/lakehouse/fixtures/test_publication_inventory.py
           python3 src/test/lakehouse/fixtures/publication-claim-check.py --live --restart-fixture "$PGHOST/data"
@@ -471,6 +471,9 @@ jobs:
           # the leader's exported plan; one catalog load per scan
           python3 src/test/lakehouse/fixtures/fdw-parallel-check.py
           python3 src/test/lakehouse/fixtures/managed-parallel-check.py
+          # CPU helpers (module 06m): rows, requests, errors and declines
+          # equal those of the serial scan. The server above grants two permits
+          HELPER_SERVER_LIMIT=required python3 src/test/lakehouse/fixtures/scan-helper-parity-check.py
           # shared read planning: both faces sized and priced by one model
           python3 src/test/lakehouse/fixtures/read-planning-check.py
           # appendrel members (UNION ALL arms, inheritance children) read through
@@ -516,6 +519,7 @@ jobs:
           pg_ctl -D "$BUDGET_PGHOST/data" -l "$BUDGET_PGHOST/server.log" -o "-k $BUDGET_PGHOST -p 52594 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 scripts/perf/instance_cache_probe.py --budget
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
+          PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/scan-helper-parity-check.py
           pg_ctl -D "$BUDGET_PGHOST/data" -m fast -w stop
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py

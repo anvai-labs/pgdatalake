@@ -1,4 +1,4 @@
-/* Backend-local ownership of one scan's CPU helper permits (module 21a). */
+/* Backend-local ownership of one scan's CPU helper permits (module 06m). */
 #ifndef LAKEHOUSE_SCAN_HELPER_ADMISSION_H
 #define LAKEHOUSE_SCAN_HELPER_ADMISSION_H
 
@@ -50,6 +50,7 @@ typedef struct LakehouseHelperPass
 	uint64		handle;
 	ScanSession *session;
 	LakehouseJoinFilter *join;
+	uint64		files_skipped;	/* of this pass, already added to "join" */
 	uint64	   *files_opened;
 	uint64	   *groups_considered;
 	uint64	   *groups_pruned;
@@ -83,6 +84,12 @@ extern int	lakehouse_scan_helpers_start(LakehouseHelperGrant *grant,
 										 char *errbuf, size_t errlen);
 
 extern void lakehouse_scan_helper_guc_init(void);
+
+/* The helpers this session asks for per scan. Zero turns them off. */
+extern int	lakehouse_scan_helpers_requested(void);
+
+/* The most of them one scan can get here, whatever else runs. */
+extern int	lakehouse_scan_helpers_most(void);
 extern int	lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant,
 										   MemoryContext owner, uint64 capacity,
 										   LakehouseHelperPlan plan);

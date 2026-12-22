@@ -1,7 +1,6 @@
 /*
- * CPU helper admission (module 21a). Only the backend main thread enters
- * here. File opens and memory have separate budgets. The SQL readers do
- * not request helper permits yet.
+ * CPU helper admission (module 06m). Only the backend main thread enters
+ * here. File opens and memory have separate budgets.
  */
 #include "postgres.h"
 
@@ -29,7 +28,7 @@ lakehouse_scan_helper_guc_init(void)
 
 	DefineCustomIntVariable("lakehouse.scan_helpers",
 							"Requested CPU helpers per experimental lakehouse scan.",
-							"Reserved for the experiment. SQL scans do not yet start helpers.",
+							"Helpers decode a serial scan's files. A scan that cannot use them reads as usual.",
 							&requested, 0, 0, 1024, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.scan_helper_server_limit",
 							"Maximum simultaneous lakehouse CPU helpers across this instance.",
@@ -37,6 +36,18 @@ lakehouse_scan_helper_guc_init(void)
 							&server_limit, Min(cpus, PG_INT32_MAX / 2) * 2, 1, PG_INT32_MAX,
 							process_shared_preload_libraries_in_progress ? PGC_POSTMASTER : PGC_INTERNAL,
 							0, NULL, NULL, NULL);
+}
+
+int
+lakehouse_scan_helpers_requested(void)
+{
+	return requested;
+}
+
+int
+lakehouse_scan_helpers_most(void)
+{
+	return Min(Min(requested, server_limit), lakehouse_scan_participant_limit() - 1);
 }
 
 /*
@@ -332,7 +343,8 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 	if (!observed)
 		elog(ERROR, "missing final lakehouse scan helper counters");
 
-	skipped = helper_total(join ? &join->join_files_skipped : NULL, stats.files_skipped);
+	skipped = helper_total(join ? &join->join_files_skipped : NULL,
+						   stats.files_skipped - pass->files_skipped);
 	opened = helper_total(pass->files_opened, stats.files_opened);
 	considered = helper_total(pass->groups_considered, stats.row_groups_total);
 	pruned = helper_total(pass->groups_pruned, stats.row_groups_pruned);
