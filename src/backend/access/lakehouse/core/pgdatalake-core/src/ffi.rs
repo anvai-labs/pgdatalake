@@ -30,6 +30,8 @@ mod physical_row_tests;
 pub(crate) mod scan_helpers_tests;
 #[cfg(test)]
 mod stat_tests;
+#[cfg(test)]
+mod write_panic_tests;
 pub use managed_read::*;
 mod native_send;
 mod publication_material;
@@ -2013,6 +2015,27 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Run an export's body and turn a panic into its own error (RULES §4): the
+/// message goes to `err_buf` and the caller gets `refused`, the value the
+/// export already returns for a failure. For a body that changes the session,
+/// the export must also leave the session refusing further use of it.
+///
+/// # Safety
+/// `err_buf` must be NULL or writable for `err_len` bytes.
+unsafe fn guarded<T>(
+    what: &str,
+    refused: T,
+    err_buf: *mut c_char,
+    err_len: usize,
+    body: impl FnOnce() -> T,
+) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|panic| {
+        let text = format!("{what}: internal panic: {}", panic_message(&panic));
+        unsafe { set_err(err_buf, err_len, &text) };
+        refused
+    })
+}
+
 fn render_row(rows: &mut crate::parquet::ParquetRows) -> Result<(Vec<CString>, Vec<bool>), String> {
     let mut vals = Vec::with_capacity(rows.column_names().len());
     let mut nulls = Vec::with_capacity(rows.column_names().len());
@@ -2489,8 +2512,10 @@ pub struct WriteSession {
     /// The subtransaction id of the rows currently in the buffer (0 = none
     /// or untracked); a file never mixes ids.
     buffer_subid: u32,
-    /// A child can trigger a destructive flush of its parent's last group.
-    /// Keep that owner's liability until the owner itself rolls back.
+    /// Rows whose flush or discard failed, so the buffer can neither be
+    /// published nor trusted to be empty. A child can trigger a destructive
+    /// flush of its parent's last group. Keep the owner's liability until a
+    /// rollback that covers the owner discards the buffer.
     failed_flush_rows: Option<usize>,
     repair: Option<rewrite::Prepared>,
     file_seq: usize,
@@ -2562,156 +2587,166 @@ pub unsafe extern "C" fn pg_datalake_write_new(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut WriteSession {
-    use std::ffi::CStr;
-    let cstr = |p: *const c_char| -> String {
-        if p.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-        }
-    };
-    let fail = |msg: String, err_buf: *mut c_char, err_len: usize| -> *mut WriteSession {
-        unsafe { set_err(err_buf, err_len, &msg) };
-        std::ptr::null_mut()
-    };
-    let (endpoint, warehouse, token, ns, table) = (
-        cstr(endpoint),
-        cstr(warehouse),
-        cstr(token),
-        cstr(namespace),
-        cstr(table),
-    );
-    let (s3_endpoint_c, s3_access_key_c, s3_secret_key_c) =
-        (cstr(s3_endpoint), cstr(s3_access_key), cstr(s3_secret_key));
-    let schema_json = cstr(schema_json);
-    let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
-        match serde_json::from_str::<serde_json::Value>(&schema_json) {
-            Ok(v) => match v.as_array() {
-                Some(arr) => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for c in arr {
-                        let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
-                            return fail(
-                                "write path: schema entries need name+type".into(),
-                                err_buf,
-                                err_len,
-                            );
-                        };
-                        let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
-                            return fail(
-                                "write path: schema entries need name+type strings".into(),
-                                err_buf,
-                                err_len,
-                            );
-                        };
-                        // type names go through the same parser the metadata
-                        // reader uses (canonical text form)
-                        let ty: crate::catalog::metadata::IcebergType =
-                            match serde_json::from_str(&serde_json::json!(t).to_string()) {
-                                Ok(t) => t,
-                                Err(e) => {
+    guarded(
+        "lakehouse write open",
+        std::ptr::null_mut(),
+        err_buf,
+        err_len,
+        || {
+            use std::ffi::CStr;
+            let cstr = |p: *const c_char| -> String {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                }
+            };
+            let fail = |msg: String, err_buf: *mut c_char, err_len: usize| -> *mut WriteSession {
+                unsafe { set_err(err_buf, err_len, &msg) };
+                std::ptr::null_mut()
+            };
+            let (endpoint, warehouse, token, ns, table) = (
+                cstr(endpoint),
+                cstr(warehouse),
+                cstr(token),
+                cstr(namespace),
+                cstr(table),
+            );
+            let (s3_endpoint_c, s3_access_key_c, s3_secret_key_c) =
+                (cstr(s3_endpoint), cstr(s3_access_key), cstr(s3_secret_key));
+            let schema_json = cstr(schema_json);
+            let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
+                match serde_json::from_str::<serde_json::Value>(&schema_json) {
+                    Ok(v) => match v.as_array() {
+                        Some(arr) => {
+                            let mut out = Vec::with_capacity(arr.len());
+                            for c in arr {
+                                let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
                                     return fail(
-                                        format!("write path: bad type {t:?}: {e}"),
+                                        "write path: schema entries need name+type".into(),
                                         err_buf,
                                         err_len,
-                                    )
-                                }
-                            };
-                        out.push((name.to_string(), ty));
+                                    );
+                                };
+                                let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
+                                    return fail(
+                                        "write path: schema entries need name+type strings".into(),
+                                        err_buf,
+                                        err_len,
+                                    );
+                                };
+                                // type names go through the same parser the metadata
+                                // reader uses (canonical text form)
+                                let ty: crate::catalog::metadata::IcebergType =
+                                    match serde_json::from_str(&serde_json::json!(t).to_string()) {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            return fail(
+                                                format!("write path: bad type {t:?}: {e}"),
+                                                err_buf,
+                                                err_len,
+                                            )
+                                        }
+                                    };
+                                out.push((name.to_string(), ty));
+                            }
+                            out
+                        }
+                        None => {
+                            return fail(
+                                "write path: schema_json is not an array".into(),
+                                err_buf,
+                                err_len,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        return fail(
+                            format!("write path: bad schema_json: {e}"),
+                            err_buf,
+                            err_len,
+                        )
                     }
-                    out
-                }
-                None => {
-                    return fail(
-                        "write path: schema_json is not an array".into(),
-                        err_buf,
-                        err_len,
-                    );
-                }
-            },
-            Err(e) => {
-                return fail(
-                    format!("write path: bad schema_json: {e}"),
-                    err_buf,
-                    err_len,
-                )
-            }
-        };
+                };
 
-    let ns_levels: Vec<String> = ns
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .map(std::string::ToString::to_string)
-        .collect();
-    let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
+            let ns_levels: Vec<String> = ns
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(std::string::ToString::to_string)
+                .collect();
+            let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
 
-    let client = match crate::session::CatalogClient::new(
-        &endpoint,
-        &warehouse,
-        &token,
-        &crate::session::S3ClientOptions {
-            endpoint: (!cstr(s3_endpoint).is_empty()).then(|| s3_endpoint_c.clone()),
-            region: None,
-            access_key_id: (!s3_access_key_c.is_empty()).then(|| s3_access_key_c.clone()),
-            secret_access_key: (!s3_secret_key_c.is_empty()).then(|| s3_secret_key_c.clone()),
-            path_style: true,
+            let client = match crate::session::CatalogClient::new(
+                &endpoint,
+                &warehouse,
+                &token,
+                &crate::session::S3ClientOptions {
+                    endpoint: (!cstr(s3_endpoint).is_empty()).then(|| s3_endpoint_c.clone()),
+                    region: None,
+                    access_key_id: (!s3_access_key_c.is_empty()).then(|| s3_access_key_c.clone()),
+                    secret_access_key: (!s3_secret_key_c.is_empty())
+                        .then(|| s3_secret_key_c.clone()),
+                    path_style: true,
+                },
+            ) {
+                Ok(c) => c,
+                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
+            };
+            let state = match client.write_table_open(&ns_refs, &table, &cols) {
+                Ok(s) => s,
+                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
+            };
+            let columns: Vec<crate::writer::WriteColumn> = cols
+                .into_iter()
+                .map(|(name, ty)| crate::writer::WriteColumn {
+                    field_id: state.field_ids.get(&name).copied(),
+                    name,
+                    ty,
+                })
+                .collect();
+            let mut writer = match crate::writer::emission::Emission::new(columns.clone()) {
+                Ok(w) => w,
+                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
+            };
+            writer.required_ids.clone_from(&state.required_ids);
+            let io = match crate::storage::StorageIo::open(
+                &crate::storage::parse_location(&state.location).unwrap_or_else(|_| {
+                    crate::storage::parse_location("file:///nonexistent").unwrap()
+                }),
+                Some(&state.s3),
+            ) {
+                Ok(io) => io,
+                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
+            };
+            let key_prefix = match crate::storage::parse_location(&state.location) {
+                Ok(crate::storage::Location::S3 { key, .. }) => key.trim_matches('/').to_string(),
+                _ => String::new(),
+            };
+            let ws = Box::new(WriteSession {
+                client,
+                namespace: ns_levels,
+                table,
+                state,
+                columns,
+                writer,
+                io,
+                key_prefix,
+                flushed: Vec::new(),
+                flushed_subids: Vec::new(),
+                buffer_subid: 0,
+                failed_flush_rows: None,
+                repair: None,
+                file_seq: 0,
+                publishing: false,
+                last_snapshot_id: 0,
+                last_commit_failure: PgDatalakeCommitFailure::Other,
+                marker: None,
+                ledger_id: None,
+                foreign_segments: Vec::new(),
+            });
+            Box::into_raw(ws)
         },
-    ) {
-        Ok(c) => c,
-        Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
-    };
-    let state = match client.write_table_open(&ns_refs, &table, &cols) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
-    };
-    let columns: Vec<crate::writer::WriteColumn> = cols
-        .into_iter()
-        .map(|(name, ty)| crate::writer::WriteColumn {
-            field_id: state.field_ids.get(&name).copied(),
-            name,
-            ty,
-        })
-        .collect();
-    let mut writer = match crate::writer::emission::Emission::new(columns.clone()) {
-        Ok(w) => w,
-        Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
-    };
-    writer.required_ids.clone_from(&state.required_ids);
-    let io = match crate::storage::StorageIo::open(
-        &crate::storage::parse_location(&state.location)
-            .unwrap_or_else(|_| crate::storage::parse_location("file:///nonexistent").unwrap()),
-        Some(&state.s3),
-    ) {
-        Ok(io) => io,
-        Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
-    };
-    let key_prefix = match crate::storage::parse_location(&state.location) {
-        Ok(crate::storage::Location::S3 { key, .. }) => key.trim_matches('/').to_string(),
-        _ => String::new(),
-    };
-    let ws = Box::new(WriteSession {
-        client,
-        namespace: ns_levels,
-        table,
-        state,
-        columns,
-        writer,
-        io,
-        key_prefix,
-        flushed: Vec::new(),
-        flushed_subids: Vec::new(),
-        buffer_subid: 0,
-        failed_flush_rows: None,
-        repair: None,
-        file_seq: 0,
-        publishing: false,
-        last_snapshot_id: 0,
-        last_commit_failure: PgDatalakeCommitFailure::Other,
-        marker: None,
-        ledger_id: None,
-        foreign_segments: Vec::new(),
-    });
-    Box::into_raw(ws)
+    )
 }
 
 /// Parse a row's JSON into the session's cells (`Ok(None)` for the empty
@@ -2772,9 +2807,7 @@ unsafe fn push_cells(
     err_len: usize,
 ) -> bool {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if ws.failed_flush_rows.is_some() {
-            return Err("earlier file flush failed, roll back its owner".into());
-        }
+        refuse_unsettled(ws)?;
         if id != ws.buffer_subid {
             flush_writer_buffer(ws)?;
             ws.buffer_subid = id;
@@ -2855,11 +2888,21 @@ pub unsafe extern "C" fn pg_datalake_write_discard_from(
     ws.flushed = kept;
     ws.flushed_subids = kept_ids;
     if ws.buffer_subid != 0 && ws.buffer_subid >= from_subid {
-        discarded += ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows()) as i64;
-        if let Err(e) = ws.writer.discard() {
-            unsafe { set_err(err_buf, err_len, &format!("write discard: {e}")) };
+        let rows = ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows());
+        // The buffer still holds the aborted rows if this fails, and the
+        // caller, an abort callback, can only warn. Refuse every flush, and
+        // so every commit, until a discard of their owner succeeds.
+        ws.failed_flush_rows = Some(rows);
+        let dropped = guarded("write discard", false, err_buf, err_len, || {
+            ws.writer
+                .discard()
+                .map_err(|e| set_err(err_buf, err_len, &format!("write discard: {e}")))
+                .is_ok()
+        });
+        if !dropped {
             return -1;
         }
+        discarded += rows as i64;
         ws.failed_flush_rows = None;
         ws.buffer_subid = 0;
     }
@@ -3247,29 +3290,37 @@ pub unsafe extern "C" fn pg_datalake_write_certified_target(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> i32 {
-    let ws_opt = unsafe { ws.as_ref() };
-    let Some(ws) = ws_opt else {
-        unsafe { set_err(err_buf, err_len, "write certified target: NULL session") };
-        return -1;
-    };
-    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
-    match ws
-        .client
-        .certified_transport_target(&ws.state, &ns_refs, &ws.table)
-    {
-        Ok(true) => 1,
-        Ok(false) => 0,
-        Err(e) => {
-            unsafe {
-                set_err(
-                    err_buf,
-                    err_len,
-                    &format!("lakehouse certified target check: {e}"),
-                );
+    guarded(
+        "lakehouse certified target check",
+        -1,
+        err_buf,
+        err_len,
+        || {
+            let ws_opt = unsafe { ws.as_ref() };
+            let Some(ws) = ws_opt else {
+                unsafe { set_err(err_buf, err_len, "write certified target: NULL session") };
+                return -1;
+            };
+            let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+            match ws
+                .client
+                .certified_transport_target(&ws.state, &ns_refs, &ws.table)
+            {
+                Ok(true) => 1,
+                Ok(false) => 0,
+                Err(e) => {
+                    unsafe {
+                        set_err(
+                            err_buf,
+                            err_len,
+                            &format!("lakehouse certified target check: {e}"),
+                        );
+                    }
+                    -1
+                }
             }
-            -1
-        }
-    }
+        },
+    )
 }
 
 /// Spec 15 §4.3.1 rule 2: arm the session with the operation marker its next
@@ -3402,44 +3453,52 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut c_char {
-    let ws_opt = unsafe { ws.as_ref() };
-    let Some(ws) = ws_opt else {
-        unsafe { set_err(err_buf, err_len, "write find published: NULL session") };
-        return std::ptr::null_mut();
-    };
-    let ids: Vec<i64> = unsafe { read_c_str(segment_ids_csv) }
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|part| part.trim().parse::<i64>().ok())
-        .collect();
-    let empty = || match std::ffi::CString::new("[]") {
-        Ok(c) => c.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    };
-    if ids.is_empty() {
-        return empty();
-    }
-    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
-    let Some(ledger_id) = ws.ledger_id.as_deref() else {
-        unsafe { set_err(err_buf, err_len, "write find published: no ledger id armed") };
-        return std::ptr::null_mut();
-    };
-    match ws
-        .client
-        .ledger_carriers(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
-    {
-        Ok(found) => {
-            let text = serde_json::to_string(&found).unwrap_or_else(|_| "[]".into());
-            match std::ffi::CString::new(text) {
+    guarded(
+        "lakehouse find published",
+        std::ptr::null_mut(),
+        err_buf,
+        err_len,
+        || {
+            let ws_opt = unsafe { ws.as_ref() };
+            let Some(ws) = ws_opt else {
+                unsafe { set_err(err_buf, err_len, "write find published: NULL session") };
+                return std::ptr::null_mut();
+            };
+            let ids: Vec<i64> = unsafe { read_c_str(segment_ids_csv) }
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|part| part.trim().parse::<i64>().ok())
+                .collect();
+            let empty = || match std::ffi::CString::new("[]") {
                 Ok(c) => c.into_raw(),
                 Err(_) => std::ptr::null_mut(),
+            };
+            if ids.is_empty() {
+                return empty();
             }
-        }
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("lakehouse find published: {e}")) };
-            std::ptr::null_mut()
-        }
-    }
+            let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+            let Some(ledger_id) = ws.ledger_id.as_deref() else {
+                unsafe { set_err(err_buf, err_len, "write find published: no ledger id armed") };
+                return std::ptr::null_mut();
+            };
+            match ws
+                .client
+                .ledger_carriers(&ws.state, &ns_refs, &ws.table, &ids, ledger_id)
+            {
+                Ok(found) => {
+                    let text = serde_json::to_string(&found).unwrap_or_else(|_| "[]".into());
+                    match std::ffi::CString::new(text) {
+                        Ok(c) => c.into_raw(),
+                        Err(_) => std::ptr::null_mut(),
+                    }
+                }
+                Err(e) => {
+                    unsafe { set_err(err_buf, err_len, &format!("lakehouse find published: {e}")) };
+                    std::ptr::null_mut()
+                }
+            }
+        },
+    )
 }
 
 /// Module 03, "the published base": the newest of `snapshot_ids_csv` by
@@ -3456,31 +3515,33 @@ pub unsafe extern "C" fn pg_datalake_write_newest_snapshot(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> i64 {
-    let ws_opt = unsafe { ws.as_ref() };
-    let Some(ws) = ws_opt else {
-        unsafe { set_err(err_buf, err_len, "write newest snapshot: NULL session") };
-        return -1;
-    };
-    let ids: Vec<i64> = unsafe { read_c_str(snapshot_ids_csv) }
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|part| part.trim().parse::<i64>().ok())
-        .filter(|id| *id > 0)
-        .collect();
-    if ids.is_empty() {
-        return 0;
-    }
-    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
-    match ws
-        .client
-        .newest_snapshot(&ws.state, &ns_refs, &ws.table, &ids)
-    {
-        Ok(newest) => newest,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("lakehouse newest snapshot: {e}")) };
-            -1
+    guarded("lakehouse newest snapshot", -1, err_buf, err_len, || {
+        let ws_opt = unsafe { ws.as_ref() };
+        let Some(ws) = ws_opt else {
+            unsafe { set_err(err_buf, err_len, "write newest snapshot: NULL session") };
+            return -1;
+        };
+        let ids: Vec<i64> = unsafe { read_c_str(snapshot_ids_csv) }
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .collect();
+        if ids.is_empty() {
+            return 0;
         }
-    }
+        let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+        match ws
+            .client
+            .newest_snapshot(&ws.state, &ns_refs, &ws.table, &ids)
+        {
+            Ok(newest) => newest,
+            Err(e) => {
+                unsafe { set_err(err_buf, err_len, &format!("lakehouse newest snapshot: {e}")) };
+                -1
+            }
+        }
+    })
 }
 
 /// Spec 15 §4.3.1 rule 4: after the commit, exactly one snapshot in `main`'s
@@ -3495,26 +3556,28 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> i64 {
-    let ws_opt = unsafe { ws.as_ref() };
-    let Some(ws) = ws_opt else {
-        unsafe { set_err(err_buf, err_len, "write verify marker: NULL session") };
-        return 0;
-    };
-    let Some(marker) = ws.marker.as_ref() else {
-        unsafe { set_err(err_buf, err_len, "write verify marker: no marker armed") };
-        return 0;
-    };
-    let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
-    match ws
-        .client
-        .verify_marker(&ws.state, &ns_refs, &ws.table, marker)
-    {
-        Ok(id) => id,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &format!("lakehouse verify marker: {e}")) };
-            0
+    guarded("lakehouse verify marker", 0, err_buf, err_len, || {
+        let ws_opt = unsafe { ws.as_ref() };
+        let Some(ws) = ws_opt else {
+            unsafe { set_err(err_buf, err_len, "write verify marker: NULL session") };
+            return 0;
+        };
+        let Some(marker) = ws.marker.as_ref() else {
+            unsafe { set_err(err_buf, err_len, "write verify marker: no marker armed") };
+            return 0;
+        };
+        let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+        match ws
+            .client
+            .verify_marker(&ws.state, &ns_refs, &ws.table, marker)
+        {
+            Ok(id) => id,
+            Err(e) => {
+                unsafe { set_err(err_buf, err_len, &format!("lakehouse verify marker: {e}")) };
+                0
+            }
         }
-    }
+    })
 }
 
 /// Per-backend limit for private Parquet spill. Zero closes the descriptor.
@@ -4504,10 +4567,20 @@ pub unsafe extern "C" fn pg_datalake_write_set_target_file_size(
     true
 }
 
-fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
+/// Refuse to add to or publish a buffer whose last flush or discard failed.
+fn refuse_unsettled(ws: &WriteSession) -> Result<(), String> {
     if ws.failed_flush_rows.is_some() {
-        return Err("earlier file flush failed, roll back its owner".into());
+        return Err(
+            "earlier file flush or discard failed, roll back a savepoint \
+             that encloses its rows or the transaction"
+                .into(),
+        );
     }
+    Ok(())
+}
+
+fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
+    refuse_unsettled(ws)?;
     let rows = ws.writer.num_rows();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(file) = ws.writer.finish()? {
@@ -4901,110 +4974,119 @@ pub unsafe extern "C" fn pg_datalake_create_table(
     err_len: usize,
     err_kind: *mut i32,
 ) -> *mut c_char {
-    let cstr = |p: *const c_char| -> String {
-        if p.is_null() {
-            String::new()
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(p) }
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    // error KIND (13-review #6): the caller must never classify failures
-    // by searching the message for "409" — 0 = other, 1 = conflict.
-    let set_kind = |k: i32| {
-        if !err_kind.is_null() {
-            unsafe { *err_kind = k };
-        }
-    };
-    set_kind(0);
-    let fail = |msg: String, err_buf: *mut c_char, err_len: usize| -> *mut c_char {
-        unsafe { set_err(err_buf, err_len, &msg) };
-        std::ptr::null_mut()
-    };
-    let (endpoint, warehouse, token, ns, table) = (
-        cstr(endpoint),
-        cstr(warehouse),
-        cstr(token),
-        cstr(namespace),
-        cstr(table),
-    );
-    let (s3_e, s3_ak, s3_sk) = (cstr(s3_endpoint), cstr(s3_access_key), cstr(s3_secret_key));
-    let schema_json = cstr(schema_json);
-    let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
-        match serde_json::from_str::<serde_json::Value>(&schema_json) {
-            Ok(serde_json::Value::Array(arr)) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for c in arr {
-                    let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
-                        return fail(
-                            "write path: schema entries need name+type".into(),
-                            err_buf,
-                            err_len,
-                        );
-                    };
-                    let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
-                        return fail(
-                            "write path: schema entries need name+type strings".into(),
-                            err_buf,
-                            err_len,
-                        );
-                    };
-                    let ty: crate::catalog::metadata::IcebergType =
-                        match serde_json::from_str(&serde_json::json!(t).to_string()) {
-                            Ok(t) => t,
-                            Err(e) => {
+    guarded(
+        "lakehouse create",
+        std::ptr::null_mut(),
+        err_buf,
+        err_len,
+        || {
+            let cstr = |p: *const c_char| -> String {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(p) }
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            // error KIND (13-review #6): the caller must never classify failures
+            // by searching the message for "409" — 0 = other, 1 = conflict.
+            let set_kind = |k: i32| {
+                if !err_kind.is_null() {
+                    unsafe { *err_kind = k };
+                }
+            };
+            set_kind(0);
+            let fail = |msg: String, err_buf: *mut c_char, err_len: usize| -> *mut c_char {
+                unsafe { set_err(err_buf, err_len, &msg) };
+                std::ptr::null_mut()
+            };
+            let (endpoint, warehouse, token, ns, table) = (
+                cstr(endpoint),
+                cstr(warehouse),
+                cstr(token),
+                cstr(namespace),
+                cstr(table),
+            );
+            let (s3_e, s3_ak, s3_sk) =
+                (cstr(s3_endpoint), cstr(s3_access_key), cstr(s3_secret_key));
+            let schema_json = cstr(schema_json);
+            let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
+                match serde_json::from_str::<serde_json::Value>(&schema_json) {
+                    Ok(serde_json::Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for c in arr {
+                            let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
                                 return fail(
-                                    format!("write path: bad type {t:?}: {e}"),
+                                    "write path: schema entries need name+type".into(),
                                     err_buf,
                                     err_len,
-                                )
-                            }
-                        };
-                    out.push((name.to_string(), ty));
+                                );
+                            };
+                            let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
+                                return fail(
+                                    "write path: schema entries need name+type strings".into(),
+                                    err_buf,
+                                    err_len,
+                                );
+                            };
+                            let ty: crate::catalog::metadata::IcebergType =
+                                match serde_json::from_str(&serde_json::json!(t).to_string()) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        return fail(
+                                            format!("write path: bad type {t:?}: {e}"),
+                                            err_buf,
+                                            err_len,
+                                        )
+                                    }
+                                };
+                            out.push((name.to_string(), ty));
+                        }
+                        out
+                    }
+                    _ => {
+                        return fail(
+                            "write path: schema_json is not an array".into(),
+                            err_buf,
+                            err_len,
+                        );
+                    }
+                };
+            let ns_levels: Vec<String> = ns
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(std::string::ToString::to_string)
+                .collect();
+            let client = match crate::session::CatalogClient::new(
+                &endpoint,
+                &warehouse,
+                &token,
+                &crate::session::S3ClientOptions {
+                    endpoint: (!s3_e.is_empty()).then(|| s3_e.clone()),
+                    region: None,
+                    access_key_id: (!s3_ak.is_empty()).then(|| s3_ak.clone()),
+                    secret_access_key: (!s3_sk.is_empty()).then(|| s3_sk.clone()),
+                    path_style: true,
+                },
+            ) {
+                Ok(c) => c,
+                Err(e) => return fail(format!("lakehouse create: {e}"), err_buf, err_len),
+            };
+            let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
+            match client.create_table(&ns_refs, &table, &cols) {
+                Ok(loc) => match std::ffi::CString::new(loc) {
+                    Ok(c) => c.into_raw(),
+                    Err(_) => std::ptr::null_mut(),
+                },
+                Err(crate::storage::StorageError::Conflict(m)) => {
+                    set_kind(1);
+                    fail(format!("lakehouse create conflict: {m}"), err_buf, err_len)
                 }
-                out
+                Err(e) => fail(format!("lakehouse create: {e}"), err_buf, err_len),
             }
-            _ => {
-                return fail(
-                    "write path: schema_json is not an array".into(),
-                    err_buf,
-                    err_len,
-                );
-            }
-        };
-    let ns_levels: Vec<String> = ns
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .map(std::string::ToString::to_string)
-        .collect();
-    let client = match crate::session::CatalogClient::new(
-        &endpoint,
-        &warehouse,
-        &token,
-        &crate::session::S3ClientOptions {
-            endpoint: (!s3_e.is_empty()).then(|| s3_e.clone()),
-            region: None,
-            access_key_id: (!s3_ak.is_empty()).then(|| s3_ak.clone()),
-            secret_access_key: (!s3_sk.is_empty()).then(|| s3_sk.clone()),
-            path_style: true,
         },
-    ) {
-        Ok(c) => c,
-        Err(e) => return fail(format!("lakehouse create: {e}"), err_buf, err_len),
-    };
-    let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
-    match client.create_table(&ns_refs, &table, &cols) {
-        Ok(loc) => match std::ffi::CString::new(loc) {
-            Ok(c) => c.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        },
-        Err(crate::storage::StorageError::Conflict(m)) => {
-            set_kind(1);
-            fail(format!("lakehouse create conflict: {m}"), err_buf, err_len)
-        }
-        Err(e) => fail(format!("lakehouse create: {e}"), err_buf, err_len),
-    }
+    )
 }
 
 fn iceberg_type_to_pg_sql(ty: &crate::catalog::metadata::IcebergType) -> Result<String, String> {
@@ -6111,7 +6193,7 @@ mod tests {
     /// A write session over a `file://` store behind a mock catalog that
     /// answers the open (config, loadTable) and nothing else: the session
     /// tests below push, roll and discard without committing.
-    fn open_session_for_session_tests(
+    pub(super) fn open_session_for_session_tests(
         dir: &std::path::Path,
         fields_json: &str,
         schema_json: &str,

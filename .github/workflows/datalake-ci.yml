@@ -306,6 +306,14 @@ jobs:
           python3 "$fixture/scan-helper-admission.py" --bindir "$pg_bin" --module "$RUNNER_TEMP/probe_helpers.so"
           python3 "$fixture/scan-helper-backend.py" --bindir "$pg_bin" --build "build/$lake"
 
+      - name: Direct append retries a failed discard
+        run: |
+          pg_bin="$PWD/build/tmp_install/usr/local/pgsql/bin"
+          export LD_LIBRARY_PATH="$("$pg_bin/pg_config" --libdir)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export PSQL="$pg_bin/psql"
+          python3 src/test/lakehouse/fixtures/fdw-discard-retry-check.py \
+            --bindir "$pg_bin" --build build/src/backend/access/lakehouse
+
       - name: Publication claims, COW and lost catalog replies with Trino
         run: |
           docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake \

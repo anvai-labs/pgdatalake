@@ -28,6 +28,8 @@ impl Emission {
     }
 
     pub(crate) fn discard(&mut self) -> Result<(), StorageError> {
+        #[cfg(test)]
+        crate::test_fault::check("discard buffer")?;
         self.batch = BatchWriter::new(self.batch.columns.clone())?;
         self.raw = 0;
         self.encoder = None;

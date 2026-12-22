@@ -150,6 +150,7 @@ and §7. External tables have no read-your-writes, streamed or not.
 | B7 | Owner boundaries | With each surviving run inside both the encoded target and the column-chunk cap, this fixture yields one file per run. Larger runs may produce multiple files. |
 | B8 | mutation checks | Removing discard or per-id cuts breaks B3–B5. Tagging finalized rows breaks B6. Restoring JSON sizing breaks B9. |
 | B9 | identical encoded rollover | 100000 compressible one-kilobyte rows at 32 MiB produce one file of identical length on both sides of the admission switch. |
+| B17 | a discard that fails after a failed switch | the rollback retries it for every owner: the surviving rows commit once, also when the first retry fails and an enclosing rollback follows. [fdw-discard-retry-check.py](../../../src/test/lakehouse/fixtures/fdw-discard-retry-check.py) injects the failure in a relinked copy of the module. |
 
 The fixture is [fdw-direct-write-check.py](../../../src/test/lakehouse/fixtures/fdw-direct-write-check.py)'s
 commit-capturing origin with pyarrow as the independent row oracle; B3 and
@@ -183,9 +184,15 @@ names the GUC.
 2. The admission limit ranges from 0 to 1 GiB. Both packages also
    register file, group and codec settings. Run B9 on both.
 3. **A discard failure is reported, not raised.** The subtransaction-abort
-   callback may not raise an ERROR; the only failure the discard knows (a
-   buffer that cannot be re-created) is logged as a WARNING and left to
-   the commit.
+   callback may not raise an ERROR; a failure (a buffer that cannot be
+   re-created, or a panic below the discard) is logged as a WARNING and
+   left to the commit. The buffer can still hold the aborted rows, so from
+   then on the session refuses every push and flush, and the commit fails.
+   A later discard of the same owner that succeeds clears the refusal.
+   A failed switch (item 5) returns the entry to staged mode, so the abort
+   callback retries the discard for staged entries as well.
+   *(2026-12-22: before this the refusal was missing, and the commit could
+   have published the aborted rows.)*
 4. **A streamed entry's commit count is the writer's pending rows**, and
    the `PRE_PREPARE` refusal consults the same count; a staged entry keeps
    its `nrows`.

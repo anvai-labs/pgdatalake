@@ -66,5 +66,7 @@ pub mod snapshot_write;
 pub mod stat_bounds;
 pub(crate) mod stats_head;
 pub mod storage;
+#[cfg(all(test, feature = "host-integration"))]
+mod test_fault;
 #[cfg(feature = "host-integration")]
 pub mod writer;
