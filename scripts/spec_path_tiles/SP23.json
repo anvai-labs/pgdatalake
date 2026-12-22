@@ -505,6 +505,42 @@
       ],
       "known": [],
       "desired": "line 2: a link reference definition whose label holds a bracket, a backslash or a backtick, which GitHub and this check may not read as a definition alike; write plain text in the label"
+    },
+    "hyphens_quote": {
+      "reason": "cmark-gfm resolves the reference where markdown-it sees a table",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> [r]: gone.md#x|\n> ---\n\n[y][r]",
+          "control": "> [r]: #ok|\n> |---|\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header"
+    },
+    "hyphens_list": {
+      "reason": "Both cmark-gfm and markdown-it resolve a reference before a bare list marker",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- [r]: gone.md#x|\n  -\n\n[y][r]",
+          "control": "- [r]: #ok|\n  |---|\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header"
+    },
+    "ordered_after_table": {
+      "reason": "cmark-gfm sees a table followed by a list where markdown-it continues the paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "Title\n|---|\n2. [r]: gone.md\\\n\n[y][r]",
+          "control": "Title\n|---|\n\n2. [r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: an ordered list definition may continue the paragraph; leave a blank line before the list"
     }
   }
 }

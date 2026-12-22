@@ -482,6 +482,9 @@ way, so that it never passes text GitHub shows differently:
   other than tabs from definitions. A lone caret names a target.
   Spaces and tabs alone name none. The check keeps the existing paragraph
   boundaries for these two labels and corrects the targets separately.
+  Leave a blank line between a blank label and a possible definition.
+  If an ordered item numbered other than 1 starts with a definition
+  and may continue a paragraph, leave a blank line before the list.
   If the line contains a backtick or superseded note marker, use a plain
   label or put the example in a code fence. After a caret-only label,
   leave a blank line before a second definition unless it is plain text
@@ -492,7 +495,7 @@ way, so that it never passes text GitHub shows differently:
   escaped pipe in a possible header, even without a valid label. In a data
   row, use an entity for a literal pipe after multiple backslashes. A
   definition-shaped line before a delimiter row is refused if unusual
-  whitespace, a list marker or mismatched rows make the boundary
+  whitespace, a list marker, hyphens alone or mismatched rows make the boundary
   ambiguous. This includes blank labels and a one-column table with
   pipes only in the delimiter row or alignment colons and no pipes.
   Leave a blank line after the definition or reword the header.

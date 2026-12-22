@@ -566,7 +566,10 @@ def reference_header(blocks, position, state, after_code, body):
     # A blank label cannot define a link. It can still be a header.
     if not body.startswith("[") or "]:" not in body:
         return False
-    if (markdown_blocks.list_item(delimiter) or re.search(r"[^\S \t]", line.text)
+    # A bare marker, underline or thematic break can take precedence
+    # over a one-column table even when the cell counts agree.
+    if (not delimiter.strip("- \t") or markdown_blocks.list_item(delimiter)
+            or re.search(r"[^\S \t]", line.text)
             or not table_ends(blocks, position + 1, place(line.text, state, after_code), [line])):
         raise CannotRun(cannot_read("possible reference and table header disagree; "
                                     "leave a blank line after the definition or reword the header")
@@ -770,6 +773,19 @@ def paragraphs(blocks, extra):
                 # cmark-gfm and markdown-it disagree on whether DEL ends a bare target.
                 raise CannotRun(cannot_read("a control character in a possible reference definition; "
                                             "remove the control character").format(number=line.number))
+            if (paragraph and markdown_blocks.list_item(lead)
+                    and not markdown_blocks.interrupting_item(lead)):
+                # GFM can end a one-column table where the paragraph
+                # reader still sees prose and ignores this list marker.
+                raise CannotRun(cannot_read(
+                    "an ordered list definition may continue the paragraph; "
+                    "leave a blank line before the list").format(number=line.number))
+            if adjacent and BLANK_LABEL.match(definition_body(blocks[position - 1].text)):
+                # The old block grammar splits after a blank label, but
+                # prose may continue and make the next definition literal.
+                raise CannotRun(cannot_read(
+                    "a possible definition immediately after a blank label; "
+                    "leave a blank line before the definition").format(number=line.number))
             if adjacent:
                 prefix = LEAD.match(blocks[position - 1].text).group()
                 if prefix and prefix != LEAD.match(text).group():

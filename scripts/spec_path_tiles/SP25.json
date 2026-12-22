@@ -168,6 +168,42 @@
         true,
         false
       ]
+    },
+    "blank_caret": {
+      "reason": "Both cmark-gfm and markdown-it show prose after a blank label. Require a separator before a possible definition.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #ok\n [^]: gone.md\n[y][^]",
+          "control": "[ ]: #ok\n\n [^]: #ok\n[y][^]"
+        }
+      ],
+      "known": [
+        [
+          2,
+          "link",
+          "gone.md"
+        ]
+      ],
+      "desired": "line 2: a possible definition immediately after a blank label; leave a blank line before the definition"
+    },
+    "blank_backslash": {
+      "reason": "Both cmark-gfm and markdown-it show prose after a blank label. Require a separator before a possible definition.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #ok\n [r]: gone.md\\\n[y][r]",
+          "control": "[ ]: #ok\n\n [r]: #ok\\\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          2,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": "line 2: a possible definition immediately after a blank label; leave a blank line before the definition"
     }
   }
 }
