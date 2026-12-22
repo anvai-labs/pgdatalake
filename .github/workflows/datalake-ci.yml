@@ -304,6 +304,7 @@ jobs:
             "$fixture/scan-helper-admission.c" "$lake/scan_helper_admission.c" "$lake/read_planning.c" "$lake/reader_admission.c" \
             "$lake/join_filter.c" -o "$RUNNER_TEMP/probe_helpers.so"
           python3 "$fixture/scan-helper-admission.py" --bindir "$pg_bin" --module "$RUNNER_TEMP/probe_helpers.so"
+          python3 "$fixture/scan-helper-backend.py" --bindir "$pg_bin" --build "build/$lake"
 
       - name: Publication claims, COW and lost catalog replies with Trino
         run: |

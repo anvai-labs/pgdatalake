@@ -154,7 +154,7 @@ impl PreparedReadPlan {
             absent,
             dropped,
             format_version: _,
-            #[cfg(all(test, feature = "host-integration"))]
+            #[cfg(all(any(test, pgdatalake_backend_fixture), feature = "host-integration"))]
                 recorded: _,
         } = bound;
         let fields = scoped_fields(&schema, &dropped);

@@ -1691,6 +1691,40 @@ permit count. The [managed SQL fixture](../../../src/test/lakehouse/fixtures/man
 exercises mixed plans, staged rows with zero workers, recursive generic plans,
 LIMIT 0 and suspended portals with helpers requested.
 
+### Linux backend lifecycle probe (S4q)
+
+Run the [backend fixture](../../../src/test/lakehouse/fixtures/scan-helper-backend.py)
+on the assertion-enabled fork. It starts a private, socket-only server
+for each of two builds of the same [test module](../../../src/test/lakehouse/fixtures/scan-helper-backend.c).
+The normal Meson library must refuse the fixture cut before opening any
+data file. A separate Cargo target enables the existing test admission
+for a non-replayed, certified managed cut using
+`pgdatalake_backend_fixture` and debug assertions. Keep this artifact
+out of the installed modules. The switch is separate from Cargo features
+and cannot be selected by `--all-features`.
+
+The fixture fixes the CPU count, serves six local Parquet objects over
+loopback and observes the real exit drain before it returns to the host.
+The scan uses the actual reader, pool, open permits, reset callbacks and
+interrupt probe. Require the following observations.
+
+* Count the Linux tasks and inspect signal masks with two paused portals.
+  Check that the leader retains its mask, workers block PostgreSQL signals,
+  closing one cursor leaves the other's workers and rollback joins the rest.
+* Cancel a blocked data read before releasing the reply. Corrupt a file
+  and compare the errors on two pulls. Require single-threaded recovery,
+  exact row counts on retry and successful `COPY TO PROGRAM` both after
+  teardown and wrapping a scan.
+* Hold three of five server permits until the owning backend exits.
+  After Rust drains and before returning permits, observe only that
+  backend's main thread and at most two permits for its peer. The peer
+  can take three again after exit.
+
+This qualifies the numeric loopback fixture only. Hostname resolution,
+forks with suspended scans, ongoing authorization, memory admission and
+SQL result parity need their own evidence. Managed and foreign scans
+still start no CPU helpers.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
