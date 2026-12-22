@@ -6,11 +6,14 @@
 #      lag from then on (a background worker ignores SIGHUP unless it installs
 #      a handler; before the fix the tables below stayed unpublished for the
 #      whole long lag);
-#   2. takes tables oldest unpublished segment first: the table staged first
-#      gets the earlier catalog snapshot, although its relation is the newer
-#      one (a higher OID);
-#   3. logs WHY a publish failed: the line for a table attached to a remote
-#      table that does not exist carries the error it raised;
+#   2. takes tables by the EARLIEST unpublished segment of each: three tables
+#      get their catalog snapshots in the order of their first staged
+#      segments. That order is neither their OID order nor its reverse, and
+#      the table staged first also holds the latest segment, so an order by
+#      relation, by relation descending or by the latest segment fails;
+#   3. logs WHY a publish failed, and for WHICH table: the line for a table
+#      attached to a remote table that does not exist carries the SQLSTATE
+#      and the message it raised, and no other table gets such a line;
 #   4. never spins: with publish_max_lag = 0 the failing table is retried
 #      about once a second, not in a tight loop.
 #
@@ -38,8 +41,9 @@ RELOAD_WAIT=${RELOAD_WAIT:-30}
 SERVER_LOG=${SERVER_LOG:?SERVER_LOG must name the postmaster log of this server}
 
 NS=pubreload
-REM_OLD="$NS.staged_first"
-REM_NEW="$NS.staged_second"
+REM_FIRST="$NS.staged_first"
+REM_SECOND="$NS.staged_second"
+REM_THIRD="$NS.staged_third"
 REM_BAD="$NS.never_created"
 
 # usage: rest create <ns.table> | drop <ns.table> | first_ms <ns.table>
@@ -110,7 +114,8 @@ reset_lag() {
     psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_max_lag" || true
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
-trap reset_lag EXIT
+CAUSE_FILE=$(mktemp)
+trap 'reset_lag; rm -f "$CAUSE_FILE"' EXIT
 # the failed-publish lines for one relation written after log line $1
 failed_lines() {
     tail -n +$(($1 + 1)) "$SERVER_LOG" | grep -c "publish of $2 failed" || true
@@ -125,14 +130,15 @@ LAG=$(psql_val "SHOW lakehouse.publish_max_lag")
 [ "$(psql_val "SELECT source FROM pg_settings WHERE name = 'lakehouse.publish_max_lag'")" = "configuration file" ] \
     || { echo "FAIL: lakehouse.publish_max_lag must come from postgresql.conf, a command-line value cannot be reloaded"; exit 1; }
 
-rest drop "$REM_OLD" || true
-rest drop "$REM_NEW" || true
-rest drop "$REM_BAD" || true
-rest create "$REM_OLD"
-rest create "$REM_NEW"
+for t in "$REM_FIRST" "$REM_SECOND" "$REM_THIRD" "$REM_BAD"; do
+    rest drop "$t" || true
+done
+for t in "$REM_FIRST" "$REM_SECOND" "$REM_THIRD"; do
+    rest create "$t"
+done
 
 psql_run -q <<EOF
-DROP TABLE IF EXISTS pub_reload_new, pub_reload_old, pub_reload_bad CASCADE;
+DROP TABLE IF EXISTS pub_reload_a, pub_reload_b, pub_reload_c, pub_reload_bad CASCADE;
 DROP FOREIGN DATA WRAPPER IF EXISTS pubreload_wrapper CASCADE;
 CREATE FOREIGN DATA WRAPPER pubreload_wrapper
     HANDLER lakehouse.lakehouse_fdw_handler;
@@ -143,19 +149,23 @@ CREATE SERVER pubreload_srv FOREIGN DATA WRAPPER pubreload_wrapper
 CREATE USER MAPPING FOR CURRENT_USER SERVER pubreload_srv
     OPTIONS (s3_access_key 'lakehouse-test',
              s3_secret_key 'lakehouse-test-password');
--- created FIRST (the lower OID), staged LAST
-CREATE TABLE pub_reload_new (id bigint, val text) USING lakehouse
+-- created a, b, c (ascending OIDs); staged b, a, c, then b again
+CREATE TABLE pub_reload_a (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged', auto_publish = 'on');
-CREATE TABLE pub_reload_old (id bigint, val text) USING lakehouse
+CREATE TABLE pub_reload_b (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+CREATE TABLE pub_reload_c (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged', auto_publish = 'on');
 CREATE TABLE pub_reload_bad (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged', auto_publish = 'on');
-SELECT lakehouse.attach_table('pub_reload_new'::regclass, '$REM_NEW', 'pubreload_srv');
-SELECT lakehouse.attach_table('pub_reload_old'::regclass, '$REM_OLD', 'pubreload_srv');
+SELECT lakehouse.attach_table('pub_reload_b'::regclass, '$REM_FIRST', 'pubreload_srv');
+SELECT lakehouse.attach_table('pub_reload_a'::regclass, '$REM_SECOND', 'pubreload_srv');
+SELECT lakehouse.attach_table('pub_reload_c'::regclass, '$REM_THIRD', 'pubreload_srv');
 SELECT lakehouse.attach_table('pub_reload_bad'::regclass, '$REM_BAD', 'pubreload_srv');
 EOF
-[ "$(psql_val "SELECT 'pub_reload_new'::regclass::oid < 'pub_reload_old'::regclass::oid")" = "t" ] \
-    || { echo "FAIL: the table staged last must be the older relation"; exit 1; }
+[ "$(psql_val "SELECT 'pub_reload_a'::regclass::oid < 'pub_reload_b'::regclass::oid
+                   AND 'pub_reload_b'::regclass::oid < 'pub_reload_c'::regclass::oid")" = "t" ] \
+    || { echo "FAIL: the three relations must have ascending OIDs"; exit 1; }
 BAD_RELID=$(psql_val "SELECT 'pub_reload_bad'::regclass::oid")
 
 # The worker must be asleep in its long lag before anything is staged: start
@@ -168,20 +178,27 @@ while [ "$(psql_val "SELECT count(*) FROM pg_stat_activity
     sleep 1
 done
 
-psql_run -q -c "INSERT INTO pub_reload_old VALUES (1, 'staged-first')"
+psql_run -q -c "INSERT INTO pub_reload_b VALUES (1, 'staged-first')"
 sleep 1
 psql_run -q -c "INSERT INTO pub_reload_bad VALUES (2, 'no-remote-table')"
-psql_run -q -c "INSERT INTO pub_reload_new VALUES (3, 'staged-second')"
-[ "$(psql_val "SELECT (SELECT min(staged_at) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_reload_old'::regclass)
-     < (SELECT min(staged_at) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_reload_new'::regclass)")" = "t" ] \
-    || { echo "FAIL: staging order was not recorded"; exit 1; }
+psql_run -q -c "INSERT INTO pub_reload_a VALUES (3, 'staged-second')"
+sleep 1
+psql_run -q -c "INSERT INTO pub_reload_c VALUES (4, 'staged-third')"
+sleep 1
+psql_run -q -c "INSERT INTO pub_reload_b VALUES (5, 'staged-last')"
+# by earliest segment: b, a, c; by latest segment: a, c, b; by OID: a, b, c
+[ "$(psql_val "SELECT string_agg(relid::regclass::text, ' ' ORDER BY first), string_agg(relid::regclass::text, ' ' ORDER BY last)
+    FROM (SELECT relid, min(staged_at) AS first, max(staged_at) AS last FROM lakehouse.lakehouse_delta_segments
+          WHERE relid IN ('pub_reload_a'::regclass, 'pub_reload_b'::regclass, 'pub_reload_c'::regclass)
+          GROUP BY relid) s")" = "pub_reload_b pub_reload_a pub_reload_c|pub_reload_a pub_reload_c pub_reload_b" ] \
+    || { echo "FAIL: staging order was not recorded as intended"; exit 1; }
 # control: the sleeping worker has not taken them
 sleep 3
 [ "$(psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments
-    WHERE relid IN ('pub_reload_old'::regclass, 'pub_reload_new'::regclass, 'pub_reload_bad'::regclass)
-      AND NOT published")" = "3" ] \
+    WHERE relid IN ('pub_reload_a'::regclass, 'pub_reload_b'::regclass, 'pub_reload_c'::regclass, 'pub_reload_bad'::regclass)
+      AND NOT published")" = "5" ] \
     || { echo "FAIL: a worker in its 600 s sleep published before the reload"; exit 1; }
-echo "three tables staged while the worker sleeps its 600 s lag OK"
+echo "four tables staged while the worker sleeps its 600 s lag OK"
 
 # --- 1. the reload wakes the worker and shortens its lag ----------------------
 MARK=$(wc -l < "$SERVER_LOG")
@@ -189,35 +206,40 @@ set_lag 1
 [ "$(psql_val "SHOW lakehouse.publish_max_lag")" = "1s" ] \
     || { echo "FAIL: the reload did not change lakehouse.publish_max_lag"; exit 1; }
 deadline=$(( $(date +%s) + RELOAD_WAIT ))
-while [ "$(psql_val "SELECT count(*) = 2 AND bool_and(published AND published_snapshot_id IS NOT NULL)
+while [ "$(psql_val "SELECT count(*) = 4 AND bool_and(published AND published_snapshot_id IS NOT NULL)
         FROM lakehouse.lakehouse_delta_segments
-        WHERE relid IN ('pub_reload_old'::regclass, 'pub_reload_new'::regclass)")" != "t" ]; do
+        WHERE relid IN ('pub_reload_a'::regclass, 'pub_reload_b'::regclass, 'pub_reload_c'::regclass)")" != "t" ]; do
     [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the worker did not follow the reload within ${RELOAD_WAIT}s"; exit 1; }
     sleep 1
 done
-echo "reload: the sleeping worker woke and published both tables OK"
+echo "reload: the sleeping worker woke and published the three tables OK"
 
-# --- 2. oldest unpublished segment first --------------------------------------
-OLD=$(rest first_ms "$REM_OLD")
-NEW=$(rest first_ms "$REM_NEW")
-[ "${OLD%% *}" = "1" ] && [ "${NEW%% *}" = "1" ] \
-    || { echo "FAIL: expected one snapshot per table, got '$OLD' and '$NEW'"; exit 1; }
-[ "${OLD##* }" -lt "${NEW##* }" ] \
-    || { echo "FAIL: the table staged first was not published first (${OLD##* } vs ${NEW##* })"; exit 1; }
-echo "order: the table staged first has the earlier snapshot OK"
+# --- 2. earliest unpublished segment first ------------------------------------
+FIRST=$(rest first_ms "$REM_FIRST")
+SECOND=$(rest first_ms "$REM_SECOND")
+THIRD=$(rest first_ms "$REM_THIRD")
+[ "${FIRST%% *}" = "1" ] && [ "${SECOND%% *}" = "1" ] && [ "${THIRD%% *}" = "1" ] \
+    || { echo "FAIL: expected one snapshot per table, got '$FIRST', '$SECOND' and '$THIRD'"; exit 1; }
+[ "${FIRST##* }" -lt "${SECOND##* }" ] && [ "${SECOND##* }" -lt "${THIRD##* }" ] \
+    || { echo "FAIL: tables were not published in the order of their earliest segments (${FIRST##* }, ${SECOND##* }, ${THIRD##* })"; exit 1; }
+echo "order: three tables published by earliest staged segment OK"
 
-# --- 3. the failure names its cause -------------------------------------------
+# --- 3. the failure names its cause and its table -----------------------------
 deadline=$(( $(date +%s) + RELOAD_WAIT ))
 while [ "$(failed_lines "$MARK" "$BAD_RELID")" = "0" ]; do
     [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no failed-publish line for the table without a remote"; exit 1; }
     sleep 1
 done
-tail -n +$((MARK + 1)) "$SERVER_LOG" | grep -A1 "publish of $BAD_RELID failed" \
-    | grep -qE "DETAIL: +The publish raised [0-9A-Z]{5}: .+" \
-    || { echo "FAIL: the failed-publish line carries no cause"; exit 1; }
+# the first such line, with the line after it
+tail -n +$((MARK + 1)) "$SERVER_LOG" | grep -m1 -A1 "publish of $BAD_RELID failed" > "$CAUSE_FILE"
+grep -qE "DETAIL: +The publish raised 08000: .*object not found.*/tables/never_created" "$CAUSE_FILE" \
+    || { echo "FAIL: the failed-publish line does not carry the cause (08000, the missing remote table)"; exit 1; }
+OTHERS=$(tail -n +$((MARK + 1)) "$SERVER_LOG" | grep -E "publish of [0-9]+ failed" | grep -vc "publish of $BAD_RELID failed" || true)
+[ "$OTHERS" = "0" ] \
+    || { echo "FAIL: $OTHERS failed-publish lines name a table whose publish did not fail"; exit 1; }
 [ "$(psql_val "SELECT published FROM lakehouse.lakehouse_delta_segments WHERE relid = $BAD_RELID::oid")" = "f" ] \
     || { echo "FAIL: the failing table's segment was marked published"; exit 1; }
-echo "cause: the failed publish logs its SQLSTATE and message OK"
+echo "cause: the failed publish logs its SQLSTATE and message under its own table OK"
 
 # --- 4. a zero lag does not spin ----------------------------------------------
 set_lag 0
@@ -230,8 +252,9 @@ N=$(failed_lines "$MARK" "$BAD_RELID")
 echo "floor: $N retries in 5 s at lag 0 OK"
 
 reset_lag
-psql_run -q -c "DROP TABLE pub_reload_new, pub_reload_old, pub_reload_bad CASCADE"
-rest drop "$REM_OLD"
-rest drop "$REM_NEW"
+psql_run -q -c "DROP TABLE pub_reload_a, pub_reload_b, pub_reload_c, pub_reload_bad CASCADE"
+for t in "$REM_FIRST" "$REM_SECOND" "$REM_THIRD"; do
+    rest drop "$t"
+done
 
 echo "publisher reload acceptance: ALL CHECKS PASSED"

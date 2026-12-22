@@ -73,6 +73,10 @@ RESET lakehouse.target_file_size;
 SET lakehouse.publish_max_lag = 120;
 SHOW lakehouse.publish_max_lag;
 RESET lakehouse.publish_max_lag;
+-- the worker waits the lag in milliseconds: the range keeps that in an int
+SET lakehouse.publish_max_lag = 2147483;
+SET lakehouse.publish_max_lag = 2147484;
+RESET lakehouse.publish_max_lag;
 
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;

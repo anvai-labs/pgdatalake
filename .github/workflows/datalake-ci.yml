@@ -425,7 +425,7 @@ jobs:
           # publisher reload, order, failure cause and sleep floor: its own
           # server, started with a LONG lag that the fixture shortens by reload
           export RELOAD_PGHOST="$RUNNER_TEMP/reload-smoke"
-          export PGHOST="$RELOAD_PGHOST" PGPORT=52598
+          export PGHOST="$RELOAD_PGHOST" PGPORT=52600
           mkdir -m 700 "$RELOAD_PGHOST"
           initdb -D "$RELOAD_PGHOST/data" -A trust -U "$PGUSER" --no-locale
           # in the file, not -c: a command-line value outranks every reload

@@ -164,8 +164,8 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * failing table (e.g. unreachable catalog) is logged with its cause and
  * retried next cycle — never fatal to the worker.
  *
- * Tables are taken oldest unpublished segment first (module 04's "oldest
- * eligible first"), so a slow or failing table delays the newer ones only.
+ * Tables are taken oldest unpublished segment first (spec 17 §4: "Prefer
+ * the oldest eligible segment across tables"), so a slow or failing table delays the newer ones only.
  * The worker reloads its configuration on SIGHUP: publish_max_lag follows a
  * reload without a restart. A lag of zero sleeps the floor below, never a
  * zero timeout that would spin the loop.

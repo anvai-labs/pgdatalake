@@ -195,6 +195,11 @@ SHOW lakehouse.publish_max_lag;
 (1 row)
 
 RESET lakehouse.publish_max_lag;
+-- the worker waits the lag in milliseconds: the range keeps that in an int
+SET lakehouse.publish_max_lag = 2147483;
+SET lakehouse.publish_max_lag = 2147484;
+ERROR:  2147484 s is outside the valid range for parameter "lakehouse.publish_max_lag" (0 s .. 2147483 s)
+RESET lakehouse.publish_max_lag;
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;
  lakehouse.cache_max_bytes 

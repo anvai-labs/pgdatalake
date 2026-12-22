@@ -326,8 +326,11 @@ table, and publishes them one at a time, each in its own transaction. A
 publish that fails is logged with the SQLSTATE and message it raised, and
 is retried at the next cycle. The worker reloads its configuration on
 SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
-and applies from then on. It sleeps at least one second between cycles: a
-lag of zero means that floor, not a loop without a pause. Pinned by
+and applies from then on. Between cycles it waits the lag, and at least one
+second: a lag of zero means that floor, not a loop without a pause. A reload
+or a shutdown ends the wait early, and after a reload the next cycle starts
+at once. The lag is at most 2147483 s, so that the wait fits the latch
+timeout in milliseconds. Pinned by
 `fixtures/publisher-reload-check.sh` against the live stack.
 
 **Scope (per-table opt-in, extension 1.30):** the worker drains only the

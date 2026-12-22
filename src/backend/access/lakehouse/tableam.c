@@ -7121,11 +7121,12 @@ _PG_init(void)
 
 	lakehouse_writer_guc_init();
 
+	/* the worker waits the lag in milliseconds, in an int: hence the maximum */
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
 							"Sleep between staged-delta publisher cycles; no age deadline is enforced (spec 17 §4).",
-							"The publisher sleeps at least one second, and follows a configuration reload.",
+							"The publisher waits this long between cycles, and at least one second. A configuration reload ends the wait and applies the new value.",
 							&lakehouse_publish_max_lag,
-							30, 0, PG_INT32_MAX / 2,
+							30, 0, PG_INT32_MAX / 1000,
 							PGC_SUSET,
 							GUC_UNIT_S,
 							NULL, NULL, NULL);
