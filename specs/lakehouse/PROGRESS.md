@@ -8,7 +8,8 @@ fixes the module order, the internal ports, the ScanUnit record and the
 admission port that lead to a separate Reader crate. The
 [admission port](modules/06h-lake-io-frame.md#admission-port) exists for
 Rust hosts, though the Reader reserves only retained output through it.
-The rest is design only.
+The ScanUnit record exists as well, and nothing executes a unit yet. The
+rest is design only.
 
 ## Contracts crate, first types
 
