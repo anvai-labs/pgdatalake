@@ -3,6 +3,7 @@
 //! of its own, or through a clone of the scan's one handle under the statement scope (spec
 //! 23 §4). Hosts supply their transport fields and evaluate residual predicates.
 
+mod admission;
 pub mod catalog_run;
 mod join_build;
 pub(crate) mod pruning;

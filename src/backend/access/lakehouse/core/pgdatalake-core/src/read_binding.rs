@@ -431,6 +431,29 @@ impl BoundSnapshotPlan {
         self.s3.endpoint.as_deref() == Some(endpoint) && self.s3.region.as_deref() == Some(region)
     }
 
+    pub(crate) fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Whether planning already dropped files by a host predicate.
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.predicate.is_some()
+    }
+
+    /// Load the deletes under the token of an owned read. The prepared plan
+    /// keeps no token: each stream brings its own.
+    pub(crate) fn prepare_owned(
+        mut self,
+        cancellation: &ReadCancellation,
+    ) -> Result<PreparedReadPlan, StorageError> {
+        self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
+        PreparedReadPlan::scoped_for_owned(self)
+    }
+
     pub(crate) fn data_uris(&self) -> impl ExactSizeIterator<Item = &str> {
         self.plan
             .tasks
@@ -469,91 +492,6 @@ impl BoundSnapshotPlan {
             .open(&file.file_path, Some(&self.s3), Some(&self.root))?;
         // Maintenance still verifies the old vector's file size with HEAD.
         crate::puffin::PuffinDvReader::open(io, key, descriptor.file_size, false)
-    }
-
-    pub(crate) fn prepare_visible(
-        mut self,
-        field_ids: &[i64],
-        max_batches: usize,
-        max_bytes: usize,
-        cancellation: &ReadCancellation,
-        preferences: crate::read_policy::ReadPreferences,
-        coverage: Option<crate::published_reader::pruning::Coverage<'_>>,
-    ) -> Result<crate::published_reader::PublishedReadPlan, crate::published_reader::VisibleReadError>
-    {
-        use crate::published_reader::{
-            pruning::{bind, Coverage},
-            transport_schema, CoverageStats, FilterPruningStats, PublishedReadPlan,
-            VisibleReadError,
-        };
-        cancellation.check()?;
-        if self.predicate.is_some() || max_batches == 0 {
-            return Err(VisibleReadError::Unsupported(
-                "owned streams require an unfiltered plan and at least one batch slot".into(),
-            ));
-        }
-        let schema = transport_schema(&self.schema, field_ids)?;
-        self.root.interrupt = Some(ReadInterrupt::Token(cancellation.clone()));
-        let format_version = self.format_version;
-        let mut plan = PreparedReadPlan::scoped_for_owned(self)?;
-        let coverage = match coverage {
-            Some(Coverage::Join(field, domain)) => {
-                CoverageStats::Join(plan.restrict_integer_join(field, domain, cancellation)?)
-            }
-            Some(Coverage::Filter([])) | None => CoverageStats::None,
-            Some(Coverage::Filter(terms)) => {
-                let files_considered = plan.plan().tasks.len();
-                let hint = if terms.iter().all(|term| field_ids.contains(&term.field_id)) {
-                    bind(plan.schema(), terms)
-                } else {
-                    None
-                };
-                let bound = hint.is_some();
-                if let Some(hint) = hint {
-                    plan.restrict_coverage(hint, cancellation)?;
-                }
-                CoverageStats::Filter(FilterPruningStats {
-                    bound,
-                    files_considered,
-                    files_selected: plan.plan().tasks.len(),
-                })
-            }
-        };
-        cancellation.check()?;
-        Ok(PublishedReadPlan::new(
-            plan,
-            format_version,
-            schema,
-            crate::retained_batch::RetainedBatchBudget::new(max_batches, max_bytes),
-            preferences,
-            coverage,
-        ))
-    }
-
-    #[cfg(all(test, feature = "host-integration"))]
-    pub(crate) fn into_visible_stream(
-        self,
-        field_ids: &[i64],
-        max_batches: usize,
-        max_bytes: usize,
-        cancellation: ReadCancellation,
-        growth: crate::parquet::ReadWindowGrowth,
-    ) -> Result<
-        crate::published_reader::VisibleBatchStream,
-        crate::published_reader::VisibleReadError,
-    > {
-        self.prepare_visible(
-            field_ids,
-            max_batches,
-            max_bytes,
-            &cancellation,
-            crate::read_policy::ReadPreferences {
-                window_growth: Some(growth),
-                ..Default::default()
-            },
-            None,
-        )?
-        .open_all(cancellation)
     }
 
     #[cfg(feature = "host-integration")]
@@ -884,17 +822,6 @@ fn check_main_lineage(md: &TableMetadata, pin: i64) -> Result<(), ReadError> {
 }
 
 impl BoundReadObservation {
-    /// Preserve native cancellation when scoped storage errors cross the PostgreSQL status boundary.
-    pub(crate) fn plan_for_host(
-        self,
-        snapshot_id: i64,
-        token: &ReadCancellation,
-    ) -> Result<BoundSnapshotPlan, crate::published_reader::VisibleReadError> {
-        let plan = self.plan_snapshot(snapshot_id, None);
-        token.check()?;
-        Ok(plan?)
-    }
-
     pub(crate) fn from_catalog_pointer(
         mut root: ScopedReadRoot,
         metadata_location: &str,
