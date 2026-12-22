@@ -71,7 +71,9 @@ const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usiz
 
 mod membership;
 mod row_positions;
-pub(crate) use group_ranges::GroupReadPolicy;
+#[cfg(test)]
+use group_ranges::GroupReadPolicy;
+#[cfg(any(test, feature = "host-integration"))]
 pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
 
 // A stream fetches one window at a time. It never speculates past the

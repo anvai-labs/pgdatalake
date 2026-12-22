@@ -1,9 +1,10 @@
 //! Physical read preferences belong to the reader. Hosts supply typed values
 //! and cancellation, never a pre-authorized speculative read.
 use anvai_io_contracts::read_policy::{ReadWindowGrowth, RANGE_PREFETCH_MAX};
-use anvai_io_plan::parquet::projection::DecodeBatchRows;
-
-use crate::parquet::{GroupReadPolicy, GROUP_PREFETCH_OFF};
+use anvai_io_plan::parquet::{
+    groups::{GroupPolicy, OFF},
+    projection::DecodeBatchRows,
+};
 
 /// A partial profile or override. None inherits, including the reader's
 /// bulk-only coalescing rule. Explicit false and zero are values.
@@ -65,12 +66,12 @@ impl ReadPreferences {
                 1
             },
             group: if interruptible {
-                GroupReadPolicy::from_settings(
+                GroupPolicy::from_settings(
                     self.group_gap_bytes.unwrap_or(0),
-                    self.whole_group_threshold_bps.unwrap_or(GROUP_PREFETCH_OFF),
+                    self.whole_group_threshold_bps.unwrap_or(OFF as i32),
                 )
             } else {
-                GroupReadPolicy::default()
+                GroupPolicy::default()
             },
         }
     }
@@ -88,7 +89,7 @@ pub struct ReadPolicy {
     pub coalescing: bool,
     pub parallel_small_ranges: bool,
     pub range_prefetch_concurrency: usize,
-    pub(crate) group: GroupReadPolicy,
+    pub(crate) group: GroupPolicy,
 }
 
 impl ReadPolicy {
