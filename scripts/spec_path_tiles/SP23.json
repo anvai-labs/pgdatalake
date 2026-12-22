@@ -241,6 +241,42 @@
           "gone.md\\"
         ]
       ]
+    },
+    "lazy_quote": {
+      "reason": "A change of prefix can leave the second definition inside the preceding quote paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> [a]: #ok\\\n [s]: #x`\n`[y](gone.md)`",
+          "control": "> [a]: #ok\\\n\n [s]: #x`\n`[y](gone.md)`"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: ambiguous continuation after a prefixed reference definition; leave a blank line between definitions"
+    },
+    "lazy_bullet": {
+      "reason": "A change of prefix can leave the second definition inside the preceding bullet paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- [a]: #ok\\\n [s]: #x`\n`[y](gone.md)`",
+          "control": "- [a]: #ok\\\n\n [s]: #x`\n`[y](gone.md)`"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: ambiguous continuation after a prefixed reference definition; leave a blank line between definitions"
+    },
+    "lazy_ordered": {
+      "reason": "A change of prefix can leave the second definition inside the preceding ordered paragraph",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "1. [a]: #ok\\\n [s]: #x`\n`[y](gone.md)`",
+          "control": "1. [a]: #ok\\\n\n [s]: #x`\n`[y](gone.md)`"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: ambiguous continuation after a prefixed reference definition; leave a blank line between definitions"
     }
   }
 }

@@ -463,7 +463,10 @@ way, so that it never passes text GitHub shows differently:
   title on its own line takes no second title. The check refuses apparent
   indented code or an ordered marker other than 1 immediately after a
   definition. Leave a blank line before code or a list, or unindent prose.
-  Indented code after a list marker defines no link.
+  Indented code after a list marker defines no link. After an indented,
+  quoted or list definition, leave a blank line before a second definition
+  if its indentation or markers change. Otherwise the check cannot tell
+  whether the second line continues the paragraph.
   A definition is read wherever a block starts, past list or block-quote
   markers too. A blank line separates a definition from a new paragraph.
   A definition cannot interrupt prose. The check conservatively tests

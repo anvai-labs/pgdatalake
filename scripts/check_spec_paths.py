@@ -744,6 +744,15 @@ def paragraphs(blocks):
                                             "definition on one line").format(number=line.number))
             start = DEFINITION_START.match(body)
             if start and DEFINITION.match(body):
+                if adjacent:
+                    # A change of markers or indentation may leave this line
+                    # inside the previous list item or quote as paragraph text.
+                    # Its backticks can then pair with those on later lines.
+                    prefix = LEAD.match(blocks[position - 1].text).group()
+                    if prefix and prefix != LEAD.match(text).group():
+                        raise CannotRun(cannot_read(
+                            "ambiguous continuation after a prefixed reference definition; "
+                            "leave a blank line between definitions").format(number=line.number))
                 if paragraph:
                     found.append(paragraph)
                 found.append(Definition(line.number, body))
