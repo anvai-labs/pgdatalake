@@ -1774,6 +1774,17 @@ adds C descriptors. Its reserved caller share remains separate.
   grant now includes both debits. Hold both until the last retained
   array or index slice drops. Scripted inputs without prior credit
   still pay the whole amount at transfer.
+* On refusal, free the live index before returning its credit. A
+  sibling can spend returned bytes immediately. Keep the vector and
+  its reservation together through view admission. Retain a share of
+  the reservation outside the transfer until the vector has either
+  been freed or acquired its shared grant. Verify the order on view,
+  queue and extra-credit refusal as well as on successful transfer.
+  On x86-64 Linux with glibc, pass the unoptimized Rust unit test
+  executable with debug symbols to the optional
+  [GDB probe](../../../src/test/lakehouse/fixtures/scan-helper-index-order.py).
+  It follows the allocation across moves and checks six free and
+  refund pairs. Use the same source revision for the probe and binary.
 * A funded worker debits its pool before constructing any column.
   Charge each projected occurrence and all physical rows, including
   deleted rows when a batch has survivors. Skip private equality keys.

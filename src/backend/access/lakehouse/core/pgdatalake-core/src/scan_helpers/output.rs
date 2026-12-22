@@ -4,6 +4,7 @@ use crate::memory::front::{self, ExecutionPermit};
 use crate::retained_batch::{retain_indexed, RetainedBatchError};
 use crate::storage::StorageError;
 use arrow::buffer::ScalarBuffer;
+use std::sync::Arc;
 
 /// Once transferred, each retained buffer owns a share of the grant.
 pub(crate) struct OutputBatch {
@@ -51,14 +52,17 @@ impl FileBatch {
 
     pub(super) fn transfer(self, limit: usize) -> Result<(OutputBatch, usize), UnitError> {
         let (data, live_idx, bytes) = if front::enabled() {
+            // Keep a share here until retain_indexed has either freed the
+            // vector on error or attached the grant to its new owner.
+            let index = self.index_credit.map(Arc::new);
             let output = retain_indexed(self.data, self.live_idx, |bytes| {
                 check_limit(bytes, limit)?;
                 // The queue always counts the whole batch. Move the index
                 // debit into the shared grant and take only the remainder.
-                let paid = self.index_credit.as_ref().map_or(0, |c| c.bytes);
+                let paid = index.as_ref().map_or(0, |c| c.bytes);
                 let extra = bytes.checked_sub(paid).ok_or(UnitError::ByteOverflow)?;
                 let extra = u64::try_from(extra).map_err(|_| UnitError::ByteOverflow)?;
-                Ok::<_, UnitError>((self.index_credit, ExecutionPermit::take(extra)?))
+                Ok::<_, UnitError>((index.clone(), ExecutionPermit::take(extra)?))
             })?;
             (output.batch, output.live_idx, output.bytes)
         } else {

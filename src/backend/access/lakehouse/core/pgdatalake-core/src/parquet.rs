@@ -2879,6 +2879,13 @@ impl std::fmt::Debug for ParquetRows {
     }
 }
 
+// Fields drop in declaration order. On early return the allocation
+// must be gone before another worker can spend its credit.
+struct LiveIndices<T> {
+    rows: Vec<u32>,
+    credit: T,
+}
+
 impl ParquetRows {
     #[cfg(test)]
     pub(crate) fn from_test_batches(
@@ -3961,16 +3968,16 @@ impl ParquetRows {
     /// via `live_idx`; the C consumer never sees dead rows.
     /// An error terminates the cursor and is returned on subsequent advances.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
-        let Some((live_idx, ())) = self.next_live_indices(|_| Ok(()))? else {
+        let Some(LiveIndices { rows, credit: () }) = self.next_live_indices(|_| Ok(()))? else {
             return Ok(None);
         };
-        self.current_view(live_idx).map(Some)
+        self.current_view(rows).map(Some)
     }
 
     fn next_live_indices<T>(
         &mut self,
         reserve: impl Fn(usize) -> Result<T, StorageError>,
-    ) -> Result<Option<(Vec<u32>, T)>, StorageError> {
+    ) -> Result<Option<LiveIndices<T>>, StorageError> {
         loop {
             if !self.advance_batch()? {
                 return Ok(None);
@@ -3985,7 +3992,10 @@ impl ParquetRows {
             if live_idx.is_empty() {
                 continue;
             }
-            return Ok(Some((live_idx, credit)));
+            return Ok(Some(LiveIndices {
+                rows: live_idx,
+                credit,
+            }));
         }
     }
 
@@ -4316,8 +4326,7 @@ impl ParquetRows {
         &mut self,
         file: u64,
     ) -> Result<Option<crate::scan_helpers::FileBatch>, StorageError> {
-        let Some((indices, index_credit)) =
-            self.next_live_indices(crate::scan_helpers::FileBatch::reserve_index)?
+        let Some(live) = self.next_live_indices(crate::scan_helpers::FileBatch::reserve_index)?
         else {
             return Ok(None);
         };
@@ -4328,7 +4337,7 @@ impl ParquetRows {
             &self.column_indices[..self.projection_len],
         )
         .map_err(|error| self.stop_after_error(error))?;
-        let view = self.current_view(indices)?;
+        let view = self.current_view(live.rows)?;
         drop(view.cols);
         drop(credit);
         let data = self
@@ -4338,7 +4347,7 @@ impl ParquetRows {
             .project(&self.column_indices[..self.projection_len])
             .map_err(|error| StorageError::Decode(error.to_string()))?;
         Ok(Some(crate::scan_helpers::FileBatch {
-            index_credit,
+            index_credit: live.credit,
             file,
             start_abs: view.start_abs,
             live_idx: view.live_idx,
