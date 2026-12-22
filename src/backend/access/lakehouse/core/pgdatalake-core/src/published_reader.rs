@@ -8,6 +8,7 @@ mod join_build;
 pub(crate) mod pruning;
 pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
 pub use pruning::{IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet};
+pub mod finite;
 #[cfg(target_os = "linux")]
 pub mod local_run;
 pub mod run;

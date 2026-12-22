@@ -52,6 +52,51 @@ pub(crate) fn finish<T>(result: ReaderCompletion<T>) -> Result<T, WorkerError> {
         })
 }
 
+/// A capture that takes a while to go, and says when it has.
+pub(crate) struct SlowDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl SlowDrop {
+    pub(crate) fn new() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let gone = Arc::default();
+        (Self(Arc::clone(&gone)), gone)
+    }
+}
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(20));
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_result_follows_the_release_of_what_the_job_owned() {
+    let host = Host::new(1);
+    for (cancel, panics) in [(false, false), (true, false), (false, true)] {
+        host.wait_for(1);
+        let (grant, gone) = SlowDrop::new();
+        let token = ReadCancellation::default();
+        if cancel {
+            token.cancel();
+        }
+        let mut group = host.workers.try_reserve(1).unwrap();
+        let job = group.spawn(token, move || {
+            let _ = &grant;
+            assert!(!panics, "injected");
+        });
+        let expected = match (cancel, panics) {
+            (true, _) => Err(WorkerError::Cancelled),
+            (_, true) => Err(WorkerError::Panicked),
+            _ => Ok(()),
+        };
+        assert_eq!(finish(job.unwrap()), expected);
+        assert!(
+            gone.load(std::sync::atomic::Ordering::SeqCst),
+            "{expected:?}"
+        );
+    }
+}
+
 #[test]
 fn paused_inputs_cannot_queue_a_dependent_sibling() {
     let host = Host::new(2);
