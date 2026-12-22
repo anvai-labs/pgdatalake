@@ -201,6 +201,11 @@ def cells_of(line):
     """The cells of a table row, each a paragraph of its own in GitHub. A pipe before
     the first cell or after the last one separates nothing."""
     row = line.text
+    if r"\\|" in row:
+        # Both renderers keep the pipe in its cell, even after a pair of
+        # backslashes. Splitting here could pair the wrong backticks.
+        raise CannotRun(cannot_read("multiple backslashes before a table pipe; "
+                                    "write the literal pipe as an entity").format(number=line.number))
     pipes = [found.start() for found in PIPE.finditer(row) if found.group() == "|"]
     start, end = len(markdown_blocks.quote_prefix(row)), len(row)
     if pipes and not row[:pipes[0]].strip(" \t"):
@@ -540,7 +545,7 @@ def table_ends(blocks, index, state, paragraph):
     return indentation(blocks[index].text) >= item
 
 
-def reference_header(blocks, position, state, after_code):
+def reference_header(blocks, position, state, after_code, label):
     """May this definition-shaped line safely be left for the table reader?"""
     line = blocks[position]
     if "|" not in line.text or position + 1 == len(blocks):
@@ -555,6 +560,8 @@ def reference_header(blocks, position, state, after_code):
         raise CannotRun(cannot_read("an escaped pipe makes the table header ambiguous; "
                                     "leave a blank line after the definition or reword the header")
                         .format(number=line.number))
+    if not label:
+        return False
     if (markdown_blocks.list_item(delimiter) or re.search(r"[^\S \t]", line.text)
             or not table_ends(blocks, position + 1, place(line.text, state, after_code), [line])):
         raise CannotRun(cannot_read("possible reference and table header disagree; "
@@ -783,7 +790,7 @@ def paragraphs(blocks, extra):
                 .format(number=line.number))
         # Leave headers in the paragraph. The delimiter row splits them
         # into cells before any backticks are paired.
-        header = label and reference_header(blocks, position, state or fresh, after_code)
+        header = reference_header(blocks, position, state or fresh, after_code, label)
         if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.

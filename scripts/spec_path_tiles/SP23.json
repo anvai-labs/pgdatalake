@@ -481,6 +481,18 @@
       ],
       "known": [],
       "desired": "line 1: an escaped pipe makes the table header ambiguous; leave a blank line after the definition or reword the header"
+    },
+    "escaped_row": {
+      "reason": "Multiple backslashes before a pipe make the cell boundary ambiguous",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #x|y\n---|---\n`x\\\\|`[y](gone.md)`|z",
+          "control": "[r]: #x|y\n---|---\nx\\|y|z"
+        }
+      ],
+      "known": [],
+      "desired": "line 3: multiple backslashes before a table pipe; write the literal pipe as an entity"
     }
   }
 }

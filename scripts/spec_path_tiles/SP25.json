@@ -23,6 +23,18 @@
         false,
         false
       ]
+    },
+    "pipe_header": {
+      "reason": "Whitespace in the label must not bypass the header check",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #x`|y\\|\n---|---\n[y](gone.md)`|z",
+          "control": "[ ]: x|y\n---|---\n[y](#ok)|z"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: an escaped pipe makes the table header ambiguous; leave a blank line after the definition or reword the header"
     }
   }
 }
