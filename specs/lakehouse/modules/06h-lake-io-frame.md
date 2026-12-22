@@ -688,3 +688,40 @@ repository with CtrlStep. Keep the package independent of the workflow
 service, host runtimes, Arrow and private components. Hosts adapt their
 own identifiers and limits. Keep the Reader usable without a graph.
 Commercial integrations can add policy above the same public contracts.
+
+## F6 finite work in a Rust host (2026-12-21)
+
+A Rust host can use [ctrlstep-graph 0.0.3](https://crates.io/crates/ctrlstep-graph/0.0.3)
+with the public [worker port](#f6-worker-admission-and-progress-2026-12-21).
+Pin `ctrlstep-graph = "=0.0.3"` in the consumer. The Reader and PostgreSQL
+keep their existing dependency graphs. No workflow service participates.
+
+1. Compile completion dependencies with `Graph`. Give each attempt its
+   own frontier and one shared `Morsels` cursor over a finite, approved
+   sequence. For example, process independent chunks of values the host
+   already owns after a checked read. A claim confers no read authority.
+   Keep recorded streams, grants, delete positions and retention charges
+   under the existing Reader contracts. A parked stream still requires a
+   worker for its entire lifetime.
+2. Reserve the group on the host's existing `ReaderWorkers` before
+   taking work. Refuse a shortfall without claiming. Limit concurrent
+   claims to the admitted width. The host sets grain, checks each result
+   and finishes its claim. `Busy` can mean the final ranges are in flight.
+3. Only the host advances the frontier. Require successful job outcomes,
+   a drained cursor and validated results covering the approved domain
+   exactly once. Even a drained cursor cannot certify delivery. Release
+   successors once, after all prerequisites pass.
+4. On failure invalidate the attempt, cancel remaining work, wake waits
+   and drain the group. Dropping an unfinished claim, including during
+   panic unwinding, cancels the cursor and prevents a late sibling from
+   finishing. A cancelled job can also lose a result after finishing a
+   claim. Neither case releases a successor. Keep completion handles
+   through delivery unless deliberately cancelling. Check worker cleanup
+   separately and close the owner before joining at host shutdown.
+
+Run `python3 src/test/lakehouse/fixtures/finite-worker-check.py` from the
+repository root. The detached Rust consumer seeds its temporary lockfile
+from the core workspace and disables the Reader's default features. With
+the core dependencies and graph release cached, set `CARGO_NET_OFFLINE=true`.
+The fixture checks local dispatch and completion on in-memory inputs.
+Storage, engine adoption and performance qualification remain separate.
