@@ -82,6 +82,8 @@ typedef struct LakehouseManagedScanState
 	bool		explain_only;
 	bool		cut_candidate;
 	bool		uses_checked_role;
+	uint64		rescan_calls;
+	LakehouseReadPolicy policy; /* the settings at executor start */
 
 	/*
 	 * The runtime join filter (join_filter.c): this scan is the build of an
@@ -954,6 +956,7 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	state->explain_only = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
 	state->shared = NULL;
 	state->plan_json = NULL;
+	lakehouse_read_policy_capture(&state->policy);
 
 	/*
 	 * A parallel plan (spec 22 follow-up Slice 2): the LEADER opens its scan
@@ -1057,6 +1060,8 @@ lakehouse_managed_rescan_custom_scan(CustomScanState *node)
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 
+	state->rescan_calls++;
+
 	/* Helpers read under the join bounds this resets. End them first. */
 	if (state->scan != NULL)
 		lakehouse_scan_stop_helpers(state->scan);
@@ -1107,12 +1112,8 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 	if (es->analyze && state->scan != NULL)
 	{
 		bool		applied;
-		uint64		tasks = 0;
-		uint64		files_examined = 0;
-		uint64		files_pruned = 0;
 
-		applied = lakehouse_managed_scan_explain_stats(state->scan, &tasks,
-													   &files_examined, &files_pruned, &projected);
+		applied = lakehouse_managed_scan_cut_stats(state->scan, &projected);
 		if (state->cut_candidate && state->projection_attrs != NIL)
 			ExplainPropertyInteger("Lakehouse Cut Projected Columns Applied", NULL, projected, es);
 		if (state->cut_candidate)
@@ -1122,19 +1123,10 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
 		 * The files and the tasks, then the join filter's lines: one
 		 * vocabulary, printed by the module both faces ask.
 		 */
-		report.files_examined = files_examined;
-		report.files_pruned = files_pruned;
-		report.tasks = tasks;
+		lakehouse_managed_node_report(&node->ss.ps, &report);
+		lakehouse_scan_report_explain_counts(&report, es);
 		lakehouse_scan_report_explain_plan(&report, es);
-		if (state->join.join_deps != NIL)
-		{
-			report.join = true;
-			report.join_keys_observed = state->join.observed_build_keys;
-			report.join_bound_completed = state->join.join_bound_active;
-			report.join_files_skipped = state->join.join_files_skipped;
-			report.join_empty_probe_retried = state->join.join_retried_unpruned;
-			lakehouse_scan_report_explain_join(&report, es);
-		}
+		lakehouse_scan_report_explain_join(&report, es);
 	}
 }
 
@@ -1265,6 +1257,42 @@ lakehouse_managed_initialize_worker(CustomScanState *node,
 
 	/* the worker's scan is built from the leader's plan at the first fetch */
 
+}
+
+/*
+ * What this process's scan of a managed table did, for EXPLAIN and telemetry.
+ * False for any other node, and for a scan with nothing to report.
+ */
+bool
+lakehouse_managed_node_report(PlanState *node, LakehouseScanReport *report)
+{
+	if (IsA(node, CustomScanState) &&
+		((CustomScanState *) node)->methods == &lakehouse_managed_exec_methods)
+	{
+		LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+		bool		reported;
+
+		if (state->scan == NULL)
+			return false;
+		reported = lakehouse_managed_scan_report(state->scan, &state->policy, report);
+
+		/* The access method misses a rescan that comes before the open. */
+		report->rescan_calls = state->rescan_calls;
+		return reported;
+	}
+	if (IsA(node, SeqScanState))
+	{
+		ScanState  *scan = (ScanState *) node;
+
+		/*
+		 * Another library's access method may be named lakehouse too; its
+		 * descriptor is not ours to read.
+		 */
+		if (scan->ss_currentRelation != NULL && scan->ss_currentScanDesc != NULL &&
+			lakehouse_rel_is_managed(RelationGetRelid(scan->ss_currentRelation)))
+			return lakehouse_managed_scan_report(scan->ss_currentScanDesc, NULL, report);
+	}
+	return false;
 }
 
 /*

@@ -61,6 +61,7 @@
 
 #include "lakehouse_tableam.h"
 #include "lakehouse_fdw.h"
+#include "scan_report.h"
 #include "portability/instr_time.h"
 
 extern bool lakehouse_telemetry_enabled;
@@ -351,7 +352,10 @@ end_interval(ReaderExecution *execution, ReaderInterval *sample)
 		execution->storage_intervals_complete = false;
 }
 
-/* A bounded list describes individual scans. Totals cover the entire tree. */
+/*
+ * A bounded list describes individual scans of either face.  The scan and
+ * row-group totals cover every foreign scan of the tree, listed or not.
+ */
 typedef struct ReaderGeometry
 {
 	StringInfoData scans;
@@ -361,6 +365,7 @@ typedef struct ReaderGeometry
 	bool		plan_rows_truncated;
 	int			foreign_scans,
 				our_scans,
+				reported_scans,
 				hash_joins,
 				merge_joins,
 				nested_loops,
@@ -484,6 +489,17 @@ measure_plan_rows(PlanState *node, ReaderGeometry *geometry)
 	appendStringInfoChar(&geometry->plan_rows, '}');
 }
 
+/* Describe the first 32 scans of either face. */
+static void
+append_scan(ReaderGeometry *g, const LakehouseScanReport *report, const Plan *plan)
+{
+	if (++g->reported_scans > 32)
+		return;
+	if (g->scans.len)
+		appendStringInfoChar(&g->scans, ',');
+	lakehouse_scan_report_json(report, plan, &g->scans);
+}
+
 static bool
 count_foreign_scan_walker(PlanState *node, void *context)
 {
@@ -523,75 +539,25 @@ count_foreign_scan_walker(PlanState *node, void *context)
 		case T_ForeignScanState:
 			{
 				ForeignScanState *fs = (ForeignScanState *) node;
-				LakehouseExecState *scan;
+				LakehouseScanReport report = {0};
 
 				g->foreign_scans++;
 				if (!fs->fdwroutine || fs->fdwroutine->IterateForeignScan != lakehouse_IterateForeignScan ||
-					!(scan = fs->fdw_state) || !scan->session || scan->count_exec)
+					!lakehouse_foreign_scan_report(fs, &report))
 					break;
 				g->our_scans++;
-				g->groups += scan->source.opens.groups;
-				g->pruned += scan->source.opens.groups_pruned;
-				if (g->our_scans <= 32)
-				{
-					char		bound[192] = "null";
-					int			fixed = 0;
-					int			variable = 0;
-					int			nullable = 0;
-					TupleDesc	desc = RelationGetDescr(fs->ss.ss_currentRelation);
-					FileOpenStats queue = pg_datalake_scan_file_open_stats(scan->session);
+				g->groups += report.row_groups_examined;
+				g->pruned += report.row_groups_pruned;
+				append_scan(g, &report, node->plan);
+				break;
+			}
+		case T_CustomScanState:
+		case T_SeqScanState:
+			{
+				LakehouseScanReport report = {0};
 
-					for (int i = 0; i < desc->natts; i++)
-					{
-						Form_pg_attribute attr = TupleDescAttr(desc, i);
-
-						if (scan->slot_index[i] < 0)
-							continue;
-						if (attr->attlen > 0)
-							fixed++;
-						else
-							variable++;
-						if (!attr->attnotnull)
-							nullable++;
-					}
-					if (scan->join.join_deps != NIL)
-						snprintf(bound, sizeof(bound),
-								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"empty_probe_retried\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
-								 scan->join.build_completed ? "true" : "false", scan->join.join_bound_active ? "true" : "false",
-								 !scan->join.build_completed ? "null" : scan->join.bound_before_probe ? "true" : "false",
-								 scan->source.retried ? "true" : "false", scan->join.observed_build_keys);
-					if (g->scans.len)
-						appendStringInfoChar(&g->scans, ',');
-					appendStringInfo(&g->scans,
-									 "{\"node\":%d,\"projected_fields\":%d,\"estimated_width_bytes\":%d,"
-									 "\"estimated_rows_per_scan\":%.17g,\"rescan_calls\":" UINT64_FORMAT ","
-									 "\"file_open_queue\":{\"waves\":" UINT64_FORMAT ",\"peak_wave_files\":" UINT64_FORMAT
-									 ",\"lookahead_started\":" UINT64_FORMAT ",\"lookahead_reused\":" UINT64_FORMAT
-									 ",\"lookahead_deferred\":" UINT64_FORMAT ",\"lookahead_discarded\":" UINT64_FORMAT
-									 ",\"lookahead_buffered\":" UINT64_FORMAT "},"
-									 "\"projection\":{\"fixed_width_fields\":%d,\"variable_width_fields\":%d,\"nullable_fields\":%d},"
-									 "\"policy\":{\"read_window\":\"%s\",\"parallel_small_ranges\":%s,"
-									 "\"cache\":%s,\"join_key_pruning\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s},"
-									 "\"files\":{\"opened_manifest_bytes\":" UINT64_FORMAT ",\"tasks\":" UINT64_FORMAT ",\"opened\":" UINT64_FORMAT ",\"join_skipped\":" UINT64_FORMAT "},"
-									 "\"groups\":{\"examined\":" UINT64_FORMAT ",\"pruned\":" UINT64_FORMAT "},"
-									 "\"file_open\":{\"requested\":%d,\"peak_grant\":%d,\"waits\":" UINT64_FORMAT "},"
-									 "\"join_bound\":%s}",
-									 node->plan->plan_node_id, scan->projected_fields, node->plan->plan_width,
-									 node->plan->plan_rows, scan->rescan_calls, queue.waves, queue.peak_wave_files,
-									 queue.lookahead_started, queue.lookahead_reused, queue.lookahead_deferred,
-									 queue.lookahead_discarded, queue.lookahead_buffered,
-									 fixed, variable, nullable,
-									 scan->window_mode == PG_DATALAKE_WINDOW_BULK ? "bulk" :
-									 scan->window_mode == PG_DATALAKE_WINDOW_BUDGETED ? "budgeted" :
-									 scan->window_mode == PG_DATALAKE_WINDOW_AUTO ? "auto" :
-									 scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
-									 scan->parallel_ranges ? "true" : "false", scan->cache_enabled ? "true" : "false",
-									 scan->join_pruning_enabled ? "true" : "false", scan->rowgroup_pruning_enabled ? "true" : "false",
-									 scan->read_coalescing ? "true" : "false", scan->source.opens.bytes, scan->source.tasks, scan->source.opens.files, scan->join.join_files_skipped,
-									 scan->source.opens.groups, scan->source.opens.groups_pruned,
-									 scan->file_open.requested, scan->file_open.peak_grant, scan->file_open.waits,
-									 bound);
-				}
+				if (lakehouse_managed_node_report(node, &report))
+					append_scan(g, &report, node->plan);
 				break;
 			}
 		default:
@@ -671,7 +637,7 @@ reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool par
 					execution->active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
 					io->whole_bytes, io->range_bytes, io->stream_bytes,
 					g->hash_joins, g->merge_joins, g->nested_loops, g->semi_joins, g->anti_joins, g->subplans, g->aggregates, g->limits,
-					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, managed, g->our_scans > 32 ? "true" : "false",
+					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, managed, g->reported_scans > 32 ? "true" : "false",
 					g->scans.data, plan_rows, storage_event(execution));
 }
 

@@ -252,9 +252,17 @@ extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,
 														 List *projection_attrs, bool cut_candidate);
-extern bool lakehouse_managed_scan_explain_stats(TableScanDesc scan,
-												 uint64 *tasks_out,
-												 uint64 *files_examined_out,
-												 uint64 *files_pruned_out, int *projected_out);
+extern bool lakehouse_managed_scan_cut_stats(TableScanDesc scan, int *projected_out);
+
+/*
+ * Fill the report of a scan of a managed table. False when it opened no
+ * published files' session, so that there is nothing to report.  at_start is
+ * the settings at executor start, or NULL when the caller kept none.
+ */
+struct LakehouseReadPolicy;
+struct LakehouseScanReport;
+extern bool lakehouse_managed_scan_report(TableScanDesc scan, const struct LakehouseReadPolicy *at_start,
+										  struct LakehouseScanReport *report);
+extern bool lakehouse_managed_node_report(PlanState *node, struct LakehouseScanReport *report);
 
 #endif							/* LAKEHOUSE_TABLEAM_H */

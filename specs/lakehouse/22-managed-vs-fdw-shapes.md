@@ -194,23 +194,23 @@ Dependencies point from a face to the module, never back, and a face never reach
 
 A fact of a scan is the same fact whichever face reports it, so both report
 through one module, `scan_report.{c,h}`, in `stock/SHARED_SOURCES`, and a plan
-of either face gives it the same name. A face counts into a
-`LakehouseScanReport` where it counts today and asks the module for its lines;
+of either face gives it the same name. A face fills a
+`LakehouseScanReport` and asks the module for its lines;
 the module includes no face's header.
 
 | Fact | Line, on both faces | The managed face printed |
 |---|---|---|
 | the files the snapshot lists, data and delete files, before pruning, and how many of them manifest pruning dropped | `Iceberg files examined`, then `Iceberg files pruned` when something was pruned | `Lakehouse Files Examined`, `Lakehouse Files Pruned` (at zero too) |
 | the task count | `Iceberg scan tasks` | `Lakehouse Scan Tasks` |
+| the run's rescans and row groups, under ANALYZE | `Iceberg rescan calls`, `Iceberg row groups examined`, `Iceberg row groups pruned` | nothing |
 | the runtime join filter | `Iceberg retried empty bound probe`, `Iceberg observed join keys`, `Iceberg completed join bound`, `Iceberg files skipped by join` | the same four, in another order |
 | the projected columns | `Lakehouse Projection`: the names as a JSON array and then the number of columns in brackets, or, on the foreign face only, `(all columns)` and the number when the plan names none | `Lakehouse Projected Columns`, the number alone |
 
 On the foreign face `Projection` and `Pushdown` became `Lakehouse Projection`
 and `Lakehouse Pushdown`; the managed face's `Lakehouse Pushdown` keeps its
 name and its text. The superseded names have no alias. A fact a face does not
-count prints no line: the managed face prints no row-group, cache, file-open
-or rescan line and no set-admission count (`Iceberg sparse projection
-checks`). The lines of the managed cut (`Lakehouse Cut …`) are that face's
+count prints no line: the managed face prints no cache or file-open line and
+no set-admission count (`Iceberg sparse projection checks`). The lines of the managed cut (`Lakehouse Cut …`) are that face's
 own and are not changed. A cut prints no `Lakehouse Projection`: it settles
 its projection only at the certified pin, where it may widen the plan's list
 or drop it, so it keeps its candidate and applied column counts.
@@ -218,10 +218,16 @@ or drop it, so it keeps its candidate and applied column counts.
 `Lakehouse Projection` names the plan's list, not every column the reader
 decodes: the key columns of an equality delete, for example, are read as well.
 
+Telemetry reads the same report. Each face fills it in one function, and
+`scan_report.c` writes the scan's record from it, so an entry of the event's
+`scans` array has the same keys whichever face it describes
+([spec 19 section 4](19-query-shape-taxonomy-and-cost-model.md#4-telemetry-contract-l0)).
+
 Verified by [`scan-vocabulary-check.py`](../../src/test/lakehouse/fixtures/scan-vocabulary-check.py):
 one query on each face, the shared facts equal by name and value (the files
 skipped by the join may differ by one, so each count is checked as 8 or 9), the old
-names absent from each face, and the plan-side cases of `Lakehouse
+names absent from each face, the telemetry records of the two faces compared
+key by key, and the plan-side cases of `Lakehouse
 Projection` on the foreign face, a dropped column included, and a name that
 needs escaping on each face; and by
 [`managed-projection-check.py`](../../src/test/lakehouse/fixtures/managed-projection-check.py)

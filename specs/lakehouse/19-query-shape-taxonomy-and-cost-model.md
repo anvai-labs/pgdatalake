@@ -40,7 +40,7 @@ switch controls this rule. It is on by default in the fork and, since
 2026-12-17, in the stock PG19 package.
 
 The fork records physical semi joins, anti joins and regular SubPlan references
-under `reader_event.shape`. Each detailed FDW scan carries PostgreSQL's
+under `reader_event.shape`. Each detailed scan carries PostgreSQL's
 `estimated_rows_per_scan`, observed `rescan_calls`, and the kernel's
 `file_open_queue` counters. A rescan callback counts a rewind request.
 It can precede the first tuple and can reopen zero or many files. Compare it
@@ -413,10 +413,10 @@ The fork's 1.28 extension records one versioned `reader_event jsonb` per
 captured execution in the private `lakehouse.query_stats` table. Capture
 requires an explicit administrator opt-in. The ordinary
 published FDW and managed TableAM scan both contribute backend I/O. The
-FDW supplies plan-node file and row-group coverage. The managed reader
-reports footer decisions for published files opened by the TableAM row cursor. The stock FDW
-exposes execution counters in EXPLAIN. Embedded callers can read typed
-file and group counts from the shared Rust plan and batch stream.
+scans of both faces supply plan-node file and row-group coverage. The managed
+reader also reports footer decisions for published files opened by the TableAM
+row cursor. The stock FDW exposes execution counters in EXPLAIN. Embedded
+callers can read typed file and group counts from the shared Rust plan and batch stream.
 
 | Training need | Representation and measurement scope |
 |---|---|
@@ -425,8 +425,8 @@ file and group counts from the shared Rust plan and batch stream.
 | Variable geometry and policy | The v1 event groups `executor`, `origin`, `shape`, `coverage` and a `scans` array. Each scan carries its plan-node ID, projected field counts by fixed/variable width and nullability, estimated plan width, window policy, opened file sizes from manifests, task counts, groups, and requested/peak granted open concurrency and grant waits. A nullable join-bound record describes build completion, observed keys and whether completion preceded first probe demand. |
 | Retain history on Iceberg | The tenant archive takes the same six ordinary scalar columns plus `reader_event text` (UTF-8 JSON). Long training scans can project those physical Parquet columns. Upgrade both the managed table and its enrolled Iceberg schema. Existing archives can drain historical scalar-only rows. New events stay in the local retention window until the complete archive schema is available. The operator share function refuses the private raw-event archive. |
 
-**Parallel join bounds (2026-12-13).** For an eligible parallel FDW
-probe, `files.join_skipped` and `join_bound.observed_nonnull_keys` include
+**Parallel join bounds (2026-12-13).** For an eligible parallel
+probe of either face, `files.join_skipped` and `join_bound.observed_nonnull_keys` include
 all participants. The leader accounts for each DSM epoch once, including
 when it did not pull any rows. Count skipped file claims and non-NULL key
 observations in the installed slots across passes. A build row contributing
@@ -434,6 +434,36 @@ to two slots can count twice. Active and complete flags describe the most
 recent pass. A retry can reopen a previously skipped file, so derive actual
 savings from the matching request controls. Other scan counters retain their
 existing scope. See [module 02d](modules/02d-embedded-published-reader.md#physical-tile-selection).
+
+**Scans of either face (2026-12-22).** The `scans` array describes foreign
+scans and managed scans, and `face` in each entry is `foreign` or `managed`.
+A managed table read through the custom scan or through core's sequential scan
+has an entry when its scan opened a session on published files. In a
+statement that runs without workers, a serial managed scan opens at its first
+read, so one that was never read (`LIMIT 0`, a cursor closed before its first
+`FETCH`) has no entry, where a foreign scan has one. In a run with workers it
+can be opened before it is read, and a parallel-aware managed scan always is.
+Both then have an entry. The counts of an entry are the leader's, except the join fields described
+above. The limit of 32 entries and `scans_truncated` cover both faces.
+`coverage.fdw_scans`, `coverage.row_groups_examined`,
+`coverage.row_groups_pruned` and the generated columns still describe foreign
+scans only.
+
+Three keys need care when the faces are compared:
+
+- `rescan_calls` counts the executor's calls on a foreign scan and on a managed
+  custom scan. A managed table read through core's sequential scan misses a
+  call that comes before its first read, because core opens that scan only then.
+- `policy` holds the settings a scan ran under. A foreign scan takes them at
+  executor start. A managed scan takes them when it opens, except
+  `join_key_pruning` and, on a table without a capture binding,
+  `rowgroup_pruning`: the custom scan takes those two at executor start, where
+  the join filter is attached. `lakehouse.rowgroup_pruning = off` does not stop
+  a managed table without a binding from pruning by a pushed predicate, so such
+  a scan records `true`.
+- `file_open` in a parallel plan: a foreign participant opens one file at a
+  time outside this accounting, so its `peak_grant` is 0. A managed participant
+  records its grants.
 
 **Managed row-group coverage.** The optional `coverage.managed_published`
 object records `file_opens`, `row_groups_examined` and `row_groups_pruned`.
@@ -464,7 +494,8 @@ cut may have data I/O and no measured FDW groups. Parallel plans retain
 leader observations in JSON and leave the whole-query I/O and group columns
 NULL. Historical records have NULL for all six new fields. Measured zero
 means a supported measurement observed none. Up to 32 scan details are
-stored per execution with a truncation flag, while totals cover the tree.
+stored per execution with a truncation flag, while totals cover every foreign
+scan in the tree.
 The v1 event omits SQL, key values, object locators and credentials.
 
 Administrators can set `lakehouse.telemetry_storage_attempts` (default off)

@@ -273,12 +273,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	state->projection_csv = proj.data;
 	state->source.projection = proj.data;
 	state->projected_fields = proj_col;
-	state->window_mode = lakehouse_read_window_growth;
-	state->parallel_ranges = lakehouse_parallel_small_ranges;
-	state->cache_enabled = lakehouse_cache_enabled;
-	state->join_pruning_enabled = lakehouse_join_key_pruning;
-	state->rowgroup_pruning_enabled = lakehouse_rowgroup_pruning;
-	state->read_coalescing = lakehouse_read_coalescing;
+	lakehouse_read_policy_capture(&state->policy);
 
 	/*
 	 * slice 15/19: translated-quals JSON + time travel selector ride in
@@ -631,6 +626,29 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 	return slot;
 }
 
+/* What this process's scan did, for EXPLAIN and telemetry. */
+bool
+lakehouse_foreign_scan_report(ForeignScanState *node, LakehouseScanReport *report)
+{
+	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+
+	if (state == NULL || state->count_exec || state->session == NULL)
+		return false;
+	report->face = "foreign";
+	report->policy = state->policy;
+	lakehouse_scan_report_columns(report, RelationGetDescr(node->ss.ss_currentRelation),
+								  state->slot_index);
+	report->counts_rescans = true;
+	report->rescan_calls = state->rescan_calls;
+	lakehouse_scan_report_source(report, &state->source);
+	report->counts_row_groups = true;
+	report->file_open = state->file_open;
+	lakehouse_scan_report_join(report, &state->join, state->source.retried);
+	report->counts_join_projection_checks = true;
+	report->join_projection_checks = state->join.join_projection_checks;
+	return true;
+}
+
 /*
  * EXPLAIN visibility (00-goals #3, doc 01 §4): show what the scan will
  * actually do — catalog endpoint, table identity, task count, rows.
@@ -649,28 +667,15 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 	if (es->analyze && state->helpers != NULL)
 		lakehouse_helper_source_explain(state->helpers, es);
 #endif
+	if (!state->count_exec)
+		lakehouse_foreign_scan_report(node, &report);
 	if (es->analyze && !state->count_exec)
 	{
 		/* The scan's own counts and the join filter's lines: one vocabulary. */
-		report.counts_rescans = true;
-		report.rescan_calls = state->rescan_calls;
-		report.counts_row_groups = true;
-		report.row_groups_examined = state->source.opens.groups;
-		report.row_groups_pruned = state->source.opens.groups_pruned;
 		lakehouse_scan_report_explain_counts(&report, es);
 		if (state->exact_schema_changed)
 			ExplainPropertyBool("Lakehouse exact-scan schema changed", true, es);
-		if (state->join.join_deps != NIL)
-		{
-			report.join = true;
-			report.join_keys_observed = state->join.observed_build_keys;
-			report.join_bound_completed = state->join.join_bound_active;
-			report.join_files_skipped = state->join.join_files_skipped;
-			report.join_empty_probe_retried = state->source.retried;
-			report.counts_join_projection_checks = true;
-			report.join_projection_checks = state->join.join_projection_checks;
-			lakehouse_scan_report_explain_join(&report, es);
-		}
+		lakehouse_scan_report_explain_join(&report, es);
 	}
 	if (es->analyze && state->file_open.peak_grant > 0 &&
 		(state->file_open.requested > 1 || state->file_open.waits > 0))
@@ -700,15 +705,7 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 								   state->opts.table)
 						: state->opts.table, es);
 	ExplainPropertyText("Lakehouse endpoint", state->opts.endpoint, es);
-	{
-		uint64		before = pg_datalake_scan_files_before_pruning(state->session);
-		uint64		after = pg_datalake_scan_files_after_pruning(state->session);
-
-		report.files_examined = before;
-		report.files_pruned = after < before ? before - after : 0;
-		report.tasks = state->source.tasks;
-		lakehouse_scan_report_explain_plan(&report, es);
-	}
+	lakehouse_scan_report_explain_plan(&report, es);
 	if (es->analyze)
 	{
 		FileOpenStats file_open = pg_datalake_scan_file_open_stats(state->session);

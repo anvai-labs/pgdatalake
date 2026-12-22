@@ -2231,6 +2231,8 @@ typedef struct LakehouseTableScanDescData
 	ScanSession *session;
 	/* Which file is read, its handle and the current batch. */
 	LakehouseBatchSource source;
+	LakehouseReadPolicy policy; /* the settings at scan begin */
+	uint64		rescan_calls;
 	LakehouseHelperSource helpers;	/* attached for a CustomScan only */
 	LakehouseFileOpen file_open;
 	MemoryContextCallback cleanup;
@@ -2558,6 +2560,7 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 {
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 
+	lakehouse_read_policy_capture(&scan->policy);
 	scan->file_open.requested = lakehouse_file_open_concurrency;
 	scan->source.file_open = &scan->file_open;
 	scan->source.observe = lakehouse_telemetry_managed_file_open;
@@ -3072,32 +3075,52 @@ lakehouse_export_scan_plan(TableScanDesc bscan, bool *has_session,
 	return copy;
 }
 
+/* How a cut was applied, for EXPLAIN: its pruning and the columns it reads. */
 bool
-lakehouse_managed_scan_explain_stats(TableScanDesc scan,
-									 uint64 *tasks_out,
-									 uint64 *files_examined_out,
-									 uint64 *files_pruned_out, int *projected_out)
+lakehouse_managed_scan_cut_stats(TableScanDesc scan, int *projected_out)
 {
 	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
 
-	*tasks_out = 0;
-	*files_examined_out = 0;
-	*files_pruned_out = 0;
-	*projected_out = 0;
-	if (lscan == NULL)
-		return false;
-	if (lscan->cut_installed && lscan->capture_bound)
-		*projected_out = bms_num_members(lscan->projection_bms);
-	*tasks_out = lscan->source.tasks;
-	if (lscan->session != NULL)
-	{
-		uint64		before = pg_datalake_scan_files_before_pruning(lscan->session);
-		uint64		after = pg_datalake_scan_files_after_pruning(lscan->session);
-
-		*files_examined_out = before;
-		*files_pruned_out = (after < before) ? (before - after) : 0;
-	}
+	*projected_out = lscan->cut_installed && lscan->capture_bound ?
+		bms_num_members(lscan->projection_bms) : 0;
 	return lscan->cut_pruning_applied;
+}
+
+/* What this process's scan did, for EXPLAIN and telemetry. */
+bool
+lakehouse_managed_scan_report(TableScanDesc bscan, const LakehouseReadPolicy *at_start,
+							  LakehouseScanReport *report)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	report->face = "managed";
+	report->policy = scan->policy;
+
+	/*
+	 * The join filter was attached, or not, under the settings at executor
+	 * start.  A bound scan plans its cut under those at its open.
+	 */
+	if (at_start != NULL)
+	{
+		report->policy.join_pruning = at_start->join_pruning;
+		if (!scan->capture_bound)
+			report->policy.rowgroup_pruning = at_start->rowgroup_pruning;
+	}
+
+	/* A pushed predicate prunes an ordinary scan whatever the setting says. */
+	if (!scan->capture_bound && scan->opts.predicate_json != NULL)
+		report->policy.rowgroup_pruning = true;
+	report->counts_rescans = true;
+	report->rescan_calls = scan->rescan_calls;
+	report->counts_row_groups = true;
+	lakehouse_scan_report_source(report, &scan->source);
+	report->file_open = scan->file_open;
+	if (scan->slot_index != NULL)
+		lakehouse_scan_report_columns(report, RelationGetDescr(scan->rs_base.rs_rd),
+									  scan->slot_index);
+	if (scan->join != NULL)
+		lakehouse_scan_report_join(report, scan->join, scan->join->join_retried_unpruned);
+	return scan->session != NULL;
 }
 
 static void
@@ -3125,6 +3148,7 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	 * Rewind the existing scan without resolving another Iceberg pin or
 	 * reloading the staged payloads from the ledger.
 	 */
+	scan->rescan_calls++;
 	lakehouse_batch_source_rewind(&scan->source);
 	scan->batch_cursor = 0;
 	scan->staged_pos = 0;

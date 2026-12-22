@@ -122,6 +122,32 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
         assert reset == cold and disabled == {}, (reset, disabled)
 
 
+# What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,
+# and where the telemetry record of the same run holds it.
+RECORDED = {
+    "Iceberg file open requested width": ("file_open", "requested"),
+    "Iceberg file open peak grant": ("file_open", "peak_grant"),
+    "Iceberg file open waits": ("file_open", "waits"),
+    "Iceberg file open waves": ("file_open_queue", "waves"),
+    "Iceberg file open peak wave size": ("file_open_queue", "peak_wave_files"),
+    "Iceberg footer lookahead started": ("file_open_queue", "lookahead_started"),
+    "Iceberg footer lookahead reused": ("file_open_queue", "lookahead_reused"),
+    "Iceberg footer lookahead deferred": ("file_open_queue", "lookahead_deferred"),
+    "Iceberg footer lookahead discarded": ("file_open_queue", "lookahead_discarded"),
+    "Iceberg footer lookahead buffered": ("file_open_queue", "lookahead_buffered"),
+}
+
+
+def assert_recorded(sql, plan):
+    """One telemetry event holds exactly the counts this EXPLAIN printed."""
+    events = sql("SELECT reader_event->'scans' FROM lakehouse.query_stats "
+                 "ORDER BY captured_at DESC LIMIT 20").splitlines()
+    printed = {where: plan[line] for line, where in RECORDED.items()}
+    records = [{where: scans[0][where[0]][where[1]] for where in RECORDED.values()}
+               for scans in map(json.loads, events) if len(scans) == 1]
+    assert printed in records, (printed, records)
+
+
 def check(args, directory):
     vector = json.loads(VECTOR_PATH.read_text())
     managed = args.module.name == "lakehouse.so"
@@ -263,7 +289,26 @@ def check(args, directory):
                   AND row_groups_examined IS NULL
                 ORDER BY captured_at DESC LIMIT 1
             """))
-            assert event["coverage"]["fdw_scans"] == 0 and not event["scans"], event
+            assert event["coverage"]["fdw_scans"] == 0, event
+            assert [scan["face"] for scan in event["scans"]] == ["managed"], event
+            # Its files opened together: the record holds the queue and the grant.
+            queue, grant = event["scans"][0]["file_open_queue"], event["scans"][0]["file_open"]
+            assert queue["waves"] > 0 and queue["peak_wave_files"] > 1, event
+            assert grant["requested"] == 32 and grant["peak_grant"] >= queue["peak_wave_files"], event
+            # A cut plans its read under the settings at its open, and its record
+            # names those: the setting changes between the plan, or the cursor's
+            # DECLARE, and the first fetch.
+            by_key = "SELECT score FROM cut_events WHERE score = 12"
+            for late in (f"SET plan_cache_mode = force_generic_plan; PREPARE by_key AS {by_key}; "
+                         "EXPLAIN (COSTS OFF) EXECUTE by_key; SET lakehouse.rowgroup_pruning = off; EXECUTE by_key;",
+                         f"BEGIN; DECLARE by_key CURSOR FOR {by_key}; SET LOCAL lakehouse.rowgroup_pruning = off; "
+                         "FETCH ALL FROM by_key; CLOSE by_key; COMMIT;"):
+                shown = sql("SET lakehouse.rowgroup_pruning = on; SET ROLE batch; " + late)
+                assert shown.splitlines()[-1] == "12", shown
+                record = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                        "ORDER BY captured_at DESC LIMIT 1"))["scans"]
+                assert [scan["face"] for scan in record] == ["managed"], record
+                assert record[0]["policy"]["rowgroup_pruning"] is False, (late, record)
             # Exercise the same relational rule through a managed cut with
             # both published duplicates and a transaction-visible overlay.
             membership = ("SELECT a.score FROM cut_events a WHERE (SELECT count(*) "
@@ -447,9 +492,14 @@ def check(args, directory):
                 assert owner.result()
             plan = json.loads(survivor.result())[0]["Plan"]
             assert plan["Iceberg file open waits"] >= 1 and plan["Actual Rows"] == len(expected), plan
+            if managed:
+                assert_recorded(sql, plan)
         # Check that every permit is available again after cancellation and exit.
         plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
         assert plan["Iceberg file open peak wave size"] == limit and plan["Iceberg file open waits"] == 0, plan
+        if managed:
+            assert plan["Iceberg footer lookahead started"] > 0, plan
+            assert_recorded(sql, plan)
         print(json.dumps(dict(server=sql("SHOW server_version"), requested=32, limit=limit,
                               idle_wave=plan["Iceberg file open peak wave size"], rows=len(expected), managed_cut=managed, overlay_rows=1 if managed else 0,
                               canceled_waiter="COUNT", terminated_waiter="ANALYZE", canceled_active=True, terminated_active=True)))
