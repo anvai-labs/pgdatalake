@@ -25,6 +25,7 @@ pub use reuse::ranges::{
 pub mod catalog;
 pub mod ffi;
 pub mod join_estimate;
+mod lock;
 #[cfg(feature = "host-integration")]
 pub mod managed_delete;
 #[cfg(feature = "host-integration")]
@@ -68,5 +69,7 @@ pub(crate) mod stats_head;
 pub mod storage;
 #[cfg(all(test, feature = "host-integration"))]
 mod test_fault;
+#[cfg(test)]
+mod test_poison;
 #[cfg(feature = "host-integration")]
 pub mod writer;

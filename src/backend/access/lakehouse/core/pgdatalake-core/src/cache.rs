@@ -7,7 +7,7 @@
 
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// One cached entry: bytes + position in the LRU order.
 struct Entry {
@@ -46,7 +46,7 @@ pub fn enabled() -> bool {
 pub fn clear() {
     #[cfg(feature = "host-integration")]
     crate::reuse::ranges::clear();
-    let _released = global().inner.lock().unwrap().reset();
+    let _released = global().lock().reset();
     global().release_reservations();
     crate::memory::front::flush_all();
 }
@@ -99,11 +99,15 @@ impl BlockCache {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, CacheInner> {
+        lock_cache(&self.inner)
+    }
+
     /// Change the payload budget without replacing the cache that live
     /// scope guards registered. Bulk shrink orders victims once, avoiding
     /// a full hash-table walk per eviction on a large SET LOCAL or RESET.
     pub fn set_max_bytes(&self, max_bytes: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.max_bytes = max_bytes;
         if inner.used <= max_bytes {
             return;
@@ -128,7 +132,7 @@ impl BlockCache {
 
     /// Return the credit of every entry that died since the last call.
     pub(crate) fn release_reservations(&self) {
-        let reservations = std::mem::take(&mut self.inner.lock().unwrap().reservations);
+        let reservations = std::mem::take(&mut self.lock().reservations);
         for reservation in reservations {
             crate::memory::front::release(reservation);
         }
@@ -255,9 +259,7 @@ impl BlockCache {
     /// an entry before the scan actually reaches it.
     #[cfg(feature = "host-integration")]
     pub(crate) fn holds_whole(&self, io: &StorageIo, key: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock()
             .map
             .contains_key(&Self::scoped_key(io, "", key, None))
     }
@@ -275,13 +277,13 @@ impl BlockCache {
     /// The cache must be enabled.
     pub(crate) fn keep_bytes(&self, io: &StorageIo, key: &str, bytes: &[u8], fetched: bool) {
         if fetched {
-            self.inner.lock().unwrap().fetched += bytes.len() as u64;
+            self.lock().fetched += bytes.len() as u64;
         }
         self.fill(io, Self::scoped_key(io, "", key, None), bytes);
     }
 
     fn lookup(&self, key: &CacheKey) -> Option<Vec<u8>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
         let hit = inner.map.get_mut(key).map(|entry| {
@@ -305,7 +307,7 @@ impl BlockCache {
     }
 
     fn fill_read(&self, io: &StorageIo, key: CacheKey, bytes: Vec<u8>) -> Vec<u8> {
-        self.inner.lock().unwrap().fetched += bytes.len() as u64;
+        self.lock().fetched += bytes.len() as u64;
         self.fill(io, key, &bytes);
         bytes
     }
@@ -320,20 +322,20 @@ impl BlockCache {
         }
         // Past its own cap, an entry is never taken: counted before any
         // credit is asked for it.
-        if cost > self.inner.lock().unwrap().max_bytes {
-            self.inner.lock().unwrap().rejected += cost;
+        if cost > self.lock().max_bytes {
+            self.lock().rejected += cost;
             return;
         }
         let credit = crate::memory::front::acquire(cost);
         let budget = match credit {
             crate::memory::front::Credit::Granted(reservation) => Some(reservation),
             crate::memory::front::Credit::Refused => {
-                self.inner.lock().unwrap().rejected += cost;
+                self.lock().rejected += cost;
                 return;
             }
             crate::memory::front::Credit::Unbudgeted => None,
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if cost > inner.max_bytes {
             inner.rejected += cost;
             drop(inner);
@@ -389,7 +391,7 @@ impl BlockCache {
     /// (hits, misses) — test/diagnostics only.
     #[must_use]
     pub fn counters(&self) -> (u64, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         (inner.hits, inner.misses)
     }
 
@@ -403,7 +405,7 @@ impl BlockCache {
     /// (§6.3a: the block cache IS the reader's stats surface).
     #[must_use]
     pub fn stats(&self) -> (u64, u64, u64, usize, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         (
             inner.hits,
             inner.misses,
@@ -416,7 +418,7 @@ impl BlockCache {
     /// Tracked memory of this cache (memory plan M0). Diagnostics only.
     #[must_use]
     pub fn memory_stats(&self) -> crate::memory::MemoryStats {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         crate::memory::MemoryStats {
             charged: inner.used,
             entries: inner.map.len(),
@@ -430,14 +432,14 @@ impl BlockCache {
 
     #[must_use]
     pub fn fetched_bytes(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         inner.fetched
     }
 
     /// The entry count and the bytes kept under the storage handle `scope`.
     #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn scoped_entries(&self, scope: &str) -> (usize, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         inner
             .map
             .iter()
@@ -465,6 +467,19 @@ pub fn global() -> &'static BlockCache {
     GLOBAL.get_or_init(|| BlockCache::new(256 * 1024 * 1024))
 }
 
+/// Lock a cache. A panic under the lock can leave the map and its byte
+/// count in disagreement, so the first user after one forgets every entry:
+/// a miss, never a wrong answer. Their credit goes back at the next release
+/// pass and the counters go on.
+fn lock_cache(cache: &Mutex<CacheInner>) -> MutexGuard<'_, CacheInner> {
+    cache.lock().unwrap_or_else(|poisoned| {
+        let mut inner = poisoned.into_inner();
+        inner.forget_all();
+        cache.clear_poison();
+        inner
+    })
+}
+
 impl CacheInner {
     /// Remove the entries `doomed` names, retiring each.
     fn remove_where(&mut self, doomed: impl Fn(&Entry) -> bool) {
@@ -482,13 +497,18 @@ impl CacheInner {
             .extend(dead.into_iter().filter_map(|entry| entry.budget));
     }
 
+    /// Forget every entry and keep the counters. Returns the bytes released.
+    fn forget_all(&mut self) -> u64 {
+        let released = std::mem::take(&mut self.used);
+        self.remove_where(|_| true);
+        self.released += released;
+        released
+    }
+
     /// Forget every entry: the hit, miss and fetched counters start over,
     /// the release is still counted. Returns the bytes released.
     fn reset(&mut self) -> u64 {
-        let released = self.used;
-        self.remove_where(|_| true);
-        self.released += released;
-        self.used = 0;
+        let released = self.forget_all();
         self.hits = 0;
         self.misses = 0;
         self.fetched = 0;
@@ -555,15 +575,15 @@ impl ScopeGuard {
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
+        #[cfg(all(test, feature = "host-integration"))]
+        crate::test_fault::trip("read handle end");
         let caches = self
             .caches
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reservations = Vec::new();
         for cache in caches.iter().filter_map(Weak::upgrade) {
-            let mut inner = cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = lock_cache(&cache);
             inner.forget_scope(&self.scope);
             // The handle's end is where its credit goes back.
             reservations.append(&mut inner.reservations);
@@ -953,6 +973,58 @@ mod tests {
         let stats = cache.memory_stats();
         assert_eq!((stats.released, stats.charged), (10, 0));
         assert!(cache.lookup(&key).is_none());
+    }
+
+    /// A panic under the lock can leave the map and its byte count in
+    /// disagreement. The next user drops the entries, a miss and never a
+    /// wrong answer, and returns their credit. The counters go on.
+    #[test]
+    fn a_poisoned_cache_empties_once_and_returns_its_credit() {
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(1 << 20);
+        let key = BlockCache::scoped_key(&io, "", "before", None);
+        cache.fill(&io, key.clone(), b"0123456789");
+        assert!(cache.lookup(&key).is_some());
+        {
+            let mut inner = cache.inner.lock().unwrap();
+            inner.map.get_mut(&key).unwrap().budget = Some(7);
+            inner.used = 3;
+        }
+        crate::test_poison::poison(|| cache.inner.lock());
+
+        assert_eq!(cache.stats(), (1, 0, 0, 0, 0));
+        assert_eq!(cache.memory_stats().charged, 0);
+        assert_eq!(cache.inner.lock().unwrap().reservations, [7]);
+        cache.release_reservations();
+        assert_eq!(cache.lock().reservations, [] as [u64; 0]);
+
+        // The cache works again: a later fill stays.
+        cache.fill(&io, key.clone(), b"0123456789");
+        assert_eq!(cache.lookup(&key).unwrap(), b"0123456789");
+        cache.set_max_bytes(0);
+        assert_eq!(cache.stats(), (2, 0, 0, 0, 0));
+    }
+
+    /// The last clone of a handle can go while a statement is aborting, so
+    /// its end must not panic on a cache another panic left behind.
+    #[test]
+    fn a_handle_ends_over_a_poisoned_cache() {
+        let (dir, local) = fixture();
+        let cache = BlockCache::new(1 << 20);
+        let io = StorageIo::test_remote_handle(
+            Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            "remote:test-poisoned-end",
+        );
+        cache.fill(&io, BlockCache::scoped_key(&io, "", "own", None), b"rows");
+        cache.fill(
+            &local,
+            BlockCache::scoped_key(&local, "", "other", None),
+            b"more",
+        );
+        crate::test_poison::poison(|| cache.inner.lock());
+        drop(io);
+        assert!(!cache.inner.is_poisoned());
+        assert_eq!(cache.stats(), (0, 0, 0, 0, 0));
     }
 
     #[test]

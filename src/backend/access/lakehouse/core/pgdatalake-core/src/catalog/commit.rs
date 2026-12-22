@@ -181,14 +181,7 @@ impl PreparedPublication {
     /// Submit after the durable send fence authorizes this exact digest.
     /// Consumes the proposal and sends without retries or redirect handling.
     pub fn submit(self) -> Result<CommitTableResponse, RestError> {
-        if self
-            .catalog
-            .prefix
-            .lock()
-            .expect("prefix mutex poisoned")
-            .as_ref()
-            != self.prefix.as_ref()
-        {
+        if self.catalog.current_prefix() != self.prefix {
             return Err(RestError::Http(
                 "catalog route changed after append preparation".into(),
             ));
@@ -369,7 +362,7 @@ impl RestCatalog {
                 "staged append request exceeds 64 KiB".into(),
             ));
         }
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         Ok(PreparedPublication {
             catalog: self.clone(),
             url: self.commit_url(namespace, table, prefix.as_deref()),
@@ -435,7 +428,7 @@ impl RestCatalog {
                 "staged append request exceeds 64 KiB".into(),
             ));
         }
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         Ok(PreparedPublication {
             catalog: self.clone(),
             url: self.commit_url(namespace, table, prefix.as_deref()),
@@ -455,7 +448,7 @@ impl RestCatalog {
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
     ) -> Result<CommitTableResponse, RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let url = self.commit_url(namespace, table, prefix.as_deref());
         self.post_commit_payload(&url, serialize_commit(requirements, updates)?)
     }

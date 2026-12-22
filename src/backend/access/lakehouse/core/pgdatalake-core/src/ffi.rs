@@ -24,6 +24,8 @@ mod rewrite_tests;
 pub use rewrite::*;
 #[cfg(test)]
 mod managed_read_tests;
+#[cfg(all(test, feature = "host-integration"))]
+mod panic_tests;
 #[cfg(test)]
 mod physical_row_tests;
 #[cfg(test)]
@@ -520,7 +522,7 @@ pub unsafe extern "C" fn pg_datalake_scan_import_plan(
         let read = PreparedReadPlan::from_worker_export(export.read, key(), secret())?;
         Ok(ScanSession::with_preferences(read, preferences))
     }));
-    crate::memory::front::flush_all();
+    return_credit();
     match result.unwrap_or_else(|panic| Err(plan_panic_msg(panic.as_ref()))) {
         Ok(session) => Box::into_raw(Box::new(session)),
         Err(e) => {
@@ -907,7 +909,7 @@ unsafe fn return_read_handle<T>(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut T {
-    crate::memory::front::flush_all();
+    return_credit();
     match result {
         Ok(s) => {
             if !status_out.is_null() {
@@ -932,10 +934,12 @@ unsafe fn return_read_handle<T>(
 /// that has not been freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_free(session: *mut ScanSession) {
-    if !session.is_null() {
-        drop(unsafe { Box::from_raw(session) });
-        crate::memory::front::flush_all();
-    }
+    contained("scan free", (), || {
+        if !session.is_null() {
+            drop(unsafe { Box::from_raw(session) });
+        }
+    });
+    return_credit();
 }
 
 /// Number of planned tasks (ADDED + EXISTING data/delete files).
@@ -960,14 +964,16 @@ pub unsafe extern "C" fn pg_datalake_scan_tile_end(
     session: *mut ScanSession,
     first_task: u64,
 ) -> u64 {
-    let Some(session) = (unsafe { session.as_ref() }) else {
-        return first_task;
-    };
-    let Ok(start) = usize::try_from(first_task) else {
-        return first_task;
-    };
-    tile_from(&session.read.plan().tasks, start, ReadTileLimits::default())
-        .map_or(first_task, |tile| tile.tasks.end as u64)
+    contained("scan tile end", first_task, || {
+        let Some(session) = (unsafe { session.as_ref() }) else {
+            return first_task;
+        };
+        let Ok(start) = usize::try_from(first_task) else {
+            return first_task;
+        };
+        tile_from(&session.read.plan().tasks, start, ReadTileLimits::default())
+            .map_or(first_task, |tile| tile.tasks.end as u64)
+    })
 }
 
 /// Supply a batch of non-NULL keys observed on the host's authorized build.
@@ -1008,22 +1014,24 @@ pub unsafe extern "C" fn pg_datalake_join_build_complete(
     session: *mut ScanSession,
     field: *const c_char,
 ) -> bool {
-    let Some(s) = session.as_mut() else {
-        return false;
-    };
-    let name = borrow_string(field);
-    if !s.read.is_scoped()
-        || !s
-            .read
-            .schema()
-            .fields
-            .iter()
-            .any(|f| f.name == name && f.r#type == crate::catalog::metadata::IcebergType::Long)
-    {
-        return false;
-    }
-    s.join_hint = s.join_build.pruning_predicate(&name);
-    s.join_hint.is_some()
+    contained("join build complete", false, || {
+        let Some(s) = session.as_mut() else {
+            return false;
+        };
+        let name = borrow_string(field);
+        if !s.read.is_scoped()
+            || !s
+                .read
+                .schema()
+                .fields
+                .iter()
+                .any(|f| f.name == name && f.r#type == crate::catalog::metadata::IcebergType::Long)
+        {
+            return false;
+        }
+        s.join_hint = s.join_build.pruning_predicate(&name);
+        s.join_hint.is_some()
+    })
 }
 
 /// Find the next eligible data task in the original pinned inventory.
@@ -1049,13 +1057,15 @@ pub unsafe extern "C" fn pg_datalake_join_next_task_before(
     start: u64,
     end: u64,
 ) -> u64 {
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        return start;
-    };
-    let len = s.read.plan().tasks.len();
-    let start = usize::try_from(start).unwrap_or(len).min(len);
-    let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
-    (start..end).find(|&i| s.join_keeps_task(i)).unwrap_or(end) as u64
+    contained("join next task", start, || {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return start;
+        };
+        let len = s.read.plan().tasks.len();
+        let start = usize::try_from(start).unwrap_or(len).min(len);
+        let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
+        (start..end).find(|&i| s.join_keeps_task(i)).unwrap_or(end) as u64
+    })
 }
 
 /// Narrow this scan to the files and row groups whose `field` can equal a
@@ -1079,24 +1089,26 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
     hi: i64,
     is_date: bool,
 ) -> bool {
-    let Some(s) = (unsafe { session.as_mut() }) else {
-        return false;
-    };
-    let name = borrow_string(field);
-    match crate::scan::join_range_narrowed(
-        s.read.schema(),
-        s.join_hint.clone(),
-        &name,
-        lo,
-        hi,
-        is_date,
-    ) {
-        Some(hint) => {
-            s.join_hint = Some(hint);
-            true
+    contained("join add range", false, || {
+        let Some(s) = (unsafe { session.as_mut() }) else {
+            return false;
+        };
+        let name = borrow_string(field);
+        match crate::scan::join_range_narrowed(
+            s.read.schema(),
+            s.join_hint.clone(),
+            &name,
+            lo,
+            hi,
+            is_date,
+        ) {
+            Some(hint) => {
+                s.join_hint = Some(hint);
+                true
+            }
+            None => false,
         }
-        None => false,
-    }
+    })
 }
 
 /// Add one complete serial integer build, preserving other installed hints.
@@ -1169,13 +1181,15 @@ pub unsafe extern "C" fn pg_datalake_join_keeps_task(
     session: *const ScanSession,
     index: u64,
 ) -> bool {
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        return true;
-    };
-    match usize::try_from(index) {
-        Ok(i) if i < s.read.plan().tasks.len() => s.join_keeps_task(i),
-        _ => true,
-    }
+    contained("join keeps task", true, || {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return true;
+        };
+        match usize::try_from(index) {
+            Ok(i) if i < s.read.plan().tasks.len() => s.join_keeps_task(i),
+            _ => true,
+        }
+    })
 }
 
 /// Configure file-open concurrency for a serial tile cursor before its first pull.
@@ -1187,9 +1201,11 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
     session: *mut ScanSession,
     width: u32,
 ) {
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.file_open = FileOpenQueue::new(width as usize);
-    }
+    contained("scan file open configure", (), || {
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.file_open = FileOpenQueue::new(width as usize);
+        }
+    });
 }
 
 /// Number of data-file opens this cursor can issue on this pull. A cached
@@ -1203,23 +1219,25 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
     session: *mut ScanSession,
     task: u64,
 ) -> u32 {
-    let (Some(s), Ok(index)) = (unsafe { session.as_mut() }, usize::try_from(task)) else {
-        return 1;
-    };
-    if !s.read.is_scoped() {
-        return 1;
-    }
-    if index >= s.tile_end {
-        s.tile_end = tile_from(&s.read.plan().tasks, index, ReadTileLimits::default())
-            .map_or(index, |tile| tile.tasks.end);
-    }
-    if index == 0 || index >= s.tile_end || !s.join_keeps_task(index) {
-        1
-    } else {
-        s.file_open.requested(index, s.tile_end, |next| {
-            s.join_keeps_task(next) && s.read.same_file_format(index, next)
-        }) as u32
-    }
+    contained("scan file open request", 1, || {
+        let (Some(s), Ok(index)) = (unsafe { session.as_mut() }, usize::try_from(task)) else {
+            return 1;
+        };
+        if !s.read.is_scoped() {
+            return 1;
+        }
+        if index >= s.tile_end {
+            s.tile_end = tile_from(&s.read.plan().tasks, index, ReadTileLimits::default())
+                .map_or(index, |tile| tile.tasks.end);
+        }
+        if index == 0 || index >= s.tile_end || !s.join_keeps_task(index) {
+            1
+        } else {
+            s.file_open.requested(index, s.tile_end, |next| {
+                s.join_keeps_task(next) && s.read.same_file_format(index, next)
+            }) as u32
+        }
+    })
 }
 
 /// Release unused lookahead before rewinding a session's task cursor.
@@ -1228,14 +1246,17 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
 /// `session` must be NULL or an exclusively owned live scan session.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSession) {
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.join_hint = None;
-        session.join_build = crate::published_reader::IntegerBuildDomain::default();
-        session.tile_end = 0;
-        session.file_open.reset();
-        // A detached old row handle cannot mark a rewound scan.
-        session.completed_visible_file = Arc::default();
-    }
+    contained("scan file open rewind", (), || {
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.join_hint = None;
+            session.join_build = crate::published_reader::IntegerBuildDomain::default();
+            session.tile_end = 0;
+            // A detached old row handle cannot mark a rewound scan.
+            session.completed_visible_file = Arc::default();
+            // Last: it ends the handles read ahead.
+            session.file_open.reset();
+        }
+    });
 }
 
 /// Return this scan's file-open observations, or zeroes for a NULL session.
@@ -1345,7 +1366,9 @@ pub unsafe extern "C" fn pg_datalake_scan_v3_position_is_live(
     task_idx: u64,
     position: u64,
 ) -> bool {
-    unsafe { session.as_ref() }.is_some_and(|s| s.read.v3_position_is_live(task_idx, position))
+    contained("v3 position is live", false, || {
+        unsafe { session.as_ref() }.is_some_and(|s| s.read.v3_position_is_live(task_idx, position))
+    })
 }
 
 /// Number of schema fields in the scanned table (spec 19 §4b).
@@ -1572,19 +1595,21 @@ pub unsafe extern "C" fn pg_datalake_scan_column_stats_v2(
     idx: u64,
     out: *mut PgDatalakeColumnStats,
 ) -> bool {
-    let Some(s) = (unsafe { session.as_ref() }) else {
-        return false;
-    };
-    let Ok(index) = usize::try_from(idx) else {
-        return false;
-    };
-    match s.column_stats_v2(index) {
-        Some(stats) if !out.is_null() => {
-            unsafe { *out = stats };
-            true
+    contained("scan column stats", false, || {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return false;
+        };
+        let Ok(index) = usize::try_from(idx) else {
+            return false;
+        };
+        match s.column_stats_v2(index) {
+            Some(stats) if !out.is_null() => {
+                unsafe { *out = stats };
+                true
+            }
+            _ => false,
         }
-        _ => false,
-    }
+    })
 }
 
 /// The scan's pinned Iceberg snapshot id — the basis of the parallel
@@ -1692,9 +1717,11 @@ pub unsafe extern "C" fn pg_datalake_stats_head_new(
 /// `head` must be NULL or a live handle from `pg_datalake_stats_head_new`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_stats_head_free(head: *mut PgDatalakeStatsHead) {
-    if !head.is_null() {
-        drop(unsafe { Box::from_raw(head) });
-    }
+    contained("stats head free", (), || {
+        if !head.is_null() {
+            drop(unsafe { Box::from_raw(head) });
+        }
+    });
 }
 
 /// Did the head come from the memo, with no object read? False for NULL.
@@ -1793,7 +1820,9 @@ pub unsafe extern "C" fn pg_datalake_stats_head_column_stats(
 /// [`crate::stats_head::DEFAULT_CAPACITY`].
 #[no_mangle]
 pub extern "C" fn pg_datalake_stats_memo_capacity(capacity: u32) {
-    crate::stats_head::set_capacity(capacity as usize);
+    contained("stats memo capacity", (), || {
+        crate::stats_head::set_capacity(capacity as usize);
+    });
 }
 
 /// `record_count` of task `idx`; 0 when out of range or session NULL.
@@ -1862,7 +1891,7 @@ impl RowsHandle {
                 Err(panic) => describe_panic(&panic),
             };
             self.invalidate_views();
-            self.rows.discard_batches();
+            contained("rows discard", (), || self.rows.discard_batches());
             self.last_err = Some(error);
         }
         Err(self.last_err.as_deref().expect("terminal advance error"))
@@ -2015,6 +2044,13 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Send the credit that ended handles left behind. An export calls this after
+/// its own work, whose outcome a panic here must not replace. What was not
+/// sent stays pending for the next call.
+fn return_credit() {
+    contained("return read credit", (), crate::memory::front::flush_all);
+}
+
 /// Run an export's body and turn a panic into its own error (RULES §4): the
 /// message goes to `err_buf` and the caller gets `refused`, the value the
 /// export already returns for a failure. For a body that changes the session,
@@ -2023,17 +2059,30 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 /// # Safety
 /// `err_buf` must be NULL or writable for `err_len` bytes.
 unsafe fn guarded<T>(
-    what: &str,
+    what: &'static str,
     refused: T,
     err_buf: *mut c_char,
     err_len: usize,
     body: impl FnOnce() -> T,
 ) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|panic| {
+    let work = || {
+        #[cfg(all(test, feature = "host-integration"))]
+        crate::test_fault::trip(what);
+        body()
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
         let text = format!("{what}: internal panic: {}", panic_message(&panic));
         unsafe { set_err(err_buf, err_len, &text) };
         refused
     })
+}
+
+/// [`guarded`] for an export without an error buffer. Its caller sees only
+/// `refused`, so that must be a value it already handles safely; the panic
+/// itself is on stderr, the server log.
+fn contained<T>(what: &'static str, refused: T, body: impl FnOnce() -> T) -> T {
+    // SAFETY: a NULL buffer takes no message.
+    unsafe { guarded(what, refused, std::ptr::null_mut(), 0, body) }
 }
 
 fn render_row(rows: &mut crate::parquet::ParquetRows) -> Result<(Vec<CString>, Vec<bool>), String> {
@@ -2356,28 +2405,36 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *const c_char {
-    let Some(h) = rows.as_mut() else {
-        unsafe { set_err(err_buf, err_len, "NULL rows handle") };
-        return std::ptr::null();
-    };
-    h.fallback_cell = {
-        let Some(view) = h.current_batch.as_ref() else {
-            unsafe { set_err(err_buf, err_len, "no current batch") };
-            return std::ptr::null();
-        };
-        let Some(cview) = view.cols.get(col as usize) else {
-            unsafe { set_err(err_buf, err_len, "column out of range") };
-            return std::ptr::null();
-        };
-        if batch_row as usize >= view.rows {
-            unsafe { set_err(err_buf, err_len, "batch row out of range") };
-            return std::ptr::null();
-        }
-        let r = batch_row as usize;
-        // SAFETY: the rows handle still owns this batch and its spans.
-        unsafe { render_batch_cell(cview, r) }
-    };
-    h.fallback_cell.as_ptr()
+    guarded(
+        "rows batch cell text",
+        std::ptr::null(),
+        err_buf,
+        err_len,
+        || {
+            let Some(h) = rows.as_mut() else {
+                unsafe { set_err(err_buf, err_len, "NULL rows handle") };
+                return std::ptr::null();
+            };
+            h.fallback_cell = {
+                let Some(view) = h.current_batch.as_ref() else {
+                    unsafe { set_err(err_buf, err_len, "no current batch") };
+                    return std::ptr::null();
+                };
+                let Some(cview) = view.cols.get(col as usize) else {
+                    unsafe { set_err(err_buf, err_len, "column out of range") };
+                    return std::ptr::null();
+                };
+                if batch_row as usize >= view.rows {
+                    unsafe { set_err(err_buf, err_len, "batch row out of range") };
+                    return std::ptr::null();
+                }
+                let r = batch_row as usize;
+                // SAFETY: the rows handle still owns this batch and its spans.
+                unsafe { render_batch_cell(cview, r) }
+            };
+            h.fallback_cell.as_ptr()
+        },
+    )
 }
 
 /// Whether column `idx` of the current row is NULL.
@@ -2459,10 +2516,12 @@ pub unsafe extern "C" fn pg_datalake_rows_row_groups_total(rows: *const RowsHand
 /// `rows` must be NULL or a pointer returned by `pg_datalake_rows_open`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_close(rows: *mut RowsHandle) {
-    if !rows.is_null() {
-        drop(Box::from_raw(rows));
-        crate::memory::front::flush_all();
-    }
+    contained("rows close", (), || {
+        if !rows.is_null() {
+            drop(Box::from_raw(rows));
+        }
+    });
+    return_credit();
 }
 
 /// Classification of the latest commit error for PostgreSQL callers.
@@ -2777,19 +2836,21 @@ pub unsafe extern "C" fn pg_datalake_write_push(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
-    let Some(ws) = (unsafe { ws.as_mut() }) else {
-        unsafe { set_err(err_buf, err_len, "write push: NULL session") };
-        return false;
-    };
-    let cells = match parse_row_for(ws, row_json) {
-        Ok(Some(c)) => c,
-        Ok(None) => return true,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &e) };
+    guarded("write push", false, err_buf, err_len, || {
+        let Some(ws) = (unsafe { ws.as_mut() }) else {
+            unsafe { set_err(err_buf, err_len, "write push: NULL session") };
             return false;
-        }
-    };
-    unsafe { push_cells(ws, &cells, 0, err_buf, err_len) }
+        };
+        let cells = match parse_row_for(ws, row_json) {
+            Ok(Some(c)) => c,
+            Ok(None) => return true,
+            Err(e) => {
+                unsafe { set_err(err_buf, err_len, &e) };
+                return false;
+            }
+        };
+        unsafe { push_cells(ws, &cells, 0, err_buf, err_len) }
+    })
 }
 
 fn accept_row(ws: &mut WriteSession, cells: &[crate::parquet::CellValue]) -> Result<(), String> {
@@ -2835,19 +2896,21 @@ pub unsafe extern "C" fn pg_datalake_write_push_sub(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
-    let Some(ws) = (unsafe { ws.as_mut() }) else {
-        unsafe { set_err(err_buf, err_len, "write push: NULL session") };
-        return false;
-    };
-    let cells = match parse_row_for(ws, row_json) {
-        Ok(Some(c)) => c,
-        Ok(None) => return true,
-        Err(e) => {
-            unsafe { set_err(err_buf, err_len, &e) };
+    guarded("write push", false, err_buf, err_len, || {
+        let Some(ws) = (unsafe { ws.as_mut() }) else {
+            unsafe { set_err(err_buf, err_len, "write push: NULL session") };
             return false;
-        }
-    };
-    unsafe { push_cells(ws, &cells, subid, err_buf, err_len) }
+        };
+        let cells = match parse_row_for(ws, row_json) {
+            Ok(Some(c)) => c,
+            Ok(None) => return true,
+            Err(e) => {
+                unsafe { set_err(err_buf, err_len, &e) };
+                return false;
+            }
+        };
+        unsafe { push_cells(ws, &cells, subid, err_buf, err_len) }
+    })
 }
 
 /// Discard every row staged for subtransactions with id `>= from_subid`
@@ -3347,53 +3410,56 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
-    let ws_opt = unsafe { ws.as_mut() };
-    let Some(ws) = ws_opt else {
-        unsafe { set_err(err_buf, err_len, "write set marker: NULL session") };
-        return false;
-    };
-    let fail = |msg: &str| {
-        unsafe { set_err(err_buf, err_len, msg) };
-        false
-    };
-    let hex_opt = unsafe { read_c_str(input_digest_hex) };
-    let Some(hex) = hex_opt else {
-        return fail("write set marker: input digest is missing");
-    };
-    let Some(input_digest) = decode_hex(hex.trim()) else {
-        return fail("write set marker: input digest is not hex");
-    };
-    let Ok(input_digest) = <[u8; 32]>::try_from(input_digest.as_slice()) else {
-        return fail("write set marker: input digest is not 32 bytes");
-    };
-    let ids: Vec<i64> = unsafe { read_c_str(segment_ids_csv) }
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|part| part.trim().parse::<i64>().ok())
-        .collect();
-    if ids.is_empty() {
-        return fail("write set marker: no segment ids");
-    }
-    let Some(ledger_id) = ws.ledger_id.clone() else {
-        return fail("write set marker: no ledger id armed");
-    };
-    let digests_text = unsafe { read_c_str(segment_digests_csv) }.unwrap_or_default();
-    let Some(digests) =
-        crate::catalog::publication::LegacyMarker::parse_segment_digests(&digests_text, ids.len())
-    else {
-        return fail("write set marker: not one 16-hex-digit digest per segment id");
-    };
-    let mut marker = crate::catalog::publication::LegacyMarker::from_digest(
-        input_digest,
-        ids.clone(),
-        ledger_id,
-    );
-    if !marker.attach_segment_digests(&ids, digests) {
-        return fail("write set marker: segment ids repeat, so their digests cannot be paired");
-    }
-    marker.foreign_segments.clone_from(&ws.foreign_segments);
-    ws.marker = Some(marker);
-    true
+    guarded("write set marker", false, err_buf, err_len, || {
+        let ws_opt = unsafe { ws.as_mut() };
+        let Some(ws) = ws_opt else {
+            unsafe { set_err(err_buf, err_len, "write set marker: NULL session") };
+            return false;
+        };
+        let fail = |msg: &str| {
+            unsafe { set_err(err_buf, err_len, msg) };
+            false
+        };
+        let hex_opt = unsafe { read_c_str(input_digest_hex) };
+        let Some(hex) = hex_opt else {
+            return fail("write set marker: input digest is missing");
+        };
+        let Some(input_digest) = decode_hex(hex.trim()) else {
+            return fail("write set marker: input digest is not hex");
+        };
+        let Ok(input_digest) = <[u8; 32]>::try_from(input_digest.as_slice()) else {
+            return fail("write set marker: input digest is not 32 bytes");
+        };
+        let ids: Vec<i64> = unsafe { read_c_str(segment_ids_csv) }
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i64>().ok())
+            .collect();
+        if ids.is_empty() {
+            return fail("write set marker: no segment ids");
+        }
+        let Some(ledger_id) = ws.ledger_id.clone() else {
+            return fail("write set marker: no ledger id armed");
+        };
+        let digests_text = unsafe { read_c_str(segment_digests_csv) }.unwrap_or_default();
+        let Some(digests) = crate::catalog::publication::LegacyMarker::parse_segment_digests(
+            &digests_text,
+            ids.len(),
+        ) else {
+            return fail("write set marker: not one 16-hex-digit digest per segment id");
+        };
+        let mut marker = crate::catalog::publication::LegacyMarker::from_digest(
+            input_digest,
+            ids.clone(),
+            ledger_id,
+        );
+        if !marker.attach_segment_digests(&ids, digests) {
+            return fail("write set marker: segment ids repeat, so their digests cannot be paired");
+        }
+        marker.foreign_segments.clone_from(&ws.foreign_segments);
+        ws.marker = Some(marker);
+        true
+    })
 }
 
 /// Module 03, "A ledger rewound under its identity": name the
@@ -3583,7 +3649,9 @@ pub unsafe extern "C" fn pg_datalake_write_verify_marker(
 /// Per-backend limit for private Parquet spill. Zero closes the descriptor.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_disk_cache_set_kb(kb: i32) {
-    crate::reuse::ranges::set_disk_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+    contained("disk cache size", (), || {
+        crate::reuse::ranges::set_disk_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+    });
 }
 
 /// Update the live policy of the backend that owns the active cursors.
@@ -3739,15 +3807,17 @@ pub unsafe extern "C" fn pg_datalake_instance_dirs_valid(
     err: *mut c_char,
     len: usize,
 ) -> bool {
-    let spec = unsafe { borrow_string(spec) };
-    let data_dir = unsafe { borrow_string(data_dir) };
-    match instance_directories(&spec, 0, &data_dir) {
-        Ok(_) => true,
-        Err(text) => {
-            unsafe { set_err(err, len, &text) };
-            false
+    guarded("instance directories", false, err, len, || {
+        let spec = unsafe { borrow_string(spec) };
+        let data_dir = unsafe { borrow_string(data_dir) };
+        match instance_directories(&spec, 0, &data_dir) {
+            Ok(_) => true,
+            Err(text) => {
+                unsafe { set_err(err, len, &text) };
+                false
+            }
         }
-    }
+    })
 }
 
 /// Apply a changed directory list in the owner. A no-op in a process that
@@ -3762,15 +3832,13 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
     data_dir: *const c_char,
 ) {
     #[cfg(target_os = "linux")]
-    {
+    contained("instance reconfigure", (), || {
         let dirs = unsafe { borrow_string(dirs) };
         let data_dir = unsafe { borrow_string(data_dir) };
         if let Ok(config) = instance_directories(&dirs, system_id, &data_dir) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::reuse::ranges::instance::local::reconfigure(&config);
-            }));
+            crate::reuse::ranges::instance::local::reconfigure(&config);
         }
-    }
+    });
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (dirs, system_id, data_dir);
@@ -3864,10 +3932,12 @@ pub unsafe extern "C" fn pg_datalake_instance_owner(
 /// without a budget, or when the pair is not a limit.
 #[no_mangle]
 pub extern "C" fn pg_datalake_instance_limits(total_bytes: u64, reserve_bytes: u64) {
-    #[cfg(target_os = "linux")]
-    if let Some(limits) = crate::memory::admission::Limits::new(total_bytes, reserve_bytes) {
-        crate::reuse::ranges::instance::local::set_limits(limits);
-    }
+    contained("instance limits", (), || {
+        #[cfg(target_os = "linux")]
+        if let Some(limits) = crate::memory::admission::Limits::new(total_bytes, reserve_bytes) {
+            crate::reuse::ranges::instance::local::set_limits(limits);
+        }
+    });
 }
 
 /// Observe every booked generation once: a confirmed exit frees its credit,
@@ -3875,8 +3945,10 @@ pub extern "C" fn pg_datalake_instance_limits(total_bytes: u64, reserve_bytes: u
 /// never reclaims by itself.
 #[no_mangle]
 pub extern "C" fn pg_datalake_instance_reconcile() {
-    #[cfg(target_os = "linux")]
-    crate::reuse::ranges::instance::local::reconcile();
+    contained("instance reconcile", (), || {
+        #[cfg(target_os = "linux")]
+        crate::reuse::ranges::instance::local::reconcile();
+    });
 }
 
 /// Once a second: refresh mount availability and drain pending unlinks.
@@ -3895,19 +3967,21 @@ pub extern "C" fn pg_datalake_instance_maintain() {
 /// `out` has `cap` writable bytes or is null.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_instance_warning(out: *mut c_char, cap: usize) -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        let Some(warning) = crate::reuse::ranges::instance::local::take_warning() else {
-            return 0;
-        };
-        unsafe { set_err(out, cap, &warning) };
-        warning.len().min(cap.saturating_sub(1))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (out, cap);
-        0
-    }
+    contained("instance warning", 0, || {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(warning) = crate::reuse::ranges::instance::local::take_warning() else {
+                return 0;
+            };
+            unsafe { set_err(out, cap, &warning) };
+            warning.len().min(cap.saturating_sub(1))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (out, cap);
+            0
+        }
+    })
 }
 
 #[no_mangle]
@@ -3936,23 +4010,29 @@ pub extern "C" fn pg_datalake_instance_tick() -> bool {
 
 #[no_mangle]
 pub extern "C" fn pg_datalake_instance_stop() {
-    #[cfg(target_os = "linux")]
-    crate::reuse::ranges::instance::local::stop();
+    contained("instance stop", (), || {
+        #[cfg(target_os = "linux")]
+        crate::reuse::ranges::instance::local::stop();
+    });
 }
 
 /// Start or end a backend-local diagnostic. Old handles hold weak references and cannot retain a detached observer.
 #[no_mangle]
 pub extern "C" fn pg_datalake_validation_age_enable(enabled: bool) {
-    crate::reuse::ranges::set_shadow(enabled.then(crate::ValidationAgeShadow::default));
+    contained("validation age enable", (), || {
+        crate::reuse::ranges::set_shadow(enabled.then(crate::ValidationAgeShadow::default));
+    });
 }
 
 /// Configure the study using the effective host preference.
 #[no_mangle]
 pub extern "C" fn pg_datalake_validation_shadow_configure(enabled: bool, seconds: u32) {
-    let age = crate::ValidationMaxAge::resolve(None, Some(seconds));
-    crate::reuse::ranges::set_shadow(
-        enabled.then(|| crate::ValidationAgeShadow::with_max_age(age)),
-    );
+    contained("validation shadow configure", (), || {
+        let age = crate::ValidationMaxAge::resolve(None, Some(seconds));
+        crate::reuse::ranges::set_shadow(
+            enabled.then(|| crate::ValidationAgeShadow::with_max_age(age)),
+        );
+    });
 }
 
 /// Selected-window counters. The original C statistics struct keeps its layout.
@@ -3988,7 +4068,9 @@ pub extern "C" fn pg_datalake_core_data_cache_prefix_probe(enabled: bool) {
 /// PostgreSQL backend budget for validated Parquet ranges. Zero purges.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
-    crate::reuse::ranges::set_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+    contained("data cache size", (), || {
+        crate::reuse::ranges::set_capacity(u64::try_from(kb).unwrap_or_default() * 1024);
+    });
 }
 
 /// Initialize or resize the per-backend cache on each assignment of
@@ -3998,7 +4080,9 @@ pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
 /// No pointers; always safe.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_cache_init(max_bytes: i64) {
-    crate::cache::global_init(max_bytes.max(0) as u64);
+    contained("cache init", (), || {
+        crate::cache::global_init(max_bytes.max(0) as u64);
+    });
 }
 
 /// Diagnostic counters for the per-backend immutable-path block cache
@@ -4055,7 +4139,10 @@ pub unsafe extern "C" fn pg_datalake_core_memory_stats(
     } else {
         Some(unsafe { borrow_string(owner) })
     };
-    let json = crate::memory::global_json(owner.as_deref());
+    // The caller parses the text, so a refusal is still a document.
+    let json = contained("memory statistics", "null".to_owned(), || {
+        crate::memory::global_json(owner.as_deref())
+    });
     unsafe { set_err(out, cap, &json) };
     json.len()
 }
@@ -4073,26 +4160,28 @@ pub unsafe extern "C" fn pg_datalake_instance_status(
     out: *mut c_char,
     cap: usize,
 ) -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        if path.is_null() {
-            return 0;
+    contained("instance status", 0, || {
+        #[cfg(target_os = "linux")]
+        {
+            if path.is_null() {
+                return 0;
+            }
+            let path = unsafe { borrow_string(path) };
+            let Some(status) = crate::reuse::ranges::instance::local::status(&path) else {
+                return 0;
+            };
+            let Ok(text) = String::from_utf8(status) else {
+                return 0;
+            };
+            unsafe { set_err(out, cap, &text) };
+            text.len()
         }
-        let path = unsafe { borrow_string(path) };
-        let Some(status) = crate::reuse::ranges::instance::local::status(&path) else {
-            return 0;
-        };
-        let Ok(text) = String::from_utf8(status) else {
-            return 0;
-        };
-        unsafe { set_err(out, cap, &text) };
-        text.len()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (path, out, cap);
-        0
-    }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, out, cap);
+            0
+        }
+    })
 }
 
 /// Process-local logical storage operations and consumed bytes. Use an
@@ -4265,7 +4354,9 @@ pub extern "C" fn pg_datalake_core_reuse_scope_set_mode(code: i32) {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64) {
-    crate::reuse::scope::enter(statement);
+    contained("read scope enter", (), || {
+        crate::reuse::scope::enter(statement);
+    });
 }
 
 /// Whether the host is running statement `statement` now: true around its
@@ -4277,7 +4368,9 @@ pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64) {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, running: bool) {
-    crate::reuse::scope::set_running(statement, running);
+    contained("read scope running", (), || {
+        crate::reuse::scope::set_running(statement, running);
+    });
 }
 
 /// Leave the scope of `statement`, and no other: each ends with its own
@@ -4288,9 +4381,11 @@ pub extern "C" fn pg_datalake_core_read_scope_set_running(statement: u64, runnin
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) -> bool {
     if statement != 0 {
-        crate::reuse::scope::leave(statement);
+        contained("read scope leave", (), || {
+            crate::reuse::scope::leave(statement);
+        });
     }
-    crate::memory::front::flush_all();
+    return_credit();
     crate::memory::front::has_pending_releases()
 }
 
@@ -4300,8 +4395,8 @@ pub extern "C" fn pg_datalake_core_read_scope_leave(statement: u64) -> bool {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_scope_clear() {
-    crate::reuse::scope::clear();
-    crate::memory::front::flush_all();
+    contained("read scope clear", (), crate::reuse::scope::clear);
+    return_credit();
 }
 
 /// Enter the scope of the planning cycle the host begins (spec 23 §4):
@@ -4316,7 +4411,9 @@ pub extern "C" fn pg_datalake_core_read_scope_clear() {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_plan_scope_enter() {
-    crate::reuse::scope::enter_plan();
+    contained("plan scope enter", (), || {
+        crate::reuse::scope::enter_plan();
+    });
 }
 
 /// Leave the planning scope. The host calls it once per
@@ -4326,7 +4423,9 @@ pub extern "C" fn pg_datalake_core_plan_scope_enter() {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_plan_scope_leave() {
-    crate::reuse::scope::leave_plan();
+    contained("plan scope leave", (), || {
+        crate::reuse::scope::leave_plan();
+    });
 }
 
 /// Hand the load-table answers of the planning cycle that ended last to the
@@ -4342,7 +4441,9 @@ pub extern "C" fn pg_datalake_core_plan_scope_leave() {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_plan_loads_adopt() {
-    crate::reuse::scope::adopt_plan_loads();
+    contained("plan loads adopt", (), || {
+        crate::reuse::scope::adopt_plan_loads();
+    });
 }
 
 /// Drop the load-table answers of the planning cycle that ended last: the
@@ -4352,7 +4453,9 @@ pub extern "C" fn pg_datalake_core_plan_loads_adopt() {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_plan_loads_drop() {
-    crate::reuse::scope::drop_plan_loads();
+    contained("plan loads drop", (), || {
+        crate::reuse::scope::drop_plan_loads();
+    });
 }
 
 /// Whether this backend keeps each catalog's configuration response from one
@@ -4422,8 +4525,10 @@ pub extern "C" fn pg_datalake_core_reuse_metadata_set_mode(code: i32) {
 /// No pointers; always safe.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_reuse_max_bytes_set(bytes: i32) {
-    crate::reuse::store::global().set_max_bytes(u64::try_from(bytes).unwrap_or(0));
-    crate::memory::front::flush_all();
+    contained("metadata store size", (), || {
+        crate::reuse::store::global().set_max_bytes(u64::try_from(bytes).unwrap_or(0));
+    });
+    return_credit();
 }
 
 /// Toggle phase timing on this backend thread.
@@ -4817,32 +4922,38 @@ pub unsafe extern "C" fn pg_datalake_write_commit_overwrite(
         unsafe { set_err(err_buf, err_len, "overwrite commit: NULL session") };
         return std::ptr::null_mut();
     };
-    let raw = borrow_string(deleted_json);
-    let deleted: Vec<crate::snapshot_write::DeletedDataFile> = match serde_json::from_str::<
-        Vec<(String, i64, i64)>,
-    >(&raw)
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|(file_path, record_count, file_size_in_bytes)| {
-                crate::snapshot_write::DeletedDataFile {
-                    file_path,
-                    record_count,
-                    file_size_in_bytes,
-                }
-            })
-            .collect(),
-        Err(e) => {
-            ws.last_commit_failure = PgDatalakeCommitFailure::Other;
-            unsafe {
+    // Only the list is parsed here. The commit contains its own panics,
+    // because it alone knows whether the outcome is unknown.
+    ws.last_commit_failure = PgDatalakeCommitFailure::Other;
+    let deleted = guarded(
+        "overwrite commit",
+        None,
+        err_buf,
+        err_len,
+        || match serde_json::from_str::<Vec<(String, i64, i64)>>(&borrow_string(deleted_json)) {
+            Ok(rows) => Some(
+                rows.into_iter()
+                    .map(|(file_path, record_count, file_size_in_bytes)| {
+                        crate::snapshot_write::DeletedDataFile {
+                            file_path,
+                            record_count,
+                            file_size_in_bytes,
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(e) => {
                 set_err(
                     err_buf,
                     err_len,
                     &format!("overwrite commit: deleted list must be [[path,count,size],...]: {e}"),
                 );
-            };
-            return std::ptr::null_mut();
-        }
+                None
+            }
+        },
+    );
+    let Some(deleted) = deleted else {
+        return std::ptr::null_mut();
     };
     unsafe { commit_internal(ws, &deleted, retries, err_buf, err_len) }
 }
@@ -5511,9 +5622,11 @@ pub unsafe extern "C" fn pg_datalake_write_commit_result_free(ptr: *mut c_char) 
 /// `ws` must be NULL or a live handle from `pg_datalake_write_new`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
-    if !ws.is_null() {
-        drop(unsafe { Box::from_raw(ws) });
-    }
+    contained("write free", (), || {
+        if !ws.is_null() {
+            drop(unsafe { Box::from_raw(ws) });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -8880,6 +8993,12 @@ mod scan_advance_tests {
         RowRender,
         RowPanic,
         BatchPanic,
+        DiscardPanic,
+    }
+
+    #[test]
+    fn a_panic_while_discarding_keeps_the_row_error() {
+        check_terminal_advance_releases_payload(AdvanceFailure::DiscardPanic);
     }
 
     fn check_terminal_advance_releases_payload(failure: AdvanceFailure) {
@@ -8888,7 +9007,10 @@ mod scan_advance_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let values = if matches!(failure, AdvanceFailure::RowRender) {
+        let values = if matches!(
+            failure,
+            AdvanceFailure::RowRender | AdvanceFailure::DiscardPanic
+        ) {
             vec!["readable prefix", "interior\0nul"]
         } else {
             vec!["readable prefix"]
@@ -8929,9 +9051,18 @@ mod scan_advance_tests {
         assert!(reader_ref.upgrade().is_some());
         assert!(batch_ref.upgrade().is_some());
 
+        if matches!(failure, AdvanceFailure::DiscardPanic) {
+            // Letting the reader go can end its storage handle.
+            crate::test_fault::arm("rows discard");
+            let error = h.advance_row().unwrap_err().to_owned();
+            assert!(crate::test_fault::fired(), "the discard has no panic guard");
+            assert!(error.contains("interior NUL"), "{error}");
+            assert_eq!(h.advance_row().unwrap_err(), error, "the failure is final");
+            return;
+        }
         let error = match failure {
             AdvanceFailure::BatchPanic => h.advance_batch().err().unwrap(),
-            AdvanceFailure::RowRender | AdvanceFailure::RowPanic => h.advance_row().unwrap_err(),
+            _ => h.advance_row().unwrap_err(),
         }
         .to_owned();
         match failure {
@@ -8940,6 +9071,7 @@ mod scan_advance_tests {
                 assert_eq!(error, "pgdatalake-core panic: synthetic decoder panic");
             }
             AdvanceFailure::BatchPanic => assert_eq!(error, "synthetic decoder panic"),
+            AdvanceFailure::DiscardPanic => unreachable!(),
         }
         assert_eq!(h.current_row, [] as [CString; 0]);
         assert!(h.current_batch.is_none());

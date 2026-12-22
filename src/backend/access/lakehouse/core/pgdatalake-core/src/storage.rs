@@ -562,17 +562,18 @@ fn origin_record(mut f: impl FnMut(&mut OriginCounters)) {
             f(counters);
         }
     });
-    f(&mut ORIGIN.lock().unwrap().total);
+    f(&mut crate::lock::lock(&ORIGIN).total);
 }
 
 #[cfg(feature = "host-integration")]
 pub(crate) fn origin_lifetime() -> OriginCounters {
-    ORIGIN.lock().unwrap().total
+    crate::lock::lock(&ORIGIN).total
 }
 
 /// Snapshot logical origin operations since the diagnostic reset.
+#[must_use]
 pub fn origin_snapshot() -> OriginCounters {
-    let meter = ORIGIN.lock().unwrap();
+    let meter = crate::lock::lock(&ORIGIN);
     let (total, base) = (&meter.total, &meter.reset_at);
     OriginCounters {
         head_gets: total.head_gets - base.head_gets,
@@ -587,7 +588,7 @@ pub fn origin_snapshot() -> OriginCounters {
 }
 
 pub fn origin_reset() {
-    let mut meter = ORIGIN.lock().unwrap();
+    let mut meter = crate::lock::lock(&ORIGIN);
     meter.reset_at = meter.total;
 }
 
@@ -1683,6 +1684,16 @@ mod conditional_tests;
 
 #[cfg(all(test, feature = "host-integration"))]
 mod tests {
+    /// Every request records here, on whichever thread it ran.
+    #[test]
+    fn a_poisoned_origin_meter_still_counts() {
+        crate::test_poison::poison(|| super::ORIGIN.lock());
+        let before = super::origin_lifetime().head_gets;
+        super::origin_record(|counters| counters.head_gets += 1);
+        assert!(super::origin_lifetime().head_gets > before);
+        let _ = super::origin_snapshot();
+    }
+
     #[test]
     fn cache_scope_encoding_is_injective() {
         // round-5 M1: '|' in a component must not collapse distinct

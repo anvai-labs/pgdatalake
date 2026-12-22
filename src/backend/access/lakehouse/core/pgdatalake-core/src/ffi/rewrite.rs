@@ -26,6 +26,11 @@ fn unknown() -> StorageError {
     StorageError::CommitStateUnknown("verify replacement before retrying".into())
 }
 
+/// The outcome of a commit whose result was lost on the way back.
+fn unknown_after(what: &str) -> StorageError {
+    StorageError::CommitStateUnknown(format!("{what}; verify replacement before retrying"))
+}
+
 #[derive(serde::Serialize)]
 pub(super) struct Limits {
     pub(super) min_files: i32,
@@ -519,11 +524,14 @@ fn commit(ws: &mut WriteSession, mut prepared: Prepared) -> Result<Report> {
     Ok(prepared.report)
 }
 
+/// Run an export's body. `lost` names a result that `run` did not hand
+/// over, by a panic or a receipt too long for the buffer.
 unsafe fn reply(
     result: *mut c_char,
     result_len: usize,
     err: *mut c_char,
     err_len: usize,
+    lost: fn(&str) -> StorageError,
     run: impl FnOnce() -> Result<String>,
 ) -> i32 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -532,15 +540,15 @@ unsafe fn reply(
         }
         let json = run()?;
         if json.len() >= result_len {
-            return Err(invalid("rewrite receipt overflow"));
+            return Err(lost("rewrite receipt overflow"));
         }
         unsafe {
             set_err(result, result_len, &json);
         }
         Ok(())
     }))
-    .unwrap_or_else(|p| Err(invalid(&panic_message(&p))));
-    crate::memory::front::flush_all();
+    .unwrap_or_else(|p| Err(lost(&panic_message(&p))));
+    super::return_credit();
     match outcome {
         Ok(()) => 0,
         Err(e) => {
@@ -577,7 +585,7 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
     err_len: usize,
 ) -> i32 {
     unsafe {
-        reply(result, result_len, err, err_len, || {
+        reply(result, result_len, err, err_len, invalid, || {
             let ws = ws.as_mut().ok_or_else(|| invalid("missing write handle"))?;
             if ws.repair.is_some()
                 || ws.publishing
@@ -623,7 +631,9 @@ pub unsafe extern "C" fn pg_datalake_rewrite_commit(
     err_len: usize,
 ) -> i32 {
     unsafe {
-        reply(result, result_len, err, err_len, || {
+        reply(result, result_len, err, err_len, unknown_after, || {
+            #[cfg(all(test, feature = "host-integration"))]
+            crate::test_fault::trip("rewrite commit");
             let ws = ws.as_mut().ok_or_else(|| invalid("missing write handle"))?;
             let prepared = ws
                 .repair
@@ -631,5 +641,30 @@ pub unsafe extern "C" fn pg_datalake_rewrite_commit(
                 .ok_or_else(|| invalid("no pending rewrite"))?;
             serde_json::to_string(&commit(ws, prepared)?).map_err(|_| unknown())
         })
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    /// A receipt lost after a commit is not a refusal of it.
+    #[test]
+    fn a_lost_receipt_is_unknown_only_for_a_commit() {
+        let mut out = [0 as c_char; 2048];
+        let mut run = |lost: fn(&str) -> StorageError, len: usize, json: &str| {
+            let json = json.to_owned();
+            // SAFETY: a writable buffer of at least `len` bytes.
+            unsafe {
+                reply(out.as_mut_ptr(), len, std::ptr::null_mut(), 0, lost, || {
+                    Ok(json)
+                })
+            }
+        };
+        let long = "x".repeat(2048);
+        assert_eq!(run(unknown_after, 2048, "{}"), 0);
+        assert_eq!(run(unknown_after, 2048, &long), -3);
+        assert_eq!(run(invalid, 2048, &long), -1);
+        assert_eq!(run(unknown_after, 16, "{}"), -1, "nothing was sent yet");
     }
 }

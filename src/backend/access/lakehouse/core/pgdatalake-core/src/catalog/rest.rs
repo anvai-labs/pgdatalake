@@ -412,11 +412,20 @@ impl RestCatalog {
             .map_err(|e| RestError::Http(e.clone()))
     }
 
+    /// The table-route prefix every clone of this client uses now.
+    pub(crate) fn current_prefix(&self) -> Option<String> {
+        crate::lock::lock(&self.prefix).clone()
+    }
+
+    fn set_prefix(&self, prefix: Option<String>) {
+        *crate::lock::lock(&self.prefix) = prefix;
+    }
+
     /// Set the table-route prefix explicitly (normally stored automatically
     /// by `fetch_config` from the response's `overrides.prefix`).
     #[must_use]
     pub fn with_prefix(self, prefix: &str) -> Self {
-        *self.prefix.lock().expect("prefix mutex poisoned") = Some(prefix.to_string());
+        self.set_prefix(Some(prefix.to_string()));
         self
     }
 
@@ -429,7 +438,7 @@ impl RestCatalog {
         namespace: &[&str],
         table: &str,
     ) -> Result<super::types::LoadTableResult, RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         self.load_table_at_prefix(namespace, table, prefix.as_deref())
     }
 
@@ -490,7 +499,7 @@ impl RestCatalog {
             next_page_token: Option<String>,
         }
 
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let ns = namespace
             .iter()
             .map(|c| urlencoding::encode(c))
@@ -548,7 +557,7 @@ impl RestCatalog {
     /// `POST /v1/{prefix}/namespaces` — createNamespace; 409 (already
     /// exists) surfaces as Conflict so callers can upsert.
     pub fn create_namespace(&self, namespace: &[&str]) -> Result<(), RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let ns_json = namespace
             .iter()
             .map(|c| format!("\"{c}\""))
@@ -596,7 +605,7 @@ impl RestCatalog {
         table: &str,
         schema: &super::metadata::Schema,
     ) -> Result<super::types::LoadTableResult, RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let ns = namespace
             .iter()
             .map(|c| urlencoding::encode(c))
@@ -709,7 +718,7 @@ impl RestCatalog {
         effective.extend(cfg.overrides.clone());
         // The response is the route's authority: a prefix it does not name
         // is no longer the route, whatever the client used before.
-        *self.prefix.lock().expect("prefix mutex poisoned") = effective.get("prefix").cloned();
+        self.set_prefix(effective.get("prefix").cloned());
         Ok(cfg)
     }
 }
@@ -717,6 +726,15 @@ impl RestCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poisoned_route_prefix_can_still_be_replaced() {
+        let catalog =
+            RestCatalog::new("http://127.0.0.1:9", Box::new(StaticToken("t".into()))).unwrap();
+        crate::test_poison::poison(|| catalog.prefix.lock());
+        let catalog = catalog.with_prefix("next");
+        assert_eq!(catalog.current_prefix().as_deref(), Some("next"));
+    }
 
     /// 13-review #6: credential-shaped URL parts never reach error
     /// messages — userinfo is stripped, query VALUES masked, scheme/host/

@@ -402,7 +402,9 @@ unsafe fn take_owner(
 pub unsafe extern "C" fn pg_datalake_managed_read_observation_drop(
     owner: *mut *mut ManagedReadObservation,
 ) {
-    drop(take_owner(owner));
+    super::contained("managed read observation drop", (), || {
+        drop(take_owner(owner));
+    });
 }
 
 /// One sealed pending member read from the fresh committed ledger evidence.
