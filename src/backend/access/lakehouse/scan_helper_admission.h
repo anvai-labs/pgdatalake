@@ -94,6 +94,14 @@ extern int	lakehouse_next_helper_batch(LakehouseHelperGrant *grant,
 										uint64 *file, PgDatalakeRowBatch *batch,
 										char *errbuf, size_t errlen);
 
+/*
+ * Pass zero as the handle only when idle. The join filter is optional,
+ * as is the session before first demand. Discard borrowed batch pointers
+ * before rescan. The caller resets its own slot and task position.
+ */
+extern void lakehouse_scan_helpers_rescan(LakehouseHelperGrant *grant,
+										  const LakehouseHelperPass *pass);
+
 /* Only after successful EOF. True requests another pass from task zero. */
 extern bool lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 										  const LakehouseHelperPass *pass);

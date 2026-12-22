@@ -241,9 +241,27 @@ mod tests {
         .unwrap();
         std::thread::spawn(move || {
             let bytes = (2 * size_of::<&str>()) as u64;
-            let total = front::MINIMUM_WINDOW + bytes;
+            let retained = (2 * (size_of::<String>() + "score".len() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + bytes + retained;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
+
+            // Only the temporary references are free when the cursor opens.
+            // Unwinding the callback then releases the cursor itself.
+            let mut available = None;
+            let failed = plan.run_admitted(
+                0,
+                false,
+                |_| {
+                    available = Some(credit.free());
+                    panic!("abort after open");
+                },
+                |_| unreachable!(),
+            );
+            assert!(matches!(failed, Err(UnitError::Panicked)));
+            assert_eq!(available, Some(bytes));
+            assert_eq!(credit.free(), total);
+
             let mut opened = None;
             let mut run = || {
                 plan.run_admitted(

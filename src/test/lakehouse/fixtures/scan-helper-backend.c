@@ -88,7 +88,7 @@ probe_authorized(void *context)
 }
 
 static int
-begin_probe(struct ProbePool *pool, MemoryContext owner, int port, uint32 batches)
+begin_probe(struct ProbePool *pool, MemoryContext owner, int port, int mode)
 {
 	PgDatalakeManagedReadRequest request = {0};
 	ManagedReadObservation *observation;
@@ -124,7 +124,7 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, uint32 batche
 	start.session = session;
 	start.plan = LAKEHOUSE_HELPER_SERIAL;
 	start.projection = "[\"score\"]";
-	start.batches = batches;
+	start.batches = (mode == 1 || mode == 5 || mode == 6) ? 2 : 3;
 	start.bytes = 8 * 1024 * 1024;
 	start.interrupted = probe_interrupted;
 	pool->allowed = true;
@@ -133,6 +133,28 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, uint32 batche
 	PG_TRY();
 	{
 		workers = lakehouse_scan_helpers_start(&pool->grant, owner, &start, err, sizeof(err));
+		if (workers > 0 && (mode == 7 || mode == 8))
+		{
+			LakehouseHelperPass partial = {.handle = pool->grant.handle, .session = session};
+			LakehouseFileOpen cursor = {.requested = 2};
+			PgDatalakeRowBatch batch;
+			uint64		file;
+
+			if (lakehouse_next_helper_batch(&pool->grant, &partial, &cursor,
+											&file, &batch, err, sizeof(err)) != 0 ||
+				file != 0 || batch.live_count != 512)
+				elog(ERROR, "expected one batch before rescan");
+
+			/*
+			 * End the borrow. The next demand retains the cut but needs a new
+			 * grant.
+			 */
+			lakehouse_scan_helpers_rescan(&pool->grant, &partial);
+			pool->allowed = mode != 8;
+			workers = lakehouse_scan_helpers_start(&pool->grant, owner, &start, err, sizeof(err));
+			if (workers <= 0 || pool->grant.handle == partial.handle)
+				elog(ERROR, "expected a new helper pass at the same pin");
+		}
 	}
 	PG_FINALLY();
 	{
@@ -148,7 +170,8 @@ begin_probe(struct ProbePool *pool, MemoryContext owner, int port, uint32 batche
 /*
  * Modes: 0 drain, 1 pause with two slots, 2 hold until exit, 3 retry,
  * 4 pause with three slots, 5 verify one file with two slots,
- * 6 as 5 but revoke access after the first file.
+ * 6 as 5 but revoke access after the first file,
+ * 7 rescan after one batch, 8 deny the second begin.
  */
 PG_FUNCTION_INFO_V1(probe_pool);
 Datum
@@ -167,10 +190,8 @@ probe_pool(PG_FUNCTION_ARGS)
 		elog(ERROR, "fixture callback ran on a worker");
 	if (pool == NULL)
 	{
-		uint32		batches = (mode == 1 || mode == 5 || mode == 6) ? 2 : 3;
-
 		pool = MemoryContextAllocZero(owner, sizeof(*pool));
-		if (begin_probe(pool, owner, PG_GETARG_INT32(0), batches) == 0)
+		if (begin_probe(pool, owner, PG_GETARG_INT32(0), mode) == 0)
 			PG_RETURN_INT64(0);
 		fcinfo->flinfo->fn_extra = pool;
 	}
@@ -195,7 +216,7 @@ probe_pool(PG_FUNCTION_ARGS)
 		}
 		if (status != 0)
 			elog(ERROR, "fixture pull: %s", err);
-		if (mode == 5 || mode == 6)
+		if (mode == 5 || mode == 6 || mode == 7)
 		{
 			/* materialize() writes six files in score order. */
 			if (file >= 6 || batch.start_abs != 0 || batch.rows != 512 ||

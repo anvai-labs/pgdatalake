@@ -258,6 +258,29 @@ lakehouse_scan_helpers_start(LakehouseHelperGrant *grant, MemoryContext owner,
 	return workers;
 }
 
+/*
+ * The pool captured the old join hint. Join it before the parent resets
+ * the filter and the cursor rewinds the same pinned session. Ignore any
+ * partial counters and leave fresh authorization and startup to demand.
+ */
+void
+lakehouse_scan_helpers_rescan(LakehouseHelperGrant *grant,
+							  const LakehouseHelperPass *pass)
+{
+	if (grant->handle != pass->handle ||
+		(grant->count != 0) != (pass->handle != 0))
+		elog(ERROR, "stale lakehouse scan helper pass");
+	if (pass->handle != 0 && pass->session == NULL)
+		elog(ERROR, "missing lakehouse scan helper session");
+	if (!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "could not stop lakehouse scan helpers");
+	CHECK_FOR_INTERRUPTS();
+	if (pass->join)
+		lakehouse_join_filter_rescan(pass->join);
+	if (pass->session)
+		pg_datalake_scan_file_open_rewind(pass->session);
+}
+
 /* Stage each sum before publishing any of them. */
 static uint64
 helper_total(const uint64 *total, uint64 delta)

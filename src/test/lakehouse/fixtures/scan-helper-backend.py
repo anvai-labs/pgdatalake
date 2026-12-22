@@ -205,6 +205,24 @@ def check(bindir, module, *, production):
             conn.rollback()
             print("revoked portal denied, permit returned and sibling resumed")
 
+            # A partially consumed pass must restart from the pinned
+            # session. Rescan cannot acquire new catalog metadata.
+            start = len(calls)
+            suspend("rescanned", 7)
+            verify(2)
+            resume("rescanned")
+            verify(0)
+            assert calls[start:].count(("GET", route)) == 1, calls[start:]
+            conn.rollback()
+            try:
+                cur.execute(pool(8))
+                raise AssertionError("rescan started despite grant loss")
+            except psycopg2.errors.InsufficientPrivilege as exc:
+                assert exc.diag.message_primary == "lakehouse: scan helper access denied", exc
+                conn.rollback()
+            verify(0)
+            print("real partial pass rewound, reauthorized and drained at the original pin")
+
             objects.hold = True
             with ThreadPoolExecutor(1) as executor:
                 future = executor.submit(cur.execute, pool(0))
