@@ -8671,6 +8671,14 @@ mod pos_delete_applicability_tests {
         complete: bool,
     }
 
+    // How long a test waits for overlapping reads. Only a failing test waits
+    // this long, so the value leaves room for a loaded machine.
+    const OVERLAP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    // A held response outlasts that wait. If it ended first, a reader that
+    // sends one request at a time could reach the expected count.
+    const HELD_RESPONSE: std::time::Duration =
+        std::time::Duration::from_secs(OVERLAP_WAIT.as_secs() + 5);
+
     struct RangeFixture {
         server: std::sync::Arc<tiny_http::Server>,
         worker: Option<std::thread::JoinHandle<()>>,
@@ -8748,8 +8756,7 @@ mod pos_delete_applicability_tests {
                             hold.started.store(true, Ordering::Release);
                             let tail = hold.complete.then(|| payload[start + 1..end].to_vec());
                             held_responses.push(std::thread::spawn(move || {
-                                let _ =
-                                    hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                                let _ = hold.release.recv_timeout(HELD_RESPONSE);
                                 if let Some(tail) = tail {
                                     let _ = connection.write_all(&tail);
                                     let _ = connection.flush();
@@ -8814,6 +8821,25 @@ mod pos_delete_applicability_tests {
 
         fn ranges(&self) -> Vec<std::ops::Range<usize>> {
             self.ranges.lock().unwrap().clone()
+        }
+
+        /// Waits until the held GET and `want` GETs after the first `before`
+        /// have arrived, and returns how many have.
+        fn overlapping(
+            &self,
+            held: &std::sync::atomic::AtomicBool,
+            before: usize,
+            want: usize,
+        ) -> usize {
+            let deadline = std::time::Instant::now() + OVERLAP_WAIT;
+            loop {
+                let count = self.ranges().len() - before;
+                let arrived = held.load(std::sync::atomic::Ordering::Acquire) && count >= want;
+                if arrived || std::time::Instant::now() >= deadline {
+                    return count;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
 
         fn hold_next_range(
@@ -11773,8 +11799,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         // 4 projected columns separated by an unprojected gap column so
         // coalescing cannot merge them; 4096 rows => multiple 1024-row batches
@@ -11862,13 +11887,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range_and_complete(held.clone());
         let overlap_count = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 4)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - prefix;
+                let in_flight = fixture.overlapping(&held, prefix, 4);
                 let _ = release.send(());
                 in_flight
             });
@@ -11997,8 +12016,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         // Single column > 2.5 MiB uncompressed so it spans multiple 1 MiB windows.
         let rows_n = 360_000usize;
@@ -12040,13 +12058,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range_and_complete(held.clone());
         let overlap_count = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 3)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - prefix;
+                let in_flight = fixture.overlapping(&held, prefix, 3);
                 let _ = release.send(());
                 in_flight
             });
@@ -12269,8 +12281,8 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
 
         // Gaps exceed 64 KiB. Only adjacent projected leaves can combine.
         let rows_n = 2048usize;
@@ -12334,14 +12346,12 @@ mod pos_delete_applicability_tests {
         let second = merge.then(|| fixture.hold_next_range_and_complete(held.clone()));
         let overlap = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                let probe = if merge { 3 } else { 2 };
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + probe)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
+                let mut count = fixture.overlapping(&held, prefix, 2);
+                if merge {
+                    // Leave a third request, beyond the width, time to show.
+                    std::thread::sleep(Duration::from_millis(500));
+                    count = fixture.ranges().len() - prefix;
                 }
-                let count = fixture.ranges().len() - prefix;
                 let _ = release.send(());
                 if let Some(sender) = second {
                     let _ = sender.send(());
@@ -12887,8 +12897,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         let rows_n = 16_384usize;
         let col = |base: i64| -> ArrayRef {
@@ -12944,13 +12953,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range_and_complete(held.clone());
         let overlap = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < after_footer + 3)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - after_footer;
+                let in_flight = fixture.overlapping(&held, after_footer, 3);
                 let _ = release.send(());
                 in_flight
             });
