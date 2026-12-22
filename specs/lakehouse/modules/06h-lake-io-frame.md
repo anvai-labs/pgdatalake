@@ -502,8 +502,21 @@ that skipped the rules. `ReleaseWire::decode` checks the shape and
 [Tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/run_input.rs)
 fix the JSON and the refusals.
 
-Refusal codes, capabilities, `ScanUnit` and the fixture files of Group 3
-remain open.
+[ScanUnit v1](#scanunit-v1) is here too, as the record, the bytes its
+inventory digest covers and the checks that need no I/O, clock or key.
+`SealedScanUnit::open` hands the exact message to the host before any
+claim can be read, and `ScanUnit::new` applies the same rules when a host
+mints one. The JSON bytes are limited to 1 MiB and the tag to 8 KiB, both
+before anything is hashed. The tag may hold a key ID, since this crate
+never looks inside it. `ScanUnitRefusal` names each refusal with a stable
+code. It reuses `denied`, `changed_binding`, `pin_mismatch`, `unavailable`
+and `unsupported_contract` from [06b](06b-scoped-read-handoff.md).
+[Tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/scan_unit.rs)
+compare the JSON, the tagged message and the inventory with bytes that a
+[separate script](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/fixtures/scan_unit_v1.py)
+computes. No host mints or executes a unit yet.
+
+Capabilities and the other fixture files of Group 3 remain open.
 
 ## Group 5 preparation: ports and module order (2026-12-22)
 

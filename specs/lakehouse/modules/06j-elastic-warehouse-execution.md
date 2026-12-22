@@ -100,8 +100,9 @@ the boundary this module keeps.
   the calling thread, so there is no per-core pool in each process.
 * **Parallelism.** Parallel workers in one instance claim tasks from a
   shared counter and exit after their assignment. ScanUnits (06h F2) and
-  fan-out executors with host-certified coverage (06i) are specified and
-  Proposed; no ScanUnit code exists yet.
+  fan-out executors with host-certified coverage (06i) are specified. The
+  contracts crate holds the ScanUnit record and its checks (2026-12-22).
+  No host mints or executes one yet.
 
 ## Seams
 
@@ -113,7 +114,7 @@ gates decide it; **Deferred** means decided after a named measurement.
 
 | # | Seam | Status | Where | What remains |
 | --- | --- | --- | --- | --- |
-| 1 | Host-minted ScanUnits with stable partition IDs | Specified | 06h F2 | Land F2; seam 7 depends on it. |
+| 1 | Host-minted ScanUnits with stable partition IDs | Specified | 06h F2 | The record is in code. Mint and execute units; seam 7 depends on it. |
 | 2 | Stateless published readers and fan-out executors | Specified | 06i Roles | Readers hold only S3 and S4 state (06i). |
 | 3 | Stateless pool with a warm floor; wake and admission | Specified | 06i ports | Member classes and affinity (seams 7, 8). |
 | 4 | A memory total with refusal before the limit | Built as an opt-in prototype | 21a Memory budget, 06h F5 | Enable on holders; check against the container (seam 9). |

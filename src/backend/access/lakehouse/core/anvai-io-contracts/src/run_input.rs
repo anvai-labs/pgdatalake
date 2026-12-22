@@ -92,7 +92,7 @@ impl TryFrom<String> for ResolutionSource {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum MetadataIdentity {
     Sha256(String),
@@ -137,7 +137,7 @@ pub enum Selection {
 }
 
 /// Shared identity fields. Decoded records always contain a pin, schema and witness.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunInput {
     pub resolved_by: ResolutionSource,
@@ -167,6 +167,11 @@ pub struct RunInput {
 }
 
 impl RunInput {
+    /// Whether this is a valid input of a run record.
+    pub(crate) fn resolved(&self) -> bool {
+        self.valid(&Selection::Exact {}, true)
+    }
+
     fn matches(&self, chosen: &Self) -> bool {
         self.resolved_by == chosen.resolved_by
             && self.authority == chosen.authority
@@ -231,14 +236,14 @@ fn valid_witness(snapshot: SnapshotPin, witness: Option<&MetadataIdentity>) -> b
     }
 }
 
-fn nonblank(value: &str) -> bool {
+pub(crate) fn nonblank(value: &str) -> bool {
     // Match Unicode whitespace in the shared schema's Python reference checker.
     value
         .chars()
         .any(|c| !(c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)))
 }
 
-fn valid_digest(value: &str) -> bool {
+pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -265,7 +270,7 @@ fn present_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 // Serde also accepts positional arrays for derived structs. The wire uses objects only.
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
     struct Object<T>(PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
         type Value = T;
@@ -305,7 +310,7 @@ fn named_objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     de.deserialize_map(Inputs(PhantomData))
 }
 
-fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T, RunInputError> {
+pub(crate) fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T, RunInputError> {
     let mut parser = serde_json::Deserializer::from_slice(raw);
     let parsed = object(&mut parser).map_err(|_| RunInputError::InvalidWire)?;
     parser.end().map_err(|_| RunInputError::InvalidWire)?;
