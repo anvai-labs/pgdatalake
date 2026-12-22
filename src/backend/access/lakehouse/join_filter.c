@@ -1030,11 +1030,17 @@ lakehouse_join_filter_rescan(LakehouseJoinFilter *filter)
 
 		if (!build->parallel_hash)
 		{
+			LakehouseJoinFilter *probe = build->probe;
+
+			/* The running probe may still own a copy of its old hint. */
+			if (probe->join_bound_active && probe->face->stop_bound_probe &&
+				!probe->face->stop_bound_probe(probe->node))
+				elog(ERROR, "could not stop lakehouse join probe");
 			build->stopped = true;
-			build->probe->join_retired = true;
-			build->probe->join_bound_active = false;
-			build->probe->join_bound_done = true;
-			pg_datalake_join_clear(build->probe->face->session_of(build->probe->node));
+			probe->join_retired = true;
+			probe->join_bound_active = false;
+			probe->join_bound_done = true;
+			pg_datalake_join_clear(probe->face->session_of(probe->node));
 		}
 		else if (join_shared != NULL &&
 				 join_shared->dsm_epoch != filter->consumed_epoch)

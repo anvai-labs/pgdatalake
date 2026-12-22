@@ -2553,6 +2553,123 @@ where
     Ok(Arc::new(PrimitiveArray::<T>::from(vec![Some(value); rows])))
 }
 
+#[cfg(feature = "host-integration")]
+fn helper_boolean_default(value: bool, rows: usize) -> Result<ArrayRef, StorageError> {
+    use arrow::buffer::{BooleanBuffer, Buffer};
+
+    // Rounding up after division also fits for usize::MAX rows.
+    let bytes = rows.div_ceil(8);
+    let permit = Arc::new(ExecutionPermit::take(bytes as u64)?);
+    let mut bits = vec![if value { u8::MAX } else { 0 }; bytes];
+    if value && !rows.is_multiple_of(8) {
+        bits[bytes - 1] = (1 << (rows % 8)) - 1;
+    }
+    let buffer = crate::retained_batch::retain_buffer(Buffer::from_vec(bits), &permit);
+    Ok(Arc::new(arrow::array::BooleanArray::new(
+        BooleanBuffer::new(buffer, 0, rows),
+        None,
+    )))
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_utf8_default(value: &str, rows: usize, payload: usize) -> Result<ArrayRef, StorageError> {
+    use crate::retained_batch::retain_buffer;
+    use arrow::buffer::{Buffer, OffsetBuffer};
+    use std::alloc::Layout;
+
+    // The final byte offset already fits i32, but even an empty string
+    // needs one offset per physical row and a terminating offset.
+    let overflow = || StorageError::MemoryBudgetExhausted("UTF-8 default too large".into());
+    let count = rows.checked_add(1).ok_or_else(overflow)?;
+    let bytes = Layout::array::<i32>(count)
+        .ok()
+        .and_then(|layout| layout.size().checked_add(payload))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(overflow)?;
+    let permit = Arc::new(ExecutionPermit::take(bytes)?);
+    let mut offsets = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(payload);
+    offsets.push(0);
+    for _ in 0..rows {
+        values.extend_from_slice(value.as_bytes());
+        offsets.push(values.len() as i32);
+    }
+    let offsets = retain_buffer(Buffer::from_vec(offsets), &permit);
+    let values = retain_buffer(Buffer::from_vec(values), &permit);
+    let array = arrow::array::StringArray::try_new(OffsetBuffer::new(offsets.into()), values, None)
+        .map_err(|error| StorageError::Decode(error.to_string()))?;
+    Ok(Arc::new(array))
+}
+
+/// Flat all-null storage follows Arrow's `ArrayData::new_null` layout.
+/// Reserve every buffer before allocating any. A slice may retain just
+/// the validity bitmap or just the values after the worker has exited.
+#[cfg(feature = "host-integration")]
+fn helper_null_column(
+    ty: &arrow::datatypes::DataType,
+    rows: usize,
+) -> Result<ArrayRef, StorageError> {
+    use crate::retained_batch::retain_buffer;
+    use arrow::array::{make_array, ArrayData};
+    use arrow::buffer::MutableBuffer;
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    let overflow = || StorageError::MemoryBudgetExhausted("invalid helper null layout".into());
+    let validity = rows.div_ceil(8);
+    let (values, empty_payload) = match ty {
+        DataType::Null => return Ok(arrow::array::new_null_array(ty, rows)),
+        DataType::Boolean => (validity, false),
+        DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+            let width = if matches!(ty, DataType::Utf8 | DataType::Binary) {
+                4
+            } else {
+                8
+            };
+            let offsets = rows
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(width))
+                .ok_or_else(overflow)?;
+            (offsets, true)
+        }
+        DataType::Time32(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+        | DataType::Time64(TimeUnit::Second | TimeUnit::Millisecond) => {
+            return Err(StorageError::Decode("invalid Arrow time unit".into()));
+        }
+        _ => {
+            let width = match ty {
+                DataType::FixedSizeBinary(n) => usize::try_from(*n).map_err(|_| overflow())?,
+                DataType::Utf8View | DataType::BinaryView => 16,
+                _ => ty.primitive_width().ok_or_else(overflow)?,
+            };
+            (rows.checked_mul(width).ok_or_else(overflow)?, false)
+        }
+    };
+    // Arrow's zeroed allocation validates alignment but requests exactly
+    // the supplied length. The bitmap is bounded by ceil(usize::MAX / 8).
+    std::alloc::Layout::from_size_align(values, arrow::alloc::ALIGNMENT).map_err(|_| overflow())?;
+    let total = values
+        .checked_add(validity)
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or_else(overflow)?;
+    let permit = Arc::new(ExecutionPermit::take(total)?);
+    let zeroed = |len| {
+        MutableBuffer::try_from_len_zeroed(len)
+            .map(|buffer| retain_buffer(buffer.into(), &permit))
+            .map_err(|error| StorageError::MemoryBudgetExhausted(error.to_string()))
+    };
+    let mut data = ArrayData::builder(ty.clone())
+        .len(rows)
+        .null_bit_buffer(Some(zeroed(validity)?))
+        .null_count(rows)
+        .add_buffer(zeroed(values)?);
+    if empty_payload {
+        data = data.add_buffer(zeroed(0)?);
+    }
+    data.build()
+        .map(make_array)
+        .map_err(|error| StorageError::Decode(error.to_string()))
+}
+
 impl Absence {
     fn data_type(&self) -> &arrow::datatypes::DataType {
         match self {
@@ -2568,8 +2685,18 @@ impl Absence {
         use arrow::array::{BooleanArray, StringArray};
         use arrow::datatypes::{DataType, Float32Type, Float64Type, Int32Type, Int64Type};
         Ok(match self {
-            Absence::Null(ty) => arrow::array::new_null_array(ty, rows),
+            Absence::Null(ty) => {
+                #[cfg(feature = "host-integration")]
+                if front::on_helper() && front::enabled() {
+                    return helper_null_column(ty, rows);
+                }
+                arrow::array::new_null_array(ty, rows)
+            }
             Absence::Default(DataType::Boolean, CellValue::Bool(b)) => {
+                #[cfg(feature = "host-integration")]
+                if front::on_helper() && front::enabled() {
+                    return helper_boolean_default(*b, rows);
+                }
                 Arc::new(BooleanArray::from(vec![Some(*b); rows]))
             }
             Absence::Default(DataType::Int32, CellValue::Int64(v)) if i32::try_from(*v).is_ok() => {
@@ -2587,14 +2714,15 @@ impl Absence {
                 numeric_default::<Float64Type>(*f, rows)?
             }
             Absence::Default(DataType::Utf8, CellValue::Str(value)) => {
-                if value
-                    .len()
-                    .checked_mul(rows)
-                    .is_none_or(|bytes| bytes > i32::MAX as usize)
-                {
-                    return Err(StorageError::Decode(
-                        "default exceeds Arrow UTF-8 offsets".into(),
-                    ));
+                let overflow =
+                    || StorageError::Decode("default exceeds Arrow UTF-8 offsets".into());
+                let payload = value.len().checked_mul(rows).ok_or_else(overflow)?;
+                if payload > i32::MAX as usize {
+                    return Err(overflow());
+                }
+                #[cfg(feature = "host-integration")]
+                if front::on_helper() && front::enabled() {
+                    return helper_utf8_default(value, rows, payload);
                 }
                 Arc::new(StringArray::from(vec![Some(value.as_str()); rows]))
             }
@@ -2918,7 +3046,7 @@ impl PhysicalProjection {
         Self { roots }
     }
 
-    fn single_file_mask(&self, metadata: &ParquetMetaData) -> Result<ProjectionMask, StorageError> {
+    fn check_single_file(metadata: &ParquetMetaData) -> Result<(), StorageError> {
         // Summary footers may refer to other files. The decoder would
         // otherwise apply their offsets to this handle and return local
         // values. Validate every group before any rows can escape.
@@ -2932,10 +3060,44 @@ impl PhysicalProjection {
                 "external column chunks require separate file grants".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn single_file_mask(&self, metadata: &ParquetMetaData) -> Result<ProjectionMask, StorageError> {
+        Self::check_single_file(metadata)?;
         Ok(ProjectionMask::roots(
             metadata.file_metadata().schema_descr(),
             self.roots.iter().copied(),
         ))
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn helper_mask(
+        &self,
+        metadata: &ParquetMetaData,
+    ) -> Result<(ExecutionPermit, ProjectionMask), StorageError> {
+        Self::check_single_file(metadata)?;
+        let schema = metadata.file_metadata().schema_descr();
+        // Roots are unique, sorted and resolved against this file.
+        if self.roots.len() == schema.root_schema().get_fields().len() {
+            return Ok((ExecutionPermit::Free, ProjectionMask::all()));
+        }
+        // Parquet 60.1 stores a Vec<bool> indexed by physical leaf. Use
+        // the sorted roots directly to avoid a second, root-sized mask.
+        let count = schema.num_columns();
+        let bytes = std::alloc::Layout::array::<bool>(count)
+            .ok()
+            .and_then(|layout| u64::try_from(layout.size()).ok())
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper leaf mask too large".into())
+            })?;
+        let credit = ExecutionPermit::take(bytes)?;
+        let leaves = (0..count).filter(|&leaf| {
+            self.roots
+                .binary_search(&schema.get_column_root_idx(leaf))
+                .is_ok()
+        });
+        Ok((credit, ProjectionMask::leaves(schema, leaves)))
     }
 
     fn batch_rows(
@@ -3054,6 +3216,27 @@ impl std::fmt::Debug for ParquetRows {
 struct LiveIndices<T> {
     rows: Vec<u32>,
     credit: T,
+}
+
+// Each distinct matched name identifies a root with that logical name.
+// Reserve at most one slot per root even for a long list of delete tuples.
+#[cfg(feature = "host-integration")]
+fn helper_read_set_layout(
+    roots: usize,
+    projected: usize,
+    key_widths: impl Iterator<Item = usize>,
+) -> Option<(usize, u64)> {
+    use std::alloc::Layout;
+    let mut capacity = projected.min(roots);
+    for width in key_widths {
+        if capacity == roots {
+            break;
+        }
+        capacity += width.min(roots - capacity);
+    }
+    let names = Layout::array::<&str>(capacity).ok()?.size();
+    let indices = Layout::array::<usize>(capacity).ok()?.size();
+    Some((capacity, u64::try_from(names.checked_add(indices)?).ok()?))
 }
 
 #[cfg(feature = "host-integration")]
@@ -3414,8 +3597,28 @@ impl ParquetRows {
         // field IDs prove that; everything else absent is the schema-drift
         // error it always was (#224).
         let parquet_schema = builder.parquet_schema();
-        let mut read_names: Vec<String> = Vec::with_capacity(projection.len());
-        let mut read_field_indices = Vec::with_capacity(projection.len());
+        // Both temporary vectors drop before their credit on errors and
+        // unwind. Borrow the names from the projection and delete keys.
+        #[cfg(feature = "host-integration")]
+        let funded_helper = front::on_helper() && front::enabled();
+        #[cfg(feature = "host-integration")]
+        let (read_capacity, read_credit) = if funded_helper {
+            let (capacity, bytes) = helper_read_set_layout(
+                logical_names.len(),
+                projection.len(),
+                deletes.equality.iter().map(|eq| eq.columns.len()),
+            )
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper read set too large".into())
+            })?;
+            (capacity, ExecutionPermit::take(bytes)?)
+        } else {
+            (projection.len(), ExecutionPermit::Free)
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let read_capacity = projection.len();
+        let mut read_names: Vec<&str> = Vec::with_capacity(read_capacity);
+        let mut read_field_indices = Vec::with_capacity(read_capacity);
         let mut missing: Vec<&str> = Vec::new();
         let eq_names = deletes
             .equality
@@ -3425,8 +3628,8 @@ impl ParquetRows {
         for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
             match logical_field_index(name, &logical_names, parquet_schema, columns)? {
                 Some(index) => {
-                    if !read_names.iter().any(|n| n == name) {
-                        read_names.push(name.to_string());
+                    if !read_names.contains(&name) {
+                        read_names.push(name);
                         read_field_indices.push(index);
                         if ordinal < projection.len() {
                             projected_fields += 1;
@@ -3455,7 +3658,7 @@ impl ParquetRows {
             for name in scope
                 .fields
                 .keys()
-                .filter(|name| !read_names.contains(name))
+                .filter(|name| !read_names.contains(&name.as_str()))
             {
                 // With a stable schema, an omitted field must be present.
                 // Use the same field lookup as the full-width read.
@@ -3502,13 +3705,57 @@ impl ParquetRows {
             (own, None) => own,
         };
 
-        let physical = PhysicalProjection::new(read_field_indices.clone());
+        // A funded helper already owns the read-order vector. Strictly
+        // increasing roots are also the sorted, unique physical projection.
+        #[cfg(feature = "host-integration")]
+        let reuse_roots =
+            funded_helper && read_field_indices.windows(2).all(|pair| pair[0] < pair[1]);
+        #[cfg(not(feature = "host-integration"))]
+        let reuse_roots = false;
+        #[cfg(feature = "host-integration")]
+        let roots_credit = if funded_helper && !reuse_roots {
+            // The live slice proves this layout and excludes spare slots
+            // reserved for duplicate or absent names.
+            let bytes = u64::try_from(std::mem::size_of_val(read_field_indices.as_slice()))
+                .map_err(|_| {
+                    StorageError::MemoryBudgetExhausted("helper physical roots too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
+        let physical = if reuse_roots {
+            PhysicalProjection {
+                roots: std::mem::take(&mut read_field_indices),
+            }
+        } else {
+            let mut roots = Vec::with_capacity(read_field_indices.len());
+            roots.extend_from_slice(&read_field_indices);
+            PhysicalProjection::new(roots)
+        };
+        let read_order = if reuse_roots {
+            &physical.roots
+        } else {
+            &read_field_indices
+        };
         ranged.io.decode_batch_rows = physical.batch_rows(
             &arrow_schema,
             !missing.is_empty(),
             ranged.io.decode_batch_rows,
         );
         let io = &ranged.io;
+        // Declare the debit before the mask and the projected builder so
+        // both drop before a refund on any early return.
+        #[cfg(feature = "host-integration")]
+        let (mask_credit, proj_mask) = if funded_helper {
+            physical.helper_mask(builder.metadata())?
+        } else {
+            (
+                ExecutionPermit::Free,
+                physical.single_file_mask(builder.metadata())?,
+            )
+        };
+        #[cfg(not(feature = "host-integration"))]
         let proj_mask = physical.single_file_mask(builder.metadata())?;
         let budgeted = ranged.read_budget.is_some();
         let chunks = match ranged.ahead.footer_start.get() {
@@ -3676,7 +3923,7 @@ impl ParquetRows {
                     // Missing and repeated projections add no physical
                     // field. Everything beyond this prefix is read only
                     // for equality deletes and cannot supply statistics.
-                    let projected = &read_field_indices[..projected_fields];
+                    let projected = &read_order[..projected_fields];
                     for (index, name) in names.iter_mut().enumerate() {
                         if !projected.contains(&index) {
                             *name = "";
@@ -3795,17 +4042,18 @@ impl ParquetRows {
             }))
         };
 
-        // build consumed the original. Only the per-leaf copies survive.
+        // The synchronous reader consumed the mask and original group list.
+        // Only the per-leaf group copies survive.
         #[cfg(feature = "host-integration")]
-        drop(source_credit);
+        drop((mask_credit, source_credit));
 
         // a column's position in the masked batch: its own when the file
         // carries it, else the column `augment_batch` appends after the
         // file's columns, in `missing` order
         let base = physical.roots.len();
         let null_columns = missing.len();
-        let resolve = |name: &str| match read_names.iter().position(|n| n == name) {
-            Some(p) => physical.rank(read_field_indices[p]),
+        let resolve = |name: &str| match read_names.iter().position(|&n| n == name) {
+            Some(p) => physical.rank(read_order[p]),
             None => {
                 base + missing
                     .iter()
@@ -3883,6 +4131,15 @@ impl ParquetRows {
             indices.extend(eq.columns.iter().map(|c| resolve(c)));
             eq_col_indices.push(indices);
         }
+        // Both the augmented schema and the final delete-key ranks are
+        // complete. The transferred vector still uses the read-set debit.
+        drop(physical);
+        #[cfg(feature = "host-integration")]
+        drop(roots_credit);
+        drop(read_names);
+        drop(read_field_indices);
+        #[cfg(feature = "host-integration")]
+        drop(read_credit);
 
         let mut column_names = Vec::with_capacity(projection_len);
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
@@ -5521,6 +5778,116 @@ mod tests {
 
     #[cfg(feature = "host-integration")]
     #[test]
+    fn helper_read_set_caps_slots_at_the_number_of_roots() {
+        let stride = (size_of::<&str>() + size_of::<usize>()) as u64;
+        let layout = |roots, projected, widths: &[usize]| {
+            helper_read_set_layout(roots, projected, widths.iter().copied())
+        };
+        assert_eq!(layout(3, 0, &[]), Some((0, 0)));
+        assert_eq!(layout(3, 0, &[1, 1]), Some((2, 2 * stride)));
+        assert_eq!(layout(3, 1, &[usize::MAX]), Some((3, 3 * stride)));
+        assert_eq!(layout(2, usize::MAX, &[1]), Some((2, 2 * stride)));
+        assert_eq!(layout(usize::MAX, usize::MAX, &[]), None);
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_read_set_precedes_lookup_and_releases_partial_results() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "test.parquet", None, Some(("third", None)));
+            let io = evolution_io(dir.path());
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["absent".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            let open = || {
+                ParquetRows::open_with_deletes(&io, "test.parquet", &["id"], deletes.clone(), None)
+            };
+            // Two requested names in a three-field file. Resolving the
+            // private key fails after the public field was appended.
+            let slots = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + slots;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "private lookup began without funding both read-set slots"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            assert!(
+                matches!(open(), Err(StorageError::Config(message)) if message.contains("absent"))
+            );
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_mask_funds_omitted_leaves_only_until_reader_build() {
+        use arrow::array::StructArray;
+
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let values = Arc::new(Int64Array::from(vec![42])) as ArrayRef;
+            let children = (0..32)
+                .map(|i| {
+                    (
+                        Arc::new(Field::new(format!("v{i}"), DataType::Int64, false)),
+                        values.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Root 1 is leaf 32. Only that primitive is selected.
+            let batch = RecordBatch::try_from_iter([
+                ("omitted", Arc::new(StructArray::from(children)) as ArrayRef),
+                ("id", values),
+            ])
+            .unwrap();
+            let file = std::fs::File::create(dir.path().join("mask.parquet")).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let io = evolution_io(dir.path());
+            let open = || ParquetRows::open(&io, "mask.parquet", &["id"]);
+            let read_set = size_of::<&str>() + size_of::<usize>();
+            let map = size_of::<Range<u64>>() + size_of::<usize>();
+            let groups = 2 * size_of::<usize>(); // source and one leaf
+            let mask = 33 * size_of::<bool>();
+            let total = front::MINIMUM_WINDOW + (read_set + map + groups + mask) as u64;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "partial projection opened one leaf-mask byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            let mut rows = open().unwrap();
+            let retained = size_of::<String>() + size_of::<usize>() + 2;
+            assert_eq!(
+                credit.free(),
+                (read_set + mask + size_of::<usize>() - retained) as u64
+            );
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(42));
+            drop(rows);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
     fn helper_group_indices_overlap_the_run_list_and_outlive_build() {
         assert!(helper_group_indices(usize::MAX, 1).is_err());
         assert!(helper_group_indices(2, usize::MAX).is_err());
@@ -5567,7 +5934,8 @@ mod tests {
             let retained = (3 * (size_of::<usize>() + size_of::<String>()) + 7) as u64;
             // The map covers all groups, including those pruned later.
             let map = (40 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
-            let total = front::MINIMUM_WINDOW + original + copies + runs + map;
+            let read_set = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + original + copies + runs + map + read_set;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let held = front::ExecutionPermit::take(1).unwrap();
@@ -5580,10 +5948,10 @@ mod tests {
             for discard in [true, false] {
                 let mut rows = open().unwrap();
                 assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (20, 18));
-                assert_eq!(credit.free(), original - retained);
+                assert_eq!(credit.free(), original + read_set - retained);
                 assert!(rows.next().unwrap());
                 assert_eq!(rows.value(1), CellValue::Int64(19));
-                assert_eq!(credit.free(), original - retained);
+                assert_eq!(credit.free(), original + read_set - retained);
                 if discard {
                     rows.discard_batches();
                 } else {
@@ -5598,18 +5966,119 @@ mod tests {
 
             // No predicate and no projected leaves: Arrow still needs the
             // original list during build, but no page iterator retains it.
-            let hold = front::ExecutionPermit::take(copies + runs + map + 1).unwrap();
+            let mask = (2 * size_of::<bool>()) as u64;
+            let spare = copies + runs + map + read_set - mask;
+            let hold = front::ExecutionPermit::take(spare + 1).unwrap();
             assert!(matches!(
                 ParquetRows::open(&io, "groups.parquet", &[]),
                 Err(StorageError::MemoryBudgetExhausted(_))
             ));
             drop(hold);
-            let hold = front::ExecutionPermit::take(copies + runs + map).unwrap();
+            let hold = front::ExecutionPermit::take(spare).unwrap();
             let empty = ParquetRows::open(&io, "groups.parquet", &[]).unwrap();
-            assert_eq!(credit.free(), original);
+            assert_eq!(credit.free(), original + mask);
             drop(empty);
             drop(hold);
             assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_roots_reuse_file_order_and_copy_only_reordered_matches() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(
+                dir.path(),
+                "first.parquet",
+                Some([1, 2]),
+                Some(("other", Some(3))),
+            );
+            let io = evolution_io(dir.path());
+            let columns = BTreeMap::from([(
+                "extra".to_string(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(DataType::Int64, CellValue::Int64(9))),
+                },
+            )]);
+            let fields = IcebergFields::from([
+                ("id".into(), (1, IcebergType::Long)),
+                ("val".into(), (2, IcebergType::String)),
+                ("extra".into(), (4, IcebergType::Long)),
+            ]);
+            let absent = BTreeSet::from([4]);
+            let scope = ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            };
+            let open = |names: &[&str], minimum: i64| {
+                let pred = crate::scan::ScanPredicate::Ge {
+                    field: "id".into(),
+                    value: minimum.into(),
+                };
+                ParquetRows::open_with_field_ids(
+                    &io,
+                    "first.parquet",
+                    names,
+                    RowDeletes::default(),
+                    Some(&pred),
+                    Some(scope),
+                    Some(&columns),
+                )
+            };
+            // Four outputs, three root slots, only two physical matches.
+            let ordered = ["id", "extra", "val", "val"];
+            let reordered = ["val", "extra", "val", "id"];
+            let retained = (4 * (size_of::<String>() + size_of::<usize>()) + 13) as u64;
+            let read_set = (3 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let groups = (2 * size_of::<usize>()) as u64;
+            let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let roots = (2 * size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained + read_set + groups + map + roots;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(
+                    open(&reordered, 1),
+                    Err(StorageError::MemoryBudgetExhausted(_))
+                ),
+                "sorted root copy opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            for (names, copy_bytes, indices, id_column) in [
+                (ordered, 0, [0, 2, 1, 1], 0),
+                (reordered, roots, [1, 2, 1, 0], 3),
+            ] {
+                let held = ExecutionPermit::take(roots - copy_bytes).unwrap();
+                let mut rows = open(&names, 1).unwrap();
+                assert_eq!(rows.column_indices, indices);
+                assert_eq!(credit.free(), read_set + copy_bytes);
+                let schema = rows.null_schema.as_ref().unwrap();
+                assert_eq!(schema.field(0).name(), "id");
+                assert_eq!(schema.field(1).name(), "val");
+                assert_eq!(schema.field(2).name(), "extra");
+                assert!(rows.next().unwrap());
+                assert_eq!(rows.value(1), CellValue::Int64(9));
+                assert_eq!(rows.value(2), CellValue::Str("a".into()));
+                assert_eq!(rows.value(id_column), CellValue::Int64(1));
+                drop(rows);
+                let mut excluded = open(&names, 4).unwrap();
+                assert_eq!(
+                    (excluded.row_groups_total, excluded.row_groups_pruned),
+                    (1, 1)
+                );
+                assert!(!excluded.next().unwrap());
+                drop(excluded);
+                drop(held);
+                assert_eq!(credit.free(), total);
+            }
         })
         .join()
         .unwrap();
@@ -5638,7 +6107,10 @@ mod tests {
             // Both private leaves retain one group index.
             let copies = (2 * size_of::<usize>()) as u64;
             let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
-            let total = front::MINIMUM_WINDOW + retained + copies + map;
+            let read_set = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            // Private matches are val then id, opposite file order.
+            let roots = (2 * size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copies + map + read_set + roots;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let open =
@@ -5652,13 +6124,16 @@ mod tests {
             assert_eq!(credit.free(), total);
 
             let mut rows = open().unwrap();
-            assert_eq!(credit.free(), 0);
+            assert_eq!(credit.free(), read_set + roots);
             assert_eq!(rows.eq_col_indices, [vec![1, 0], vec![0]]);
             assert_eq!(rows.column_names(), &[] as &[String]);
             assert!(rows.next().unwrap());
             assert_eq!(rows.row, 1);
             assert!(!rows.next().unwrap());
-            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copies + map);
+            assert_eq!(
+                credit.free(),
+                front::MINIMUM_WINDOW + copies + map + read_set + roots
+            );
             drop(rows);
             assert_eq!(credit.free(), total);
         })
@@ -5707,7 +6182,8 @@ mod tests {
             // Duplicate outputs share one physical leaf iterator.
             let copy = size_of::<usize>() as u64;
             let map = (size_of::<Range<u64>>() + size_of::<usize>()) as u64;
-            let total = front::MINIMUM_WINDOW + retained + copy + map;
+            let read_set = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copy + map + read_set;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let open = |names: &[&str]| ParquetRows::open(&io, "test.parquet", names);
@@ -5721,16 +6197,16 @@ mod tests {
             assert_eq!(credit.free(), total);
 
             let mut rows = open(&names).unwrap();
-            assert_eq!(credit.free(), 0);
+            assert_eq!(credit.free(), read_set);
             rows.discard_batches();
             assert_eq!(rows.column_names(), names);
             assert_eq!(rows.column_indices, [0, 0]);
-            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copy + map);
-            // The empty cursor can spend the window but no projection bytes.
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copy + map + read_set);
+            // The empty cursor returns its temporary mask and group list at open.
             let empty = open(&[]).unwrap();
-            assert_eq!(credit.free(), copy + map);
+            assert_eq!(credit.free(), copy + map + read_set);
             drop(rows);
-            assert_eq!(credit.free(), retained + copy + map);
+            assert_eq!(credit.free(), retained + copy + map + read_set);
             drop(empty);
             assert_eq!(credit.free(), total);
         })
@@ -9914,7 +10390,9 @@ mod pos_delete_applicability_tests {
             // must be checked for overlap with projected ones.
             let scratch = (4 * size_of::<(Range<u64>, usize, bool)>()) as u64;
             let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
-            let full = front::MINIMUM_WINDOW + scratch + map;
+            let read_set = (size_of::<&str>() + size_of::<usize>()) as u64;
+            let mask = (2 * size_of::<bool>()) as u64;
+            let full = front::MINIMUM_WINDOW + scratch + map + read_set + mask;
             let credit = ReadBudget::for_test(full);
             front::install_helper(Some(credit.clone()));
             let open = |indices: [usize; 2]| {

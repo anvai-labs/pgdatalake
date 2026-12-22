@@ -247,11 +247,16 @@ mod tests {
             // One group index in each of the score and label iterators.
             let copies = (2 * size_of::<usize>()) as u64;
             let map = (2 * (size_of::<std::ops::Range<u64>>() + size_of::<usize>())) as u64;
-            let total = front::MINIMUM_WINDOW + bytes + retained + key + copies + map;
+            // Two output references plus a private key, capped at three roots.
+            let read_set = (3 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            // The private label precedes score in file order.
+            let roots = (2 * size_of::<usize>()) as u64;
+            let total =
+                front::MINIMUM_WINDOW + bytes + retained + key + copies + map + read_set + roots;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 
-            // Only the temporary references are free when the cursor opens.
+            // All temporary projection storage is free when the cursor opens.
             // Unwinding the callback then releases the cursor itself.
             let mut available = None;
             let failed = plan.run_admitted(
@@ -264,7 +269,7 @@ mod tests {
                 |_| unreachable!(),
             );
             assert!(matches!(failed, Err(UnitError::Panicked)));
-            assert_eq!(available, Some(bytes));
+            assert_eq!(available, Some(bytes + read_set + roots));
             assert_eq!(credit.free(), total);
 
             let mut opened = None;
@@ -293,7 +298,7 @@ mod tests {
             drop(held);
             assert_eq!(credit.free(), total);
             assert!(matches!(run(), Err(UnitError::Cancelled)));
-            assert_eq!(opened, Some(bytes));
+            assert_eq!(opened, Some(bytes + read_set + roots));
             assert_eq!(credit.free(), total);
         })
         .join()
