@@ -184,6 +184,56 @@ class ReadPlanningAstTest(unittest.TestCase):
         for operator in operators:
             self.assert_flagged(problems, f"changes total_cost with '{operator}'")
 
+    def test_foreign_path_costs_through_fixed_function_pointers(self):
+        start = '\tpath = create_foreignscan_path('
+        costs = 'cost.startup_cost, cost.total_cost, 0);'
+        typedef = 'typedef __typeof__(&create_foreignscan_path) PathBuilder;\n'
+        diagnostic = "passes create_foreignscan_path costs that are not one model cost's members [ast]"
+        cases = (
+            ('', '', '(&create_foreignscan_path)'),
+            ('', '', '(*(&create_foreignscan_path))'),
+            (typedef + 'static PathBuilder const builder = &create_foreignscan_path;\n', '', 'builder'),
+            (typedef, '\tconst PathBuilder builder = create_foreignscan_path;\n', '(*builder)'),
+            (typedef + '#include "builder.h"\n', '', 'CALL_BUILDER'),
+        )
+        for file_setup, block_setup, callee in cases:
+            with self.subTest(callee=callee):
+                source = FDW.replace('void\nlakehouse_GetForeignPaths', file_setup + 'void\nlakehouse_GetForeignPaths')
+                source = source.replace(start, block_setup + f'\tpath = {callee}(')
+                extra = {'builder.h': 'static PathBuilder const builder = create_foreignscan_path;\n'
+                                      '#define CALL_BUILDER (*builder)\n'}
+                self.assertEqual(self.check('fdw_plan.c', source, extra), [])
+                problems = self.check('fdw_plan.c', source.replace(costs, '1, 2, 0);'), extra)
+                self.assertEqual(len(problems), 1, problems)
+                self.assert_flagged(problems, diagnostic)
+
+    def test_foreign_path_check_leaves_opaque_pointers_and_other_callees_alone(self):
+        start = '\tpath = create_foreignscan_path('
+        typedef = 'typedef __typeof__(&create_foreignscan_path) PathBuilder;\n'
+        other = 'extern __typeof__(create_foreignscan_path) other_builder;\n'
+        cases = (
+            ('', '\tPathBuilder builder = create_foreignscan_path;\n\tbuilder = other_builder;\n'),
+            ('', '\tPathBuilder const volatile builder = create_foreignscan_path;\n'),
+            ('', '\tPathBuilder const first = create_foreignscan_path;\n'
+                 '\tPathBuilder const builder = first;\n'),
+            ('extern PathBuilder const builder;\n', ''),
+            ('PathBuilder const builder = create_foreignscan_path;\n', ''),
+            ('static PathBuilder const builder = create_foreignscan_path;\n',
+             '\tPathBuilder const builder = other_builder;\n'),
+        )
+        for file_setup, block_setup in cases:
+            with self.subTest(file_setup=file_setup, block_setup=block_setup):
+                source = FDW.replace('void\nlakehouse_GetForeignPaths',
+                                     typedef + other + file_setup + 'void\nlakehouse_GetForeignPaths')
+                source = source.replace(start, block_setup + '\tpath = builder(')
+                source = source.replace('cost.startup_cost, cost.total_cost, 0);', '1, 2, 0);')
+                self.assertEqual(self.check('fdw_plan.c', source), [])
+
+    def test_fixed_pointer_does_not_satisfy_a_required_direct_model_call(self):
+        self.assertEqual(self.managed(SIZE_CALL,
+                                      '\t__typeof__(&lakehouse_read_size) const size = lakehouse_read_size;\n'
+                                      '\t(void) size(root, rel, &managed_sizer, 0);\n'), [NOCALL])
+
     def test_direct_rule_violations(self):
         cases = {
             PRICE_WRITE: ("\t\tpath->total_cost = 42;\n", "sets total_cost from a value"),
@@ -385,15 +435,14 @@ class RealFaceAstTest(unittest.TestCase):
     """The real faces with the build's flags: clean as checked in, and each
     injected violation found, so a pass is never vacuous."""
 
-    def parse(self, name, replace=None):
+    def parse(self, name, *replacements):
         import json
         root = Path(__file__).resolve().parents[1]
         source = root / ast_guard.LAKE / name
         entries = json.loads((BUILD / "compile_commands.json").read_text())
         entry = next(e for e in entries if (Path(e["directory"]) / e["file"]).resolve() == source.resolve())
         text = source.read_text()
-        if replace:
-            old, new = replace
+        for old, new in replacements:
             self.assertIn(old, text)
             text = text.replace(old, new, 1)  # the first occurrence
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,6 +470,16 @@ class RealFaceAstTest(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 problems = self.parse(name, (old, new))
                 self.assertTrue(any(fragment in problem for problem in problems), (fragment, problems))
+
+    def test_real_foreign_path_costs_through_fixed_pointer(self):
+        pointer = ('path = create_foreignscan_path(',
+                   '__typeof__(&create_foreignscan_path) const builder = create_foreignscan_path;\n'
+                   '\t\tpath = builder(')
+        self.assertEqual(self.parse('fdw_plan.c', pointer), [])
+        wrong_cost = ('cost.startup_cost, cost.total_cost,', 'cost.startup_cost, 1e9,')
+        problems = self.parse('fdw_plan.c', pointer, wrong_cost)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn('passes create_foreignscan_path costs', problems[0])
 
 
 class AstWiringTest(unittest.TestCase):

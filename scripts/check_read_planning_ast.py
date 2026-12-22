@@ -56,6 +56,7 @@ MODEL_HEADER = "read_planning.h"
 COST_TYPE = "LakehouseReadCost"
 # CXUnaryOperatorKind in clang-c/Index.h (libclang 18.1.1).
 UNARY_ADDRESS_OF = 5
+UNARY_DEREFERENCE = 6
 UNARY_REAL = 11
 UNARY_EXTENSION = 13
 UNARY_WRITE_OPS = {1: "++", 2: "--", 3: "++", 4: "--"}
@@ -89,6 +90,13 @@ def bindings():
     for operator in (unary, binary):
         operator.argtypes = [cindex.Cursor]
         operator.restype = c_uint
+    try:
+        initializer = cindex.conf.lib.clang_Cursor_getVarDeclInitializer
+    except AttributeError:
+        return None, "libclang lacks the variable initializer API (use the pinned libclang)"
+    initializer.argtypes = [cindex.Cursor]
+    initializer.restype = cindex.Cursor
+    initializer.errcheck = cindex.Cursor.from_cursor_result
     return cindex, None
 
 
@@ -210,15 +218,47 @@ class Face:
                 return decl
         return None
 
-    def callee(self, cursor):
-        """The function a call names directly, through any grouping; None for
-        a call through a pointer or an expression."""
+    def call_target(self, cursor):
         call = self.unwrap(cursor)
-        if call is None or call.kind != self.kind.CALL_EXPR:
-            return None
-        callee = self.unwrap(next(iter(call.get_children()), None))
-        decl = callee.referenced if callee is not None and callee.kind == self.kind.DECL_REF_EXPR else None
+        if call is not None and call.kind == self.kind.CALL_EXPR:
+            return self.unwrap(next(iter(call.get_children()), None))
+        return None
+
+    def named_function(self, target):
+        decl = target.referenced if target is not None and target.kind == self.kind.DECL_REF_EXPR else None
         return decl if decl is not None and decl.kind == self.kind.FUNCTION_DECL else None
+
+    def callee(self, cursor):
+        """The function a call names directly; None for a pointer call."""
+        return self.named_function(self.call_target(cursor))
+
+    def strip_pointer_operators(self, expr):
+        unary_kind = self.ci.conf.lib.clang_getCursorUnaryOperatorKind
+        expr = self.unwrap(expr)
+        while (expr is not None and expr.kind == self.kind.UNARY_OPERATOR
+               and unary_kind(expr) in (UNARY_ADDRESS_OF, UNARY_DEREFERENCE)):
+            expr = self.unwrap(next(iter(expr.get_children()), None))
+        return expr
+
+    def fixed_callee(self, cursor):
+        """One fixed function pointer at most; do not infer mutable or external bindings."""
+        target = self.strip_pointer_operators(self.call_target(cursor))
+        direct = self.named_function(target)
+        if direct is not None:
+            return direct
+        variable = self.referenced_variable(target)
+        if variable is None or variable.kind != self.kind.VAR_DECL:
+            return None
+        definition = variable.get_definition()
+        if definition is None or definition.linkage not in (self.ci.LinkageKind.NO_LINKAGE,
+                                                            self.ci.LinkageKind.INTERNAL):
+            return None
+        type_ = definition.type.get_canonical()
+        if (type_.kind != self.ci.TypeKind.POINTER or not type_.is_const_qualified()
+                or type_.is_volatile_qualified()):
+            return None
+        initializer = self.ci.conf.lib.clang_Cursor_getVarDeclInitializer(definition)
+        return self.named_function(self.strip_pointer_operators(initializer))
 
     def is_model_call(self, cursor, name=MODEL):
         decl = self.callee(cursor)
@@ -418,8 +458,10 @@ class Face:
 
     def check_foreign_paths(self, function):
         for cursor in function.walk_preorder():
-            decl = self.callee(cursor) if cursor.kind == self.kind.CALL_EXPR else None
-            if not (decl is not None and decl.spelling == FOREIGN_PATH and self.in_face(cursor)):
+            if cursor.kind != self.kind.CALL_EXPR or not self.in_face(cursor):
+                continue
+            decl = self.fixed_callee(cursor)
+            if decl is None or decl.spelling != FOREIGN_PATH:
                 continue
             args = list(cursor.get_arguments())
             members = [self.member(arg) for arg in args[5:7]]
