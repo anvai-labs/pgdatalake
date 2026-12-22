@@ -56,6 +56,18 @@
       ],
       "known": [],
       "desired": "line 2: the title of a link reference definition on the line after it; write the definition on one line"
+    },
+    "complete": {
+      "reason": "A definition with a title cannot take a second title",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #ok \"title\"\n\"A new\nparagraph\"",
+          "control": "[r]: #ok \"title\"\n\n\"A new\nparagraph\""
+        }
+      ],
+      "known": "line 2: the title of a link reference definition on the line after it; write the definition on one line",
+      "desired": []
     }
   }
 }

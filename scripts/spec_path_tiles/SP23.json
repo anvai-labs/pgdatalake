@@ -127,6 +127,42 @@
         ]
       ],
       "desired": []
+    },
+    "code": {
+      "reason": "Blanking code must not create a definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: gone.md\\ `example`\n[y][r]",
+          "control": "[r]: #ok\\ `example`\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          1,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": []
+    },
+    "row": {
+      "reason": "A table row is not a definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "a | b\n--|--\n[r]: gone.md\\\n\n[y][r]",
+          "control": "a | b\n--|--\n[r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          3,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": []
     }
   }
 }

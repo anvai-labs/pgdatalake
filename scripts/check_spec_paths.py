@@ -615,7 +615,7 @@ def paragraphs(blocks):
     open_items = ()                       # content indentation of each list item the next line may lie in
     found = []                            # the paragraphs
     paragraph, state, table, quoted, after_code = [], None, False, 0, False
-    defined = False                      # the block before was a link reference definition
+    defined = False                      # the preceding definition still allows a title
     empty = False                        # the block before was a list item that holds nothing yet
     for position in range(len(blocks) + 1):
         line = blocks[position] if position < len(blocks) else None
@@ -728,14 +728,15 @@ def paragraphs(blocks):
             if DEFINITION_OPEN.match(body):
                 raise CannotRun(cannot_read("names a reference without its target; write a "
                                             "definition on one line").format(number=line.number))
-            if DEFINITION.match(body):
+            start = DEFINITION_START.match(body)
+            if start and DEFINITION.match(body):
                 if paragraph:
                     found.append(paragraph)
                 found.append(Definition(line.number, body))
-                paragraph, table, state, after_code, defined = [], False, None, False, True
+                paragraph, table, state, after_code = [], False, None, False
+                defined = not body[start.end():].strip(" \t")  # no title on this line
                 open_items = still_open(open_items, text)
                 continue
-            start = DEFINITION_START.match(body)
             if start is not None:
                 # A definition whose title opens on the line and does not close there: it runs
                 # on to the next lines, which GitHub shows nowhere, so the line is refused.
@@ -1183,8 +1184,7 @@ def prose(text):
             raise CannotRun(f"line {line.number}: {problem}")
         open_tag = any(end > len(line.text)
                        for _, end in tags(line.text, spans.get(line.number, ())))
-        continuation = line.number not in starts and not alone
-        yield line.number, kept, "continuation" if continuation else "text", spans.get(line.number, ())
+        yield line.number, kept, "text", spans.get(line.number, ())
 
 
 def target_of(match):
@@ -1206,9 +1206,10 @@ def citations(lines):
         defined = DEFINITION.match(text)
         # Preserve the old column-zero check even when the block pass missed
         # a boundary. Only extend it to a new literal trailing backslash at
-        # a block start. In a continuation this spelling is paragraph text.
-        if defined and not (kind == "continuation" and defined.group(2)
-                            and escaped(text, defined.end(2))):
+        # a recognized definition. A table row or blanked code span can
+        # leave that same spelling in ordinary text.
+        if defined and (kind == "definition" or not defined.group(2)
+                        or not escaped(text, defined.end(2))):
             targets.append(target_of(defined))
         for target in targets:
             if SCHEME.match(target):

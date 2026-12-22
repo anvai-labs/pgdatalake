@@ -459,13 +459,14 @@ way, so that it never passes text GitHub shows differently:
   line. This includes reference labels split across lines.
   The check refuses a title that opens on the definition line and does
   not close there. It also refuses a definition title on the next line,
-  even if indented or spread across several lines.
+  even if indented or spread across several lines. A definition with a
+  title on its own line takes no second title.
   A definition is read wherever a block starts, past list or block-quote
   markers too. A blank line separates a definition from a new paragraph.
   A definition cannot interrupt prose. The check conservatively tests
   ordinary definition targets at column zero even when a block boundary
   is uncertain. It reads a bare reference destination ending in a literal
-  backslash only where a block starts, including before a title.
+  backslash only in a recognized definition, including before a title.
   Remove control characters other than tabs from definitions. A lone caret
   is an ordinary label. Spaces and tabs alone start no definition.
   A target may hold a `>` or a `<` after its first
