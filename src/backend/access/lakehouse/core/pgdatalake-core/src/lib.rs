@@ -23,6 +23,8 @@ pub use reuse::ranges::{
     PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
 };
 pub mod catalog;
+#[cfg(feature = "host-integration")]
+mod catalog_batch;
 pub mod ffi;
 pub mod join_estimate;
 mod lock;

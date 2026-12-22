@@ -110,6 +110,15 @@ def stats_fetch_logged(db, table):
     return re.search(r"lakehouse: (dynamic )?statistics", result.stderr) is not None
 
 
+def catalog_batch_logged(db, settings, query):
+    """The DEBUG1 line of planning `query`'s catalog batch, or None."""
+    result = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=35,
+                            input=DYNAMIC + settings + "SET client_min_messages = debug1; EXPLAIN " + query)
+    assert result.returncode == 0, result.stderr
+    match = re.search(r"lakehouse: catalog batch: (\d+) of (\d+) table lookups answered together", result.stderr)
+    return (int(match.group(1)), int(match.group(2))) if match else None, result.stderr
+
+
 def within(value, expected, tolerance, label):
     assert expected * (1 - tolerance) <= value <= expected * (1 + tolerance), (label, value, expected)
 
@@ -534,6 +543,16 @@ def main():
                 assert one_table == (2, 22), one_table
                 assert one_table_twice == one_table, (one_table, one_table_twice)
                 assert two_tables == (3, 25), two_tables
+                # The two tables were looked up together, and only then: one
+                # table, a concurrency of 1 and the recorded source send none.
+                join = "SELECT p.k FROM pwide p JOIN pdim ON pdim.item_sk = p.n"
+                for settings, query, expected in (
+                        ("", join, (2, 2)),
+                        ("SET lakehouse.catalog_concurrency = 1; ", join, None),
+                        ("", "SELECT k FROM pwide", None),
+                        (RECORDED, join, None)):
+                    logged, stderr = catalog_batch_logged(name, settings, query)
+                    assert logged == expected, (settings, query, logged, stderr[-2000:])
                 receipt["plan_requests"] = {"recorded_two_tables": recorded_requests,
                                             "dynamic_one_table": one_table,
                                             "dynamic_one_table_twice": one_table_twice,
@@ -636,6 +655,16 @@ def main():
                         ledger(one_table, (2, 0), f"after {end}: the memory starts empty")
                         ledger(one_table, (1, 0), f"after {end}: the memory is in use")
                     receipt["memo_requests"] = {"first": [2, 22], "hit": [1, 0]}
+
+                    # Concurrent table lookups (spec 23 §4): the two-table
+                    # plans above sent their load-table requests together, at
+                    # the default of 8; one after another they are the same
+                    # requests.
+                    run("SET lakehouse.catalog_concurrency = 1")
+                    ledger(two_tables, (2, 0), "one after another: the same requests")
+                    run("RESET lakehouse.catalog_concurrency")
+                    ledger(two_tables, (2, 0), "together: the same requests")
+                    receipt["catalog_batch_requests"] = {"concurrency_1": [2, 0], "concurrency_8": [2, 0]}
 
                     # The snapshot the table is at now, twenty files in.
                     pinned = trino(f'SELECT snapshot_id FROM iceberg.{ns}."wide$history" '

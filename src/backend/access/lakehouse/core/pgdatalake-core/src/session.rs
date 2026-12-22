@@ -944,18 +944,8 @@ impl CatalogClient {
         table: &str,
     ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
     {
-        // The statement's scopes lend the config the first scan through this
-        // catalog fetched; else the backend's memory of it serves (spec 23
-        // §4); else it is fetched, and kept when it may be.
         let key = self.statement_key;
-        let (config, asked) = match key.and_then(|catalog| scope::config(&catalog)) {
-            Some(config) => (config, false),
-            None => match key.and_then(|catalog| config_cache::config(&catalog)) {
-                Some(config) => (config, false),
-                None => (self.fetch_and_keep(key)?, true),
-            },
-        };
-        self.share(key, &config);
+        let (config, asked) = self.lent_config()?;
         match self.rest.load_table(namespace, table) {
             Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
             Err(error) => {
@@ -984,6 +974,38 @@ impl CatalogClient {
                 }
             }
         }
+    }
+
+    /// The catalog configuration a walk merges, and whether it was asked for
+    /// now. The statement's scopes lend the config the first scan through
+    /// this catalog fetched; else the backend's memory of it serves (spec 23
+    /// §4); else it is fetched, and kept when it may be. Either way it is
+    /// lent to the walks that follow.
+    pub(crate) fn lent_config(
+        &self,
+    ) -> Result<(CatalogConfig, bool), crate::storage::StorageError> {
+        let key = self.statement_key;
+        let (config, asked) = match key.and_then(|catalog| scope::config(&catalog)) {
+            Some(config) => (config, false),
+            None => match key.and_then(|catalog| config_cache::config(&catalog)) {
+                Some(config) => (config, false),
+                None => (self.fetch_and_keep(key)?, true),
+            },
+        };
+        self.share(key, &config);
+        Ok((config, asked))
+    }
+
+    /// This client's catalog, for a batch of table lookups
+    /// (`crate::catalog_batch`).
+    pub(crate) fn catalog(&self) -> &RestCatalog {
+        &self.rest
+    }
+
+    /// This client's storage options merged over the catalog's `config`, as
+    /// a walk merges them.
+    pub(crate) fn merged_storage(&self, config: &CatalogConfig) -> S3Options {
+        self.s3_client.merged(config)
     }
 
     /// Lend the config, with this client, to the walks that follow in the
@@ -1064,7 +1086,7 @@ impl CatalogClient {
     /// The key an observation of `namespace.table` is kept under: one
     /// catalog and token, one set of storage credentials, and one table.
     /// None for a client that shares nothing (a token provider).
-    fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
+    pub(crate) fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
         let s3 = &self.s3_client;
         self.statement_key.map(|catalog| {
             let mut hex = String::with_capacity(2 * catalog.len());
@@ -1104,7 +1126,17 @@ impl CatalogClient {
     ) -> Result<(crate::stats_head::TableStats, bool), crate::read_binding::ReadError> {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
-        let (lt, s3) = self.load(namespace, table)?;
+        // The planning cycle may hold this table's answer already: a batch
+        // asked the catalog for all of the statement's tables at once
+        // (`crate::catalog_batch`). Taken once; a table the batch could not
+        // load is asked for here, as before.
+        let batched = self
+            .observation_key(namespace, table)
+            .and_then(|observed| scope::take_batched_load(&observed));
+        let (lt, s3) = match batched {
+            Some(answer) => answer,
+            None => self.load(namespace, table)?,
+        };
         // The statement that runs this plan may start from this answer: the
         // pointer and the storage options. It reads the metadata itself, so
         // the answer's copy of the metadata is not kept.

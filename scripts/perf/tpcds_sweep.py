@@ -80,7 +80,8 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "lakehouse.disk_cache_max_bytes", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
             "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
-            "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.skip_file_head",
+            "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.catalog_concurrency",
+            "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",
             "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",
             "lakehouse.telemetry_plan_rows", "lakehouse.scan_stats_sample_rate")

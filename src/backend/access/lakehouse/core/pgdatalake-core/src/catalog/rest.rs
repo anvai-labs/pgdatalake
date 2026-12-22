@@ -476,6 +476,52 @@ impl RestCatalog {
         Ok(resp)
     }
 
+    /// The asynchronous client a batch of concurrent table lookups shares
+    /// (`crate::catalog_batch`): the read policy of [`Self::new`], same-origin
+    /// redirects and the same request timeout. A scoped client has no batch.
+    pub(crate) fn batch_client() -> Result<reqwest::Client, RestError> {
+        reqwest::Client::builder()
+            .redirect(same_origin_redirect_policy())
+            .timeout(CATALOG_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| RestError::Http(e.to_string()))
+    }
+
+    /// [`Self::load_table`] through the asynchronous `client`, so the lookups
+    /// of one statement can be in flight together. The route, prefix, bearer
+    /// token, status mapping and request count are the blocking request's:
+    /// one counted request per completed exchange.
+    pub(crate) async fn load_table_async(
+        &self,
+        client: &reqwest::Client,
+        namespace: &[&str],
+        table: &str,
+    ) -> Result<super::types::LoadTableResult, RestError> {
+        let prefix = self.current_prefix();
+        let url = table_url(&self.endpoint, namespace, table, prefix.as_deref());
+        let token = self
+            .tokens
+            .token()
+            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| RestError::Http(e.to_string()))?;
+        meter::record(CatalogCall::LoadTable);
+        check_table_status(resp.status(), &url, self.scoped)?;
+        resp.json()
+            .await
+            .map_err(|e| RestError::Decode(e.to_string()))
+    }
+
+    /// Whether this client reads through the scoped policy (no redirects, no
+    /// retries, no proxy); such a client never joins a batch.
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scoped
+    }
+
     /// `GET /v1/{prefix}/namespaces/{ns}/tables` — listTables in a namespace.
     /// Returns the table names (the `name` component of each identifier).
     /// Follows `next-page-token` to completion so paginated catalogs do not

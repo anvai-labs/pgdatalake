@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::catalog::metadata::{Schema, SnapshotSelector, TableMetadata};
 use crate::catalog::rest::RestCatalog;
-use crate::catalog::types::CatalogConfig;
+use crate::catalog::types::{CatalogConfig, LoadTableResult};
 use crate::reuse::authority::ReadAuthority;
 use crate::scan::{open_for, ScanPlan, ScanPredicate};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
@@ -95,6 +95,10 @@ struct Scope {
     /// In a planning cycle, what its walks loaded; in a statement, what the
     /// cycle that planned it loaded and no scan has taken yet.
     loads: BTreeMap<[u8; 32], Arc<PlannedLoad>>,
+    /// In a planning cycle only: the load-table answers a batch received
+    /// for tables no walk has reached yet (`crate::catalog_batch`). A walk
+    /// takes its table's answer once, instead of asking the catalog.
+    batched: BTreeMap<[u8; 32], (LoadTableResult, S3Options)>,
 }
 
 /// What the first scan through a catalog learned from it.
@@ -195,6 +199,7 @@ impl Scope {
             observations: BTreeMap::new(),
             handles: BTreeMap::new(),
             loads: BTreeMap::new(),
+            batched: BTreeMap::new(),
         }
     }
 }
@@ -371,6 +376,42 @@ pub(crate) fn remember_plan_load(key: [u8; 32], pointer: String, s3: S3Options) 
             scope.loads.insert(key, load);
         }
     });
+}
+
+/// Whether a sharing planning cycle is open with no statement running: the
+/// only place a batch of table lookups leaves its answers.
+pub(crate) fn batch_open() -> bool {
+    !in_a_statement() && plan_open()
+}
+
+/// Keep one answer a batch of table lookups received, under the table's
+/// observation key, for the walk of this planning cycle that reaches it.
+/// Outside a sharing planning cycle nothing is kept.
+pub(crate) fn remember_batched_load(key: [u8; 32], answer: LoadTableResult, s3: S3Options) {
+    if !batch_open() {
+        return;
+    }
+    with_plan(|scope| {
+        if scope.batched.len() < CAPACITY {
+            scope.batched.insert(key, (answer, s3));
+        }
+    });
+}
+
+/// Whether this planning cycle already holds an answer for the table under
+/// `key`, from a batch or from a walk: a later batch does not ask again.
+pub(crate) fn planned_or_batched(key: &[u8; 32]) -> bool {
+    batch_open()
+        && with_plan(|scope| scope.batched.contains_key(key) || scope.loads.contains_key(key))
+            .unwrap_or(false)
+}
+
+/// Take the batched answer for the table under `key`, once.
+pub(crate) fn take_batched_load(key: &[u8; 32]) -> Option<(LoadTableResult, S3Options)> {
+    if !batch_open() {
+        return None;
+    }
+    with_plan(|scope| scope.batched.remove(key)).flatten()
 }
 
 /// Hand the loads of the planning cycle that ended last to the statement
