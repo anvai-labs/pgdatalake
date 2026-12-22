@@ -365,6 +365,35 @@ fn no_job_keeps_the_closure() {
     }
 }
 
+/// The caller may be async code, where some captures must not be dropped.
+#[test]
+fn a_worker_drops_the_closure() {
+    let host = Host::new(2);
+    for panics in [false, true] {
+        for _ in 0..50 {
+            host.wait_for(2);
+            let group = host.workers.try_reserve(2).unwrap();
+            let (send, dropped_on) = mpsc::channel();
+            let capture = Mutex::new(OnDrop(Some(Box::new(move || {
+                send.send(std::thread::current().id()).unwrap();
+                assert!(!panics, "injected");
+            }))));
+            let token = ReadCancellation::default();
+            let result = block_on(run_finite(group, 4, grain(1), token, move |_, _| {
+                let _ = &capture;
+                Ok::<_, Infallible>(())
+            }));
+            assert_ne!(dropped_on.try_recv(), Ok(std::thread::current().id()));
+            let expected = if panics {
+                Err(StageError::Worker(WorkerError::Panicked))
+            } else {
+                Ok(vec![(); 4])
+            };
+            assert_eq!(result, expected);
+        }
+    }
+}
+
 #[test]
 fn only_exact_coverage_is_delivered() {
     let part = |ranges: &[(usize, usize)]| {

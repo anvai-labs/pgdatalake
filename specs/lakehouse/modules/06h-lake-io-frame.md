@@ -726,7 +726,9 @@ version. Pinning the same one avoids two copies.
    a new attempt needs a fresh token. The work must observe the token in
    its own waits. Once started, dropping the stage requests cancellation
    and cannot wait. A returned stage holds no job, and no job holds the
-   closure or a grant in it. Panics in destructors of outputs and errors
+   closure or a grant in it. A worker drops the closure, since the caller
+   may be async code. Only a stage that was refused or never started
+   leaves that to the caller. Panics in destructors of outputs and errors
    are outside this guarantee. Close the owner before joining at host shutdown.
 
 PostgreSQL does not use the adapter. Its parallel workers are separate

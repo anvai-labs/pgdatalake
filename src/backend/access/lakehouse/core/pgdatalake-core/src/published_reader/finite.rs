@@ -50,7 +50,8 @@ type Chunk<T> = (Range<usize>, T);
 /// and `work` must observe it in its own waits. A failed stage waits for
 /// its other jobs, then returns the first failure seen and no output.
 /// Once polled, dropping the future cancels the stage but cannot wait for
-/// it. When the stage returns, no job holds `work` or its captures any more.
+/// it. When the stage returns, no job holds `work` or its captures any more:
+/// a worker has dropped them, or the caller if the owner refused a job.
 /// A panic while an output or an error is being dropped can replace the
 /// failure, or reach the caller before the other jobs have stopped.
 ///
@@ -77,11 +78,11 @@ where
     let width = group.width();
     let plan = Morsels::new(items, grain.get(), width)
         .map_err(|_| StageError::Worker(WorkerError::InvalidWidth))?;
-    let work = Arc::new(work);
     let mut jobs = FuturesUnordered::new();
     let mut failure = None;
-    for _ in 0..width {
-        let (plan, stop, work) = (plan.clone(), token.clone(), work.clone());
+    // The last job gets the original, so a worker drops the closure.
+    for work in std::iter::repeat_n(Arc::new(work), width) {
+        let (plan, stop) = (plan.clone(), token.clone());
         match group.spawn(token.clone(), move || take_ranges(&plan, &stop, &*work)) {
             Ok(job) => jobs.push(job.finish()),
             Err(error) => {
