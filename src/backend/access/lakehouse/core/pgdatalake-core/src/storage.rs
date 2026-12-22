@@ -35,69 +35,36 @@ pub use request_meter::{
 pub(crate) use transport::set_enabled as set_read_transport_pool_enabled;
 use transport::{FundedRange, ProofConnector, ReadTransport, ScopedS3Connector, SingleResponse};
 
-/// Errors surfaced to the C glue; `NotFound` is distinct (doc 03 §5).
-#[derive(Clone, Debug)]
-pub enum StorageError {
-    NotFound(String),
-    ReadDenied(String),
-    Http(String),
-    Decode(String),
-    Config(String),
-    ReadInterrupted,
-    /// REST catalog 409 CommitFailedException-equivalent: a concurrent
-    /// writer won, or the object already exists. Distinct so callers react
-    /// by TYPE, never by searching error strings for "409" (13-review #6).
-    Conflict(String),
-    CommitStateUnknown(String),
-    /// Spec 15 §4.3.2: the table carries certified publications (a snapshot
-    /// stamped by the bound transport on `main`); a legacy publish here would
-    /// stop every certified read of the table at the last certified pin
-    /// below it. A permanent refusal, never a transport failure.
-    CertifiedTarget(String),
-    /// The provider refused a conditional read (HTTP 412): the object is not
-    /// the one `If-Match` named. Distinct for the same reason as `Conflict`.
-    Precondition(String),
-    /// The tracked memory budget (memory plan M1) could not fund even the
-    /// minimum validated read window. The host maps it to SQLSTATE 53400 by
-    /// its message prefix, which must stay `lakehouse memory budget exhausted`.
-    MemoryBudgetExhausted(String),
-}
+pub use anvai_io_contracts::StorageError;
 
-impl std::fmt::Display for StorageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StorageError::NotFound(m) => write!(f, "object not found: {m}"),
-            StorageError::ReadDenied(m) => write!(f, "storage read denied: {m}"),
-            StorageError::Http(m) => write!(f, "storage IO error: {m}"),
-            StorageError::Decode(m) => write!(f, "storage decode error: {m}"),
-            StorageError::Config(m) => write!(f, "storage config error: {m}"),
-            StorageError::ReadInterrupted => write!(f, "storage read interrupted"),
-            StorageError::MemoryBudgetExhausted(what) => {
-                write!(f, "lakehouse memory budget exhausted: {what}")
-            }
-            StorageError::Conflict(m) => write!(f, "storage conflict: {m}"),
-            StorageError::CommitStateUnknown(m) => write!(f, "catalog commit outcome unknown: {m}"),
-            StorageError::CertifiedTarget(m) => {
-                write!(f, "the table carries certified publications: {m}")
-            }
-            StorageError::Precondition(m) => write!(f, "storage precondition failed: {m}"),
+/// What a provider error means, with the provider's own text. Reads use
+/// [`provider_read_error`].
+fn provider_error(error: object_store::Error) -> StorageError {
+    match error {
+        object_store::Error::NotFound { path, source } => {
+            StorageError::NotFound(format!("{path}: {source}"))
         }
+        object_store::Error::Precondition { path, source } => {
+            StorageError::Precondition(format!("{path}: {source}"))
+        }
+        error => StorageError::Http(error.to_string()),
     }
 }
 
-impl std::error::Error for StorageError {}
-
-impl From<object_store::Error> for StorageError {
-    fn from(error: object_store::Error) -> Self {
-        match error {
-            object_store::Error::NotFound { path, source } => {
-                Self::NotFound(format!("{path}: {source}"))
-            }
-            object_store::Error::Precondition { path, source } => {
-                Self::Precondition(format!("{path}: {source}"))
-            }
-            error => Self::Http(error.to_string()),
+/// What a provider error means for a read. Provider error bodies and
+/// request URLs can contain credentials, so a refusal repeats neither.
+fn provider_read_error(error: object_store::Error) -> StorageError {
+    match error {
+        object_store::Error::PermissionDenied { .. } => {
+            StorageError::ReadDenied("object provider denied access".into())
         }
+        object_store::Error::Unauthenticated { .. } => {
+            StorageError::ReadDenied("object provider rejected authentication".into())
+        }
+        object_store::Error::Precondition { .. } => {
+            StorageError::Precondition("object is not the one the condition named".into())
+        }
+        other => provider_error(other),
     }
 }
 
@@ -107,24 +74,6 @@ impl From<object_store::Error> for StorageError {
 pub(crate) enum BoundedReadErrors {
     Transport,
     Provider,
-}
-
-impl StorageError {
-    fn from_provider_read(error: object_store::Error) -> Self {
-        // Provider error bodies and request URLs can contain credentials.
-        match error {
-            object_store::Error::PermissionDenied { .. } => {
-                Self::ReadDenied("object provider denied access".into())
-            }
-            object_store::Error::Unauthenticated { .. } => {
-                Self::ReadDenied("object provider rejected authentication".into())
-            }
-            object_store::Error::Precondition { .. } => {
-                Self::Precondition("object is not the one the condition named".into())
-            }
-            other => other.into(),
-        }
-    }
 }
 
 /// Retain definitive generation evidence until the probe observer has seen it.
@@ -147,7 +96,7 @@ impl RangeFailure {
     fn from_provider(error: object_store::Error) -> Self {
         let generation_conflict = matches!(error, object_store::Error::Precondition { .. });
         Self {
-            error: StorageError::from_provider_read(error),
+            error: provider_read_error(error),
             generation_conflict,
         }
     }
@@ -1087,7 +1036,7 @@ impl StorageIo {
             self.store.get_opts(&path, opts),
         )
         .await
-        .map_err(StorageError::from_provider_read)?;
+        .map_err(provider_read_error)?;
         let local_file =
             exact_parquet && matches!(&response.payload, object_store::GetResultPayload::File(..));
         if (!local_file && proof.as_ref().is_some_and(|permit| !permit.observed()))
@@ -1114,7 +1063,7 @@ impl StorageIo {
         } else {
             measure(|p| &mut p.whole_body_ns, response.bytes())
                 .await
-                .map_err(StorageError::from_provider_read)?
+                .map_err(provider_read_error)?
                 .to_vec()
         };
         origin_record(|o| {
@@ -1167,7 +1116,7 @@ impl StorageIo {
                     origin_record(|o| o.range_gets += 1);
                     return Ok(Validation::NotModified);
                 }
-                other => other.map_err(StorageError::from_provider_read)?,
+                other => other.map_err(provider_read_error)?,
             }
         };
         if range_permit.is_some() && response.range.end.saturating_sub(response.range.start) > 1 {
@@ -1205,11 +1154,7 @@ impl StorageIo {
         let _request = self.helper_request().await?;
         let path = Self::full_path(key);
         let _timer = Timer::new(|p| &mut p.head_ns);
-        let meta = self
-            .store
-            .head(&path)
-            .await
-            .map_err(StorageError::from_provider_read)?;
+        let meta = self.store.head(&path).await.map_err(provider_read_error)?;
         origin_record(|o| o.head_gets += 1);
         Ok(meta.size)
     }
@@ -1450,7 +1395,7 @@ impl StorageIo {
                             | object_store::Error::Unauthenticated { .. })
                                 if matches!(errors, BoundedReadErrors::Provider) =>
                             {
-                                StorageError::from_provider_read(e)
+                                provider_read_error(e)
                             }
                             _ => StorageError::Http("could not read scoped object".into()),
                         })?
@@ -1573,11 +1518,7 @@ async fn collect_body(
         // Its stream can repeatedly yield empty chunks if the file shrinks
         // after opening. No provider request was made; the metadata the
         // caller read off this result is the file's stat on the open handle.
-        return Ok(result
-            .bytes()
-            .await
-            .map_err(StorageError::from_provider_read)?
-            .to_vec());
+        return Ok(result.bytes().await.map_err(provider_read_error)?.to_vec());
     }
 
     // The SDK validates Content-Range and handles EOF clipping. Its bytes()
@@ -1585,7 +1526,7 @@ async fn collect_body(
     let mut remaining = length;
     let mut stream = result.into_stream();
     while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        let chunk = chunk.map_err(StorageError::from_provider_read)?;
+        let chunk = chunk.map_err(provider_read_error)?;
         remaining = remaining
             .checked_sub(chunk.len() as u64)
             .ok_or_else(|| StorageError::Decode("object body exceeds its declared range".into()))?;
@@ -1677,6 +1618,9 @@ fn maybe_gunzip(bytes: Vec<u8>) -> Result<Vec<u8>, StorageError> {
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod error_tests;
 
 #[cfg(test)]
 #[path = "storage/conditional_tests.rs"]

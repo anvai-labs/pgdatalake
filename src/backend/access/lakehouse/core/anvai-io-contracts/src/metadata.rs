@@ -23,7 +23,8 @@ pub enum FormatVersion {
 }
 
 impl FormatVersion {
-    pub(crate) fn from_number(version: u32) -> Option<Self> {
+    #[must_use]
+    pub fn from_number(version: u32) -> Option<Self> {
         match version {
             2 => Some(Self::V2),
             3 => Some(Self::V3),
@@ -414,15 +415,16 @@ impl TableMetadata {
 
     /// Older writers can encode an empty head as -1. Do not hide a
     /// missing head on a table that still has history, or change pin lookup.
-    pub(crate) fn scan_head(&self) -> Option<i64> {
+    #[must_use]
+    pub fn scan_head(&self) -> Option<i64> {
         self.current_snapshot_id
             .filter(|&id| id != -1 || !self.snapshots.is_empty())
     }
 
     /// A replacement cannot reuse a sequence already consumed by any
     /// branch. Legacy v1 snapshots share sequence zero after an upgrade.
-    #[cfg(feature = "host-integration")]
-    pub(crate) fn replacement_sequences_valid(&self) -> bool {
+    #[must_use]
+    pub fn replacement_sequences_valid(&self) -> bool {
         let Some(last) = self.last_sequence_number else {
             return false;
         };
@@ -435,8 +437,7 @@ impl TableMetadata {
 
     /// Writers and ancestry lookups must agree on the identity of every
     /// snapshot, including a prior source during lost-reply recovery.
-    #[cfg(feature = "host-integration")]
-    pub(crate) fn write_head(&self) -> Result<Option<i64>, &'static str> {
+    pub fn write_head(&self) -> Result<Option<i64>, &'static str> {
         let mut seen = std::collections::HashSet::with_capacity(self.snapshots.len());
         if self.snapshots.iter().any(|s| !seen.insert(s.snapshot_id)) {
             return Err("duplicate snapshot ID in write history");

@@ -66,6 +66,7 @@ class Distribution(unittest.TestCase):
         for path in ("Cargo.toml", "Cargo.lock", "pgdatalake-core/src/lib.rs",
                      "pgdatalake-python/pyproject.toml", "anvai-io-plan/Cargo.toml",
                      "anvai-io-plan/src/lib.rs", "anvai-io-writer/Cargo.toml",
+                     "anvai-io-contracts/Cargo.toml", "anvai-io-contracts/src/lib.rs",
                      "anvai-io-writer/src/stream.rs"):
             self.assertTrue((lake / "core" / path).is_file(), path)
         core = tomllib.loads((lake / "core/pgdatalake-core/Cargo.toml").read_text())
@@ -79,6 +80,24 @@ class Distribution(unittest.TestCase):
         # Keep even optional and target-specific host features out of this crate.
         for section in ("features", "dependencies", "build-dependencies", "dev-dependencies", "target"):
             self.assertNotIn(section, plan)
+        contracts = tomllib.loads((lake / "core/anvai-io-contracts/Cargo.toml").read_text())
+        self.assertIs(contracts["package"]["publish"], False)
+        # A type that needs more than this belongs above the contracts crate.
+        self.assertEqual(set(contracts["dependencies"]), {"serde", "serde_json", "uuid"})
+        for section in ("features", "build-dependencies", "dev-dependencies", "target"):
+            self.assertNotIn(section, contracts)
+        # A feature of a shared dependency can still pull one of these in.
+        lock = tomllib.loads((lake / "core/Cargo.lock").read_text())
+        edges = {p["name"]: [d.split()[0] for d in p.get("dependencies", ())] for p in lock["package"]}
+        below, todo = set(), ["anvai-io-contracts"]
+        while todo:
+            name = todo.pop()
+            if name not in below:
+                below.add(name)
+                todo += edges[name]
+        for host in ("arrow", "parquet", "object_store", "tokio", "reqwest", "pgdatalake-core"):
+            self.assertIn(host, edges)
+            self.assertNotIn(host, below)
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
 
@@ -98,6 +117,7 @@ class Distribution(unittest.TestCase):
         self.assertTrue((self.dest / "scripts/check_shared_sources.py").is_file())
         self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-plan/src/lib.rs").is_file())
         self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-writer/src/lib.rs").is_file())
+        self.assertTrue((self.dest / kit.LAKE / "core/anvai-io-contracts/src/lib.rs").is_file())
         for name in ("run-input-v1.json", "run-request-v1.json", "run-wire-cases-v1.json", "signed-release-v1.json"):
             copy = self.dest / kit.LAKE / "core/pgdatalake-core/tests/fixtures" / name
             source = subprocess.check_output(

@@ -1,0 +1,243 @@
+{
+  "format-version": 3,
+  "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
+  "location": "s3://warehouse/t",
+  "last-sequence-number": 34,
+  "schemas": [
+    {
+      "type": "struct",
+      "identifier-field-ids": [
+        3
+      ],
+      "schema-id": 1,
+      "fields": [
+        {
+          "id": 1,
+          "name": "boolean",
+          "required": true,
+          "type": "boolean",
+          "doc": "a flag"
+        },
+        {
+          "id": 2,
+          "name": "int",
+          "required": false,
+          "type": "int",
+          "doc": null,
+          "initial-default": 7,
+          "write-default": 8
+        },
+        {
+          "id": 3,
+          "name": "long",
+          "required": true,
+          "type": "long",
+          "doc": null
+        },
+        {
+          "id": 4,
+          "name": "float",
+          "required": false,
+          "type": "float",
+          "doc": null
+        },
+        {
+          "id": 5,
+          "name": "double",
+          "required": true,
+          "type": "double",
+          "doc": null
+        },
+        {
+          "id": 6,
+          "name": "date",
+          "required": false,
+          "type": "date",
+          "doc": null
+        },
+        {
+          "id": 7,
+          "name": "time",
+          "required": true,
+          "type": "time",
+          "doc": null
+        },
+        {
+          "id": 8,
+          "name": "timestamp",
+          "required": false,
+          "type": "timestamp",
+          "doc": null
+        },
+        {
+          "id": 9,
+          "name": "timestamptz",
+          "required": true,
+          "type": "timestamptz",
+          "doc": null
+        },
+        {
+          "id": 10,
+          "name": "timestamp_ns",
+          "required": false,
+          "type": "timestamp_ns",
+          "doc": null
+        },
+        {
+          "id": 11,
+          "name": "timestamptz_ns",
+          "required": true,
+          "type": "timestamptz_ns",
+          "doc": null
+        },
+        {
+          "id": 12,
+          "name": "string",
+          "required": false,
+          "type": "string",
+          "doc": null
+        },
+        {
+          "id": 13,
+          "name": "uuid",
+          "required": true,
+          "type": "uuid",
+          "doc": null
+        },
+        {
+          "id": 14,
+          "name": "fixed",
+          "required": false,
+          "type": "fixed[16]",
+          "doc": null
+        },
+        {
+          "id": 15,
+          "name": "binary",
+          "required": true,
+          "type": "binary",
+          "doc": null
+        },
+        {
+          "id": 16,
+          "name": "decimal",
+          "required": false,
+          "type": "decimal(12,4)",
+          "doc": null
+        },
+        {
+          "id": 17,
+          "name": "unknown",
+          "required": true,
+          "type": "unknown",
+          "doc": null
+        },
+        {
+          "id": 18,
+          "name": "variant",
+          "required": false,
+          "type": "variant",
+          "doc": null
+        },
+        {
+          "id": 30,
+          "name": "s",
+          "required": false,
+          "type": {
+            "fields": [
+              {
+                "doc": null,
+                "id": 31,
+                "name": "x",
+                "required": true,
+                "type": "int"
+              }
+            ],
+            "type": "struct"
+          },
+          "doc": null
+        },
+        {
+          "id": 32,
+          "name": "l",
+          "required": false,
+          "type": {
+            "element": "string",
+            "element-id": 33,
+            "element-required": false,
+            "type": "list"
+          },
+          "doc": null
+        },
+        {
+          "id": 34,
+          "name": "m",
+          "required": false,
+          "type": {
+            "key": "string",
+            "key-id": 35,
+            "type": "map",
+            "value": {
+              "element": "long",
+              "element-id": 37,
+              "element-required": true,
+              "type": "list"
+            },
+            "value-id": 36,
+            "value-required": true
+          },
+          "doc": null
+        }
+      ]
+    }
+  ],
+  "current-schema-id": 1,
+  "snapshots": [
+    {
+      "snapshot-id": 9007199254740993,
+      "sequence-number": 34,
+      "first-row-id": 100,
+      "parent-snapshot-id": 5,
+      "timestamp-ms": 1712345678000,
+      "manifest-list": "s3://warehouse/t/m.avro",
+      "summary": {
+        "added-records": "3",
+        "operation": "append"
+      },
+      "schema-id": 1
+    }
+  ],
+  "current-snapshot-id": 9007199254740993,
+  "properties": {
+    "a": "1",
+    "b": "2"
+  },
+  "partition-specs": [
+    {
+      "spec-id": 3,
+      "fields": [
+        {
+          "field-id": 1000,
+          "name": "int_bucket",
+          "transform": "bucket[16]",
+          "source-id": 2
+        }
+      ]
+    }
+  ],
+  "default-spec-id": 3,
+  "refs": {
+    "audit": {
+      "snapshot-id": 9007199254740993,
+      "type": "tag",
+      "min-snapshots-to-keep": null,
+      "max-snapshot-age-ms": null
+    },
+    "main": {
+      "snapshot-id": 9007199254740993,
+      "type": "branch",
+      "min-snapshots-to-keep": 2,
+      "max-snapshot-age-ms": 86400000
+    }
+  }
+}
