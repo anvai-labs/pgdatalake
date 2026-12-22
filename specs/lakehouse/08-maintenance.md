@@ -351,7 +351,7 @@ and a dedicated user mapping. Budget each full refresh separately.
 BEGIN;
 SET LOCAL lakehouse.stats_source = recorded;
 SET LOCAL max_parallel_workers_per_gather = 0;
-SET LOCAL lakehouse.join_key_pruning = off;
+SET LOCAL lakehouse.join_key_pruning = on;
 SET LOCAL lakehouse.join_count_estimates = on;
 SELECT * FROM lakehouse.refresh_distinct(
     'sales', ARRAY['date_id'], 5120);
@@ -365,11 +365,9 @@ EXPLAIN SELECT s.date_id FROM sales s JOIN calendar d
 ROLLBACK;
 ```
 
-Disable runtime join-key pruning in both arms. The role dependency
-protecting cached estimates excludes a plan from this pruning. With
-pruning enabled the experiment leaves native sizing in place. Changing
-the setting cannot restore pruning to an already cached role-dependent
-plan. Compare fresh plans in an isolated session.
+Keep the same pruning setting in both arms. Runtime join-key pruning
+can stay on. Check the actual hash build and probe in each plan because
+a different path or build side can change the work pruned.
 
 Both plans see the same refreshed distinct estimates. ROLLBACK also
 undoes those catalog writes. Use short transactions and fresh plans.
@@ -410,6 +408,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-21 · §4.3 required disabling join-key pruning. A plan can now
+identify a cache guard added solely for join sizing, so the experiment
+can compare fresh plans with ordinary runtime pruning.
 
 2026-12-15 · §4 replaces stratified row positions and systematic byte
 positions. The former missed adjacent duplicates and the latter could

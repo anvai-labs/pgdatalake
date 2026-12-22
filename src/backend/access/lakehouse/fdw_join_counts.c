@@ -13,7 +13,10 @@
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type_d.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/extendplan.h"
+#include "optimizer/planner.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "parser/parse_relation.h"
@@ -66,6 +69,8 @@ static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
 static uint64 generation;
 static joinrel_setup_hook_type previous_hook;
+static planner_shutdown_hook_type previous_shutdown;
+static int	counts_id;
 
 /*
  * Both scans require a UUID and positive snapshot pin. refresh_distinct
@@ -308,6 +313,29 @@ integer_equality(List *clauses)
 	return op;
 }
 
+/*
+ * Wait for setrefs and other planner dependencies before adding our
+ * cache guard. Only a plan otherwise independent of the role may still
+ * attach runtime bounds. Keep no pointers into the refresh context.
+ */
+static void
+finish_counts(PlannerGlobal *glob, Query *parse, const char *query_string,
+			  PlannedStmt *stmt)
+{
+	Oid		   *role = GetPlannerGlobalExtensionState(glob, counts_id);
+
+	if (previous_shutdown)
+		previous_shutdown(glob, parse, query_string, stmt);
+	if (!role)
+		return;
+	if (!glob->dependsOnRole && !stmt->dependsOnRole)
+		stmt->extension_state = lappend(stmt->extension_state,
+										makeDefElem(pstrdup(LAKEHOUSE_JOIN_COUNTS),
+													(Node *) list_make1_oid(*role), -1));
+	stmt->dependsOnRole = true;
+	glob->dependsOnRole = true;
+}
+
 static void
 size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *inner,
 		  SpecialJoinInfo *sjinfo, List *clauses)
@@ -328,12 +356,8 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	if (previous_hook)
 		previous_hook(root, join, outer, inner, sjinfo, clauses);
 
-	/*
-	 * The role dependency below prevents cached estimates from crossing
-	 * roles. It also disqualifies a plan from runtime join-key pruning. Only
-	 * compare sizes when the caller has opted out of that pruning.
-	 */
-	if (!enabled || lakehouse_join_key_pruning || !fact || !dimension || !counts_allowed() ||
+	/* Decline if another plugin has taken over our finalization hook. */
+	if (!enabled || planner_shutdown_hook != finish_counts || !fact || !dimension || !counts_allowed() ||
 		join->reloptkind != RELOPT_JOINREL || sjinfo->jointype != JOIN_INNER ||
 		f->reloptkind != RELOPT_BASEREL || d->reloptkind != RELOPT_BASEREL ||
 		fact->relid == dimension->relid || root->query_level != 1 ||
@@ -409,8 +433,11 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	pfree(input.data);
 	if (estimate >= 0 && fact->generation == generation && dimension->generation == generation)
 	{
+		Oid		   *role = MemoryContextAlloc(GetMemoryChunkContext(root->glob), sizeof(Oid));
+
+		*role = GetUserId();
+		SetPlannerGlobalExtensionState(root->glob, counts_id, role);
 		join->rows = clamp_row_est(estimate);
-		root->glob->dependsOnRole = true;
 	}
 }
 
@@ -419,13 +446,16 @@ lakehouse_join_counts_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
 							 "Size eligible integer joins from transaction-local complete frequencies.",
-							 "Requires lakehouse.join_key_pruning off when planning.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+							 "Compatible with runtime join-key pruning.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNTABLEREL, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNSERVEROID, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNDATAWRAPPEROID, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(USERMAPPINGOID, binding_changed, (Datum) 0);
+	counts_id = GetPlannerExtensionId(LAKEHOUSE_JOIN_COUNTS);
+	previous_shutdown = planner_shutdown_hook;
+	planner_shutdown_hook = finish_counts;
 	previous_hook = joinrel_setup_hook;
 	joinrel_setup_hook = size_join;
 }

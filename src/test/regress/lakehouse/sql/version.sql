@@ -13,6 +13,17 @@ SELECT lakehouse.version()
 -- pg_datalake_core_version(); it is a single value for both faces.
 SELECT lakehouse.version() = lakehouse.version() AS stable;
 
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_settings
+                  WHERE name = 'lakehouse.join_count_estimates'
+                    AND boot_val = 'off' AND context = 'superuser'
+                    AND extra_desc LIKE '%runtime join-key pruning%') THEN
+    RAISE EXCEPTION 'unexpected join count experiment settings';
+  END IF;
+END
+$$;
+
 -- Fresh-install schema completeness (TDD for the stale-default bug): a plain
 -- CREATE EXTENSION must land on the CURRENT version, carrying the newest
 -- SQL objects. default_version in lakehouse.control tracks the highest

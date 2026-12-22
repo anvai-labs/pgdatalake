@@ -46,7 +46,7 @@
  *
  * What is eligible (everything else keeps the ordinary scan):
  *	- the statement is a SELECT without a modifying CTE, row marks or a
- *	  dependency on the role;
+ *	  dependency on the role other than the join count cache guard;
  *	- the join is INNER or SEMI, so a probe row without a match is dropped;
  *	- for a hash clause, either both keys are plain Vars of int2/int4/int8
  *	  with the pg_catalog equality of the integer btree opfamily for those
@@ -637,6 +637,23 @@ find_hash_joins(PlanState *node, void *context)
 	return planstate_tree_walker(node, find_hash_joins, context);
 }
 
+/* The join count cache guard alone does not change row visibility. */
+static bool
+role_allows_pruning(PlannedStmt *stmt)
+{
+	if (!stmt->dependsOnRole)
+		return true;
+	foreach_node(DefElem, item, stmt->extension_state)
+	{
+		if (strcmp(item->defname, LAKEHOUSE_JOIN_COUNTS) == 0 &&
+			item->arg && IsA(item->arg, OidList) &&
+			list_length((List *) item->arg) == 1 &&
+			linitial_oid((List *) item->arg) == GetUserId() && superuser())
+			return true;
+	}
+	return false;
+}
+
 static void
 join_filter_start(QueryDesc *desc, int flags)
 {
@@ -649,7 +666,7 @@ join_filter_start(QueryDesc *desc, int flags)
 		!(flags & EXEC_FLAG_EXPLAIN_ONLY) &&
 		desc->operation == CMD_SELECT &&
 		!desc->plannedstmt->hasModifyingCTE &&
-		!desc->plannedstmt->dependsOnRole &&
+		role_allows_pruning(desc->plannedstmt) &&
 		desc->plannedstmt->rowMarks == NIL &&
 		desc->planstate != NULL)
 		find_hash_joins(desc->planstate, NULL);

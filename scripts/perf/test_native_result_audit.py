@@ -2,6 +2,7 @@
 
 from collections import Counter
 import csv
+from datetime import date
 from decimal import Decimal
 import hashlib
 import json
@@ -485,6 +486,68 @@ class NativeResultAuditTest(unittest.TestCase):
                 self.assertEqual(date["Plan Rows"], date_rows)
                 self.assertEqual(anti["Join Type"], "Right Anti")
                 self.assertEqual((anti["Plan Rows"], store["Plan Rows"]), expected)
+
+    def test_join_counts(self):
+        gap = HOTSPOTS.parent / "sf10-gap"
+        with zipfile.ZipFile(gap / "date-coverage.zip") as archive:
+            control = json.loads(archive.read("receipt.json"))
+        with zipfile.ZipFile(gap / "join-counts.zip") as archive:
+            runs = {name: json.loads(archive.read(name + ".json"))
+                    for name in ("baseline", "repeat", "candidate", "quiet")}
+        self.assertEqual(runs["baseline"]["binary"], runs["repeat"]["binary"])
+        self.assertEqual(runs["candidate"]["binary"], runs["quiet"]["binary"])
+        self.assertNotEqual(runs["baseline"]["binary"]["module"],
+                            runs["candidate"]["binary"]["module"])
+        for name, run in runs.items():
+            self.assertEqual(run["pins"], control["pins"])
+            self.assertEqual(run["inputs"], control["inputs"])
+            tables = {"catalog_sales"} if name == "repeat" else set(control["facts"])
+            self.assertEqual(set(run["channels"]), tables)
+            years = (2001, 1998, 1995) if name == "repeat" else (1995, 1998, 2001)
+            for table, channel in run["channels"].items():
+                self.assertEqual(channel["settings"]["max_parallel_workers_per_gather"], "0")
+                if name == "quiet":
+                    self.assertEqual(channel["settings"]["autovacuum"], "off")
+                fact = control["facts"][table]
+                key = fact["key"]
+                for side, rel, cols in (("fact", table, [key]),
+                                        ("dimension", "date_dim", ["d_date_sk", "d_year"])):
+                    self.assertEqual([r["column_name"] for r in channel[side]], cols)
+                    for row in channel[side]:
+                        self.assertEqual(row["snapshot_id"], int(run["pins"][rel][1]))
+                        self.assertEqual(row["files_read"], run["inputs"][rel]["total-data-files"])
+                        self.assertEqual(row["live_rows"], run["inputs"][rel]["total-records"])
+                plans = channel["plans"]
+                self.assertEqual([(r["year"], r["pruning"], r["estimator"]) for r in plans],
+                                 [(y, p, e) for y in years for p in ("off", "on")
+                                  for e in ("off", "on")])
+                for i, record in enumerate(plans):
+                    year = record["year"]
+                    self.assertEqual(record["sql"], f"SELECT {key} FROM {table} JOIN date_dim "
+                                     f"ON {key}=d_date_sk WHERE d_year={year}")
+                    # TPC-DS date keys are Julian day numbers.
+                    actual = sum(n for k, n in fact["counts"]["rows"]
+                                 if k and date.fromordinal(k - 1721425).year == year)
+                    plan = record["plan"]
+                    self.assertEqual((plan["Node Type"], plan["Actual Rows"], plan["Actual Loops"]),
+                                     ("Hash Join", actual, 1))
+                    probe = plan["Plans"][0]
+                    self.assertEqual(probe["Relation Name"], table)
+                    self.assertEqual(probe["Actual Loops"], 1)
+                    prune = record["pruning"] == "on"
+                    self.assertEqual(bool(probe.get("Iceberg completed join bound")), prune)
+                    if not prune:
+                        self.assertEqual(probe["Actual Rows"], channel["fact"][0]["live_rows"])
+                    if record["estimator"] == "off":
+                        continue
+                    native = plans[i - 1]["plan"]
+                    self.assertEqual(probe["Actual Rows"], native["Plans"][0]["Actual Rows"])
+                    self.assertNotEqual(native["Plan Rows"], max(1, actual))
+                    fallback = ((name in ("baseline", "repeat") and prune) or
+                                (name in ("baseline", "candidate") and
+                                 table == "catalog_sales" and year == 2001))
+                    self.assertEqual(plan["Plan Rows"],
+                                     native["Plan Rows"] if fallback else max(1, actual))
 
     def test_date_coverage(self):
         gap = HOTSPOTS.parent / "sf10-gap"

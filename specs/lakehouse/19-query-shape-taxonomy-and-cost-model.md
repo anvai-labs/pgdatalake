@@ -1666,14 +1666,23 @@ through deletes to EOF. The relation locks and catalog invalidations
 bound reuse of the attribute mappings. No raw counts enter shared
 statistics through this control.
 
-Require `lakehouse.join_key_pruning` off at planning because the role
-guard for the new estimate precludes runtime join-key pruning. For a
-supported top-level join, `joinrel_setup_hook` replaces only the
+For a supported top-level join, `joinrel_setup_hook` replaces only the
 join relation row estimate before path enumeration. Sum the fact
 frequency of each selected non-NULL dimension key with multiplicity.
 PostgreSQL rounds the result and floors an empty join at one row.
 Normal costing and executor checks remain in force. The estimate
 provides no proof for pruning or query rewrites.
+
+Record the sizing role in private planner state. At planner shutdown,
+after chaining any prior shutdown hook, mark the plan role dependent
+for cache reuse. Only if both the planner and statement still lack a
+role dependency, also record that role OID in the statement extension
+state. This marker survives a cached plan copy. The executor requires
+the same superuser and all ordinary runtime checks to admit this case.
+Decline sizing if a later plugin has replaced the shutdown hook.
+
+The [SF10 join count check](modules/fixtures/sf10-gap/join-counts.md)
+compares both switches on the same snapshots as the date control.
 
 The [fixture](../../src/test/lakehouse/fixtures/fdw-distinct-check.py)
 uses seven fact keys and a much larger dimension. Its selected keys
@@ -1845,6 +1854,10 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-21 · §6.5 required pruning off to avoid losing runtime bounds
+on role-dependent plans. Recording the source of the role dependency
+lets an otherwise eligible plan keep both controls.
 
 2026-12-21 · §6.5 previously confined the date check to offline
 analysis. The failed catalog sample and the complete count replay
