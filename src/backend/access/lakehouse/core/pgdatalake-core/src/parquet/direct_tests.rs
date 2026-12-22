@@ -465,3 +465,53 @@ fn export_visible_batches_excludes_position_deletes() {
     }
     assert_eq!(ids, (1..2099i64).filter(|i| *i != 1024).collect::<Vec<_>>());
 }
+
+#[test]
+fn projection_targets_match_resident_and_ranged_pulls() {
+    crate::storage::test_allow_local_stores();
+    let (bytes, pin) = sample();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matched.parquet");
+    std::fs::write(&file, &bytes).unwrap();
+    let (mut io, key) = crate::scan::open_for(&format!("file://{}", file.display()), None).unwrap();
+    let requested = DecodeBatchRows::new(2048).unwrap();
+    io.decode_batch_rows = requested;
+    for (names, expected) in [
+        (vec!["id"], vec![2048, 52]),
+        (vec!["id", "label"], vec![1024, 1024, 52]),
+    ] {
+        let mut resident = DirectParquet::open(
+            bytes.clone(),
+            pin,
+            &names,
+            requested,
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let mut ranged = ParquetRows::open(&io, &key, &names).unwrap();
+        let mut row = 0;
+        for count in expected {
+            let batch = resident.next().unwrap().unwrap();
+            let view = ranged.next_batch().unwrap().unwrap();
+            assert_eq!((batch.num_rows(), view.rows), (count, count));
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..count {
+                assert_eq!(ids.value(i), row);
+                assert_eq!(view.cols[0].i64s[i], row);
+                if names.len() == 2 {
+                    let absent = row % 2 != 0;
+                    assert_eq!(batch.column(1).is_null(i), absent);
+                    assert_eq!(view.cols[1].nulls[i], u8::from(absent));
+                }
+                row += 1;
+            }
+        }
+        assert_eq!(row, 2100);
+        assert!(resident.next().is_none());
+        assert!(ranged.next_batch().unwrap().is_none());
+    }
+}

@@ -49,56 +49,19 @@ mod publication_tests;
 pub const PG_DATALAKE_BATCH_ROWS_DEFAULT: i32 = 1024;
 pub const PG_DATALAKE_BATCH_ROWS_MAX: i32 = 131_072;
 
-/// Requested physical Arrow rows per pull. Files, filtering and specialized
-/// decoders may yield smaller batches. This is not a byte reservation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DecodeBatchRows(u32);
+pub use anvai_io_plan::parquet::projection::DecodeBatchRows;
+use anvai_io_plan::parquet::projection::{
+    WindowClass, GROWTH_PROBE as PARQUET_GROWTH_PROBE, READ_AHEAD as PARQUET_READ_AHEAD,
+};
+#[cfg(test)]
+use anvai_io_plan::parquet::{
+    groups::WINDOW_BYTES as PARQUET_WINDOW_CAP,
+    projection::HALF_WINDOW_SLOTS as PARQUET_WIDE_WINDOW_SLOTS,
+};
 
-impl DecodeBatchRows {
-    #[must_use]
-    pub fn new(rows: usize) -> Option<Self> {
-        (PG_DATALAKE_BATCH_ROWS_DEFAULT as usize..=PG_DATALAKE_BATCH_ROWS_MAX as usize)
-            .contains(&rows)
-            .then_some(Self(rows as u32))
-    }
-
-    #[must_use]
-    pub fn get(self) -> usize {
-        self.0 as usize
-    }
-
-    // The caller requests rows, not an exemption from memory admission. Limit
-    // growth to 8 MiB of estimated primitive values plus validity and positions.
-    // Variable-width, nested and evolved schemas retain the original pull size.
-    fn for_projection<'a>(
-        self,
-        missing: bool,
-        columns: impl Iterator<Item = &'a arrow::datatypes::DataType>,
-    ) -> Self {
-        const GROWTH_BYTES: usize = 8 << 20;
-        if missing || self == Self::default() {
-            return Self::default();
-        }
-        let mut width = 4usize;
-        for ty in columns {
-            let Some(bytes) = ty.primitive_width() else {
-                return Self::default();
-            };
-            width = width.saturating_add(bytes.max(8) + 1);
-        }
-        Self(
-            self.0
-                .min((GROWTH_BYTES / width) as u32)
-                .max(Self::default().0),
-        )
-    }
-}
-
-impl Default for DecodeBatchRows {
-    fn default() -> Self {
-        Self(PG_DATALAKE_BATCH_ROWS_DEFAULT as u32)
-    }
-}
+// cbindgen needs literal C constants. Fail either profile on any drift.
+const _: () = assert!(DecodeBatchRows::MIN == PG_DATALAKE_BATCH_ROWS_DEFAULT as usize);
+const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usize);
 
 mod membership;
 mod row_positions;
@@ -108,17 +71,7 @@ pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OF
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
 // and fetch just the missing prefix or suffix.
-const PARQUET_READ_AHEAD: u64 = 8 * 1024;
-const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
 const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
-const PARQUET_WINDOW_CAP: u64 = anvai_io_plan::parquet::groups::WINDOW_BYTES;
-const PARQUET_WINDOW_SLOTS: usize = 4;
-const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
-const _: () =
-    assert!(PARQUET_TOTAL_WINDOW_BUDGET == PARQUET_WINDOW_SLOTS as u64 * PARQUET_WINDOW_CAP);
-const _: () = assert!(
-    PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE == PARQUET_MAX_BUDGETED_SLOTS as u64
-);
 pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,37 +82,25 @@ struct WindowBudget {
 }
 
 impl WindowBudget {
+    #[cfg(test)]
     const ORDINARY: Self = Self {
-        slots: PARQUET_WINDOW_SLOTS,
+        slots: 4,
         bytes_per_slot: PARQUET_WINDOW_CAP,
         fill_on_continued_miss: false,
     };
 
-    fn for_projection(mode: ReadWindowGrowth, leaves: usize) -> Option<Self> {
-        match (mode, leaves) {
-            (ReadWindowGrowth::Off, _) | (_, 0) => None,
-            (_, 1..=PARQUET_WINDOW_SLOTS) => Some(Self::ORDINARY),
-            (ReadWindowGrowth::Budgeted | ReadWindowGrowth::Bulk, ..=PARQUET_WIDE_WINDOW_SLOTS) => {
-                Some(Self {
-                    slots: leaves,
-                    bytes_per_slot: PARQUET_WINDOW_CAP / 2,
-                    fill_on_continued_miss: false,
-                })
-            }
-            (
-                ReadWindowGrowth::Budgeted | ReadWindowGrowth::Bulk,
-                ..=PARQUET_MAX_BUDGETED_SLOTS,
-            ) => {
-                let raw = PARQUET_TOTAL_WINDOW_BUDGET / leaves as u64;
-                let bytes_per_slot = (raw / PARQUET_READ_AHEAD) * PARQUET_READ_AHEAD;
-                Some(Self {
-                    slots: leaves,
-                    bytes_per_slot,
-                    fill_on_continued_miss: false,
-                })
-            }
-            _ => None,
-        }
+    fn for_projection(mode: ReadWindowGrowth, leaves: usize, ceiling: u64) -> Option<Self> {
+        let class = match mode {
+            ReadWindowGrowth::Off => return None,
+            ReadWindowGrowth::On | ReadWindowGrowth::Auto => WindowClass::Narrow,
+            ReadWindowGrowth::Budgeted | ReadWindowGrowth::Bulk => WindowClass::Scaled,
+        };
+        let layout = class.layout(leaves, ceiling)?;
+        Some(Self {
+            slots: layout.slots,
+            bytes_per_slot: layout.bytes_per_slot,
+            fill_on_continued_miss: false,
+        })
     }
 }
 
@@ -2833,9 +2774,11 @@ impl PhysicalProjection {
         missing: bool,
         rows: DecodeBatchRows,
     ) -> DecodeBatchRows {
-        rows.for_projection(
+        rows.for_widths(
             missing,
-            self.roots.iter().map(|&i| schema.field(i).data_type()),
+            self.roots
+                .iter()
+                .map(|&i| schema.field(i).data_type().primitive_width()),
         )
     }
 
@@ -3378,22 +3321,23 @@ impl ParquetRows {
                 .filter(|&index| proj_mask.leaf_included(index))
                 .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
                 .count();
-            WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
-                budget.bytes_per_slot = budget.bytes_per_slot.min(io.range_ceiling());
-                // In an unfiltered (or pruning-only) single row group, each
-                // selected chunk is consumed in order. Once continuation is
-                // observed (batch 1+ of file 1, or at open on a later file),
-                // fill an existing slot in one request instead of repeating
-                // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
-                // (1..=4 leaves) and wide (5..=64 leaves) projections.
-                budget.fill_on_continued_miss = budget.slots >= 1
-                    && builder.metadata().num_row_groups() == 1
-                    && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
-                    && deletes.positions.is_empty()
-                    && deletes.equality.is_empty()
-                    && deletes.deletion_vector.is_none();
-                budget
-            })
+            WindowBudget::for_projection(io.read_window_growth, leaf_count, io.range_ceiling()).map(
+                |mut budget| {
+                    // In an unfiltered (or pruning-only) single row group, each
+                    // selected chunk is consumed in order. Once continuation is
+                    // observed (batch 1+ of file 1, or at open on a later file),
+                    // fill an existing slot in one request instead of repeating
+                    // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
+                    // (1..=4 leaves) and wide (5..=64 leaves) projections.
+                    budget.fill_on_continued_miss = budget.slots >= 1
+                        && builder.metadata().num_row_groups() == 1
+                        && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
+                        && deletes.positions.is_empty()
+                        && deletes.equality.is_empty()
+                        && deletes.deletion_vector.is_none();
+                    budget
+                },
+            )
         };
         let single_unindexed = || {
             builder.metadata().page_index().is_none()
@@ -7942,20 +7886,20 @@ mod pos_delete_applicability_tests {
         use arrow::datatypes::DataType;
         let large = DecodeBatchRows::new(131_072).unwrap();
         assert_eq!(
-            large.for_projection(false, [&DataType::Int64].into_iter()),
+            large.for_widths(false, [DataType::Int64.primitive_width()]),
             large
         );
         assert_eq!(
-            large.for_projection(false, [&DataType::Utf8].into_iter()),
+            large.for_widths(false, [DataType::Utf8.primitive_width()]),
             DecodeBatchRows::default()
         );
-        assert_eq!(
-            large.for_projection(true, std::iter::empty()),
-            DecodeBatchRows::default()
-        );
+        assert_eq!(large.for_widths(true, []), DecodeBatchRows::default());
         assert!(
             large
-                .for_projection(false, std::iter::repeat_n(&DataType::Int64, 64))
+                .for_widths(
+                    false,
+                    std::iter::repeat_n(DataType::Int64.primitive_width(), 64)
+                )
                 .get()
                 < 16_384
         );
@@ -10054,46 +9998,49 @@ mod pos_delete_applicability_tests {
         assert_eq!(first_pull[3], first_pull[0]);
         assert!(ranges[3].len() < ranges[0].len(), "{ranges:?}");
         for leaves in 5..=PARQUET_WIDE_WINDOW_SLOTS {
-            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves).unwrap();
+            let budget =
+                WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX).unwrap();
             assert_eq!(budget.slots, leaves);
             assert_eq!(budget.bytes_per_slot, 512 * 1024);
             assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
         }
         for leaves in (PARQUET_WIDE_WINDOW_SLOTS + 1)..=64 {
-            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves)
+            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX)
                 .unwrap_or_else(|| panic!("expected budgeted window for {leaves} leaves"));
             assert_eq!(budget.slots, leaves);
             assert!(budget.bytes_per_slot >= PARQUET_GROWTH_PROBE);
             assert_eq!(budget.bytes_per_slot % PARQUET_READ_AHEAD, 0);
             assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
-            assert!(WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves).is_none());
-            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves).is_none());
+            assert!(
+                WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves, u64::MAX).is_none()
+            );
+            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves, u64::MAX).is_none());
         }
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             448 * 1024
         );
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             256 * 1024
         );
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             120 * 1024
         );
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             64 * 1024
         );
-        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65).is_none());
+        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65, u64::MAX).is_none());
     }
 
     #[test]
@@ -10189,7 +10136,7 @@ mod pos_delete_applicability_tests {
                 continued_budgeted <= ncols && continued_budgeted * 4 < continued_off,
                 "{ncols} cols: expected <= {ncols} continued GETs (<1/4 of off={continued_off}), got budgeted={continued_budgeted}"
             );
-            let slot_cap = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols)
+            let slot_cap = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols, u64::MAX)
                 .unwrap()
                 .bytes_per_slot as usize;
             let continued = &ranges[2][first_pull[2].len()..];
@@ -10369,7 +10316,8 @@ mod pos_delete_applicability_tests {
             next + mib + 1..next + mib + 2,
             next + mib + 3..next + mib + 4,
         ];
-        let initial = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 6).unwrap();
+        let initial =
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 6, u64::MAX).unwrap();
         let mut ordinary = initial;
         let pairs = touching_pairs(&chunks, 8 * mib, &mut ordinary, u64::MAX);
         assert_eq!(pairs.len(), 1);

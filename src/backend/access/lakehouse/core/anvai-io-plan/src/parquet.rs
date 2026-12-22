@@ -1,5 +1,6 @@
 //! Pure byte-range planning for one admitted Parquet row group.
 pub mod groups;
+pub mod projection;
 use std::ops::Range;
 
 pub const MAX_SLOTS: usize = 64;

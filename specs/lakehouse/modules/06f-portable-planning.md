@@ -312,3 +312,55 @@ legal partial merges. An individual leaf over the bound declines
 group prefetch and returns to the ordinary decoder. The storage
 gate decides whether each actual miss fits. No provider call is
 needed to compute either plan.
+
+## Projection sizing before Reader extraction (2026-12-21)
+
+This part of [06h group 3](06h-lake-io-frame.md#revised-delivery-order)
+separates physical projection arithmetic from Arrow schema inspection.
+Use the existing standard-library planner. A host supplies the same
+[06l profile](06l-scan-controls.md) as before. The Reader resolves it
+against the live cancellation capability and checks the file.
+
+```text
+  Direct Parquet       Iceberg visible scan
+        |                |  include required hidden columns
+        +-------+--------+
+                v
+  Reader selects physical roots ------> primitive widths or unknown
+  ranged opens also select leaves ----> leaf count and range ceiling
+                |                                 |
+                |                      anvai-io-plan::parquet
+                |                                 |
+                +<---- decode rows and optional window geometry
+                v
+  Reader applies visibility, live admission, cancellation and delivery
+```
+
+Two projections with the same leaf count can have different decoded
+widths. One nested root can cover many leaves. Keep these inputs separate.
+
+* Decode a checked row request against physical **root** widths. Start
+  with four bytes per position. Add at least eight bytes per primitive
+  and one validity byte. Limit growth to the rows fitting an eight MiB
+  estimate, with a floor of 1,024. Missing or unknown widths keep the
+  floor. This estimate never reserves memory. The floor can itself
+  exceed the estimate on a very wide projection.
+* Size optional compressed windows by selected **leaves**. Preserve
+  the ordinary four slots and the [02e](02e-read-window-policy.md)
+  wide projection rules. Cap each slot by the static range ceiling
+  after sizing. Zero capacity declines optional windows. Transient
+  free credits do not change the plan. The Reader still decides
+  continuation, delete and predicate eligibility, and performs admission.
+* A resident direct file has no range operation to schedule. Compare
+  its physical batch boundaries and ordered values against the ranged
+  decoder on the same bytes without deletes. Exercise fixed and
+  variable-width projections with the same requested row count.
+  The [paired fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+  and [portable boundary tests](../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/projection.rs)
+  gate this extraction. Keep the public Rust type, the C constants,
+  the wheel and the PostgreSQL settings stable.
+
+Plan classification and CPU helper permits remain in
+[21a](21a-instance-ranges.md). A projection cannot start a helper,
+mint a grant, change a pin or turn a manifest size into a GET count.
+This step alone qualifies no release, new default or downstream pin.
