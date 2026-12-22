@@ -500,6 +500,9 @@ way, so that it never passes text GitHub shows differently:
   ambiguous. This includes blank labels and a one-column table with
   pipes only in the delimiter row or alignment colons and no pipes.
   Leave a blank line after the definition or reword the header.
+  Leave a blank line before a table following a reference definition.
+  Even with intervening prose, a table can make the definition visible
+  as text and change where backticks pair.
   If a possible table delimiter remains in paragraph text, leave a
   blank line before a following definition. This applies even after
   data rows, since a definition can start outside the table's list

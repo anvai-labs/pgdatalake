@@ -660,6 +660,7 @@ def paragraphs(blocks, extra):
     paragraph, state, table, quoted, after_code = [], None, False, 0, False
     table_item = None                    # item indentation before reading a table header
     delimiter_line = 0                   # latest possible delimiter treated as prose
+    pending_definition = None            # definition since the last separator
     defined = False                      # the preceding definition still allows a title
     empty = False                        # the block before was a list item that holds nothing yet
     for position in range(len(blocks) + 1):
@@ -685,6 +686,15 @@ def paragraphs(blocks, extra):
         # Check a possible adjacent title before treating indentation as code.
         # A title can itself span lines, hiding a following definition.
         lead = text[len(markdown_blocks.quote_prefix(text)):].lstrip(" \t")
+        # A later table can make GFM retain an earlier definition as
+        # prose. Its backticks can then pair with the intervening lines.
+        delimiter = markdown_blocks.delimiter_row(lead)
+        if line is None or quiet or line.kind != "text":
+            pending_definition = None
+        elif pending_definition is not None and delimiter:
+            raise CannotRun(cannot_read(
+                "a reference definition may be prose before a table; "
+                "leave a blank line before the table").format(number=pending_definition))
         if defined and lead and lead[0] in "\"'(" and (
                 TITLE_LINE.match(lead) or title_spans(lead, 0)
                 or "\\" in lead or "`" in lead or NOTE.search(lead)):
@@ -859,6 +869,8 @@ def paragraphs(blocks, extra):
                 if paragraph:
                     found.append(paragraph)
                 found.append(Definition(line.number, body))
+                if not blank:
+                    pending_definition = line.number
                 paragraph, table, state, after_code = [], False, None, False
                 defined = not body[start.end():].strip(" \t")  # no title on this line
                 open_items = still_open(open_items, text)
@@ -895,7 +907,7 @@ def paragraphs(blocks, extra):
             continue                        # a heading, a fence, a comment, a break or code holds no text
         if not paragraph:
             state = place(text, state or fresh, after_code)
-        if markdown_blocks.delimiter_row(lead):
+        if delimiter:
             delimiter_line = line.number
         paragraph.append(line)
         after_code = False

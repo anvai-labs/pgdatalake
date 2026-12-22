@@ -104,6 +104,42 @@
       ],
       "known": [],
       "desired": "line 5: the title of a link reference definition on the line after it; write the definition on one line"
+    },
+    "before_table_title": {
+      "reason": "cmark-gfm with footnotes reads the apparent definition as prose before a table, changing backtick pairing",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #x \"see `\"\n(`[y](gone.md)`)\nA|B\n---|---",
+          "control": "[a]: #x \"see `\"\n(`[y](gone.md)`)\n\nA|B\n---|---"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a reference definition may be prose before a table; leave a blank line before the table"
+    },
+    "before_table_target": {
+      "reason": "cmark-gfm with footnotes reads the apparent definition as prose before a table, changing backtick pairing",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[a]: #x`\n`[y](gone.md)`\nA|B\n---|---",
+          "control": "[a]: #x`\n`[y](gone.md)`\n\nA|B\n---|---"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a reference definition may be prose before a table; leave a blank line before the table"
+    },
+    "before_table_quoted": {
+      "reason": "cmark-gfm with footnotes reads the apparent definition as prose before a table, changing backtick pairing",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "> [a]: #x \"see `\"\n> (`[y](gone.md)`)\n> A|B\n> ---|---",
+          "control": "> [a]: #x \"see `\"\n> (`[y](gone.md)`)\n\n> A|B\n> ---|---"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: a reference definition may be prose before a table; leave a blank line before the table"
     }
   }
 }
