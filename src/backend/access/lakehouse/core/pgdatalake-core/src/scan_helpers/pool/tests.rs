@@ -9,6 +9,7 @@ fn batch(file: u64, start_abs: u64) -> FileBatch {
         RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
             .unwrap();
     FileBatch {
+        index_credit: None,
         file,
         start_abs,
         data,
@@ -615,4 +616,67 @@ fn host_capacity_tracks_the_number_of_started_helpers() {
     }
     assert_eq!(pg_datalake_scan_helpers_capacity(6, 0, 1), 0);
     assert_eq!(pg_datalake_scan_helpers_capacity(6, 1, 0), 0);
+}
+
+#[test]
+fn helper_live_index_credit_follows_the_last_retained_buffer() {
+    use crate::memory::{front, read::ReadBudget};
+    use crate::parquet::ParquetRows;
+    use crate::storage::StorageError;
+
+    std::thread::spawn(|| {
+        // 128 live indices (512 bytes) and one detached Int64 array (1024).
+        // The temporary view is smaller than the detached array.
+        let credit = ReadBudget::for_test(1536);
+        front::install_helper(Some(credit.clone()));
+        let pending = || {
+            let data = RecordBatch::try_from_iter([(
+                "n",
+                Arc::new(Int64Array::from(vec![42; 128])) as ArrayRef,
+            )])
+            .unwrap();
+            let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(data)));
+            let batch = rows.next_file_batch(0).unwrap().unwrap();
+            assert_eq!(credit.free(), 1024);
+            batch
+        };
+
+        // The full capacity counts against the queue despite prior payment.
+        assert!(matches!(
+            pending().transfer(1535),
+            Err(UnitError::BatchTooLarge {
+                bytes: 1536,
+                limit: 1535
+            })
+        ));
+        assert_eq!(credit.free(), 1536);
+
+        let batch = pending();
+        let competing = front::ExecutionPermit::take(1).unwrap();
+        assert!(matches!(
+            batch.transfer(1536),
+            Err(UnitError::Task(
+                crate::read_binding::TaskOpenError::Storage(StorageError::MemoryBudgetExhausted(_))
+            ))
+        ));
+        assert_eq!(credit.free(), 1535);
+        drop(competing);
+
+        let (output, charge) = pending().transfer(1536).unwrap();
+        assert_eq!(charge, 1536);
+        let last = output.data.column(0).slice(127, 1);
+        drop(output);
+        assert_eq!(credit.free(), 0);
+        drop(last);
+        assert_eq!(credit.free(), 1536);
+
+        let (output, _) = pending().transfer(1536).unwrap();
+        let last = output.live_idx.slice(127, 1);
+        drop(output);
+        assert_eq!(credit.free(), 0);
+        drop(last);
+        assert_eq!(credit.free(), 1536);
+    })
+    .join()
+    .unwrap();
 }
