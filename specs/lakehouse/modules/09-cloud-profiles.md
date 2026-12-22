@@ -98,3 +98,7 @@ Start each new adapter against the same pinned parent and child row multisets wi
 ## Independent acceptance
 
 For each catalog and storage pair exercise two separately authorized tenants, sibling roots, rotating credentials and a reference reader. Collect exact pins, row multiplicity, SDK requests and byte counts. Require one bounded fresh object read, a denied out-of-scope object before access, and exact pinned row multiplicities. For a write profile additionally verify an immutable create collision preserving the original bytes and record one catalog acceptance after a lost reply and verify the original operation. Test single-request and multipart/resumable variants separately. Emulator success enables integration. A live profile records region, artifact, catalog and engine versions, permissions, operation, result and receipt. Read-only qualification can ship independently of publication.
+
+## Superseded
+
+2026-12-22 · The proposed sequence under "Catalog expansion after Lakekeeper" put ProximaDB xCatalog first, a second open-source server next and AWS Glue third. The owner chose AWS Glue Data Catalog Iceberg REST with S3 as the first profile qualified beyond the local fixtures, because it is the profile most first users hold. The table keeps its rows; the note under it records the order.

@@ -1,5 +1,7 @@
 # Read-only BI pools and marketplace channels
 
+*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
 Use the [catalog profile research](09b-catalog-integration-profiles.md) when choosing a pilot. Offer discovery for a qualified definition source and enable reads only for an enrolled, separately qualified execution profile. The [repository boundary and delivery order](01a-catalog-contract.md#repository-and-package-boundaries) keep marketplace fulfillment in the downstream operator.
 
 Deploy stock PostgreSQL with the public FDW wherever the tenant or Anvai Lake

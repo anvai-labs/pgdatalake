@@ -29,8 +29,16 @@ Considered seriously (fastest time to "SELECT * from iceberg works"):
 4. Where DuckDB genuinely wins (aggressive columnar scan), we compensate with
    vectorized batch slots + arrow-rs kernels; doc 06 gates performance against a
    DuckDB baseline so the gap is measured, not assumed.
+   *(Superseded 2026-12-22: the gap is still measured, and it no longer
+   gates a release. [The bounded performance gate](12-roadmap.md#the-bounded-performance-gate))*
 
 ## Why a fork, not an extension?
+
+*(Superseded 2026-12-22: the stock extension is now the primary product,
+and managed tables are to install on stock PostgreSQL through explicit
+attachment. The fork remains for native syntax and the patches proposed
+upstream. The reasons below are the 2026-11 record.
+[Release trains](12-roadmap.md#release-trains))*
 
 Allowed by both; fork chosen because:
 - TableAM registration + grammar hooks (`FOR VERSION/TIMESTAMP AS OF`) and
@@ -41,3 +49,12 @@ Allowed by both; fork chosen because:
   "install the extension".
 - Upstream delta stays small and extractable (RULES.md): every `[core-allowlist]`
   patch is a candidate upstream PR, so the fork remains a proposal, not a rift.
+
+## Superseded
+
+2026-12-22 · This document said performance was gated against a DuckDB
+baseline, and gave the reasons the fork, not an extension, was the product.
+A review of fit for a single developer found that no hosted PostgreSQL runs
+a fork and that the managed identity path already works without the core
+patches. The stock extension is the primary product, and DuckDB timings are
+a comparison ([roadmap](12-roadmap.md#release-trains)).

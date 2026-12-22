@@ -80,24 +80,30 @@
   non-REST catalogs, row-level security on external tables (grant-level RBAC only).
 - **No fork backports.** The fork tracks master (PG20-dev) only; stable branches
   cut from tagged upstream releases later. *(Amended 2026-12-22: the stock
-  package is built for released PostgreSQL 17, 18 and 19. A major may omit a
-  planner feature that its hooks cannot carry, and the package documents each
-  omission.)*
+  package targets released PostgreSQL 17, 18 and 19. Today it builds against
+  19 only. A major may omit a planner feature that its hooks cannot carry,
+  and the package is to document each omission.)*
 - **No write path to v1 tables.**
 
 ## Who this is for
 
-*(Added 2026-12-22.)* Anvai Lake is an operational lakehouse for people who
-already run PostgreSQL. Three uses lead:
+*(Added 2026-12-22.)* Anvai Lake is aimed at people who already run
+PostgreSQL and want an operational lakehouse. These are the three uses the
+[release trains](12-roadmap.md#release-trains) work toward. They are targets,
+and the [milestone status](12-roadmap.md#milestone-status) says what has
+landed.
 
-- **Self-hosted and S3-compatible storage.** The stock package installs on a
-  released PostgreSQL and reads Iceberg tables on S3, MinIO, Garage or Ceph.
+- **Self-hosted and S3-compatible storage.** The stock package is to install
+  on a released PostgreSQL and read Iceberg tables on S3-compatible storage.
+  The store qualified today is the SeaweedFS fixture with Lakekeeper. AWS S3
+  is the first cloud profile, and any other store needs its own receipt.
 - **PostgreSQL as the write front for Iceberg.** A commit is durable in
   PostgreSQL first, and committed rows are published to the Iceberg table as
-  batched snapshots, exactly once.
-- **PostgreSQL governance over lake data.** Grants, row-level security, views
-  and dumps apply to lakehouse tables as they do to heap tables, under one
-  planner.
+  batched snapshots, each published once.
+- **PostgreSQL governance over lake data.** Grants, views and dumps apply to
+  both table faces under one planner. Row-level security applies to managed
+  tables, which are ordinary relations; PostgreSQL accepts no policy on a
+  foreign table, so on external tables the non-goal above stands.
 
 It is not positioned as a replacement for an analytics engine.
 
@@ -139,7 +145,7 @@ On 2026-12-02 the earlier grouping of execution-engine integrations with future
 FORMAT implementations was superseded. Hosts can share Iceberg file semantics
 while keeping distinct planners, transactions, and lifecycles.
 
-On 2026-12-22 three positions were revised after a review of what one
+On 2026-12-22 four positions were revised after a review of what one
 developer can ship and what a first user needs. The non-goal "No PG16/17
 backports" covered every build; it now covers the fork only, and the stock
 package targets released PostgreSQL 17, 18 and 19. Goal 5 called all four

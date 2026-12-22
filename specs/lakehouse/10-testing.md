@@ -246,9 +246,15 @@ when a plan fails, telemetry is unavailable or a pass has no observations.
 Measure configured RAM and disk capacity separately from actual usage.
 A RAM-backed temporary directory cannot qualify the shared disk tier.
 
+**2026-12-22** · These are the M4 performance gates. The
+[bounded performance gate](12-roadmap.md#the-bounded-performance-gate)
+replaces the first row: results must equal native PostgreSQL tables, and a
+DuckDB timing is a comparison. The other five rows stay gates and are
+measured after the R2 train.
+
 | Metric | Gate |
 |---|---|
-| Scan throughput 1-column predicate, 10GB table, fixture S3 local | ≥ 60% of DuckDB-on-S3 single-node baseline |
+| Scan throughput 1-column predicate, 10GB table, fixture S3 local | Reported beside a DuckDB-on-S3 single-node baseline, and not a gate. *(Superseded 2026-12-22: the gate was ≥ 60% of that baseline.)* |
 | Point INSERT commit latency (1 row, warm catalog) | < 150ms p50 against the fixture S3 |
 | 1000-batch bulk load (10M rows) | ≥ 50 MB/s/backend into the fixture S3 |
 | Compaction 500 small files → 50 | < 5 min, 8 workers |
@@ -437,6 +443,13 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-22 · §5 gated scan throughput at 60% or more of a DuckDB-on-S3
+single-node baseline. A review of what one developer can ship found the
+PostgreSQL executor cannot be held to a columnar engine's scan rate, and that
+the archived SF10 disagreements with DuckDB came from its typing and integer
+division. The row now reports the comparison, and the gate is equality with
+native PostgreSQL results ([roadmap](12-roadmap.md#the-bounded-performance-gate)).
 
 2026-12-21 · §1a formerly let changes confined to Lakehouse C callers
 skip both Rust jobs. Include those paths and their build inputs so the

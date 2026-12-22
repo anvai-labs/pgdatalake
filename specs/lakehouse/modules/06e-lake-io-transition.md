@@ -1,5 +1,7 @@
 # Anvai Lake I/O transition
 
+*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
 **2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
 Keep physical read selection and optional retention in Anvai Lake I/O.
 

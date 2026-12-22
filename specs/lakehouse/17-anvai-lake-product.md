@@ -2,7 +2,10 @@
 
 The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The [in-process Rust reader](modules/02d-embedded-published-reader.md) exposes owned Arrow batches. Python and ProximaDB require their own host qualification. The [file-reader contract](modules/02f-file-reader-dispatch.md) defines the path from admitted physical formats to costed execution. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
 
-Anvai Lake has two public database packages. The stock PG19.0 pilot
+Anvai Lake has two public database packages. *(Amended 2026-12-22: the
+stock package is the primary product and no longer a pilot;
+[§2](#2-how-much-of-postgresql-is-forked) says what that changes.)* The
+stock PG19.0 pilot
 attaches existing published Iceberg tables through a read-only FDW.
 *(Amended 2026-12-08: it reads every attached table and directly appends to
 the ones that opt in — [module 05b](modules/05b-fdw-direct-writes.md).)*
@@ -128,4 +131,4 @@ Store a receipt after each slice and milestone with candidate SHA, PostgreSQL ve
 
 2026-12-17 · A latency claim required p95/p99. RULES §10 caps timing runs at three samples per arm, which support no percentile; p95/p99 now apply to operational distributions only.
 
-2026-12-22 · The managed TableAM shipped only as a versioned PostgreSQL distribution, with a stock-compatible variant to prototype. The stock package is now the primary product and the managed TableAM is to install on stock PostgreSQL 19.
+2026-12-22 · The managed TableAM shipped only as a versioned PostgreSQL distribution, with a stock-compatible variant to prototype. The stock package is now the primary product and the managed TableAM is to install on stock PostgreSQL 19. The reason: no hosted PostgreSQL runs a fork, and a managed table's identity already resolves through its attachment without a core patch, so only its per-table options keep it on the fork.
