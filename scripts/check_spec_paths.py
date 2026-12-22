@@ -545,12 +545,16 @@ def table_ends(blocks, index, state, paragraph):
     return indentation(blocks[index].text) >= item
 
 
-def reference_header(blocks, position, state, after_code, label):
+def reference_header(blocks, position, state, after_code, body):
     """May this definition-shaped line safely be left for the table reader?"""
     line = blocks[position]
-    if "|" not in line.text or position + 1 == len(blocks):
+    if position + 1 == len(blocks):
         return False
     following = blocks[position + 1].text
+    # GitHub can start a one-column table with pipes only in the
+    # delimiter row. The paragraph reader needs a pipe in the header.
+    if "|" not in line.text and "|" not in following:
+        return False
     delimiter = following[len(markdown_blocks.quote_prefix(following)):].lstrip(" \t")
     if not markdown_blocks.delimiter_row(delimiter):
         return False
@@ -560,7 +564,8 @@ def reference_header(blocks, position, state, after_code, label):
         raise CannotRun(cannot_read("an escaped pipe makes the table header ambiguous; "
                                     "leave a blank line after the definition or reword the header")
                         .format(number=line.number))
-    if not label:
+    # A blank label cannot define a link. It can still be a header.
+    if not body.startswith("[") or "]:" not in body:
         return False
     if (markdown_blocks.list_item(delimiter) or re.search(r"[^\S \t]", line.text)
             or not table_ends(blocks, position + 1, place(line.text, state, after_code), [line])):
@@ -790,7 +795,7 @@ def paragraphs(blocks, extra):
                 .format(number=line.number))
         # Leave headers in the paragraph. The delimiter row splits them
         # into cells before any backticks are paired.
-        header = reference_header(blocks, position, state or fresh, after_code, label)
+        header = reference_header(blocks, position, state or fresh, after_code, body)
         if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.

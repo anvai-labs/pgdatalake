@@ -485,9 +485,11 @@ way, so that it never passes text GitHub shows differently:
   A row cannot define a reference across cells. The check refuses an
   escaped pipe in a possible header, even without a valid label. In a data
   row, use an entity for a literal pipe after multiple backslashes. A
-  possible definition before a delimiter row is refused if unusual
+  definition-shaped line before a delimiter row is refused if unusual
   whitespace, a list marker or mismatched rows make the boundary
-  ambiguous. Leave a blank line after the definition or reword the header.
+  ambiguous. This includes blank labels and a one-column table with
+  pipes only in the delimiter row. Leave a blank line after the definition
+  or reword the header.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash
