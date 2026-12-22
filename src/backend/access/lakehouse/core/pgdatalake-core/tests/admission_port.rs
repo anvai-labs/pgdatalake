@@ -1,0 +1,180 @@
+//! An external host that funds every credit class (06h admission port).
+//! It names each public type, so one that is not exported fails the build.
+#![forbid(unsafe_code)]
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use pgdatalake_core::published_reader::{
+    Credit, CreditClass, CreditUnavailable, HostGrant, ReaderAdmission,
+};
+
+const CLASSES: [CreditClass; 3] = [
+    CreditClass::Output,
+    CreditClass::Execution,
+    CreditClass::Retention,
+];
+
+/// The host's one envelope: the bytes that are still free.
+#[derive(Clone)]
+struct Pool(Arc<AtomicUsize>);
+
+struct Lease {
+    pool: Pool,
+    bytes: usize,
+}
+
+impl Pool {
+    fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    fn free(&self) -> usize {
+        self.0.load(SeqCst)
+    }
+
+    fn take(&self, bytes: NonZeroUsize) -> Option<Lease> {
+        let bytes = bytes.get();
+        self.0
+            .try_update(SeqCst, SeqCst, |free| free.checked_sub(bytes))
+            .ok()?;
+        Some(Lease {
+            pool: self.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.pool.0.fetch_add(self.bytes, SeqCst);
+    }
+}
+
+/// Takes back whole pages of ten bytes only.
+struct Pages(Lease);
+
+impl HostGrant for Pages {
+    fn shrink(&mut self, bytes: NonZeroUsize) -> usize {
+        let back = bytes.get() / 10 * 10;
+        self.0.bytes -= back;
+        self.0.pool.0.fetch_add(back, SeqCst);
+        back
+    }
+}
+
+/// Takes back nothing before the end.
+struct Whole {
+    _lease: Lease,
+}
+
+impl HostGrant for Whole {}
+
+fn host(pool: &Pool) -> ReaderAdmission {
+    let (output, credits) = (pool.clone(), pool.clone());
+    ReaderAdmission::funded(1, 4, usize::MAX, move |bytes| output.take(bytes))
+        .with_credit_funding(move |_, bytes| credits.take(bytes).map(Pages))
+}
+
+#[test]
+fn one_envelope_funds_every_class_and_refuses_plainly() -> Result<(), CreditUnavailable> {
+    let pool = Pool::new(60);
+    let owner = host(&pool);
+    let mut held: Vec<Credit> = Vec::new();
+    for class in CLASSES {
+        let credit = owner.reserve(class, 20)?;
+        assert_eq!((credit.class(), credit.bytes()), (class, 20));
+        assert_eq!(owner.reserved_bytes(class), 20);
+        held.push(credit);
+    }
+    for class in CLASSES {
+        let refused: CreditUnavailable = owner.reserve(class, 1).unwrap_err();
+        assert_eq!((refused.class, refused.bytes), (class, 1));
+        assert_eq!(owner.reserved_bytes(class), 20);
+    }
+    assert_eq!((pool.free(), owner.retained_batches()), (0, 1));
+    drop(held);
+    assert_eq!(pool.free(), 60);
+    assert!(CLASSES
+        .iter()
+        .all(|&class| owner.reserved_bytes(class) == 0));
+    Ok(())
+}
+
+#[test]
+fn an_owner_without_credit_funding_refuses_the_other_classes() {
+    let owner = ReaderAdmission::new(1, 1, 10);
+    assert!(owner.reserve(CreditClass::Output, 10).is_ok());
+    assert!(owner.reserve(CreditClass::Execution, 1).is_err());
+    assert!(owner.reserve(CreditClass::Retention, 1).is_err());
+}
+
+#[test]
+fn shrink_answers_with_what_the_host_took_back() -> Result<(), CreditUnavailable> {
+    let pool = Pool::new(100);
+    let mut credit = host(&pool).reserve(CreditClass::Execution, 100)?;
+    assert_eq!((credit.shrink_to(75), credit.bytes()), (20, 80));
+    assert_eq!((credit.shrink_to(90), credit.bytes()), (0, 80));
+    assert_eq!(pool.free(), 20);
+    drop(credit);
+    assert_eq!(pool.free(), 100);
+
+    let source = pool.clone();
+    let owner = ReaderAdmission::new(0, 0, 0).with_credit_funding(move |_, bytes| {
+        source.take(bytes).map(|lease| Whole { _lease: lease })
+    });
+    let mut credit = owner.reserve(CreditClass::Retention, 100)?;
+    assert_eq!((credit.shrink_to(1), credit.bytes()), (0, 100));
+    assert_eq!(pool.free(), 0);
+    drop(credit);
+    assert_eq!(pool.free(), 100);
+    Ok(())
+}
+
+#[test]
+fn evict_asks_a_cache_for_its_entries() -> Result<(), CreditUnavailable> {
+    type Cache = Mutex<Vec<Credit>>;
+    let pool = Pool::new(50);
+    let owner = host(&pool);
+    let cache: Arc<Cache> = Arc::default();
+    for bytes in [10, 20, 20] {
+        let entry = owner.reserve(CreditClass::Retention, bytes)?;
+        cache.lock().unwrap().push(entry);
+    }
+    owner.add_consumer(&cache, |cache, wanted| {
+        let mut released = 0;
+        while released < wanted {
+            let Some(entry) = cache.lock().unwrap().pop() else {
+                break;
+            };
+            released += entry.bytes();
+        }
+        released
+    });
+    assert!(owner.reserve(CreditClass::Execution, 30).is_err());
+    assert_eq!(owner.evict(30), 40);
+    let read = owner.reserve(CreditClass::Execution, 30)?;
+    assert_eq!(owner.reserved_bytes(CreditClass::Retention), 10);
+    drop(cache);
+    assert_eq!(owner.evict(1), 0);
+    drop(read);
+    assert_eq!(pool.free(), 50);
+    Ok(())
+}
+
+#[test]
+fn the_last_owner_releases_on_another_thread() -> Result<(), CreditUnavailable> {
+    for class in CLASSES {
+        let pool = Pool::new(10);
+        let owner = host(&pool);
+        let credit = Arc::new(owner.reserve(class, 10)?);
+        let last = credit.clone();
+        drop((owner, credit));
+        assert_eq!(pool.free(), 0);
+        thread::spawn(move || drop(last)).join().unwrap();
+        assert_eq!(pool.free(), 10);
+    }
+    Ok(())
+}

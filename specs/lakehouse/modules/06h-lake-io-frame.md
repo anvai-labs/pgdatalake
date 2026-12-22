@@ -441,8 +441,8 @@ policy to the Reader.
 * Fund delivery only. Decoder scratch, [06l ranges](06l-scan-controls.md)
   and private PostgreSQL helper transport have independent lifetimes.
   Retained output never enters 21a. The exact charge cannot shrink
-  while a slice retains its backing. Shrinking speculative reservations
-  belongs to other F5 resource classes. An up-front reservation of the
+  while a slice retains its backing. Only a credit that no buffer shares
+  yet can [shrink](#admission-port). An up-front reservation of the
   full output ceiling would strand credit while a stream is idle.
 * Keep the ordinary constructor and existing host defaults. A host
   needing a statement peak scopes one owner to all its statement reads.
@@ -679,17 +679,27 @@ A credit has one of three classes: `Output` for retained batches,
 cached bytes.
 
 * **Reserve** names a class and a number of bytes. It answers at once,
-  with a credit or with a refusal that leaves nothing allocated.
+  with a credit or with a refusal that leaves nothing allocated. An
+  `Output` credit takes one batch slot as well as its bytes. A request for
+  zero bytes succeeds without asking the host, though `Output` still needs
+  a free slot.
 * **Shrink** offers back part of a credit once the exact size is known. It
   never grows one, and it answers with the bytes returned, which may be
   zero. PostgreSQL's ledger releases whole grants only, so a credit held
   there keeps its full charge until release. That can refuse work that
-  would fit, and never admits too much.
+  would fit, and never admits too much. Only a sole owner can shrink,
+  since other owners may rely on the full charge.
 * **Release** happens once, when the last owner of the credit is dropped,
   on any thread. For a batch that is the last of its buffers.
 * **Evict** asks a consumer to give back bytes it does not need. The
   consumer answers with the bytes it released, which may be zero. Nobody
-  waits for it.
+  waits for it. Eviction names no class and reserves nothing, and a
+  reservation never starts one by itself. A consumer must not wait and
+  must not evict again.
+
+Until a host funds them, `Execution` and `Retention` refuse every request
+for more than zero bytes. Nothing in the Reader reserves these two classes
+yet. Once it does, it maps a refusal to `Unavailable` for its caller.
 
 `Output` stays in `ReaderAdmission`. In PostgreSQL the other two go to the
 [21a](21a-instance-ranges.md) ledger through `CreditOwner`. A helper thread

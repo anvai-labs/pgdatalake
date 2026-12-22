@@ -5,7 +5,10 @@
 2026-12-22 · The F1, F2 and F5 designs are accepted.
 [06h Group 5 preparation](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
 fixes the module order, the internal ports, the ScanUnit record and the
-admission port that lead to a separate Reader crate. This is design only.
+admission port that lead to a separate Reader crate. The
+[admission port](modules/06h-lake-io-frame.md#admission-port) exists for
+Rust hosts, though the Reader reserves only retained output through it.
+The rest is design only.
 
 ## Contracts crate, first types
 
@@ -63,8 +66,9 @@ lets a recorded Reader share the host's memory envelope. The
 [funding tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/funding_tests.rs)
 exercise a racing refusal, a retained slice and a separately funded copy.
 [Recorded streams](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
-cover refusal, cancellation and release after close. Host adoption and
-other F5 resource classes remain open.
+cover refusal, cancellation and release after close. The
+[admission port](modules/06h-lake-io-frame.md#admission-port) adds the
+other F5 classes. Their use by the Reader and host adoption remain open.
 
 ## Portable projection sizing
 
