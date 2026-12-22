@@ -5474,7 +5474,28 @@ mod tests {
                 .remove(field);
             changed
         });
-        for candidate in std::iter::once(record["read"].clone()).chain(partial) {
+        // With only a root URI, read reconstruction rejects the export.
+        // Hold the invalid read constant to check which validation runs first.
+        let mut invalid_read = record.clone();
+        invalid_read["read"]["root_uri"] = serde_json::json!("s3://worker-fixture/table");
+        invalid_read["read"]["field_mode"] = serde_json::Value::Null;
+        let mut both_invalid = invalid_read.clone();
+        assert!(both_invalid["preferences"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decode_batch_rows")
+            .is_some());
+        let order = [
+            (both_invalid, Some("incomplete worker read preferences")),
+            (
+                invalid_read,
+                Some("plan import: the exported scope is incomplete"),
+            ),
+        ];
+        let incompatible = std::iter::once(record["read"].clone())
+            .chain(partial)
+            .map(|candidate| (candidate, None));
+        for (candidate, expected) in incompatible.chain(order) {
             let wire = CString::new(serde_json::to_vec(&candidate).unwrap()).unwrap();
             error.fill(0);
             // SAFETY: valid live C string, absent credentials and writable
@@ -5494,6 +5515,14 @@ mod tests {
                 panic!("incomplete worker plan accepted");
             }
             assert_ne!(error[0], 0);
+            if let Some(expected) = expected {
+                // SAFETY: set_err terminates the message in the live buffer.
+                let message = unsafe { borrow_string(error.as_ptr()) };
+                assert!(
+                    message.starts_with(expected),
+                    "expected {expected}, got {message}"
+                );
+            }
             assert_eq!(requests(), initial);
         }
     }

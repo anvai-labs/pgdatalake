@@ -390,9 +390,10 @@ downgrade negotiation in v1.
 
 * **PostgreSQL.** A same-build leader carries the scan's resolved
   preferences with its immutable assignment. Import must validate the
-  complete record before opening storage. Re-evaluate interruptibility
-  on each worker. Do not transport a cache entry or grant. Keep both
-  PostgreSQL packages on the same export and import functions.
+  complete record before reconstructing the worker read, not just before
+  opening storage. Re-evaluate interruptibility on each worker. Do not
+  transport a cache entry or grant. Keep both PostgreSQL packages on the
+  same export and import functions.
 * **Python.** Local and Glue scans accept a sparse `ReadPreferences`
   object per call. Use one keyword, `read_preferences`. None inherits.
   Remove the standalone growth and decode keywords. Pass intent through
