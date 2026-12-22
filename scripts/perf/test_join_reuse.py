@@ -114,6 +114,76 @@ class JoinReuse(unittest.TestCase):
             cpu = span([r["cpu_ticks"] * 1000 / run["hz"] for r in trials])
             self.assertIn(f"| {mode.title()} | {initial} | {elapsed} | {cpu} |", note)
 
+    def test_profile(self):
+        with zipfile.ZipFile(GAP / "join-profile.zip") as z:
+            run = json.loads(z.read("profile.json"))
+        with zipfile.ZipFile(GAP / "join-capture.zip") as z:
+            prior = json.loads(z.read("capture.json"))
+        with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
+            control = json.loads(z.read("groups.json"))
+        for field in ("pins", "inputs", "queries", "settings"):
+            self.assertEqual(run[field], prior[field])
+        modes = ["native", "counts", "sorted"]
+        self.assertEqual([r["mode"] for r in run["cases"]], modes + ["unpruned"])
+        for case in run["cases"]:
+            mode = case["mode"]
+            self.assertEqual(len(case["plans"]), 5)
+            hashed = mode in ("counts", "unpruned")
+            self.assertLess(sum(rec["planning_ms"] for rec in case["plans"]), 4)
+            written = sum(rec["plan"]["Temp Written Blocks"] for rec in case["plans"])
+            self.assertEqual(written, 0 if hashed else 3744)
+            above = 0
+            for rec, row in zip(case["plans"], control["calendar"]):
+                root = rec["plan"]
+                upper, = root["Plans"]
+                lower, = upper["Plans"]
+                join, = lower["Plans"]
+                self.assertEqual((join["Node Type"], join["Actual Loops"], join["Actual Rows"]),
+                                 ("Hash Join", 1, row[-1]))
+                self.assertEqual(join["Plan Rows"] == row[-1], mode != "native")
+                above += root["Actual Total Time"] - join["Actual Total Time"]
+                self.assertEqual((root["Node Type"], root["Actual Rows"]), ("Limit", 100))
+                scan = join["Plans"][0]
+                self.assertEqual(scan["Relation Name"], "store_returns")
+                self.assertEqual(scan["Actual Rows"], run["inputs"]["store_returns"]["total-records"])
+                self.assertEqual(scan["Iceberg row groups pruned"], 0)
+                self.assertEqual(bool(scan.get("Iceberg completed join bound")), mode != "unpruned")
+                self.assertEqual((scan["Actual Loops"], scan["Iceberg row groups examined"]), (1, 6))
+                if not hashed:
+                    self.assertEqual(upper["Actual Rows"], 100)
+                    self.assertTrue(636 <= lower["Actual Rows"] <= 1105)
+                    self.assertEqual(upper["Strategy"], "Sorted")
+                    self.assertEqual(lower["Sort Method"], "external merge")
+                else:
+                    self.assertTrue(50888 <= lower["Actual Rows"] <= 67807)
+                    self.assertEqual((lower["Strategy"], lower["HashAgg Batches"]), ("Hashed", 1))
+                    self.assertEqual(upper["Sort Method"], "top-N heapsort")
+
+            if mode != "unpruned":
+                self.assertEqual(round(above), {"native": 158, "counts": 603, "sorted": 169}[mode])
+
+        order = []
+        for i in range(3):
+            order.extend(["capture", "plain"] if i == 1 else ["plain", "capture"])
+            order.extend(modes[i:] + modes[:i])
+        self.assertEqual([r["mode"] for r in run["trials"]], order)
+        for r in run["trials"]:
+            if r["mode"] in modes:
+                self.assertEqual(r["digests"], [digest(ref["rows"]) for ref in control["refs"]])
+            else:
+                self.assertEqual(r["sums"], prior["cases"][0]["sums"])
+        for start in range(0, len(order), 5):
+            batch = {r["mode"]: r for r in run["trials"][start:start + 5]}
+            for other in ("native", "sorted"):
+                self.assertGreater(batch["counts"]["cpu_ticks"], batch[other]["cpu_ticks"])
+            self.assertGreater(batch["capture"]["cpu_ticks"], batch["plain"]["cpu_ticks"])
+        note = (GAP / "join-profile.md").read_text()
+        for mode in ["plain", "capture"] + modes:
+            trials = [r for r in run["trials"] if r["mode"] == mode]
+            elapsed = span([r["elapsed_ns"] / 1e6 for r in trials])
+            cpu = span([r["cpu_ticks"] * 1000 / run["hz"] for r in trials])
+            self.assertIn(f"| {mode.title()} | {elapsed} | {cpu} |", note)
+
     def test_reuse(self):
         with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
             screen, distinct, items, groups = [

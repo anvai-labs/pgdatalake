@@ -1807,6 +1807,15 @@ the join below grouping. A pushed-down HAVING clause must pass the
 same checks as other restrictions. The [five-query study][reuse-counts]
 found fewer temporary writes but higher backend CPU on two workloads.
 
+The [aggregation profile][join-profile] separated collection from
+five queries using retained counts. The CPU gap persisted after
+collection. Holding exact estimates fixed, sorted aggregation used
+less backend CPU in all three rounds but wrote temporary blocks and
+did not consistently improve elapsed time. No fact row groups were
+pruned. Check the work above the join and sensitivity to LIMIT before
+changing costs or defaults.
+
+[join-profile]: modules/fixtures/sf10-gap/join-profile.md
 [reuse-counts]: modules/fixtures/sf10-gap/join-reuse.md
 
 Record the sizing role in private planner state. At planner shutdown,
