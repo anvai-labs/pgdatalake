@@ -551,10 +551,8 @@ def reference_header(blocks, position, state, after_code, body):
     if position + 1 == len(blocks):
         return False
     following = blocks[position + 1].text
-    # GitHub can start a one-column table with pipes only in the
-    # delimiter row. The paragraph reader needs a pipe in the header.
-    if "|" not in line.text and "|" not in following:
-        return False
+    # GitHub also accepts a one-column alignment row without any pipes.
+    # Check the delimiter independently of the paragraph reader's cell count.
     delimiter = following[len(markdown_blocks.quote_prefix(following)):].lstrip(" \t")
     if not markdown_blocks.delimiter_row(delimiter):
         return False

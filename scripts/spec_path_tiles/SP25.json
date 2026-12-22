@@ -73,6 +73,63 @@
         true,
         false
       ]
+    },
+    "github_center": {
+      "reason": "GitHub GFM shows a live link in the row below this whitespace label",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #x`\n:---:\n[y](gone.md)`",
+          "control": "[ ]: #x\n\n:---:\n[y](#ok)"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header",
+      "github": [
+        [
+          "gone.md"
+        ],
+        true,
+        false
+      ]
+    },
+    "github_left": {
+      "reason": "GitHub GFM shows a live link in the row below this whitespace label",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #x`\n:---\n[y](gone.md)`",
+          "control": "[ ]: #x\n\n:---\n[y](#ok)"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header",
+      "github": [
+        [
+          "gone.md"
+        ],
+        true,
+        false
+      ]
+    },
+    "github_right": {
+      "reason": "GitHub GFM shows a live link in the row below this whitespace label",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[ ]: #x`\n---:\n[y](gone.md)`",
+          "control": "[ ]: #x\n\n---:\n[y](#ok)"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header",
+      "github": [
+        [
+          "gone.md"
+        ],
+        true,
+        false
+      ]
     }
   }
 }

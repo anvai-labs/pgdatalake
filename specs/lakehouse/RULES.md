@@ -488,7 +488,8 @@ way, so that it never passes text GitHub shows differently:
   definition-shaped line before a delimiter row is refused if unusual
   whitespace, a list marker or mismatched rows make the boundary
   ambiguous. This includes blank labels and a one-column table with
-  pipes only in the delimiter row. Leave a blank line after the definition
+  pipes only in the delimiter row or alignment colons and no pipes.
+  Leave a blank line after the definition
   or reword the header.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
