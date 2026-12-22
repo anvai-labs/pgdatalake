@@ -292,13 +292,14 @@ pub(crate) fn paused() -> usize {
     })
 }
 
-/// Leave every scope: the host's transaction aborted.
+/// Leave every scope: the host's transaction aborted. The state is empty
+/// before any handle ends, so a panic in one cannot leave a scope for the
+/// next transaction.
 pub(crate) fn clear() {
-    RUNNING.with(|stack| stack.borrow_mut().clear());
-    STACK.with(|stack| stack.borrow_mut().clear());
-    PLAN.with(|slot| *slot.borrow_mut() = None);
-    PLAN_DEPTH.with(|depth| depth.set(0));
-    drop_plan_loads();
+    let ended = (STACK.take(), PLAN.take(), PENDING.take());
+    RUNNING.take();
+    PLAN_DEPTH.set(0);
+    drop(ended);
 }
 
 /// Join the scope of the statement being run. A scan opened with no
@@ -543,4 +544,35 @@ pub(crate) fn storage_handle(
             bucket,
         },
     ))
+}
+
+#[cfg(all(test, feature = "host-integration"))]
+mod tests {
+    use super::*;
+
+    /// A handle's end does real work. If it panics while the transaction
+    /// aborts, no scope of that transaction may serve the next one.
+    #[test]
+    fn a_panic_while_clearing_leaves_no_scope_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::test_remote_handle(
+            Box::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            "remote:test-clear-panic",
+        );
+        enter_plan();
+        PLAN.with_borrow_mut(|plan| {
+            plan.as_mut().unwrap().handles.insert([1; 32], io);
+        });
+        enter(7);
+
+        crate::test_fault::arm("read handle end");
+        assert!(std::panic::catch_unwind(clear).is_err());
+        assert!(crate::test_fault::fired());
+
+        assert_eq!(PLAN_DEPTH.get(), 0);
+        assert!(PLAN.with_borrow(Option::is_none));
+        assert!(STACK.with_borrow(Vec::is_empty));
+        assert!(RUNNING.with_borrow(Vec::is_empty));
+    }
 }

@@ -285,6 +285,20 @@ naming the column and the problem. Cell-level rules:
   discarding staged rows, and the four publication checks that load the
   table from the catalog. A panic below them is reported as the export's
   ordinary failure instead of aborting the backend.)*
+  *(2026-12-22: so do the exports that do real work without an error
+  buffer: ending a scan, a write session or a statement scope, pruning,
+  row identity, cache settings and the cache owner's upkeep. Each returns
+  the value its caller already treats as safe: a pruning check keeps the
+  file, an identity check refuses the row. Exports that only read a field
+  or store a setting have no boundary. Neither has one whose silent
+  failure would be worse: attaching a catalog identity, the join build
+  keys, and the foreign segments of a publication. Those run only code
+  that cannot panic.)*
+- A panic also poisons every lock its holder had. A lock that outlives the
+  statement is taken anyway, because its value stays valid. The block cache
+  is the exception: its entries and their byte count can disagree, so its
+  next user forgets the entries and returns their memory credit. Per-query
+  locks end with their query.
 
 Remaining #8 write-path items (typmod, name-Datum, dropped-attribute
 row/schema mismatch, decimal scale reconciliation, whole-row validation

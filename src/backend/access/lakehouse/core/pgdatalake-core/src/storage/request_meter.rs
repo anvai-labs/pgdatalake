@@ -133,12 +133,12 @@ impl S3RequestMeter {
 
     #[must_use]
     pub fn snapshot(&self) -> S3RequestMetrics {
-        *self.metrics.lock().unwrap()
+        *crate::lock::lock(&self.metrics)
     }
 
     fn start(&self, operation: S3Operation) -> Attempt<'_> {
         operation
-            .outcomes(&mut self.metrics.lock().unwrap())
+            .outcomes(&mut crate::lock::lock(&self.metrics))
             .in_flight += 1;
         Attempt {
             meter: self,
@@ -169,7 +169,7 @@ impl Attempt<'_> {
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        let mut metrics = self.meter.metrics.lock().unwrap();
+        let mut metrics = crate::lock::lock(&self.meter.metrics);
         let outcomes = self.operation.outcomes(&mut metrics);
         outcomes.in_flight -= 1;
         outcomes.record(self.status);

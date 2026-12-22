@@ -220,7 +220,7 @@ impl ReadTransport {
 impl HttpConnector for ReadTransport {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
         let now = Instant::now();
-        let mut transports = TRANSPORTS.lock().unwrap();
+        let mut transports = crate::lock::lock(&TRANSPORTS);
         transports.retain(|entry| now.saturating_duration_since(entry.used) < IDLE_TTL);
         let entry = if let Some(index) = transports
             .iter()
@@ -282,6 +282,19 @@ impl HttpConnector for ScopedS3Connector {
 #[cfg(test)]
 mod tests {
     use super::range_length;
+
+    #[test]
+    fn a_poisoned_transport_pool_still_connects() {
+        use object_store::client::HttpConnector;
+        crate::test_poison::poison(|| super::TRANSPORTS.lock());
+        let transport = super::ReadTransport {
+            origin: "https://poisoned.invalid".into(),
+            meter: None,
+        };
+        assert!(transport
+            .connect(&object_store::ClientOptions::new())
+            .is_ok());
+    }
 
     #[test]
     fn single_range_requires_bounded_decimal_positions() {

@@ -195,13 +195,13 @@ impl Ledger {
     /// Destructors and recovered receipts only append. Never start a
     /// recursive flush while a reservation is being resolved.
     pub(crate) fn enqueue(&self, id: u64) -> usize {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = crate::lock::lock(&self.pending);
         pending.push(id);
         pending.len()
     }
 
     pub(crate) fn pending_count(&self) -> usize {
-        self.pending.lock().unwrap().len()
+        crate::lock::lock(&self.pending).len()
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -219,14 +219,14 @@ impl Ledger {
         let count = self.pending_count();
         let mut sent = 0;
         while sent < count {
-            let id = self.pending.lock().unwrap()[sent];
+            let id = crate::lock::lock(&self.pending)[sent];
             if matches!(client.release(id), None | Some(ReleaseOutcome::Retry)) {
                 break;
             }
             sent += 1;
         }
         if sent != 0 {
-            self.pending.lock().unwrap().drain(..sent);
+            crate::lock::lock(&self.pending).drain(..sent);
         }
     }
 }

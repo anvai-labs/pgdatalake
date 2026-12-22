@@ -239,7 +239,7 @@ struct Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         for counter in std::iter::once(&self.usage).chain(&self.shared) {
-            let mut usage = counter.lock().expect("retention accounting lock poisoned");
+            let mut usage = crate::lock::lock(counter);
             usage.retained_batches -= 1;
             usage.retained_bytes -= self.bytes;
         }
@@ -265,10 +265,7 @@ impl RetentionLimit {
     }
 
     fn stats(&self) -> VisibleBatchStats {
-        *self
-            .usage
-            .lock()
-            .expect("retention accounting lock poisoned")
+        *crate::lock::lock(&self.usage)
     }
 
     fn check_limits(
@@ -315,11 +312,7 @@ impl RetainedBatchBudget {
         let delivered_bytes = projection.delivered_bytes;
         let (batch, reservation) = projection.fund(|bytes| self.reserve(bytes))?;
         {
-            let mut usage = self
-                .local
-                .usage
-                .lock()
-                .expect("retention accounting lock poisoned");
+            let mut usage = crate::lock::lock(&self.local.usage);
             usage.delivered_buffer_bytes =
                 usage.delivered_buffer_bytes.saturating_add(delivered_bytes);
         }
@@ -354,17 +347,10 @@ impl RetainedBatchBudget {
         }
         // Always lock private then shared. Check both before updating either,
         // including the plan's peak. A preflight slot check alone can race.
-        let mut local = self
-            .local
-            .usage
-            .lock()
-            .expect("retention accounting lock poisoned");
+        let mut local = crate::lock::lock(&self.local.usage);
         self.local.check_limits(&local, bytes)?;
         let mut shared = if let Some(pool) = &self.shared {
-            let usage = pool
-                .usage
-                .lock()
-                .expect("retention accounting lock poisoned");
+            let usage = crate::lock::lock(&pool.usage);
             pool.check_limits(&usage, bytes)?;
             Some(usage)
         } else {
@@ -462,6 +448,22 @@ mod tests {
         drop(column);
         assert_eq!(budget.stats().retained_bytes, 0);
         assert_eq!(budget.stats().peak_retained_bytes, capacity);
+    }
+
+    /// A host can drop a batch while it unwinds, where a second panic would
+    /// abort the process.
+    #[test]
+    fn a_poisoned_budget_still_takes_its_batches_back() {
+        let owner = ReaderAdmission::new(1, 1, usize::MAX);
+        let mut budget = RetainedBatchBudget::new(1, usize::MAX);
+        budget.attach(&owner);
+        let batch = budget.retain(integers()).unwrap();
+        for usage in [&budget.local.usage, &owner.output.usage] {
+            crate::test_poison::poison(|| usage.lock());
+        }
+        drop(batch);
+        assert_eq!(budget.stats().retained_bytes, 0);
+        assert!(budget.retain(integers()).is_ok());
     }
 
     #[test]

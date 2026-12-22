@@ -169,3 +169,13 @@ fn attempt_events_partial_body_releases_once_on_another_thread() {
     assert_eq!(summary.list.http_2xx, 1);
     assert!(!meter.attempts_lost());
 }
+
+#[test]
+fn a_poisoned_meter_still_closes_its_attempts() {
+    let meter = S3RequestMeter::default();
+    let attempt = meter.start(S3Operation::WholeGet);
+    crate::test_poison::poison(|| meter.metrics.lock());
+    drop(attempt);
+    let _next = meter.start(S3Operation::WholeGet);
+    assert_eq!(meter.snapshot().whole_get.in_flight, 1);
+}

@@ -143,7 +143,7 @@ impl OAuth2ClientCredentials {
 
 impl TokenProvider for OAuth2ClientCredentials {
     fn token(&self) -> Result<String, RestError> {
-        let mut state = self.state.lock().expect("token state mutex poisoned");
+        let mut state = crate::lock::lock(&self.state);
         let (needs_refresh, within_hard_ttl) = match &*state {
             Some(cached) => {
                 let elapsed = cached.fetched_at.elapsed();
@@ -185,6 +185,20 @@ impl TokenProvider for OAuth2ClientCredentials {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The lock is held across the token request, so a panic there must not
+    /// end every later statement of the session.
+    #[test]
+    fn a_poisoned_token_state_still_serves_the_cached_token() {
+        let provider = OAuth2ClientCredentials::builder().build().unwrap();
+        *provider.state.lock().unwrap() = Some(CachedToken {
+            token: "kept".into(),
+            fetched_at: Instant::now(),
+            ttl: Duration::from_secs(3600),
+        });
+        crate::test_poison::poison(|| provider.state.lock());
+        assert_eq!(provider.token().unwrap(), "kept");
+    }
 
     /// 13-review #6: a token provider that cannot fetch (endpoint down,
     /// 500) fails LOUDLY — never an empty bearer that would 401 opaquely.

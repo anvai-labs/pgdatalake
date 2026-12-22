@@ -981,3 +981,22 @@ fn scan_helpers_keep_a_release_visible_until_the_owner_acknowledges() {
 
 #[path = "helper_output_tests.rs"]
 mod helper_output_tests;
+
+/// A released credit is queued from destructors, which must not panic while
+/// a statement is already failing.
+#[test]
+fn a_poisoned_release_queue_keeps_its_receipts() {
+    let ledger = super::Ledger::default();
+    ledger.enqueue(1);
+    crate::test_poison::poison(|| ledger.pending.lock());
+    assert_eq!(ledger.enqueue(2), 2);
+    assert!(ledger.has_pending());
+
+    // The next exchange still settles both with the owner.
+    let table = Table::new();
+    let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
+    let client = server.client();
+    assert_eq!(client.register(), Some(Budget::On));
+    ledger.flush(&client);
+    assert_eq!(ledger.pending_count(), 0);
+}

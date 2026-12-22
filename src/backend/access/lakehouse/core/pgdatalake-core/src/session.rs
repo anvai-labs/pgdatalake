@@ -312,12 +312,7 @@ impl CatalogClient {
             RestError::Conflict(message) => StorageError::Conflict(message),
             other => StorageError::Config(other.to_string()),
         };
-        let prefix = self
-            .rest
-            .prefix
-            .lock()
-            .expect("prefix mutex poisoned")
-            .clone();
+        let prefix = self.rest.current_prefix();
         let loaded = self
             .rest
             .load_table_at_prefix(namespace, table, prefix.as_deref())
