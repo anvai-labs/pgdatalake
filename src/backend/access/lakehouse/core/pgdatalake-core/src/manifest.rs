@@ -8,8 +8,10 @@ use apache_avro::{Reader as AvroReader, Schema as AvroSchema};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalog::metadata::{FormatVersion, PartitionSpec};
-use crate::storage::StorageError;
+use anvai_io_contracts::{
+    metadata::{FormatVersion, PartitionSpec},
+    StorageError,
+};
 
 /// Iceberg manifest-list Avro schema, v2 shape (spec § manifest-list).
 /// Same reader handles v1 files: v1-only field names (`added_rows_count` vs

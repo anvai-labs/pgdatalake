@@ -1,9 +1,9 @@
 //! Physical read preferences belong to the reader. Hosts supply typed values
 //! and cancellation, never a pre-authorized speculative read.
-use crate::parquet::{
-    DecodeBatchRows, GroupReadPolicy, ReadWindowGrowth, GROUP_PREFETCH_OFF,
-    PG_DATALAKE_RANGE_PREFETCH_MAX,
-};
+use anvai_io_contracts::read_policy::{ReadWindowGrowth, RANGE_PREFETCH_MAX};
+use anvai_io_plan::parquet::projection::DecodeBatchRows;
+
+use crate::parquet::{GroupReadPolicy, GROUP_PREFETCH_OFF};
 
 /// A partial profile or override. None inherits, including the reader's
 /// bulk-only coalescing rule. Explicit false and zero are values.
@@ -60,7 +60,7 @@ impl ReadPreferences {
             range_prefetch_concurrency: if interruptible {
                 self.range_prefetch_concurrency
                     .unwrap_or(1)
-                    .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX)
+                    .clamp(1, RANGE_PREFETCH_MAX)
             } else {
                 1
             },

@@ -18,8 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::reuse::identity::fingerprint;
-use crate::storage::S3Options;
+pub(crate) use crate::storage::identity::Authority;
 
 /// What a statement may reuse from earlier statements (spec 23 §6). `root`,
 /// which would serve the objects a validated `metadata.json` names without
@@ -98,29 +97,6 @@ pub(crate) struct ModeOverride(ReuseMetadata);
 impl Drop for ModeOverride {
     fn drop(&mut self) {
         MODE.with(|cell| cell.set(self.0));
-    }
-}
-
-/// The principal an entry belongs to: the storage connection identity as a
-/// digest, and the bucket. The digest covers the endpoint, the region, the
-/// access key and the secret; the parts can hold secrets and are not kept.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Authority {
-    pub(crate) fingerprint: [u8; 32],
-    pub(crate) bucket: Arc<str>,
-}
-
-impl Authority {
-    pub(crate) fn s3(bucket: &str, s3: &S3Options) -> Self {
-        Self {
-            fingerprint: fingerprint(&[
-                s3.endpoint.as_deref().unwrap_or(""),
-                s3.region.as_deref().unwrap_or(""),
-                s3.access_key_id.as_deref().unwrap_or(""),
-                s3.secret_access_key.as_deref().unwrap_or(""),
-            ]),
-            bucket: Arc::from(bucket),
-        }
     }
 }
 
