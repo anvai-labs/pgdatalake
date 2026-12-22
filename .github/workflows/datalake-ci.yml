@@ -286,6 +286,11 @@ jobs:
             src/test/lakehouse/fixtures/batch-pull-check.c "$lake/batch_fill.c" \
             -Wl,--gc-sections -o "$RUNNER_TEMP/batch-pull-check"
           "$RUNNER_TEMP/batch-pull-check"
+          cc -std=gnu17 -O2 -DUSE_ASSERT_CHECKING -ffunction-sections -fdata-sections -Werror=implicit-function-declaration \
+            -I"$lake" -I"build/$lake" -I"$("$pg_config" --includedir-server)" \
+            src/test/lakehouse/fixtures/batch-source-check.c "$lake/batch_source.c" \
+            -Wl,--gc-sections -o "$RUNNER_TEMP/batch-source-check"
+          "$RUNNER_TEMP/batch-source-check"
           for block_size in 1024 2048 4096 8192 16384 32768; do
             cc -std=gnu17 -O2 -DTEST_BLCKSZ="$block_size" -I"$lake" -I"$("$pg_config" --includedir-server)" \
               src/test/lakehouse/fixtures/managed-tid-check.c -o "$RUNNER_TEMP/managed-tid-check"
