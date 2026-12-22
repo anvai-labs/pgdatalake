@@ -542,7 +542,7 @@ def table_ends(blocks, index, state, paragraph):
                             .format(number=blocks[index].number))
         return True
     # Inside a list item the delimiter row must lie in the item. The header row may lie
-    # outside it, on a lazy line: GitHub then ends the item and starts the table there.
+    # outside it, on a lazy line. GFM can keep that table inside the item.
     return indentation(blocks[index].text) >= item
 
 
@@ -658,7 +658,8 @@ def paragraphs(blocks, extra):
     open_items = ()                       # content indentation of each list item the next line may lie in
     found = []                            # the paragraphs
     paragraph, state, table, quoted, after_code = [], None, False, 0, False
-    delimiter_line = 0                 # latest possible delimiter treated as prose
+    table_item = None                    # item indentation before reading a table header
+    delimiter_line = 0                   # latest possible delimiter treated as prose
     defined = False                      # the preceding definition still allows a title
     empty = False                        # the block before was a list item that holds nothing yet
     for position in range(len(blocks) + 1):
@@ -748,7 +749,15 @@ def paragraphs(blocks, extra):
                         raise CannotRun(cannot_read("a reference label may run over two lines; "
                                                     "write the definition on one line")
                                         .format(number=paragraph[0].number))
+        body = definition_body(text)
+        # An escaped or split label need not match DEFINITION_LABEL.
+        # Only a plain closed label without a colon rules it out here.
+        possible = body.startswith("[") and not re.match(r"\[[^\\\[\]]*\](?!:)", body)
         if table and not leaves_table(text, open_items[-1] if open_items else None, quoted):
+            if possible and table_item is not None and indentation(text) < table_item:
+                raise CannotRun(cannot_read(
+                    "a possible definition may leave a list containing a table; "
+                    "leave a blank line before the definition").format(number=line.number))
             found.extend([cell] for cell in cells_of(line))   # each cell of a row stands alone
             open_items = still_open(open_items, text)
             continue
@@ -758,16 +767,14 @@ def paragraphs(blocks, extra):
             if paragraph:
                 found.append(paragraph)
             found.extend([cell] for cell in cells_of(header))
-            # The table lies where its header row lies: in the item it lies in, if in one.
+            # An unindented header can be a lazy continuation of a list.
+            # Remember the original item even if still_open drops it.
+            table_item = state[1]
             paragraph, state, table, quoted = [], None, True, state[0]
             open_items = still_open(open_items, blocks[position - 1].text)
             found.append([line])
             continue
         begins = begins_block(blocks, position, state or fresh, bool(paragraph))
-        body = definition_body(text)
-        # An escaped or split label need not match DEFINITION_LABEL.
-        # Only a plain closed label without a colon rules it out here.
-        possible = body.startswith("[") and not re.match(r"\[[^\\\[\]]*\](?!:)", body)
         if (possible and paragraph and markdown_blocks.list_item(lead)
                 and not markdown_blocks.interrupting_item(lead)):
             # GFM can end a one-column table where the paragraph

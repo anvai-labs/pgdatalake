@@ -503,7 +503,9 @@ way, so that it never passes text GitHub shows differently:
   If a possible table delimiter remains in paragraph text, leave a
   blank line before a following definition. This applies even after
   data rows, since a definition can start outside the table's list
-  or block quote.
+  or block quote. A table with an unindented header can still belong
+  to a list. Leave a blank line before a definition that leaves the
+  list, or indent the row to keep it in the table.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash

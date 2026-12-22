@@ -637,6 +637,78 @@
       ],
       "known": [],
       "desired": "line 4: a possible definition follows an ambiguous table delimiter; leave a blank line before the definition"
+    },
+    "list_table_plain": {
+      "reason": "cmark-gfm keeps the table in the list. An unindented definition can leave it even after data rows.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- a\nA|B\n  ---|---\n[r]: gone.md\n\n[y][r]",
+          "control": "- a\nA|B\n  ---|---\n  [r]: gone.md\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 4: a possible definition may leave a list containing a table; leave a blank line before the definition"
+    },
+    "list_table_rows": {
+      "reason": "cmark-gfm keeps the table in the list. An unindented definition can leave it even after data rows.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- a\nA|B\n  ---|---\n  row|two\n[r]: gone.md\n\n[y][r]",
+          "control": "- a\nA|B\n  ---|---\n  row|two\n  [r]: gone.md\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 5: a possible definition may leave a list containing a table; leave a blank line before the definition"
+    },
+    "list_table_backslash": {
+      "reason": "cmark-gfm keeps the table in the list. An unindented definition can leave it even after data rows.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- a\nA|B\n  ---|---\n[r]: gone.md\\\n\n[y][r]",
+          "control": "- a\nA|B\n  ---|---\n  [r]: gone.md\\\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 4: a possible definition may leave a list containing a table; leave a blank line before the definition"
+    },
+    "list_table_caret": {
+      "reason": "cmark-gfm keeps the table in the list. An unindented definition can leave it even after data rows.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- a\nA|B\n  ---|---\n  row|two\n[^]: gone.md\n\n[y][^]",
+          "control": "- a\nA|B\n  ---|---\n  row|two\n  [^]: gone.md\n\n[y][^]"
+        }
+      ],
+      "known": [],
+      "desired": "line 5: a possible definition may leave a list containing a table; leave a blank line before the definition"
+    },
+    "list_table_escaped": {
+      "reason": "cmark-gfm keeps the table in the list. An unindented definition can leave it even after data rows.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- a\nA|B\n  ---|---\n[a\\]]: gone.md\n\n[y][a\\]]",
+          "control": "- a\nA|B\n  ---|---\n  [a\\]]: gone.md\n\n[y][a\\]]"
+        }
+      ],
+      "known": [],
+      "desired": "line 4: a possible definition may leave a list containing a table; leave a blank line before the definition"
+    },
+    "list_table_split": {
+      "reason": "cmark-gfm keeps the table in the list. An unindented definition can leave it even after data rows.",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "- a\nA|B\n  ---|---\n[a\nb]: gone.md\n\n[y][a b]",
+          "control": "- a\nA|B\n  ---|---\n  [a\n  b]: gone.md\n\n[y][a b]"
+        }
+      ],
+      "known": [],
+      "desired": "line 4: a possible definition may leave a list containing a table; leave a blank line before the definition"
     }
   }
 }
