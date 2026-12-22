@@ -40,6 +40,10 @@
    S3-compatible storage are the qualified target. ADLS Gen2 and GCS are
    proposed adapters, and the core builds no transport for them yet.
    [Milestone status](12-roadmap.md#milestone-status))*
+   *(Amended 2026-12-22: the first cloud profile is AWS S3 with the Glue
+   Iceberg REST endpoint. ADLS Gen2, GCS and further catalogs are added one
+   profile at a time on a user's request.
+   [Release trains](12-roadmap.md#release-trains))*
 6. **Upstream-forkable.** The delta against upstream postgres stays as small,
    reviewable, and rebase-friendly as possible (see [RULES.md](RULES.md)).
 7. **Strict Iceberg conformance.** Target the current Iceberg **v3** table spec
@@ -67,13 +71,43 @@
   plan. PostgreSQL stays the planner and executor, and a matcher decline
   keeps the original plan.
   [Why the rewrite is warranted](19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)
+  *Performance is measured against native PostgreSQL results, and DuckDB
+  timings are a comparison (2026-12-22).*
+  [The bounded performance gate](12-roadmap.md#the-bounded-performance-gate)
 - **No Iceberg *catalog server* implementation.** We are a *client* of catalogs.
 - **No v1 support for** Iceberg views, procedures, partition-prog SQL, encryption
   (v3 envelope encryption is a fast-follow), multi-table REST transaction commits on
   non-REST catalogs, row-level security on external tables (grant-level RBAC only).
-- **No PG16/17 backports.** Master (PG20-dev) only; stable branches cut from tagged
-  upstream releases later.
+- **No fork backports.** The fork tracks master (PG20-dev) only; stable branches
+  cut from tagged upstream releases later. *(Amended 2026-12-22: the stock
+  package targets released PostgreSQL 17, 18 and 19. Today it builds against
+  19 only. A major may omit a planner feature that its hooks cannot carry,
+  and the package is to document each omission.)*
 - **No write path to v1 tables.**
+
+## Who this is for
+
+*(Added 2026-12-22.)* Anvai Lake is aimed at people who already run
+PostgreSQL and want an operational lakehouse. These are the three uses the
+[release trains](12-roadmap.md#release-trains) work toward. They are targets,
+and the [milestone status](12-roadmap.md#milestone-status) says what has
+landed.
+
+- **Self-hosted and S3-compatible storage.** The stock package is to install
+  on a released PostgreSQL and read Iceberg tables on S3-compatible storage.
+  The store qualified today is the SeaweedFS fixture with Lakekeeper. AWS S3
+  is the first cloud profile, and any other store needs its own receipt.
+- **PostgreSQL as the write front for Iceberg.** A commit is durable in
+  PostgreSQL first, and committed rows are published to the Iceberg table as
+  batched snapshots, each published once.
+- **PostgreSQL governance over lake data.** Grants, views and dumps apply to
+  both table faces under one planner. Row-level security filters a managed
+  table that has no capture binding; a scan of a capture-bound managed table
+  under an enabled policy is refused today, not filtered, and no train holds
+  the work to lift that. PostgreSQL accepts no policy on a foreign table, so
+  on external tables the non-goal above stands.
+
+It is not positioned as a replacement for an analytics engine.
 
 ## Principles
 
@@ -86,7 +120,10 @@
 3. **Honest semantics.** Any place Iceberg behavior differs from heap (visibility,
    durability windows, conflict behavior) is surfaced in docs, `EXPLAIN`, and where
    feasible in SQL-visible state (e.g., `pg_lakehouse.snapshot_of(rel)`).
-4. **Small core delta.** New code lives in `src/backend/access/lakehouse/`: the C
+4. **Small core delta.** *(Amended 2026-12-22: the stock package, which needs
+   no core patch, is the primary product, and managed tables are to install on
+   stock PostgreSQL through explicit attachment. The fork carries native
+   syntax and the patches proposed upstream.)* New code lives in `src/backend/access/lakehouse/`: the C
    sources with their headers, and the Rust core in
    `src/backend/access/lakehouse/core/`. Core-file patches are confined to a
    reviewed allowlist (see [RULES.md](RULES.md)).
@@ -109,3 +146,14 @@ cannot produce for correlated aggregate subqueries, so they are in scope.
 On 2026-12-02 the earlier grouping of execution-engine integrations with future
 FORMAT implementations was superseded. Hosts can share Iceberg file semantics
 while keeping distinct planners, transactions, and lifecycles.
+
+On 2026-12-22 four positions were revised after a review of what one
+developer can ship and what a first user needs. The non-goal "No PG16/17
+backports" covered every build; it now covers the fork only, and the stock
+package targets released PostgreSQL 17, 18 and 19. Goal 5 called all four
+storage targets first-class with the same feature set everywhere; the
+Lakekeeper and SeaweedFS fixture is the qualified store, AWS with Glue is the first cloud
+profile, and the others follow on request. The fork was the product and the
+stock package a pilot; the stock package is now the primary product. The
+performance bar compared with DuckDB; it is now equality with native
+PostgreSQL results, with DuckDB as a comparison.

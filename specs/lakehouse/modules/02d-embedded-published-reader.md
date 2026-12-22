@@ -1,5 +1,7 @@
 # Embedded published Iceberg reader
 
+*(2026-12-22: no new work starts on the embedded reader hosts of this module until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
 **Python decode target · 2026-12-21.** Both `scan_local` and `scan_glue`
 take `read_preferences=ReadPreferences(decode_batch_rows=rows)`.
 [06l](06l-scan-controls.md) defines the shared profile. Omission or `None`

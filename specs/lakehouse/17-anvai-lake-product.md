@@ -2,7 +2,10 @@
 
 The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The [in-process Rust reader](modules/02d-embedded-published-reader.md) exposes owned Arrow batches. Python and ProximaDB require their own host qualification. The [file-reader contract](modules/02f-file-reader-dispatch.md) defines the path from admitted physical formats to costed execution. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
 
-Anvai Lake has two public database packages. The stock PG19.0 pilot
+Anvai Lake has two public database packages. *(Amended 2026-12-22: the
+stock package is the primary product and no longer a pilot;
+[§2](#2-how-much-of-postgresql-is-forked) says what that changes.)* The
+stock PG19.0 pilot
 attaches existing published Iceberg tables through a read-only FDW.
 *(Amended 2026-12-08: it reads every attached table and directly appends to
 the ones that opt in — [module 05b](modules/05b-fdw-direct-writes.md).)*
@@ -51,6 +54,13 @@ mmdc -i "$name.mmd" -o "$name.png" -I "$name" -b white -w 1200 -s 2
 Use **Anvai Lake** for the product, **AnvaiOps** for the company and **pgdatalake** for the core repository. Preserve the `lakehouse` extension, SQL schema, AM, GUCs and `pg_datalake_*` ABI names. Self-hosting includes scoped cloud access, safe recovery and receipt verification. Operators consume the same [release contract](modules/06a-release-contract.md). [AWS, Azure and Google Cloud data-plane profiles](modules/09-cloud-profiles.md)
 
 ## 2. How much of PostgreSQL is forked?
+
+*(Amended 2026-12-22: the stock package is the primary product. Managed
+tables are to install on stock PostgreSQL 19 with identity and per-table
+options held by explicit attachment in place of table options, and the fork
+carries native syntax and the patches proposed upstream. The table below
+records the dependencies that work removes.
+[Release trains](12-roadmap.md#release-trains))*
 
 The original PR #30/#36 footprint below describes an **extension-first, source-patched PostgreSQL distribution**. At #45 the non-lakehouse production source/header delta remains 20 files and +609/−42 against the same upstream ancestor. Against the common base `207b5293b8d`, the implementation under `src/backend/access/lakehouse/` is 69 changed files and roughly 27.4k inserted lines, including dependency, build and test-fixture material. Outside it and outside `src/test/`, 20 production source/header/build files under `src/` change by **+609/−42** after excluding patch rejects. The whole diff also includes docs, workflows and related tooling. Four tracked `.rej` files are patch debris and should be removed in the branch cleanup after convergence. Count locked dependency lines and generated/fixture artifacts separately when measuring fork maintenance.
 
@@ -120,3 +130,5 @@ Store a receipt after each slice and milestone with candidate SHA, PostgreSQL ve
 ## Superseded
 
 2026-12-17 · A latency claim required p95/p99. RULES §10 caps timing runs at three samples per arm, which support no percentile; p95/p99 now apply to operational distributions only.
+
+2026-12-22 · The managed TableAM shipped only as a versioned PostgreSQL distribution, with a stock-compatible variant to prototype. The stock package is now the primary product and the managed TableAM is to install on stock PostgreSQL 19. The reason: a hosted PostgreSQL service will not run this fork and installs only the extensions it allows, and a managed table's identity already resolves through its attachment without a core patch, so only its per-table options keep it on the fork.

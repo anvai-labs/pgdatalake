@@ -42,7 +42,10 @@ See the [two public packages and managed publication diagrams](17-anvai-lake-pro
 
 ## Goal
 
-A user of this fork should be able to do all of the following with plain SQL:
+A user of this fork should be able to do all of the following with plain SQL
+*(2026-12-22: the stock package is the primary product, and the
+[release trains](12-roadmap.md#release-trains) say which of these it reaches
+first)*:
 
 ```sql
 -- 1. Point Postgres at an Iceberg catalog (REST, Glue, Nessie, Polaris, Unity, JDBC, Hadoop)
@@ -85,7 +88,7 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [09-security.md](09-security.md) | Credentials, auth per cloud, RBAC mapping |
 | [10-testing.md](10-testing.md) | Test strategy: MinIO/Azurite/fake-gcs, regression suites |
 | [11-related-work.md](11-related-work.md) | Prior art: pg_lake, pg_duckdb, Aurora, PXF, DuckDB Iceberg |
-| [12-roadmap.md](12-roadmap.md) | Phased milestones M0–M5 with acceptance criteria, and a status table under each |
+| [12-roadmap.md](12-roadmap.md) | Release trains R1–R5 that set the order of work, and the phased milestones M0–M5 with acceptance criteria and a status table under each |
 | [13-implementation-review.md](13-implementation-review.md) | Original review baseline (archived; current gates in 16 and modules/08a) |
 | [14-v3-conformance.md](14-v3-conformance.md) | Iceberg v3 policy: single authority for DV/variant slices and migrations |
 | [15-staged-writes-and-caching.md](15-staged-writes-and-caching.md) | Staged-delta/WAL/caching design (implemented; modules own per-slice status) |

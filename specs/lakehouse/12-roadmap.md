@@ -1,5 +1,7 @@
 # 12 — Roadmap (M0 → M5)
 
+The [release trains](#release-trains) set the order of work. The milestones keep each item's scope, gate and status.
+
 The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
 
 The [file-reader delivery sequence](modules/02f-file-reader-dispatch.md#delivery-dependencies) gates new file encodings on exact visible rows and resource bounds. A host planner can cost a qualified codec independently of work on a second encoding.
@@ -132,6 +134,163 @@ Use the [module briefs](modules/README.md) to plan implementation slices and
 parallel work on short-lived changes. The
 [shared contracts](modules/00-integration-contracts.md) and fixture vectors
 define the seam tests that must pass before production wiring.
+
+## Release trains
+
+*(Added 2026-12-22.)* The milestones below group work by layer, and they stay
+the record of scope, gates and status. The trains here group the same items by
+what a user can install and rely on, and they set the order of work. R1 and
+R2 each have one gate, sized for one developer. The gates of R3 and R4 are
+set when their designs land, and R5 has an admission rule in place of a
+gate. The trains land in order unless the table says otherwise. Every
+statement in this section is a target, and the milestone tables say what
+has landed.
+
+| Train | What a user gets | Depends on | Gate |
+|---|---|---|---|
+| **R1 Stock reader release** | Install the extension on released PostgreSQL 17, 18 or 19 and read Iceberg tables on AWS. | The M0 and M1 items, time travel by snapshot from M3, and the Glue catalog from M4. | On PostgreSQL 19, each of the 99 TPC-DS queries returns the row count and typed digest that native PostgreSQL tables return for the same pinned SF10 data on the Lakekeeper fixture, with order and ties at a `LIMIT` judged by the [result reference](modules/08c-tpcds-hotspots.md#returned-values-and-performance-qualification). On PostgreSQL 17 and 18 the stock fixtures pass with each omitted feature documented. One AWS S3 and Glue Iceberg REST receipt under the [cloud profile rules](modules/09-cloud-profiles.md), taken by a CI job that reaches AWS through OIDC federation ([RULES §6](RULES.md#6-secrets--data)) in an account the owner supplies. An artifact with checksums and build provenance, a container image, and a quickstart that a clean machine completes on each of the three majors. |
+| **R2 Operable append lakehouse** | Managed append tables on stock PostgreSQL 19 with a bounded publication delay and housekeeping. | R1 catalog authentication and packaging. From M2 the append items, from M3 the isolation contract for append, and from M4 binpack, snapshot expiry, orphan-file removal and table health. | PyIceberg reads a table this code wrote, in CI. In a load drill (inserts into one managed table at a declared rate for ten minutes, sampling the age of the oldest unpublished commit each second) that age stays within the per-table delay plus one worker sleep. The delay is the `publish_max_delay` that [spec 17 §4](17-anvai-lake-product.md#4-publication-by-size-or-age) proposes and R2 implements, and the sleep is `lakehouse.publish_max_lag`. Snapshot expiry and orphan-file removal each have a dry run and a verified execution. A 24-hour mixed append, publish and maintenance run ends with no invariant violation. |
+| **R3 Heap mirroring** | An existing heap table mirrored into an Iceberg table. | R2 publisher, receipts and retention. | Set when its design lands in [module 07](modules/07-heap-cdc.md), which today is a candidate brief. Design starts now and code waits for the R2 gate. |
+| **R4 Mutations** | `UPDATE`, `DELETE` and `MERGE` through deletion vectors, and schema evolution on managed tables. | R2 maintenance, and slices V3 and V4 of [the v3 plan](14-v3-conformance.md). | Set when its design lands. Design starts now and code waits for the R2 gate. |
+| **R5 Breadth on demand** | GCS, ADLS Gen2 and further catalogs. | The provider-neutral storage options that R1 adds with its S3 file IO row below. | No gate. A profile is admitted on a user's request and qualified under the [cloud profile rules](modules/09-cloud-profiles.md). |
+
+```mermaid
+flowchart LR
+    M0[M0 build and CI] --> R1[R1 stock reader release]
+    M1[M1 external reads] --> R1
+    M3a[M3 time travel by snapshot] --> R1
+    M4a[M4 Glue catalog] --> R1
+    R1 --> R2[R2 operable append]
+    M2[M2 append items] --> R2
+    M3b[M3 isolation contract for append] --> R2
+    M4b[M4 binpack, expiry, orphan removal, table health] --> R2
+    R2 --> R3[R3 heap mirroring]
+    R2 --> R4[R4 mutations]
+    R1 --> R5[R5 breadth on demand]
+```
+
+### Where each milestone item goes
+
+| Milestone item | Train |
+|---|---|
+| M0 · Fresh-install and upgrade receipts | R1 |
+| M0 · Signed release artifact provenance | R1 |
+| M1 · REST catalog client, OAuth2, SigV4 | R1. OAuth2 reaches SQL options and SigV4 signs REST requests for the Glue profile. |
+| M1 · Metadata model, v2 and v3 | R1 |
+| M1 · S3 file IO, range GETs, footer parsing | R1. Session tokens, vended credentials, AWS addressing and provider-neutral storage options are added here. |
+| M1 · `lakehouse_fdw` | R1, with builds for PostgreSQL 17 and 18 and the features each omits. |
+| M1 · Type matrix, read side | R1 |
+| M1 · Gate | Its TPC-DS part is the R1 gate above, and the conformance read half and the Trino-written table are R1. The hosted isolation and external TLS run belongs to the operator ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)) and R1 does not wait for it. |
+| M2 · `lakehouse` TableAM | R2, on stock PostgreSQL through explicit attachment. |
+| M2 · Write path | R2 |
+| M2 · `INSERT`, `TRUNCATE` | R2 |
+| M2 · `UPDATE`, `DELETE`, `MERGE` | R4. The qualified direct-COW profile stays as it is. |
+| M2 · Type matrix, `NOT NULL`, defaults | R2 |
+| M2 · Schema evolution | R4 |
+| M2 · Gate | R2 for the PyIceberg evidence, the append round trip and the crash-point suite over append and publication. R4 for the update half. |
+| M3 · Isolation contract for append | R2 |
+| M3 · `lakehouse.mvcc` models, RR and `SERIALIZABLE` conflict semantics for mutations | R4 |
+| M3 · Mixed heap and Iceberg transactions | After R2 |
+| M3 · Two-phase commit for non-REST catalogs | Frozen |
+| M3 · ADLS Gen2 and GCS | R5 |
+| M3 · Time travel by snapshot | R1 on stock through the table option. Native syntax stays a fork capability. |
+| M3 · Time travel by timestamp and by tag | A fork capability today. On stock, after R2. |
+| M3 · Branches, tags, rollback | Frozen |
+| M3 · Logical-replication decision (clear error) | R3 |
+| M3 · Gate | Isolation tests for commit races: R2 for append, R4 for mutations. The nightly run on real S3: R1, through the CI job of the R1 gate. The four-store CI matrix and the nightly runs on ADLS and GCS: R5, one store at a time. |
+| M4 · Binpack, snapshot expiry, orphan-file removal | R2, as explicit owner actions. |
+| M4 · `ANALYZE` and planner statistics | R1, landed |
+| M4 · Sort compaction, autovacuum integration | After R2 |
+| M4 · `lakehouse.optimize` orchestrator | Frozen |
+| M4 · `lakehouse.table_health` and publication status | R2 |
+| M4 · The other `pg_lakehouse` views | After R2 |
+| M4 · Glue catalog | R1, through the Glue Iceberg REST endpoint. |
+| M4 · Nessie, Polaris, Unity, S3 Tables | R5 |
+| M4 · Performance gates | The scan-throughput ratio to DuckDB is replaced by the bounded gate below, whose correctness part is the R1 gate. The other five metrics of [spec 10 §5](10-testing.md#5-performance-gates-block-release) stay gates of this milestone and are measured after R2. |
+| M4 · oss-fuzz metadata targets | After R2 |
+| M4 · Gate | After R2. The R2 gate's 24-hour run comes first, and the seven-day soak and the `small_files_pct` bound stay this milestone's gate. Its `optimize` proof waits on the frozen orchestrator. |
+| M5 · Deletion vectors as a write mode | R4 |
+| M5 · Deletion-vector reads | R1, landed. Bloom-filtered reads come after R2. |
+| M5 · `count` from metadata | R1, landed. |
+| M5 · Metadata cache tuning | After R2. Pull requests open on 2026-12-22 land under their own gates. |
+| M5 · `min` and `max` from statistics | After R2 |
+| M5 · Variant, `map` and `struct` types | Frozen |
+| M5 · Logical decoding from the commit journal | Frozen |
+| M5 · `lakehouse.migrate_table` | R3 |
+| M5 · Upstream extraction of the core patches | Continuous. It gates no train. |
+
+"After R2" means the item is in scope and starts, without a further
+decision, once the R2 gate passes. "Frozen" means the item is not scheduled:
+it restarts only when the owner names it.
+
+Batch `count` and integer `sum` in the PostgreSQL adapter are new work that
+no milestone row holds. They are scheduled beside R2 and gate no train
+([the bounded performance gate](#the-bounded-performance-gate)).
+
+### Frozen tracks
+
+No new work starts on the items marked
+Frozen above, or on these tracks:
+
+- the Reader distribution ([06e](modules/06e-lake-io-transition.md)), with the
+  embedded reader hosts for Python and ProximaDB
+  ([02d](modules/02d-embedded-published-reader.md)) and portable planning
+  ([06f](modules/06f-portable-planning.md));
+- new file encodings ([02f](modules/02f-file-reader-dispatch.md));
+- elastic warehouse execution ([06j](modules/06j-elastic-warehouse-execution.md));
+- Arrow DataFrames ([06g](modules/06g-arrow-transforms.md),
+  [06h](modules/06h-lake-io-frame.md));
+- the telemetry-backed plan selector of
+  [spec 19](19-query-shape-taxonomy-and-cost-model.md);
+- the [BI marketplace](modules/09a-bi-marketplace.md).
+
+Pull requests open on these tracks on 2026-12-22 land under their own gates,
+and measurements already owed are taken. So do the remaining pull
+requests of the first wave of the Reader crate plan the owner approved that
+day, whether they were open yet or not. What remains of that wave is a closed list: the
+ScanUnit v1 record and its checks (#578), memory admission (the
+[admission port](modules/06h-lake-io-frame.md#admission-port), without a
+Reader that uses it), a tidying of the Parquet, publication and managed
+visibility modules that changes no behaviour, test evidence for finite work,
+and a closing documentation change that records where the plan restarts.
+Everything else of the plan in
+[06h](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
+is frozen, and in particular the lease and credit ports among its
+[internal ports](modules/06h-lake-io-frame.md#internal-ports) (`RangeLease`,
+`CreditOwner`), and steps 3 and 4 of its
+[order of work](modules/06h-lake-io-frame.md#order-of-work): a Reader that
+executes ScanUnits, hosts that use the admission port, and the move of the
+files to `anvai-io-reader`. This holds for
+[06e](modules/06e-lake-io-transition.md) too, whose step B Groups 3 to 5 of
+06h refine.
+A frozen track restarts only when
+the owner names it; the R2 gate passing is the occasion to ask.
+
+[Scan helpers](modules/06m-scan-helpers.md) are not frozen: what has landed
+stays, the comparison the roadmap above already asks for is taken, and
+further helper work comes after R2.
+
+The paragraphs above this section that direct those tracks, and the sentence
+above that "work can proceed concurrently once its prerequisites hold",
+describe what each track does when it runs. From 2026-12-22 the trains and
+this list decide whether it runs. A track that this document directs, that
+neither a train nor this list names and that this section places nowhere
+else starts only when the owner names it.
+
+### The bounded performance gate
+
+A performance claim rests on results that equal native PostgreSQL tables over
+the same pinned data ([result reference](modules/08c-tpcds-hotspots.md#returned-values-and-performance-qualification)).
+DuckDB timings are a comparison and not a gate. The R1 gate asks for
+correctness on all 99 queries. Beyond it there is a target that gates no
+train: for each query that scans and aggregates one table, the ratio of this
+extension's warm elapsed time to DuckDB's on the same pinned data and
+hardware. The way to reach it is to aggregate decoded batches in the
+PostgreSQL adapter, starting with `count` and checked integer `sum` as
+[spec 16](16-release-reassessment-and-scale.md#execution-design-for-the-next-milestone)
+proposes, and not to add a rewrite per query. No number is set yet: the
+target ratio is set from the first pinned measurement after batch
+aggregation lands, and its design gets a module brief before any code.
 
 ## Milestone status
 
@@ -304,3 +463,14 @@ milestone status tables replace them with the state each record supports.
 milestone bullets, the audit's matrix and the progress tracker's pointers.
 The table under each milestone is now the one status surface. The notes inside
 the bullets stay as the record of what each bullet first said.
+
+2026-12-22 · The milestones were also the order of work: cloud stores sat in
+M3 and further catalogs in M4, behind managed writes, and a container image
+and a quickstart were in no milestone. A review of fit for a single developer found that only M0 had
+passed its gate while the items a first user needs depend only on M1. The
+[release trains](#release-trains) now set the order. The milestones keep
+their scope, gates and status tables. One performance gate of
+[spec 10 §5](10-testing.md#5-performance-gates-block-release) was a
+scan-throughput ratio to DuckDB; the bounded gate replaces it with results
+equal to native PostgreSQL tables and treats DuckDB timings as a comparison.
+The other five metrics of that section are unchanged.

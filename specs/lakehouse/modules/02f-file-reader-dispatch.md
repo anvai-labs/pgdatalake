@@ -1,5 +1,7 @@
 # Physical file readers and their planning contract
 
+*(2026-12-22: no new work starts on new file encodings under this module until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
 Anvai Lake admits published work at three boundaries. The host authorizes the statement and selects its visibility cut. The Iceberg planner binds the snapshot, field IDs, applicable deletes and surviving file inventory. The physical reader consumes an already authorized file handle. A future table protocol can supply a different inventory. A future row codec can consume entries in an Iceberg inventory. Each has its own qualification gate. [Architecture](../01-architecture.md) · [Admitted published work](02d-embedded-published-reader.md)
 
 **2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**

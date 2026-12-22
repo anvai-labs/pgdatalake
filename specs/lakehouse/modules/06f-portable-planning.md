@@ -1,5 +1,7 @@
 # Portable planning and embedded comparison
 
+*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
 **2026-12-16 · Decision under [06e stage B](06e-lake-io-transition.md).**
 Extract file grouping inside the existing workspace first. Keep the
 [02d public interface](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
