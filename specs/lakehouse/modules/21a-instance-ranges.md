@@ -1547,7 +1547,7 @@ reading the projection, obtaining a request semaphore or starting a pool.
 This takes precedence over malformed JSON and a conflicting request limit.
 Do not contact the memory owner or open storage for that refusal.
 
-With the budget off, malformed JSON still reports
+For an eligible plan with the budget off, malformed JSON still reports
 `invalid scan helper projection`. A valid projection can still encounter
 an incompatible request limit. The
 [admission test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
@@ -1802,6 +1802,30 @@ adds C descriptors. Its reserved caller share remains separate.
   credit refusal. Decoder scratch, projection storage, allocator
   overhead and error strings are outside this calculation. Real budgeted helper plans and both
   SQL entry points remain closed to helpers.
+
+### Check read eligibility before helper setup (S4t)
+
+The [prepared read](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
+decides whether it can supply the current direct managed helper cut.
+Use that decision both before the [host interface](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
+decodes projection names and when Rust builds the helper snapshot.
+Check the session, byte limit and cancellation first as in S4l. An
+ineligible read returns `scan helper admission refused` before projection
+decoding, request admission or pool startup. The [tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs)
+cover worker import and recorded data with invalid input and a
+conflicting request limit.
+
+Keep the bound root and its original per-object or scan authority.
+A helper with a scan handle shares its template. Every open still
+checks the root and attaches the pool's own cancellation token. Ending
+the source session or cancelling another pool cannot revoke that handle.
+A statement handle belongs to an unbound scan. Reject an inconsistent
+combination with a bound root before it can fall back to a new open.
+
+This check grants no new eligibility. Ordinary managed SQL, worker
+imports, recorded reads and the FDW remain ineligible. Static grants,
+instance cache clients and existing root cancellation tokens still
+prevent helper setup. The regular build continues to refuse all plans.
 
 ### Decision evidence
 
