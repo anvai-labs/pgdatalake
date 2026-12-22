@@ -49,7 +49,7 @@ across process restart. HA and compatible managed reads retain distinct gates.
 
 ## Native worker integration
 
-At public #70 the [Rust driver](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/publication_worker.rs) implements `drive_publication` over `PublicationLedger` and `PublicationCatalog`. The [joined test adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/examples/bound_publication_fixture.rs) shells out to psql and supplies fixture credentials. The [native publisher](../../../src/backend/access/lakehouse/publisher.c) excludes bound segments from its legacy path. Native dispatch and a runtime credential resolver are proposed work.
+At public #70 the [Rust driver](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/publication_worker.rs) implements `drive_publication` over `PublicationLedger` and `PublicationCatalog`. The [joined test adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/examples/bound_publication_fixture.rs) shells out to psql and supplies fixture credentials. The [native publisher](../../../src/backend/access/lakehouse/publisher.c) excludes bound segments from its legacy path. Native dispatch and a runtime credential resolver were proposed work at #70. *(Corrected 2026-12-22: both have landed. [Native one-shot dispatch](#native-one-shot-dispatch) runs an acquired operation in a one-shot worker, and the `lakehouse_publication_credentials` mapping described below it resolves the credential. The production scheduler stays gated.)*
 
 | Parallel owner | Input and result | First failing test |
 |---|---|---|
