@@ -482,9 +482,10 @@ way, so that it never passes text GitHub shows differently:
   other than tabs from definitions. A lone caret is an ordinary label.
   Spaces and tabs alone start no definition. A table header takes
   precedence over a definition. Backticks in a table pair within a cell.
-  A row cannot define a reference across cells. If an escaped pipe makes
-  a possible definition look like a table header, leave a blank line
-  after the definition or reword the header.
+  A row cannot define a reference across cells. A possible definition
+  before a delimiter row is refused if an escaped pipe, unusual whitespace,
+  a list marker or mismatched rows make the boundary ambiguous. Leave a
+  blank line after the definition or reword the header.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash

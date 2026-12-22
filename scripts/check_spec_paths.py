@@ -540,6 +540,29 @@ def table_ends(blocks, index, state, paragraph):
     return indentation(blocks[index].text) >= item
 
 
+def reference_header(blocks, position, state, after_code):
+    """May this definition-shaped line safely be left for the table reader?"""
+    line = blocks[position]
+    if "|" not in line.text or position + 1 == len(blocks):
+        return False
+    following = blocks[position + 1].text
+    delimiter = following[len(markdown_blocks.quote_prefix(following)):].lstrip(" \t")
+    if not markdown_blocks.delimiter_row(delimiter):
+        return False
+    # Check ambiguity before comparing counts. An escaped pipe can create
+    # either an apparent match or an apparent mismatch between the rows.
+    if "\\|" in line.text:
+        raise CannotRun(cannot_read("an escaped pipe makes the table header ambiguous; "
+                                    "leave a blank line after the definition or reword the header")
+                        .format(number=line.number))
+    if (markdown_blocks.list_item(delimiter) or re.search(r"[^\S \t]", line.text)
+            or not table_ends(blocks, position + 1, place(line.text, state, after_code), [line])):
+        raise CannotRun(cannot_read("possible reference and table header disagree; "
+                                    "leave a blank line after the definition or reword the header")
+                        .format(number=line.number))
+    return True
+
+
 def leaves_table(text, item=None, quoted=0):
     """Whether a line ends the table before it: it lies outside the list item the table is
     in, does not carry the table's own block-quote markers, is code, or begins another
@@ -758,17 +781,9 @@ def paragraphs(blocks, extra):
                 "a footnote definition, with which GitHub ends a paragraph wherever the line "
                 "stands; this check cannot read the note; write it in the text")
                 .format(number=line.number))
-        # Leave a possible table header in the paragraph. The delimiter row
-        # will split it into cells on the next iteration. Consuming the header
-        # now would let backticks pair across cells and hide live links.
-        header = (label and "|" in text and position + 1 < len(blocks)
-                  and table_ends(blocks, position + 1, place(text, state or fresh, after_code), [line]))
-        if header and "\\|" in text:
-            # Escapes can change both the cell count and whether the final
-            # pipe closes a cell. Do not discard a target on that evidence.
-            raise CannotRun(cannot_read("an escaped pipe makes the table header ambiguous; "
-                                        "leave a blank line after the definition or reword the header")
-                            .format(number=line.number))
+        # Leave headers in the paragraph. The delimiter row splits them
+        # into cells before any backticks are paired.
+        header = label and reference_header(blocks, position, state or fresh, after_code)
         if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.

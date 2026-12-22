@@ -421,6 +421,66 @@
       ],
       "known": [],
       "desired": "line 2: possible indented code immediately after a reference definition; leave a blank line before code or unindent prose"
+    },
+    "delimiter_bullet": {
+      "reason": "A bullet can be mistaken for a table delimiter",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[x|y]: gone.md\n- | -\n\n[y][x|y]",
+          "control": "[x|y]: #ok\n\n- | -\n\n[y][x|y]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header"
+    },
+    "delimiter_bullet_slash": {
+      "reason": "A bullet can be mistaken for a table delimiter",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[x|y]: gone.md\\\n- | -\n\n[y][x|y]",
+          "control": "[x|y]: #ok\\\n\n- | -\n\n[y][x|y]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header"
+    },
+    "pipe_space": {
+      "reason": "A nonbreaking space can change the final cell count",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: gone.md#x|\u00a0\n|---|\n\n[y][r]",
+          "control": "[r]: #x|\u00a0\n\n|---|\n\n[y][r]"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: possible reference and table header disagree; leave a blank line after the definition or reword the header"
+    },
+    "escaped_trailing": {
+      "reason": "An escaped pipe can hide a table cell containing a live link",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #x|y\\|\n---|---\n`x|[y](gone.md)`",
+          "control": "[r]: #x|y\n---|---\n`x|[y](#ok)`"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: an escaped pipe makes the table header ambiguous; leave a blank line after the definition or reword the header"
+    },
+    "escaped_internal": {
+      "reason": "An escaped pipe can hide a table cell containing a live link",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #x\\\\|y|z\n---|---\n`x|[y](gone.md)`",
+          "control": "[r]: #x|y\n---|---\n`x|[y](#ok)`"
+        }
+      ],
+      "known": [],
+      "desired": "line 1: an escaped pipe makes the table header ambiguous; leave a blank line after the definition or reword the header"
     }
   }
 }
