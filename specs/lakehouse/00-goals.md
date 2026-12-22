@@ -101,9 +101,11 @@ landed.
   PostgreSQL first, and committed rows are published to the Iceberg table as
   batched snapshots, each published once.
 - **PostgreSQL governance over lake data.** Grants, views and dumps apply to
-  both table faces under one planner. Row-level security applies to managed
-  tables, which are ordinary relations; PostgreSQL accepts no policy on a
-  foreign table, so on external tables the non-goal above stands.
+  both table faces under one planner. Row-level security filters a managed
+  table that has no capture binding; a scan of a capture-bound managed table
+  under an enabled policy is refused today, not filtered, and no train holds
+  the work to lift that. PostgreSQL accepts no policy on a foreign table, so
+  on external tables the non-goal above stands.
 
 It is not positioned as a replacement for an analytics engine.
 
@@ -149,8 +151,8 @@ On 2026-12-22 four positions were revised after a review of what one
 developer can ship and what a first user needs. The non-goal "No PG16/17
 backports" covered every build; it now covers the fork only, and the stock
 package targets released PostgreSQL 17, 18 and 19. Goal 5 called all four
-storage targets first-class with the same feature set everywhere; S3 and
-S3-compatible storage are qualified, AWS with Glue is the first cloud
+storage targets first-class with the same feature set everywhere; the
+Lakekeeper and SeaweedFS fixture is the qualified store, AWS with Glue is the first cloud
 profile, and the others follow on request. The fork was the product and the
 stock package a pilot; the stock package is now the primary product. The
 performance bar compared with DuckDB; it is now equality with native

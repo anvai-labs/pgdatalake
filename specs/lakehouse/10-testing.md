@@ -446,9 +446,11 @@ stays `#[ignore]`d for explicit re-runs.
 
 2026-12-22 · §5 gated scan throughput at 60% or more of a DuckDB-on-S3
 single-node baseline. A review of what one developer can ship found the
-PostgreSQL executor cannot be held to a columnar engine's scan rate, and that
-the archived SF10 disagreements with DuckDB came from its typing and integer
-division. The row now reports the comparison, and the gate is equality with
+PostgreSQL executor cannot be held to a columnar engine's scan rate. Local
+replays on regenerated data traced the SF10 disagreements they reproduced to
+DuckDB's result types and integer division; the pinned rerun that would
+attribute the archived differences is still owed
+([hotspots](modules/08c-tpcds-hotspots.md)). The row now reports the comparison, and the gate is equality with
 native PostgreSQL results ([roadmap](12-roadmap.md#the-bounded-performance-gate)).
 
 2026-12-21 · §1a formerly let changes confined to Lakehouse C callers

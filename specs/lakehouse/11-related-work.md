@@ -54,7 +54,7 @@ Allowed by both; fork chosen because:
 
 2026-12-22 · This document said performance was gated against a DuckDB
 baseline, and gave the reasons the fork, not an extension, was the product.
-A review of fit for a single developer found that no hosted PostgreSQL runs
-a fork and that the managed identity path already works without the core
+A review of fit for a single developer found that a hosted PostgreSQL service will not run
+this fork and installs only the extensions it allows, and that the managed identity path already works without the core
 patches. The stock extension is the primary product, and DuckDB timings are
 a comparison ([roadmap](12-roadmap.md#release-trains)).

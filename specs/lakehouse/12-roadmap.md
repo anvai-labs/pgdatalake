@@ -152,7 +152,7 @@ has landed.
 | **R2 Operable append lakehouse** | Managed append tables on stock PostgreSQL 19 with a bounded publication delay and housekeeping. | R1 catalog authentication and packaging. From M2 the append items, from M3 the isolation contract for append, and from M4 binpack, snapshot expiry, orphan-file removal and table health. | PyIceberg reads a table this code wrote, in CI. In a load drill (inserts into one managed table at a declared rate for ten minutes, sampling the age of the oldest unpublished commit each second) that age stays within the per-table delay plus one worker sleep. The delay is the `publish_max_delay` that [spec 17 §4](17-anvai-lake-product.md#4-publication-by-size-or-age) proposes and R2 implements, and the sleep is `lakehouse.publish_max_lag`. Snapshot expiry and orphan-file removal each have a dry run and a verified execution. A 24-hour mixed append, publish and maintenance run ends with no invariant violation. |
 | **R3 Heap mirroring** | An existing heap table mirrored into an Iceberg table. | R2 publisher, receipts and retention. | Set when its design lands in [module 07](modules/07-heap-cdc.md), which today is a candidate brief. Design starts now and code waits for the R2 gate. |
 | **R4 Mutations** | `UPDATE`, `DELETE` and `MERGE` through deletion vectors, and schema evolution on managed tables. | R2 maintenance, and slices V3 and V4 of [the v3 plan](14-v3-conformance.md). | Set when its design lands. Design starts now and code waits for the R2 gate. |
-| **R5 Breadth on demand** | GCS, ADLS Gen2 and further catalogs. | The provider-neutral storage options that R1 introduces. | No gate. A profile is admitted on a user's request and qualified under the [cloud profile rules](modules/09-cloud-profiles.md). |
+| **R5 Breadth on demand** | GCS, ADLS Gen2 and further catalogs. | The provider-neutral storage options that R1 adds with its S3 file IO row below. | No gate. A profile is admitted on a user's request and qualified under the [cloud profile rules](modules/09-cloud-profiles.md). |
 
 ```mermaid
 flowchart LR
@@ -177,7 +177,7 @@ flowchart LR
 | M0 · Signed release artifact provenance | R1 |
 | M1 · REST catalog client, OAuth2, SigV4 | R1. OAuth2 reaches SQL options and SigV4 signs REST requests for the Glue profile. |
 | M1 · Metadata model, v2 and v3 | R1 |
-| M1 · S3 file IO, range GETs, footer parsing | R1. Session tokens, vended credentials and AWS addressing are added here. |
+| M1 · S3 file IO, range GETs, footer parsing | R1. Session tokens, vended credentials, AWS addressing and provider-neutral storage options are added here. |
 | M1 · `lakehouse_fdw` | R1, with builds for PostgreSQL 17 and 18 and the features each omits. |
 | M1 · Type matrix, read side | R1 |
 | M1 · Gate | Its TPC-DS part is the R1 gate above, and the conformance read half and the Trino-written table are R1. The hosted isolation and external TLS run belongs to the operator ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)) and R1 does not wait for it. |
@@ -253,9 +253,10 @@ stays, the comparison the roadmap above already asks for is taken, and
 further helper work comes after R2.
 
 The paragraphs above this section that direct those tracks, and the sentence
-below that "work can proceed concurrently once its prerequisites hold",
+above that "work can proceed concurrently once its prerequisites hold",
 describe what each track does when it runs. From 2026-12-22 the trains and
-this list decide whether it runs.
+this list decide whether it runs. A track that this document directs and that
+neither a train nor this list names starts only when the owner names it.
 
 ### The bounded performance gate
 
