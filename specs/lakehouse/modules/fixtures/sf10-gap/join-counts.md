@@ -83,8 +83,8 @@ bigint for the fields in `inputs`. Check metadata before and after.
 ANALYZE with target 100 and a 64 MB Lakehouse budget. For each tested
 sales table open a transaction and use the archived session settings.
 With sizing on, refresh the sale date key and then the calendar key
-and year together, each with a 5,120 file limit. Use the order in
-`plans`. For each query set pruning and sizing as recorded, and run
+and year together. Allow 5,120 MiB of data files per refresh. Follow
+the order in `plans`. Set pruning and sizing as recorded and run
 EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, FORMAT JSON). Roll back
 after each channel. Each record keeps selected fields from the plan.
 
