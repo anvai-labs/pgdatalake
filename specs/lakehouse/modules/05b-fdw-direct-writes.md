@@ -16,7 +16,7 @@ callbacks of `lakehouse_fdw` (`fdw_modify.c`, listed in the stock
 package's `SHARED_SOURCES` so both builds carry it), the `writable` table
 option and their fixtures. Do not modify the managed TableAM write path, the
 publisher or the Rust writer: this band reuses `pg_datalake_write_new`,
-`pg_datalake_write_push`, `pg_datalake_write_flush`, `pg_datalake_write_commit`,
+`pg_datalake_write_push`, `pg_datalake_write_commit`,
 `pg_datalake_write_commit_result_free` and `pg_datalake_write_free` unchanged.
 [Spec 17](../17-anvai-lake-product.md#3-visibility-contract-and-customer-workflow)
 keeps the product decision — direct writes, no publication coalescing; its

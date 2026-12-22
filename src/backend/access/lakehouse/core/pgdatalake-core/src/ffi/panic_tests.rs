@@ -46,12 +46,6 @@ fn pruning_keeps_every_task_after_a_panic() {
     let field = CString::new("id").unwrap();
     // SAFETY: NULL sessions and a terminated name.
     unsafe {
-        refuses("scan tile end", &7, || {
-            pg_datalake_scan_tile_end(null_mut(), 7)
-        });
-        refuses("join build complete", &false, || {
-            pg_datalake_join_build_complete(null_mut(), field.as_ptr())
-        });
         refuses("join next task", &3, || {
             pg_datalake_join_next_task_before(null(), 3, 9)
         });
@@ -217,9 +211,6 @@ fn cache_settings_contain_a_panic() {
     });
     refuses("metadata store size", &(), || {
         pg_datalake_core_reuse_max_bytes_set(1 << 20);
-    });
-    refuses("validation age enable", &(), || {
-        pg_datalake_validation_age_enable(false);
     });
     refuses("validation shadow configure", &(), || {
         pg_datalake_validation_shadow_configure(false, 0);

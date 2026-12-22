@@ -1280,7 +1280,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 }
 
 /*
- * projection for pg_datalake_rows_open_path: counted JSON array of the
+ * projection for lakehouse_open_rewrite_file: counted JSON array of the
  * relation's visible attribute names (same shape as the scan projection).
  */
 static char *

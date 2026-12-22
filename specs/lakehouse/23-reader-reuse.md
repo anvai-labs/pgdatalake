@@ -733,7 +733,7 @@ deletion-vector and Parquet delete rows are Rust-only.
 | Deletion-vector (Puffin) file, format 3 | HEAD, trailer, magic, footer, blob ranges | the same without the HEAD; the trailer's response must name the manifest's size |
 | Parquet position-delete file | one whole-object GET | unchanged: no HEAD to skip |
 | Parquet equality-delete file | one whole-object GET | unchanged: no HEAD to skip |
-| COW rewrite (`pg_datalake_rows_open_path`), the write path's deletion-vector read | HEAD | unchanged: no manifest entry to trust |
+| COW rewrite (`pg_datalake_rows_open_path_interruptible`), the write path's deletion-vector read | HEAD | unchanged: no manifest entry to trust |
 
 **What is unchanged.** With the setting off, every request sequence is
 exactly what it was, pinned by the same tests. The setting is a per-scan

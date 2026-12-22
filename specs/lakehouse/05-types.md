@@ -279,8 +279,7 @@ naming the column and the problem. Cell-level rules:
   shared small-offset downcast silently NULLed them; both decode now.
 - An interior NUL byte in a text value is an ERROR (it used to become an
   EMPTY string).
-- Write-side exported functions (`write_push`, `write_flush`,
-  `write_commit`) carry the same catch_unwind boundary as scan-open.
+- Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.
   *(2026-12-22: so do opening a write session, creating the remote table,
   discarding staged rows, and the four publication checks that load the
   table from the catalog. A panic below them is reported as the export's
@@ -291,9 +290,10 @@ naming the column and the problem. Cell-level rules:
   the value its caller already treats as safe: a pruning check keeps the
   file, an identity check refuses the row. Exports that only read a field
   or store a setting have no boundary. Neither has one whose silent
-  failure would be worse: attaching a catalog identity, the join build
-  keys, and the foreign segments of a publication. Those run only code
-  that cannot panic.)*
+  failure would be worse: attaching a catalog identity and the foreign
+  segments of a publication. Those run only code that cannot panic. The
+  exports `write_flush` and the join build keys, once named here, are
+  deleted.)*
 - A panic also poisons every lock its holder had. A lock that outlives the
   statement is taken anyway: no panic is known that leaves its value half
   changed. The block cache does not rely on that. Its next user forgets the

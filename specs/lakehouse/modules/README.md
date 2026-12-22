@@ -119,7 +119,7 @@ For every milestone run the prior smoke plus the new failure case. Record the ex
 | File or surface | Integration order |
 |---|---|
 | `session.rs` | Catalog/storage owns resolution and CAS entry points. Reader and writer develop private task/encoding logic in their own files and wire into session entry points after the provider tests land. |
-| `ffi.rs`, generated header, `cbindgen.toml` | Reader and writer develop private Rust signatures independently. Integrate public handle/status definitions, export list and C callers in one coherent slice per ABI change. |
+| `ffi.rs`, generated header, `cbindgen.toml` | Reader and writer develop private Rust signatures independently. Integrate handle/status definitions, exports and their C callers in one coherent slice per ABI change; CI requires a caller for each export ([01](../01-architecture.md), decision D2). |
 | `tableam.c`, `lakehouse_tableam.h` | Visibility owns snapshot/capture and COUNT. Mutation work first adds the fail-closed guard or a scoped direct-write helper with a tested seam. Schedule any shared callback rewiring in a single integration change. |
 | Extension SQL, Meson, workflow files | Ledger and SQL owners supply one upgrade/install sequence. Qualification owns the shared CI entry point. Module PRs can test privately without bumping a version in parallel. |
 

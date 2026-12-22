@@ -7,9 +7,9 @@ use crate::storage::S3Options;
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-/// `pg_datalake_scan_column_stats_v2` and `pg_datalake_scan_rows` report the
-/// composed manifest metrics of the pinned snapshot's data files, and
-/// nothing else: no origin is contacted and a refusal writes nothing.
+/// `pg_datalake_scan_column_stats_v2` reports the composed manifest metrics
+/// of the pinned snapshot's data files, and nothing else: no origin is
+/// contacted and a refusal writes nothing.
 #[test]
 fn column_stats_v2_reports_composed_manifest_metrics() {
     with_retained_locator_plan(|read| {
@@ -80,7 +80,6 @@ fn column_stats_v2_reports_composed_manifest_metrics() {
         );
         assert_eq!(out.lower, PgDatalakeStatVal::from(Some(StatVal::Int(20))));
         assert_eq!(out.upper, PgDatalakeStatVal::from(Some(StatVal::Int(99))));
-        assert_eq!(unsafe { pg_datalake_scan_rows(owner) }, 5);
 
         // A NULL session, an out-of-range index or a NULL output pointer is a
         // refusal, and a refusal leaves the caller's buffer untouched.
@@ -99,7 +98,6 @@ fn column_stats_v2_reports_composed_manifest_metrics() {
             assert_eq!(out.record_count, 42);
         }
         assert!(!unsafe { pg_datalake_scan_column_stats_v2(owner, index, ptr::null_mut()) });
-        assert_eq!(unsafe { pg_datalake_scan_rows(ptr::null_mut()) }, 0);
     });
 }
 

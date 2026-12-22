@@ -68,13 +68,8 @@ fn discard(ws: *mut WriteSession, from: u32) -> i64 {
 }
 
 fn flush(ws: *mut WriteSession) -> Result<(), String> {
-    let mut reply = Reply::new();
-    // SAFETY: a live handle and a writable buffer.
-    if unsafe { pg_datalake_write_flush(ws, reply.ptr(), reply.0.len()) } {
-        Ok(())
-    } else {
-        Err(reply.text())
-    }
+    // SAFETY: a live handle, which no one else borrows.
+    flush_writer_buffer(unsafe { &mut *ws })
 }
 
 #[test]
@@ -191,6 +186,20 @@ fn a_failed_discard_never_publishes_the_aborted_rows() {
             let text = refused.expect_err("the aborted row could reach the next commit");
             assert!(text.contains("flush or discard failed"), "{text}");
         }
+        let mut reply = Reply::new();
+        // SAFETY: a live handle and a writable buffer.
+        unsafe {
+            assert!(pg_datalake_write_commit(ws, 0, reply.ptr(), reply.0.len()).is_null());
+            assert!(matches!(
+                pg_datalake_write_last_commit_failure(ws),
+                PgDatalakeCommitFailure::Flush
+            ));
+        }
+        let text = reply.text();
+        assert!(
+            text.starts_with("write flush: earlier file flush"),
+            "{text}"
+        );
 
         // A rollback that covers it leaves only the parent's row.
         assert_eq!(discard(ws, 2), 1);

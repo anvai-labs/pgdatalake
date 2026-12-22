@@ -757,8 +757,7 @@ sampling, never a nonexistent Iceberg NDV field.
 
 **Composed manifest bounds (core export).** The reader composes every
 schema field's manifest metrics over the pinned snapshot's planned data
-files (`pgdatalake-core::stat_bounds`) and exports them with no data I/O:
-`pg_datalake_scan_rows` (summed record counts) and
+files (`pgdatalake-core::stat_bounds`) and exports them with no data I/O, in
 `pg_datalake_scan_column_stats_v2` (per field: type code and decimal
 shape, record count, summed null and value counts, the number of files
 reporting counts, null counts and both bounds, and the table-wide lower
