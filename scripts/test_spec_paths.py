@@ -540,6 +540,29 @@ class SpecPathsTest(unittest.TestCase):
                 self.setUp()
                 self.assertEqual(self.other(body).returncode, 0, body)
 
+    def test_long_reference_label_cannot_hide_a_link(self):
+        # cmark-gfm counts UTF-8 bytes. Both renderers expose the link
+        # after 1001 ASCII characters. Keep the shorter boundary usable.
+        for label in ("x" * 1001, "\U0001f600" * 251):
+            with self.subTest(size=len(label)):
+                self.setUp()
+                self.refused("[" + label + "]: #a`\\\n`[y](gone.md)`", 5,
+                             "a reference label exceeds 999 UTF-8 bytes; shorten the label")
+        self.assertEqual(self.other("[" + "x" * 999 + "]: gone.md\\").returncode, 1)
+
+    def test_extra_target_keeps_the_paragraph(self):
+        # The additional citation must leave the original text in place.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import check_spec_paths as reader
+        text = "[r]: missing.md\\\n[y][r] and [z](other.md)"
+        lines = list(reader.prose(text))
+        self.assertEqual([line for _, line, kind, _ in lines if kind == "text"],
+                         text.splitlines())
+        self.assertEqual(list(reader.citations(lines)),
+                         [(1, "link", "missing.md\\"), (2, "link", "other.md")])
+        self.assertEqual(self.other("## Superseded\n\n[r]: missing.md\\\n\n"
+                                    "## Current\n\n[y][r]").returncode, 1)
+
     def test_literal_backslash_at_end_of_reference_destination(self):
         # GitHub GFM renders the bare trailing backslash as %5C (SP23).
         for prefix in ("", "> ", "- "):

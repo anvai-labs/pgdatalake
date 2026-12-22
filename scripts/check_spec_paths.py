@@ -100,7 +100,10 @@ LINK = re.compile(r"\]\([ \t]*" + TARGET + TITLE + r"[ \t]*\)")
 # "^" followed by at least one more character is a footnote.
 # A label of only spaces and tabs is paragraph text, even before a colon.
 LABEL = r"\[(?!\^[^\]])(?![ \t]*\])[^\]]+\]"
-DEFINITION = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET + TITLE + r"[ \t]*$")
+# Only the established destination grammar can end a paragraph. The broader
+# reference spelling can add a citation, never remove a line from that paragraph.
+DEFINITION = re.compile(LABEL + r":[ \t]*" + TARGET + TITLE + r"[ \t]*$")
+REFERENCE = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET + TITLE + r"[ \t]*$")
 # The start of a definition, its label and target: what stands past it when the definition
 # is not complete on the line, as when its title runs on to the next.
 DEFINITION_START = re.compile(LABEL + r":[ \t]*" + REFERENCE_TARGET)
@@ -589,8 +592,11 @@ def still_open(open_items, text):
         if first is not None else held
 
 
-def paragraphs(blocks):
+def paragraphs(blocks, extra):
     """Return the text Lines of each paragraph, in order.
+
+    Record additional reference destinations by line number in extra.
+    They remain part of the ordinary input to inline processing.
 
     A paragraph is a run of text lines with no blank line. It also ends where
     a block begins, as CommonMark has it: a list item that can interrupt a
@@ -646,9 +652,10 @@ def paragraphs(blocks):
             raise CannotRun(cannot_read("the title of a link reference definition on the line after "
                                         "it; write the definition on one line")
                             .format(number=line.number))
-        adjacent = (found and isinstance(found[-1], Definition) and line is not None
-                    and found[-1].number + 1 == line.number)
-        if adjacent and code and not quiet:
+        after_extra = line is not None and line.number - 1 in extra
+        adjacent = after_extra or (found and isinstance(found[-1], Definition) and line is not None
+                                   and found[-1].number + 1 == line.number)
+        if adjacent and not quiet and (code or indented >= 4):
             # cmark-gfm can keep reading the definition's paragraph where
             # markdown-it starts code. Pairing spans across that boundary
             # or skipping the apparent code can both hide a live link.
@@ -720,10 +727,25 @@ def paragraphs(blocks):
             continue
         begins = begins_block(blocks, position, state or fresh, bool(paragraph))
         body = definition_body(text)
-        if DEFINITION_LABEL.match(body) and re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body):
-            # cmark-gfm and markdown-it disagree on whether DEL ends a bare target.
-            raise CannotRun(cannot_read("a control character in a possible reference definition; "
-                                        "remove the control character").format(number=line.number))
+        label = DEFINITION_LABEL.match(body)
+        if label:
+            if len(label[0][1:-1].encode("utf-8")) > 999:
+                raise CannotRun(cannot_read("a reference label exceeds 999 UTF-8 bytes; "
+                                            "shorten the label").format(number=line.number))
+            if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body):
+                # cmark-gfm and markdown-it disagree on whether DEL ends a bare target.
+                raise CannotRun(cannot_read("a control character in a possible reference definition; "
+                                            "remove the control character").format(number=line.number))
+            if adjacent:
+                prefix = LEAD.match(blocks[position - 1].text).group()
+                if prefix and prefix != LEAD.match(text).group():
+                    raise CannotRun(cannot_read(
+                        "ambiguous continuation after a prefixed reference definition; "
+                        "leave a blank line between definitions").format(number=line.number))
+            if after_extra:
+                raise CannotRun(cannot_read("another definition after a literal trailing backslash; "
+                                            "leave a blank line between definitions")
+                                .format(number=line.number))
         if FOOTNOTE.match(body):
             # GitHub ends a paragraph with the line wherever it stands: where a block starts,
             # after a paragraph line, on a lazy line of a list item, under a quote marker. Read
@@ -743,16 +765,10 @@ def paragraphs(blocks):
                 raise CannotRun(cannot_read("names a reference without its target; write a "
                                             "definition on one line").format(number=line.number))
             start = DEFINITION_START.match(body)
-            if start and DEFINITION.match(body):
-                if adjacent:
-                    # A change of markers or indentation may leave this line
-                    # inside the previous list item or quote as paragraph text.
-                    # Its backticks can then pair with those on later lines.
-                    prefix = LEAD.match(blocks[position - 1].text).group()
-                    if prefix and prefix != LEAD.match(text).group():
-                        raise CannotRun(cannot_read(
-                            "ambiguous continuation after a prefixed reference definition; "
-                            "leave a blank line between definitions").format(number=line.number))
+            if DEFINITION.match(body):
+                if start is None:
+                    raise CannotRun(cannot_read("ambiguous reference destination; "
+                                                "percent-encode the backslash").format(number=line.number))
                 if paragraph:
                     found.append(paragraph)
                 found.append(Definition(line.number, body))
@@ -760,7 +776,17 @@ def paragraphs(blocks):
                 defined = not body[start.end():].strip(" \t")  # no title on this line
                 open_items = still_open(open_items, text)
                 continue
-            if start is not None:
+            reference = REFERENCE.match(body)
+            if reference:
+                # This match adds an obligation only. Do not clear paragraph,
+                # consume the line or change how subsequent blocks start.
+                if "`" in body or NOTE.search(body):
+                    raise CannotRun(cannot_read("a backtick or note marker in a reference ending "
+                                                "in a literal backslash; percent-encode the backslash")
+                                    .format(number=line.number))
+                extra[line.number] = target_of(reference)
+                defined = not body[start.end():].strip(" \t")
+            elif start is not None:
                 # A definition whose title opens on the line and does not close there: it runs
                 # on to the next lines, which GitHub shows nowhere, so the line is refused.
                 rest = re.match(r"[ \t]+", body[start.end():])
@@ -803,9 +829,9 @@ def bracket_depth(text):
     return depth
 
 
-def inline(blocks):
+def inline(blocks, extra):
     """Return (spans, opened, starts, cells, definitions, ahead) for the text lines of a Markdown
-    text.
+    text. Pass extra through to collect additional targets without changing the spans.
 
     spans maps a line number to the (start, end) offsets of the line that lie
     inside code spans. A code span opens with a backtick string and closes with
@@ -830,7 +856,7 @@ def inline(blocks):
     refusal of the line's own.
     """
     spans, opened, starts, cells, definitions, ahead = {}, {}, set(), {}, {}, {}
-    for paragraph in paragraphs(blocks):
+    for paragraph in paragraphs(blocks, extra):
         if isinstance(paragraph, Definition):
             starts.add(paragraph.number)
             definitions[paragraph.number] = paragraph.text
@@ -1113,7 +1139,8 @@ def opens_note(line, offset, spans, opened):
 
 def prose(text):
     """Yield (1-based line number, text, kind, code spans) for the text a reader takes
-    as current.
+    as current. An "extra" record carries only the additional reference target.
+    Its source line is still processed as usual.
 
     Left out: a superseded section, from its heading to the next heading of the
     same or a higher level; HTML comment blocks; and a superseded note, from
@@ -1134,7 +1161,8 @@ def prose(text):
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
         raise CannotRun(f"line {refused.number}: {markdown_blocks.refusal(refused)}")
-    spans, opened, starts, cells, definitions, ahead = inline(blocks)
+    extra = {}
+    spans, opened, starts, cells, definitions, ahead = inline(blocks, extra)
     section, note, open_tag = None, False, False
     for position, line in enumerate(blocks):
         # A text line in no paragraph stands alone, as code or a block of its own: it is
@@ -1149,6 +1177,8 @@ def prose(text):
                 section = None
             if section is None and SUPERSEDED_HEADING.match(line.heading):
                 section = line.level
+        if line.number in extra:
+            yield line.number, extra[line.number], "extra", ()
         if section is not None:
             # A superseded section still defines references for the whole document: a
             # definition in it is read, and nothing else of it.
@@ -1217,9 +1247,21 @@ def target_of(match):
     return ESCAPE.sub(r"\1", target)
 
 
+def link_path(target):
+    """The local path of a relative link, if any."""
+    if SCHEME.match(target):
+        return None  # another site
+    return unquote(target.split("#")[0].split("?")[0])  # "#…" alone: this page
+
+
 def citations(lines):
     """Yield (line number, kind, citation) for every rooted path and relative link."""
     for number, line, kind, spans in lines:
+        if kind == "extra":
+            path = link_path(line)
+            if path:
+                yield number, "link", path
+            continue
         for match in TOKEN.finditer(line):
             yield number, "path", match.group(1).rstrip(".").rstrip("/")
         if kind == "fence":
@@ -1227,17 +1269,14 @@ def citations(lines):
         text = blank_spans(line, spans)
         targets = [target_of(match) for match in LINK.finditer(text)]
         defined = DEFINITION.match(text)
-        # Preserve the old column-zero check even when the block pass missed
-        # a boundary. Only extend it to a new literal trailing backslash at
-        # a recognized definition. A table row or blanked code span can
-        # leave that same spelling in ordinary text.
-        if defined and (kind == "definition" or not defined.group(2)
-                        or not escaped(text, defined.end(2))):
+        if defined:
+            # The old bare grammar can consume a tab after a backslash.
+            # For an actual definition prefer the target before a title.
+            if kind == "definition":
+                defined = REFERENCE.match(text) or defined
             targets.append(target_of(defined))
         for target in targets:
-            if SCHEME.match(target):
-                continue  # another site
-            path = unquote(target.split("#")[0].split("?")[0])  # "#…" alone: this page
+            path = link_path(target)
             if path:
                 yield number, "link", path
 

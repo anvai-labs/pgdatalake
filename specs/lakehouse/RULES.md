@@ -471,10 +471,14 @@ way, so that it never passes text GitHub shows differently:
   markers too. A blank line separates a definition from a new paragraph.
   A definition cannot interrupt prose. The check conservatively tests
   ordinary definition targets at column zero even when a block boundary
-  is uncertain. It reads a bare reference destination ending in a literal
-  backslash only in a recognized definition, including before a title.
-  Remove control characters other than tabs from definitions. A lone caret
-  is an ordinary label. Spaces and tabs alone start no definition.
+  is uncertain. At a block start, a final backslash in a bare reference
+  destination is literal, including before a title. The check adds that
+  target without breaking the paragraph. Leave a blank line before
+  another definition. If the line includes a backtick or a superseded
+  note marker, or the destination is ambiguous, encode the backslash
+  as `%5C`. Shorten labels over 999 UTF-8 bytes. Remove control characters
+  other than tabs from definitions. A lone caret is an ordinary label.
+  Spaces and tabs alone start no definition.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash
