@@ -377,12 +377,18 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		fact->relid == dimension->relid || root->query_level != 1 ||
 		q->commandType != CMD_SELECT || q->hasRowSecurity || q->hasSubLinks ||
 		q->cteList || q->rowMarks || root->glob->boundParams ||
-		!bms_equal(join->relids, root->all_baserels) || list_length(q->rtable) > 3)
+		!bms_equal(join->relids, root->all_baserels) ||
+		list_length(q->rtable) > (root->group_rtindex ? 4 : 3))
 		return;
 	foreach_node(RangeTblEntry, rte, q->rtable)
+	{
+		/* Ordinary GROUP BY adds a grouping step, not another join input. */
+		if (rte->rtekind == RTE_GROUP && q->groupClause && !q->groupingSets)
+			continue;
 		if (rte->rtekind != RTE_RELATION &&
 			(rte->rtekind != RTE_JOIN || rte->jointype != JOIN_INNER))
-		return;
+			return;
+	}
 	if (root->simple_rte_array[inner->relid]->relid == fact->relid)
 	{
 		f = inner;
@@ -459,7 +465,7 @@ void
 lakehouse_join_counts_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
-							 "Size eligible integer joins from transaction-local complete frequencies.",
+							 "Size eligible integer joins before grouping using transaction-local complete frequencies.",
 							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);

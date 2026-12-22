@@ -386,6 +386,8 @@ The exact flag from §4.1 still describes only the distinct estimate.
   can still make their own requests.
 - Use a direct two-table inner join with one built-in integer equality,
   no fact restriction and one dimension equality to an integer literal.
+  Ordinary GROUP BY can follow the join. The estimate applies to
+  rows entering grouping. PostgreSQL estimates the number of groups.
   Keep the same superuser and bindings. No savepoints during collection
   or estimation. Changed pins, explicit time travel, hidden permission
   contexts, unsupported clauses and missing evidence keep native sizing.
@@ -412,6 +414,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-21 · The join count experiment declined ordinary grouping
+because it treated PostgreSQL's grouping entry as an extra input.
+The grouping step leaves the two inputs to the join unchanged.
 
 2026-12-21 · §4.3 discarded both join summaries on every pg_class
 invalidation. Unrelated relation updates could end a comparison

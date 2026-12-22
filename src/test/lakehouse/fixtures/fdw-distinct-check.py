@@ -201,6 +201,29 @@ def check_join_counts(sql, calls):
         result = plans(pruning + f"ALTER FOREIGN TABLE {rel} RENAME TO renamed;"
                        f"ALTER FOREIGN TABLE renamed RENAME TO {rel};", [query])
         assert result == [expected], (rel, result, expected)
+    # Reuse the same two summaries across grouped queries. Compare the
+    # input to grouping, not the number of groups produced.
+    grouped = query + " GROUP BY f.sensor"
+    rollup = query + " GROUP BY ROLLUP(f.sensor)"
+
+    def grouped_rows(enabled):
+        statements = [grouped, grouped.replace("block_id=0", "block_id=100"), rollup]
+        text = sql(pruning + f"SET LOCAL lakehouse.join_count_estimates={enabled};" + "".join(
+            "SELECT 'plan-start'; EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + q + ";"
+            for q in statements))
+        rows = []
+        for part in text.split("plan-start\n")[1:]:
+            node = json.loads(part)[0]["Plan"]
+            while "Join Type" not in node:
+                node, = node["Plans"]
+            rows.append((node["Plan Rows"], node["Actual Rows"]))
+        return rows
+
+    ordinary = grouped_rows("off")
+    assert ordinary[0][0] != actual and ordinary[2][0] != actual, ordinary
+    sized_groups = grouped_rows("on")
+    assert sized_groups == [(actual, actual), (1, 0), ordinary[2]], sized_groups
+
     sized = plans(pruning, [query])
     assert sized == [actual], (sized, actual)
     prepared = pruning + f"PREPARE sized AS {query};"

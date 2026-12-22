@@ -1,0 +1,116 @@
+"""Replay the pinned return-item comparisons without executing timed work."""
+
+import hashlib
+import json
+from pathlib import Path
+from statistics import median
+import unittest
+import zipfile
+
+
+GAP = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures/sf10-gap"
+MODES = ["native", "distinct", "counts"]
+
+
+def digest(rows):
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+
+def span(values):
+    return f"{median(values):.0f} ({min(values):.0f}–{max(values):.0f})"
+
+
+class JoinReuse(unittest.TestCase):
+    def check_refresh(self, run, step):
+        if step["mode"] == "native":
+            self.assertEqual(step["refresh"], [])
+            return
+        fact, dim = step["refresh"]
+        for side, table, keys in [(fact, "store_returns", ["sr_returned_date_sk"]),
+                                  (dim, "date_dim", ["d_date_sk", "d_year"])]:
+            self.assertEqual([r["column_name"] for r in side], keys)
+            for r in side:
+                self.assertEqual(r["snapshot_id"], int(run["pins"][table][1]))
+                self.assertEqual(r["live_rows"], run["inputs"][table]["total-records"])
+                self.assertEqual(r["files_read"], run["inputs"][table]["total-data-files"])
+
+    def test_reuse(self):
+        with zipfile.ZipFile(GAP / "join-reuse.zip") as z:
+            screen, distinct, items, groups = [
+                json.loads(z.read(name + ".json"))
+                for name in ("screen", "distinct", "items", "groups")]
+        with zipfile.ZipFile(GAP / "join-holdout.zip") as z:
+            control = json.loads(z.read("plans.json"))
+        for t in ("store_returns", "date_dim"):
+            self.assertEqual(items["pins"][t], control["pins"][t])
+        for run in (screen, distinct, groups):
+            for field in ("pins", "inputs", "source", "settings", "version"):
+                self.assertEqual(run[field], items[field])
+        self.assertEqual(screen["binary"], distinct["binary"])
+        self.assertEqual(screen["binary"], items["binary"])
+        self.assertNotEqual(groups["binary"]["module"], items["binary"]["module"])
+        for run in (screen, distinct):
+            self.assertEqual([r["mode"] for r in run["cases"]], [m for m in MODES for _ in range(10)])
+            for r in run["cases"]:
+                self.check_refresh(run, r)
+                n = r["plan"]
+                while n["Node Type"] != "Hash Join":
+                    n, = n["Plans"]
+                self.assertEqual(n["Plan Rows"] == 555503, run is distinct and r["mode"] == "counts")
+
+        self.assertEqual(items["calendar"], groups["calendar"])
+        self.assertEqual(len(groups["refs"]), 5)
+        self.assertEqual(len(items["refs"]), 5)
+        for i, ref in enumerate(groups["refs"]):
+            self.assertEqual([[k] for k, count in ref["rows"]], items["refs"][i]["rows"])
+            self.assertTrue(all(count > 0 for k, count in ref["rows"]))
+        for name, run in (("Items", items), ("Groups", groups)):
+            self.check_series(name, run)
+
+    def check_series(self, name, run):
+        note = (GAP / "join-reuse.md").read_text()
+        self.assertEqual([row[0] for row in run["calendar"]], list(range(1998, 2003)))
+        self.assertEqual(len(run["queries"]), 5)
+        for i, (year, lo, hi, n, nd, _) in enumerate(run["calendar"]):
+            self.assertEqual((n, nd), (hi - lo + 1, n))
+            ref = run["refs"][i]
+            self.assertEqual(len(ref["rows"]), 100)
+            self.assertIn(f"BETWEEN {lo} AND {hi} ", ref["sql"])
+            self.assertIn(f"WHERE d_year={year} ", run["queries"][i])
+        self.assertEqual([r["mode"] for r in run["cases"]], MODES)
+        for case in run["cases"]:
+            self.check_refresh(run, case)
+            self.assertEqual(len(case["plans"]), 5)
+            sized = case["mode"] == "counts"
+            self.assertEqual(sum(n["Temp Written Blocks"] for n in case["plans"]), 0 if sized else 3744)
+            for plan, row in zip(case["plans"], run["calendar"]):
+                upper, = plan["Plans"]
+                lower, = upper["Plans"]
+                join, = lower["Plans"]
+                self.assertEqual((join["Node Type"], join["Actual Loops"], join["Actual Rows"]),
+                                 ("Hash Join", 1, row[-1]))
+                self.assertEqual(join["Plan Rows"] == row[-1], sized)
+                if sized:
+                    self.assertEqual(upper["Sort Method"], "top-N heapsort")
+                    self.assertEqual((lower["Strategy"], lower["HashAgg Batches"]), ("Hashed", 1))
+                else:
+                    self.assertEqual(lower["Sort Method"], "external merge")
+        trials = run["trials"]
+        self.assertEqual([(r["trial"], r["mode"]) for r in trials],
+                         [(i, m) for i in range(3) for m in MODES[i:] + MODES[:i]])
+        for r in trials:
+            self.check_refresh(run, r)
+            self.assertEqual(r["digests"], [digest(ref["rows"]) for ref in run["refs"]])
+            times = [r["ready_ns"], *r["end_ns"], r["elapsed_ns"]]
+            self.assertEqual(len(times), 7)
+            self.assertEqual(times, sorted(times))
+        for mode in MODES:
+            batch = [r for r in trials if r["mode"] == mode]
+            refresh = span([r["ready_ns"] / 1e6 for r in batch]) if mode != "native" else "—"
+            elapsed = span([r["elapsed_ns"] / 1e6 for r in batch])
+            cpu = span([r["cpu_ticks"] * 1000 / run["hz"] for r in batch])
+            self.assertIn(f"| {name} | {mode.title()} | {refresh} | {elapsed} | {cpu} |", note)
+
+
+if __name__ == "__main__":
+    unittest.main()
