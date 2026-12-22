@@ -42,8 +42,8 @@ or refuse too much, which the author sees.
    fenced block or reword it.
 2. Targets are plain: no angle brackets, parentheses, spaces or backslashes.
 3. Superseded text is exempt for the former paths it names, never for its
-   links: 13 mentions on the reviewed tree need the first, and no link the
-   second. Exempting links let every doubt about where a note or a section
+   links: 14 mentions need the first, ten of them in this record, and no link
+   the second. Exempting links let every doubt about where a note or a section
    ends hide a dead one, as three review rounds of this change showed. What
    is superseded is defined on the source text. In a superseded section the
    check refuses a line that may be a heading it does not read.
