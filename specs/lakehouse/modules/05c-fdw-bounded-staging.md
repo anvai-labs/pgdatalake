@@ -183,9 +183,13 @@ names the GUC.
 2. The admission limit ranges from 0 to 1 GiB. Both packages also
    register file, group and codec settings. Run B9 on both.
 3. **A discard failure is reported, not raised.** The subtransaction-abort
-   callback may not raise an ERROR; the only failure the discard knows (a
-   buffer that cannot be re-created) is logged as a WARNING and left to
-   the commit.
+   callback may not raise an ERROR; a failure (a buffer that cannot be
+   re-created, or a panic below the discard) is logged as a WARNING and
+   left to the commit. The buffer can still hold the aborted rows, so from
+   then on the session refuses every push and flush, and the commit fails.
+   A later discard of the same owner that succeeds clears the refusal.
+   *(2026-12-22: before this the refusal was missing, and the commit could
+   have published the aborted rows.)*
 4. **A streamed entry's commit count is the writer's pending rows**, and
    the `PRE_PREPARE` refusal consults the same count; a staged entry keeps
    its `nrows`.

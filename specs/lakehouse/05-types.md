@@ -281,6 +281,10 @@ naming the column and the problem. Cell-level rules:
   EMPTY string).
 - Write-side exported functions (`write_push`, `write_flush`,
   `write_commit`) carry the same catch_unwind boundary as scan-open.
+  *(2026-12-22: so do opening a write session, creating the remote table,
+  discarding staged rows, and the four publication checks that load the
+  table from the catalog. A panic below them is reported as the export's
+  ordinary failure instead of aborting the backend.)*
 
 Remaining #8 write-path items (typmod, name-Datum, dropped-attribute
 row/schema mismatch, decimal scale reconciliation, whole-row validation

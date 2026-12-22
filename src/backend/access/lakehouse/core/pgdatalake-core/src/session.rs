@@ -132,6 +132,8 @@ impl CatalogClient {
         token: &str,
         s3_client: &S3ClientOptions,
     ) -> Result<Self, crate::storage::StorageError> {
+        #[cfg(test)]
+        crate::test_fault::trip("catalog client");
         // One catalog endpoint, warehouse and token. The config response and
         // the table routes are the warehouse's: nothing is shared across
         // warehouses.
@@ -510,6 +512,8 @@ impl CatalogClient {
         namespace: &[&str],
         table: &str,
     ) -> Result<crate::catalog::metadata::TableMetadata, crate::storage::StorageError> {
+        #[cfg(test)]
+        crate::test_fault::trip("resolve metadata");
         self.resolve_write_view(st, namespace, table, false)
     }
 

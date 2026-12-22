@@ -1,0 +1,182 @@
+//! RULES §4: a panic below a write-session export becomes the export's own
+//! error. One that escaped an `extern "C"` function would abort the backend,
+//! and the postmaster would restart every other session with it.
+
+use super::tests::open_session_for_session_tests;
+use super::*;
+use crate::test_fault::{arm, fired};
+
+const FIELDS: &str = r#"{"id": 1, "name": "id", "required": false, "type": "long"}"#;
+const COLUMNS: &str = r#"[{"name": "id", "type": "long"}]"#;
+
+struct Reply([c_char; 1024]);
+
+impl Reply {
+    fn new() -> Self {
+        Self([0; 1024])
+    }
+
+    fn ptr(&mut self) -> *mut c_char {
+        self.0.as_mut_ptr()
+    }
+
+    fn text(&self) -> String {
+        // SAFETY: the exports terminate what they write; the rest is zero.
+        unsafe { CStr::from_ptr(self.0.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Arm `point`, call the export, and require its message to name the panic.
+fn faulted<T>(point: &'static str, call: impl FnOnce(*mut c_char, usize) -> T) -> T {
+    let mut reply = Reply::new();
+    arm(point);
+    let result = call(reply.ptr(), reply.0.len());
+    assert!(fired(), "{point}: the export never reached the fault");
+    let text = reply.text();
+    assert!(text.contains(point), "{point}: message was {text:?}");
+    result
+}
+
+fn push(ws: *mut WriteSession, subid: u32) {
+    let mut reply = Reply::new();
+    let row = CString::new(format!("[{subid}]")).unwrap();
+    // SAFETY: a live handle, a terminated row and a writable buffer.
+    let pushed =
+        unsafe { pg_datalake_write_push_sub(ws, row.as_ptr(), subid, reply.ptr(), reply.0.len()) };
+    assert!(pushed, "{}", reply.text());
+}
+
+fn discard(ws: *mut WriteSession, from: u32) -> i64 {
+    let mut reply = Reply::new();
+    // SAFETY: a live handle and a writable buffer.
+    unsafe { pg_datalake_write_discard_from(ws, from, reply.ptr(), reply.0.len()) }
+}
+
+fn flush(ws: *mut WriteSession) -> Result<(), String> {
+    let mut reply = Reply::new();
+    // SAFETY: a live handle and a writable buffer.
+    if unsafe { pg_datalake_write_flush(ws, reply.ptr(), reply.0.len()) } {
+        Ok(())
+    } else {
+        Err(reply.text())
+    }
+}
+
+#[test]
+fn opening_a_catalog_client_reports_a_panic() {
+    let endpoint = CString::new("http://127.0.0.1:9").unwrap();
+    let name = CString::new("t").unwrap();
+    let columns = CString::new(COLUMNS).unwrap();
+    let null = std::ptr::null();
+    let ws = faulted("catalog client", |err, len| unsafe {
+        pg_datalake_write_new(
+            endpoint.as_ptr(),
+            null,
+            null,
+            name.as_ptr(),
+            name.as_ptr(),
+            null,
+            null,
+            null,
+            columns.as_ptr(),
+            err,
+            len,
+        )
+    });
+    assert!(ws.is_null());
+
+    let mut kind = 7;
+    let location = faulted("catalog client", |err, len| unsafe {
+        pg_datalake_create_table(
+            endpoint.as_ptr(),
+            null,
+            null,
+            name.as_ptr(),
+            name.as_ptr(),
+            null,
+            null,
+            null,
+            columns.as_ptr(),
+            err,
+            len,
+            &raw mut kind,
+        )
+    });
+    assert!(location.is_null());
+    // 1 would tell the caller that the table already exists.
+    assert_eq!(kind, 0);
+}
+
+#[test]
+fn reading_the_catalog_for_a_publication_reports_a_panic() {
+    const POINT: &str = "resolve metadata";
+    let dir = tempfile::tempdir().unwrap();
+    let ws = open_session_for_session_tests(dir.path(), FIELDS, COLUMNS);
+    let ids = CString::new("1").unwrap();
+    // SAFETY: the test owns the only pointer to this live session.
+    unsafe {
+        (*ws).ledger_id = Some("ledger".into());
+        (*ws).marker = Some(crate::catalog::publication::LegacyMarker::from_digest(
+            [7; 32],
+            vec![1],
+            "ledger".into(),
+        ));
+        assert_eq!(
+            faulted(POINT, |err, len| pg_datalake_write_certified_target(
+                ws, err, len
+            )),
+            -1
+        );
+        assert!(faulted(POINT, |err, len| pg_datalake_write_find_published(
+            ws,
+            ids.as_ptr(),
+            err,
+            len
+        ))
+        .is_null());
+        assert_eq!(
+            faulted(POINT, |err, len| pg_datalake_write_newest_snapshot(
+                ws,
+                ids.as_ptr(),
+                err,
+                len
+            )),
+            -1
+        );
+        assert_eq!(
+            faulted(POINT, |err, len| pg_datalake_write_verify_marker(
+                ws, err, len
+            )),
+            0
+        );
+        pg_datalake_write_free(ws);
+    }
+}
+
+/// The caller only warns about a failed discard, because an abort callback
+/// may not raise. The session itself must then refuse to publish.
+#[test]
+fn a_failed_discard_never_publishes_the_aborted_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = open_session_for_session_tests(dir.path(), FIELDS, COLUMNS);
+    push(ws, 1);
+    push(ws, 2);
+
+    let discarded = faulted("discard buffer", |err, len| unsafe {
+        pg_datalake_write_discard_from(ws, 2, err, len)
+    });
+    assert_eq!(discarded, -1);
+    let refusal = flush(ws).expect_err("the aborted row was flushed for the next commit");
+    assert!(refusal.contains("roll back its owner"), "{refusal}");
+
+    // Rolling back the owner again succeeds and leaves only the parent's row.
+    assert_eq!(discard(ws, 2), 1);
+    flush(ws).unwrap();
+    // SAFETY: a live handle, freed once.
+    unsafe {
+        assert_eq!(pg_datalake_write_pending_rows(ws), 1);
+        pg_datalake_write_free(ws);
+    }
+}
