@@ -387,23 +387,40 @@ Removal is the last step, and each step before it lands with its own tests.
 | 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | Not started. |
 | 4 | The publication key on every writer, the durable reservations and the maintenance fence of [Publication and orphan removal](#publication-and-orphan-removal). | Not started. |
 | 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
-| 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 4 and 5. |
+| 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 3, 4 and 5, and a proof that the swept paths belong to the table. |
 
 Step 1 fixes three rules that every later step inherits.
 
 - **Complete or refused.** The walk reads every snapshot's manifest list and
-  every manifest those lists name, once each. A missing or unparseable one, a
-  path outside the table's location and a listing over its object limit each
-  refuse the whole table. No partial answer is returned.
+  every manifest those lists name, once each, as a scan reads them. A missing
+  or unparseable one, a manifest that is not the length or does not hold the
+  counts of added, existing and deleted files that its list declares, a path
+  outside the table's location, and a walk or a listing over its limits each
+  refuse the whole table. No partial answer is returned. Table metadata
+  declares no length for a manifest list, so whoever fetches one for the walk
+  must refuse a body shorter than the object.
 - **One spelling.** Objects are compared by URI. A key that the storage
-  client would re-encode (a `%`, an empty path segment, a control character)
-  can name one object in a manifest and another in a listing, so such a key
-  refuses the table instead of being compared.
+  client would re-encode (among others a `%`, an empty path segment, a
+  control character, a character outside ASCII) can name one object in a
+  manifest and another in a listing, so such a key refuses the table instead
+  of being compared; so does a referenced path that ends in a delimiter or
+  is the location itself, and a location whose own key is not plain. A
+  listing loses a key's trailing delimiter: a directory marker beside the
+  keys under it is left out of the listing, and an empty directory's marker
+  is listed like an object.
 - **Keeping wins.** A manifest entry marked deleted still counts as a
   reference, and so do the metadata files the metadata log retains and the
   statistics files. A candidate must also be older than a cutoff the caller
-  gives. Candidates are a report: an upload that has not committed yet looks
-  the same as an orphan, which is why deletion waits for step 4.
+  gives. `metadata/version-hint.text`, which a file-system catalog keeps and
+  no metadata references, is never a candidate. Candidates are a report: an
+  upload that has not committed yet looks the same as an orphan, which is why
+  deletion waits for step 4. The scope is the location the metadata declares
+  for itself, so if another table's location lies under it, that table's
+  objects are candidates too. Step 1 does not prove
+  [ownership](#maintenance); step 2 must say so in its report, and step 6
+  needs the proof.
+
+The enumeration is a host capability: the Reader build does not carry it.
 
 ## Acceptance
 
