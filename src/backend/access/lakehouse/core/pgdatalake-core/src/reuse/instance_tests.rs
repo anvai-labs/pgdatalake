@@ -56,6 +56,7 @@ impl Server {
         );
         let _ = std::fs::remove_file(&path);
         let stop = Arc::new(AtomicBool::new(false));
+        let (started, ready) = std::sync::mpsc::channel();
         let thread = {
             let path = path.clone();
             let stop = Arc::clone(&stop);
@@ -64,6 +65,8 @@ impl Server {
                 let config = segments::parse("none", 7, std::path::Path::new("/pgdata")).unwrap();
                 let limits = (total > 0).then(|| Limits::new(total, reserve).unwrap());
                 super::local::start_with_table(&path, 4096, &config, table, epoch, limits).unwrap();
+                // The socket path exists before listen and table attachment.
+                let _ = started.send(());
                 while !stop.load(Ordering::Relaxed) {
                     if !super::local::tick() {
                         std::thread::sleep(Duration::from_millis(1));
@@ -72,17 +75,17 @@ impl Server {
                 *slot.0.lock().unwrap() = super::local::stop_with_table();
             })
         };
-        for _ in 0..4000 {
-            if std::path::Path::new(&path).exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        Server {
+        // Own the thread before waiting so timeout or early exit also
+        // stops and joins it and removes the socket.
+        let server = Server {
             path,
             stop,
             thread: Some(thread),
-        }
+        };
+        ready
+            .recv_timeout(Duration::from_secs(4))
+            .expect("test owner failed to start");
+        server
     }
 
     fn client(&self) -> Client {
@@ -105,11 +108,22 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
+        let joined = self.thread.take().map(std::thread::JoinHandle::join);
         let _ = std::fs::remove_file(&self.path);
+        // A failing startup already unwinds the test on disconnection.
+        if !std::thread::panicking() {
+            if let Some(Err(panic)) = joined {
+                std::panic::resume_unwind(panic);
+            }
+        }
     }
+}
+
+#[test]
+#[should_panic(expected = "test owner failed to start")]
+fn a_failed_test_owner_is_never_returned_to_a_client() {
+    // An empty table fails validation after the socket path is published.
+    let _server = Server::start(1, MIB, 0, Some(&mut []), &Table::new());
 }
 
 #[test]

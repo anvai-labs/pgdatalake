@@ -2280,6 +2280,42 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
     }
 }
 
+/// Render the text accepted by the backend's type input functions.
+///
+/// # Safety
+/// The batch backing the column's spans must remain alive through this call.
+unsafe fn render_batch_cell(cview: &crate::parquet::BatchColumnView, r: usize) -> CString {
+    use crate::parquet::BatchKind;
+    let rendered = match cview.kind {
+        BatchKind::Bool => {
+            if cview.bools[r] != 0 {
+                "t".into()
+            } else {
+                "f".into()
+            }
+        }
+        BatchKind::Int64 => cview.i64s[r].to_string(),
+        BatchKind::TimestampUs => crate::parquet::format_timestamp_micros(cview.i64s[r]),
+        BatchKind::Date32 => crate::parquet::format_date32(cview.i64s[r] as i32),
+        BatchKind::Decimal64 => {
+            crate::parquet::format_decimal128(i128::from(cview.i64s[r]), cview.decimal_scale as i8)
+        }
+        BatchKind::Float64 => crate::parquet::format_f64(cview.f64s[r]),
+        BatchKind::Text | BatchKind::Rendered => {
+            let sp = &cview.spans[r];
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(sp.ptr, sp.len as usize) })
+                .unwrap_or("")
+                .to_string()
+        }
+        BatchKind::Bytes => {
+            let sp = &cview.spans[r];
+            let b = unsafe { std::slice::from_raw_parts(sp.ptr, sp.len as usize) };
+            crate::parquet::hex_escape_bytes(b)
+        }
+    };
+    CString::new(rendered).unwrap_or_default()
+}
+
 /// Text form of one cell of the CURRENT batch (M3-R1 fallback path): the
 /// C consumers use this for (kind, type) combinations without an exact
 /// fast mapping, feeding `InputFunctionCall` exactly as the old per-row
@@ -2297,12 +2333,11 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *const c_char {
-    use crate::parquet::BatchKind;
     let Some(h) = rows.as_mut() else {
         unsafe { set_err(err_buf, err_len, "NULL rows handle") };
         return std::ptr::null();
     };
-    let rendered = {
+    h.fallback_cell = {
         let Some(view) = h.current_batch.as_ref() else {
             unsafe { set_err(err_buf, err_len, "no current batch") };
             return std::ptr::null();
@@ -2316,36 +2351,9 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
             return std::ptr::null();
         }
         let r = batch_row as usize;
-        match cview.kind {
-            BatchKind::Bool => {
-                if cview.bools[r] != 0 {
-                    "t".into()
-                } else {
-                    "f".into()
-                }
-            }
-            BatchKind::Int64 => cview.i64s[r].to_string(),
-            BatchKind::TimestampUs => crate::parquet::format_timestamp_micros(cview.i64s[r]),
-            BatchKind::Date32 => crate::parquet::format_date32(cview.i64s[r] as i32),
-            BatchKind::Decimal64 => crate::parquet::format_decimal128(
-                i128::from(cview.i64s[r]),
-                cview.decimal_scale as i8,
-            ),
-            BatchKind::Float64 => crate::parquet::format_f64(cview.f64s[r]),
-            BatchKind::Text | BatchKind::Rendered => {
-                let sp = &cview.spans[r];
-                std::str::from_utf8(unsafe { std::slice::from_raw_parts(sp.ptr, sp.len as usize) })
-                    .unwrap_or("")
-                    .to_string()
-            }
-            BatchKind::Bytes => {
-                let sp = &cview.spans[r];
-                let b = unsafe { std::slice::from_raw_parts(sp.ptr, sp.len as usize) };
-                crate::parquet::hex_escape_bytes(b)
-            }
-        }
+        // SAFETY: the rows handle still owns this batch and its spans.
+        unsafe { render_batch_cell(cview, r) }
     };
-    h.fallback_cell = CString::new(rendered).unwrap_or_default();
     h.fallback_cell.as_ptr()
 }
 

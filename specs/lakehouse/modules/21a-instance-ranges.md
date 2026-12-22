@@ -1188,9 +1188,18 @@ Neither replay nor a worker import inherits that flag.
   The caller thread polls its probe outside the
   queue lock, including between timed waits. It retains the Arrow data
   and builds the same column views as the serial cursor. Pointers expire
-  on the next pull or stop. A terminal read or conversion error joins
-  the pool and persists through subsequent pulls. Invalid handles and
+  on the next pull, stop or terminal failure. A terminal read or conversion
+  error joins the pool and persists through subsequent pulls. Invalid handles and
   null output arguments report an error without advancing any cursor.
+* `pg_datalake_scan_helpers_batch_cell_text` uses the serial batch
+  renderer on the owning thread. Pass the projected column ordinal and
+  a physical row index from `live_idx`. Check the null flag first.
+  The returned C string belongs to the handle until its next text request,
+  pull, stop or terminal failure. A missing batch, invalid column, dead or
+  out-of-range row or SQL null returns a null pointer and a diagnostic
+  without advancing or invalidating the batch. Terminal errors persist.
+  Funded scans refuse text requests until temporary rendering storage is
+  bounded and charged. PostgreSQL type input functions stay on the backend.
 * `pg_datalake_scan_helpers_stop` removes the handle and joins any
   remaining threads. It returns 0 on removal, 1 for an absent handle
   (including a repeated stop or a different thread) and 2 on error.
@@ -1735,9 +1744,29 @@ survivors where the probe expects four boundary hits. Dropping the
 batch start or substituting a dense ordinal for the sparse index each
 failed the serial comparison in a separate negative control.
 
-TableAM slot construction, conversion fallback and pending transaction
-changes remain untested here. This qualifies the numeric loopback fixture
-only. Hostname resolution, forks with suspended scans, ongoing
+Extend the same private check to ten copied heap tuples. The original
+TID probe returned four boundary hits when the slot test expected ten
+copies. Keep the four-hit assertion and check every survivor. Project
+`score` and `label` in both passes. On the backend, use a temporary
+table's descriptor and the [batch mapper](../../../src/backend/access/lakehouse/batch_fill.c)
+for bigint and nullable text. Publish each row through the same
+[slot function](../../../src/backend/access/lakehouse/lakehouse_slot.h)
+as the TableAM. Reset the per-row context before `ExecCopySlotHeapTuple`.
+After EOF, release the helper grant, drop the slot and delete the scratch
+context. Check each copy's `t_self` against the serial TID and its
+`t_tableOid` against the temporary relation. Read the attributes with
+`heap_getattr`. Require the physical score and a matching label, with a
+null label at position 2,048 in each file.
+
+Map the same physical score into a third text attribute. Require
+real fallback selection, render the live cell on the calling thread
+and pass it through PostgreSQL's text input function. Check the
+result against the decimal score after teardown. The two-column
+probe rejected this extra attribute before fallback was added.
+The check exercises an unfunded test scan. Funded conversion,
+type errors and pending transaction changes remain untested here.
+This qualifies the numeric loopback fixture only. Hostname resolution,
+forks with suspended scans, ongoing
 authorization, memory admission and SQL result parity need their own
 evidence. Managed and foreign scans still start no CPU helpers.
 
@@ -1984,9 +2013,31 @@ checks absolute positions after deletes, and uses the pending tail
 without another decoder pull. One byte short refuses the two runs.
 Exact funding returns on EOF, early discard or terminal decode error.
 
-This covers the deque's requested storage only. The group index list,
-Arrow backing shared by slices, decoder scratch and plan storage still
-need independent bounds. Real budgeted helper plans remain ineligible.
+This covers the deque's requested storage only. Account for its overlap
+with the group index list during reader construction.
+
+### Fund row-group indices on a helper
+
+A funded helper uses the [synchronous Parquet reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs).
+Check the layout and reserve one index per file group before building
+the pruning list or letting Parquet build the default list. If pruning
+keeps every group, the temporary list drops before the default list
+allocates. Hold this debit through reader construction.
+
+With parquet 60.1 and no Arrow row filter, each projected physical leaf
+gets one page iterator with a copy of the kept indices. Check the product
+and debit those copies before construction while the source and S4y
+runs are live. Count repeated outputs once and include private delete
+columns. A zero-leaf projection still needs the source list. Release
+copy credit after the reader drops on EOF, error, discard or cursor
+close. Recheck this allocation pattern on Parquet upgrades or changes
+to filter or decoder selection.
+
+The cursor test prunes 18 of 20 groups, reads two distinct leaves and
+checks one byte short, exact funding, early discard and EOF. This covers
+requested index storage only. Other decoder scratch, shared Arrow
+buffers and plan storage still need independent bounds. Real budgeted
+helper plans remain ineligible.
 
 ### Decision evidence
 

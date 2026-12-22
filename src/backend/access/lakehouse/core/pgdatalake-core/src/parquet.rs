@@ -2741,6 +2741,37 @@ fn validate_read_field(
 
 type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + Send>;
 
+// Fields drop in declaration order. Drop every page iterator before
+// making its group indices available to another helper.
+struct OrdinaryBatches {
+    reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
+    ranged: RangedReader,
+    #[cfg(feature = "host-integration")]
+    _indices: ExecutionPermit,
+}
+
+impl Iterator for OrdinaryBatches {
+    type Item = Result<RecordBatch, StorageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.ranged
+            .finish_read(self.reader.next().transpose(), "parquet decode mid-scan")
+            .transpose()
+    }
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_group_indices(groups: usize, copies: usize) -> Result<ExecutionPermit, StorageError> {
+    let bytes = std::alloc::Layout::array::<usize>(groups)
+        .ok()
+        .and_then(|layout| layout.size().checked_mul(copies))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| {
+            StorageError::MemoryBudgetExhausted("helper group indices too large".into())
+        })?;
+    ExecutionPermit::take(bytes)
+}
+
 /// Protocol adapters resolve names, evolution and delete keys first.
 /// The physical projection reads each selected root once in file order.
 struct PhysicalProjection {
@@ -3459,6 +3490,21 @@ impl ParquetRows {
         } else {
             None
         };
+        // parquet 60.1 builds a default list of all groups when we omit
+        // with_row_groups. Reserve one full list before either allocation.
+        // Budgeted reads use the ordinary reader and no Arrow row filters.
+        #[cfg(feature = "host-integration")]
+        let (group_capacity, source_credit, leaves) = if budgeted && front::on_helper() {
+            let groups = builder.metadata().num_row_groups();
+            let leaves = (0..builder.parquet_schema().num_columns())
+                .filter(|&index| proj_mask.leaf_included(index))
+                .count();
+            (groups, helper_group_indices(groups, 1)?, leaves)
+        } else {
+            (0, ExecutionPermit::Free, 0)
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let group_capacity = 0;
         let builder = builder
             .with_projection(proj_mask)
             .with_batch_size(io.decode_batch_rows.get());
@@ -3522,7 +3568,7 @@ impl ParquetRows {
                         }
                     }
                 }
-                let mut keep = Vec::new();
+                let mut keep = Vec::with_capacity(group_capacity);
                 for rg_idx in 0..md.num_row_groups() {
                     match rg_pred_truth(pred, md.row_group(rg_idx), &names) {
                         RgTruth::NoMatch => {}
@@ -3571,14 +3617,21 @@ impl ParquetRows {
             let mut reader: BatchReader = if let Some(continued) = continued {
                 continued
             } else {
-                let ordinary = ranged.finish_read(builder.build(), "parquet reader")?;
-                let ranged = ranged.clone();
-                let mut ordinary = ordinary;
-                Box::new(std::iter::from_fn(move || {
-                    ranged
-                        .finish_read(ordinary.next().transpose(), "parquet decode mid-scan")
-                        .transpose()
-                }))
+                // ReaderRowGroups::column_chunks clones the kept list
+                // once per projected leaf while the original still lives.
+                #[cfg(feature = "host-integration")]
+                let indices = if leaves == 0 {
+                    ExecutionPermit::Free
+                } else {
+                    helper_group_indices(row_groups_total - row_groups_pruned, leaves)?
+                };
+                let reader = ranged.finish_read(builder.build(), "parquet reader")?;
+                Box::new(OrdinaryBatches {
+                    reader,
+                    ranged: ranged.clone(),
+                    #[cfg(feature = "host-integration")]
+                    _indices: indices,
+                })
             };
             // Off has no budget. Every non-promoted budget waits for demand.
             let deferred_budget = budget.filter(|_| !promote_at_open);
@@ -3600,6 +3653,10 @@ impl ParquetRows {
                 batch
             }))
         };
+
+        // build consumed the original. Only the per-leaf copies survive.
+        #[cfg(feature = "host-integration")]
+        drop(source_credit);
 
         // a column's position in the masked batch: its own when the file
         // carries it, else the column `augment_batch` appends after the
@@ -5323,6 +5380,100 @@ mod tests {
 
     #[cfg(feature = "host-integration")]
     #[test]
+    fn helper_group_indices_overlap_the_run_list_and_outlive_build() {
+        assert!(helper_group_indices(usize::MAX, 1).is_err());
+        assert!(helper_group_indices(2, usize::MAX).is_err());
+        assert!(helper_group_indices(0, usize::MAX).is_ok());
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int64Array::from_iter_values(1..=20)) as ArrayRef,
+                ),
+                (
+                    "val",
+                    Arc::new(Int64Array::from_iter_values(21..=40)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let file = std::fs::File::create(dir.path().join("groups.parquet")).unwrap();
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1))
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let io = evolution_io(dir.path());
+            let pred = crate::scan::ScanPredicate::Ge {
+                field: "id".into(),
+                value: 19.into(),
+            };
+            let names = ["id", "id", "val"];
+            let open = || {
+                ParquetRows::open_with_deletes(
+                    &io,
+                    "groups.parquet",
+                    &names,
+                    RowDeletes::default(),
+                    Some(&pred),
+                )
+            };
+            let original = (20 * size_of::<usize>()) as u64;
+            let copies = (2 * 2 * size_of::<usize>()) as u64;
+            let runs = size_of::<Range<u64>>() as u64;
+            let retained = (3 * (size_of::<usize>() + size_of::<String>()) + 7) as u64;
+            let total = front::MINIMUM_WINDOW + original + copies + runs;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "selected-group builder opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            for discard in [true, false] {
+                let mut rows = open().unwrap();
+                assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (20, 18));
+                assert_eq!(credit.free(), original - retained);
+                assert!(rows.next().unwrap());
+                assert_eq!(rows.value(1), CellValue::Int64(19));
+                assert_eq!(credit.free(), original - retained);
+                if discard {
+                    rows.discard_batches();
+                } else {
+                    assert!(rows.next().unwrap());
+                    assert_eq!(rows.value(2), CellValue::Int64(40));
+                    assert!(!rows.next().unwrap());
+                }
+                assert_eq!(credit.free(), total - retained);
+                drop(rows);
+                assert_eq!(credit.free(), total);
+            }
+
+            // No predicate and no projected leaves: Arrow still needs the
+            // original list during build, but no page iterator retains it.
+            let hold = front::ExecutionPermit::take(copies + runs + 1).unwrap();
+            assert!(matches!(
+                ParquetRows::open(&io, "groups.parquet", &[]),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(hold);
+            let hold = front::ExecutionPermit::take(copies + runs).unwrap();
+            let empty = ParquetRows::open(&io, "groups.parquet", &[]).unwrap();
+            assert_eq!(credit.free(), original);
+            drop(empty);
+            drop(hold);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
     fn helper_projection_funds_private_equality_indices_until_cursor_drop() {
         std::thread::spawn(|| {
             let dir = tempfile::tempdir().unwrap();
@@ -5341,7 +5492,9 @@ mod tests {
             });
             // Empty output projection. All three index slots are private.
             let retained = (2 * size_of::<Vec<usize>>() + 3 * size_of::<usize>()) as u64;
-            let total = front::MINIMUM_WINDOW + retained;
+            // Both private leaves retain one group index.
+            let copies = (2 * size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copies;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let open =
@@ -5361,7 +5514,7 @@ mod tests {
             assert!(rows.next().unwrap());
             assert_eq!(rows.row, 1);
             assert!(!rows.next().unwrap());
-            assert_eq!(credit.free(), front::MINIMUM_WINDOW);
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copies);
             drop(rows);
             assert_eq!(credit.free(), total);
         })
@@ -5407,7 +5560,9 @@ mod tests {
             write_evolution_file(dir.path(), "test.parquet", None, Some(("été", None)));
             let io = evolution_io(dir.path());
             let retained = (2 * (size_of::<String>() + 5 + size_of::<usize>())) as u64;
-            let total = front::MINIMUM_WINDOW + retained;
+            // Duplicate outputs share one physical leaf iterator.
+            let copy = size_of::<usize>() as u64;
+            let total = front::MINIMUM_WINDOW + retained + copy;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let open = |names: &[&str]| ParquetRows::open(&io, "test.parquet", names);
@@ -5425,12 +5580,12 @@ mod tests {
             rows.discard_batches();
             assert_eq!(rows.column_names(), names);
             assert_eq!(rows.column_indices, [0, 0]);
-            assert_eq!(credit.free(), front::MINIMUM_WINDOW);
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copy);
             // The empty cursor can spend the window but no projection bytes.
             let empty = open(&[]).unwrap();
-            assert_eq!(credit.free(), 0);
+            assert_eq!(credit.free(), copy);
             drop(rows);
-            assert_eq!(credit.free(), retained);
+            assert_eq!(credit.free(), retained + copy);
             drop(empty);
             assert_eq!(credit.free(), total);
         })

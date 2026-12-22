@@ -57,14 +57,16 @@ def check_tids(cur, route):
 
     keep = [{2, 1026, 2047, 2048, 2050}, {4, 1029, 2047, 2048, 2049}]
     size = 2051
+    fields = [analyze.FIELDS[0], dict(analyze.FIELDS[1], required=False)]
     vector = {
         "table": {"table_uuid": "12d81351-dcd3-4306-b360-d67581816c02",
                   "snapshot_id": "501", "schema_id": 0, "ref": "main",
                   "format_version": 2, "partition_spec": []},
-        "schema": analyze.FIELDS,
-        "data_files": [{"id": f"part-{f}.parquet", "physical_fields": analyze.FIELDS,
+        "schema": fields,
+        "data_files": [{"id": f"part-{f}.parquet", "physical_fields": fields,
                         "data_sequence_number": 1, "row_group_size": 1024,
-                        "rows": [(f * size + i, "label") for i in range(size)]}
+                        "rows": [(f * size + i, None if i == 2048 else f"label-{f * size + i}")
+                                 for i in range(size)]}
                        for f in range(len(keep))],
         "position_deletes": [{"data_file": f"part-{f}.parquet", "data_sequence_number": 2,
                               "positions": set(range(size)) - positions}
@@ -82,10 +84,10 @@ def check_tids(cur, route):
                    for p in folder.rglob("*") if p.is_file()}
     with analyze.origins(objects, route, f"s3://warehouse/probe/metadata/{pointer.name}") as (url, calls):
         port = int(url.split(":")[-1])
-        # Two boundary rows per file after comparing all ten to serial.
-        probe.expect(cur, 4, f"SELECT probe_pool({port}, 9)")
+        cur.execute("CREATE TEMP TABLE probe_slot_row(score bigint, label text, score_text text)")
+        probe.expect(cur, 10, f"SELECT probe_slots({port}, 9, 'probe_slot_row')")
         assert calls.count(("GET", route)) == 1, calls
-    print("sparse serial and helper TIDs crossed the 2048-row boundary in both files")
+    print("ten copied heap slots matched serial TIDs, table OID, nullable label and fallback score")
 
 
 def check(bindir, module, *, production):
@@ -152,6 +154,8 @@ def check(bindir, module, *, production):
             assert cur.rowcount == 1
             verify(0)
             print("EOF and COPY passed")
+            cur.execute("CREATE FUNCTION probe_slots(int,int,regclass) RETURNS bigint AS %s, 'probe_pool' "
+                        "LANGUAGE C STRICT PARALLEL UNSAFE", (str(module),))
             check_tids(cur, route)
             verify(0)
             # A has two queue slots. Even with three requested workers
@@ -353,7 +357,8 @@ def run(bindir, build):
                             "-Wl,--gc-sections", "-Wl,--wrap=pg_datalake_available_parallelism",
                             "-Wl,--wrap=pg_datalake_scan_helpers_stop_all", "-I", lake, "-I", build, "-I", includes, fixture / "scan-helper-backend.c",
                             lake / "scan_helper_admission.c", lake / "read_planning.c",
-                            lake / "reader_admission.c", lake / "join_filter.c", library,
+                            lake / "reader_admission.c", lake / "join_filter.c",
+                            lake / "batch_fill.c", library,
                             "-lpthread", "-ldl", "-lm", "-o", module], check=True)
 
         link(build / "libpgdatalake_core.a")

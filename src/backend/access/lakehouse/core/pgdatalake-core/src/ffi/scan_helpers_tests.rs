@@ -89,6 +89,26 @@ impl Error {
         }
     }
 
+    fn cell(&mut self, id: u64, col: u64, row: u64) -> Result<String, String> {
+        self.0.fill(0);
+        // SAFETY: disjoint writable error storage. Copy the result before
+        // any further call on this handle.
+        unsafe {
+            let out = pg_datalake_scan_helpers_batch_cell_text(
+                id,
+                col,
+                row,
+                self.0.as_mut_ptr(),
+                self.0.len(),
+            );
+            if out.is_null() {
+                Err(self.text().to_owned())
+            } else {
+                Ok(CStr::from_ptr(out).to_str().unwrap().to_owned())
+            }
+        }
+    }
+
     fn stop(&mut self, id: u64) -> i32 {
         unsafe { pg_datalake_scan_helpers_stop(id, self.0.as_mut_ptr(), self.0.len()) }
     }
@@ -130,6 +150,10 @@ fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
         assert_eq!(stats(first), None);
         let mut other = Error::default();
         assert!(matches!(other.next(first), Err(2)));
+        assert_eq!(
+            other.cell(first, 0, 0).unwrap_err(),
+            "invalid scan helper handle"
+        );
         assert_eq!(other.stop(first), 1);
     })
     .join()
@@ -137,6 +161,7 @@ fn null_bad_foreign_and_stale_handles_never_alias_or_double_free() {
     assert!(!unsafe { pg_datalake_scan_helpers_stats(first, ptr::null_mut()) });
     let (_, batch) = err.next(first).unwrap();
     assert_eq!((batch.n_cols, batch.live_count), (0, 2));
+    assert_eq!(err.cell(first, 0, 1).unwrap_err(), "column out of range");
     assert_eq!(err.stop(first), 0);
     assert_eq!(err.stop(first), 1);
     let second = err.begin(&session, c"[]", None);
@@ -195,6 +220,109 @@ fn live_columns_and_file_positions_remain_valid_without_the_session() {
 }
 
 #[test]
+fn helper_text_follows_the_current_live_batch_without_advancing() {
+    let (read, _server) = ffi_fixture(false, None);
+    let mut session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let projection = c"[\"label\",\"score\",\"score\"]";
+    let id = err.begin(&session, projection, None);
+    assert_ne!(id, 0);
+    assert_eq!(err.cell(id, 0, 0).unwrap_err(), "no current batch");
+    for file in 0..2 {
+        let (actual, batch) = err.next(id).unwrap();
+        assert_eq!(actual, file);
+        if file == 0 {
+            assert_eq!(err.cell(id, 1, 0).unwrap_err(), "batch row is not live");
+        }
+        for (col, row, error) in [
+            (0, 1, "batch cell is NULL"),
+            (3, 1, "column out of range"),
+            (1 << 32, 1, "column out of range"),
+            (0, 3, "batch row out of range"),
+            (1, (1 << 32) + 1, "batch row out of range"),
+        ] {
+            assert_eq!(err.cell(id, col, row).unwrap_err(), error);
+        }
+
+        // SAFETY: the serial handle belongs to this session. Both batches
+        // and all borrowed columns stay live through the comparisons.
+        unsafe {
+            let rows = pg_datalake_rows_open(
+                &raw mut session,
+                file,
+                projection.as_ptr(),
+                err.0.as_mut_ptr(),
+                err.0.len(),
+            );
+            assert!(!rows.is_null(), "{}", err.text());
+            let mut serial = PgDatalakeRowBatch::default();
+            assert_eq!(
+                pg_datalake_rows_batch_next(rows, &raw mut serial, err.0.as_mut_ptr(), err.0.len()),
+                0
+            );
+            assert_eq!(serial.n_cols, batch.n_cols);
+            assert_eq!(serial.rows, batch.rows);
+            let live = std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+            assert_eq!(
+                live,
+                std::slice::from_raw_parts(serial.live_idx, serial.live_count as usize)
+            );
+            for &r in live {
+                for col in 0..batch.n_cols {
+                    if *(*batch.cols.add(col as usize)).nulls.add(r as usize) != 0 {
+                        continue;
+                    }
+                    let raw = pg_datalake_rows_batch_cell_text(
+                        rows,
+                        col,
+                        r.into(),
+                        err.0.as_mut_ptr(),
+                        err.0.len(),
+                    );
+                    assert!(!raw.is_null());
+                    assert_eq!(
+                        err.cell(id, col, r.into()).unwrap().as_bytes(),
+                        CStr::from_ptr(raw).to_bytes()
+                    );
+                }
+            }
+            pg_datalake_rows_close(rows);
+        }
+        assert_eq!(err.cell(id, 0, 2).unwrap(), "keep");
+    }
+    assert!(matches!(err.next(id), Err(1)));
+    assert_eq!(err.cell(id, 0, 0).unwrap_err(), "no current batch");
+    assert_eq!(err.stop(id), 0);
+    assert_eq!(
+        err.cell(id, 0, 0).unwrap_err(),
+        "invalid scan helper handle"
+    );
+}
+
+#[test]
+fn helper_text_is_borrowed_per_handle() {
+    let (read, _server) = ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    let mut err = Error::default();
+    let first = err.begin(&session, c"[\"label\"]", None);
+    let second = err.begin(&session, c"[\"score\"]", None);
+    drop(session);
+    err.next(first).unwrap();
+    // SAFETY: the first scan stays on this batch and receives no other
+    // text request before the final comparison.
+    unsafe {
+        let text = pg_datalake_scan_helpers_batch_cell_text(first, 0, 2, ptr::null_mut(), 0);
+        assert!(!text.is_null());
+        err.next(second).unwrap();
+        assert_eq!(err.cell(second, 0, 1).unwrap(), "20");
+        assert_eq!(err.stop(second), 0);
+        assert!(stats(first).is_some());
+        assert_eq!(CStr::from_ptr(text), c"keep");
+    }
+    assert_eq!(err.stop(first), 0);
+}
+
+#[test]
 fn binary_spans_survive_until_the_next_pull() {
     let (read, _server) = ffi_fixture(true, None);
     let mut err = Error::default();
@@ -203,6 +331,10 @@ fn binary_spans_survive_until_the_next_pull() {
     let mut pos = 0usize;
     while let Ok((file, b)) = err.next(id) {
         assert_eq!((file, b.start_abs), (0, pos as u64));
+        assert_eq!(
+            err.cell(id, 0, 0).unwrap(),
+            crate::parquet::hex_escape_bytes(&pos.to_le_bytes())
+        );
         for i in 0..b.rows as usize {
             unsafe {
                 let span = *(*b.cols).spans.add(i);
@@ -247,6 +379,7 @@ fn main_thread_probe_cancels_a_held_read_and_the_error_sticks() {
     release.send(()).unwrap();
     let message = err.text().to_owned();
     assert!(message.contains("cancel"), "{message}");
+    assert_eq!(err.cell(id, 0, 0).unwrap_err(), message);
     assert!(matches!(err.next(id), Err(2)));
     assert_eq!(message, err.text());
     assert_eq!(stats(id), None);
@@ -427,7 +560,10 @@ fn refused_begins_preserve_the_session_and_capacity_errors_are_terminal() {
 #[test]
 fn shared_batch_builder_preserves_scaled_and_rendered_values() {
     use crate::parquet::{BatchKind, BatchView, ParquetRows};
-    use arrow::array::{ArrayRef, Decimal128Array, TimestampMillisecondArray};
+    use arrow::array::{
+        ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array,
+        TimestampMillisecondArray,
+    };
     use arrow::record_batch::RecordBatch;
     let decimal = |n| {
         Arc::new(
@@ -443,17 +579,40 @@ fn shared_batch_builder_preserves_scaled_and_rendered_values() {
         ),
         ("small", decimal(789)),
         ("wide", decimal(10_i128.pow(22))),
+        ("day", Arc::new(Date32Array::from(vec![1])) as ArrayRef),
+        ("flag", Arc::new(BooleanArray::from(vec![true])) as ArrayRef),
+        (
+            "ratio",
+            Arc::new(Float64Array::from(vec![-0.25])) as ArrayRef,
+        ),
     ])
     .unwrap();
     let view = BatchView {
         rows: 1,
         start_abs: 10,
         live_idx: vec![0],
-        cols: ParquetRows::batch_columns(&data, 0..3, &[]).unwrap(),
+        cols: ParquetRows::batch_columns(&data, 0..data.num_columns(), &[]).unwrap(),
     };
     let mut columns = Vec::new();
     let batch = batch_for_c(&view, &mut columns);
+    // SAFETY: the Arrow data and all column views outlive every call.
     unsafe {
+        for (index, expected) in [
+            "1970-01-01 00:00:00.123000+00",
+            "7.89",
+            "100000000000000000000.00",
+            "1970-01-02",
+            "t",
+            "-0.25",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                render_batch_cell(&view.cols[index], 0).to_bytes(),
+                expected.as_bytes()
+            );
+        }
         let cols = std::slice::from_raw_parts(batch.cols, 3);
         assert_eq!(cols[0].kind, BatchKind::TimestampUs as i32);
         assert_eq!(*cols[0].values.cast::<i64>(), 123_000);
@@ -636,6 +795,10 @@ pub(crate) fn check_funded_output(
         assert_eq!(*batch.live_idx, 0);
         if batch.n_cols > 0 {
             assert_eq!(batch.n_cols, 3);
+            assert_eq!(
+                err.cell(id, 0, 0).unwrap_err(),
+                "unfunded helper text fallback"
+            );
             let cols = std::slice::from_raw_parts(batch.cols, 3);
             assert_eq!(*cols[0].values.cast::<i64>(), 123_000);
             assert_eq!(*cols[1].values.cast::<i64>(), 789);

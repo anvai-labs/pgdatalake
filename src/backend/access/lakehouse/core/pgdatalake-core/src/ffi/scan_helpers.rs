@@ -10,7 +10,7 @@ use crate::storage::{ReadCancellation, ReadInterruptProbe};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -63,6 +63,7 @@ thread_local! {
 struct Scan {
     probe: Option<ReadInterruptProbe>,
     // Field drop order also applies to stop, stop-all and registry teardown.
+    fallback_cell: Option<CString>,
     columns: Vec<PgDatalakeBatchColumn>,
     view: Vec<BatchColumnView>,
     output: Option<OutputBatch>,
@@ -92,12 +93,14 @@ impl Scan {
             probe,
             output: None,
             view: Vec::new(),
+            fallback_cell: None,
             columns: Vec::new(),
             failure: None,
         }
     }
 
     fn invalidate(&mut self) {
+        self.fallback_cell = None;
         if self.pool.caller_limit().is_some() {
             // Clearing the vectors would retain their capacity into the
             // next pull, possibly beyond the lifetime of the pool grant.
@@ -108,6 +111,36 @@ impl Scan {
             self.view.clear();
         }
         self.output = None;
+    }
+
+    fn cell_text(&mut self, col: u64, batch_row: u64) -> Result<*const c_char, String> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        // Argument errors expire only the previous text, never the batch.
+        self.fallback_cell = None;
+        let output = self.output.as_ref().ok_or("no current batch")?;
+        let col = usize::try_from(col).map_err(|_| "column out of range")?;
+        let column = self.view.get(col).ok_or("column out of range")?;
+        let row = u32::try_from(batch_row).map_err(|_| "batch row out of range")?;
+        if row as usize >= output.data.num_rows() {
+            return Err("batch row out of range".into());
+        }
+        if output.live_idx.binary_search(&row).is_err() {
+            return Err("batch row is not live".into());
+        }
+        if column.nulls[row as usize] != 0 {
+            return Err("batch cell is NULL".into());
+        }
+        // The current caller grant covers column views, not text scratch.
+        if self.pool.caller_limit().is_some() {
+            return Err("unfunded helper text fallback".into());
+        }
+        self.run(|scan| {
+            // SAFETY: scan.output and scan.view retain every span until the next pull.
+            let text = unsafe { super::render_batch_cell(&scan.view[col], row as usize) };
+            Ok(scan.fallback_cell.insert(text).as_ptr())
+        })
     }
 
     fn pull(&mut self) -> Result<Pull<(u64, PgDatalakeRowBatch)>, String> {
@@ -268,7 +301,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
 /// absolute value of file opens. Call `pg_datalake_scan_helpers_open` under
 /// the host grant, release the grant, then retry this pull.
 /// File index and batch are valid only on 0.
-/// The returned pointers expire on the next pull or stop.
+/// The next pull, stop or terminal helper failure invalidates all pointers.
 ///
 /// # Safety
 /// Non-null outputs must be writable and disjoint from each other, previous
@@ -307,6 +340,38 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_next_batch(
     result.unwrap_or_else(|message| {
         set_err(err_buf, err_len, &message);
         2
+    })
+}
+
+/// Text for one non-null live cell of the current private helper batch.
+/// The row is a physical index from `live_idx`. Returns NULL on error.
+/// The result expires on the next text request, pull, stop or terminal failure.
+/// On conversion failure stop using all borrowed data from this handle.
+/// Funded scans refuse this call until the caller grant covers text scratch.
+///
+/// # Safety
+/// Call on the owning thread. Error storage is null or writable for
+/// `err_len` bytes and disjoint from the borrowed batch and text storage.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_helpers_batch_cell_text(
+    id: u64,
+    col: u64,
+    batch_row: u64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *const c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        registry(|scans| {
+            scans
+                .get_mut(&id)
+                .ok_or("invalid scan helper handle")?
+                .cell_text(col, batch_row)
+        })
+    }))
+    .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    result.unwrap_or_else(|message| {
+        set_err(err_buf, err_len, &message);
+        std::ptr::null()
     })
 }
 
