@@ -893,19 +893,13 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			 * expose. Check once on demand. Only a serial probe can offer a
 			 * set and its first rescan permanently retires pruning.
 			 */
-			if ((complete_set || filter->face->range_projection_exact != NULL) &&
-				!filter->join_projection_checked)
+			if (complete_set && !filter->join_projection_checked)
 			{
 				filter->join_projection_exact =
-					filter->face->range_projection_exact != NULL ?
-					filter->face->range_projection_exact(filter->node) :
 					filter->face->projection_exact(filter->node, desc);
 				filter->join_projection_checked = true;
 				filter->join_projection_checks++;
 			}
-			if (filter->face->range_projection_exact != NULL &&
-				!filter->join_projection_exact)
-				continue;
 			if (complete_set && filter->join_projection_exact)
 				installed = pg_datalake_join_add_keys(session, k->probe_column,
 													  k->values, keys);

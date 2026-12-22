@@ -879,18 +879,6 @@ managed_columns_native(PlanState *node)
 	return true;
 }
 
-/*
- * A range could hide a conversion error. Prove the open managed projection
- * before installing a range. This face does not offer sets.
- */
-static bool
-managed_range_projection_exact(PlanState *node)
-{
-	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
-
-	return lakehouse_scan_range_projection_exact(state->scan);
-}
-
 /* The session of the open scan; NULL before the open. */
 static ScanSession *
 managed_session_of(PlanState *node)
@@ -925,7 +913,6 @@ static const LakehouseJoinFilterFace managed_join_face = {
 	.relation_of = managed_relation_of,
 	.scanrelid_of = managed_scanrelid_of,
 	.columns_native = managed_columns_native,
-	.range_projection_exact = managed_range_projection_exact,
 	.session_of = managed_session_of,
 	.shared_of = managed_shared_of,
 	.stop_bound_probe = managed_stop_bound_probe,

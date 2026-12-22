@@ -563,11 +563,10 @@ prunes by range only and declines every table that is not a plain base read.
   participant records non-NULL key extrema after build qualifications.
   Combine independent completed predicates by intersection. A file or row group
   is skipped only on proof of disjointness. An empty or all-NULL build
-  contributes no range. The managed probe also checks all projected columns
-  against the already-open Iceberg schema before installing a range. If the
-  projection can raise a conversion error, the probe retains ordinary
-  coverage. The foreign probe uses its existing projection proof for set
-  coverage. Keys never go into a provider request.
+  contributes no range. Both faces install a range whatever the projected
+  columns' types, so a value its column cannot receive raises an error only
+  when its row is read. Set coverage, which only the foreign probe offers,
+  needs its projection proof. Keys never go into a provider request.
 - **Parallel.** The leader publishes each slot's probe attribute, build node,
   build attribute, type and date interpretation in the probe's DSM. Workers
   verify agreement before participating. Disagreement disables narrowing.
@@ -1206,6 +1205,12 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-22 · A managed probe proved, since 2026-12-21, that every projected
+column converts losslessly before it installed a range. Text, `DATE` and
+timestamp columns never pass, so a scan reading one skipped no file, where the
+foreign scan of the same table did. A pushed `WHERE` clause never asked for the
+proof either. The managed face now installs the range as the foreign face does.
 
 2026-12-21 · Runtime join pruning rejected all role-dependent plans.
 The join count guard protects cached estimates without changing row

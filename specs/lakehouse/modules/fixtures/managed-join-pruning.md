@@ -61,9 +61,10 @@ The driver's logical reads from the object store fell with the files: 812 GETs o
 
 - **q22 at 1.07×, read with the load and the plan in mind.** In the
   second pass the managed arm ran with the higher load average, 2.06 against 1.81. Its three samples (0.845–0.891 s) all lie above the foreign arm's median, and the two ranges overlap by 7 ms. Part of the ratio may be the host's. In the captured EXPLAIN ANALYZE of that pass the `inventory` scan takes 205 ms per process on the managed face against 186 ms on the foreign face, four processes each and the same rows; the `item` build takes 60 against 27 ms (its scan 15 against 7 ms), and the sort above the joins 551 against 467 ms. The `item` build's gap is in the first pass too (59 against 27 ms), so this change did not add it. The causes are not established, and these numbers do not measure them.
-- **Range only.** The measured build used managed ranges. The reviewed
-  implementation proves that the open probe's projected columns convert
-  losslessly before installing a range. A file inside the range is read even
+- **Range only.** The measured build used managed ranges. The
+  implementation reviewed then proved that the open probe's projected columns
+  convert losslessly before installing a range; that proof was removed on
+  2026-12-22. A file inside the range is read even
   when it holds no key, as the fixture shows with three hundred single-key
   files.
 - **Other scan paths.** A full-width serial read without an eligible pushed

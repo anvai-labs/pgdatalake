@@ -92,7 +92,6 @@
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
 #include "read_planning.h"
-#include "type_matrix.h"
 #include "scan_helper_admission.h"
 
 /*
@@ -3042,29 +3041,6 @@ ScanSession *
 lakehouse_scan_session(TableScanDesc bscan)
 {
 	return bscan == NULL ? NULL : ((LakehouseTableScanDesc) bscan)->session;
-}
-
-/* Use the descriptor's actual projection, including any full-width fallback. */
-bool
-lakehouse_scan_range_projection_exact(TableScanDesc bscan)
-{
-	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
-	TupleDesc	desc = RelationGetDescr(bscan->rs_rd);
-	int		   *attnos = palloc_array(int, desc->natts);
-	int			count = 0;
-	bool		exact;
-
-	for (int i = 0; i < desc->natts; i++)
-	{
-		if (!TupleDescAttr(desc, i)->attisdropped &&
-			(scan->projection_bms == NULL ||
-			 bms_is_member(i + 1, scan->projection_bms)))
-			attnos[count++] = i;
-	}
-
-	exact = lakehouse_session_projection_exact(scan->session, desc, attnos, count);
-	pfree(attnos);
-	return exact;
 }
 
 /*
