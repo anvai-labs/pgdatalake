@@ -248,6 +248,9 @@ fn the_instance_owner_contains_a_panic() {
     refuses("instance limits", &(), || {
         pg_datalake_instance_limits(1 << 20, 0);
     });
+    refuses("instance reconfigure", &(), || unsafe {
+        pg_datalake_instance_reconfigure(null(), 0, null());
+    });
     refuses("instance reconcile", &(), || {
         pg_datalake_instance_reconcile();
     });
@@ -285,4 +288,16 @@ fn a_panic_before_an_overwrite_commit_is_not_an_unknown_outcome() {
         ));
         pg_datalake_write_free(ws);
     }
+}
+
+/// The catalog may have accepted the replacement before the panic, so the
+/// caller must reconcile, not start over.
+#[test]
+fn a_panic_in_a_rewrite_commit_is_an_unknown_outcome() {
+    let mut result = [0 as c_char; 2048];
+    // SAFETY: a NULL handle and writable buffers.
+    refuses("rewrite commit", &-3, || unsafe {
+        let (buf, len) = (result.as_mut_ptr(), result.len());
+        rewrite::pg_datalake_rewrite_commit(null_mut(), buf, len, null_mut(), 0)
+    });
 }

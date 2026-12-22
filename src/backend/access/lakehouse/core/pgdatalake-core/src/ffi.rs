@@ -1891,7 +1891,7 @@ impl RowsHandle {
                 Err(panic) => describe_panic(&panic),
             };
             self.invalidate_views();
-            self.rows.discard_batches();
+            contained("rows discard", (), || self.rows.discard_batches());
             self.last_err = Some(error);
         }
         Err(self.last_err.as_deref().expect("terminal advance error"))
@@ -3832,15 +3832,13 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
     data_dir: *const c_char,
 ) {
     #[cfg(target_os = "linux")]
-    {
+    contained("instance reconfigure", (), || {
         let dirs = unsafe { borrow_string(dirs) };
         let data_dir = unsafe { borrow_string(data_dir) };
         if let Ok(config) = instance_directories(&dirs, system_id, &data_dir) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::reuse::ranges::instance::local::reconfigure(&config);
-            }));
+            crate::reuse::ranges::instance::local::reconfigure(&config);
         }
-    }
+    });
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (dirs, system_id, data_dir);
@@ -8995,6 +8993,12 @@ mod scan_advance_tests {
         RowRender,
         RowPanic,
         BatchPanic,
+        DiscardPanic,
+    }
+
+    #[test]
+    fn a_panic_while_discarding_keeps_the_row_error() {
+        check_terminal_advance_releases_payload(AdvanceFailure::DiscardPanic);
     }
 
     fn check_terminal_advance_releases_payload(failure: AdvanceFailure) {
@@ -9003,7 +9007,10 @@ mod scan_advance_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let values = if matches!(failure, AdvanceFailure::RowRender) {
+        let values = if matches!(
+            failure,
+            AdvanceFailure::RowRender | AdvanceFailure::DiscardPanic
+        ) {
             vec!["readable prefix", "interior\0nul"]
         } else {
             vec!["readable prefix"]
@@ -9044,9 +9051,18 @@ mod scan_advance_tests {
         assert!(reader_ref.upgrade().is_some());
         assert!(batch_ref.upgrade().is_some());
 
+        if matches!(failure, AdvanceFailure::DiscardPanic) {
+            // Letting the reader go can end its storage handle.
+            crate::test_fault::arm("rows discard");
+            let error = h.advance_row().unwrap_err().to_owned();
+            assert!(crate::test_fault::fired(), "the discard has no panic guard");
+            assert!(error.contains("interior NUL"), "{error}");
+            assert_eq!(h.advance_row().unwrap_err(), error, "the failure is final");
+            return;
+        }
         let error = match failure {
             AdvanceFailure::BatchPanic => h.advance_batch().err().unwrap(),
-            AdvanceFailure::RowRender | AdvanceFailure::RowPanic => h.advance_row().unwrap_err(),
+            _ => h.advance_row().unwrap_err(),
         }
         .to_owned();
         match failure {
@@ -9055,6 +9071,7 @@ mod scan_advance_tests {
                 assert_eq!(error, "pgdatalake-core panic: synthetic decoder panic");
             }
             AdvanceFailure::BatchPanic => assert_eq!(error, "synthetic decoder panic"),
+            AdvanceFailure::DiscardPanic => unreachable!(),
         }
         assert_eq!(h.current_row, [] as [CString; 0]);
         assert!(h.current_batch.is_none());
