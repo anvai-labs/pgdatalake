@@ -1690,6 +1690,11 @@ Decline sizing if a later plugin has replaced the shutdown hook.
 
 The [SF10 join count check](modules/fixtures/sf10-gap/join-counts.md)
 compares both switches on the same snapshots as the date control.
+The [return joins](modules/fixtures/sf10-gap/join-holdout.md) extend
+the check to other facts, years and household filters. All plans still
+used hash joins. In two-session trials, concurrent refreshes of the
+same inputs queued. Keep the default off pending evidence that better
+plans repay refresh and planning overhead under sustained load.
 
 The [fixture](../../src/test/lakehouse/fixtures/fdw-distinct-check.py)
 uses seven fact keys and a much larger dimension. Its selected keys
