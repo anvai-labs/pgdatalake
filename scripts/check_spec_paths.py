@@ -58,7 +58,17 @@ OPENER = re.compile(r"\](?:\(|:)")
 PLAIN = r" *([A-Za-z0-9#./][A-Za-z0-9#./_%?=&~:+,@-]*)(?: +\"[^\"\\]*\")? *"
 TARGET = {"](": re.compile(PLAIN + r"\)"), "]:": re.compile(PLAIN + r"$")}
 HTML_LINK = re.compile(r"\b(?:href|src|srcset)[ \t]*(?:=|$)", re.IGNORECASE)
-OTHER_SITE = re.compile(r"(?:https?|mailto):", re.IGNORECASE)
+OTHER_SITE = re.compile(r"https?://|mailto:", re.IGNORECASE)
+# Whitespace other than a space or a tab, a control character and a byte order mark, which
+# Markdown, HTML and Python do not read alike.
+UNUSUAL = re.compile(r"[^\S \t]|[\x00-\x08\x0e-\x1f\x7f\ufeff]")
+INDENTED = re.compile(r" {4}| {0,3}\t")
+# What could end exempt text where markdown_blocks reads plain text, whatever its indentation:
+# a heading, a run of "-" or "=", and in a note also a list item, a quote, a break or a table.
+MARKERS = r"[ \t]*(?:(?:>|[-+*]|[0-9]{1,9}[.)])[ \t]+|>)*"
+MAY_BE_HEADING = re.compile(MARKERS + r"#{1,6}(?:[ \t]|$)")
+UNDERLINE = re.compile(r"[ \t>]*(?:-+|=+)[ \t]*$")
+MAY_START_BLOCK = re.compile(r"[ \t]*(?:>|#{1,6}(?:[ \t]|$)|(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)|[-=*_:| \t]+$)")
 # The conventions of RULES section 7: a superseded section's heading begins with
 # "Superseded" after an optional section number, and a superseded note opens
 # with "*(Superseded" and its date on the same line, unless a backslash escapes it.
@@ -107,18 +117,21 @@ def tracked(root):
 
 
 def without_notes(blocks):
-    """Yield (line, its text with each superseded note blanked). A note lies in one run of text
-    lines without a blank one, and is refused when it does not close there."""
+    """Yield (line, its text with each superseded note blanked). A note is refused when it does
+    not close before a blank line, another kind of line or one that may start a block."""
     opened = None                          # the line on which the note being read opened
     for line in blocks:
         text, at = line.text, 0
-        if opened and (line.kind != "text" or markdown_blocks.blank(text)):
+        if opened and (line.kind != "text" or markdown_blocks.blank(text) or MAY_START_BLOCK.match(text)):
             break
         while line.kind == "text":
             if not opened:
                 note = NOTE.search(text, at)
                 if note is None:
                     break
+                if INDENTED.match(line.text):
+                    raise CannotRun(f"line {line.number}: a superseded note opens on a line indented four "
+                                    "columns, which may be code; indent the note less")
                 opened, at = line.number, note.start()
             end = text.find(")*", at)
             stop = len(text) if end < 0 else end + 2
@@ -129,7 +142,7 @@ def without_notes(blocks):
         yield line, text
     if opened:
         raise CannotRun(f"line {opened}: a superseded note does not close; end it with )* before "
-                        "a blank line, a heading, a fence or a comment")
+                        "a blank line or a line that may start another block")
 
 
 def link_targets(line, text, openers):
@@ -154,13 +167,23 @@ def citations(text):
     refused = markdown_blocks.unsupported(blocks)
     if refused is not None:
         raise CannotRun(f"line {refused.number}: {markdown_blocks.refusal(refused)}")
+    for line in blocks:
+        if UNUSUAL.search(line.text):
+            raise CannotRun(f"line {line.number}: holds whitespace other than a space or a tab, a "
+                            "control character or a byte order mark; write a plain space")
     section = None                         # the level of the superseded section being read
+    above = ""                             # the text line above, without quote markers
     for line, current in without_notes(blocks):
         if line.kind == "heading":
             if section is not None and line.level <= section:
                 section = None
             if section is None and SUPERSEDED_HEADING.match(line.heading):
                 section = line.level
+        elif section is not None and line.kind == "text" and (
+                MAY_BE_HEADING.match(line.text) or above and UNDERLINE.match(line.text)):
+            raise CannotRun(f"line {line.number}: may be a heading, which would end the superseded "
+                            "section; write a heading as # at column 0, and a blank line above a break")
+        above = line.text.strip(" \t>") if line.kind == "text" else ""
         if section is None:
             for match in TOKEN.finditer(current):
                 yield line.number, "path", match.group(1).rstrip(".").rstrip("/")

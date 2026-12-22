@@ -307,11 +307,45 @@ class SpecPathsTest(unittest.TestCase):
 
     def test_a_note_that_does_not_close_in_its_text_is_refused(self):
         for end in ("", "\n\nLater )*", "\n```\n)*\n```", "\n## Next )*", "\n<!-- c )* -->",
-                    "\n```\nx\n```\nlater )*", "\n## Next\nlater )*"):
+                    "\n```\nx\n```\nlater )*", "\n## Next\nlater )*",
+                    "\n> later )*", "\n- later )*", "\n  2. later )*", "\n***\nlater )*", "\n    # x )*",
+                    "\n---|:--\nlater )*"):
             with self.subTest(end=end):
                 self.setUp()
                 self.refused("*(Superseded 2026-12-17: open, `src/gone/x.c`" + end, 5,
                              "a superseded note does not close")
+
+    def test_a_note_in_a_quote_ends_at_its_blank_line(self):
+        self.refused("> *(Superseded 2026-12-17: old\n>\n> [gone](gone.md)\n>\n> end)*", 5,
+                     "a superseded note does not close")
+
+    def test_a_note_that_may_open_in_indented_code_is_refused(self):
+        for indent in ("    ", "\t", "  \t"):
+            with self.subTest(indent=indent):
+                self.setUp()
+                self.refused(f"{indent}*(Superseded 2026-12-17: x\n[a](gone.md))*", 5,
+                             "a superseded note opens on a line indented four columns")
+
+    def test_what_may_end_a_superseded_section_is_refused(self):
+        for body, number in (("- item\n\n    ## Live", 9), ("- item\n\n\t## Live", 9), ("1.  a\n    - # Live", 8),
+                             ("The count was\n14. It rose.\n---", 9),
+                             ("The count was\n14. It rose.\n===", 9), ("- a\n  ===", 8), ("- a\n-", 8)):
+            with self.subTest(body=body):
+                self.setUp()
+                self.refused(f"## Superseded\n\n{body}\n\n[gone](gone.md)", number, "")
+        self.assertEqual(self.other("## Superseded\n\nold\n\n---\n\n[gone](gone.md)").returncode, 0)
+
+    def test_a_higher_heading_ends_a_superseded_section(self):
+        result = self.other("## Old\n\n### Superseded\n\n[a](old.md)\n\n## Live\n\n[a](gone.md)")
+        self.assertEqual(self.problems(result), [f"{OTHER}:13: link to gone.md, which is not in the tree"])
+
+    def test_unusual_whitespace_is_refused(self):
+        for char in "\ufeff\x0c\x0b\x00\x1f\x7f\x85\xa0\u2028":
+            with self.subTest(char=char):
+                self.setUp()
+                self.refused(f"See{char}x.", 5, "holds whitespace other than a space or a tab")
+        self.change({OTHER: "\ufeff```\nx\n```\n\n[gone](gone.md)\n"})
+        self.assertEqual(self.check().returncode, 2)
 
     def test_a_note_opens_in_text_only(self):
         for body in ("## Was *(Superseded 2026-12-17: `src/gone/x.c`)*",
@@ -330,7 +364,7 @@ class SpecPathsTest(unittest.TestCase):
     def test_a_definition_in_superseded_text_is_checked(self):
         # It defines its label for the whole document. A link there is exempt.
         for body, number in (("## Superseded\n\n[x](old.md)\n\n[r]: gone.md", 9),
-                             ("*(Superseded 2026-12-17: [x](old.md)\n- [r]: gone.md\nend)*", 6)):
+                             ('[r *(Superseded 2026-12-17: x]: gone.md ")*"', 5)):
             with self.subTest(body=body):
                 self.setUp()
                 self.assertEqual(self.problems(self.other(body)),
@@ -430,7 +464,8 @@ class SpecPathsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.setUp()
                 self.assertEqual(self.other(text).returncode, 0, text)
-        self.assertEqual(self.other("[a](gone.md:12)").returncode, 1)
+        for target in ("gone.md:12", "https:gone.md"):
+            self.assertEqual(self.other(f"[a]({target})").returncode, 1)
 
     def test_no_live_link_passes_unreported(self):
         # Each case holds the relative targets GitHub's Markdown library shows as links: every

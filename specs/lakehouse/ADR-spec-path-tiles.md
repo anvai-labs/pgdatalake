@@ -22,7 +22,7 @@ or refuse too much, which the author sees.
 
 ### Evidence
 
-- On the 134 specs checked at `0799ccfe2c0`, both readers give the same 2,562
+- On the 134 specs checked at `0799ccfe2c0`, both readers give the same 2,575
   citations. One line of RULES section 7 needed rewording.
 - [The cases file](../../scripts/spec_path_cases.json) holds the documents of
   the tiles and of #520 that have a live relative link, with the targets that
@@ -32,7 +32,11 @@ or refuse too much, which the author sees.
   scan missed no live relative link; the previous reader missed one or more in
   1,140. It refused 34,132 of them, the previous reader 15,799. Over 14 other
   generators of 3,000 documents each, every miss was in superseded text.
-- The check is 244 lines instead of 1,207.
+- On 600,000 random documents rich in superseded sections and notes, with
+  their extents taken from the rendered HTML, three reads differ. In each the
+  link lies inside the note's own marks. The first head of this change missed
+  364 in 100,000, which its review found.
+- The check is 267 lines instead of 1,257.
 
 ### Trade-offs
 
@@ -40,7 +44,8 @@ or refuse too much, which the author sees.
    fenced block or reword it.
 2. Targets are plain: no angle brackets, parentheses, spaces or backslashes.
 3. What is superseded is defined on the source text, not on the rendered
-   page. A note must close before its text ends. This exemption and fenced
+   page. Where a line may end that text and the check cannot tell, it refuses
+   the line. This exemption and fenced
    code, for links, are the only text left out. Headings and fences still
    come from the shared block reader, which refuses what it cannot tell.
 4. Change the check again only for a dead link that passes silently outside

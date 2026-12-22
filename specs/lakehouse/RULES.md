@@ -419,8 +419,9 @@ A superseded section is one whose heading begins with `Superseded`, after an
 optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
 runs to the next heading of the same or a higher level. An inline note opens
 with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
-…)*`) and closes with `)*`, before the next blank line, heading, code fence or
-HTML comment. A note does not open in a heading or a fenced code block.
+…)*`) and closes with `)*`, before a blank line or a line that may start another
+block: a heading, fence, comment, list item, quote, break or table. A note does
+not open in a heading, in a fenced code block or on a line indented four columns.
 
 A spec cites a repository path only where the path exists in the tree, and
 so must each of its relative links. This holds for the Markdown files under
@@ -433,6 +434,10 @@ after every closing bracket that a `(` or a colon follows, wherever it stands
 outside fenced code, so no Markdown rule can hide a dead link from it.
 Write what it can read:
 
+- spaces and tabs as the only whitespace on a line, without control characters
+  or a byte order mark;
+- in a superseded section, no indented heading, and a blank line above a run of
+  hyphens or equals signs, which may otherwise be a heading's underline;
 - each link and each definition on one line, with a plain target: letters,
   digits and the punctuation of a path or URL, without spaces, parentheses,
   backslashes or angle brackets. A title stands in double quotes;
@@ -440,7 +445,7 @@ Write what it can read:
 - code that holds a bracket pair and then `(` or a colon in a fenced block;
 - no footnote definitions, setext headings, carriage returns or HTML blocks
   other than comments, and each heading, fence, comment and block quote at
-  column 0. The message names the line.
+  column 0. The check refuses what it finds of these and names the line.
 
 Text in an HTML comment is checked too. In superseded text a definition's
 target is checked, since it holds for the whole document; nothing else is.
@@ -489,7 +494,7 @@ every tagged release.
    - upstream regress suite via `meson test --suite setup && meson test
      --suite regress` (must stay 100% green — a fork that breaks upstream
      behavior fails the smoke test even if iceberg tests pass).
-     *(Superseded 2026-11-19: originally this step ran autoconf `make check`;
+   *(Superseded 2026-11-19: originally this step ran autoconf `make check`;
      the autoconf and meson builds cannot coexist in one source tree — meson
      setup errors on configure-generated files — and meson is the primary
      build system. The upstream `parallel_schedule` suite runs unchanged
