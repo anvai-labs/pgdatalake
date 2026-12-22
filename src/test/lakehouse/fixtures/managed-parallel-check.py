@@ -242,6 +242,10 @@ def check_cursor_identity(db, headers):
         run("CREATE VIEW par_invoker WITH (security_invoker = true) AS SELECT score FROM events")
         run("GRANT USAGE ON SCHEMA public TO par_peer")
         run("GRANT SELECT ON events, par_definer, par_invoker TO par_peer")
+        run("CREATE TABLE par_parent (score bigint, label text)")
+        run("ALTER TABLE events INHERIT par_parent")
+        run("CREATE VIEW par_parent_definer AS SELECT score FROM par_parent")
+        run("GRANT SELECT ON par_parent, par_parent_definer TO par_peer")
 
         # The correlated LIMIT makes each FETCH read a separate pass.
         peer, owner = "SET LOCAL ROLE par_peer", "RESET ROLE"
@@ -249,7 +253,10 @@ def check_cursor_identity(db, headers):
                 ("par_definer", peer, peer, "fixture"),
                 ("events", peer, owner, "peer"),
                 ("events", owner, peer, "fixture"),
-                ("par_invoker", peer, owner, "peer")):
+                ("par_invoker", peer, owner, "peer"),
+                ("par_parent", peer, owner, "peer"),
+                ("par_parent", owner, peer, "fixture"),
+                ("par_parent_definer", peer, peer, "fixture")):
             query = (f"SELECT k, score FROM (VALUES (1), (2)) v(k) CROSS JOIN LATERAL "
                      f"(SELECT score FROM {relation} WHERE score = v.k LIMIT 1) s")
             run(declared)
@@ -267,6 +274,11 @@ def check_cursor_identity(db, headers):
                     relation, declared, role, k, "unexpected mapping for Parquet GET")
                 assert sum(path.endswith("/tables/events") for _, path, _ in requests) == (k == 1)
             run("CLOSE c")
+
+        # Compare the raw permission entries even when both resolve to
+        # the current user. The table callback cannot distinguish the arms.
+        run(owner)
+        run("SELECT score FROM events UNION ALL SELECT score FROM par_parent_definer", "0A000")
         run("ROLLBACK")
 
 

@@ -26,6 +26,9 @@
 #include "access/parallel.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "nodes/pathnodes.h"
+#include "parser/parse_relation.h"
+#include "parser/parsetree.h"
 #include "utils/memutils.h"
 #include "utils/lsyscache.h"
 
@@ -242,6 +245,55 @@ lakehouse_identity_exec_start(QueryDesc *queryDesc, int eflags)
 	}
 }
 
+/*
+ * Core checks the named parent for an inherited scan. Its child RTE has
+ * no permission entry. Follow the plan's RT indexes, since the same table
+ * may occur through several views. UNION ALL has no inheritance link.
+ * Only managed lookups pay for this walk. Ordinary plans have no links.
+ */
+static void
+lakehouse_inherited_role(PlannedStmt *pstmt, Oid relid, Oid *checked, bool *seen)
+{
+	ListCell   *lc;
+
+	foreach(lc, pstmt->appendRelations)
+	{
+		AppendRelInfo *app = lfirst_node(AppendRelInfo, lc);
+		RangeTblEntry *rte;
+		RTEPermissionInfo *pinfo;
+
+		if (!OidIsValid(app->parent_reloid))
+			continue;
+		rte = rt_fetch(app->child_relid, pstmt->rtable);
+		if (rte->relid != relid || rte->perminfoindex != 0)
+			continue;
+		for (;;)
+		{
+			ListCell   *ancestor;
+			Index		parent = app->parent_relid;
+
+			rte = rt_fetch(parent, pstmt->rtable);
+			if (rte->perminfoindex != 0)
+				break;
+
+			/* Intermediate partitioned tables are themselves children. */
+			foreach(ancestor, pstmt->appendRelations)
+			{
+				app = lfirst_node(AppendRelInfo, ancestor);
+				if (app->child_relid == parent && OidIsValid(app->parent_reloid))
+					break;
+			}
+			if (ancestor == NULL)
+				elog(ERROR, "missing lakehouse inheritance parent for relation %u", relid);
+		}
+		pinfo = getRTEPermissionInfo(pstmt->permInfos, rte);
+		if (*seen && *checked != pinfo->checkAsUser)
+			lakehouse_refuse_two_identities(relid);
+		*checked = pinfo->checkAsUser;
+		*seen = true;
+	}
+}
+
 Oid
 lakehouse_checked_role_for_rel(Oid relid)
 {
@@ -279,6 +331,7 @@ lakehouse_checked_role_for_rel(Oid relid)
 			checked = pinfo->checkAsUser;
 			seen = true;
 		}
+		lakehouse_inherited_role(starting_pstmt, relid, &checked, &seen);
 		return seen ? checked : InvalidOid;
 	}
 
@@ -307,6 +360,8 @@ lakehouse_checked_role_for_rel(Oid relid)
 		checked = frame->roles[i].role;
 		seen = true;
 	}
+
+	lakehouse_inherited_role(frame->estate->es_plannedstmt, relid, &checked, &seen);
 
 	/*
 	 * Compare raw checkAsUser values first. Direct and security_invoker reads
