@@ -371,6 +371,9 @@ through deletion or refuse. A one-time main-ref check is insufficient.
 
 These fences and reservations are prerequisites. The current publisher
 lock by relid and a future compaction lock by relid cannot supply them.
+*(Corrected 2026-12-22: the compaction lock is no longer future. Binpack
+takes the publisher's advisory lock by relid, and that lock still cannot
+supply them.)*
 
 ## Acceptance
 
