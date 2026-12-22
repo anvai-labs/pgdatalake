@@ -163,6 +163,84 @@
         ]
       ],
       "desired": []
+    },
+    "list_code": {
+      "reason": "Five spaces after a bullet begin code, not a reference definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "Paragraph.\n-     [r]: gone.md\\\n\n[y][r]",
+          "control": "Paragraph.\n-     [r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          2,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": []
+    },
+    "indent_span": {
+      "reason": "The renderers disagree on indented code immediately after a definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #ok\\\n    `before\n`[y](gone.md)`",
+          "control": "[r]: #ok\\\n\n    [s]: gone.md\n\n[y][s]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: possible indented code immediately after a reference definition; leave a blank line before code or unindent prose"
+    },
+    "indent_ref": {
+      "reason": "The renderers disagree on indented code immediately after a definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #ok\\\n    [s]: gone.md\n\n[y][s]",
+          "control": "[r]: #ok\\\n\n    [s]: gone.md\n\n[y][s]"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: possible indented code immediately after a reference definition; leave a blank line before code or unindent prose"
+    },
+    "adjacent_ordered": {
+      "reason": "The renderers disagree on a noninterrupting ordered marker after a definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #ok\\\n2. [s]: #x`\n`[y](gone.md)`",
+          "control": "[r]: #ok\\\n\n2. [s]: #x`\n`[y](gone.md)`"
+        }
+      ],
+      "known": [],
+      "desired": "line 2: ambiguous list marker immediately after a reference definition; leave a blank line before the list"
+    },
+    "list_definition": {
+      "reason": "Four spaces after a bullet can precede a real definition",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "Paragraph.\n-    [r]: gone.md\\\n\n[y][r]",
+          "control": "Paragraph.\n-    [r]: #ok\\\n\n[y][r]"
+        }
+      ],
+      "known": [
+        [
+          2,
+          "link",
+          "gone.md\\"
+        ]
+      ],
+      "desired": [
+        [
+          2,
+          "link",
+          "gone.md\\"
+        ]
+      ]
     }
   }
 }

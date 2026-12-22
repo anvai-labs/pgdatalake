@@ -646,6 +646,20 @@ def paragraphs(blocks):
             raise CannotRun(cannot_read("the title of a link reference definition on the line after "
                                         "it; write the definition on one line")
                             .format(number=line.number))
+        adjacent = (found and isinstance(found[-1], Definition) and line is not None
+                    and found[-1].number + 1 == line.number)
+        if adjacent and code and not quiet:
+            # cmark-gfm can keep reading the definition's paragraph where
+            # markdown-it starts code. Pairing spans across that boundary
+            # or skipping the apparent code can both hide a live link.
+            raise CannotRun(cannot_read("possible indented code immediately after a reference "
+                                        "definition; leave a blank line before code or unindent prose")
+                            .format(number=line.number))
+        if (adjacent and markdown_blocks.list_item(lead)
+                and not markdown_blocks.interrupting_item(lead)):
+            raise CannotRun(cannot_read("ambiguous list marker immediately after a reference "
+                                        "definition; leave a blank line before the list")
+                            .format(number=line.number))
         if line is None or line.kind != "text" or quiet or code:
             if paragraph:
                 found.append(paragraph)
@@ -719,7 +733,7 @@ def paragraphs(blocks):
                 "a footnote definition, with which GitHub ends a paragraph wherever the line "
                 "stands; this check cannot read the note; write it in the text")
                 .format(number=line.number))
-        if not paragraph or begins:
+        if begins != CODE and (not paragraph or begins):
             # Where a block starts, a link reference definition is read from its label,
             # past the markers of a list item or a block quote; GitHub shows nothing of it.
             mixed = definition_label_mixed(body)

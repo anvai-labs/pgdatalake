@@ -460,7 +460,10 @@ way, so that it never passes text GitHub shows differently:
   The check refuses a title that opens on the definition line and does
   not close there. It also refuses a definition title on the next line,
   even if indented or spread across several lines. A definition with a
-  title on its own line takes no second title.
+  title on its own line takes no second title. The check refuses apparent
+  indented code or an ordered marker other than 1 immediately after a
+  definition. Leave a blank line before code or a list, or unindent prose.
+  Indented code after a list marker defines no link.
   A definition is read wherever a block starts, past list or block-quote
   markers too. A blank line separates a definition from a new paragraph.
   A definition cannot interrupt prose. The check conservatively tests
