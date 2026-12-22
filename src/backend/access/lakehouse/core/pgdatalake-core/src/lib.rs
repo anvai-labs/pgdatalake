@@ -51,6 +51,7 @@ mod read_policy;
 mod read_policy_tests;
 pub mod read_pricing;
 mod read_profile;
+mod read_root;
 #[cfg(all(test, feature = "host-integration"))]
 mod read_task_tests;
 mod read_tile;

@@ -82,7 +82,7 @@ impl PublicationStorage<'_> {
             ));
         }
         let read = || {
-            let (io, key) = crate::scan::open_for(location, Some(self.s3))?;
+            let (io, key) = crate::read_root::open_for(location, Some(self.s3))?;
             io.sha256_bounded(&key, self.max_bytes, self.read_timeout)
         };
         read().map_err(|err| match err {

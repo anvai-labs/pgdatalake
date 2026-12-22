@@ -1,7 +1,6 @@
 //! How a planned read opens the objects it reads (spec 23 §4).
 
-use crate::read_binding::ScopedReadRoot;
-use crate::scan::{open_read_object, open_read_object_through};
+use crate::read_root::{open_read_object, open_read_object_through, ScopedReadRoot};
 #[cfg(feature = "host-integration")]
 use crate::storage::{parse_location, Location};
 use crate::storage::{S3Options, StorageError, StorageIo};
