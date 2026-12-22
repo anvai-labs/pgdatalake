@@ -1,8 +1,8 @@
 //! The JSON of run requests and records. Hosts store these bytes and compare
 //! their digests, so both the text and every refusal are fixed here.
-use pgdatalake_core::catalog::run_input::{
-    MetadataIdentity, ResolutionSource, RunInput, RunInputError, RunRecord, RunRequest, Selection,
-    SnapshotPin,
+use anvai_io_contracts::run_input::{
+    MetadataIdentity, RecordWire, ReleaseWire, RequestWire, ResolutionSource, RunInput,
+    RunInputError, Selection, SnapshotPin,
 };
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
@@ -12,12 +12,12 @@ const INPUT: &str = r#"{"resolved_by":"catalog","authority":"warehouse-a","profi
 const RELEASE: &str = r#"{"kind":"release","publisher":"p","name":"n","revision":"r"}"#;
 
 fn request(raw: &str) -> Result<(), RunInputError> {
-    RunRequest::decode(raw.as_bytes()).map(drop)
+    RequestWire::decode(raw.as_bytes()).map(drop)
 }
 
 /// The text the decoded record is written as.
 fn record(raw: &str) -> Result<String, RunInputError> {
-    let record = RunRecord::decode(raw.as_bytes())?;
+    let record = RecordWire::decode(raw.as_bytes())?;
     Ok(serde_json::to_string(&record).unwrap())
 }
 
@@ -425,4 +425,79 @@ fn refusals_say_what_kind_of_check_failed() {
     ] {
         assert_eq!(error.to_string(), text);
     }
+}
+
+/// The shape is checked first and the values second. The host judges the
+/// record in between, so a refusal must come from the same step as before.
+#[test]
+fn a_release_manifest_is_checked_in_two_steps() {
+    let member = format!(
+        r#"{{"authority":"a","table_uuid":"ea230505-d856-4ebe-9f70-09f007f68e4c","ref":"main","snapshot_id":"9007199254740993","schema_id":0,"metadata_identity":{{"kind":"sha256","value":"{HASH}"}}}}"#
+    );
+    let good = format!(
+        r#"{{"version":1,"kind":"release","publisher":"p","name":"n","revision":"r","members":{{"orders":{member}}}}}"#
+    );
+    let checked = |raw: &str| ReleaseWire::decode(raw.as_bytes()).unwrap().validate();
+    let release = checked(&good).unwrap();
+    assert_eq!(release.publisher, "p");
+    assert_eq!(release.name, "n");
+    assert_eq!(release.revision, "r");
+    let orders = &release.members["orders"];
+    assert_eq!(orders.authority, "a");
+    assert_eq!(orders.reference, "main");
+    assert_eq!(orders.snapshot_id, Some(9_007_199_254_740_993));
+    assert_eq!(orders.schema_id, 0);
+    assert_eq!(
+        orders.table_uuid.to_string(),
+        "ea230505-d856-4ebe-9f70-09f007f68e4c"
+    );
+    assert_eq!(
+        orders.metadata_identity,
+        MetadataIdentity::Sha256(HASH.into())
+    );
+    let empty = edit(&good, r#""9007199254740993""#, "null");
+    assert_eq!(checked(&empty).unwrap().members["orders"].snapshot_id, None);
+
+    for (from, to) in [
+        (r#""version":1"#, r#""version":1,"extra":0"#),
+        (r#""version":1,"#, ""),
+        (r#""kind":"release","#, ""),
+        (r#""name":"n","#, ""),
+        (r#""schema_id":0"#, r#""schema_id":0,"extra":0"#),
+        (r#""schema_id":0,"#, ""),
+        (r#""snapshot_id":"9007199254740993","#, ""),
+        (r#""9007199254740993""#, "9007199254740993"),
+        ("ea230505-", "EA230505-"),
+        (&member, "[]"),
+        (
+            r#"{"orders":"#,
+            &format!(r#"{{"orders":{member},"orders":"#),
+        ),
+    ] {
+        let said = ReleaseWire::decode(edit(&good, from, to).as_bytes()).err();
+        assert_eq!(said, Some(RunInputError::InvalidWire), "{to}");
+    }
+    let invalid = RunInputError::InvalidWire;
+    for (from, to, wrong) in [
+        (
+            r#""version":1"#,
+            r#""version":2"#,
+            RunInputError::UnsupportedVersion,
+        ),
+        (r#""kind":"release""#, r#""kind":"draft""#, invalid),
+        (&member, "", invalid),
+        (r#""orders""#, r#"" ""#, invalid),
+        (r#""authority":"a""#, r#""authority":"""#, invalid),
+        (r#""ref":"main""#, r#""ref":" ""#, invalid),
+        (r#""schema_id":0"#, r#""schema_id":-1"#, invalid),
+        (r#""value":"d2"#, r#""value":"D2"#, invalid),
+    ] {
+        let mut bad = edit(&good, from, to);
+        if to.is_empty() {
+            bad = edit(&bad, r#"{"orders":}"#, "{}");
+        }
+        assert_eq!(checked(&bad).err(), Some(wrong), "{to}");
+    }
+    let unlisted = edit(&empty, r#""sha256""#, r#""manifest_list_sha256""#);
+    assert_eq!(checked(&unlisted).err(), Some(invalid));
 }
