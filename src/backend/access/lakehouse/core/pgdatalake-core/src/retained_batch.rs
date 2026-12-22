@@ -8,6 +8,7 @@
     )
 )]
 mod payload;
+pub(crate) mod port;
 
 use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
@@ -17,6 +18,7 @@ pub(crate) use payload::retain_buffer;
 #[cfg(any(test, feature = "host-integration"))]
 pub(crate) use payload::retain_indexed;
 use payload::Projection;
+use port::{Consumers, Credit, CreditClass, HostGrant};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,7 +77,7 @@ impl From<ArrowError> for RetainedBatchError {
 #[derive(Clone, Debug)]
 pub struct RetainedBatch {
     batch: RecordBatch,
-    _reservation: Arc<Reservation>,
+    _reservation: Arc<Credit>,
 }
 
 impl RetainedBatch {
@@ -102,24 +104,23 @@ pub struct VisibleBatchStats {
 
 // Erase the host type once at the reservation boundary. Neither its
 // callback nor its release state may appear in Reader diagnostics.
+type Grant = Box<dyn HostGrant>;
+
 #[derive(Clone)]
-struct OutputFunding(Arc<dyn Fn(NonZeroUsize) -> Option<OutputLease> + Send + Sync>);
+struct HostFunding(Arc<dyn Fn(NonZeroUsize) -> Option<Grant> + Send + Sync>);
 
-struct OutputLease {
-    _grant: Box<dyn Send + Sync>,
-}
-
-impl fmt::Debug for OutputFunding {
+impl fmt::Debug for HostFunding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("OutputFunding")
+        f.write_str("HostFunding")
     }
 }
 
-impl fmt::Debug for OutputLease {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("OutputLease")
-    }
+/// A `funded` lease has no way to give back a part.
+struct WholeLease<G> {
+    _lease: G,
 }
+
+impl<G: Send + Sync + 'static> HostGrant for WholeLease<G> {}
 
 /// Optional process-local capacity shared by recorded reads. Clones share
 /// limits and any host funding source. Cache authority and cancellation stay with each caller.
@@ -128,6 +129,9 @@ pub struct ReaderAdmission {
     ranges: Option<crate::range_admission::RangeAdmission>,
     streams: Arc<StreamLimit>,
     output: RetentionLimit,
+    execution: RetentionLimit,
+    retention: RetentionLimit,
+    consumers: Consumers,
 }
 
 #[derive(Debug)]
@@ -147,6 +151,10 @@ impl ReaderAdmission {
                 active: AtomicUsize::new(0),
             }),
             output: RetentionLimit::new(max_batches, max_bytes),
+            // No capacity until a host funds them.
+            execution: RetentionLimit::new(usize::MAX, 0),
+            retention: RetentionLimit::new(usize::MAX, 0),
+            consumers: Consumers::default(),
         }
     }
 
@@ -165,10 +173,8 @@ impl ReaderAdmission {
         try_reserve: impl Fn(NonZeroUsize) -> Option<G> + Send + Sync + 'static,
     ) -> Self {
         let mut owner = Self::new(max_streams, max_batches, max_bytes);
-        owner.output.funding = Some(OutputFunding(Arc::new(move |bytes| {
-            try_reserve(bytes).map(|grant| OutputLease {
-                _grant: Box::new(grant),
-            })
+        owner.output.funding = Some(HostFunding(Arc::new(move |bytes| {
+            try_reserve(bytes).map(|lease| Box::new(WholeLease { _lease: lease }) as Grant)
         })));
         owner
     }
@@ -228,27 +234,11 @@ impl Drop for StreamPermit {
     }
 }
 
-#[derive(Debug)]
-struct Reservation {
-    _host: Option<OutputLease>,
-    usage: Arc<Mutex<VisibleBatchStats>>,
-    shared: Option<Arc<Mutex<VisibleBatchStats>>>,
-    bytes: usize,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        for counter in std::iter::once(&self.usage).chain(&self.shared) {
-            let mut usage = crate::lock::lock(counter);
-            usage.retained_batches -= 1;
-            usage.retained_bytes -= self.bytes;
-        }
-    }
-}
-
+/// The limit and the live charges of one class, or of one plan's output.
+/// Outside `Output` a "batch" is one credit.
 #[derive(Clone, Debug)]
 struct RetentionLimit {
-    funding: Option<OutputFunding>,
+    funding: Option<HostFunding>,
     max_batches: usize,
     max_bytes: usize,
     usage: Arc<Mutex<VisibleBatchStats>>,
@@ -310,7 +300,14 @@ impl RetainedBatchBudget {
     pub(crate) fn retain(&self, batch: RecordBatch) -> Result<RetainedBatch, RetainedBatchError> {
         let projection = Projection::compact(batch)?;
         let delivered_bytes = projection.delivered_bytes;
-        let (batch, reservation) = projection.fund(|bytes| self.reserve(bytes))?;
+        let (batch, reservation) = projection.fund(|bytes| {
+            reserve(
+                CreditClass::Output,
+                &self.local,
+                self.shared.as_ref(),
+                bytes,
+            )
+        })?;
         {
             let mut usage = crate::lock::lock(&self.local.usage);
             usage.delivered_buffer_bytes =
@@ -333,41 +330,49 @@ impl RetainedBatchBudget {
         }
         Ok(())
     }
+}
 
-    fn reserve(&self, bytes: usize) -> Result<Reservation, RetainedBatchError> {
-        // A lease acquired before the final checks drops after both
-        // guards on every refusal. Never invoke host code under a lock.
-        let mut host = None;
-        if let (Some(pool), Some(size)) = (&self.shared, NonZeroUsize::new(bytes)) {
-            if let Some(OutputFunding(reserve)) = &pool.funding {
-                self.local.check_limits(&self.local.stats(), bytes)?;
-                pool.check_limits(&pool.stats(), bytes)?;
-                host = Some(reserve(size).ok_or(RetainedBatchError::HostUnavailable)?);
-            }
+/// Charge `bytes` to a plan and its owner together, or to an owner alone.
+fn reserve(
+    class: CreditClass,
+    first: &RetentionLimit,
+    shared: Option<&RetentionLimit>,
+    bytes: usize,
+) -> Result<Credit, RetainedBatchError> {
+    // A lease acquired before the final checks drops after both
+    // guards on every refusal. Never invoke host code under a lock.
+    let mut host = None;
+    if let (Some(HostFunding(ask)), Some(size)) =
+        (&shared.unwrap_or(first).funding, NonZeroUsize::new(bytes))
+    {
+        for limit in std::iter::once(first).chain(shared) {
+            limit.check_limits(&limit.stats(), bytes)?;
         }
-        // Always lock private then shared. Check both before updating either,
-        // including the plan's peak. A preflight slot check alone can race.
-        let mut local = crate::lock::lock(&self.local.usage);
-        self.local.check_limits(&local, bytes)?;
-        let mut shared = if let Some(pool) = &self.shared {
-            let usage = crate::lock::lock(&pool.usage);
-            pool.check_limits(&usage, bytes)?;
-            Some(usage)
-        } else {
-            None
-        };
-        for usage in std::iter::once(&mut *local).chain(shared.as_deref_mut()) {
-            usage.retained_batches += 1;
-            usage.retained_bytes += bytes;
-            usage.peak_retained_bytes = usage.peak_retained_bytes.max(usage.retained_bytes);
-        }
-        Ok(Reservation {
-            _host: host,
-            usage: self.local.usage.clone(),
-            shared: self.shared.as_ref().map(|pool| pool.usage.clone()),
-            bytes,
-        })
+        host = Some(ask(size).ok_or(RetainedBatchError::HostUnavailable)?);
     }
+    // Always lock private then shared. Check both before updating either,
+    // including the plan's peak. A preflight slot check alone can race.
+    let mut usage = crate::lock::lock(&first.usage);
+    first.check_limits(&usage, bytes)?;
+    let mut shared_usage = if let Some(pool) = shared {
+        let usage = crate::lock::lock(&pool.usage);
+        pool.check_limits(&usage, bytes)?;
+        Some(usage)
+    } else {
+        None
+    };
+    for usage in std::iter::once(&mut *usage).chain(shared_usage.as_deref_mut()) {
+        usage.retained_batches += 1;
+        usage.retained_bytes += bytes;
+        usage.peak_retained_bytes = usage.peak_retained_bytes.max(usage.retained_bytes);
+    }
+    Ok(Credit::new(
+        class,
+        host,
+        first.usage.clone(),
+        shared.map(|pool| pool.usage.clone()),
+        bytes,
+    ))
 }
 
 #[cfg(test)]
@@ -596,3 +601,6 @@ mod ownership_tests;
 
 #[cfg(test)]
 mod funding_tests;
+
+#[cfg(test)]
+mod port_tests;
