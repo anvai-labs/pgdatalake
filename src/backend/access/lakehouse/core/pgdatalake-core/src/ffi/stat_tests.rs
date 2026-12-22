@@ -8,7 +8,8 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 /// `pg_datalake_scan_column_stats_v2` reports the composed manifest metrics
-/// of the pinned snapshot's data files, and nothing else: no origin is contacted and a refusal writes nothing.
+/// of the pinned snapshot's data files, and nothing else: no origin is
+/// contacted and a refusal writes nothing.
 #[test]
 fn column_stats_v2_reports_composed_manifest_metrics() {
     with_retained_locator_plan(|read| {

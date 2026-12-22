@@ -615,15 +615,16 @@ limits of partial coverage.
 
 The composed-manifest-bounds core export landed. The reader composes
 each field's manifest metrics over the pinned snapshot's data files and
-exports them with no data I/O (`pg_datalake_scan_rows`,
-`pg_datalake_scan_column_stats_v2`): counts with their coverage, and
+exports them with no data I/O (`pg_datalake_scan_column_stats_v2`; a second
+export, `pg_datalake_scan_rows`, had no C caller and was deleted on
+2026-12-22): counts with their coverage, and
 table-wide lower/upper bounds decoded per the Iceberg encodings with
 promotion by byte length. It passed 13 new Rust tests (decode, promotion
 factors written out as literals, either-bound detection, symmetric bound
 ordering, coverage, inverted bounds, the ABI struct and the accessor
 against a real scan session) inside a 446/446 Rust suite, and the generated
 C header
-carries the struct, the type enum and both functions. It is not read by
+carries the struct, the type enum and the function. It is not read by
 the planner yet: the provider, its GUC and the `ANALYZE` sampler fix are
 the next slices. [Contract](19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector)
 

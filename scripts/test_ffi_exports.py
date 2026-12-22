@@ -13,8 +13,8 @@ LAKE = Path(__file__).resolve().parent.parent / 'src/backend/access/lakehouse'
 
 def exports():
     for path in sorted((LAKE / 'core/pgdatalake-core/src').rglob('*.rs')):
-        # An attribute stands alone on its line; prose mentions do not count.
-        for after in re.split(r'^#\[(?:unsafe\()?no_mangle\)?\]$', path.read_text(), flags=re.M)[1:]:
+        # An attribute opens its line; prose mentions do not count.
+        for after in re.split(r'^\s*#\[(?:unsafe\()?no_mangle\)?\]', path.read_text(), flags=re.M)[1:]:
             yield re.search(r'\bfn (\w+)', after)[1]
 
 

@@ -252,7 +252,7 @@ fn helper_text_follows_the_current_live_batch_without_advancing() {
                 &raw mut session,
                 file,
                 projection.as_ptr(),
-                None,
+                Some(super::tests::keep_reading),
                 err.0.as_mut_ptr(),
                 err.0.len(),
             );
