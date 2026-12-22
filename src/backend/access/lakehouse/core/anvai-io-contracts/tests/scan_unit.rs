@@ -1,0 +1,829 @@
+//! `ScanUnit` v1: its JSON, what the tag covers, the inventory bytes and every
+//! check that needs no I/O, clock or key. `fixtures/scan_unit_v1.py` computes
+//! the expected bytes from the specification, without this crate.
+use anvai_io_contracts::run_input::{MetadataIdentity, RunInput, SnapshotPin};
+use anvai_io_contracts::scan_unit::{
+    check_coverage, write_inventory, InventoryDelete, InventoryFile, ScanUnit, ScanUnitClaims,
+    ScanUnitRefusal as Refusal, SealedScanUnit, TrustedInventory, MAX_TAG_BYTES, MAX_UNIT_BYTES,
+};
+use serde_json::Value;
+use std::cell::Cell;
+
+const FIXTURE: &str = include_str!("fixtures/scan-unit-v1.json");
+
+fn fixture(key: &str) -> String {
+    let all: Value = serde_json::from_str(FIXTURE).unwrap();
+    all[key].as_str().unwrap().to_owned()
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    assert_eq!(text.len() % 2, 0);
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn digest(key: &str) -> [u8; 32] {
+    hex(&fixture(key)).try_into().unwrap()
+}
+
+fn input() -> RunInput {
+    let unit: Value = serde_json::from_str(&fixture("unit")).unwrap();
+    serde_json::from_value(unit["input"].clone()).unwrap()
+}
+
+/// The claims of the fixture, written out by hand.
+fn claims() -> ScanUnitClaims {
+    ScanUnitClaims {
+        audience: "reader-a".into(),
+        statement: "nightly-17".into(),
+        epoch: u64::MAX,
+        partition: 0,
+        input: input(),
+        predicate: Some(digest("predicate_sha256")),
+        inventory: digest("inventory_sha256"),
+        tasks: 3,
+        max_files: 2,
+        target_file_bytes: 64 << 20,
+        start: 0,
+        end: 2,
+        expires_at_ms: 1_798_000_000_000,
+    }
+}
+
+fn unit(change: impl Fn(&mut ScanUnitClaims)) -> ScanUnit {
+    let mut claims = claims();
+    change(&mut claims);
+    ScanUnit::new(claims).unwrap()
+}
+
+fn refused(change: impl Fn(&mut ScanUnitClaims)) -> Refusal {
+    let mut claims = claims();
+    change(&mut claims);
+    ScanUnit::new(claims).unwrap_err()
+}
+
+/// A keyed checksum. It shows which bytes a tag covers and secures nothing.
+fn toy_tag(message: &[u8]) -> Vec<u8> {
+    let sum = b"key"
+        .iter()
+        .chain(message)
+        .fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
+            (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    sum.to_be_bytes().to_vec()
+}
+
+fn judge(message: &[u8], tag: &[u8]) -> Result<(), Refusal> {
+    if toy_tag(message) == tag {
+        Ok(())
+    } else {
+        Err(Refusal::InvalidTag)
+    }
+}
+
+/// Open JSON whose tag the host accepts, so that only its content can refuse.
+fn open(json: &str) -> Result<ScanUnit, Refusal> {
+    SealedScanUnit::new(json.into(), vec![1])?.open("reader-a", |_, _| Ok(()))
+}
+
+/// Replace the only occurrence, so that a stale case cannot pass.
+fn edit(text: &str, from: &str, to: &str) -> String {
+    assert_eq!(text.matches(from).count(), 1, "{from} in {text}");
+    text.replace(from, to)
+}
+
+#[test]
+fn a_unit_is_written_and_read_byte_for_byte() {
+    let json = fixture("unit");
+    let sealed = unit(|_| ()).seal(|m| Ok(toy_tag(m))).unwrap();
+    assert_eq!(std::str::from_utf8(sealed.json()).unwrap(), json);
+    let received = SealedScanUnit::new(sealed.json().into(), sealed.tag().into()).unwrap();
+    let opened = received.open("reader-a", judge).unwrap();
+    assert_eq!(opened.claims(), &claims());
+    let none = unit(|c| c.predicate = None).seal(|_| Ok(vec![1])).unwrap();
+    let hash = format!("\"{}\"", fixture("predicate_sha256"));
+    assert_eq!(sealed.json().len() - none.json().len(), hash.len() - 4);
+    let text = edit(&json, &hash, "null");
+    assert_eq!(std::str::from_utf8(none.json()).unwrap(), text);
+    assert_eq!(open(&text).unwrap().claims().predicate, None);
+}
+
+#[test]
+fn the_tag_covers_the_label_and_the_exact_bytes() {
+    let expected = hex(&fixture("message_hex"));
+    unit(|_| ())
+        .seal(|message| {
+            assert_eq!(message, expected);
+            Ok(vec![1])
+        })
+        .unwrap();
+    // Other bytes for the same values are another message, and stay as sent.
+    let spaced = fixture("unit").replace(',', " , ");
+    let sealed = SealedScanUnit::new(spaced.clone().into(), vec![1]).unwrap();
+    let opened = sealed.open("reader-a", |message, tag| {
+        assert_eq!(
+            message,
+            [b"anvai-lake-io/scan-unit/v1\0", spaced.as_bytes()].concat()
+        );
+        assert_eq!(tag, [1]);
+        Ok(())
+    });
+    assert_eq!(opened.unwrap().claims(), &claims());
+}
+
+#[test]
+fn a_change_to_any_member_breaks_the_tag() {
+    let json = fixture("unit");
+    let tag = toy_tag(&hex(&fixture("message_hex")));
+    let other = "0".repeat(64);
+    let (predicate, inventory) = (fixture("predicate_sha256"), fixture("inventory_sha256"));
+    for (from, to) in [
+        (r#""audience":"reader-a""#, r#""audience":"reader-b""#),
+        (r#""statement":"nightly-17""#, r#""statement":"nightly-18""#),
+        (r#""epoch":"18446744073709551615""#, r#""epoch":"1""#),
+        (r#""partition":"0""#, r#""partition":"1""#),
+        ("warehouse-a", "warehouse-b"),
+        (r#""generation":7"#, r#""generation":8"#),
+        ("9007199254740993", "9007199254740992"),
+        ("[7,3]", "[7,3,4]"),
+        (predicate.as_str(), other.as_str()),
+        (inventory.as_str(), other.as_str()),
+        (r#""tasks":"3""#, r#""tasks":"4""#),
+        (r#""max_files":"2""#, r#""max_files":"3""#),
+        (
+            r#""target_file_bytes":"67108864""#,
+            r#""target_file_bytes":"1""#,
+        ),
+        (r#""start":"0""#, r#""start":"1""#),
+        (r#""end":"2""#, r#""end":"3""#),
+        (
+            r#""expires_at_ms":"1798000000000""#,
+            r#""expires_at_ms":"1799000000000""#,
+        ),
+    ] {
+        let changed = edit(&json, from, to);
+        // The change alone is well formed: only the tag can refuse it.
+        SealedScanUnit::new(changed.clone().into(), vec![1])
+            .unwrap()
+            .open(
+                if to.contains("reader-b") {
+                    "reader-b"
+                } else {
+                    "reader-a"
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let sealed = SealedScanUnit::new(changed.into(), tag.clone()).unwrap();
+        assert_eq!(
+            sealed.open("reader-a", judge).unwrap_err(),
+            Refusal::InvalidTag,
+            "{to}"
+        );
+    }
+    // The version cannot change without a new contract, so test it apart.
+    let next = edit(&json, r#""version":1"#, r#""version":2"#);
+    let sealed = SealedScanUnit::new(next.into(), tag).unwrap();
+    assert_eq!(
+        sealed.open("reader-a", judge).unwrap_err(),
+        Refusal::InvalidTag
+    );
+}
+
+#[test]
+fn the_tag_is_judged_before_anything_else_is_read() {
+    let calls = Cell::new(0);
+    let sealed = SealedScanUnit::new(b"not json".to_vec(), vec![1]).unwrap();
+    let said = |answer: Result<(), Refusal>| {
+        sealed.open("reader-b", |_, _| {
+            calls.set(calls.get() + 1);
+            answer
+        })
+    };
+    assert_eq!(
+        said(Err(Refusal::InvalidTag)).unwrap_err(),
+        Refusal::InvalidTag
+    );
+    // The host's own answer is passed on.
+    assert_eq!(
+        said(Err(Refusal::Unavailable)).unwrap_err(),
+        Refusal::Unavailable
+    );
+    assert_eq!(said(Ok(())).unwrap_err(), Refusal::InvalidUnit);
+    assert_eq!(calls.get(), 3);
+    let sealed = SealedScanUnit::new(fixture("unit").into(), vec![1]).unwrap();
+    for other in ["reader-b", "", "reader-a "] {
+        let said = sealed.open(other, |_, _| Ok(()));
+        assert_eq!(said.unwrap_err(), Refusal::WrongAudience, "{other}");
+    }
+    // A signer that fails leaves nothing to send.
+    let failed = unit(|_| ()).seal(|_| Err(Refusal::Unavailable));
+    assert_eq!(failed.err(), Some(Refusal::Unavailable));
+}
+
+#[test]
+fn sizes_are_bounded_before_the_host_hashes_anything() {
+    let json = fixture("unit");
+    let padded = |size: usize| json.clone() + &" ".repeat(size - json.len());
+    open(&padded(MAX_UNIT_BYTES)).unwrap();
+    assert_eq!(
+        open(&padded(MAX_UNIT_BYTES + 1)).unwrap_err(),
+        Refusal::InvalidUnit
+    );
+    for (size, good) in [
+        (0, false),
+        (1, true),
+        (MAX_TAG_BYTES, true),
+        (MAX_TAG_BYTES + 1, false),
+    ] {
+        let wrong = (!good).then_some(Refusal::InvalidTag);
+        let received = SealedScanUnit::new(json.clone().into(), vec![0; size]).err();
+        assert_eq!(received, wrong, "{size}");
+        let minted = unit(|_| ()).seal(|_| Ok(vec![0; size])).err();
+        assert_eq!(minted, wrong, "{size}");
+    }
+    // A host cannot mint what no executor would read.
+    let wide = unit(|c| c.input.field_ids = vec![1; MAX_UNIT_BYTES / 2]);
+    let said = wide.seal(|_| panic!("signed an oversized unit"));
+    assert_eq!(said.err(), Some(Refusal::InvalidUnit));
+}
+
+#[test]
+fn every_member_is_required_once_and_no_other_is_known() {
+    let json = fixture("unit");
+    let all: serde_json::Map<String, Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(all.len(), 14);
+    let inner = all["input"].as_object().unwrap();
+    assert_eq!(inner.len(), 11);
+    for (members, nested) in [(&all, false), (inner, true)] {
+        for name in members.keys() {
+            let mut fewer = all.clone();
+            let place = if nested {
+                fewer["input"].as_object_mut().unwrap()
+            } else {
+                &mut fewer
+            };
+            place.remove(name).unwrap();
+            let text = Value::Object(fewer).to_string();
+            assert_eq!(
+                open(&text).unwrap_err(),
+                Refusal::InvalidUnit,
+                "without {name}"
+            );
+            let member = format!("\"{name}\":");
+            let twice = edit(
+                &json,
+                &member,
+                &format!("{member}{},{member}", members[name]),
+            );
+            assert_eq!(
+                open(&twice).unwrap_err(),
+                Refusal::InvalidUnit,
+                "twice {name}"
+            );
+        }
+    }
+    for (from, to) in [
+        (r#""epoch":"#, r#""token":0,"epoch":"#),
+        (r#""ref":"#, r#""token":0,"ref":"#),
+        (r#""end":"2""#, r#""end":null"#),
+        (r#""audience":"reader-a""#, r#""audience":null"#),
+    ] {
+        assert_eq!(
+            open(&edit(&json, from, to)).unwrap_err(),
+            Refusal::InvalidUnit,
+            "{to}"
+        );
+    }
+    // Keep the declared order, which serde would accept for a derived struct.
+    let names = |text: &str, map: &serde_json::Map<String, Value>| {
+        let mut names: Vec<String> = map.keys().cloned().collect();
+        names.sort_by_key(|name| text.find(&format!("\"{name}\":")));
+        names
+    };
+    let values = |map: &serde_json::Map<String, Value>| {
+        let ordered = names(&json, map).into_iter().map(|name| map[&name].clone());
+        Value::Array(ordered.collect())
+    };
+    let array = values(&all).to_string();
+    for text in [
+        format!("{json} {{}}"),
+        format!("{json}x"),
+        format!("[{json}]"),
+        array,
+        String::new(),
+        "null".into(),
+    ] {
+        assert_eq!(open(&text).unwrap_err(), Refusal::InvalidUnit, "{text}");
+    }
+    let mut positional = all.clone();
+    positional["input"] = values(inner);
+    let positional = Value::Object(positional).to_string();
+    assert_eq!(open(&positional).unwrap_err(), Refusal::InvalidUnit);
+    open(&format!(" {json}\n")).unwrap();
+}
+
+#[test]
+fn another_version_says_so_whatever_else_it_holds() {
+    let json = fixture("unit");
+    for (to, said) in [
+        (r#""version":0"#, Refusal::UnsupportedContract),
+        (r#""version":2"#, Refusal::UnsupportedContract),
+        (r#""version":2,"future":[1]"#, Refusal::UnsupportedContract),
+        (r#""version":"1""#, Refusal::InvalidUnit),
+        (r#""version":1.0"#, Refusal::InvalidUnit),
+        (r#""version":-1"#, Refusal::InvalidUnit),
+        (r#""version":2,"version":2"#, Refusal::InvalidUnit),
+    ] {
+        let said_now = open(&edit(&json, r#""version":1"#, to)).unwrap_err();
+        assert_eq!(said_now, said, "{to}");
+    }
+}
+
+/// Every 64-bit member, at its limits and in each spelling that is not canonical.
+#[test]
+fn numbers_are_canonical_decimal_strings() {
+    type Read = fn(&ScanUnitClaims) -> u64;
+    // The interval members bound each other, so widen them all first.
+    let json = edit(
+        &fixture("unit"),
+        r#""tasks":"3""#,
+        r#""tasks":"18446744073709551615""#,
+    );
+    let json = edit(&json, r#""end":"2""#, r#""end":"18446744073709551615""#);
+    let members: [(&str, Read, u64); 8] = [
+        ("epoch", |c| c.epoch, 0),
+        ("partition", |c| c.partition, 0),
+        ("tasks", |c| c.tasks, u64::MAX),
+        ("max_files", |c| c.max_files, 1),
+        ("target_file_bytes", |c| c.target_file_bytes, 0),
+        ("start", |c| c.start, 0),
+        ("end", |c| c.end, 1),
+        ("expires_at_ms", |c| c.expires_at_ms, 0),
+    ];
+    let whole: Value = serde_json::from_str(&json).unwrap();
+    for (name, read, least) in members {
+        let with = |value: Value| {
+            let mut unit = whole.clone();
+            unit[name] = value;
+            open(&unit.to_string())
+        };
+        // `start` stays below `end`, which cannot pass `tasks`.
+        let most = if name == "start" {
+            u64::MAX - 1
+        } else {
+            u64::MAX
+        };
+        for value in [least, (1 << 53) + 1, 1 << 63, most] {
+            if value < least {
+                continue;
+            }
+            assert_eq!(
+                read(with(value.to_string().into()).unwrap().claims()),
+                value,
+                "{name}"
+            );
+        }
+        for text in [
+            "",
+            "01",
+            "+1",
+            "-0",
+            "-1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "18446744073709551616",
+        ] {
+            assert_eq!(
+                with(text.into()).unwrap_err(),
+                Refusal::InvalidUnit,
+                "{name} {text:?}"
+            );
+        }
+        for value in [Value::from(1), Value::Null, Value::from(true)] {
+            assert_eq!(with(value).unwrap_err(), Refusal::InvalidUnit, "{name}");
+        }
+    }
+}
+
+#[test]
+fn digests_are_64_lowercase_hex_digits() {
+    let json = fixture("unit");
+    for key in ["predicate_sha256", "inventory_sha256"] {
+        let good = fixture(key);
+        let wide = format!("{good}0");
+        let foreign = format!("{}é", &good[..62]);
+        for bad in [&good[1..], &wide, &good.to_uppercase(), &foreign, ""] {
+            let text = edit(&json, &format!("\"{good}\""), &format!("\"{bad}\""));
+            assert_eq!(open(&text).unwrap_err(), Refusal::InvalidUnit, "{bad}");
+        }
+        let sign = format!("+{}", &good[1..]);
+        let text = edit(&json, &good, &sign);
+        assert_eq!(open(&text).unwrap_err(), Refusal::InvalidUnit);
+    }
+    let text = edit(
+        &json,
+        &format!("\"{}\"", fixture("inventory_sha256")),
+        "null",
+    );
+    assert_eq!(open(&text).unwrap_err(), Refusal::InvalidUnit);
+}
+
+/// Minting and reading share their rules. Each case breaks one.
+#[test]
+fn minting_refuses_what_reading_refuses() {
+    type Change = fn(&mut ScanUnitClaims);
+    let json = fixture("unit");
+    let cases: [(Change, &str, &str); 14] = [
+        (|c| c.audience = " ".into(), "reader-a", " "),
+        (|c| c.statement = String::new(), "nightly-17", ""),
+        (
+            |c| c.max_files = 0,
+            r#""max_files":"2""#,
+            r#""max_files":"0""#,
+        ),
+        (|c| c.end = 0, r#""end":"2""#, r#""end":"0""#),
+        (|c| c.start = 3, r#""start":"0""#, r#""start":"3""#),
+        (|c| c.end = 4, r#""end":"2""#, r#""end":"4""#),
+        (|c| c.tasks = 0, r#""tasks":"3""#, r#""tasks":"0""#),
+        (
+            |c| c.input.generation = 0,
+            r#""generation":7"#,
+            r#""generation":0"#,
+        ),
+        (|c| c.input.field_ids = vec![0], "[7,3]", "[0]"),
+        (
+            |c| c.input.schema_id = Some(-1),
+            r#""schema_id":2"#,
+            r#""schema_id":-1"#,
+        ),
+        (|c| c.input.schema_id = None, r#","schema_id":2"#, ""),
+        // An empty table has no tasks, so it has no units either.
+        (
+            |c| c.input.snapshot_id = SnapshotPin::Empty,
+            r#""9007199254740993""#,
+            "null",
+        ),
+        (
+            |c| c.input.snapshot_id = SnapshotPin::Unspecified,
+            r#","snapshot_id":"9007199254740993""#,
+            "",
+        ),
+        (
+            |c| c.input.reference = " ".into(),
+            r#""ref":"main""#,
+            r#""ref":" ""#,
+        ),
+    ];
+    for (change, from, to) in cases {
+        assert_eq!(refused(change), Refusal::InvalidUnit, "{from}");
+        let text = edit(&json, from, to);
+        let read = SealedScanUnit::new(text.into(), vec![1]).unwrap();
+        assert_eq!(
+            read.open("reader-a", |_, _| Ok(())).unwrap_err(),
+            Refusal::InvalidUnit,
+            "{to}"
+        );
+    }
+    unit(|c| c.input.field_ids = vec![]);
+    unit(|c| c.input.snapshot_id = SnapshotPin::Id(i64::MIN));
+    unit(|c| (c.start, c.end) = (2, 3));
+}
+
+#[test]
+fn evidence_and_predicate_agree_in_both_directions() {
+    let with = unit(|_| ());
+    let without = unit(|c| c.predicate = None);
+    let evidence = Some(digest("predicate_sha256"));
+    with.check_evidence(evidence).unwrap();
+    without.check_evidence(None).unwrap();
+    for (unit, received) in [
+        (&with, None),
+        (&with, Some(digest("inventory_sha256"))),
+        (&without, evidence),
+    ] {
+        assert_eq!(
+            unit.check_evidence(received),
+            Err(Refusal::EvidenceMismatch)
+        );
+    }
+}
+
+#[test]
+fn the_trusted_inventory_must_be_the_one_the_unit_names() {
+    type Change = fn(&mut TrustedInventory<'static>);
+    static OTHER: MetadataIdentity = MetadataIdentity::Sha256(String::new());
+    static WITNESS: std::sync::OnceLock<MetadataIdentity> = std::sync::OnceLock::new();
+    let witness = WITNESS.get_or_init(|| input().metadata_identity.unwrap());
+    let trusted = || TrustedInventory {
+        table_uuid: input().table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: witness,
+        sha256: digest("inventory_sha256"),
+        tasks: 3,
+    };
+    let unit = unit(|_| ());
+    unit.check_inventory(&trusted(), [2, 3]).unwrap();
+    // Each case also breaks everything that is checked after it.
+    let cases: [(Change, Refusal); 6] = [
+        (
+            |t| t.table_uuid = "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            Refusal::ChangedBinding,
+        ),
+        (|t| t.snapshot_id -= 1, Refusal::PinMismatch),
+        (|t| t.schema_id = 3, Refusal::PinMismatch),
+        (|t| t.metadata_identity = &OTHER, Refusal::PinMismatch),
+        (|t| t.sha256[31] ^= 1, Refusal::InventoryMismatch),
+        (|t| t.tasks = 4, Refusal::InventoryMismatch),
+    ];
+    for (i, (change, said)) in cases.iter().enumerate() {
+        let mut one = trusted();
+        change(&mut one);
+        assert_eq!(unit.check_inventory(&one, [2, 3]), Err(*said), "{i}");
+        for (later, _) in &cases[i..] {
+            later(&mut one);
+        }
+        assert_eq!(unit.check_inventory(&one, [1]), Err(*said), "{i}");
+    }
+    assert_eq!(
+        unit.check_inventory(&trusted(), [1, 3]),
+        Err(Refusal::MisalignedInterval)
+    );
+}
+
+/// Every interval over every way to cut six tasks into tiles.
+#[test]
+fn an_interval_must_begin_and_end_on_a_tile_boundary() {
+    let input = input();
+    let tasks = 6;
+    let trusted = TrustedInventory {
+        table_uuid: input.table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: input.metadata_identity.as_ref().unwrap(),
+        sha256: digest("inventory_sha256"),
+        tasks,
+    };
+    for cuts in 0..1_u32 << (tasks - 1) {
+        let ends: Vec<u64> = (1..=tasks)
+            .filter(|&end| end == tasks || cuts & (1 << (end - 1)) != 0)
+            .collect();
+        for start in 0..tasks {
+            for end in start + 1..=tasks {
+                let unit = unit(|c| (c.tasks, c.start, c.end) = (tasks, start, end));
+                let aligned = (start == 0 || ends.contains(&start)) && ends.contains(&end);
+                let wanted = if aligned {
+                    Ok(())
+                } else {
+                    Err(Refusal::MisalignedInterval)
+                };
+                let said = unit.check_inventory(&trusted, ends.iter().copied());
+                assert_eq!(said, wanted, "[{start},{end}) over {ends:?}");
+            }
+        }
+    }
+}
+
+/// Up to three units in every order, against a count of each task's owners.
+#[test]
+fn coverage_agrees_with_counting_every_task() {
+    let mut intervals = vec![];
+    for start in 0..4 {
+        intervals.extend((start + 1..=4).map(|end| (start, end)));
+    }
+    let mut sets: Vec<Vec<(u64, u64)>> = vec![vec![]];
+    let mut last = sets.clone();
+    for _ in 0..3 {
+        last = last
+            .iter()
+            .flat_map(|set| {
+                intervals
+                    .iter()
+                    .map(|next| [set.as_slice(), &[*next]].concat())
+            })
+            .collect();
+        sets.extend(last.iter().cloned());
+    }
+    assert_eq!(sets.len(), 1 + 10 + 100 + 1000);
+    let (mut good, mut gaps, mut overlaps) = (0, 0, 0);
+    for set in sets {
+        let units: Vec<ScanUnit> = (0..)
+            .zip(&set)
+            .map(|(partition, &(start, end))| {
+                unit(|c| (c.partition, c.tasks, c.start, c.end) = (partition, 4, start, end))
+            })
+            .collect();
+        let owners = |task| set.iter().filter(|(s, e)| (*s..*e).contains(&task)).count();
+        let missed = (0..4).any(|task| owners(task) == 0);
+        let shared = (0..4).any(|task| owners(task) > 1);
+        match check_coverage(4, &units) {
+            Ok(()) => {
+                assert!(!missed && !shared, "{set:?}");
+                good += 1;
+            }
+            Err(Refusal::CoverageGap) => {
+                assert!(missed, "{set:?}");
+                gaps += 1;
+            }
+            Err(Refusal::CoverageOverlap) => {
+                assert!(shared, "{set:?}");
+                overlaps += 1;
+            }
+            Err(other) => panic!("{other} for {set:?}"),
+        }
+    }
+    // One whole, three cuts in two orders, three double cuts in six orders.
+    assert_eq!(good, 1 + 3 * 2 + 3 * 6);
+    assert!(gaps > 0 && overlaps > 0);
+}
+
+#[test]
+fn a_set_of_units_describes_one_scan() {
+    type Change = fn(&mut ScanUnitClaims);
+    let pair = |change: Change| {
+        let second = unit(|c| {
+            (c.partition, c.start, c.end) = (1, 2, 3);
+            change(c);
+        });
+        check_coverage(3, &[unit(|_| ()), second])
+    };
+    pair(|_| ()).unwrap();
+    // Each unit may have its own executor and its own deadline.
+    pair(|c| c.audience = "reader-b".into()).unwrap();
+    pair(|c| c.expires_at_ms = 1).unwrap();
+    let mixed: [Change; 10] = [
+        |c| c.statement = "other".into(),
+        |c| c.epoch = 1,
+        |c| c.input.schema_id = Some(3),
+        |c| c.input.generation = 8,
+        |c| c.input.field_ids = vec![7],
+        |c| c.predicate = None,
+        |c| c.inventory = [0; 32],
+        |c| c.tasks = 4,
+        |c| c.max_files = 3,
+        |c| c.target_file_bytes = 1,
+    ];
+    for (i, change) in mixed.into_iter().enumerate() {
+        assert_eq!(pair(change), Err(Refusal::MixedUnits), "{i}");
+    }
+    assert_eq!(pair(|c| c.partition = 0), Err(Refusal::DuplicatePartition));
+    // The host states how many tasks it planned.
+    assert_eq!(
+        check_coverage(4, &[unit(|c| c.end = 3)]),
+        Err(Refusal::InventoryMismatch)
+    );
+    check_coverage(0, &[]).unwrap();
+    assert_eq!(check_coverage(1, &[]), Err(Refusal::CoverageGap));
+    assert_eq!(
+        check_coverage(0, &[unit(|_| ())]),
+        Err(Refusal::InventoryMismatch)
+    );
+}
+
+fn data(path: &str, size: Option<i64>, sequence_number: i64) -> InventoryFile<'_> {
+    InventoryFile {
+        path,
+        size,
+        sequence_number,
+    }
+}
+
+fn inventory(
+    files: &[InventoryFile<'_>],
+    deletes: &[InventoryDelete<'_>],
+) -> Result<Vec<u8>, Refusal> {
+    let mut bytes = vec![];
+    write_inventory(
+        input().table_uuid,
+        9_007_199_254_740_993,
+        2,
+        files.iter().copied(),
+        deletes.iter().copied(),
+        |part| bytes.extend_from_slice(part),
+    )?;
+    Ok(bytes)
+}
+
+#[test]
+fn the_inventory_bytes_follow_the_specification() {
+    let files = [
+        data("s3://w/t/a.parquet", Some(1024), 1),
+        data("s3://w/t/ü.parquet", None, i64::MAX),
+        data("", Some(0), 0),
+    ];
+    let deletes = [
+        InventoryDelete {
+            file: data("s3://w/t/d.puffin", Some(77), 3),
+            content_offset: Some(4),
+            content_length: Some(40),
+        },
+        InventoryDelete {
+            file: data("s3://w/t/e.parquet", None, 3),
+            content_offset: None,
+            content_length: None,
+        },
+    ];
+    let bytes = inventory(&files, &deletes).unwrap();
+    assert_eq!(bytes, hex(&fixture("inventory_hex")));
+    // Moving a file between the lists or changing the order changes the bytes.
+    let [first, second, third] = files;
+    assert_ne!(inventory(&[second, first, third], &deletes).unwrap(), bytes);
+    let [vector, other] = deletes;
+    assert_ne!(inventory(&files, &[other, vector]).unwrap(), bytes);
+    assert_ne!(
+        inventory(&[first, second, third, vector.file], &[other]).unwrap(),
+        bytes
+    );
+}
+
+/// A real negative number must not read as the -1 of an absent one.
+#[test]
+fn a_negative_size_offset_or_length_is_refused() {
+    let good = InventoryDelete {
+        file: data("d", Some(1), 1),
+        content_offset: Some(0),
+        content_length: Some(0),
+    };
+    for value in [-1, i64::MIN] {
+        let bad = Some(value);
+        let file = data("d", bad, 1);
+        assert_eq!(inventory(&[file], &[]), Err(Refusal::InvalidInventory));
+        for delete in [
+            InventoryDelete { file, ..good },
+            InventoryDelete {
+                content_offset: bad,
+                ..good
+            },
+            InventoryDelete {
+                content_length: bad,
+                ..good
+            },
+        ] {
+            assert_eq!(inventory(&[], &[delete]), Err(Refusal::InvalidInventory));
+        }
+    }
+    inventory(&[good.file], &[good]).unwrap();
+}
+
+#[test]
+fn every_refusal_has_a_stable_code_and_names_only_its_check() {
+    let all = [
+        (Refusal::InvalidTag, "invalid_tag"),
+        (Refusal::InvalidUnit, "invalid_unit"),
+        (Refusal::UnsupportedContract, "unsupported_contract"),
+        (Refusal::WrongAudience, "wrong_audience"),
+        (Refusal::StaleEpoch, "stale_epoch"),
+        (Refusal::Expired, "expired"),
+        (Refusal::Denied, "denied"),
+        (Refusal::ChangedBinding, "changed_binding"),
+        (Refusal::Unavailable, "unavailable"),
+        (Refusal::EvidenceMismatch, "evidence_mismatch"),
+        (Refusal::ProjectionMismatch, "projection_mismatch"),
+        (Refusal::PinMismatch, "pin_mismatch"),
+        (Refusal::InvalidInventory, "invalid_inventory"),
+        (Refusal::InventoryMismatch, "inventory_mismatch"),
+        (Refusal::MisalignedInterval, "misaligned_interval"),
+        (Refusal::MixedUnits, "mixed_units"),
+        (Refusal::DuplicatePartition, "duplicate_partition"),
+        (Refusal::CoverageOverlap, "coverage_overlap"),
+        (Refusal::CoverageGap, "coverage_gap"),
+    ];
+    let mut texts = std::collections::BTreeSet::new();
+    for (refusal, code) in all {
+        assert_eq!(refusal.code(), code);
+        assert!(texts.insert(refusal.to_string()), "{code}");
+    }
+}
+
+/// Claims can be read only after the tag was judged, and a unit exists only
+/// after its rules were. If one of these conversions appears, two impls apply
+/// and this file no longer compiles.
+#[test]
+fn no_unit_can_be_built_around_its_checks() {
+    trait Closed<Marker> {
+        fn check() {}
+    }
+    struct Read;
+    struct Converted;
+    struct Defaulted;
+    impl<T> Closed<()> for T {}
+    impl<T: serde::de::DeserializeOwned> Closed<Read> for T {}
+    impl<T: From<ScanUnitClaims>> Closed<Converted> for T {}
+    impl<T: Default> Closed<Defaulted> for T {}
+
+    // Claims convert from themselves, so only reading them is excluded.
+    trait Unread<Marker> {
+        fn check() {}
+    }
+    impl<T> Unread<()> for T {}
+    impl<T: serde::de::DeserializeOwned> Unread<Read> for T {}
+
+    <ScanUnit as Closed<_>>::check();
+    <SealedScanUnit as Closed<_>>::check();
+    <ScanUnitClaims as Unread<_>>::check();
+}

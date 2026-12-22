@@ -13,7 +13,8 @@ admission port that lead to a separate Reader crate. This is design only.
 starts `anvai-io-contracts` with the Iceberg table model, `StorageError`,
 the scan predicates, the read window mode and the run records, moved
 without changing their JSON or texts. A kit check keeps host, Arrow and
-I/O crates out. `ScanUnit` and the Reader and Writer split remain open.
+I/O crates out. The crate also holds the ScanUnit v1 record and its checks.
+Executing units and the Reader and Writer split remain open.
 
 ## Finite stages on Reader workers
 

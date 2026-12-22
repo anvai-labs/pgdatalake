@@ -502,8 +502,21 @@ that skipped the rules. `ReleaseWire::decode` checks the shape and
 [Tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/run_input.rs)
 fix the JSON and the refusals.
 
-Refusal codes, capabilities, `ScanUnit` and the fixture files of Group 3
-remain open.
+[ScanUnit v1](#scanunit-v1) is here too, as the record, the bytes its
+inventory digest covers and the checks that need no I/O, clock or key.
+`SealedScanUnit::open` hands the exact message to the host before any
+claim can be read, and `ScanUnit::new` applies the same rules when a host
+mints one. The JSON bytes are limited to 1 MiB and the tag to 8 KiB, both
+before anything is hashed. The tag may hold a key ID, since this crate
+never looks inside it. `ScanUnitRefusal` names each refusal with a stable
+code. It reuses `denied`, `changed_binding`, `pin_mismatch`, `unavailable`
+and `unsupported_contract` from [06b](06b-scoped-read-handoff.md).
+[Tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/scan_unit.rs)
+compare the JSON, the tagged message and the inventory with bytes that a
+[separate script](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/fixtures/scan_unit_v1.py)
+computes. No host mints or executes a unit yet.
+
+Capabilities and the other fixture files of Group 3 remain open.
 
 ## Group 5 preparation: ports and module order (2026-12-22)
 
@@ -611,8 +624,11 @@ these members. All of them are required, and only `predicate` may be null.
 | `expires_at_ms` | decimal string | Expiry in Unix milliseconds |
 
 Decimal strings are canonical unsigned 64-bit integers. Unknown, duplicate
-and missing members refuse. So do a zero `max_files` and an interval that
-is empty, reversed or past `tasks`.
+and missing members refuse. So do a zero `max_files`, a blank `audience`
+or `statement`, and an interval that is empty, reversed or past `tasks`.
+An `input` without a snapshot refuses too, because an empty table has no
+task and so no unit. The JSON takes at most 1 MiB. The tag takes 1 byte to
+8 KiB.
 
 The inventory digest covers the ASCII label
 `anvai-lake-io/scan-inventory/v1`, one zero byte, and then these values:
@@ -650,6 +666,9 @@ makes these checks in order, before it requests any data or delete file:
 
 Before dispatch, the minting host refuses a set of units unless its
 intervals cover every task exactly once ([01k](01k-execution-decision.md)).
+That check sees one scan at a time. A statement with several scans must
+also keep partition IDs distinct across all of them, which stays with the
+host.
 Row order and the retry policy stay with the host.
 
 ### Admission port
