@@ -931,12 +931,10 @@ pub(crate) fn plan_snapshot(
     if matches!(scope, SnapshotScope::Replacement)
         && snapshot
             .summary
-            .contains_key(crate::catalog::publication::REWRITE_KEY)
+            .contains_key(crate::catalog::digest::REWRITE_KEY)
     {
-        use crate::catalog::publication::{hex_digest, sha256};
-        if snapshot
-            .summary
-            .get(crate::catalog::publication::REWRITE_LIST)
+        use crate::catalog::digest::{hex_digest, sha256};
+        if snapshot.summary.get(crate::catalog::digest::REWRITE_LIST)
             != Some(&hex_digest(sha256(&list_bytes)))
         {
             return Err(StorageError::Conflict(
@@ -3838,6 +3836,65 @@ mod tests {
         let plan = plan_scan(&md, None, None, None).expect("plan_scan");
         assert_eq!(plan.tasks.len(), 0);
         assert_eq!(plan.total_rows, 0);
+    }
+
+    /// The summary keys are stored in tables, so their text is fixed here.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn a_replacement_checks_the_list_digest_its_summary_recorded() {
+        use crate::catalog::digest::{hex_digest, sha256};
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let list = crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap();
+        std::fs::write(dir.path().join("list.avro"), &list).unwrap();
+        let root = format!("file://{}", dir.path().display());
+        let plan = |summary: &[(&str, &str)], scope| {
+            let mut fields = serde_json::Map::new();
+            fields.insert("operation".into(), "overwrite".into());
+            for (key, value) in summary {
+                fields.insert((*key).into(), (*value).into());
+            }
+            let md: TableMetadata = serde_json::from_value(serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
+                "location": root,
+                "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"}]}],
+                "current-schema-id": 0,
+                "current-snapshot-id": 42,
+                "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1,
+                    "manifest-list": format!("{root}/list.avro"), "summary": fields}]
+            }))
+            .unwrap();
+            super::plan_snapshot(
+                &md,
+                md.snapshot(42).unwrap(),
+                md.current_schema(),
+                None,
+                None,
+                scope,
+                &crate::reuse::authority::ReadAuthority::PerOpen,
+            )
+        };
+        let recorded = hex_digest(sha256(&list));
+        let id = ("pgdatalake.rewrite-id", "7");
+        let digest = "pgdatalake.rewrite-manifest-list-sha256";
+        let other = "0".repeat(64);
+        for summary in [&[id][..], &[id, (digest, other.as_str())]] {
+            assert!(matches!(
+                plan(summary, super::SnapshotScope::Replacement),
+                Err(StorageError::Conflict(detail))
+                    if detail == "replacement manifest list differs"
+            ));
+            plan(summary, super::SnapshotScope::Ordinary).unwrap();
+        }
+        plan(
+            &[id, (digest, recorded.as_str())],
+            super::SnapshotScope::Replacement,
+        )
+        .unwrap();
+        // Another writer's commit records neither key.
+        plan(&[], super::SnapshotScope::Replacement).unwrap();
     }
 
     /// Pinning an unknown snapshot id errors (doc 02 §2 `snapshot_id` pin).
