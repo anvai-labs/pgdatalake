@@ -32,6 +32,8 @@ typedef struct LakehouseHelperGrant
 	MemoryContext owner;
 	int			count;
 	uint64		handle;
+	bool		(*authorized) (void *arg);
+	void	   *authorization;
 } LakehouseHelperGrant;
 
 /*
@@ -54,7 +56,10 @@ typedef struct LakehouseHelperPass
 /*
  * First-demand parameters for one pass. The session stays with its
  * caller. The interrupt probe must stay valid through stop and must
- * never throw or call back into Rust.
+ * never throw or call back into Rust. The separate authorization
+ * check runs only on the backend, outside Rust. It can run with file
+ * permits held. It must return false on denial, never reenter admission
+ * or mutate the grant. Its argument must stay live until release.
  */
 typedef struct LakehouseHelperRequest
 {
@@ -64,6 +69,8 @@ typedef struct LakehouseHelperRequest
 	uint32		batches;
 	uint64		bytes;
 	bool		(*interrupted) (void);
+	bool		(*authorized) (void *arg);
+	void	   *authorization;
 } LakehouseHelperRequest;
 
 /* Positive worker count, zero for no grant, -1 for a failed Rust begin. */
@@ -77,6 +84,15 @@ extern int	lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant,
 										   MemoryContext owner, uint64 capacity,
 										   LakehouseHelperPlan plan);
 extern bool lakehouse_scan_helpers_release(LakehouseHelperGrant *grant);
+
+struct LakehouseFileOpen;
+
+extern void lakehouse_check_helper_authority(const LakehouseHelperGrant *grant);
+extern int	lakehouse_next_helper_batch(LakehouseHelperGrant *grant,
+										const LakehouseHelperPass *pass,
+										struct LakehouseFileOpen *cursor,
+										uint64 *file, PgDatalakeRowBatch *batch,
+										char *errbuf, size_t errlen);
 
 /* Only after successful EOF. True requests another pass from task zero. */
 extern bool lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,

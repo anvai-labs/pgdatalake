@@ -121,6 +121,13 @@ probe_plan(PG_FUNCTION_ARGS)
 static int	begins;
 static bool reject_begin;
 static ScanSession *expected_session;
+static bool revoked;
+
+static bool
+probe_authorized(void *arg)
+{
+	return arg == &revoked && !revoked;
+}
 
 uint64_t
 pg_datalake_scan_task_count(ScanSession *session)
@@ -155,6 +162,32 @@ pg_datalake_scan_helpers_begin(const ScanSession *session, const char *projectio
 	return 41;
 }
 
+static void
+check_denied_start(LakehouseHelperGrant *grant, MemoryContext owner,
+				   LakehouseHelperRequest request)
+{
+	MemoryContext previous = CurrentMemoryContext;
+
+	request.authorized = NULL;
+	PG_TRY();
+	{
+		char		err[64];
+
+		(void) lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err));
+		elog(ERROR, "missing authority did not prevent helper start");
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(previous);
+		if (geterrcode() != ERRCODE_INSUFFICIENT_PRIVILEGE)
+			PG_RE_THROW();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	if (grant->count || grant->handle || grant->owner || grant->authorization)
+		elog(ERROR, "denied helper start retained a grant");
+}
+
 PG_FUNCTION_INFO_V1(probe_start);
 Datum
 probe_start(PG_FUNCTION_ARGS)
@@ -167,7 +200,9 @@ probe_start(PG_FUNCTION_ARGS)
 		.projection = "[]",
 		.batches = 2,
 		.bytes = 65536,
-		.interrupted = lakehouse_read_interrupted
+		.interrupted = lakehouse_read_interrupted,
+		.authorized = probe_authorized,
+		.authorization = &revoked
 	};
 	int			before = begins;
 	int			result;
@@ -178,6 +213,7 @@ probe_start(PG_FUNCTION_ARGS)
 		begins != before)
 		PG_RETURN_BOOL(false);
 	request.plan = LAKEHOUSE_HELPER_SERIAL;
+	check_denied_start(grant, owner, request);
 	reject_begin = true;
 	result = lakehouse_scan_helpers_start(grant, owner, &request, err, sizeof(err));
 	reject_begin = false;
@@ -226,6 +262,9 @@ probe_release(PG_FUNCTION_ARGS)
 
 /* Simulate a helper open wave and a competing synchronous open. */
 static int	opened;
+static int	pulls;
+static bool revoke_on_pull;
+static int	open_mode;
 
 void
 pg_datalake_core_delivery_lifetime(DeliveryCounters *out)
@@ -243,6 +282,13 @@ int32_t
 pg_datalake_scan_helpers_next_batch(uint64_t id, uint64_t *file, PgDatalakeRowBatch *out,
 									char *err, uintptr_t len)
 {
+	pulls++;
+	if (revoke_on_pull)
+		revoked = true;
+	if (id == 44 && revoke_on_pull)
+		return 2;
+	if (id == 43 && revoke_on_pull)
+		return 0;
 	if (id >= 42 && id <= 44)
 		return 1;
 	return opened ? 0 : -4;
@@ -252,7 +298,7 @@ int32_t
 pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, char *err, uintptr_t len)
 {
 	opened = count;
-	if (id == 2)
+	if (open_mode == 2)
 	{
 		elog(LOG, "fixture holding %d opens for %d", opened, MyProcPid);
 		for (int i = 0; i < 1000; i++)
@@ -262,7 +308,7 @@ pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, char *err, uintptr_t 
 			pg_usleep(10000L);
 		}
 	}
-	return id == 3 ? 2 : 0;
+	return open_mode == 3 ? 2 : 0;
 }
 
 uint32_t
@@ -286,11 +332,24 @@ pg_datalake_rows_open_tiled(ScanSession *session, uint64_t task, const char *pro
 	elog(ERROR, "unexpected tiled open");
 }
 
+static void
+start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
+{
+	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
+		elog(ERROR, "missing helper grant");
+	grant->handle = handle;
+	grant->authorized = probe_authorized;
+	grant->authorization = &revoked;
+}
+
 PG_FUNCTION_INFO_V1(probe_opens);
 Datum
 probe_opens(PG_FUNCTION_ARGS)
 {
 	int			mode = PG_GETARG_INT32(0);
+	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
+	LakehouseHelperGrant *grant;
+	LakehouseHelperPass pass = {.handle = 41};
 	LakehouseFileOpen cursor = {.requested = lakehouse_file_open_concurrency};
 	uint64		file;
 	PgDatalakeRowBatch batch;
@@ -302,7 +361,12 @@ probe_opens(PG_FUNCTION_ARGS)
 		(void) lakehouse_open_admitted_file(NULL, 0, NULL, NULL, NULL, 0);
 		PG_RETURN_INT32(opened);
 	}
-	status = lakehouse_next_helper_batch(mode, &cursor, &file, &batch, NULL, 0);
+	grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	start_pass(grant, owner, pass.handle);
+	open_mode = mode;
+	status = lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0);
+	if (!lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "could not stop open probe");
 	if (cursor.peak_grant != opened)
 		elog(ERROR, "incorrect grant accounting");
 	PG_RETURN_INT32(status == 0 ? opened : -status);
@@ -368,12 +432,100 @@ expect_finish_error(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass
 	PG_END_TRY();
 }
 
+/* Simulate grant loss on resume or while waiting for an open or result. */
 static void
-start_pass(LakehouseHelperGrant *grant, MemoryContext owner, uint64 handle)
+check_revocation(MemoryContext owner, uint64 handle, bool resumed)
 {
-	if (lakehouse_scan_helpers_acquire(grant, owner, 1, LAKEHOUSE_HELPER_SERIAL) != 1)
-		elog(ERROR, "missing helper grant");
-	grant->handle = handle;
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseHelperPass pass = {.handle = handle};
+	int			before = stops;
+	MemoryContext previous = CurrentMemoryContext;
+
+	start_pass(grant, owner, handle);
+	opened = pulls = open_mode = 0;
+	revoked = resumed;
+	revoke_on_pull = !resumed;
+	refuse_stop = resumed;
+	PG_TRY();
+	{
+		LakehouseFileOpen cursor = {.requested = 2};
+		PgDatalakeRowBatch batch;
+		uint64		file;
+		int			status;
+
+		status = lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0);
+		elog(ERROR, "revoked helper returned %d after %d opens", status, opened);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(previous);
+		if (geterrcode() != ERRCODE_INSUFFICIENT_PRIVILEGE)
+			PG_RE_THROW();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	revoke_on_pull = revoked = refuse_stop = false;
+	if (resumed && (grant->handle != handle || grant->count != 1 || !grant->owner ||
+					stops != before || !lakehouse_scan_helpers_release(grant)))
+		elog(ERROR, "lost helper charge on failed stop");
+	if (opened || pulls != (resumed ? 0 : 1) || grant->handle || grant->count ||
+		grant->owner || stops != before + 1)
+		elog(ERROR, "revoked helper dispatched or lost its grant");
+}
+
+/* A stale pull must leave the new pass intact. A failed pull stays failed. */
+static void
+check_replacement(MemoryContext owner)
+{
+	LakehouseHelperGrant *grant = MemoryContextAllocZero(owner, sizeof(*grant));
+	LakehouseHelperPass pass = {.handle = 41};
+	MemoryContext previous = CurrentMemoryContext;
+	LakehouseFileOpen cursor = {0};
+	PgDatalakeRowBatch batch;
+	uint64		file;
+	int			before = stops;
+
+	start_pass(grant, owner, 44);
+	pulls = 0;
+	PG_TRY();
+	{
+		(void) lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0);
+		elog(ERROR, "stale pull succeeded");
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error;
+
+		MemoryContextSwitchTo(previous);
+		error = CopyErrorData();
+		FlushErrorState();
+		if (strcmp(error->message, "stale lakehouse scan helper pass") != 0)
+			ReThrowError(error);
+		FreeErrorData(error);
+	}
+	PG_END_TRY();
+	if (pulls || grant->handle != 44 || grant->count != 1 || stops != before)
+		elog(ERROR, "stale pull disturbed a replacement grant");
+	pass.handle = 44;
+	revoke_on_pull = true;
+	if (lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0) != 2 ||
+		!revoked || stops != before || !lakehouse_scan_helpers_release(grant))
+		elog(ERROR, "lost storage error during grant loss");
+	revoke_on_pull = revoked = false;
+}
+
+PG_FUNCTION_INFO_V1(probe_revoke);
+Datum
+probe_revoke(PG_FUNCTION_ARGS)
+{
+	MemoryContext owner = fcinfo->flinfo->fn_mcxt;
+
+	check_replacement(owner);
+	check_revocation(owner, 41, false); /* negative pull */
+	check_revocation(owner, 41, true);	/* resume */
+	check_revocation(owner, 42, false); /* EOF */
+	check_revocation(owner, 43, false); /* batch */
+	PG_RETURN_BOOL(true);
 }
 
 static void
@@ -403,7 +555,7 @@ check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool
 	start_pass(grant, owner, pass.handle);
 	counters = stats;
 	snapshots = rewinds = 0;
-	if (lakehouse_next_helper_batch(pass.handle, &cursor, &file, &batch, NULL, 0) != 1)
+	if (lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0) != 1)
 		elog(ERROR, "expected helper EOF");
 	if (lakehouse_scan_helpers_finish(grant, &pass) != retry ||
 		filter.join_retried_unpruned != retry || filter.join_retired != retry ||
@@ -433,7 +585,7 @@ check_finish(MemoryContext owner, uint64 handle, bool managed, bool active, bool
 		{
 			.files_opened = 1, .row_groups_total = 2
 		};
-		if (lakehouse_next_helper_batch(pass.handle, &cursor, &file, &batch, NULL, 0) != 1 ||
+		if (lakehouse_next_helper_batch(grant, &pass, &cursor, &file, &batch, NULL, 0) != 1 ||
 			lakehouse_scan_helpers_finish(grant, &pass) ||
 			!filter.join_retired || !filter.join_retried_unpruned || marker != !managed ||
 			filter.join_files_skipped != stats.files_skipped ||
