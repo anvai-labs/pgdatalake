@@ -1,7 +1,7 @@
 //! Optional evidence for flat, signed integer membership. A missing or
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
 use super::{ParquetMetaData, ParquetRangePath, RangedReader, StorageError};
-use crate::scan::ScanPredicate;
+use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::datatypes::{DataType, Schema};
 use parquet::{basic::Type, bloom_filter::Sbbf};
 use std::ops::Range;

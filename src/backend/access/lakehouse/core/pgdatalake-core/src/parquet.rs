@@ -4,6 +4,7 @@
 //! (struct/list/map) decode in the type-matrix slice (doc 05). Iceberg type
 //! -> Postgres type mapping happens on the C/FDW side.
 
+use anvai_io_contracts::predicate::ScanPredicate;
 #[cfg(test)]
 use anvai_io_plan::parquet::MAX_RUN_BYTES as PAIRED_PREFETCH_CAP;
 use anvai_io_plan::parquet::{
@@ -71,7 +72,9 @@ const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usiz
 
 mod membership;
 mod row_positions;
-pub(crate) use group_ranges::GroupReadPolicy;
+#[cfg(test)]
+use group_ranges::GroupReadPolicy;
+#[cfg(any(test, feature = "host-integration"))]
 pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
 
 // A stream fetches one window at a time. It never speculates past the
@@ -2202,14 +2205,14 @@ impl RowFilterSet {
     /// resolves its field to a projected-column position; conjuncts on
     /// non-projected fields or with unsupported literals are DROPPED (PG
     /// re-checks every row locally — never-trust law).
-    fn compile(pred: &crate::scan::ScanPredicate, projection: &[&str]) -> RowFilterSet {
+    fn compile(pred: &ScanPredicate, projection: &[&str]) -> RowFilterSet {
         let mut out = RowFilterSet::default();
         out.compile_into(pred, projection);
         out
     }
 
-    fn compile_into(&mut self, pred: &crate::scan::ScanPredicate, projection: &[&str]) {
-        use crate::scan::ScanPredicate as P;
+    fn compile_into(&mut self, pred: &ScanPredicate, projection: &[&str]) {
+        use ScanPredicate as P;
 
         match pred {
             P::PruningOnly(_) | P::IntegerIn { .. } => {}
@@ -2406,11 +2409,11 @@ fn rg_leaf_truth(
 /// AND-tree over leaf truths; OR (when added to the vocabulary) composes
 /// by dual.
 fn rg_pred_truth(
-    pred: &crate::scan::ScanPredicate,
+    pred: &ScanPredicate,
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
 ) -> RgTruth {
-    use crate::scan::ScanPredicate as P;
+    use ScanPredicate as P;
     match pred {
         P::PruningOnly(inner) => rg_pred_truth(inner, rg, names),
         P::And(v) => {
@@ -2465,7 +2468,7 @@ pub(crate) type SchemaColumns<'a> = &'a BTreeMap<String, SchemaColumn>;
 /// A shared CTE restriction can prune rows only when the file's projection
 /// agrees with the logical schema on which the SQL conversion was proved.
 pub(crate) struct GuardedRowGroups<'a> {
-    pub(crate) predicate: &'a crate::scan::ScanPredicate,
+    pub(crate) predicate: &'a ScanPredicate,
     pub(crate) schema: &'a crate::catalog::metadata::Schema,
 }
 
@@ -3270,7 +3273,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
     ) -> Result<Self, StorageError> {
         Self::open_with_field_ids(io, key, projection, deletes, predicate, None, None)
     }
@@ -3284,7 +3287,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
     ) -> Result<Self, StorageError> {
@@ -3299,7 +3302,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -3374,7 +3377,7 @@ impl ParquetRows {
         footer: crate::read_parallel::PreparedFooter,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
     ) -> Result<Self, StorageError> {
@@ -3422,7 +3425,7 @@ impl ParquetRows {
         metadata: ArrowReaderMetadata,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -3440,7 +3443,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
@@ -3459,7 +3462,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
@@ -3522,7 +3525,7 @@ impl ParquetRows {
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -3660,8 +3663,7 @@ impl ParquetRows {
         let combined;
         let predicate = match (predicate, shared) {
             (Some(own), Some(shared)) => {
-                combined =
-                    crate::scan::ScanPredicate::And(vec![own.clone(), shared.predicate.clone()]);
+                combined = ScanPredicate::And(vec![own.clone(), shared.predicate.clone()]);
                 Some(&combined)
             }
             (None, Some(shared)) => Some(shared.predicate),
@@ -3752,7 +3754,7 @@ impl ParquetRows {
                     // (1..=4 leaves) and wide (5..=64 leaves) projections.
                     budget.fill_on_continued_miss = budget.slots >= 1
                         && builder.metadata().num_row_groups() == 1
-                        && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
+                        && predicate.is_none_or(ScanPredicate::is_pruning_only)
                         && deletes.positions.is_empty()
                         && deletes.equality.is_empty()
                         && deletes.deletion_vector.is_none();
@@ -5241,7 +5243,7 @@ mod tests {
             }));
             rows.deletes.positions.extend([2, 3, 4]);
             rows.row_filter = Some(RowFilterSet::compile(
-                &crate::scan::ScanPredicate::Ge {
+                &ScanPredicate::Ge {
                     field: "s".into(),
                     value: 2.into(),
                 },
@@ -5536,7 +5538,7 @@ mod tests {
         let mut rows =
             ParquetRows::from_test_batches(std::iter::from_fn(|| panic!("unexpected pull")));
         rows.row_filter = Some(RowFilterSet::compile(
-            &crate::scan::ScanPredicate::Eq {
+            &ScanPredicate::Eq {
                 field: "s".into(),
                 value: "a".into(),
             },
@@ -5877,7 +5879,7 @@ mod tests {
             writer.write(&batch).unwrap();
             writer.close().unwrap();
             let io = evolution_io(dir.path());
-            let pred = crate::scan::ScanPredicate::Ge {
+            let pred = ScanPredicate::Ge {
                 field: "id".into(),
                 value: 19.into(),
             };
@@ -5979,7 +5981,7 @@ mod tests {
                 absent: &absent,
             };
             let open = |names: &[&str], minimum: i64| {
-                let pred = crate::scan::ScanPredicate::Ge {
+                let pred = ScanPredicate::Ge {
                     field: "id".into(),
                     value: minimum.into(),
                 };
@@ -6823,11 +6825,11 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         for predicate in [
-            crate::scan::ScanPredicate::Eq {
+            ScanPredicate::Eq {
                 field: "grade".into(),
                 value: serde_json::json!(7),
             },
-            crate::scan::ScanPredicate::Lt {
+            ScanPredicate::Lt {
                 field: "grade".into(),
                 value: serde_json::json!(8),
             },
@@ -6866,11 +6868,10 @@ mod tests {
         let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        let predicate =
-            crate::scan::ScanPredicate::PruningOnly(Box::new(crate::scan::ScanPredicate::Gt {
-                field: "grade".into(),
-                value: serde_json::json!(10),
-            }));
+        let predicate = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Gt {
+            field: "grade".into(),
+            value: serde_json::json!(10),
+        }));
         let mut rows = ParquetRows::open_with_field_ids(
             &io,
             "prunable.parquet",
@@ -7499,7 +7500,7 @@ mod tests {
                 absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
-        let predicate = crate::scan::ScanPredicate::Eq {
+        let predicate = ScanPredicate::Eq {
             field: "extra".into(),
             value: serde_json::json!("x"),
         };
@@ -7958,7 +7959,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ge60 = crate::scan::ScanPredicate::Ge {
+        let ge60 = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(60),
         };
@@ -8021,7 +8022,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let pred = crate::scan::ScanPredicate::Ge {
+        let pred = ScanPredicate::Ge {
             field: "id".into(),
             value: 2.into(),
         };
@@ -8096,7 +8097,7 @@ mod tests {
 
         for field in ["single", "double"] {
             for value in [serde_json::json!(1), serde_json::json!(1.5)] {
-                let predicate = crate::scan::ScanPredicate::Gt {
+                let predicate = ScanPredicate::Gt {
                     field: field.into(),
                     value,
                 };
@@ -8125,7 +8126,7 @@ mod tests {
 
     #[test]
     fn floating_literals_do_not_compile_lossy_integer_filters() {
-        let predicate = crate::scan::ScanPredicate::Gt {
+        let predicate = ScanPredicate::Gt {
             field: "id".into(),
             value: serde_json::json!(9_007_199_254_740_992.0),
         };
@@ -8191,11 +8192,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let ge60 = crate::scan::ScanPredicate::Ge {
+        let ge60 = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(60),
         };
-        let gt50 = crate::scan::ScanPredicate::Gt {
+        let gt50 = ScanPredicate::Gt {
             field: "id".into(),
             value: serde_json::json!(50),
         };
@@ -8221,7 +8222,7 @@ mod tests {
         }
 
         // a predicate every group could match keeps both groups
-        let le100 = crate::scan::ScanPredicate::Le {
+        let le100 = ScanPredicate::Le {
             field: "id".into(),
             value: serde_json::json!(100),
         };
@@ -8401,7 +8402,7 @@ mod pos_delete_applicability_tests {
             None,
         )
         .unwrap();
-        let predicate = crate::scan::ScanPredicate::Ge {
+        let predicate = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(12),
         };
@@ -10082,7 +10083,6 @@ mod pos_delete_applicability_tests {
 
     #[test]
     fn experimental_ranges_keep_the_pruned_middle_group_unread() {
-        use crate::scan::ScanPredicate;
         use arrow::array::Int64Array;
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::WriterProperties;
@@ -10206,8 +10206,6 @@ mod pos_delete_applicability_tests {
 
     #[test]
     fn coalescing_fetches_only_the_selected_middle_group() {
-        use crate::scan::ScanPredicate;
-
         let bytes = advance_failure_fixture(3072);
         let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&bytes))
             .unwrap();
@@ -12626,7 +12624,6 @@ mod pos_delete_applicability_tests {
     /// when a `PruningOnly` join predicate is present.
     #[test]
     fn continued_narrow_scan_promotes_at_open_and_preserves_first_file_limit_one() {
-        use crate::scan::ScanPredicate;
         let rows_n = 16_384;
         let data = narrow_scan_data();
         let file_len = data.len() as u64;

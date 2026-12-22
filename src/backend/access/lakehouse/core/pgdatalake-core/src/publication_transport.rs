@@ -15,7 +15,7 @@ use crate::catalog::publication::{
 };
 use crate::catalog::rest::{RestCatalog, RestError, TokenProvider};
 use crate::catalog::types::LoadTableResult;
-use crate::publication_worker::{
+use crate::publication_claim::{
     CapturedMember, ClaimState, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
     PublicationClaim, SendPreparation, MAX_PUBLICATION_MEMBERS,
 };

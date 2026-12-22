@@ -259,6 +259,32 @@ fn controller_profiles_are_checked_sparse_and_versioned() {
 }
 
 #[test]
+fn controller_range_prefetch_limits_are_inclusive() {
+    use crate::published_reader::ReadProfileV1;
+    // Literal limits: a changed constant must not move this test with it.
+    for (width, accepted) in [(0, false), (1, true), (16, true), (17, false)] {
+        let intent = ReadPreferences {
+            range_prefetch_concurrency: Some(width),
+            ..ReadPreferences::default()
+        };
+        let typed = ReadProfileV1::try_from(intent);
+        let json = format!(r#"{{"version":1,"range_prefetch_concurrency":{width}}}"#);
+        let parsed = serde_json::from_str::<ReadProfileV1>(&json);
+        if accepted {
+            assert_eq!(typed.unwrap().preferences(), intent, "{width}");
+            assert_eq!(parsed.unwrap().preferences(), intent, "{width}");
+        } else {
+            assert_eq!(
+                typed.unwrap_err(),
+                "range_prefetch_concurrency outside the reader limits",
+                "{width}"
+            );
+            assert!(parsed.is_err(), "{width}");
+        }
+    }
+}
+
+#[test]
 fn controller_capabilities_match_the_resolver_and_worker_snapshot() {
     use crate::published_reader::ReadProfileV1;
     let defaults = ReadProfileV1::default();

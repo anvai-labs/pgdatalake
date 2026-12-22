@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anvai_io_contracts::predicate::{
+    bind, IntegerCondition, IntegerPredicate, IntegerSet, ScanPredicate,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, TableMetadata};
-use crate::published_reader::{IntegerCondition, IntegerPredicate, IntegerSet};
-use crate::scan::ScanPredicate;
 
 mod ancestry;
 pub(crate) mod pending;
@@ -100,7 +101,7 @@ pub(crate) fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPr
             test,
         });
     }
-    crate::published_reader::pruning::bind(schema, &predicates)
+    bind(schema, &predicates)
 }
 
 /// The enrolled remote ref and local capture lineage. A lineage spans
