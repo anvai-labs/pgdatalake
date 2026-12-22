@@ -349,6 +349,42 @@
         ]
       ],
       "desired": []
+    },
+    "table_after_caret": {
+      "reason": "Every table header must keep the following backticks in separate cells",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[^]: #x\n[s]: #x|y\n---|---\n`x|[y](gone.md)`",
+          "control": "[^]: #x\n[s]: #x|y\n---|---\n`x|[y](#ok)`"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [
+          4,
+          "link",
+          "gone.md"
+        ]
+      ]
+    },
+    "table_tab_title": {
+      "reason": "Every table header must keep the following backticks in separate cells",
+      "status": "promoted",
+      "edits": [
+        {
+          "probe": "[r]: #x|y\\\t\"title\"\n---|---\n`x|[y](gone.md)`",
+          "control": "[r]: #x|y\\\t\"title\"\n---|---\n`x|[y](#ok)`"
+        }
+      ],
+      "known": [],
+      "desired": [
+        [
+          3,
+          "link",
+          "gone.md"
+        ]
+      ]
     }
   }
 }

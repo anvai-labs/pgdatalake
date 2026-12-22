@@ -762,7 +762,6 @@ def paragraphs(blocks, extra):
         # will split it into cells on the next iteration. Consuming the header
         # now would let backticks pair across cells and hide live links.
         header = (label and "|" in text and position + 1 < len(blocks)
-                  and (body.startswith("[^]:") or not DEFINITION.match(body))
                   and table_ends(blocks, position + 1, place(text, state or fresh, after_code), [line]))
         if begins != CODE and (not paragraph or begins) and not header:
             # Where a block starts, a link reference definition is read from its label,
@@ -873,7 +872,7 @@ def inline(blocks, extra):
             definitions[paragraph.number] = paragraph.text
             continue
         starts.add(paragraph[0].number)
-        if hasattr(paragraph[0], "at") and paragraph[0].at:
+        if isinstance(paragraph[0], Cell):
             cells.setdefault(paragraph[0].number, []).append(paragraph[0].at)
         # A cell starts part-way along its line: its offsets are counted from there.
         at = [getattr(item, "at", 0) for item in paragraph]
@@ -1248,7 +1247,8 @@ def prose(text):
             raise CannotRun(f"line {line.number}: {problem}")
         open_tag = any(end > len(line.text)
                        for _, end in tags(line.text, spans.get(line.number, ())))
-        yield line.number, kept, "text", spans.get(line.number, ())
+        kind = "table" if line.number in cells else "text"
+        yield line.number, kept, kind, spans.get(line.number, ())
 
 
 def target_of(match):
@@ -1279,7 +1279,9 @@ def citations(lines):
             continue  # code: its brackets are not links
         text = blank_spans(line, spans)
         targets = [target_of(match) for match in LINK.finditer(text)]
-        defined = DEFINITION.match(text)
+        # A table row is a sequence of cells. Do not reconstruct a
+        # definition by joining them in the column-zero fallback.
+        defined = DEFINITION.match(text) if kind != "table" else None
         # The column-zero fallback never included caret labels. Only
         # collect one when the block reader actually found a definition.
         if defined and (kind == "definition" or not text.startswith("[^]:")):

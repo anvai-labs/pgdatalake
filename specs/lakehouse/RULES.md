@@ -479,9 +479,9 @@ way, so that it never passes text GitHub shows differently:
   makes the destination and title ambiguous, encode the backslash
   as `%5C`. Shorten labels over 999 UTF-8 bytes. Remove control characters
   other than tabs from definitions. A lone caret is an ordinary label.
-  Spaces and tabs alone start no definition. A caret-only label or a
-  literal final backslash cannot turn a table header into a definition.
-  Backticks in a table pair within a cell.
+  Spaces and tabs alone start no definition. A table header takes
+  precedence over a definition. Backticks in a table pair within a cell.
+  A row cannot define a reference across cells.
   A target may hold a `>` or a `<` after its first
   character, as in CommonMark; a bare one may not begin with `<`, and GitHub
   reads no link there. A definition whose label holds a bracket, a backslash
