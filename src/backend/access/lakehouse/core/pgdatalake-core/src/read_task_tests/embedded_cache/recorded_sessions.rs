@@ -552,3 +552,55 @@ fn host_runtime_nested_pull_refuses_before_grant_and_closes_stream() {
     )
     .unwrap();
 }
+
+#[test]
+fn reserved_worker_closes_a_held_recorded_read_and_reopens() {
+    use crate::published_reader::workers::{
+        tests::{finish, Host},
+        WorkerError,
+    };
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+    let host = Host::new(1);
+    let f = Arc::new(verified_fixture(false, 1 << 20));
+    let pool = f.admission.as_ref().unwrap();
+    let (tx, rx) = mpsc::channel();
+    f.origin.script(FIRST_PATH, Answer::Hold(tx));
+    let open = || {
+        let f = f.clone();
+        let token = ReadCancellation::default();
+        let meter = S3RequestMeter::default();
+        host.workers.try_reserve(1)?.spawn(token.clone(), move || {
+            let calls = std::cell::Cell::new(0);
+            f.with_stream(
+                f.key,
+                &token,
+                &meter,
+                || {
+                    calls.set(calls.get() + 1);
+                    grant(true)
+                },
+                consume_all,
+            )?;
+            assert!(calls.get() > 1);
+            Ok::<_, VisibleReadError>(meter.snapshot())
+        })
+    };
+    let pending = open().unwrap();
+    let release = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(pool.active_streams(), 1);
+    let before = f.origin.mark();
+    assert!(matches!(open(), Err(WorkerError::Busy)));
+    assert_eq!(f.origin.mark(), before);
+    pending.cancel();
+    assert!(matches!(finish(pending), Err(WorkerError::Cancelled)));
+    host.wait_for(1);
+    assert_eq!(pool.active_streams(), 0);
+    assert_eq!(pool.retained_bytes(), 0);
+    release.send(()).unwrap();
+    let meter = finish(open().unwrap()).unwrap().unwrap();
+    assert!(meter.range_get.http_2xx > 0);
+    assert_eq!(pool.active_streams(), 0);
+}

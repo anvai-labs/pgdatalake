@@ -1,5 +1,17 @@
 # Lakehouse progress and release gates
 
+## Recorded Reader worker admission
+
+2026-12-21 · The [06h F6 worker port](modules/06h-lake-io-frame.md#f6-worker-admission-and-progress-2026-12-21)
+reserves complete input groups on host-supplied threads.
+[Worker tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/workers/tests.rs)
+exercise paused consumers, saturation, cancellation, recovery after a
+panic during payload cleanup and close.
+[Recorded reads](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+cancel a held range, verify release and reopen on the same worker.
+Host adoption, dynamic tile scheduling and performance qualification
+remain open.
+
 ## Recorded Reader object runtime
 
 2026-12-21 · The [F6 Rust runtime option](modules/06h-lake-io-frame.md#f6-recorded-object-runtime-2026-12-21)

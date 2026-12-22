@@ -342,7 +342,7 @@ records are private.
 | ScanUnit F2 | 06h, 01k | ADR-102 D4 | reader pool consumes host-issued split tickets, never mints | coordinator consumes, never mints | Proposed |
 | Expression subset F4 | 06h, 02g, 06g | TD-LAKEIO-5 | none | none | Proposed |
 | Admission port F5 | 06h, 21a, 02d, 01k | ADR-102 D8, TD-LAKEIO-4 | byte budget per cluster, separate from throughput | executor sizing from the budget plus untracked overhead | Proposed |
-| Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | [Recorded object I/O](#f6-recorded-object-runtime-2026-12-21), host Spawn pending |
+| Runtime port F6 | 06h | TD-LAKEIO-4 | none | none | [Recorded object I/O](#f6-recorded-object-runtime-2026-12-21), [worker admission](#f6-worker-admission-and-progress-2026-12-21), host adoption pending |
 | Frame F3, F7, F8, F10 | 06h, 06g | TD-LAKEIO-5 | none; the PostgreSQL product runs no customer callbacks | hosted jobs a separate profile with its own receipts | Proposed |
 | Writer sink F9 | 06h, 05d, 07 | ADR-102 D2; ADR-097 D3 writer unchanged | none | none | Proposed |
 | Streaming seam | ProximaDB | ADR-102 D6, TD-LAKEIO-2 | none | none | Proposed |
@@ -562,3 +562,129 @@ at matched CPU, memory, cache state and result digest. Count queue delay,
 active and idle workers, first batch, throughput, tail latency, retained
 bytes, cancellation drain, origin attempts and total cost. No performance
 or scheduler adoption claim follows from a working reactor alone.
+
+## F6 worker admission and progress (2026-12-21)
+
+### Scheduling evidence and decision
+
+Assume W synchronous workers. If W streams each deliver a batch and
+wait for demand, a consumer that needs input W+1 before resuming them
+can wait forever. Neither a larger queue nor stealing ready jobs frees
+an occupied worker. Decide what can release its worker before choosing
+a scheduler.
+
+| Evidence | Consequence for this interface |
+|---|---|
+| [Task-graph scheduling](https://arxiv.org/abs/2011.03196) combines gang scheduling and work stealing for blocking dependencies in parallel linear algebra. | Reserve the full simultaneously live input width of a dependent stage together. Do not gang schedule unrelated queries. |
+| [Morsel-driven parallelism](https://db.in.tum.de/~leis/papers/morsels.pdf) dispatches finite pipeline work with locality in mind. [Accordion](https://arxiv.org/abs/2502.18184) varies parallelism inside distributed queries. | Future tile jobs can share CPU dynamically at safe boundaries. Never revoke the last worker of a parked stream. Neither paper sets our tile size or degree. |
+| [Rust runtime responsiveness](https://arxiv.org/abs/2610.09198) studies eventual progress of runtime components. [Tokio](https://docs.rs/tokio/latest/tokio/runtime/index.html) requires bounded tasks and poll times for fairness. [DataFusion](https://datafusion.apache.org/blog/2025/06/30/cancellation/) describes how long polls delay cancellation. | Keep long blocking pulls off async executors. Require cooperation on cancellation and measure drain time separately from submission. |
+| [I/O-aware tasks](https://arxiv.org/abs/2111.01504) address storage congestion. [Oracle's multi-process storage study](https://arxiv.org/abs/2609.22781) finds different outcomes for async batches and synchronous reads. | Limit ranges and bytes separately from workers. Keep process-local execution and server admission for PostgreSQL. Local storage measurements cannot predict S3 throughput. |
+
+These are design inputs. None establishes a throughput result for the
+Reader. A controlled comparison must include queue time, failed starts,
+first and last batch, p95 latency, CPU, retained bytes, cancellation
+drain, attempts and cost, with the same inputs and verified digests.
+Compare inline, admitted streams and finite work under independent and
+dependent demand. Test blocked consumers, one CPU, cold and warm caches,
+and mixed long and short queries before changing defaults.
+
+### Host contract
+
+```text
+host synchronous threads -> serve -> idle workers
+host plan -> try_reserve(live width) -> all reserved or none
+    each reserved worker -> one owned job -> completion -> idle
+    unused reservations -------------------------------> idle
+close -> refuse new work, signal accepted jobs -> host joins
+```
+
+* The Rust host supplies dedicated threads to `ReaderWorkers::serve`.
+  The Reader creates no threads. Registration is the capacity signal.
+  Reject an entered Tokio context and PostgreSQL scan helpers. Never
+  enlist a backend, Python callback thread or unrelated executor task.
+  Use clean threads with compatible thread-local state. Keep PostgreSQL
+  helpers under 21a and server admission. No change to Gather, Python,
+  C, inline Rust or downstream defaults.
+* Reserve a positive width atomically. Refuse insufficient capacity
+  immediately. No waiting for an occupied worker or inline replay. A
+  reservation owns actual workers until dispatch or release. A closed
+  owner refuses even previously reserved submissions. The host prepares
+  the whole stage before dispatch and cancels already submitted siblings
+  if a later submission fails. Admission guarantees capacity, never
+  simultaneous execution or atomic results. The host bounds captured
+  bytes, completed results and concurrency across plans.
+* Move a finite owned Rust closure onto each reserved worker. Create and
+  drop the borrowed recorded stream there. Keep non-Send grants local.
+  Preserve the existing open and proof checks, ReaderAdmission, range
+  limits and retained leases. Select the object reactor independently
+  via [the runtime option](#f6-recorded-object-runtime-2026-12-21).
+  Thread-affine host callbacks remain outside this port.
+* Give each job a fresh `ReadCancellation` and pass its clone to the
+  actual read. Dropping a live completion requests cancellation. The
+  host must wake its own blocking waits on cancellation. A cancellation
+  observed before entry suppresses the body. One observed before result
+  publication discards its output. A returned error from the read stays
+  a read result. Dispatch failure, panic under unwinding and cancellation
+  are distinct. Never automatically retry a job. Dispose of an unwind
+  payload outside the lock. If its destructor panics, forget only that
+  second payload to keep the serving thread usable. Process aborts and
+  a second panic during active unwinding are outside this guarantee.
+* Completion uses a one-shot channel. Wakers must return promptly. Availability follows
+  worker cleanup. A result is no drain barrier. Close explicitly before
+  joining. Close signals pending and running work, wakes idle workers and
+  leaves final joining to the host. Noncooperative code can delay join.
+  Reclaim unused reservations on drop. A retained Arrow slice remains
+  charged until the last owner releases it.
+* This is one synchronous job per reserved worker. A long-lived adapter
+  waiting on demand pays for that worker throughout. Finite CPU tasks,
+  per-tenant fairness, host rollout, process isolation, release artifacts
+  and matched cost/performance qualification remain separate gates.
+
+### Workflow, query and worker boundaries
+
+```text
+optional workflow     submit job -> reconcile receipt -> schedule follow-up
+                              |                ^
+query host             physical stages -> verify coverage and result
+                              |
+                       reserve live inputs
+                              |
+Reader                 scoped open -> bounded reads -> Arrow -> close
+```
+
+[CtrlStep's workflow](https://github.com/anvai-labs/ctrlstep/blob/a627368487bce4d3917b1e79c19a7333a3afe7f0/src/lib.rs)
+validates task dependencies. Its
+[store](https://github.com/anvai-labs/ctrlstep/blob/a627368487bce4d3917b1e79c19a7333a3afe7f0/src/bin/server/store.rs)
+persists claims, leases and completions. A durable dependency edge waits
+for a predecessor to finish. A streaming join may need both inputs live
+before either finishes. Do not translate a queue slot, Arrow batch or
+Parquet tile into a leased workflow task.
+
+* For a scheduled rewrite, a workflow may submit a job and follow a
+  durable receipt. On an ambiguous commit, reconcile the operation
+  marker with the pinned table before allowing a retry. A lease alone
+  cannot make a table commit idempotent. Never persist credentials,
+  worker handles or raw batches in workflow state.
+* For a join the host owns stages, dependencies, exchange, accepted
+  attempts and complete disjoint coverage. Keep the host's native or
+  DataFusion scheduler. Use the Reader for validated splits and physical
+  I/O. File ownership remains stable even if the host changes CPU width.
+* For an embedded scan keep inline execution available without a service.
+  With a host executor use one shared admission owner per scheduling
+  domain. Keep a stream completion alive through the final delivery.
+  A consumer must accept a reply before waiting for the worker that
+  sends it. A synchronous waker can otherwise create a wait cycle.
+
+Keep the worker port alongside the Rust Reader through Group 5. Avoid
+a dependency on a workflow server or a particular query engine. Extract
+a separate platform-neutral crate only when independent consumers share
+the same invariants and conformance tests. A pure graph validator could
+then cover missing edges and cycles. Durable leases, streaming readiness
+and physical coverage each retain their own state machines.
+
+If multiple hosts adopt dependency validation, give that code its own
+public Cargo package, version and contract tests. It can share a
+repository with CtrlStep. Keep the package independent of the workflow
+service, host runtimes, Arrow and private components. Hosts adapt their
+own identifiers and limits. Keep the Reader usable without a graph.
+Commercial integrations can add policy above the same public contracts.
