@@ -160,6 +160,12 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(self.verdict(**{**ok, "lags": [11.0] * 3000,
                                          "ages": [11.0] * 606}), [])
 
+    def test_a_bound_under_ten_seconds(self):
+        self.assertEqual(len(self.verdict(bound_s=7, ages=[1.0] * 119 + [7.5],
+                                          lags=[5.0])), 1)
+        self.assertEqual(len(self.verdict(bound_s=7, ages=[1.0] * 120,
+                                          lags=[5.0, 7.5])), 1)
+
     def test_only_a_server_wide_setting_is_the_workers(self):
         for source in ("default", "configuration file", "command line",
                        "environment variable", "global"):
