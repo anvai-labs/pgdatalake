@@ -44,10 +44,19 @@ lakehouse_scan_helpers_requested(void)
 	return requested;
 }
 
+/* As many decoders as a parallel scan has, or none where that is serial. */
+static int
+helper_limit(void)
+{
+	int			participants = lakehouse_scan_participant_limit();
+
+	return participants > 1 ? participants : 0;
+}
+
 int
 lakehouse_scan_helpers_most(void)
 {
-	return Min(Min(requested, server_limit), lakehouse_scan_participant_limit() - 1);
+	return Min(Min(requested, server_limit), helper_limit());
 }
 
 /*
@@ -141,7 +150,7 @@ int
 lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant, MemoryContext owner,
 							   uint64 capacity, LakehouseHelperPlan plan)
 {
-	int			participants;
+	int			limit;
 	int			want;
 
 	if (requested == 0 || capacity == 0 || grant->count != 0 ||
@@ -149,10 +158,10 @@ lakehouse_scan_helpers_acquire(LakehouseHelperGrant *grant, MemoryContext owner,
 		exiting || proc_exit_inprogress || shmem_exit_inprogress)
 		return 0;
 
-	participants = lakehouse_scan_participant_limit();
-	if (participants <= 1 || held >= participants - 1)
+	limit = helper_limit();
+	if (held >= limit)
 		return 0;
-	want = Min(requested, participants - 1 - held);
+	want = Min(requested, limit - held);
 	if (capacity < (uint64) want)
 		want = (int) capacity;
 

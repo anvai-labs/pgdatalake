@@ -517,7 +517,11 @@ fixtures request permits.
 [Process workers and helpers](../../../src/backend/access/lakehouse/read_planning.c)
 share the participant calculation. Reserve one CPU for the OS with
 a floor of one participant. Apply a positive `lakehouse.scan_parallelism`
-cap and count the backend itself. Both serial overrides still apply.
+cap to who decodes: the leader and its workers, or the helpers alone. A
+backend that reads through helpers only collects their batches, so the
+default of 4 allows a leader with three workers or four helpers. Both
+serial overrides still apply. *(Superseded 2026-12-23: the cap counted the
+backend itself, so a scan started one helper fewer than the cap.)*
 Positive PostgreSQL worker caps limit process workers. A parallel
 plan, a parallel worker or a backend in parallel mode gets no helpers.
 The caller must identify a parallel plan even if no worker launched.

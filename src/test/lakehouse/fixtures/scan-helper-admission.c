@@ -8,6 +8,7 @@
 
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 
@@ -311,6 +312,22 @@ pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, uint32_t (*more) (uin
 				return 2;
 			pg_usleep(10000L);
 		}
+	}
+	if (open_mode == 4)
+		opened += more(1);
+	if (open_mode == 5)
+	{
+		instr_time	start;
+		instr_time	now;
+
+		elog(LOG, "fixture asking for more opens for %d", MyProcPid);
+		INSTR_TIME_SET_CURRENT(start);
+		do
+		{
+			opened += more(1);
+			INSTR_TIME_SET_CURRENT(now);
+			INSTR_TIME_SUBTRACT(now, start);
+		} while (INSTR_TIME_GET_MILLISEC(now) < 1500);
 	}
 	return open_mode == 3 ? 2 : 0;
 }

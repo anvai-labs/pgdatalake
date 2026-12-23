@@ -24,7 +24,7 @@ def cluster(bindir, module):
         subprocess.run(ctl + ["-l", log, "start"], check=True, stdout=subprocess.DEVNULL)
         try:
             yield dict(host=tmp, port=5432, user="postgres", dbname="postgres",
-                       options="-c statement_timeout=5000"), data / "hold_join", log
+                       options="-c statement_timeout=5000 -c lakehouse.scan_parallelism=3"), data / "hold_join", log
         finally:
             subprocess.run(ctl + ["-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
 
@@ -50,6 +50,49 @@ def wait_until(condition):
     while not condition():
         assert monotonic() < deadline, "timed out waiting for backend"
         sleep(0.01)
+
+
+def check_more_opens(params, a, b, pid, log):
+    """During an open a backend adds a free permit, but never overtakes one that waits."""
+    for cur in (a, b):
+        cur.connection.rollback()
+        cur.execute("SET LOCAL lakehouse.scan_helpers = 1")
+    expect(a, 2, "SELECT probe_opens(4)")
+    expect(b, 2, "SELECT probe_opens(4)")
+    with closing(psycopg2.connect(**params)) as third, third.cursor() as c, \
+            closing(psycopg2.connect(**params)) as monitor, monitor.cursor() as m, \
+            ThreadPoolExecutor(max_workers=3) as threads:
+        monitor.autocommit = True
+        c.execute("SET LOCAL lakehouse.scan_helpers = 1")
+        pids = [cur.connection.get_backend_pid() for cur in (b, c)]
+
+        def holding(who):
+            return log.read_text().count(f"fixture holding 1 opens for {who}\n")
+
+        def cancel(who, pending):
+            expect(m, True, f"SELECT pg_cancel_backend({who})")
+            try:
+                pending.result(timeout=5)
+                raise AssertionError("open did not observe cancellation")
+            except psycopg2.errors.QueryCanceled:
+                pass
+
+        first = threads.submit(value, c, "SELECT probe_opens(2)")
+        wait_until(lambda: holding(pids[1]) == 1)
+        asking = threads.submit(value, a, "SELECT probe_opens(5)")
+        wait_until(lambda: f"fixture asking for more opens for {pid}\n" in log.read_text())
+        waiting = threads.submit(value, b, "SELECT probe_opens(2)")
+        wait_until(lambda: value(m, "SELECT count(*) FROM pg_stat_activity "
+                                 f"WHERE pid={pids[0]} "
+                                 "AND wait_event='LakehouseFileOpen'") == 1)
+        # The freed permit goes to the queue, although the first keeps asking.
+        cancel(pids[1], first)
+        wait_until(lambda: holding(pids[0]) == 1)
+        assert asking.result(timeout=5) == 1, "a waiting backend was overtaken"
+        cancel(pids[0], waiting)
+        third.rollback()
+    b.connection.rollback()
+    a.connection.rollback()
 
 
 def check_opens(params, a, b, pid, log):
@@ -139,6 +182,13 @@ def check(bindir, module):
         a.execute("CREATE FUNCTION probe_plan(boolean, boolean) RETURNS int "
                   "AS %s, 'probe_plan' LANGUAGE C STRICT", (str(module),))
         first.commit()
+        # Helpers alone decode, so they may be as many as leader and workers.
+        a.execute("SET lakehouse.scan_helpers = 10; SET lakehouse.scan_parallelism = 4")
+        expect(a, 4)
+        expect(a, 3, "SELECT probe_workers()")
+        a.execute("RESET lakehouse.scan_helpers; RESET lakehouse.scan_parallelism")
+        first.commit()
+        check_more_opens(params, a, b, first.get_backend_pid(), log)
         check_opens(params, a, b, first.get_backend_pid(), log)
         expect(a, "(5,16,postmaster)", "SELECT ROW(setting, boot_val, context)::text "
                "FROM pg_settings WHERE name='lakehouse.scan_helper_server_limit'")
@@ -146,7 +196,7 @@ def check(bindir, module):
         for cur in (a, b):
             cur.execute("SET lakehouse.scan_helpers = 10")
         expect(a, 3)
-        expect(a, 3, "SELECT probe_workers()")
+        expect(a, 2, "SELECT probe_workers()")
         a.execute("SET max_parallel_workers_per_gather = 1")
         expect(a, 1, "SELECT probe_workers()")
         expect(a, 3)
@@ -177,10 +227,10 @@ def check(bindir, module):
         expect(a, 0, "SELECT probe_workers()")
         a.execute("RESET max_parallel_workers_per_gather")
         expect(a, 5)
-        for cpus, expected in [(1, 0), (2, 0), (3, 1), (6, 4)]:
+        for cpus, expected in [(1, 0), (2, 0), (3, 2), (6, 5)]:
             a.execute(f"SET fixture.cpus = {cpus}")
             expect(a, expected)
-            expect(a, expected, "SELECT probe_workers()")
+            expect(a, max(0, expected - 1), "SELECT probe_workers()")
         a.execute("RESET fixture.cpus; RESET lakehouse.scan_parallelism")
         a.execute("SET debug_parallel_query = on")
         query = "SELECT probe_helpers(10, false, false)"
