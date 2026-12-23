@@ -37,12 +37,20 @@ Pins:
      a column in ICU, and a constant that names one of those.
   4. Equality reaches the reader under a deterministic collation and stays
      local under a non-deterministic one, a column's or a constant's.
-  5. Every answer equals the heap table's.
+  5. Every answer equals the heap table's, also where text is declared over a
+     decimal or binary field: there the rendered values are compared, and the
+     statistics of the stored bytes decide nothing. (A writer that does not
+     mark its statistics exact cannot show the error this guards against; the
+     core's test statistics_speak_only_for_values_the_host_compares does.)
+  6. A comparison whose collation PostgreSQL cannot determine raises its error.
+
+With --require-icu a build without ICU fails instead of skipping its cases.
 """
 import importlib.util
 import json
 import os
 import sys
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -69,6 +77,7 @@ FILES = [
     ("null", [(None, 9)]),
 ]
 # Helpers are off unless a session asks for them, so a serial plan is one without a Gather.
+OTHER = [("2.50", b"\x42"), ("10.00", b"\x01"), ("300.00", b"\xff"), ("4.75", b"B2")]
 SERIAL = "SET parallel_setup_cost = 1e12; "
 # kind, CREATE DATABASE options, whether PostgreSQL compares the default
 # collation by bytes
@@ -105,18 +114,35 @@ def build_table(root: Path, namespace: str):
         if words:
             bounds = ({1: min(words).encode()}, {1: max(words).encode()})
         files.append((f"{name}.parquet", arrays, bounds))
-    directory = root / "txt"
-    directory.mkdir()
-    location = f"s3://warehouse/{namespace}/txt"
-    pruning.write_iceberg_table(directory, location, uuid4(), fields, ice, files)
+    other_fields = [pruning.fid("d", pa.decimal128(30, 2), 1), pruning.fid("b", pa.binary(), 2),
+                    pruning.fid("i", pa.int32(), 3)]
+    other_ice = [{"id": 1, "name": "d", "required": False, "type": "decimal(30, 2)"},
+                 {"id": 2, "name": "b", "required": False, "type": "binary"},
+                 {"id": 3, "name": "i", "required": False, "type": "int"}]
+    other_files = [(f"o{i}.parquet", [pa.array([Decimal(d)], type=pa.decimal128(30, 2)),
+                                      pa.array([b], type=pa.binary()), pa.array([i], type=pa.int32())], None)
+                   for i, (d, b) in enumerate(OTHER)]
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
-    for path in directory.iterdir():
-        objects[f"/warehouse/{namespace}/txt/{path.name}"] = path.read_bytes()
-    objects[f"/v1/enrolled/namespaces/{namespace}/tables/txt"] = json.dumps({
-        "metadata-location": f"{location}/metadata.json",
-        "metadata": json.loads((directory / "metadata.json").read_bytes()),
-    }).encode()
+    for table, parts in (("txt", (fields, ice, files)), ("other", (other_fields, other_ice, other_files))):
+        directory = root / table
+        directory.mkdir()
+        location = f"s3://warehouse/{namespace}/{table}"
+        pruning.write_iceberg_table(directory, location, uuid4(), *parts)
+        for path in directory.iterdir():
+            objects[f"/warehouse/{namespace}/{table}/{path.name}"] = path.read_bytes()
+        objects[f"/v1/enrolled/namespaces/{namespace}/tables/{table}"] = json.dumps({
+            "metadata-location": f"{location}/metadata.json",
+            "metadata": json.loads((directory / "metadata.json").read_bytes()),
+        }).encode()
     return objects
+
+
+def unavailable(error):
+    """The reason the platform lacks a locale or the build lacks ICU, or None: any
+    other error is a failure of this check."""
+    line = next((text for text in str(error).splitlines() if "ERROR:" in text), str(error))
+    known = ("ICU is not supported in this build", "could not create locale", "invalid LC_COLLATE locale name")
+    return line[:200] if any(text in line for text in known) else None
 
 
 def create_database(kind, name, options):
@@ -124,8 +150,10 @@ def create_database(kind, name, options):
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' {options}")
         return True
     except RuntimeError as error:
-        lines = [line for line in str(error).strip().splitlines() if "ERROR" in line]
-        print(json.dumps({"database": kind, "skipped": (lines or str(error).splitlines() or ["?"])[0][:200]}), flush=True)
+        reason = unavailable(error)
+        if reason is None or kind in ("c", "builtin") or "--require-icu" in sys.argv and kind == "icu":
+            raise
+        print(json.dumps({"database": kind, "skipped": reason}), flush=True)
         return False
 
 
@@ -157,8 +185,12 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
                 sql(db, f"CREATE COLLATION to_{name} {definition}")
                 have[name] = f"to_{name}"
                 break
-            except RuntimeError:
-                continue
+            except RuntimeError as error:
+                if unavailable(error) is None:
+                    raise
+    if "--require-icu" in sys.argv:
+        assert {"icu_en", "nd_ci"} <= set(have), ("this build should have ICU", sorted(have))
+    assert "alias_c" in have, sorted(have)
 
     # variant, the collation of its column k, whether PostgreSQL compares by
     # bytes there, whether its equality is byte equality
@@ -181,6 +213,10 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         ("column in C, ordering", "c", "k < 'b'", True, None),
         ("column in POSIX, ordering", "posix", "k >= 'c'", True, None),
         ("constant names C, ordering", "def", "k < 'b' COLLATE \"C\"", True, None),
+        ("column in C, constant on the left", "c", "'b' > k", True, None),
+        ("column in C, constant on the left, the other way", "c", "'bz' < k", True, None),
+        ("column in C, constant on the left, or equal", "c", "'c' <= k", True, None),
+        ("a name constant orders in C", "def", "k < 'b'::name", True, None),
         ("column in C, constant names another libc locale, ordering", "c", "k < 'b' COLLATE {other}", False, "other"),
         ("column in C, constant names a case-folded collation, equality", "c", "k = 'apple' COLLATE {nd_ci}",
          False, "nd_ci"),
@@ -206,6 +242,25 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         examined, pruned = files(db, f"f_{variant}", predicate)
         assert (pruned > 0) == pushed, (label, "reaches the reader" if pushed else "stays local", examined, pruned)
         results.append(dict(case=label, pushed=pushed, files_examined=examined, files_pruned=pruned, rows=got))
+
+    # Two columns' implicit collations conflict: PostgreSQL cannot compare, and
+    # a comparison handed to the reader would hide that.
+    for table in ("h", "f"):
+        sql(db, f"SELECT count(*) FROM {table}_posix t, (SELECT 'A' COLLATE \"C\" AS c) s WHERE t.k < s.c", error="42P22")
+        sql(db, f"SELECT count(*) FROM {table}_c t, (SELECT 'A' COLLATE \"POSIX\" AS c) s WHERE t.k = s.c", error="42P22")
+
+    # The rendered value decides where text is declared over another type.
+    sql(db, f"CREATE FOREIGN TABLE f_typed (d text COLLATE \"C\", b text COLLATE \"C\", i int) "
+            f"SERVER catalog OPTIONS (table '{namespace}.other'); "
+            f"CREATE TABLE h_typed (d text COLLATE \"C\", b text COLLATE \"C\", i int); "
+            f"INSERT INTO h_typed VALUES " + ", ".join(
+                f"('{d}', '\\x{b.hex()}', {i})" for i, (d, b) in enumerate(OTHER)) + ";")
+    for column, literals in (("d", ("2", "2.50", "30.00")), ("b", ("\\x4", "\\x42", "B"))):
+        for op in ("=", "<", "<=", ">", ">="):
+            for literal in literals:
+                predicate = f"{column} {op} {sql_literal(literal)}"
+                want, got = rows(db, "h_typed", predicate), rows(db, "f_typed", predicate)
+                assert got == want, (predicate, "the lakehouse table answered", got, "the heap table", want)
 
     # The witnesses of pin 1: under each of these comparisons the heap table
     # holds a row that the byte comparison leaves out.

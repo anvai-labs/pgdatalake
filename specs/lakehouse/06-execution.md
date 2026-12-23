@@ -48,16 +48,24 @@ types, and collations whose semantics the byte-order pruner can model:
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
   PostgreSQL itself compares by bytes: those whose locale is `C` or
   `POSIX` (the built-in ones and a named one under the libc provider),
-  every collation of the builtin provider, and the database's default
-  collation when the database's `LC_COLLATE` is `C` or `POSIX`. Equality
-  (`=`) pushes only under deterministic collations. Each rule reads the
-  comparison's own collation, which a constant's explicit `COLLATE` sets, and
-  asks PostgreSQL for the locale's own flags, which loads a named collation's
-  locale while the statement is planned: one the server cannot load fails
-  there.
-  Otherwise the qual stays local — locale ordering (ICU en-US, an
-  `LC_COLLATE` such as `C.UTF-8`) and non-deterministic equality
-  (case-folded) match rows byte comparisons reject. The
+  every collation of the builtin provider, and the default collation of a
+  database under the libc provider with `LC_COLLATE` `C` or `POSIX`, or under
+  the builtin provider. Equality (`=`) pushes only under deterministic
+  collations. Each rule reads the comparison's own collation, which a
+  constant's explicit `COLLATE` can set, and asks PostgreSQL for the locale's
+  own flags, which loads a named collation's locale while the statement is
+  planned: one the server cannot load fails there. A comparison whose
+  collation PostgreSQL cannot determine stays local and raises its error.
+  Otherwise the qual stays local — locale ordering (ICU en-US, the libc
+  locale `C.UTF-8`) and non-deterministic equality (case-folded) match rows
+  byte comparisons reject.
+- **The file's own type.** Row-group statistics decide a text comparison
+  only for a column the file annotates as text, and no comparison for a
+  decimal column, whose statistics are unscaled. A `text` declaration over a
+  decimal, binary or uuid field compares rendered values, whose order is not
+  the order of the stored bytes. *(Superseded 2026-12-23: any byte-array
+  statistics decided a text comparison, so such a column could lose rows.)*
+- **Collation acceptance.** The
   [text order fixture](../../src/test/lakehouse/fixtures/text-order-pushdown-check.py)
   pins each case. *(Superseded 2026-12-23: ordering pushed only for a column
   declared with the built-in `C` collation, so a database created with

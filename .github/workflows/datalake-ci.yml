@@ -510,7 +510,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py
           python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
           # which text comparisons reach the reader, and by which collation each is decided
-          python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py
+          python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py --require-icu
           # the managed face takes the same runtime join filter: its twin of
           # the fixture above, and the two faces mixed
           python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py
