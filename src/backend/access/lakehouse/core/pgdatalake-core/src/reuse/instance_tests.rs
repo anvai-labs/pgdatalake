@@ -31,6 +31,11 @@ impl Table {
     }
 }
 
+/// No owner here crashes inside a store, so a plain one is enough.
+fn publish(word: &mut [u8; 8], value: u64) {
+    *word = value.to_le_bytes();
+}
+
 /// The owner lives in a thread-local: `start` and every `tick` run on the
 /// thread that created it.
 struct Server {
@@ -64,6 +69,7 @@ impl Server {
             std::thread::spawn(move || {
                 let config = segments::parse("none", 7, std::path::Path::new("/pgdata")).unwrap();
                 let limits = (total > 0).then(|| Limits::new(total, reserve).unwrap());
+                let table = table.map(|bytes| (bytes, publish as crate::memory::host::MarkerStore));
                 super::local::start_with_table(&path, 4096, &config, table, epoch, limits).unwrap();
                 // The socket path exists before listen and table attachment.
                 let _ = started.send(());
@@ -821,10 +827,10 @@ fn scan_helpers_refuse_unfunded_work_without_calling_a_refresh_callback() {
     let table = Table::new();
     let server = Server::start(1, 1, 0, table.bytes(), &table);
     super::set_owner(Some(&server.path));
-    crate::ffi::set_test_memory_refresh(refresh);
+    super::set_published_address(Some(refresh));
     crate::memory::front::set_enabled(true);
     let mut pool = helper(1, || {
-        crate::ffi::set_test_memory_refresh(refresh);
+        super::set_published_address(Some(refresh));
         assert!(super::owner_client().is_none());
         assert!(ExecutionPermit::take(2).is_err());
         assert_eq!(acquire(1), Credit::Refused);

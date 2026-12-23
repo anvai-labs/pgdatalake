@@ -13,7 +13,8 @@ use pgdatalake_core::{
     catalog::{
         metadata::{IcebergType, TableMetadata},
         publication::{
-            AuthorizedPublication, PublicationIdentity, PublicationLookup, PublicationStorage,
+            AuthorizedPublication, LookupPublication as _, PublicationIdentity, PublicationLookup,
+            PublicationStorage,
         },
         rest::{RestCatalog, RestError, StaticToken},
     },

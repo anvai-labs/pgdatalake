@@ -614,8 +614,8 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
     let mut objects = BTreeMap::new();
     let mut entries = Vec::new();
     for number in 1..=manifests {
-        let manifest = crate::snapshot_write::build_manifest_bytes(
-            &[crate::snapshot_write::NewDataFile {
+        let manifest = crate::manifest::encode::build_manifest_bytes(
+            &[crate::manifest::encode::NewDataFile {
                 file_path: format!("{TABLE}/data/a{number}.parquet"),
                 record_count: 3,
                 file_size_in_bytes: data.len() as i64,
@@ -650,8 +650,8 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
             data.clone(),
         );
     }
-    let list = crate::snapshot_write::build_manifest_list_bytes(&entries).unwrap();
-    let empty = crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap();
+    let list = crate::manifest::encode::build_manifest_list_bytes(&entries).unwrap();
+    let empty = crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap();
     let snapshot = |id: i64, parent: Option<i64>, list: &str| {
         let mut snapshot = serde_json::json!({
             "snapshot-id": id, "timestamp-ms": id,

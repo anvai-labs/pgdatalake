@@ -774,6 +774,24 @@ The Reader's tests also name `scan_helpers`, `session`, `managed_delete`,
 With them 11 Reader modules form one loop, or 6 without
 `host-integration`. The published reader and the read binding form another.
 
+**Preparation, 2026-12-23.** The owner lifted the freeze for a trial of the
+split and for one preparing change. The trial compiled the Reader as its own
+crate: loops inside one crate do not stop it, only links to host modules do.
+The table above is the state before this change, which removes the two links
+to `ffi`:
+
+* The host passes the marker store when it attaches a memory table, and the
+  published address has its slot in `reuse`, as [Internal ports](#internal-ports)
+  asks.
+* Commits, publication lookups and staged Parquet generations are the traits
+  `CommitCatalog`, `LookupPublication` and `StageGeneration`, because a crate
+  cannot add methods to another crate's types. Rust callers import the trait.
+* The Avro manifest encoder is `manifest::encode`. The old paths in
+  `snapshot_write` stay.
+
+The link from `parquet` to `scan_helpers` remains. Everything else stays
+frozen.
+
 **To respect when resuming.**
 
 * `scoped_data_authority` puts the bucket into the identity of the range

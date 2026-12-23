@@ -14,6 +14,7 @@ use crate::catalog::rest::{RestCatalog, StaticToken, TokenProvider};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::catalog::commit::CommitCatalog as _;
 use crate::catalog::publication::{REWRITE_KEY, REWRITE_LIST, REWRITE_OUTPUTS};
 use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
@@ -24,7 +25,13 @@ use crate::storage::S3Options;
 // Keep the original import path for integration clients.
 pub use crate::storage::S3ClientOptions;
 
-impl S3ClientOptions {
+/// The options a session's reads use. They need the catalog's answer, which
+/// the storage module that owns [`S3ClientOptions`] does not know.
+trait MergeCatalogConfig {
+    fn merged(&self, catalog_cfg: &CatalogConfig) -> S3Options;
+}
+
+impl MergeCatalogConfig for S3ClientOptions {
     fn merged(&self, catalog_cfg: &CatalogConfig) -> S3Options {
         // catalog config first (defaults + overrides), client settings win
         let mut effective = catalog_cfg.defaults.clone();

@@ -2143,7 +2143,7 @@ mod tests {
         let budget = std::time::Duration::from_secs(2);
         assert_eq!(
             io.sha256_bounded("manifest.avro", 32768, budget).unwrap(),
-            crate::catalog::publication::sha256(&bytes)
+            crate::catalog::digest::sha256(&bytes)
         );
         assert!(matches!(
             io.sha256_bounded("manifest.avro", 32767, budget),
@@ -2207,7 +2207,7 @@ mod tests {
         assert_eq!(
             io.sha256_bounded("manifest.avro", 64, std::time::Duration::from_secs(3))
                 .unwrap(),
-            crate::catalog::publication::sha256(b"full object")
+            crate::catalog::digest::sha256(b"full object")
         );
         let started = std::time::Instant::now();
         let result = io.sha256_bounded("manifest.avro", 64, std::time::Duration::from_millis(500));

@@ -243,48 +243,60 @@ impl RetainedPublication {
     }
 }
 
-impl RestCatalog {
+/// Reconciles staged appends through a REST catalog, separate from the
+/// client for the same reason as [`super::commit::CommitCatalog`].
+pub trait LookupPublication {
     /// Check catalog acceptance using a fresh, scoped, bounded manifest read.
-    pub fn lookup_staged_append_on_storage(
+    fn lookup_staged_append_on_storage(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        authorization: AuthorizedPublication<'_>,
+        storage: &PublicationStorage<'_>,
+    ) -> Result<PublicationLookup, RestError>;
+}
+
+impl LookupPublication for RestCatalog {
+    fn lookup_staged_append_on_storage(
         &self,
         namespace: &[&str],
         table: &str,
         authorization: AuthorizedPublication<'_>,
         storage: &PublicationStorage<'_>,
     ) -> Result<PublicationLookup, RestError> {
-        match self.lookup_staged_append(namespace, table, authorization, |location| {
+        match lookup_staged_append(self, namespace, table, authorization, |location| {
             storage.digest(location)
         }) {
             Err(RestError::NotFound(_)) => Ok(PublicationLookup::Unresolved),
             result => result,
         }
     }
+}
 
-    /// Resolve from a fresh catalog read and a fresh, scoped object digest.
-    /// The object callback must apply the catalog authority's I/O bounds
-    /// and verify the expected object against that authority.
-    pub(crate) fn lookup_staged_append<F>(
-        &self,
-        namespace: &[&str],
-        table: &str,
-        authorization: AuthorizedPublication<'_>,
-        read_manifest_digest: F,
-    ) -> Result<PublicationLookup, RestError>
-    where
-        F: FnOnce(&str) -> Result<[u8; 32], RestError>,
-    {
-        let Some(retained) = authorization.decode() else {
-            return Ok(PublicationLookup::Unresolved);
-        };
-        let loaded = match self.load_table(namespace, table) {
-            Err(RestError::NotFound(_)) => return Ok(PublicationLookup::Unresolved),
-            result => result?,
-        };
-        let Some(md) = loaded.metadata else {
-            return Ok(PublicationLookup::Unresolved);
-        };
-        retained.verify(&md, read_manifest_digest)
-    }
+/// Resolve from a fresh catalog read and a fresh, scoped object digest.
+/// The object callback must apply the catalog authority's I/O bounds
+/// and verify the expected object against that authority.
+pub(super) fn lookup_staged_append<F>(
+    catalog: &RestCatalog,
+    namespace: &[&str],
+    table: &str,
+    authorization: AuthorizedPublication<'_>,
+    read_manifest_digest: F,
+) -> Result<PublicationLookup, RestError>
+where
+    F: FnOnce(&str) -> Result<[u8; 32], RestError>,
+{
+    let Some(retained) = authorization.decode() else {
+        return Ok(PublicationLookup::Unresolved);
+    };
+    let loaded = match catalog.load_table(namespace, table) {
+        Err(RestError::NotFound(_)) => return Ok(PublicationLookup::Unresolved),
+        result => result?,
+    };
+    let Some(md) = loaded.metadata else {
+        return Ok(PublicationLookup::Unresolved);
+    };
+    retained.verify(&md, read_manifest_digest)
 }
 
 // ---------------------------------------------------------------- §4.3.1

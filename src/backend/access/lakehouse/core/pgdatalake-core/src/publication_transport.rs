@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use uuid::Uuid;
 
-use crate::catalog::commit::validate_staged_base;
+use crate::catalog::commit::{validate_staged_base, CommitCatalog as _};
 use crate::catalog::metadata::{FormatVersion, IcebergType, Snapshot, TableMetadata};
 use crate::catalog::publication::{
     hex_digest, main_ancestry, scoped_manifest_location, sha256, AuthorizedPublication,

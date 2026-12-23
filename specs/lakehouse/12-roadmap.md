@@ -257,7 +257,9 @@ visibility modules that changes no behaviour, test evidence for finite work,
 and a closing documentation change that records where the plan restarts.
 Everything else of the plan in
 [06h](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
-is frozen, and in particular the lease and credit ports among its
+is frozen, except for the
+[preparing change](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22)
+the owner named on 2026-12-23, and in particular the lease and credit ports among its
 [internal ports](modules/06h-lake-io-frame.md#internal-ports) (`RangeLease`,
 `CreditOwner`), and steps 3 and 4 of its
 [order of work](modules/06h-lake-io-frame.md#order-of-work): a Reader that

@@ -1540,7 +1540,7 @@ mod manifest_window {
         entries[1].partition_spec_id = 5;
         origin.replace(
             &path_list,
-            crate::snapshot_write::build_manifest_list_bytes(&entries).unwrap(),
+            crate::manifest::encode::build_manifest_list_bytes(&entries).unwrap(),
         );
         let mark = origin.mark();
         assert!(matches!(

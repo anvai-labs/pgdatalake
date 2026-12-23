@@ -1868,7 +1868,7 @@ mod scoped_v3_delete_tests {
         use std::time::Duration;
         use tiny_http::{Header, Response, Server};
 
-        let list = crate::snapshot_write::build_manifest_list_bytes(&[
+        let list = crate::manifest::encode::build_manifest_list_bytes(&[
             crate::manifest::ManifestListEntry {
                 manifest_path: format!("{ROOT}/manifest.avro"),
                 manifest_length: manifest.len() as i64,
@@ -3722,7 +3722,7 @@ mod tests {
             list[0].manifest_length = bytes.len() as i64;
             std::fs::write(
                 dir.path().join("sequence-list.avro"),
-                crate::snapshot_write::build_manifest_list_bytes(&list).unwrap(),
+                crate::manifest::encode::build_manifest_list_bytes(&list).unwrap(),
             )
             .unwrap();
             let md: TableMetadata = serde_json::from_value(json!({
@@ -3845,7 +3845,7 @@ mod tests {
         use crate::catalog::digest::{hex_digest, sha256};
         crate::storage::test_allow_local_stores();
         let dir = tempfile::tempdir().unwrap();
-        let list = crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap();
+        let list = crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap();
         std::fs::write(dir.path().join("list.avro"), &list).unwrap();
         let root = format!("file://{}", dir.path().display());
         let plan = |summary: &[(&str, &str)], scope| {
@@ -5560,7 +5560,7 @@ mod eq_delete_binding_tests {
         std::fs::write(dir.path().join("mn.avro"), writer.into_inner().unwrap()).unwrap();
 
         // manifest list (via the tested writer)
-        let list_bytes = crate::snapshot_write::build_manifest_list_bytes(&[
+        let list_bytes = crate::manifest::encode::build_manifest_list_bytes(&[
             crate::manifest::ManifestListEntry {
                 manifest_path: format!("{location}/mn.avro"),
                 manifest_length: 4096,
@@ -5814,7 +5814,7 @@ mod dv_fixture_tests {
         let data = list.iter_mut().find(|m| m.content == Some(0)).unwrap();
         let exact = plan.tasks[0].entry.clone();
         let manifest =
-            crate::snapshot_write::build_manifest_bytes_entries(&[exact.clone(), exact]).unwrap();
+            crate::manifest::encode::build_manifest_bytes_entries(&[exact.clone(), exact]).unwrap();
         data.manifest_path = dir
             .join("metadata/duplicate-live.avro")
             .display()
@@ -5829,7 +5829,7 @@ mod dv_fixture_tests {
             .to_string();
         std::fs::write(
             &snapshot.manifest_list,
-            crate::snapshot_write::build_manifest_list_bytes(&list).unwrap(),
+            crate::manifest::encode::build_manifest_list_bytes(&list).unwrap(),
         )
         .unwrap();
         let impossible = ScanPredicate::Gt {
@@ -5986,7 +5986,7 @@ mod dv_trino_fixture_tests {
             for e in &mut remapped {
                 e.manifest_path = e.manifest_path.replace(s3_prefix, local_prefix);
             }
-            let bytes = crate::snapshot_write::build_manifest_list_bytes(&remapped).unwrap();
+            let bytes = crate::manifest::encode::build_manifest_list_bytes(&remapped).unwrap();
             std::fs::write(dst.join("metadata").join(f), bytes).unwrap();
         }
 

@@ -25,6 +25,36 @@ thread_local! {
     static OWNER: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static PUBLISHED_ADDRESS: std::cell::Cell<Option<PublishedAddress>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Host function that copies the current owner's address into the buffer and
+/// returns its length, zero while no owner is published. It must neither
+/// wait nor raise, because a reader calls it between requests.
+#[cfg(target_os = "linux")]
+pub(crate) type PublishedAddress = extern "C" fn(*mut u8, usize) -> usize;
+
+/// Record where to ask when the known owner's socket disappears, for this
+/// backend thread only.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_published_address(read: Option<PublishedAddress>) {
+    PUBLISHED_ADDRESS.set(read);
+}
+
+#[cfg(target_os = "linux")]
+fn published_address() -> Option<Arc<str>> {
+    let read = PUBLISHED_ADDRESS.get()?;
+    let mut path = [0; 128];
+    let len = read(path.as_mut_ptr(), path.len());
+    if len == 0 {
+        return None;
+    }
+    std::str::from_utf8(path.get(..len)?).ok().map(Into::into)
+}
+
 /// Record the owner's address for the budget, or forget it.
 pub(crate) fn set_owner(path: Option<&str>) {
     OWNER.with_borrow_mut(|owner| *owner = path.filter(|p| !p.is_empty()).map(Into::into));
@@ -46,7 +76,7 @@ pub(crate) fn owner_client() -> Option<Client> {
 fn refresh_owner() -> Option<Arc<str>> {
     #[cfg(target_os = "linux")]
     {
-        let path: Arc<str> = crate::ffi::published_memory_address()?.into();
+        let path = published_address()?;
         OWNER.set(Some(Arc::clone(&path)));
         Some(path)
     }
@@ -585,7 +615,7 @@ pub(crate) mod local {
     use crate::memory::admission::{
         AdmissionError, BackendGeneration, Class, Holder, Limits, ReservationId,
     };
-    use crate::memory::host::{self, Host, HostError, Liveness};
+    use crate::memory::host::{self, Host, HostError, Liveness, MarkerStore};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
     use std::num::NonZeroU32;
@@ -1045,13 +1075,14 @@ pub(crate) mod local {
     }
 
     /// Serve one owner under `epoch`, admitting against the table when a
-    /// budget is configured. A table the owner cannot read leaves the
-    /// budget fenced, which the status document reports.
+    /// budget is configured. The table comes with the store that publishes
+    /// its markers. A table the owner cannot read leaves the budget fenced,
+    /// which the status document reports.
     pub(crate) fn start_with_table(
         path: &str,
         memory: u64,
         cfg: &segments::Config,
-        table: Option<&'static mut [u8]>,
+        table: Option<(&'static mut [u8], MarkerStore)>,
         epoch: u64,
         limits: Option<Limits>,
     ) -> io::Result<()> {
@@ -1063,11 +1094,11 @@ pub(crate) mod local {
             return Err(error);
         }
         let budget = match (table, limits) {
-            (Some(bytes), Some(limits)) => {
+            (Some((bytes, marker)), Some(limits)) => {
                 let slots = host::table_slots(bytes.len())
                     .and_then(std::num::NonZeroUsize::new)
                     .ok_or(io::ErrorKind::InvalidInput)?;
-                match Host::attach(bytes, epoch, limits, slots) {
+                match Host::attach(bytes, epoch, limits, slots, marker) {
                     Ok(host) => Memory::On(Box::new(host)),
                     Err(refused) => Memory::Fenced(format!("{refused:?}")),
                 }

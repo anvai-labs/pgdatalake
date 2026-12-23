@@ -6,10 +6,23 @@ use super::{
 use anvai_io_writer::{emit_parquet_spools, WritePolicy};
 use std::io::Write;
 
-impl Generation {
+/// Creates a generation. A trait and not a method of [`Generation`], because
+/// embedded readers open generations without a writer (06h).
+pub trait StageGeneration {
     /// Use a fresh generation and an authorized create-only destination.
     /// All parts remain provisional until commit. On failure abandon them.
-    pub fn stage<'a>(
+    fn stage<'a>(
+        &self,
+        io: &'a StorageIo,
+        schema: SchemaRef,
+        policy: WritePolicy,
+        input: impl IntoIterator<Item = Result<RecordBatch, String>>,
+        limits: DirectLimits,
+    ) -> Result<Prepared<'a>, StorageError>;
+}
+
+impl StageGeneration for Generation {
+    fn stage<'a>(
         &self,
         io: &'a StorageIo,
         schema: SchemaRef,

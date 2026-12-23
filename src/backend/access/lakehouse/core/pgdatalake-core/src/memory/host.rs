@@ -155,12 +155,14 @@ fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-/// Publish the commit or pending marker with a single aligned store.
-fn store_marker(bytes: &mut [u8], at: usize, value: u64) {
-    #[cfg(feature = "host-integration")]
-    crate::ffi::store_memory_marker((&mut bytes[at..at + 8]).try_into().unwrap(), value);
-    #[cfg(not(feature = "host-integration"))]
-    put_u64(bytes, at, value);
+/// Publishes one aligned word of the table: a pending marker, the commit
+/// point or the epoch. The host passes a single atomic store, because a crash
+/// may leave the word old or new and never torn. The table has no other way
+/// to publish, so a host cannot fall back to a plain write by omission.
+pub type MarkerStore = fn(&mut [u8; 8], u64);
+
+fn store_marker(store: MarkerStore, bytes: &mut [u8], at: usize, value: u64) {
+    store((&mut bytes[at..at + 8]).try_into().unwrap(), value);
 }
 
 fn put_i64(bytes: &mut [u8], at: usize, value: i64) {
@@ -269,7 +271,7 @@ impl Record {
     /// Fold a published pending image into the committed one, then clear
     /// the pending area; clear an unpublished one. Idempotent: every order
     /// of crash leaves the effective state unchanged.
-    fn normalize(bytes: &mut [u8], record: &Self, commit: u64) {
+    fn normalize(store: MarkerStore, bytes: &mut [u8], record: &Self, commit: u64) {
         let at = record.slot * RECORD_BYTES + HEADER_BYTES;
         let pending_seq = u64_at(bytes, at + R_PSEQ);
         if pending_seq == 0 {
@@ -281,7 +283,7 @@ impl Record {
             bytes[at + R_STATE] = bytes[at + R_PSTATE];
             put_u64(bytes, at + R_SEQ, pending_seq);
         }
-        store_marker(bytes, at + R_PSEQ, 0);
+        store_marker(store, bytes, at + R_PSEQ, 0);
     }
 }
 
@@ -290,6 +292,7 @@ impl Record {
 /// records that keep every operation off the table's full scan.
 pub struct Host<'a> {
     bytes: &'a mut [u8],
+    store: MarkerStore,
     slots: NonZeroUsize,
     ledger: AdmissionLedger,
     /// Replay key to reservation, over funded records.
@@ -379,7 +382,8 @@ impl Host<'_> {
 }
 
 impl<'a> Host<'a> {
-    /// Attach to the table with the host's own liveness probe.
+    /// Attach to the table with the host's own liveness probe. `store`
+    /// publishes every marker for as long as this owner holds the table.
     ///
     /// # Errors
     /// The table is unreadable, already fenced, or held by a newer epoch.
@@ -388,8 +392,9 @@ impl<'a> Host<'a> {
         epoch: u64,
         limits: Limits,
         slots: NonZeroUsize,
+        store: MarkerStore,
     ) -> Result<Self, Fenced> {
-        Self::attach_with(bytes, epoch, limits, slots, probe_generation)
+        Self::attach_with(bytes, epoch, limits, slots, store, probe_generation)
     }
 
     /// Attach with an explicit liveness probe. The resolved limits are
@@ -402,6 +407,7 @@ impl<'a> Host<'a> {
         epoch: u64,
         limits: Limits,
         slots: NonZeroUsize,
+        store: MarkerStore,
         mut probe: impl FnMut(BackendGeneration) -> Liveness,
     ) -> Result<Self, Fenced> {
         if bytes.len() != table_bytes(slots.get()).ok_or(Fenced::Layout)?
@@ -462,7 +468,7 @@ impl<'a> Host<'a> {
         let mut by_key = HashMap::new();
         let mut free = VecDeque::new();
         for record in &records {
-            Record::normalize(bytes, record, commit);
+            Record::normalize(store, bytes, record, commit);
             let record = *record;
             match record.state {
                 STATE_FUNDED => {
@@ -494,6 +500,7 @@ impl<'a> Host<'a> {
             .map_err(|_| refused(bytes, Fenced::Records("book")))?;
         let mut host = Self {
             bytes,
+            store,
             slots,
             ledger,
             by_key,
@@ -510,7 +517,7 @@ impl<'a> Host<'a> {
             return Ok(host);
         }
         put_u32(host.bytes, O_STATE, STATE_RECOVERING);
-        store_marker(host.bytes, O_EPOCH, epoch);
+        store_marker(store, host.bytes, O_EPOCH, epoch);
         host.reconcile_previous_owners(&mut probe);
         let backends = host.booked_backends();
         for backend in backends {
@@ -888,12 +895,13 @@ impl<'a> Host<'a> {
                 self.bytes[at + R_STATE] = self.bytes[at + R_PSTATE];
                 put_u64(self.bytes, at + R_SEQ, pending_seq);
             }
-            store_marker(self.bytes, at + R_PSEQ, 0);
+            store_marker(self.store, self.bytes, at + R_PSEQ, 0);
         }
         put_u64(self.bytes, at + R_PBYTES, bytes);
         self.bytes[at + R_PCLASS] = class_code(class);
         self.bytes[at + R_PSTATE] = state;
         store_marker(
+            self.store,
             self.bytes,
             at + R_PSEQ,
             commit
@@ -903,7 +911,7 @@ impl<'a> Host<'a> {
         if self.interrupt.take() == Some(Interrupt::BeforeCommit) {
             // Interrupted before publication: the owner is alive, so the
             // prepared image is rolled back at once.
-            store_marker(self.bytes, at + R_PSEQ, 0);
+            store_marker(self.store, self.bytes, at + R_PSEQ, 0);
             return Err(HostError::Interrupted);
         }
         Ok(())
@@ -911,7 +919,12 @@ impl<'a> Host<'a> {
 
     /// Publish every prepared image.
     fn publish(&mut self) {
-        store_marker(self.bytes, O_COMMIT, u64_at(self.bytes, O_COMMIT) + 1);
+        store_marker(
+            self.store,
+            self.bytes,
+            O_COMMIT,
+            u64_at(self.bytes, O_COMMIT) + 1,
+        );
     }
 
     fn ids_of(&self, holder: Holder) -> Vec<ReservationId> {
