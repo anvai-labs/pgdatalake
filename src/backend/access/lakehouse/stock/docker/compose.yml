@@ -102,6 +102,16 @@ services:
       timeout: 5s
       retries: 60
 
+# An explicit subnet. Left to itself Docker takes the next free range of its
+# address pools, and once the 172.x ones are in use that is a 192.168.x range:
+# on a home or office network in that range the host then loses its route to
+# the machines there for as long as the stack is up.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${QUICKSTART_SUBNET:-10.213.83.0/24}
+
 volumes:
   s3-data:
   lakekeeper-db-data:
