@@ -3,12 +3,13 @@
 
 The tables, the fake origin and its delay knob are those of
 fdw-join-pruning-check.py, which this file loads as a module: none of that
-fixture's builders or helpers is written a second time.  Each table is read
-through a managed twin (USING lakehouse); four of them also through a foreign
-table, for the two faces mixed (case 6) and for the window case on both faces
-(case 11).  The filter is written once (join_filter.c); this pins that the
-managed face's plug and the access method's task loop give it what the foreign
-executor gives it, and decline where the managed lifecycle asks.
+fixture's builders or helpers is written a second time. Each table is read
+through a managed twin (USING lakehouse), and eight of them through a foreign
+table too: for the two faces mixed (case 6), and where one case runs on both
+faces (the DATE edges of case 2, 8f and 11). The filter is written once
+(join_filter.c); this pins that the managed face's plug and the access method's
+task loop give it what the foreign executor gives it, and decline where the
+managed lifecycle asks.
 
 Pins (the numbers are those of the comments in exercise()):
   1.  A parallel hash join over INT4: nine of the probe's twelve bounded
@@ -18,12 +19,13 @@ Pins (the numbers are those of the comments in exercise()):
       prune, and the leader's EXPLAIN shows their totals.
   1c. Three participants each read one delayed build file: only the merged
       range keeps all nine files of the probe.
-  2.  A serial hash join over INT4 and both cross-width integer equalities
-      prunes by range. A DATE projection keeps ordinary coverage because
-      its conversion is not total. The managed face offers no integer set: a
-      file inside the range that holds neither key is read, where the
-      foreign face skips it. A second hash clause projecting DATE also
-      declines, and turning static row-group pruning off opts out.
+  2.  A serial hash join over INT4, both cross-width integer equalities and
+      DATE prunes by range, whatever type the other projected columns have.
+      A DATE range keeps the files of its lowest and its highest day.
+      The managed face offers no integer set: a file inside the range that
+      holds neither key is read, where the foreign face skips it. Two hash
+      clauses prune by both ranges, and turning static row-group pruning off
+      opts out.
   2b. A managed twin whose column order differs from its file's: the read
       and the bounds both go by column name, so it is pruned as the twin in
       the file's order is.
@@ -43,8 +45,10 @@ Pins (the numbers are those of the comments in exercise()):
       user-defined type (8d).  The same with or without the decline, since
       its scan installs no base: a truncate intent (8a).  No CustomScan at
       all: the staged write mode, on either side (8b).
-  8e. Owner-rights views decline on either input. A narrowing integer
-      conversion preserves errors with either file or row-group bounds (8f).
+  8e. Owner-rights views decline on either input.
+  8f. A value its column cannot receive: on both faces, reading it raises an
+      error, inside the join's range too, and a file or a row group the
+      range hides is skipped with the bad values it holds.
   9.  A full-width serial scan without a pushed predicate stays a plain
       SeqScan. With a pushed predicate a full-width CustomScan can prune.
   10. A bound that hides every row of a probe which owes its first row: the
@@ -85,6 +89,8 @@ COLUMNS = {
     "dim_keep": "k int, pad text",
     "fact_wide": "k int, v int, w int",
     "dim_wide": "k int, pad text",
+    "fact_day": "day date, v int, w int",
+    "dim_day": "day date, v int, w int",
 }
 # fact3's files: the keys of fact2's, each file bounded on k alone
 KEY_OF_FILE = {0: 250, 5: 250, 11: 250, 1: 450, 6: 450, 7: 450,
@@ -139,6 +145,22 @@ def extra_tables(root, db, objects):
                            {"id": 2, "name": "pad", "required": False, "type": "string"}],
                           [("dw-0.parquet", [pa.array([200, 250], type=pa.int32()),
                                              pa.array(["a", "b"], type=pa.string())], None)])
+    # fact_day: ten files of one day each (file f holds Unix day 100 + f);
+    # dim_day's lowest and highest keys are the only days of files 3 and 6.
+    day_fields = [pruning.fid("day", pa.date32(), 1), pruning.fid("v", pa.int32(), 2),
+                  pruning.fid("w", pa.int32(), 3)]
+    day_schema = [{"id": 1, "name": "day", "required": False, "type": "date"},
+                  {"id": 2, "name": "v", "required": False, "type": "int"},
+                  {"id": 3, "name": "w", "required": False, "type": "int"}]
+    tables["fact_day"] = (day_fields, day_schema, [
+        (f"part-{f}.parquet", [pa.array([100 + f] * 2, type=pa.int32()).cast(pa.date32()),
+                               pa.array([f, 10 * f], type=pa.int32()),
+                               pa.array([0, 0], type=pa.int32())],
+         ({1: pruning.enc_i32(100 + f)}, {1: pruning.enc_i32(100 + f)})) for f in range(10)])
+    tables["dim_day"] = (day_fields, day_schema, [
+        ("dy-0.parquet", [pa.array([103, 106], type=pa.int32()).cast(pa.date32()),
+                          pa.array([1, 1], type=pa.int32()),
+                          pa.array([0, 0], type=pa.int32())], None)])
     for name, (fields, ice, files) in tables.items():
         directory = root / name
         directory.mkdir()
@@ -193,7 +215,7 @@ def exercise(db, directory):
         for name, columns in COLUMNS.items():
             sql(db, f"CREATE TABLE {name} ({columns}) USING lakehouse WITH (write_mode='cow'); "
                     f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'catalog');")
-        for name in ("fact", "dim_date", "fact_wide", "dim_wide"):
+        for name in ("fact", "dim_date", "fact_wide", "dim_wide", "fact_day", "dim_day"):
             sql(db, f"CREATE FOREIGN TABLE f_{name} ({COLUMNS[name]}) SERVER catalog "
                     f"OPTIONS (table '{db}.{name}');")
         sql(db, "ANALYZE")
@@ -284,7 +306,7 @@ def exercise(db, directory):
         assert node.get("Iceberg completed join bound") is True, node
         assert node.get("Iceberg files skipped by join") == 3, node
 
-        # 2. Serial Hash Join: integer ranges and an unproved DATE projection.
+        # 2. Serial Hash Join: integer and DATE ranges.
         #    A range keeps every file it overlaps: 9 of the 12 bounded files
         #    of fact lie outside it, and file 3, inside it and holding
         #    neither key, is read.  A serial hash join may pull the probe's
@@ -306,6 +328,10 @@ def exercise(db, directory):
              "FROM fact f JOIN dim_date d ON f.sale_date = d.d_date "
              "WHERE d.d_month IN (1, 2)",
              "10|1578803|1969-07-10|1969-10-18"),
+            ("serial_text",
+             "SELECT count(*), sum(f.amt), sum(length(f.pad)) > 0 FROM fact f JOIN dim_date d "
+             "ON f.d_date_sk = d.d_date_sk WHERE d.d_month IN (1, 2)",
+             "6|1566403|t"),
         ]:
 
             assert sql(db, serial + off + q) == want, label
@@ -315,25 +341,32 @@ def exercise(db, directory):
                 assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls, (
                     label, "a range keeps the file inside it")
             node = one(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], MANAGED, "fact")
-            if label == "serial_date":
-                assert node.get("Iceberg completed join bound") is False, (label, node)
-                assert node.get("Iceberg files skipped by join") == 0, (label, node)
-                continue
             assert node.get("Iceberg completed join bound") is True, (label, node)
             assert node.get("Iceberg files skipped by join") in (8, 9), (label, node)
             if label == "serial_int4":
                 serial_skipped = node["Iceberg files skipped by join"]
 
+        # The edges of a DATE range, on both faces: the build's lowest and
+        # highest days are each the only day of a probe file, and are read.
+        for face, prefix, node_type in (("managed", "", MANAGED), ("foreign", "f_", FOREIGN)):
+            q = (f"SELECT count(*), sum(f.v) FROM {prefix}fact_day f "
+                 f"JOIN {prefix}dim_day d ON f.day = d.day")
+            for mode, gucs in (("serial", serial), ("parallel", parallel)):
+                assert sql(db, gucs + off + q) == sql(db, gucs + on + q) == "4|99", (face, mode)
+                node = one(json.loads(sql(db, gucs + on + ex + q))[0]["Plan"], node_type, prefix + "fact_day")
+                assert node.get("Iceberg completed join bound") is True, (face, mode, node)
+                assert node.get("Iceberg files skipped by join") in ((5, 6) if mode == "serial" else (6,)), \
+                    (face, mode, node)
 
-        # A DATE projection also blocks the integer bound of a two-key join.
+        # A two-key join prunes by both ranges.
         multi = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_date d "
                  "ON f.d_date_sk = d.d_date_sk AND f.sale_date = d.d_date "
                  "WHERE d.d_month IN (1,2)")
         for label, gucs in (("serial", serial), ("parallel", parallel)):
             assert sql(db, gucs + off + multi) == sql(db, gucs + multi) == "2|1554003", label
             node = one(json.loads(sql(db, gucs + ex + multi))[0]["Plan"], MANAGED, "fact")
-            assert node.get("Iceberg completed join bound") is False, (label, node)
-            assert node.get("Iceberg files skipped by join") == 0, (label, node)
+            assert node.get("Iceberg completed join bound") is True, (label, node)
+            assert node.get("Iceberg files skipped by join") >= 8, (label, node)
         # Turning off static row-group pruning opts out of runtime narrowing.
         node = one(json.loads(sql(db, parallel + "SET lakehouse.rowgroup_pruning = off; "
                               + ex + q_par))[0]["Plan"], MANAGED, "fact")
@@ -530,20 +563,30 @@ def exercise(db, directory):
             parallel_shapes(plan, label)
             assert pruned(plan) == [], (label, plan)
 
-        # 8f. A valid Iceberg int overflows the managed smallint projection.
-        # The second table omits the bad file's bounds, so the same error
-        # must also survive when only row-group pruning could hide the row.
+        # 8f. A valid Iceberg int overflows the smallint projection. The bad
+        # file holds keys between 250 and 450. A build of both keys reads it
+        # and fails; a build of 450 alone leaves it outside the range, so it
+        # is skipped, as a WHERE clause on the key would skip it. The second
+        # table omits the bad file's bounds: only row groups can be skipped.
         for source in ("conversions", "conversions_rg"):
             managed = f"managed_{source}"
             sql(db, f"CREATE TABLE {managed} (d_date_sk int, amt smallint, pad text) "
                     f"USING lakehouse WITH (write_mode='cow'); "
                     f"SELECT lakehouse.attach_table('{managed}', '{db}.{source}', 'catalog');")
-            join = (f" FROM {managed} f JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
-                    "WHERE d.d_month = 2")
-            for mode in (off, on):
-                sql(db, serial + mode + "SELECT sum(f.amt)" + join, error="22003")
-            # The same data can prune when the failing column is unprojected.
-            count = "SELECT count(*)" + join
+            foreign = f"f_{source}"
+            sql(db, f"CREATE FOREIGN TABLE {foreign} (d_date_sk int, amt smallint, pad text) "
+                    f"SERVER catalog OPTIONS (table '{db}.{source}');")
+            for probe in (managed, foreign):
+                join = (f" FROM {probe} f JOIN dim_date d ON f.d_date_sk = d.d_date_sk "
+                        "WHERE d.d_month ")
+                amounts = "SELECT sum(f.amt)" + join
+                for mode in (off, on):
+                    sql(db, serial + mode + amounts + "IN (1, 2)", error="22003")
+                sql(db, serial + off + amounts + "= 2", error="22003")
+                assert sql(db, serial + on + amounts + "= 2") == "3", probe
+                assert sql(db, serial + on + f"SELECT sum(amt) FROM {probe} WHERE d_date_sk = 450") == "3", probe
+            # A column nothing reads is not converted.
+            count = f"SELECT count(*) FROM {managed} f JOIN dim_date d ON f.d_date_sk = d.d_date_sk WHERE d.d_month = 2"
             assert sql(db, serial + off + count) == sql(db, serial + on + count) == "3"
             node = one(json.loads(sql(db, serial + on + ex + count))[0]["Plan"],
                        MANAGED, managed)

@@ -248,7 +248,6 @@ extern const LakehouseHelperSource *lakehouse_scan_helper_source(TableScanDesc s
 extern void lakehouse_scan_set_join_filter(TableScanDesc scan,
 										   struct LakehouseJoinFilter *filter);
 extern ScanSession *lakehouse_scan_session(TableScanDesc scan);
-extern bool lakehouse_scan_range_projection_exact(TableScanDesc scan);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,

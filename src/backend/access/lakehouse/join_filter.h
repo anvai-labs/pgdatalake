@@ -113,9 +113,6 @@ typedef struct LakehouseJoinFilterFace
 	 */
 	bool		(*projection_exact) (PlanState *node, TupleDesc desc);
 
-	/* Optional proof required before this face can install a range. */
-	bool		(*range_projection_exact) (PlanState *node);
-
 	/* The scan session the completed hints narrow. */
 	ScanSession *(*session_of) (PlanState *node);
 

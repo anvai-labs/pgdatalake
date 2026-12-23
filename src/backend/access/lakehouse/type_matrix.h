@@ -2,15 +2,15 @@
  *
  * type_matrix.h
  *	  Whether a PostgreSQL column receives every value of its Iceberg field:
- *	  the conversion totality both table faces prove a pruning against.
+ *	  the conversion totality some prunings are proved against.
  *
- * A pruning that hides files or row groups may not hide a conversion error: a
- * projected column whose declaration cannot receive every value of its field
- * would have raised on a row the pruning skipped.  Whether a declaration
- * receives every value follows from the field's type in the table schema (doc
- * 05), so it is written once here, for both table faces.  The foreign face
- * asks it before it offers an integer set and when it fences a pushed
- * restriction; the managed face asks it before it installs a range.
+ * An integer set and a restriction shared from another scan may not hide a
+ * conversion error: a projected column whose declaration cannot receive every
+ * value of its field would have raised on a row the pruning skipped.  A pushed
+ * WHERE clause and a join's key range ask for no such proof.  Whether a
+ * declaration receives every value follows from the field's type in the table
+ * schema (doc 05), so it is written once here.  The foreign face asks it before
+ * it offers an integer set and when it fences a pushed restriction.
  *
  * Dependencies point one way: a face includes this header; this module never
  * includes a face.  It is in stock/SHARED_SOURCES and builds into both the
