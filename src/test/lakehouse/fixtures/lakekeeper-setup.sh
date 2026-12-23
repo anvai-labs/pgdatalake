@@ -6,9 +6,20 @@
 # Route notes (Lakekeeper 0.15): management API lives under /management/v1;
 # the catalog API under /catalog/v1; GET /catalog/v1/config REQUIRES a
 # `warehouse` query parameter (profile quirk, doc 03 §2).
+#
+# Environment, both for tests of this script:
+#   LAKEHOUSE_FIXTURE_CATALOG         catalog address (default
+#       http://localhost:8181). It moves this script only: `make lakehouse-up`
+#       still checks the health of the default address before it runs this.
+#   LAKEHOUSE_FIXTURE_WAREHOUSE_WAIT  seconds during which a 412 answer to the
+#       warehouse creation is tried again (default 60; 0 = one try).
 set -eu
 
-LK=${LK:-http://localhost:8181}
+LK=${LAKEHOUSE_FIXTURE_CATALOG:-http://localhost:8181}
+WAIT=${LAKEHOUSE_FIXTURE_WAREHOUSE_WAIT:-60}
+case "$WAIT" in
+  ''|*[!0-9]*) echo "lakekeeper-setup: LAKEHOUSE_FIXTURE_WAREHOUSE_WAIT must be a whole number of seconds, got '$WAIT'" >&2; exit 2 ;;
+esac
 WH_NAME=smoke
 
 # 1. Bootstrap (idempotent: 204 first time, then "already bootstrapped").
@@ -19,10 +30,13 @@ curl -sf -X POST "$LK/management/v1/bootstrap" \
   > /dev/null 2>&1 || true
 
 # 2. Create the warehouse (skip if it already exists). Lakekeeper probes the
-# store when it creates a warehouse and answers 412 while the store is still
-# starting or slow to answer: try again, for about a minute by default.
-TRIES=${LK_WAREHOUSE_TRIES:-30}
-PAUSE=${LK_WAREHOUSE_PAUSE:-2}
+# store when it creates a warehouse and answers 412 when the probe fails or
+# runs out of time. One cause is a store that is slow or still starting, so a
+# 412 is tried again until $WAIT seconds have passed since the first try.
+# A probe that times out holds its answer for about 20 s (two thirds of
+# Lakekeeper's request limit), so with the default the script gives up
+# after about 80 s at most, in three or four tries.
+START=$(date +%s)
 N=0
 while :; do
   CODE=$(curl -s -o /tmp/lk-wh-create.json -w '%{http_code}' -X POST \
@@ -36,9 +50,10 @@ while :; do
            \"aws-access-key-id\": \"lakehouse-test\",
            \"aws-secret-access-key\": \"lakehouse-test-password\"}}")
   N=$((N + 1))
-  if [ "$CODE" != 412 ] || [ "$N" -ge "$TRIES" ]; then break; fi
-  echo "lakekeeper-setup: the store probe is not ready (HTTP 412), try $N of $TRIES" >&2
-  sleep "$PAUSE"
+  SPENT=$(($(date +%s) - START))
+  if [ "$CODE" != 412 ] || [ "$SPENT" -ge "$WAIT" ]; then break; fi
+  echo "lakekeeper-setup: the catalog's store probe failed (HTTP 412) on try $N, ${SPENT}s of ${WAIT}s used; trying again" >&2
+  sleep 2
 done
 if [ "$CODE" = 409 ] || grep -qE "already exists|StorageProfileOverlap" /tmp/lk-wh-create.json 2>/dev/null; then
   echo "lakekeeper: warehouse '$WH_NAME' already exists"
