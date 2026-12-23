@@ -60,6 +60,7 @@ def check_more_opens(params, a, b, pid, log):
     expect(a, 2, "SELECT probe_opens(4)")
     expect(b, 2, "SELECT probe_opens(4)")
     expect(a, 1, "SELECT probe_opens(6)")
+    expect(a, 2, "SELECT probe_opens(7)")   # lakehouse.file_open_server_limit
     with closing(psycopg2.connect(**params)) as third, third.cursor() as c, \
             closing(psycopg2.connect(**params)) as monitor, monitor.cursor() as m, \
             ThreadPoolExecutor(max_workers=3) as threads:
@@ -90,6 +91,8 @@ def check_more_opens(params, a, b, pid, log):
         cancel(pids[1], first)
         wait_until(lambda: holding(pids[0]) == 1)
         assert asking.result(timeout=5) == 1, "a waiting backend was overtaken"
+        # Nor does the first use a finished open's permit again meanwhile.
+        assert f"fixture refused a permit at hand for {pid}\n" in log.read_text()
         cancel(pids[0], waiting)
         third.rollback()
     b.connection.rollback()

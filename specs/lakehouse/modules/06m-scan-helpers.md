@@ -408,7 +408,10 @@ does not fit stays in the queue. Stopping the pool drops what was collected.
 *(Superseded 2026-12-23: the backend only waited while files opened.)*
 
 Without the host budget, charge the capacity of the live index vector
-and the Arrow buffers, including validity buffers and child arrays.
+and the Arrow buffers, including validity buffers and child arrays. Charge
+the converted columns that travel with the batch too, for each buffer they
+own: flags, widened values, spans and rendered text. A buffer that they share
+with the Arrow arrays counts once.
 A slice with no nulls can still retain the original bitmap. Read it
 from the live array. Repeated projections of one array share one charge.
 For flat columns count each
@@ -596,7 +599,10 @@ only when the pool asks and releases them before returning a batch.
 * Collecting keeps the queue from filling, so the pool also counts the files
   whose batches wait for the backend. With two of them for each helper it
   opens no further file, and it asks again when fewer than one for each helper
-  is left. A short `LIMIT` over small files therefore stops after a few files.
+  is left. A file whose rows are all filtered never counts, so two more rules
+  hold: a batch that waits goes out before the next request, and while one
+  waits an open wave stops growing once it added a file for each helper. A short `LIMIT`
+  therefore stops after a few files, as soon as its rows were found.
 * Each worker reports completion after opening its private cursor and
   before publishing batches. The owner waits for all granted opens and
   collects finished batches meanwhile, polling its interrupt probe. A full result

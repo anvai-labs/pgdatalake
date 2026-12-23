@@ -2,16 +2,9 @@
 use super::{BatchColumnView, BatchSpan};
 
 /// The columns of one batch as PostgreSQL reads them. A helper converts them to
-/// check the live rows, so the caller need not do it again.
+/// check the live rows, so the caller need not do it again. The C interface
+/// states why it may move between threads.
 pub(crate) struct ColumnViews(Vec<BatchColumnView>);
-
-// SAFETY: only `BatchSpan` keeps this from being Send. Its pointers lead into
-// the values of the arrays this was made from, or into `rendered`, which it
-// owns. Both are heap buffers that stay in place when their owner moves, and
-// nothing writes to them. `FileBatch` and `OutputBatch` carry those arrays
-// beside it, and the caller keeps both until its next pull.
-#[allow(unsafe_code)]
-unsafe impl Send for ColumnViews {}
 
 impl ColumnViews {
     /// `cols` must be the conversion of the arrays that travel with it.

@@ -318,16 +318,25 @@ pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, uint32_t (*more) (uin
 	/* The permit of a finished open serves the next file: none is added. */
 	if (open_mode == 6 && (more(1, 0) != 1 || more(0, 0) != 0))
 		elog(ERROR, "a permit at hand was not used again");
+	/* A request for many files takes what is free and no more. */
+	if (open_mode == 7)
+		opened += more(1000, opened);
 	if (open_mode == 5)
 	{
 		instr_time	start;
 		instr_time	now;
+		bool		refused = false;
 
 		elog(LOG, "fixture asking for more opens for %d", MyProcPid);
 		INSTR_TIME_SET_CURRENT(start);
 		do
 		{
 			opened += more(1, opened);
+			if (more(1, 0) == 0 && !refused)
+			{
+				refused = true;
+				elog(LOG, "fixture refused a permit at hand for %d", MyProcPid);
+			}
 			INSTR_TIME_SET_CURRENT(now);
 			INSTR_TIME_SUBTRACT(now, start);
 		} while (INSTR_TIME_GET_MILLISEC(now) < 1500);

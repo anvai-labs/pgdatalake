@@ -335,6 +335,8 @@ pub(crate) struct ScanPool {
     pending: VecDeque<usize>,
     requested: u32,
     visible: bool,
+    // Files opened since the caller last received a batch.
+    owes_batch: bool,
     // Batches the caller took while it waited for files to open, oldest
     // first and older than the queue. Only the caller touches them.
     collected: VecDeque<(OutputBatch, usize)>,
@@ -456,6 +458,7 @@ impl ScanPool {
             pending: VecDeque::new(),
             requested: 0,
             visible: false,
+            owes_batch: false,
             collected: VecDeque::new(),
             collected_bytes: 0,
             next_file: if plan_missing { files } else { 0 },
@@ -616,7 +619,12 @@ impl ScanPool {
                 }
                 return Ok(Pull::Open(self.requested));
             }
-            if self.wants_files() {
+            // Rows that wait go out before a further open. The files that opened
+            // may hold none, and then no count of waiting files would end a
+            // scan that already has what its caller needs.
+            let owes = self.owes_batch
+                && !(self.collected.is_empty() && self.shared.lock().queue.is_empty());
+            if !owes && self.wants_files() {
                 if interrupted() || self.shared.token.is_cancelled() {
                     return Err(self.fail(UnitError::Cancelled));
                 }
@@ -630,6 +638,7 @@ impl ScanPool {
                     return Err(self.fail(UnitError::Cancelled));
                 }
                 self.visible = true;
+                self.owes_batch = false;
                 let (batch, bytes) = self.collected.pop_front().expect("checked above");
                 self.collected_bytes -= bytes;
                 return Ok(Pull::Batch(batch));
@@ -649,6 +658,7 @@ impl ScanPool {
             match self.shared.receive(idle, &mut interrupted) {
                 Ok(Some(batch)) => {
                     self.visible = true;
+                    self.owes_batch = false;
                     return Ok(Pull::Batch(batch));
                 }
                 Ok(None) if more => {}
@@ -699,6 +709,9 @@ impl ScanPool {
             return Err(self.fail(UnitError::Cancelled));
         }
         self.dispatch(grant)?;
+        self.owes_batch = true;
+        // While rows wait, a wave that added a file for each worker is done.
+        let mut spare_files = self.handles.len();
         let since = Instant::now();
         let most = self.shared.max_batches.saturating_mul(COLLECT_BATCHES);
         loop {
@@ -727,12 +740,15 @@ impl ScanPool {
             let idle = self.visible && state.running + state.open.len() < self.handles.len();
             let wanted = idle && self.next_file < self.files || !self.pending.is_empty();
             let most = self.handles.len() * FILES_AHEAD;
-            if wanted && self.fewer_files_wait(&state, most) {
-                let opening = state.opening as u32;
+            let rows_wait = !(self.collected.is_empty() && state.queue.is_empty());
+            if wanted && self.fewer_files_wait(&state, most) && !(rows_wait && spare_files == 0) {
                 drop(state);
                 // Neither may run under the queue lock.
                 self.choose(&mut interrupted)?;
                 let want = self.requested;
+                // Count these after the idle workers: a file that finished in
+                // between must not take a permit as well.
+                let opening = self.shared.lock().opening as u32;
                 let got = if want == 0 {
                     0
                 } else {
@@ -740,6 +756,7 @@ impl ScanPool {
                 };
                 if got != 0 {
                     self.dispatch(got)?;
+                    spare_files = spare_files.saturating_sub(got as usize);
                 }
                 state = self.shared.lock();
                 if state.opening == 0 {
