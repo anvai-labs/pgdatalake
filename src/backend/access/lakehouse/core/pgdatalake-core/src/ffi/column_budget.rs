@@ -93,77 +93,111 @@ mod tests {
         assert!(admit(&batch, usize::MAX).is_err());
     }
 
-    /// Few live rows take another pass than many. Each must give every live
-    /// row the value and the NULL that converting the whole batch gives it.
+    /// Few live rows take another pass than many. Both must give every live
+    /// row the value that went in, or its NULL, out of a sliced array too.
     #[test]
-    fn a_sparse_batch_reads_like_a_whole_one() {
+    fn a_batch_converts_to_the_values_that_went_in() {
         use arrow::array::*;
-        let rows = 40_u8;
-        let some = |row: u8| row % 7 != 3;
+        const SKIP: u8 = 5;
+        const ROWS: u8 = 40;
+        let some = |value: u8| value % 7 != 3;
         macro_rules! column {
-            ($array:ty, $value:expr) => {
-                Arc::new(
-                    (0..rows)
-                        .map(|row| some(row).then(|| $value(row)))
-                        .collect::<$array>(),
-                ) as ArrayRef
+            ($array:ty, $value:expr, $text:expr) => {
+                (
+                    Arc::new(
+                        (0..SKIP + ROWS)
+                            .map(|value| some(value).then(|| $value(value)))
+                            .collect::<$array>(),
+                    ) as ArrayRef,
+                    Box::new($text) as Box<dyn Fn(u8) -> String>,
+                )
             };
         }
-        let decimal = |wide: u8| {
-            let value = |row| i128::from(row) + if row == wide { i128::from(i64::MAX) } else { 0 };
-            Arc::new(
-                (0..rows)
-                    .map(|row| some(row).then(|| value(row)))
-                    .collect::<Decimal128Array>()
-                    .with_precision_and_scale(38, 2)
-                    .unwrap(),
-            ) as ArrayRef
+        let second = |value: u8| format!("1970-01-01 00:00:{value:02}.000000+00");
+        let word = |value: u8| format!("v{value}");
+        let hex = |value: u8| format!("\\x{value:02x}0001");
+        let day = |value: u8| match value {
+            0..=30 => format!("1970-01-{:02}", value + 1),
+            _ => format!("1970-02-{:02}", value - 30),
         };
-        let uuids = (0..rows).map(|row| some(row).then_some([row; 16]));
-        let columns = [
-            column!(BooleanArray, |row| row % 2 == 0),
-            column!(Int32Array, i32::from),
-            column!(Int64Array, i64::from),
-            column!(Float32Array, f32::from),
-            column!(Float64Array, f64::from),
-            column!(Date32Array, i32::from),
-            column!(TimestampSecondArray, i64::from),
-            column!(TimestampMillisecondArray, i64::from),
-            column!(TimestampMicrosecondArray, i64::from),
-            column!(TimestampNanosecondArray, |row| i64::from(row) * 1_000),
-            column!(Time64MicrosecondArray, i64::from),
-            column!(StringArray, |row| format!("v{row}")),
-            column!(LargeStringArray, |row| format!("v{row}")),
-            column!(BinaryArray, |row| [row, 0, 1]),
-            column!(LargeBinaryArray, |row| [row, 0, 1]),
-            Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(uuids, 16).unwrap()),
-            decimal(rows),
-            decimal(30),
-            decimal(31),
-        ];
-        let whole: Vec<u32> = (0..u32::from(rows)).collect();
-        for column in columns {
-            let batch = RecordBatch::try_from_iter([("c", column.clone())]).unwrap();
-            let convert = |live: &[u32]| {
-                let views = ParquetRows::batch_columns(&batch, 0..1, &["c".into()], live).unwrap();
-                live.iter()
-                    .map(|&row| {
-                        let (view, row) = (&views[0], row as usize);
-                        // SAFETY: `batch` keeps the arrays the view leads into.
-                        (view.nulls[row] == 0)
-                            .then(|| unsafe { super::super::render_batch_cell(view, row) })
-                    })
-                    .collect::<Vec<_>>()
+        // One value too wide for the fast form, or none.
+        let decimal = |wide: Option<u8>| {
+            let unscaled = move |value: u8| {
+                i128::from(value) + wide.map_or(0, |w| i128::from(w == value) << 64)
             };
-            let all = convert(&whole);
-            // Below a quarter of the rows, with NULLs among them, and at it.
-            for live in [&[2, 3, 30, 31][..], &[3, 4, 9, 10, 11, 17, 24, 30, 31, 39]] {
-                let part = convert(live);
-                for (&row, got) in live.iter().zip(&part) {
-                    let row = row as usize;
-                    let kind = column.data_type();
-                    assert_eq!(got.is_none(), column.is_null(row), "{kind} {row}");
-                    assert_eq!(*got, all[row], "{kind} {row}");
+            let (array, text) = column!(Decimal128Array, unscaled, move |value| {
+                let digits = format!("{:03}", unscaled(value));
+                let (whole, rest) = digits.split_at(digits.len() - 2);
+                format!("{whole}.{rest}")
+            });
+            let array = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
+            let array = array.clone().with_precision_and_scale(38, 2).unwrap();
+            (Arc::new(array) as ArrayRef, text)
+        };
+        let uuids = (0..SKIP + ROWS).map(|value| some(value).then_some([value; 16]));
+        let uuids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(uuids, 16).unwrap();
+        let uuid = |value: u8| {
+            let two = format!("{value:02x}{value:02x}");
+            format!("{two}{two}-{two}-{two}-{two}-{two}{two}{two}")
+        };
+        let columns = [
+            column!(BooleanArray, |value| value & 1 == 0, |value: u8| {
+                ["t", "f"][usize::from(value & 1)].into()
+            }),
+            column!(Int32Array, i32::from, |value: u8| value.to_string()),
+            column!(Int64Array, i64::from, |value: u8| value.to_string()),
+            column!(Float32Array, f32::from, |value: u8| value.to_string()),
+            column!(Float64Array, f64::from, |value: u8| value.to_string()),
+            column!(Date32Array, i32::from, day),
+            column!(TimestampSecondArray, i64::from, second),
+            column!(
+                TimestampMillisecondArray,
+                |value| i64::from(value) * 1_000,
+                second
+            ),
+            column!(
+                TimestampMicrosecondArray,
+                |value| i64::from(value) * 1_000_000,
+                second
+            ),
+            column!(
+                TimestampNanosecondArray,
+                |value| i64::from(value) * 1_000_000_000,
+                second
+            ),
+            column!(
+                Time64MicrosecondArray,
+                |value| i64::from(value) * 1_000_000,
+                |value| format!("00:00:{value:02}.000000")
+            ),
+            column!(StringArray, word, word),
+            column!(LargeStringArray, word, word),
+            column!(BinaryArray, |value| [value, 0, 1], hex),
+            column!(LargeBinaryArray, |value| [value, 0, 1], hex),
+            (Arc::new(uuids) as ArrayRef, Box::new(uuid)),
+            decimal(None),
+            decimal(Some(35)),
+            decimal(Some(36)),
+        ];
+        let every: Vec<u32> = (0..u32::from(ROWS)).collect();
+        for (column, text) in columns {
+            let kind = column.data_type().clone();
+            let sliced = column.slice(SKIP.into(), ROWS.into());
+            let batch = RecordBatch::try_from_iter([("c", sliced)]).unwrap();
+            // Below a quarter of the rows, with NULLs among them, at it, and all.
+            for live in [
+                &[2, 3, 5, 30][..],
+                &[3, 4, 5, 9, 10, 11, 12, 30, 31, 39],
+                &every,
+            ] {
+                let views = ParquetRows::batch_columns(&batch, 0..1, &["c".into()], live).unwrap();
+                for row in live.iter().map(|&row| row as usize) {
+                    let value = SKIP + u8::try_from(row).unwrap();
+                    // SAFETY: `batch` keeps the arrays the view leads into.
+                    let got = (views[0].nulls[row] == 0)
+                        .then(|| unsafe { super::super::render_batch_cell(&views[0], row) });
+                    let got = got.map(|text| text.into_string().unwrap());
+                    assert_eq!(got, some(value).then(|| text(value)), "{kind} row {row}");
                 }
             }
         }

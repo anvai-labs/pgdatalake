@@ -277,17 +277,15 @@ naming the column and the problem. Cell-level rules:
   slice.
 - `LargeUtf8`/`LargeBinary` have their OWN arrow array types — the
   shared small-offset downcast silently NULLed them; both decode now.
-- An interior NUL byte in a text value is an ERROR in a row the query reads
-  (it used to become an EMPTY string). A delete or a pushed comparison
-  excludes a row before it is converted, so a value in an excluded row that
-  PostgreSQL could not take raises nothing. This holds for the conversion
-  errors of every column: the NUL byte, a string too long for its
-  `varchar(n)`, a number out of the declared type's range. Two kinds of row
-  that the query will not return are still converted, and still raise: one
-  whose compared value is NULL, and one that only a pushed `IN` list rejects,
-  because the list prunes files and row groups but no rows. *(Superseded
-  2026-12-23: the error was raised in every row the scan converted, and a
-  pushed condition removed rows only after their conversion.)*
+- An interior NUL byte in a text value is an ERROR in every row the scan
+  converts (it used to become an EMPTY string), and so is any value the
+  declared type cannot take: a string too long for its `varchar(n)`, a number
+  out of range. The reader spares a row its conversion only when a delete
+  covers it or when its own row filter evaluates a pushed comparison on the
+  row and finds it false. It converts every other row it keeps, and such a
+  row can raise even if PostgreSQL's own conditions then reject it. *(Superseded
+  2026-12-23: the scan converted whole batches and applied its row filter to
+  the converted rows.)*
 - Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.
   *(2026-12-22: so do opening a write session, creating the remote table,
   discarding staged rows, and the four publication checks that load the
