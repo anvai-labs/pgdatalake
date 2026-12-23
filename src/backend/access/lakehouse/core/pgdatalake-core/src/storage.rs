@@ -30,7 +30,7 @@ pub(crate) mod local_file;
 mod reader_runtime;
 pub use reader_runtime::ReaderIoRuntime;
 mod request_meter;
-mod transport;
+pub(crate) mod transport;
 #[cfg(feature = "host-integration")]
 pub(crate) use request_meter::{begin_request_capture, end_request_capture};
 pub use request_meter::{
@@ -1872,6 +1872,22 @@ mod tests {
         responder.join().unwrap();
     }
 
+    /// Waits until the HTTP client has taken its last used connection back
+    /// into its pool.
+    ///
+    /// The client does that from a task it spawns. Tests share one runtime,
+    /// and a thread that does not hold it can finish a request before that
+    /// task has run. Its next request then finds no idle connection and
+    /// opens a second one. A task of our own runs after the tasks queued
+    /// before it, and yields to any that remain.
+    fn wait_for_the_pool() {
+        runtime().block_on(async {
+            tokio::task::spawn(async { tokio::task::yield_now().await })
+                .await
+                .unwrap();
+        });
+    }
+
     #[test]
     fn pooled_s3_reads_resign_on_the_reused_connection() {
         use futures_util::TryStreamExt;
@@ -1942,6 +1958,7 @@ mod tests {
             let io = StorageIo::open_bound(&location, &s3, None, true, Some(&meter)).unwrap();
             assert!(scopes.insert(io.scope_id.clone()));
             let result = io.get_bytes("t/data.parquet");
+            wait_for_the_pool();
             if allowed {
                 assert_eq!(result.unwrap(), b"data");
             } else {
