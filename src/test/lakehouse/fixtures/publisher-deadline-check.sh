@@ -30,6 +30,13 @@
 #      staged just before it, stays unpublished across those same scans
 #      (before the rule, every scan drained both);
 #   C. a manual lakehouse.publish_staged ignores the scheduler.
+#   O. a library newer than the extension's SQL (0.5): on a fresh cluster the
+#      fixture creates the extension at 0.5 first. The worker then publishes a
+#      healthy table and retries a failing one at every cycle, with no record,
+#      and takes up the record after ALTER EXTENSION UPDATE without a restart;
+#   E. the record of attempts, the backoff and the status view (0.6), the
+#      one-second wait for a held state row, and a publish of nothing that
+#      clears a failure count.
 #
 # Runs against the LIVE fixture stack (Lakekeeper + SeaweedFS). Python 3
 # stdlib only. Requires a postgres with the lakehouse extension PRELOADED and
@@ -67,6 +74,10 @@ REM_LATE="$NS.late"
 REM_BROKEN="$NS.never_created"
 # created late, in case E: its table fails until then
 REM_FLAKY="$NS.flaky"
+# never created: the table of case E's held state row
+REM_HELD="$NS.held_never_created"
+# application_name of the session that holds a state row in case E
+ROWHOLDER_APP=pub_dl_rowholder
 
 # usage: rest create <ns.table> | drop <ns.table> | count <ns.table>
 # count prints the number of snapshots
@@ -148,6 +159,8 @@ cleanup() {
             AND objid = 'pub_dl_trickle'::regclass::oid" >/dev/null 2>&1 || true
         kill "$HOLDER" 2>/dev/null || true
     fi
+    psql_val "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE application_name = '$ROWHOLDER_APP'" >/dev/null 2>&1 || true
     reset_conf
 }
 trap cleanup EXIT
@@ -157,7 +170,13 @@ unpublished() {
 }
 
 echo "== publication scheduler: age rule, size rule, manual publish =="
-psql_run -q -c "CREATE EXTENSION IF NOT EXISTS lakehouse"
+# case O needs the extension at 0.5 under this library: possible only where
+# the fixture creates it, as on CI's fresh cluster
+OLD_SQL=0
+if [ -z "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" ]; then
+    psql_run -q -c "CREATE EXTENSION lakehouse VERSION '0.5'"
+    OLD_SQL=1
+fi
 reset_conf
 [ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "5s" ] && [ "$(psql_val "SHOW lakehouse.publish_max_lag")" = "30s" ] \
     || { echo "FAIL: the server must start with publish_max_delay=5 and publish_max_lag=30 in postgresql.conf"; exit 1; }
@@ -183,7 +202,7 @@ cycle_lines() {
 
 psql_run -q <<EOF
 DROP TABLE IF EXISTS pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late,
-    pub_dl_broken, pub_dl_out, pub_dl_flaky CASCADE;
+    pub_dl_broken, pub_dl_out, pub_dl_flaky, pub_dl_held CASCADE;
 DO \$\$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pub_dl_reader') THEN
         DROP OWNED BY pub_dl_reader;
@@ -231,6 +250,31 @@ while [ "$(psql_val "SELECT count(*) FROM pg_stat_activity
     [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no sleeping lakehouse publisher"; exit 1; }
     sleep 1
 done
+
+# --- O. library newer than the extension's SQL ----------------------------------
+if [ "$OLD_SQL" = "1" ]; then
+    psql_run -q -c "INSERT INTO pub_dl_late VALUES (0, 'published-at-0.5')"
+    deadline=$(( $(date +%s) + 40 ))
+    while [ "$(grep -c "publish of $BROKEN_RELID failed, retrying next cycle" "$SERVER_LOG" || true)" -lt 2 ] \
+            || [ "$(unpublished pub_dl_late)" != "0" ]; do
+        [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: at extension 0.5 the worker did not publish the healthy table and retry the failing one twice within 40s"; exit 1; }
+        sleep 1
+    done
+    [ "$(grep -c "retrying after its backoff\|could not record" "$SERVER_LOG" || true)" = "0" ] \
+        || { echo "FAIL: at extension 0.5 the worker tried to keep a record"; exit 1; }
+    psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
+    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.6" ] \
+        || { echo "FAIL: the extension did not update to 0.6"; exit 1; }
+    deadline=$(( $(date +%s) + 20 ))
+    while [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state
+            WHERE relid = $BROKEN_RELID AND consecutive_failures > 0")" = "0" ]; do
+        [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the running worker kept no record within 20s of the update to 0.6"; exit 1; }
+        sleep 1
+    done
+    echo "extension 0.5 under this library: publishes, retries each cycle, no record; record starts after the update OK"
+else
+    echo "extension 0.5 under this library: SKIPPED (the extension existed before this run)"
+fi
 
 # --- A. one row a second: published about once per delay window ---------------
 MAX_AGE=0
@@ -468,13 +512,17 @@ reload_conf
 # The table that failed since the start: every failure in the log is on its
 # record, and the backoff kept them few. Without it the worker would have
 # tried at every cycle of this run.
-B_LINES=$(failed_lines 0 "$BROKEN_RELID")
+# (failures at extension 0.5, in case O, were not recorded and say "next cycle")
+recorded_lines() {
+    grep -c "publish of $1 failed, retrying after its backoff" "$SERVER_LOG" || true
+}
+B_LINES=$(recorded_lines "$BROKEN_RELID")
 B_FAILS=$(psql_val "SELECT consecutive_failures FROM lakehouse.publication_status
     WHERE relation = 'pub_dl_broken'::regclass")
-[ "$B_LINES" = "$(failed_lines 0 "$BROKEN_RELID")" ] || B_FAILS=$(psql_val "SELECT consecutive_failures
+[ "$B_LINES" = "$(recorded_lines "$BROKEN_RELID")" ] || B_FAILS=$(psql_val "SELECT consecutive_failures
     FROM lakehouse.publication_status WHERE relation = 'pub_dl_broken'::regclass")
-[ "$B_FAILS" = "$(failed_lines 0 "$BROKEN_RELID")" ] && [ "$B_FAILS" -ge 3 ] && [ "$B_FAILS" -le 9 ] \
-    || { echo "FAIL: the table failing since the start has $B_FAILS failures on record, $(failed_lines 0 "$BROKEN_RELID") in the log (3 to 9 expected)"; exit 1; }
+[ "$B_FAILS" = "$(recorded_lines "$BROKEN_RELID")" ] && [ "$B_FAILS" -ge 3 ] && [ "$B_FAILS" -le 9 ] \
+    || { echo "FAIL: the table failing since the start has $B_FAILS failures on record, $(recorded_lines "$BROKEN_RELID") in the log (3 to 9 expected)"; exit 1; }
 
 # A new failing table and a healthy one staged together. The failing one is
 # retried 2, 4 and 8 seconds after its first three failures; the healthy one
@@ -594,6 +642,74 @@ psql_run -q -c "DROP TABLE pub_dl_flaky"
 psql_run -q -c "DROP OWNED BY pub_dl_reader" -c "DROP ROLE pub_dl_reader"
 rest drop "$REM_FLAKY"
 echo "manual publish ends a backoff; a dropped table loses its record OK"
+
+# A state row held by another session: the worker waits one second for it,
+# logs that it could not record, and goes on to the other tables.
+set_conf lakehouse.publish_max_delay 5
+reload_conf
+psql_run -q <<EOF
+CREATE TABLE pub_dl_held (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+SELECT lakehouse.attach_table('pub_dl_held'::regclass, '$REM_HELD', 'pubdeadline_srv');
+INSERT INTO pub_dl_held VALUES (1, 'its-state-row-gets-held');
+EOF
+HELD_RELID=$(psql_val "SELECT 'pub_dl_held'::regclass::oid")
+deadline=$(( $(date +%s) + 30 ))
+while [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no first failure of the held table within 30s"; exit 1; }
+    sleep 1
+done
+PGAPPNAME=$ROWHOLDER_APP "$PSQL" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -q \
+    -c "BEGIN" \
+    -c "SELECT 1 FROM lakehouse.publisher_state WHERE relid = $HELD_RELID FOR UPDATE" \
+    -c "SELECT pg_sleep(300)" >/dev/null 2>&1 &
+ROWHOLDER=$!
+rowholder_asleep() {
+    psql_val "SELECT count(*) FROM pg_stat_activity
+        WHERE application_name = '$ROWHOLDER_APP' AND wait_event = 'PgSleep'"
+}
+deadline=$(( $(date +%s) + 30 ))
+while [ "$(rowholder_asleep)" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the state row holder did not start"; exit 1; }
+    sleep 1
+done
+HELD_FAILS=$(psql_val "SELECT consecutive_failures FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")
+deadline=$(( $(date +%s) + 45 ))
+while [ "$(grep -c "could not record the failed publish of $HELD_RELID" "$SERVER_LOG" || true)" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: with its state row held, the worker did not give up the record within 45s"; exit 1; }
+    sleep 1
+done
+psql_run -q -c "INSERT INTO pub_dl_late VALUES (30, 'healthy-beside-a-held-row')"
+deadline=$(( $(date +%s) + 12 ))
+while [ "$(unpublished pub_dl_late)" != "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: a held state row kept the worker from a healthy table for 12s"; exit 1; }
+    sleep 1
+done
+[ "$(rowholder_asleep)" = "1" ] || { echo "FAIL: the state row holder ended before the check"; exit 1; }
+[ "$(psql_val "SELECT consecutive_failures FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")" = "$HELD_FAILS" ] \
+    || { echo "FAIL: the held state row changed under its holder"; exit 1; }
+psql_val "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    WHERE application_name = '$ROWHOLDER_APP'" >/dev/null
+wait "$ROWHOLDER" 2>/dev/null || true
+echo "held state row: the worker went on without the record and published a healthy table OK"
+
+# A publish that finds nothing clears a failure count, and writes no row for
+# a table that has none.
+psql_run -q -c "DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $HELD_RELID"
+[ "$(psql_val "SELECT consecutive_failures > 0 FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")" = "t" ] \
+    || { echo "FAIL: the held table has no failure count before the empty publish"; exit 1; }
+[ "$(psql_val "SELECT lakehouse.publish_staged('pub_dl_held'::regclass)")" = "0" ] \
+    || { echo "FAIL: a publish of nothing did not report 0"; exit 1; }
+[ "$(psql_val "SELECT consecutive_failures = 0 AND last_error IS NULL AND last_success_at IS NOT NULL
+      FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")" = "t" ] \
+    || { echo "FAIL: a publish of nothing did not clear the failure count"; exit 1; }
+SMALL_RELID=$(psql_val "SELECT 'pub_dl_small'::regclass::oid")
+psql_run -q -c "DELETE FROM lakehouse.publisher_state WHERE relid = $SMALL_RELID"
+[ "$(psql_val "SELECT lakehouse.publish_staged('pub_dl_small'::regclass)")" = "0" ] \
+    && [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state WHERE relid = $SMALL_RELID")" = "0" ] \
+    || { echo "FAIL: a publish of nothing wrote a state row for a table without one"; exit 1; }
+psql_run -q -c "DROP TABLE pub_dl_held"
+echo "a publish of nothing clears a failure count and writes no new row OK"
 
 reset_conf
 psql_run -q -c "DROP TABLE pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late, pub_dl_broken, pub_dl_out CASCADE"

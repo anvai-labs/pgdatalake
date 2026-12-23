@@ -7,6 +7,7 @@
  */
 #include "postgres.h"
 
+#include "common/int.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/table.h"
@@ -100,8 +101,11 @@ publish_due(TimestampTz now, TimestampTz oldest, int64 pending,
 {
 	int64		delay_us = (int64) lakehouse_publish_max_delay * USECS_PER_SEC;
 	int64		target = (int64) lakehouse_publish_target_kb * 1024;
-	int64		age_us = now - oldest;
+	int64		age_us;
 
+	/* an infinite staged_at cannot come from the ledger; do not wrap on it */
+	if (pg_sub_s64_overflow(now, oldest, &age_us))
+		age_us = oldest < 0 ? PG_INT64_MAX : PG_INT64_MIN;
 	if (age_us_out != NULL)
 		*age_us_out = age_us;
 	return age_us >= delay_us || pending >= target;
@@ -123,7 +127,8 @@ pg_lakehouse_publication_due(PG_FUNCTION_ARGS)
  * failed publish rolled back. Never raises. A manual publish of the same
  * table may hold the row in an open transaction; the worker serves every
  * table, so it waits a second for the row and then goes on without the
- * record.
+ * record. A table dropped since discovery gets no row: nothing would ever
+ * remove it.
  *
  * Returns when the table's backoff ends, or 0 without a record. The cycle
  * that failed computed its sleep before the failure, so the caller folds
@@ -150,7 +155,9 @@ record_publish_failure(Oid relid, int sqlerrcode, const char *message)
 		SPI_execute_with_args("INSERT INTO lakehouse.publisher_state AS s"
 							  " (relid, last_attempt_at, consecutive_failures,"
 							  " last_error_sqlstate, last_error)"
-							  " VALUES ($1, pg_catalog.clock_timestamp(), 1, $2, $3)"
+							  " SELECT $1, pg_catalog.clock_timestamp(), 1, $2, $3"
+							  " WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class c"
+							  " WHERE c.oid OPERATOR(pg_catalog.=) $1)"
 							  " ON CONFLICT (relid) DO UPDATE SET"
 							  " last_attempt_at = EXCLUDED.last_attempt_at,"
 							  " consecutive_failures ="
@@ -175,12 +182,19 @@ record_publish_failure(Oid relid, int sqlerrcode, const char *message)
 	}
 	PG_CATCH();
 	{
+		ErrorData  *why;
+
 		MemoryContextSwitchTo(TopMemoryContext);
+		why = CopyErrorData();
 		FlushErrorState();
 		AbortCurrentTransaction();
 		ereport(LOG,
 				(errmsg("lakehouse publisher: could not record the failed"
-						" publish of %u", (unsigned) relid)));
+						" publish of %u", (unsigned) relid),
+				 errdetail("Recording raised %s: %s",
+						   unpack_sql_state(why->sqlerrcode),
+						   why->message ? why->message : "no message")));
+		FreeErrorData(why);
 	}
 	PG_END_TRY();
 	return retry_after;
@@ -312,8 +326,10 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * lakehouse.publish_staged() for those that are due (the
  * emission core + ledger flip of slices P4.1/2). Each table publishes
  * in its OWN transaction so one bad table never wedges the loop; a
- * failing table (e.g. unreachable catalog) is logged with its cause and
- * retried next cycle — never fatal to the worker.
+ * failing table (e.g. unreachable catalog) is logged with its cause,
+ * recorded in lakehouse.publisher_state and retried when its backoff ends
+ * (at the next cycle while the extension's SQL predates that table) — never
+ * fatal to the worker.
  *
  * A table is taken only when it is DUE (module 04c): its oldest unpublished
  * segment is at least publish_max_delay old, or its unpublished payload
@@ -323,7 +339,8 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * never late. Due tables are taken oldest unpublished segment first (spec 17
  * §4: "Prefer the oldest eligible segment across tables"), so a slow or
  * failing table delays the newer ones only. The next cycle starts at the
- * earliest age deadline among the tables this one left, and no later than
+ * earliest age deadline or backoff end among the tables this one left or
+ * failed on, and no later than
  * publish_max_delay or publish_max_lag after this one started: the time a
  * cycle takes comes off the sleep, so a segment committed during a slow
  * cycle is not left a whole delay more. A segment no cycle has seen, and
@@ -366,9 +383,9 @@ lakehouse_publisher_main(Datum main_arg)
 		int			nrels = 0;
 
 		/*
-		 * Milliseconds until the earliest age deadline among the scoped
-		 * tables this cycle left to coalesce. volatile: assigned in the TRY,
-		 * read after it.
+		 * Milliseconds until the earliest age deadline or backoff end among
+		 * the scoped tables this cycle left or failed on. volatile: assigned
+		 * in the TRY, read after it.
 		 */
 		volatile int64 next_due_ms = PG_INT64_MAX;
 
@@ -573,34 +590,34 @@ lakehouse_publisher_main(Datum main_arg)
 			{
 				/*
 				 * failure path: abort (ledger untouched) — the segment
-				 * retries next cycle. The cause is copied out of ErrorContext
-				 * before the state is flushed, so the log line can carry it.
+				 * retries after the table's backoff. The cause is copied out
+				 * of ErrorContext before the state is flushed, so the log
+				 * line can carry it.
 				 */
 				ErrorData  *cause;
+				TimestampTz retry = 0;
 
 				MemoryContextSwitchTo(TopMemoryContext);
 				cause = CopyErrorData();
 				FlushErrorState();
 				AbortCurrentTransaction();
+				if (have_state)
+					retry = record_publish_failure(relids[i],
+												   cause->sqlerrcode,
+												   cause->message);
 				ereport(LOG,
 						(errmsg("lakehouse publisher: publish of %u failed,"
 								" retrying %s",
 								(unsigned) relids[i],
-								have_state ? "after its backoff" : "next cycle"),
+								retry != 0 ? "after its backoff" : "next cycle"),
 						 errdetail("The publish raised %s: %s",
 								   unpack_sql_state(cause->sqlerrcode),
 								   cause->message ? cause->message : "no message")));
-				if (have_state)
-				{
-					TimestampTz retry = record_publish_failure(relids[i],
-															   cause->sqlerrcode,
-															   cause->message);
 
-					/* like the deadlines, counted from cycle_at */
-					if (retry > cycle_at)
-						next_due_ms = Min(next_due_ms,
-										  (retry - cycle_at + 999) / 1000);
-				}
+				/* like the deadlines, counted from cycle_at */
+				if (retry > cycle_at)
+					next_due_ms = Min(next_due_ms,
+									  (retry - cycle_at + 999) / 1000);
 				FreeErrorData(cause);
 			}
 			PG_END_TRY();

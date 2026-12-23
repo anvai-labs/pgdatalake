@@ -1,9 +1,9 @@
 # Publication scheduler: when the worker publishes a table
 
-**Status · 2026-12-22.** A design for the R2 train of the
-[roadmap](../12-roadmap.md#release-trains). Slices 1 and 2 of
-[Delivery](#delivery) have landed: the rule and the sleep below are what the
-worker does. Backoff and the status view are not implemented.
+**Status · 2026-12-23.** A design for the R2 train of the
+[roadmap](../12-roadmap.md#release-trains). Slices 1 to 3 of
+[Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
+status view below are what the worker and extension 0.6 do.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
 stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
@@ -119,10 +119,11 @@ failure. Two writers keep it:
   caller and records nothing.
 
 A message is stored as the server log already carries it; the catalog client
-redacts credentials before it raises. A dropped table loses its row. The
+redacts credentials before it raises. A dropped table loses its row, and a
+failure of a table dropped since the worker found it is not recorded. The
 worker waits one second for the row when it records a failure, because a
 manual publish may hold it in an open transaction, and goes on without the
-record after that.
+record after that: it logs why, and tries the table again at its next cycle.
 
 The library can be newer than a database's extension. Until
 `ALTER EXTENSION lakehouse UPDATE` reaches 0.6 the worker finds no state
@@ -132,8 +133,9 @@ table and runs as in slice 2: no record, no backoff, a retry at every cycle.
 
 `lakehouse.publication_status` has one row per table with unpublished legacy
 segments or a state row, limited to tables the caller may `SELECT`. It counts
-what the worker's discovery counts, so a table under bound capture, which
-publishes through the certified ledger, is not shown. The view is a security
+what the worker's discovery counts: the legacy segments of a table under
+bound capture, which publishes through the certified ledger, are not counted,
+and such a table has a row only if it has a state row. The view is a security
 barrier over two tables its callers cannot read. Any role with `USAGE` on the
 `lakehouse` schema may select from it.
 
@@ -147,6 +149,15 @@ barrier over two tables its callers cannot read. Any role with `USAGE` on the
 | `last_attempt_at`, `last_success_at` | From the state row. |
 | `consecutive_failures`, `last_error_sqlstate`, `last_error` | From the state row. |
 | `retry_after` | When the backoff ends, if one applies. |
+
+`auto_publish` opens the table as the worker's discovery does. A query on the
+view therefore waits behind an `ACCESS EXCLUSIVE` lock on a listed table. The
+predicate reports false for a table whose options it cannot load, and at
+present it also does so when that wait is cancelled or times out, without an
+error. Fixing that belongs to the predicate (`lakehouse_publisher_scoped`) and
+is owed.
+
+`due` reads the clock at each call, like the worker.
 
 This is the first lag surface: `lakehouse.table_health` reports file layout
 and says nothing of pending work.

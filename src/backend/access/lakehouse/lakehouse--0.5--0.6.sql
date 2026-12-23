@@ -43,12 +43,12 @@ COMMENT ON FUNCTION lakehouse.publisher_retry_after(timestamptz, integer) IS
 -- Whether the worker's two rules hold for a table now: its oldest
 -- unpublished segment is at least lakehouse.publish_max_delay old, or its
 -- unpublished payloads sum to lakehouse.publish_target_bytes. The worker's
--- own predicate.
+-- own predicate. VOLATILE: it reads the clock at each call, as the worker does.
 CREATE FUNCTION lakehouse.publication_due(
     oldest_staged_at timestamptz, pending_bytes bigint)
 RETURNS boolean
 AS 'MODULE_PATHNAME', 'pg_lakehouse_publication_due'
-LANGUAGE C STABLE;
+LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION lakehouse.publication_due(timestamptz, bigint) IS
     'module 04c: the publisher worker''s due rule (age or size) for a table''s pending work; false for NULL input';
 
@@ -74,7 +74,13 @@ CREATE EVENT TRIGGER lakehouse_publisher_state_drop_gc ON sql_drop
 -- caller may SELECT. SELECT on the view is PUBLIC's; a role reaches it once
 -- it has USAGE on the schema, which a deployment grants. The pending columns count what the worker's discovery
 -- counts: legacy segments of a table that is not under bound capture. A
--- bound table publishes through the certified ledger and is not shown.
+-- bound table publishes through the certified ledger; its legacy segments
+-- are not counted, and it has a row only if it has a state row.
+--
+-- auto_publish opens the table as the worker does, so the view waits behind
+-- an ACCESS EXCLUSIVE lock on a listed table. The predicate reports false
+-- for a table whose options it cannot load, and at present also when the
+-- wait is cancelled (module 04c, Status view).
 --
 -- security_barrier: the view reads two tables the caller cannot, and a
 -- caller's own function in a WHERE clause must not see rows of tables the
