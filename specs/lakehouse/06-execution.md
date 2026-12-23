@@ -37,8 +37,9 @@ types, and collations whose semantics the byte-order pruner can model:
   `=`/`<` has different semantics and stays local.
 - **Literal types.** The SQL translator currently admits `int2`, `int4`,
   `int8`, `text`, `varchar` and `name` where the operator and collation
-  qualify. Date and timestamp comparisons remain local until the contract
-  conveys units and rounding. Floating predicates remain with the host.
+  qualify. An integer literal is admitted only against an `int2`, `int4` or
+  `int8` column: `xid` compares unsigned. Date and timestamp comparisons
+  remain local until the contract conveys units and rounding. Floating predicates remain with the host.
   Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
   different rounding and ordering rules. The shared Rust predicate path
   therefore retains floating partitions, files, row groups and rows even
