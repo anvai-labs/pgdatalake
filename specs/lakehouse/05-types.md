@@ -279,8 +279,10 @@ naming the column and the problem. Cell-level rules:
   shared small-offset downcast silently NULLed them; both decode now.
 - An interior NUL byte in a text value is an ERROR in a row the query reads
   (it used to become an EMPTY string). A pushed condition or a delete
-  excludes a row before it is converted, so a bad value in an excluded row
-  raises nothing. *(Superseded 2026-12-23: the error was raised in every row
+  excludes a row before it is converted, so a value in an excluded row that
+  PostgreSQL could not take raises nothing. This holds for every conversion
+  error of any column: the NUL byte, a string too long for its `varchar(n)`,
+  a number out of the declared type's range. *(Superseded 2026-12-23: the error was raised in every row
   the scan converted, and a pushed condition removed rows only after their
   conversion.)*
 - Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.

@@ -4340,12 +4340,14 @@ impl ParquetRows {
             let credit =
                 reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
             let live_idx = match self.filter_mask() {
-                // Hand an excluded batch over without rows, so that the host
-                // can poll between batches. No delete needs a look.
+                // No delete needs a look.
                 Some(mask) if mask.count_set_bits() == 0 => Vec::new(),
                 mask => {
                     let live = self.live_indices(mask.as_ref());
-                    if live.is_empty() {
+                    // Hand a batch over even without rows, so that the host
+                    // can poll between batches, unless deletes cover it all.
+                    let mut rows = 0..self.num_rows_in_current;
+                    if live.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
                         continue;
                     }
                     live
@@ -4377,11 +4379,12 @@ impl ParquetRows {
     }
 
     /// Convert the `live` rows. Every buffer keeps one slot per physical row,
-    /// so positions stay valid. Text and decimal columns are checked and
-    /// filled for live rows only; borrowed columns are taken as they are. The
-    /// other kinds go through `per_row`, which passes over every row once a
-    /// quarter or more of them are live. A slot of a row that is not live is
-    /// never read.
+    /// so positions stay valid. Text, binary, decimal and rendered columns are
+    /// checked and filled for live rows only; borrowed columns are taken as
+    /// they are. The other kinds go through `per_row`, which passes over every
+    /// row once a quarter or more of them are live. The slot of a row that is
+    /// not live never becomes a value of the host. It may take part in the
+    /// host's range check of the whole batch, which only picks the slower path.
     /// Both readers borrow text and binary spans from the supplied Arrow arrays.
     /// Their callers retain those arrays until the next pull or close.
     pub(crate) fn batch_columns(
@@ -5417,6 +5420,32 @@ mod tests {
             (view.cols[1].spans[8].len, view.cols[2].spans[8].len),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn a_filtered_batch_without_rows_still_returns_to_the_host() {
+        use arrow::array::Int32Array;
+        // The condition keeps one row of each batch, and a delete covers it.
+        let batches = (0..5).map(|_| {
+            let ids = Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef;
+            Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+        });
+        let mut rows = ParquetRows::from_test_batches(batches);
+        rows.projection_len = 1;
+        rows.column_indices = vec![0];
+        rows.column_names = vec!["id".into()];
+        rows.deletes
+            .positions
+            .extend((0..5).map(|batch| batch * 4 + 1));
+        let second = ScanPredicate::Eq {
+            field: "id".into(),
+            value: 2.into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&second, &["id"]));
+        for _ in 0..5 {
+            assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, [0_u32; 0]);
+        }
+        assert!(rows.next_batch().unwrap().is_none());
     }
 
     #[test]

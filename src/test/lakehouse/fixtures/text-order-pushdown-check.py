@@ -37,8 +37,9 @@ Pins:
      a column in ICU, and a constant that names one of those.
   4. Equality reaches the reader under a deterministic collation and stays
      local under a non-deterministic one, a column's or a constant's.
-  5. Every answer equals the heap table's, also where text is declared over a
-     decimal or binary field: there the rendered values are compared, and the
+  5. Every answer equals the heap table's, from one file per range of k and
+     from one file with every row, where the reader drops rows one by one. So
+     it does where text is declared over a decimal or binary field: there the rendered values are compared, and the
      statistics of the stored bytes decide nothing. (A writer that does not
      mark its statistics exact cannot show the error this guards against; the
      core's test statistics_speak_only_for_values_the_host_compares does.)
@@ -123,7 +124,10 @@ def build_table(root: Path, namespace: str):
                                       pa.array([b], type=pa.binary()), pa.array([i], type=pa.int32())], None)
                    for i, (d, b) in enumerate(OTHER)]
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
-    for table, parts in (("txt", (fields, ice, files)), ("other", (other_fields, other_ice, other_files))):
+    everything = [row for _, table_rows in FILES for row in table_rows]
+    one_file = [("one.parquet", [pa.array([k for k, _ in everything], type=pa.string()),
+                                 pa.array([i for _, i in everything], type=pa.int32())], None)]
+    for table, parts in (("txt", (fields, ice, files)), ("one", (fields, ice, one_file)), ("other", (other_fields, other_ice, other_files))):
         directory = root / table
         directory.mkdir()
         location = f"s3://warehouse/{namespace}/{table}"
@@ -203,6 +207,8 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
     for variant, collation, _, _ in variants:
         sql(db, f"CREATE FOREIGN TABLE f_{variant} (k text {collation}, i int) "
                 f"SERVER catalog OPTIONS (table '{namespace}.txt'); "
+                f"CREATE FOREIGN TABLE o_{variant} (k text {collation}, i int) "
+                f"SERVER catalog OPTIONS (table '{namespace}.one'); "
                 f"CREATE TABLE h_{variant} (k text {collation}, i int); "
                 f"INSERT INTO h_{variant} VALUES {values};")
 
@@ -239,6 +245,9 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         want = rows(db, f"h_{variant}", predicate)
         got = rows(db, f"f_{variant}", predicate)
         assert got == want, (label, "the lakehouse table answered", got, "the heap table", want)
+        # In one file no row is skipped with its file: the row filter decides alone.
+        got = rows(db, f"o_{variant}", predicate)
+        assert got == want, (label, "the table of one file answered", got, "the heap table", want)
         examined, pruned = files(db, f"f_{variant}", predicate)
         assert (pruned > 0) == pushed, (label, "reaches the reader" if pushed else "stays local", examined, pruned)
         results.append(dict(case=label, pushed=pushed, files_examined=examined, files_pruned=pruned, rows=got))
