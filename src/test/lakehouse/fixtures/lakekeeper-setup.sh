@@ -8,7 +8,7 @@
 # `warehouse` query parameter (profile quirk, doc 03 §2).
 set -eu
 
-LK=http://localhost:8181
+LK=${LK:-http://localhost:8181}
 WH_NAME=smoke
 
 # 1. Bootstrap (idempotent: 204 first time, then "already bootstrapped").
@@ -18,17 +18,28 @@ curl -sf -X POST "$LK/management/v1/bootstrap" \
        "new-user": {"name": "smoke-admin", "email": "smoke@example.com"}}' \
   > /dev/null 2>&1 || true
 
-# 2. Create the warehouse (skip if it already exists).
-CODE=$(curl -s -o /tmp/lk-wh-create.json -w '%{http_code}' -X POST \
-  "$LK/management/v1/warehouse" \
-  -H 'Content-Type: application/json' \
-  -d "{\"warehouse-name\": \"$WH_NAME\",
-       \"storage-profile\": {\"type\": \"s3\", \"region\": \"us-east-1\",
-         \"bucket\": \"warehouse\", \"endpoint\": \"http://s3:9000\",
-         \"path-style-access\": true, \"sts-enabled\": false},
-       \"storage-credential\": {\"type\": \"s3\", \"credential-type\": \"access-key\",
-         \"aws-access-key-id\": \"lakehouse-test\",
-         \"aws-secret-access-key\": \"lakehouse-test-password\"}}")
+# 2. Create the warehouse (skip if it already exists). Lakekeeper probes the
+# store when it creates a warehouse and answers 412 while the store is still
+# starting or slow to answer: try again, for about a minute by default.
+TRIES=${LK_WAREHOUSE_TRIES:-30}
+PAUSE=${LK_WAREHOUSE_PAUSE:-2}
+N=0
+while :; do
+  CODE=$(curl -s -o /tmp/lk-wh-create.json -w '%{http_code}' -X POST \
+    "$LK/management/v1/warehouse" \
+    -H 'Content-Type: application/json' \
+    -d "{\"warehouse-name\": \"$WH_NAME\",
+         \"storage-profile\": {\"type\": \"s3\", \"region\": \"us-east-1\",
+           \"bucket\": \"warehouse\", \"endpoint\": \"http://s3:9000\",
+           \"path-style-access\": true, \"sts-enabled\": false},
+         \"storage-credential\": {\"type\": \"s3\", \"credential-type\": \"access-key\",
+           \"aws-access-key-id\": \"lakehouse-test\",
+           \"aws-secret-access-key\": \"lakehouse-test-password\"}}")
+  N=$((N + 1))
+  if [ "$CODE" != 412 ] || [ "$N" -ge "$TRIES" ]; then break; fi
+  echo "lakekeeper-setup: the store probe is not ready (HTTP 412), try $N of $TRIES" >&2
+  sleep "$PAUSE"
+done
 if [ "$CODE" = 409 ] || grep -qE "already exists|StorageProfileOverlap" /tmp/lk-wh-create.json 2>/dev/null; then
   echo "lakekeeper: warehouse '$WH_NAME' already exists"
 elif [ "$CODE" != 200 ] && [ "$CODE" != 201 ]; then
