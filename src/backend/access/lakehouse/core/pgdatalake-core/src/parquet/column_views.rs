@@ -1,5 +1,5 @@
 //! Converted columns that a scan helper hands to the backend.
-use crate::parquet::{BatchColumnView, BatchSpan};
+use super::{BatchColumnView, BatchSpan};
 
 /// The columns of one batch as PostgreSQL reads them. A helper converts them to
 /// check the live rows, so the caller need not do it again.
@@ -10,6 +10,7 @@ pub(crate) struct ColumnViews(Vec<BatchColumnView>);
 // owns. Both are heap buffers that stay in place when their owner moves, and
 // nothing writes to them. `FileBatch` and `OutputBatch` carry those arrays
 // beside it, and the caller keeps both until its next pull.
+#[allow(unsafe_code)]
 unsafe impl Send for ColumnViews {}
 
 impl ColumnViews {

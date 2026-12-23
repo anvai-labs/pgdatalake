@@ -1,7 +1,7 @@
 //! PostgreSQL funding and queue policy for private helper output.
 use super::{FileBatch, UnitError};
-use crate::ffi::ColumnViews;
 use crate::memory::front::{self, ExecutionPermit};
+use crate::parquet::ColumnViews;
 use crate::retained_batch::{retain_indexed, RetainedBatchError};
 use crate::storage::StorageError;
 use arrow::buffer::ScalarBuffer;

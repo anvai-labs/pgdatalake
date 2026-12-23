@@ -70,9 +70,13 @@ use anvai_io_plan::parquet::{
 const _: () = assert!(DecodeBatchRows::MIN == PG_DATALAKE_BATCH_ROWS_DEFAULT as usize);
 const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usize);
 
+#[cfg(feature = "host-integration")]
+mod column_views;
 mod membership;
 mod row_filter;
 mod row_positions;
+#[cfg(feature = "host-integration")]
+pub(crate) use column_views::ColumnViews;
 #[cfg(test)]
 use group_ranges::GroupReadPolicy;
 #[cfg(any(test, feature = "host-integration"))]
@@ -4644,8 +4648,7 @@ impl ParquetRows {
         )
         .map_err(|error| self.stop_after_error(error))?;
         let view = self.current_view(live.rows)?;
-        let converted =
-            (!crate::memory::front::enabled()).then(|| crate::ffi::ColumnViews::new(view.cols));
+        let converted = (!crate::memory::front::enabled()).then(|| ColumnViews::new(view.cols));
         drop(credit);
         let data = self
             .current

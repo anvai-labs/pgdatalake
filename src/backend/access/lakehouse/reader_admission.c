@@ -366,26 +366,31 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
 
 #ifndef LAKEHOUSE_STOCK_FDW
 /*
- * Add up to so many permits to the ones this backend holds, if they are free
- * and no other backend waits for one. Called back from Rust while files open:
- * never waits, never raises an error. A backend that queues therefore ends
- * the growth of this wave, whose permits all return when its opens end.
+ * How many of the files that want to open may do so now, while others of this
+ * backend still open. The permits it holds beyond those serve first, then free
+ * ones, so it never holds more permits than it opens files at once. None while
+ * another backend waits: that ends this wave, and its permits return. Called
+ * back from Rust: never waits, never raises an error.
  */
 static uint32
-add_file_opens(uint32 want)
+add_file_opens(uint32 want, uint32 opening)
 {
+	uint32		spare = (uint32) held > opening ? (uint32) held - opening : 0;
+	uint32		allowed = 0;
 	uint32		added = 0;
 
 	Assert(held > 0 && !queued);
 	SpinLockAcquire(&admission->mutex);
-	if (admission->waiting == 0 && admission->capacity > admission->in_use)
+	if (admission->waiting == 0)
 	{
-		added = Min(want, (uint32) (admission->capacity - admission->in_use));
+		allowed = Min(want, spare);
+		if (want > spare && admission->capacity > admission->in_use)
+			added = Min(want - spare, (uint32) (admission->capacity - admission->in_use));
 		admission->in_use += added;
 	}
 	SpinLockRelease(&admission->mutex);
 	held += added;
-	return added;
+	return allowed + added;
 }
 
 /*

@@ -59,6 +59,7 @@ def check_more_opens(params, a, b, pid, log):
         cur.execute("SET LOCAL lakehouse.scan_helpers = 1")
     expect(a, 2, "SELECT probe_opens(4)")
     expect(b, 2, "SELECT probe_opens(4)")
+    expect(a, 1, "SELECT probe_opens(6)")
     with closing(psycopg2.connect(**params)) as third, third.cursor() as c, \
             closing(psycopg2.connect(**params)) as monitor, monitor.cursor() as m, \
             ThreadPoolExecutor(max_workers=3) as threads:

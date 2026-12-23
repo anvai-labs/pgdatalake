@@ -8,16 +8,15 @@
 
 // Keep the host gate on this module so cbindgen emits one unconditional host header.
 #![cfg(feature = "host-integration")]
-// Only module allowed to relax the crate-level `deny(unsafe_code)`: the
+// Besides one item in `parquet::column_views`, the only module allowed to
+// relax the crate-level `deny(unsafe_code)`: the
 // `#[no_mangle]` export below is an unsafe attribute.
 #![allow(unsafe_code)]
 
 use std::ffi::{c_char, CStr, CString};
 
 mod column_budget;
-mod column_views;
 mod managed_read;
-pub(crate) use column_views::ColumnViews;
 mod scan_helpers;
 pub use scan_helpers::*;
 mod rewrite;

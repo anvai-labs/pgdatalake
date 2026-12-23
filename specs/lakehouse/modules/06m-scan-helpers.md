@@ -279,8 +279,9 @@ the same snapshot and semantics are supported. Report unsupported cells.
   helpers and verify the actual plan and launches. Preserve both serial
   overrides. Select the experimental single-backend threaded plan through
   the host planner without relying on either serial override.
-* Proposed admission charges the main backend even if it only drains
-  results. Count workers across all Gathers and helpers against a single
+* Admission counts decoders. A backend that only drains results is none.
+  *(Superseded 2026-12-23: the proposal charged the main backend even then.)*
+  Count workers across all Gathers and helpers against a single
   query budget and a host-wide limit across concurrent queries. Refuse
   additional helpers when global admission is unavailable. Record CPUs
   available, affinity, quotas, planned and observed concurrent participants.
@@ -584,12 +585,18 @@ only when the pool asks and releases them before returning a batch.
   half the workers are idle. Files excluded by the join bounds are never
   requested.
 * A worker can finish its file while a slower one still opens. During that
-  wait the pool asks the backend for one more permit per idle worker, through
-  the callback `add_file_opens`. The backend adds only permits that are free,
-  and none while another backend waits for one, so it never overtakes a
-  waiting backend. It answers at once and raises no error. All permits of the
-  wave return together when its last open ends. *(Superseded 2026-12-23: an
-  idle worker waited until every file of the wave was open.)*
+  wait the pool asks the backend, through the callback `add_file_opens`,
+  whether idle workers may open further files. The permits of finished opens
+  serve first, then free ones, so a scan never holds more permits than it has
+  helpers. The backend allows none while another backend waits for one, so it
+  never overtakes a waiting backend. It answers at once and raises no error.
+  All permits of the wave return together when its last open ends.
+  *(Superseded 2026-12-23: an idle worker waited until every file of the wave
+  was open.)*
+* Collecting keeps the queue from filling, so the pool also counts the files
+  whose batches wait for the backend. With two of them for each helper it
+  opens no further file, and it asks again when fewer than one for each helper
+  is left. A short `LIMIT` over small files therefore stops after a few files.
 * Each worker reports completion after opening its private cursor and
   before publishing batches. The owner waits for all granted opens and
   collects finished batches meanwhile, polling its interrupt probe. A full result

@@ -84,6 +84,13 @@ pub(crate) struct Limits {
 /// batches of almost no bytes.
 const COLLECT_BATCHES: usize = 64;
 
+/// An idle worker opens no further file while batches of this many files for
+/// each worker wait for the caller. Collecting keeps the queue from filling,
+/// so a full queue alone would not stop a scan of small files that the caller
+/// may leave early. A new request waits until half of them are delivered, so
+/// that it serves several workers.
+const FILES_AHEAD: usize = 2;
+
 impl Limits {
     /// A worker is useful only with a file, a batch slot and a byte of its
     /// own. The queue itself is shared by all of them.
@@ -565,6 +572,21 @@ impl ScanPool {
         Ok(())
     }
 
+    /// Whether batches of fewer than `most` files wait for the caller.
+    fn fewer_files_wait(&self, state: &State, most: usize) -> bool {
+        let mut files = Vec::with_capacity(most);
+        let waiting = self.collected.iter().chain(&state.queue);
+        for file in waiting.map(|(batch, _)| batch.file) {
+            if !files.contains(&file) {
+                files.push(file);
+                if files.len() == most {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Permits hold the caller while the files open. Ask when the queue is
     /// empty, or when at least half the workers are idle, so that one open
     /// wait serves several files.
@@ -575,7 +597,9 @@ impl ScanPool {
         let state = self.shared.lock();
         let busy = state.running + state.open.len();
         let width = self.width();
-        busy < width && (state.queue.is_empty() || (self.visible && busy * 2 <= width))
+        busy < width
+            && (state.queue.is_empty() || (self.visible && busy * 2 <= width))
+            && self.fewer_files_wait(&state, self.handles.len() * FILES_AHEAD / 2)
     }
 
     pub(crate) fn next_interruptible(
@@ -661,14 +685,15 @@ impl ScanPool {
     /// no other work meanwhile, so it takes finished batches: a full queue
     /// must not stop the workers whose files are open already.
     ///
-    /// A worker may finish its file before a slower open ends. `more` is asked
-    /// for as many further permits as files wait, and answers at once with how
-    /// many it added to the grant. What it refuses is asked for by a later pull.
+    /// A worker may finish its file before a slower open ends. `more` is told
+    /// how many files wait for a permit and how many still open, and answers at
+    /// once with how many may open now. The permits of finished opens serve
+    /// first. What it refuses is asked for by a later pull.
     pub(crate) fn open_with(
         &mut self,
         grant: u32,
         mut interrupted: impl FnMut() -> bool,
-        mut more: impl FnMut(u32) -> u32,
+        mut more: impl FnMut(u32, u32) -> u32,
     ) -> Result<(), UnitError> {
         if interrupted() {
             return Err(self.fail(UnitError::Cancelled));
@@ -700,12 +725,19 @@ impl ScanPool {
                 self.shared.changed.notify_all();
             }
             let idle = self.visible && state.running + state.open.len() < self.handles.len();
-            if idle && self.next_file < self.files || !self.pending.is_empty() {
+            let wanted = idle && self.next_file < self.files || !self.pending.is_empty();
+            let most = self.handles.len() * FILES_AHEAD;
+            if wanted && self.fewer_files_wait(&state, most) {
+                let opening = state.opening as u32;
                 drop(state);
                 // Neither may run under the queue lock.
                 self.choose(&mut interrupted)?;
                 let want = self.requested;
-                let got = if want == 0 { 0 } else { more(want).min(want) };
+                let got = if want == 0 {
+                    0
+                } else {
+                    more(want, opening).min(want)
+                };
                 if got != 0 {
                     self.dispatch(got)?;
                 }
@@ -728,7 +760,7 @@ impl ScanPool {
         grant: u32,
         interrupted: impl FnMut() -> bool,
     ) -> Result<(), UnitError> {
-        self.open_with(grant, interrupted, |_| 0)
+        self.open_with(grant, interrupted, |_, _| 0)
     }
 
     /// Scripted queue tests have no plan and supply no diagnostic names.
