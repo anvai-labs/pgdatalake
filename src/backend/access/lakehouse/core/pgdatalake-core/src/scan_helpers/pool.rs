@@ -56,6 +56,14 @@ impl FileBatch {
                 }
             }
         }
+        if let Some(view) = &self.view {
+            let shared = |ptr| {
+                seen.iter()
+                    .any(|(buffer, _)| buffer.as_ptr().cast_const() == ptr)
+            };
+            let extra = view.charge(shared).ok_or(UnitError::ByteOverflow)?;
+            bytes = bytes.checked_add(extra).ok_or(UnitError::ByteOverflow)?;
+        }
         Ok(bytes)
     }
 }
@@ -70,6 +78,18 @@ pub(crate) struct Limits {
     /// Part of `execution_bytes` reserved for one caller view before dispatch.
     pub(crate) caller_bytes: usize,
 }
+
+/// How many times the queue's batch limit the caller may hold collected. The
+/// queue's byte limit, counted once more, is the real bound. This one is for
+/// batches of almost no bytes.
+const COLLECT_BATCHES: usize = 64;
+
+/// An idle worker opens no further file while batches of this many files for
+/// each worker wait for the caller. Collecting keeps the queue from filling,
+/// so a full queue alone would not stop a scan of small files that the caller
+/// may leave early. A new request waits until half of them are delivered, so
+/// that it serves several workers.
+const FILES_AHEAD: usize = 2;
 
 impl Limits {
     /// A worker is useful only with a file, a batch slot and a byte of its
@@ -315,6 +335,12 @@ pub(crate) struct ScanPool {
     pending: VecDeque<usize>,
     requested: u32,
     visible: bool,
+    // Files opened since the caller last received a batch.
+    owes_batch: bool,
+    // Batches the caller took while it waited for files to open, oldest
+    // first and older than the queue. Only the caller touches them.
+    collected: VecDeque<(OutputBatch, usize)>,
+    collected_bytes: usize,
     /// The first file not chosen or skipped yet.
     next_file: usize,
     files: usize,
@@ -432,6 +458,9 @@ impl ScanPool {
             pending: VecDeque::new(),
             requested: 0,
             visible: false,
+            owes_batch: false,
+            collected: VecDeque::new(),
+            collected_bytes: 0,
             next_file: if plan_missing { files } else { 0 },
             files,
         };
@@ -546,6 +575,21 @@ impl ScanPool {
         Ok(())
     }
 
+    /// Whether batches of fewer than `most` files wait for the caller.
+    fn fewer_files_wait(&self, state: &State, most: usize) -> bool {
+        let mut files = Vec::with_capacity(most);
+        let waiting = self.collected.iter().chain(&state.queue);
+        for file in waiting.map(|(batch, _)| batch.file) {
+            if !files.contains(&file) {
+                files.push(file);
+                if files.len() == most {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Permits hold the caller while the files open. Ask when the queue is
     /// empty, or when at least half the workers are idle, so that one open
     /// wait serves several files.
@@ -556,7 +600,9 @@ impl ScanPool {
         let state = self.shared.lock();
         let busy = state.running + state.open.len();
         let width = self.width();
-        busy < width && (state.queue.is_empty() || (self.visible && busy * 2 <= width))
+        busy < width
+            && (state.queue.is_empty() || (self.visible && busy * 2 <= width))
+            && self.fewer_files_wait(&state, self.handles.len() * FILES_AHEAD / 2)
     }
 
     pub(crate) fn next_interruptible(
@@ -573,7 +619,12 @@ impl ScanPool {
                 }
                 return Ok(Pull::Open(self.requested));
             }
-            if self.wants_files() {
+            // Rows that wait go out before a further open. The files that opened
+            // may hold none, and then no count of waiting files would end a
+            // scan that already has what its caller needs.
+            let owes = self.owes_batch
+                && !(self.collected.is_empty() && self.shared.lock().queue.is_empty());
+            if !owes && self.wants_files() {
                 if interrupted() || self.shared.token.is_cancelled() {
                     return Err(self.fail(UnitError::Cancelled));
                 }
@@ -581,6 +632,16 @@ impl ScanPool {
                 if self.requested != 0 {
                     continue;
                 }
+            }
+            if !self.collected.is_empty() {
+                if interrupted() || self.shared.token.is_cancelled() {
+                    return Err(self.fail(UnitError::Cancelled));
+                }
+                self.visible = true;
+                self.owes_batch = false;
+                let (batch, bytes) = self.collected.pop_front().expect("checked above");
+                self.collected_bytes -= bytes;
+                return Ok(Pull::Batch(batch));
             }
             // An empty queue is worth leaving when a worker went idle and a
             // file remains, or when nothing can arrive any more.
@@ -597,6 +658,7 @@ impl ScanPool {
             match self.shared.receive(idle, &mut interrupted) {
                 Ok(Some(batch)) => {
                     self.visible = true;
+                    self.owes_batch = false;
                     return Ok(Pull::Batch(batch));
                 }
                 Ok(None) if more => {}
@@ -621,7 +683,7 @@ impl ScanPool {
         self.requested = 0;
         let mut state = self.shared.lock();
         state.continued = self.visible;
-        state.opening = files.len();
+        state.opening += files.len();
         state.open.extend(files);
         state.last = self.next_file == self.files && self.pending.is_empty();
         self.shared.changed.notify_all();
@@ -629,17 +691,29 @@ impl ScanPool {
     }
 
     /// The backend holds its DSM grant for this call only. Never return
-    /// while a worker can still be inside an authorized open.
-    pub(crate) fn open(
+    /// while a worker can still be inside an authorized open. The caller has
+    /// no other work meanwhile, so it takes finished batches: a full queue
+    /// must not stop the workers whose files are open already.
+    ///
+    /// A worker may finish its file before a slower open ends. `more` is told
+    /// how many files wait for a permit and how many still open, and answers at
+    /// once with how many may open now. The permits of finished opens serve
+    /// first. What it refuses is asked for by a later pull.
+    pub(crate) fn open_with(
         &mut self,
         grant: u32,
         mut interrupted: impl FnMut() -> bool,
+        mut more: impl FnMut(u32, u32) -> u32,
     ) -> Result<(), UnitError> {
         if interrupted() {
             return Err(self.fail(UnitError::Cancelled));
         }
         self.dispatch(grant)?;
+        self.owes_batch = true;
+        // While rows wait, a wave that added a file for each worker is done.
+        let mut spare_files = self.handles.len();
         let since = Instant::now();
+        let most = self.shared.max_batches.saturating_mul(COLLECT_BATCHES);
         loop {
             let mut state = self.shared.lock();
             if self.shared.token.is_cancelled() {
@@ -648,13 +722,62 @@ impl ScanPool {
             }
             if state.opening == 0 {
                 state.work.open += since.elapsed();
+                // More workers may be idle by the next pull. Ask for all then.
+                self.requested = 0;
                 return Ok(());
+            }
+            while self.collected.len() < most
+                && state.queue.front().is_some_and(|(_, bytes)| {
+                    *bytes <= self.shared.max_bytes - self.collected_bytes
+                })
+            {
+                let (batch, bytes) = state.queue.pop_front().expect("checked above");
+                state.bytes -= bytes;
+                self.collected_bytes += bytes;
+                self.collected.push_back((batch, bytes));
+                self.shared.changed.notify_all();
+            }
+            let idle = self.visible && state.running + state.open.len() < self.handles.len();
+            let wanted = idle && self.next_file < self.files || !self.pending.is_empty();
+            let most = self.handles.len() * FILES_AHEAD;
+            let rows_wait = !(self.collected.is_empty() && state.queue.is_empty());
+            if wanted && self.fewer_files_wait(&state, most) && !(rows_wait && spare_files == 0) {
+                drop(state);
+                // Neither may run under the queue lock.
+                self.choose(&mut interrupted)?;
+                let want = self.requested;
+                // Count these after the idle workers: a file that finished in
+                // between must not take a permit as well.
+                let opening = self.shared.lock().opening as u32;
+                let got = if want == 0 {
+                    0
+                } else {
+                    more(want, opening).min(want)
+                };
+                if got != 0 {
+                    self.dispatch(got)?;
+                    spare_files = spare_files.saturating_sub(got as usize);
+                }
+                state = self.shared.lock();
+                if state.opening == 0 {
+                    continue;
+                }
             }
             drop(self.shared.wait(state));
             if interrupted() {
                 return Err(self.fail(UnitError::Cancelled));
             }
         }
+    }
+
+    /// `open_with` for a caller without permits to spare.
+    #[cfg(test)]
+    pub(crate) fn open(
+        &mut self,
+        grant: u32,
+        interrupted: impl FnMut() -> bool,
+    ) -> Result<(), UnitError> {
+        self.open_with(grant, interrupted, |_, _| 0)
     }
 
     /// Scripted queue tests have no plan and supply no diagnostic names.
@@ -716,6 +839,8 @@ impl ScanPool {
         self.requested = 0;
         self.cancel();
         self.join();
+        self.collected.clear();
+        self.collected_bytes = 0;
         let mut state = self.shared.lock();
         state.queue.clear();
         state.bytes = 0;

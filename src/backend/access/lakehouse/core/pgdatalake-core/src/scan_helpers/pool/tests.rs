@@ -2,7 +2,8 @@ use super::*;
 use crate::scan_helpers::TIMEOUT;
 use arrow::array::{ArrayRef, BinaryArray, Int64Array};
 use arrow::record_batch::RecordBatch;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 fn batch(file: u64, start_abs: u64) -> FileBatch {
@@ -10,6 +11,7 @@ fn batch(file: u64, start_abs: u64) -> FileBatch {
         RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
             .unwrap();
     FileBatch {
+        view: None,
         index_credit: None,
         file,
         start_abs,
@@ -47,6 +49,62 @@ fn drain(mut pool: ScanPool) -> Vec<(u64, u64)> {
     let seen = rx.recv_timeout(TIMEOUT).expect("stalled drain");
     consumer.join().unwrap();
     seen
+}
+
+#[test]
+fn a_converted_batch_is_charged_for_its_columns_once() {
+    use arrow::array::{BooleanArray, Decimal128Array, Float32Array, StringArray};
+    let views = |b: &FileBatch| {
+        let cols = crate::parquet::ParquetRows::batch_columns(
+            &b.data,
+            0..1,
+            &["n".into()],
+            &(0..b.data.num_rows() as u32).collect::<Vec<_>>(),
+        );
+        Some(crate::parquet::ColumnViews::new(cols.unwrap()))
+    };
+    let mut b = batch(0, 0);
+    let bare = b.charge().unwrap();
+    b.view = views(&b);
+    // The view shares the 64-bit values. Its own are the null flags.
+    let column = size_of::<crate::parquet::BatchColumnView>();
+    assert_eq!(b.charge().unwrap(), bare + column + 1);
+    // 32-bit values are widened into a buffer of the view's own.
+    let narrow = Arc::new(arrow::array::Int32Array::from(vec![42; 1000])) as ArrayRef;
+    b.view = None;
+    b.data = RecordBatch::try_from_iter([("n", narrow)]).unwrap();
+    let bare = b.charge().unwrap();
+    b.view = views(&b);
+    assert!(b.charge().unwrap() >= bare + column + 1000 + 8000);
+
+    // Every other buffer of a view's own: flags, widened floats, spans, and
+    // rendered text with its headers. `least` counts what 1,000 rows need.
+    let rendered = 30;
+    let wide = Decimal128Array::from(vec![10_i128.pow(29); 1000])
+        .with_precision_and_scale(38, 0)
+        .unwrap();
+    let span = size_of::<crate::parquet::BatchSpan>();
+    for (array, least) in [
+        (
+            Arc::new(BooleanArray::from(vec![true; 1000])) as ArrayRef,
+            1,
+        ),
+        (Arc::new(Float32Array::from(vec![1.5; 1000])), 8),
+        (Arc::new(StringArray::from(vec!["text"; 1000])), span),
+        (Arc::new(wide), span + size_of::<String>() + rendered),
+    ] {
+        let kind = array.data_type().clone();
+        b.view = None;
+        b.data = RecordBatch::try_from_iter([("n", array)]).unwrap();
+        let bare = b.charge().unwrap();
+        b.view = views(&b);
+        let own = b.charge().unwrap() - bare;
+        let least = column + 1000 * (1 + least);
+        assert!(
+            (least..least + 2_000).contains(&own),
+            "{kind}: {own} of {least}"
+        );
+    }
 }
 
 #[test]
@@ -864,6 +922,384 @@ fn first_batch(pool: &mut ScanPool) {
     assert!(matches!(poll(pool), Pull::Batch(b) if b.file == 0));
 }
 
+/// `sent[f]` batches of each file on two workers. File `f` reports its open
+/// once the files before number `after(f)` are finished. The queue holds two
+/// batches, and `room` of them in bytes.
+fn opening_after(sent: &'static [u64], room: usize, after: fn(u64) -> u64) -> ScanPool {
+    let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
+    let token = plan.token().clone();
+    let finished = AtomicU64::new(0);
+    ScanPool::launch_inner(
+        sent.len(),
+        token.clone(),
+        Limits {
+            bytes: room * batch(0, 0).charge().unwrap(),
+            ..limits(2)
+        },
+        Some(plan),
+        move |file, _, opened, emit| {
+            while finished.load(Ordering::SeqCst) < after(file) {
+                token.check()?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            opened(RowGroupStats::default(), 0);
+            for start in 0..sent[file as usize] {
+                emit(batch(file, start))?;
+            }
+            finished.fetch_max(file + 1, Ordering::SeqCst);
+            Ok(())
+        },
+        spawn,
+    )
+    .unwrap()
+}
+
+/// Files open in pairs: the second waits until the first has sent everything.
+fn opening_in_pairs(sent: &'static [u64], room: usize) -> ScanPool {
+    opening_after(sent, room, |file| if file % 2 == 0 { file } else { 0 })
+}
+
+#[test]
+fn an_idle_worker_opens_another_file_during_a_long_open() {
+    // File 2 opens only after file 3 is finished, on the other worker.
+    let mut pool = opening_after(&[1; 5], 32, |file| if file == 2 { 4 } else { 0 });
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    let (deadline, mut asked) = (Instant::now() + TIMEOUT, Vec::new());
+    pool.open_with(
+        2,
+        || Instant::now() > deadline,
+        |want, _| {
+            asked.push(want);
+            // The host has none to spare at first.
+            u32::from(asked.len() > 1)
+        },
+    )
+    .unwrap();
+    assert!(
+        asked.len() > 1 && asked.iter().all(|&n| n == 1),
+        "{asked:?}"
+    );
+    assert_eq!(sorted(drain(pool)), [(1, 0), (2, 0), (3, 0), (4, 0)]);
+}
+
+#[test]
+fn a_file_without_a_spare_permit_is_asked_for_after_the_open() {
+    let mut pool = opening_in_pairs(&[1, 1, 1, 1], 32);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    let (shared, deadline) = (pool.shared.clone(), Instant::now() + TIMEOUT);
+    let mut refused = 0;
+    pool.open_with(
+        2,
+        || Instant::now() > deadline,
+        |_, _| {
+            refused += 1;
+            0
+        },
+    )
+    .unwrap();
+    assert_eq!(shared.lock().opening, 0);
+    let mut seen = Vec::new();
+    loop {
+        match poll(&mut pool) {
+            Pull::Open(ask) => grant(&mut pool, ask),
+            Pull::Batch(b) => seen.push((b.file, b.start_abs)),
+            Pull::End => break,
+        }
+    }
+    assert_eq!(sorted(seen), [(1, 0), (2, 0), (3, 0)]);
+}
+
+/// Open two files, of which the second never opens, until the other worker
+/// stays blocked. Returns how many batches the workers handed over in all.
+fn handed_over_until_blocked(pool: &mut ScanPool) -> u64 {
+    let shared = pool.shared.clone();
+    let (deadline, mut settled, mut last) = (Instant::now() + TIMEOUT, 0, 0);
+    let stopped = pool.open(2, || {
+        let state = shared.lock();
+        // A full queue alone may have been emptied and filled since the last look.
+        let handed: u64 = state.work.batches.iter().sum();
+        let full = state.turns.len() == 1 && state.queue.len() == 2;
+        settled = if full && handed == last {
+            settled + 1
+        } else {
+            0
+        };
+        last = handed;
+        settled > 5 || Instant::now() > deadline
+    });
+    assert!(matches!(stopped, Err(UnitError::Cancelled)));
+    assert!(settled > 5, "the producer was not blocked");
+    assert!(pool.collected.is_empty(), "a stopped pool keeps nothing");
+    let handed = shared.lock().work.batches.iter().sum();
+    handed
+}
+
+/// Opens small files while file 1 is held in its open, with permits as the
+/// host counts them. Returns the pool, how many files opened before the scan
+/// stopped by itself, and the most permits held at once. Only the first `full`
+/// files hold a batch.
+fn small_files_during_a_long_open(workers: usize, permits: u32, full: u64) -> (ScanPool, u64, u32) {
+    const FILES: usize = 1_000;
+    let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
+    let token = plan.token().clone();
+    let (opened_files, release) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (count, gate) = (opened_files.clone(), release.clone());
+    let mut pool = ScanPool::launch_inner(
+        FILES,
+        token.clone(),
+        Limits {
+            // Only the number of files may stop the pool.
+            bytes: FILES * batch(0, 0).charge().unwrap(),
+            ..limits(workers)
+        },
+        Some(plan),
+        move |file, _, opened, emit| {
+            count.fetch_add(1, Ordering::SeqCst);
+            while file == 1 && !gate.load(Ordering::SeqCst) {
+                token.check()?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            opened(RowGroupStats::default(), 0);
+            if file < full {
+                emit(batch(file, 0))?;
+            }
+            Ok(())
+        },
+        spawn,
+    )
+    .unwrap();
+    first_batch(&mut pool);
+    let Pull::Open(asked) = poll(&mut pool) else {
+        panic!("idle workers and files, but no request")
+    };
+    let first = asked.min(permits);
+    let (held, most) = (Cell::new(first), Cell::new(first));
+    let (mut last, mut settled) = (0, 0);
+    let deadline = Instant::now() + TIMEOUT;
+    pool.open_with(
+        first,
+        || {
+            // Once no further file has opened for a while, let file 1 open.
+            let now = opened_files.load(Ordering::SeqCst);
+            settled = if now == last { settled + 1 } else { 0 };
+            last = now;
+            if settled == 40 {
+                release.store(true, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(1));
+            Instant::now() > deadline
+        },
+        |want, opening| {
+            let spare = held.get() - opening;
+            let added = want.saturating_sub(spare).min(permits - held.get());
+            held.set(held.get() + added);
+            most.set(most.get().max(held.get()));
+            want.min(spare) + added
+        },
+    )
+    .unwrap();
+    (pool, opened_files.load(Ordering::SeqCst), most.get())
+}
+
+#[test]
+fn small_files_are_not_all_read_ahead_of_the_caller() {
+    for workers in [2, 4, 8] {
+        let (mut pool, opened, _) = small_files_during_a_long_open(workers, 1_000, 1_000);
+        // The first file, two waiting for each worker, and one in each hand.
+        let most = 1 + 3 * workers as u64;
+        assert!(opened <= most, "{workers} workers opened {opened} files");
+        assert!(opened > workers as u64, "nobody read ahead: {opened}");
+        // What waits goes out before the pool asks for further files.
+        for _ in 0..workers {
+            assert!(matches!(poll(&mut pool), Pull::Batch(_)));
+        }
+        let seen = drain(pool);
+        assert_eq!(seen.len() + workers + 1, 1_000);
+    }
+}
+
+#[test]
+fn files_without_rows_do_not_extend_a_wave_while_rows_wait() {
+    for workers in [2, 4, 8] {
+        // File 1 stays in its open. File 2 has the only rows that wait.
+        let (mut pool, opened, _) = small_files_during_a_long_open(workers, 1_000, 3);
+        let most = 8 * workers as u64;
+        assert!(opened <= most, "{workers} workers opened {opened} files");
+        assert!(matches!(poll(&mut pool), Pull::Batch(_)));
+    }
+}
+
+#[test]
+fn a_finished_open_lends_its_permit_to_the_next_file() {
+    // One permit for file 1 and one that the other files share in turn.
+    let (_, opened, held) = small_files_during_a_long_open(4, 2, 1_000);
+    assert_eq!(held, 2);
+    assert!(opened > 4, "the shared permit served {opened} files");
+    let (_, _, held) = small_files_during_a_long_open(4, 1_000, 1_000);
+    assert!(held <= 4, "{held} permits for four workers");
+}
+
+/// What a host with `permits` saw until it had `wanted` batches.
+#[derive(Debug)]
+struct Seen {
+    opened: u64,
+    most_held: u32,
+    most_opening: u64,
+}
+
+/// Pull as the backend does: grant what is free, lend the permits of finished
+/// opens, return all after each open. Only the first `full` files hold a batch.
+fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -> Seen {
+    const FILES: usize = 400;
+    let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
+    let token = plan.token().clone();
+    let counts = Arc::new([const { AtomicU64::new(0) }; 3]);
+    let seen = counts.clone();
+    let mut pool = ScanPool::launch_inner(
+        FILES,
+        token,
+        Limits {
+            bytes: FILES * batch(0, 0).charge().unwrap(),
+            ..limits(workers)
+        },
+        Some(plan),
+        move |file, _, opened, emit| {
+            let [files, opening, most] = &*counts;
+            files.fetch_add(1, Ordering::SeqCst);
+            most.fetch_max(opening.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_micros(500 + 700 * (file % 3)));
+            opening.fetch_sub(1, Ordering::SeqCst);
+            opened(RowGroupStats::default(), 0);
+            if file < full {
+                emit(batch(file, 0))?;
+            }
+            Ok(())
+        },
+        spawn,
+    )
+    .unwrap();
+    let (mut got, mut most_held) = (0, 0);
+    let deadline = Instant::now() + TIMEOUT;
+    while got < wanted {
+        match poll(&mut pool) {
+            Pull::Batch(_) => got += 1,
+            Pull::End => break,
+            Pull::Open(asked) => {
+                let held = Cell::new(asked.min(permits));
+                pool.open_with(
+                    held.get(),
+                    || Instant::now() > deadline,
+                    |want, opening| {
+                        let spare = held.get() - opening;
+                        let added = want.saturating_sub(spare).min(permits - held.get());
+                        held.set(held.get() + added);
+                        want.min(spare) + added
+                    },
+                )
+                .unwrap();
+                most_held = most_held.max(held.get());
+            }
+        }
+    }
+    pool.stop();
+    let [files, _, most] = &*seen;
+    Seen {
+        opened: files.load(Ordering::SeqCst),
+        most_held,
+        most_opening: most.load(Ordering::SeqCst),
+    }
+}
+
+#[test]
+fn files_without_rows_do_not_keep_a_satisfied_caller_waiting() {
+    for (workers, permits) in [(8, 64), (4, 64), (8, 4), (2, 1)] {
+        for _ in 0..5 {
+            let seen = pull_like_a_backend(workers, permits, 3, 3);
+            // Each of the few requests and one added file for each worker.
+            let most = 8 * workers as u64;
+            assert!(seen.opened <= most, "{workers} of {permits}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_backend_holds_a_permit_for_each_open_and_none_beyond_its_workers() {
+    for (workers, permits) in [(4, 64), (8, 64), (4, 2), (8, 3)] {
+        for full in [0, 400] {
+            let seen = pull_like_a_backend(workers, permits, full, usize::MAX);
+            assert_eq!(seen.opened, 400);
+            assert!(seen.most_held <= workers as u32, "{workers}: {seen:?}");
+            assert!(seen.most_opening <= permits.into(), "{permits}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn delivering_a_collected_batch_makes_room_for_another() {
+    let mut pool = opening_in_pairs(&[1, 20, 1], 32);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    grant(&mut pool, 2);
+    assert_ne!(pool.collected_bytes, 0);
+    while !pool.collected.is_empty() {
+        assert!(matches!(poll(&mut pool), Pull::Batch(_)));
+    }
+    assert_eq!(pool.collected_bytes, 0);
+}
+
+#[test]
+fn the_caller_collects_batches_while_a_file_opens() {
+    let mut pool = opening_in_pairs(&[1, 20, 1], 32);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // Returns only if the first file could send all its batches meanwhile.
+    grant(&mut pool, 2);
+    let seen = drain(pool);
+    let of = |file| -> Vec<_> { seen.iter().filter(|b| b.0 == file).map(|b| b.1).collect() };
+    assert_eq!(of(1), (0..20).collect::<Vec<_>>());
+    assert_eq!(of(2), [0]);
+}
+
+#[test]
+fn what_the_caller_collects_while_a_file_opens_is_bounded() {
+    let mut pool = opening_in_pairs(&[1, 1000, 1], 2);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // One of the first file, two collected and two queued.
+    assert_eq!(handed_over_until_blocked(&mut pool), 5);
+}
+
+#[test]
+fn what_the_caller_collects_while_a_file_opens_is_bounded_in_batches() {
+    // The byte limit alone would hold every batch of a file of nearly empty ones.
+    let mut pool = opening_in_pairs(&[1, 1000, 1], 2000);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // One of the first file, 64 times the queue's two batches collected, two queued.
+    assert_eq!(handed_over_until_blocked(&mut pool), 1 + 64 * 2 + 2);
+}
+
+#[test]
+fn several_opens_share_one_bound_for_what_is_collected() {
+    let mut pool = opening_in_pairs(&[1, 4, 0, 1000, 1], 3);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    grant(&mut pool, 2);
+    pool.wait_for_running(0);
+    let kept = pool.collected.len() as u64;
+    assert!(kept >= 2, "the queue alone holds two of the four");
+    // What waits goes out first. Then both workers are idle and one file waits.
+    assert!(matches!(poll(&mut pool), Pull::Batch(b) if (b.file, b.start_abs) == (1, 0)));
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // Beyond those two, three collected and two queued remain the most.
+    assert_eq!(handed_over_until_blocked(&mut pool), 2 + 3 + 2);
+}
+
 #[test]
 fn an_idle_worker_gets_a_file_while_the_caller_waits_for_another() {
     let (release_one, one) = mpsc::channel();
@@ -969,9 +1405,10 @@ fn workers_wait_for_the_files_a_partial_grant_left_out() {
     assert!(matches!(poll(&mut pool), Pull::Open(3)));
     grant(&mut pool, 1);
     pool.wait_for_running(0);
+    assert!(matches!(poll(&mut pool), Pull::Batch(b) if b.file == 1));
     assert!(matches!(poll(&mut pool), Pull::Open(2)));
     grant(&mut pool, 2);
-    assert_eq!(sorted(drain(pool)), [(1, 0), (2, 0), (3, 0)]);
+    assert_eq!(sorted(drain(pool)), [(2, 0), (3, 0)]);
 }
 
 #[test]

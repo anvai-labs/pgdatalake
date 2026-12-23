@@ -366,6 +366,34 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
 
 #ifndef LAKEHOUSE_STOCK_FDW
 /*
+ * How many of the files that want to open may do so now, while others of this
+ * backend still open. The permits it holds beyond those serve first, then free
+ * ones, so it never holds more permits than it opens files at once. None while
+ * another backend waits: that ends this wave, and its permits return. Called
+ * back from Rust: never waits, never raises an error.
+ */
+static uint32
+add_file_opens(uint32 want, uint32 opening)
+{
+	uint32		spare = (uint32) held > opening ? (uint32) held - opening : 0;
+	uint32		allowed = 0;
+	uint32		added = 0;
+
+	Assert(held > 0 && !queued);
+	SpinLockAcquire(&admission->mutex);
+	if (admission->waiting == 0)
+	{
+		allowed = Min(want, spare);
+		if (want > spare && admission->capacity > admission->in_use)
+			added = Min(want - spare, (uint32) (admission->capacity - admission->in_use));
+		admission->in_use += added;
+	}
+	SpinLockRelease(&admission->mutex);
+	held += added;
+	return allowed + added;
+}
+
+/*
  * A negative pull asks the backend to admit file opens. The Rust grant
  * call waits only for the opens, never for a full result queue to drain.
  * No permit stays with the cursor between pulls. The caller owns the
@@ -413,7 +441,9 @@ next_helper_batch(const LakehouseHelperGrant *grant, const LakehouseHelperPass *
 				*pass->permit_ns += INSTR_TIME_GET_NANOSEC(end);
 			CHECK_FOR_INTERRUPTS();
 			lakehouse_check_helper_authority(grant);
-			status = pg_datalake_scan_helpers_open(grant->handle, held, errbuf, errlen);
+			status = pg_datalake_scan_helpers_open(grant->handle, held, add_file_opens, errbuf, errlen);
+			if (cursor)
+				cursor->peak_grant = Max(cursor->peak_grant, held);
 		}
 		PG_FINALLY();
 		{

@@ -76,7 +76,8 @@ rebuilt side withdraws its bounds, the helpers are joined.
 `lakehouse.scan_parallelism = 1` turn helpers off too. To compare a helper
 scan with a serial plan, raise `parallel_setup_cost` instead. The queue holds
 two batches and 8 MiB for each helper the scan could be granted, and one batch
-of any size.
+of any size. While files open, the backend takes finished batches out of it and
+may hold as many bytes once more.
 
 `EXPLAIN ANALYZE` prints `Lakehouse Helpers Requested` and `Lakehouse Helpers
 Started` once the setting is above 0. `Lakehouse Helpers Declined` gives the
@@ -160,7 +161,8 @@ started, summed over the scan's passes:
 * `Batches` is a list. JSON, XML and YAML print its members as strings, as
   PostgreSQL does for every list.
 * The queue holds up to two batches and 8 MiB for each helper the scan can
-  get. One batch of any size passes an empty queue.
+  get. One batch of any size passes an empty queue. What the backend takes
+  out while files open is not in the queue and not in its peaks.
 * The counters never steer a scan. They say nothing about memory outside the
   queue, or about how long a cancel takes to arrive.
 
@@ -277,8 +279,9 @@ the same snapshot and semantics are supported. Report unsupported cells.
   helpers and verify the actual plan and launches. Preserve both serial
   overrides. Select the experimental single-backend threaded plan through
   the host planner without relying on either serial override.
-* Proposed admission charges the main backend even if it only drains
-  results. Count workers across all Gathers and helpers against a single
+* Admission counts decoders. A backend that only drains results is none.
+  *(Superseded 2026-12-23: the proposal charged the main backend even then.)*
+  Count workers across all Gathers and helpers against a single
   query budget and a host-wide limit across concurrent queries. Refuse
   additional helpers when global admission is unavailable. Record CPUs
   available, affinity, quotas, planned and observed concurrent participants.
@@ -396,8 +399,19 @@ other batches: without a budget a batch of any width passes an empty queue,
 because a serial scan would hold it too. A funded scan still refuses a
 batch wider than the queue. Completion and failure take no queue space.
 
+The backend has no other work while it waits for files to open, so it
+collects finished batches meanwhile, oldest first, and returns them before
+anything newer. Otherwise a full queue would stop the workers whose files are
+open. What it holds stays within the queue's byte limit, counted once more
+across all opens, and within 64 times the queue's batch limit. A batch that
+does not fit stays in the queue. Stopping the pool drops what was collected.
+*(Superseded 2026-12-23: the backend only waited while files opened.)*
+
 Without the host budget, charge the capacity of the live index vector
-and the Arrow buffers, including validity buffers and child arrays.
+and the Arrow buffers, including validity buffers and child arrays. Charge
+the converted columns that travel with the batch too, for each buffer they
+own: flags, widened values, spans and rendered text. A buffer that they share
+with the Arrow arrays counts once.
 A slice with no nulls can still retain the original bitmap. Read it
 from the live array. Repeated projections of one array share one charge.
 For flat columns count each
@@ -517,7 +531,11 @@ fixtures request permits.
 [Process workers and helpers](../../../src/backend/access/lakehouse/read_planning.c)
 share the participant calculation. Reserve one CPU for the OS with
 a floor of one participant. Apply a positive `lakehouse.scan_parallelism`
-cap and count the backend itself. Both serial overrides still apply.
+cap to who decodes: the leader and its workers, or the helpers alone. A
+backend that reads through helpers only collects their batches, so the
+default of 4 allows a leader with three workers or four helpers. Both
+serial overrides still apply. *(Superseded 2026-12-23: the cap counted the
+backend itself, so a scan started one helper fewer than the cap.)*
 Positive PostgreSQL worker caps limit process workers. A parallel
 plan, a parallel worker or a backend in parallel mode gets no helpers.
 The caller must identify a parallel plan even if no worker launched.
@@ -560,8 +578,8 @@ only when the pool asks and releases them before returning a batch.
   limit helpers. The same DSM counter, waiter precedence and interruptible
   wait serve synchronous and helper opens. Pass the actual grant to
   `pg_datalake_scan_helpers_open`. It accepts one through N exactly
-  once per request, and a partial grant leaves the other files for the
-  next request. Invalid grants return 2 without authorizing work.
+  once per request. A partial grant leaves the other files for a further
+  request, during this wait or after it. Invalid grants return 2 without authorizing work.
   Repeating a pull before a grant repeats the request.
 * Until a nonempty batch has been delivered, one worker reads one file.
   Empty or filtered files do not enable speculation. After visible output,
@@ -569,9 +587,25 @@ only when the pool asks and releases them before returning a batch.
   waits while files open, so ask only when the queue is empty or at least
   half the workers are idle. Files excluded by the join bounds are never
   requested.
+* A worker can finish its file while a slower one still opens. During that
+  wait the pool asks the backend, through the callback `add_file_opens`,
+  whether idle workers may open further files. The permits of finished opens
+  serve first, then free ones, so a scan never holds more permits than it has
+  helpers. The backend allows none while another backend waits for one, so it
+  never overtakes a waiting backend. It answers at once and raises no error.
+  All permits of the wave return together when its last open ends.
+  *(Superseded 2026-12-23: an idle worker waited until every file of the wave
+  was open.)*
+* Collecting keeps the queue from filling, so the pool also counts the files
+  whose batches wait for the backend. With two of them for each helper it
+  opens no further file, and it asks again when fewer than one for each helper
+  is left. A file whose rows are all filtered never counts, so two more rules
+  hold: a batch that waits goes out before the next request, and while one
+  waits an open wave stops growing once it added a file for each helper. A short `LIMIT`
+  therefore stops after a few files, as soon as its rows were found.
 * Each worker reports completion after opening its private cursor and
-  before publishing batches. The owner waits for all granted opens,
-  polling its interrupt probe outside the queue lock. A full result
+  before publishing batches. The owner waits for all granted opens and
+  collects finished batches meanwhile, polling its interrupt probe. A full result
   queue cannot delay that worker's open acknowledgement. Success returns
   0. A failed or cancelled open stops and joins the pool before returning
   2. Release the permits in the backend's cleanup block on either path.
@@ -1085,8 +1119,11 @@ caller retains the session and decides how to handle the diagnostic.
 
 A worker uses typed column views to validate the values of the rows that
 its row filter and the deletes leave. *(Superseded 2026-12-23: the row
-filter read these views too. It runs on the Arrow batch before them.)* A
-caller later builds its own views to return the batch. Use
+filter read these views too. It runs on the Arrow batch before them.)*
+Without a memory budget the views travel with the batch, and the caller
+returns those. In a funded pool the arrays are copied, so the worker drops
+its views and the caller later builds its own. *(Superseded 2026-12-23: the
+caller built its own views in every pool.)* Use
 [one Rust size calculation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_budget.rs)
 for both. Only the [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
 adds C descriptors. Its reserved caller share remains separate.
@@ -1161,7 +1198,9 @@ private helper grant. Require a positive check before Rust begin, before
 each pull, after acquiring file permits immediately before dispatch, and
 before publishing a batch or EOF. Only the backend calls it, outside Rust.
 It must not open files or change admission state. The Rust interrupt
-probe remains separate and cannot throw.
+probe remains separate and cannot throw. A file added to a wave while others
+open goes under the check made when that wave was dispatched. Its rows still
+need the check before publishing.
 
 In the [pull loop](../../../src/backend/access/lakehouse/reader_admission.c)
 reject a stale pass before touching a replacement grant. On denial, release

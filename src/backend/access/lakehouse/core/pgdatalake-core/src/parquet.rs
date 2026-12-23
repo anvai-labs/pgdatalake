@@ -70,9 +70,13 @@ use anvai_io_plan::parquet::{
 const _: () = assert!(DecodeBatchRows::MIN == PG_DATALAKE_BATCH_ROWS_DEFAULT as usize);
 const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usize);
 
+#[cfg(feature = "host-integration")]
+mod column_views;
 mod membership;
 mod row_filter;
 mod row_positions;
+#[cfg(feature = "host-integration")]
+pub(crate) use column_views::ColumnViews;
 #[cfg(test)]
 use group_ranges::GroupReadPolicy;
 #[cfg(any(test, feature = "host-integration"))]
@@ -2064,6 +2068,12 @@ pub struct BatchColumnView {
     pub rendered: Vec<String>,
     /// byte per row, 1 = NULL
     pub nulls: Vec<u8>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many batches this thread converted for PostgreSQL.
+    pub(crate) static CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One materialized arrow batch: typed column views plus the live-row
@@ -4392,6 +4402,8 @@ impl ParquetRows {
             TimestampSecondArray,
         };
         use arrow::datatypes::DataType as DT;
+        #[cfg(test)]
+        CONVERTED.set(CONVERTED.get() + 1);
         let mut cols = Vec::with_capacity(indices.len());
         let nrows = batch.num_rows();
         for (c, arr_idx) in indices.enumerate() {
@@ -4627,15 +4639,16 @@ impl ParquetRows {
         else {
             return Ok(None);
         };
-        // The temporary views include deleted rows. Fund them before
-        // conversion and release them after the check, before projection.
+        // The views keep a slot for every physical row. Under a budget they are
+        // temporary: fund them before conversion and release them after the
+        // check, before projection. Otherwise they travel with the batch.
         let credit = column_budget::worker(
             self.current.as_ref().expect("current batch"),
             &self.column_indices[..self.projection_len],
         )
         .map_err(|error| self.stop_after_error(error))?;
         let view = self.current_view(live.rows)?;
-        drop(view.cols);
+        let converted = (!crate::memory::front::enabled()).then(|| ColumnViews::new(view.cols));
         drop(credit);
         let data = self
             .current
@@ -4649,6 +4662,7 @@ impl ParquetRows {
             start_abs: view.start_abs,
             live_idx: view.live_idx,
             data,
+            view: converted,
         }))
     }
 

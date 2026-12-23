@@ -91,7 +91,11 @@ lakehouse_read_cost(double rows, BlockNumber pages)
 	return cost;
 }
 
-/* Both process workers and CPU helpers count the leader and leave one CPU free. */
+/*
+ * How many may decode one scan at once, leaving one CPU free: the leader and
+ * its process workers, or CPU helpers alone. A backend that reads through
+ * helpers only collects their batches and is no participant.
+ */
 int
 lakehouse_scan_participant_limit(void)
 {

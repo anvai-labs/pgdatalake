@@ -514,7 +514,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_USERSET, 0,
 							 NULL, assign_parallel_small_ranges, NULL);
 	DefineCustomIntVariable("lakehouse.scan_parallelism",
-							"Maximum lakehouse scan participants including the leader.",
+							"Maximum lakehouse scan decoders: the leader with its workers, or helpers alone.",
 							"Reserve one available CPU. Zero uses all remaining CPUs, one selects serial scans.",
 							&lakehouse_scan_parallelism, 4, 0, 1025,
 							PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);

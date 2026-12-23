@@ -2148,6 +2148,13 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
     }
 }
 
+// SAFETY: only `BatchSpan` keeps this from being Send. Its pointers lead into
+// the values of the arrays this was made from, or into `rendered`, which it
+// owns. Both are heap buffers that stay in place when their owner moves, and
+// nothing writes to them. `FileBatch` and `OutputBatch` carry those arrays
+// beside it, and the caller keeps both until its next pull.
+unsafe impl Send for crate::parquet::ColumnViews {}
+
 /// The text PostgreSQL would read. The arrays behind `col` must be alive.
 #[cfg(test)]
 pub(crate) fn text_at(col: &crate::parquet::BatchColumnView, row: usize) -> &str {

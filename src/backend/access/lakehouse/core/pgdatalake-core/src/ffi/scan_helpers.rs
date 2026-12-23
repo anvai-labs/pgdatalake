@@ -158,20 +158,24 @@ impl Scan {
         self.present(batch).map(Pull::Batch)
     }
 
-    fn present(&mut self, batch: OutputBatch) -> Result<(u64, PgDatalakeRowBatch), String> {
+    fn present(&mut self, mut batch: OutputBatch) -> Result<(u64, PgDatalakeRowBatch), String> {
+        let converted = batch.view.take();
         let output = self.output.insert(batch);
         let arrays = &output.data;
         if let Some(limit) = self.pool.caller_limit() {
             super::column_budget::admit(arrays, limit)?;
             self.columns = Vec::with_capacity(arrays.num_columns());
         }
-        self.view = ParquetRows::batch_columns(
-            arrays,
-            0..arrays.num_columns(),
-            self.pool.projection(),
-            &output.live_idx,
-        )
-        .map_err(|e| e.to_string())?;
+        self.view = match converted {
+            Some(view) => view.into_inner(),
+            None => ParquetRows::batch_columns(
+                arrays,
+                0..arrays.num_columns(),
+                self.pool.projection(),
+                &output.live_idx,
+            )
+            .map_err(|e| e.to_string())?,
+        };
         Ok((
             output.file,
             batch_parts_for_c(
@@ -442,12 +446,18 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_batch_cell_text(
 /// between one and the requested number of file-open permits throughout
 /// this call. Returns 0 after all opens finish or 2 on error.
 ///
+/// `more` may be null. It is called on this thread while helpers are idle, with
+/// how many files want to open and how many still do. It must neither wait nor
+/// raise an error, and returns how many of the waiting files may open now. The
+/// host then holds a permit for each of those and for each that still opens.
+///
 /// # Safety
 /// Error storage is null or writable for `err_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
     id: u64,
     grant: u32,
+    more: Option<extern "C" fn(u32, u32) -> u32>,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> i32 {
@@ -460,7 +470,11 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
             scan.run(|scan| {
                 let probe = scan.probe;
                 scan.pool
-                    .open(grant, || probe.is_some_and(|f| f()))
+                    .open_with(
+                        grant,
+                        || probe.is_some_and(|f| f()),
+                        |want, opening| more.map_or(0, |f| f(want, opening)),
+                    )
                     .map_err(describe)
             })
         })
@@ -704,6 +718,7 @@ fn caller_conversion_names_the_original_escaped_field_after_input_release() {
     let mut scan = registry(|scans| Ok(scans.remove(&id).unwrap())).unwrap();
     scan.pool.stop();
     let batch = |live: Vec<u32>| OutputBatch {
+        view: None,
         file: 0,
         start_abs: 0,
         live_idx: live.into(),
