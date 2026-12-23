@@ -120,6 +120,18 @@ class SampleCapTest(unittest.TestCase):
             with self.subTest(script=script, args=args):
                 self.refuse(f"src/test/lakehouse/fixtures/{script}", *args, message="invalid choice: 4")
 
+    def test_pg_duckdb_refuses_four_samples_and_accepts_three(self):
+        # pg_duckdb_tpcds.py checks the count in the argument's own type: a
+        # refusal comes at parsing, before the lock, the catalog or the server;
+        # three is accepted and the run stops at the next missing piece.
+        script = "scripts/perf/pg_duckdb_tpcds.py"
+        self.refuse(script, "--dsn", "DSN", "--out", "OUTPUT", "--cohort", "sf10", "--catalog", "CATALOG",
+                    "--samples", "4", message="at most three samples per arm")
+        run = self.parse(script, "--dsn", "DSN", "--out", "OUTPUT", "--cohort", "sf10", "--catalog", "CATALOG",
+                         "--samples", "3", "--lock-file", "")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are required", run.stderr)
+
     def test_reader_reuse_fixtures_accept_three(self):
         # Three is accepted: parsing moves on and fails on the next, invalid
         # argument instead.
@@ -176,6 +188,7 @@ class SampleCapTest(unittest.TestCase):
                            ("scripts/perf/tpcds_sweep.py", "--samples-max"),
                            ("scripts/perf/read_window_rollout.py", "--repetitions"),
                            ("scripts/perf/duckdb_tpcds.py", "--samples"),
+                           ("scripts/perf/pg_duckdb_tpcds.py", "--samples"),
                            ("src/test/lakehouse/fixtures/pinned-reader-io-check.py", "--samples"),
                            ("scripts/perf/memory_budget/matrix.py", "--repetitions")):
             at_most_three(argparse_default(path, flag), f"{path} {flag}")

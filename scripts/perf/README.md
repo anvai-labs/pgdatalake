@@ -28,6 +28,7 @@ with the measurements. Full collection adds commit work and WAL to reads.
 | `lakehouse_perf.py` | psycopg2 (plain pgwire) | exploratory timings or a pinned TPC-DS qualification receipt |
 | `tpcds_sweep.py` | psycopg2 | the re-baseline sweep: per query the plan's and the execution's requests, samples, digests and request cost, in one or two arms ([below](#re-baseline-sweep-with-both-ledgers)) |
 | `duckdb_tpcds.py` | DuckDB (its `httpfs` and `iceberg` extensions) | the same queries on the same snapshots in DuckDB, its requests counted |
+| `pg_duckdb_tpcds.py` | pg_duckdb in a PostgreSQL server (psycopg2) | the same queries on the same snapshots run by DuckDB inside PostgreSQL: the sweep's shape with the lakehouse engine swapped for pg_duckdb |
 | fixture generation | pyiceberg inside the fixture docker network | bulk data writing; rides the container network because the `smoke` warehouse's storage profile carries the docker-internal `s3:9000` |
 
 **Why pyiceberg still generates the data:** the managed/FDW write path is
@@ -549,6 +550,44 @@ the first 50 differing rows of each engine for a mismatch.
 S3_ACCESS_KEY_ID=… S3_SECRET_ACCESS_KEY=… python3 scripts/perf/duckdb_tpcds.py \
     --catalog "$CATALOG_PREFIX" --namespace tpcds --tables tables.json \
     --cohort sf10 --out receipts/sf10-duckdb --threads 16 1 \
+    --pg-sweep-records receipts/sf10-smoke10/queries.jsonl --pg-dsn "$DSN"
+```
+
+`pg_duckdb_tpcds.py` runs the same queries in the shape of the sweep, with the
+lakehouse engine swapped for pg_duckdb: a PostgreSQL client and psycopg2, the
+same caps and digests, and rows in the sweep's own columns, so its pass
+compares with a lakehouse pass column for column.
+
+> **Conformance note (verified 2026-12-18, pg_duckdb 1.2.3 / DuckDB v2.0.1 /
+> PostgreSQL 19.0).** Iceberg data cannot be reached through native PostgreSQL
+> SQL on pg_duckdb: `CREATE VIEW … AS SELECT * FROM iceberg_scan(…)` and a plain
+> `SELECT … FROM iceberg_scan(…)` are both rejected by PostgreSQL's parser
+> (`column "snapshot_from_id" does not exist`). The query must be routed into
+> DuckDB through the `duckdb.query()` passthrough (SELECT-only). This runner
+> therefore binds each table as a **DuckDB-side view** (`duckdb.raw_query` of
+> `CREATE OR REPLACE VIEW … iceberg_scan(…)`) and runs every TPC-DS query
+> verbatim through `duckdb.query(%s)`. pgdatalake, by contrast, exposes Iceberg
+> as native PostgreSQL foreign tables: the same SQL runs through PostgreSQL's
+> own planner with no passthrough. See
+> [spec 11](../../specs/lakehouse/11-related-work.md#pgduckdb-iceberg-passthrough).
+> This is a conformance observation, not a performance claim.
+
+Every table is bound at the snapshot the catalog names when the run starts; the
+`files` binding names the snapshot's live data files one by one, never a glob.
+pg_duckdb has no REST catalog: a query makes **zero** catalog requests; the run's
+only catalog reads are its binds, one per table, recorded in the receipt. Its
+object-store requests are counted through the logging reverse proxy in one extra
+execution per query, as `duckdb_tpcds.py` counts them. The dialect rewrites are
+the same; the integer division of q22 is not rewritten, because PostgreSQL
+truncates it and pg_duckdb keeps that. The server needs pg_duckdb with the
+`iceberg` and `httpfs` extensions of its DuckDB loadable, and
+`duckdb.allow_community_extensions` / `autoinstall_known_extensions` on so
+iceberg loads.
+
+```bash
+S3_ACCESS_KEY_ID=… S3_SECRET_ACCESS_KEY=… python3 scripts/perf/pg_duckdb_tpcds.py \
+    --dsn "$PGDUCK_DSN" --catalog "$CATALOG_PREFIX" --namespace tpcds --tables tables.json \
+    --cohort sf10 --out receipts/sf10-pgduckdb --threads 16 3 1 --samples 1 \
     --pg-sweep-records receipts/sf10-smoke10/queries.jsonl --pg-dsn "$DSN"
 ```
 

@@ -44,6 +44,7 @@ jobs:
           python3 -m unittest discover -s scripts/perf -p test_aws_cost.py -v
           python3 -m unittest discover -s scripts/perf -p test_tpcds_sweep.py -v
           python3 -m unittest discover -s scripts/perf -p test_duckdb_tpcds.py -v
+          python3 -m unittest discover -s scripts/perf -p test_pg_duckdb_tpcds.py -v
           python3 -m unittest discover -s scripts/perf -p test_gen_tpcds.py -v
           python3 -m unittest discover -s scripts/perf -p test_tpcds_rebaseline_report.py -v
           python3 -B -m unittest discover -s scripts/perf -p test_catalog_request_budget.py -v
