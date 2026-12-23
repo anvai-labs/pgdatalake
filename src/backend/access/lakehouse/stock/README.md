@@ -2,6 +2,40 @@
 
 This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
+## Quickstart with containers
+
+With Docker and its compose plugin on an amd64 machine, from the repository root:
+
+```sh
+docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait
+docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml exec postgres psql -U postgres
+```
+
+The first command builds [the image](docker/Dockerfile) (the official `postgres:19` image plus this extension; the Rust build takes several minutes) and starts it beside a Lakekeeper REST catalog and a SeaweedFS S3-compatible store. It leaves one empty Iceberg table, `demo.events`, attached as the foreign table `events`:
+
+```sql
+INSERT INTO events SELECT g, now() FROM generate_series(1, 1000) g;
+SELECT count(*), min(at) FROM events;
+```
+
+Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens on `127.0.0.1:55432`; set `QUICKSTART_PGPORT` to use another port. If the port is taken, `up` fails at the `postgres` service: choose a free port and run `up` again with `--force-recreate`. The stack's network is `10.213.83.0/24`; if that range is in use on your network, export `QUICKSTART_SUBNET` with another one, and keep it exported with the same value for every later command on the stack: a command that sees another value replaces the network under the running containers. Every credential in that stack is a demo value: use it for a trial on one machine, never against a real store or catalog. `docker compose -f … down --volumes` removes it.
+
+## Package artifacts
+
+`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry, and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same on pull requests that touch the package or its sources:
+
+| Artifact | Content |
+|---|---|
+| `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode), as built against the PostgreSQL 19 packages of the official image on Debian 13. The module needs that release's C library: it does not load on Debian 12. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL 19 from the PostgreSQL apt repository. |
+| `anvai-lake-fdw-<label>-source.zip` | The committed sources this package builds from. |
+| `SHA256SUMS` | Checksums of both. |
+
+`scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres:19` container that way and creates the extension.
+
+Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically, and neither the image nor the tarball carries their licence notices yet, so these artifacts are for testing a build, not for redistribution. Publishing waits for those notices and for a release rule in [RULES](../../../../../specs/lakehouse/RULES.md).
+
+## Build from source
+
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
 
 ```sh
