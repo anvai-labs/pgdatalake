@@ -438,12 +438,11 @@ existing scope. See [module 02d](modules/02d-embedded-published-reader.md#physic
 **Scans of either face (2026-12-22).** The `scans` array describes foreign
 scans and managed scans, and `face` in each entry is `foreign` or `managed`.
 A managed table read through the custom scan or through core's sequential scan
-has an entry when its scan opened a session on published files. In a
-statement that runs without workers, a serial managed scan opens at its first
-read, so one that was never read (`LIMIT 0`, a cursor closed before its first
-`FETCH`) has no entry, where a foreign scan has one. In a run with workers it
-can be opened before it is read, and a parallel-aware managed scan always is.
-Both then have an entry. The counts of an entry are the leader's, except the join fields described
+has an entry when its scan opened a session on published files. A serial
+managed scan opens at its first read, so one that was never read (`LIMIT 0`, a
+cursor closed before its first `FETCH`) has no entry, where a foreign scan has
+one. A parallel-aware managed scan opens at executor start, so one that was
+never read has an entry. The counts of an entry are the leader's, except the join fields described
 above. The limit of 32 entries and `scans_truncated` cover both faces.
 `coverage.fdw_scans`, `coverage.row_groups_examined`,
 `coverage.row_groups_pruned` and the generated columns still describe foreign

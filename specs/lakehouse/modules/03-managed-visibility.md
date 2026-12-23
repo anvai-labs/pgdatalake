@@ -1068,13 +1068,17 @@ that role as the `admit_managed_read` reader and resolves the
 `purpose=read` mapping as the same identity the FDW face would use; the
 fresh-frame recheck continues to reject mapping rotation, revocation,
 prefix, region and option changes mid-scan. The staged ledger SPI runs
-as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. No managed
-scan begins inside a parallel section (spec 22 follow-up Slice 2): an
-`ExecutorRun` hook runs a statement without parallelism when it holds a
-plain managed scan, or a managed table with state only the leader can see,
-so the capture-binding lookup always reads current policy under a latest
-snapshot — core forbids taking one once the executor is in parallel mode —
-and a bound cut is always admitted outside parallel mode. The parallel-aware
+as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. Every
+managed scan the leader begins reads current capture policy as it begins,
+inside a parallel section too (spec 22 follow-up 8, 2026-12-23): whether a
+table requires a binding is read under a catalog snapshot, which core grants in
+parallel mode. A worker's scan does not look up the active binding: it reads
+the leader's plan, and relies on the leader's check.
+A bound cut is always admitted outside parallel mode, because its proofs need
+snapshots core refuses there. An `ExecutorRun` hook runs a statement without
+parallelism when it holds a plain managed scan, a capture-bound table, or a
+managed table with state only the leader can see. A bound scan that a nested
+statement begins inside a parallel section is refused. The parallel-aware
 CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
 where the identity lookup answers from the statement being started.
 Receipt:

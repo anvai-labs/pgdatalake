@@ -145,16 +145,6 @@ extern void lakehouse_stage_guc_init(void);
 extern int	lakehouse_reuse_scope;
 extern void lakehouse_reader_scope_init(void);
 
-/*
- * Run `open(argument)` with the scope of the statement whose QueryDesc is
- * `query` running, for work that must come before the run hook marks it so
- * (the managed face opens its serial scans before a run enters parallel
- * mode): what the callback opens is then the statement's own.  The QueryDesc
- * is passed as void *, so that this header needs no executor types.
- */
-extern void lakehouse_reader_scope_as_running(void *query, void (*open) (void *),
-											  void *argument);
-
 /* Detect read-only binding options on a foreign server. */
 extern bool lakehouse_IsBoundServerOption(const char *name);
 

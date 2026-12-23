@@ -151,9 +151,10 @@ managed_count_wanted(Query *parse, Oid *relid_out, bool *bound_out)
 	 * (lakehouse.managed_count_cut): the installed cut's two parts are
 	 * disjoint by construction - published base rows from Parquet metadata
 	 * plus overlay ledger row_count - so the sum is exact without dedup (spec
-	 * 03). Planning inside a parallel worker cannot take the latest snapshot,
-	 * so there the rewrite is skipped and the executor's bound gate refuses
-	 * parallel scans with the ordinary 0A000.
+	 * 03). A statement planned in parallel mode keeps its ordinary aggregate:
+	 * the count functions refuse a worker, which lacks this transaction's
+	 * write state, and the cut's admission needs snapshots core refuses
+	 * there.
 	 */
 	if (IsInParallelMode())
 		return false;

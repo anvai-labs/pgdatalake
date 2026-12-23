@@ -67,6 +67,7 @@
 #include "utils/rel.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -124,37 +125,69 @@ capture_table_owner(const char *name)
 }
 
 /*
+ * Does this table require a capture binding?  Presence of its policy row is the
+ * answer, whether or not the binding is active.
+ *
  * All callers hold a lock on the managed relation that conflicts with an
- * operator transition. Read current policy even under REPEATABLE READ.
- * Callers that don't need the active ID can also detect an inactive slot.
+ * operator transition.  The row is read as of NOW, never as of the statement
+ * snapshot: a transition that committed before this backend took the relation
+ * lock must be seen even under REPEATABLE READ.  A catalog snapshot is that
+ * current for a table without a syscache, and unlike a latest snapshot core
+ * grants one in parallel mode.  So the answer is the same wherever it is asked,
+ * a scan that opens inside a parallel section included.
+ */
+static bool
+capture_binding_required(Oid relid)
+{
+	Relation	state;
+	SysScanDesc scan;
+	ScanKeyData key;
+	bool		required;
+
+	/* Checks that the table is the extension's own. */
+	(void) capture_table_owner("managed_capture_state");
+	state = table_open(get_relname_relid("managed_capture_state",
+										 get_namespace_oid("lakehouse", false)),
+					   AccessShareLock);
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(state, RelationGetPrimaryKeyIndex(state, false), true,
+							  NULL, 1, &key);
+	required = HeapTupleIsValid(systable_getnext(scan));
+	systable_endscan(scan);
+	table_close(state, AccessShareLock);
+	return required;
+}
+
+/*
+ * The active binding of a table that requires one; false when it requires none.
+ * An inactive binding is an error.
  */
 static bool
 lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 {
-	Oid			owner = capture_table_owner("managed_capture_state");
+	Oid			owner;
 	Oid			user;
 	int			sec_context;
 	bool		required = false;
 
-
-	GetUserIdAndSecContext(&user, &sec_context);
+	if (!capture_binding_required(relid))
+		return false;
 
 	/*
-	 * The policy is read as of NOW, never as of the statement snapshot: a
-	 * transition that committed before this backend took the relation lock
-	 * must be seen even under REPEATABLE READ.  Core forbids taking a latest
-	 * snapshot once the executor is in parallel mode, so no managed scan may
-	 * BEGIN there — the ExecutorRun hook runs such a statement without
-	 * parallelism (managed_scan.c), and the leader of a parallel-aware
-	 * CustomScan opens its scan at executor start.  A caller that still gets
-	 * here in parallel mode (a write through a volatile function inside a
-	 * parallel SELECT) is refused rather than answered from a stale snapshot.
+	 * A bound table is served under admission, whose proofs are read under
+	 * snapshots fresher than the statement's.  Core refuses those in parallel
+	 * mode.  The ExecutorRun hook (managed_scan.c) keeps a statement that
+	 * reads such a table out of parallel mode; a statement nested in another
+	 * one's parallel section comes here and is refused.
 	 */
 	if (IsInParallelMode())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: capture binding policy cannot be read during a parallel statement"),
-				 errhint("Run the statement with max_parallel_workers_per_gather = 0.")));
+				 errmsg("lakehouse: a capture-bound managed table cannot be opened inside a parallel statement"),
+				 errhint("Run the statement without parallelism: SET max_parallel_workers_per_gather = 0.")));
+
+	owner = capture_table_owner("managed_capture_state");
+	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
@@ -167,40 +200,33 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
 
-		if (binding_id == NULL)
-			sql = "SELECT 1 FROM lakehouse.managed_capture_state"
-				" WHERE relid OPERATOR(pg_catalog.=) $1";
-		else
-			sql = "SELECT b.binding_id,"
-				" b.source_columns OPERATOR(pg_catalog.=) lakehouse.capture_source_columns($1)"
-				" FROM lakehouse.managed_capture_state s"
-				" LEFT JOIN lakehouse.managed_capture_bindings b"
-				" ON b.binding_id OPERATOR(pg_catalog.=) s.active_binding_id"
-				" WHERE s.relid OPERATOR(pg_catalog.=) $1";
+		sql = "SELECT b.binding_id,"
+			" b.source_columns OPERATOR(pg_catalog.=) lakehouse.capture_source_columns($1)"
+			" FROM lakehouse.managed_capture_state s"
+			" LEFT JOIN lakehouse.managed_capture_bindings b"
+			" ON b.binding_id OPERATOR(pg_catalog.=) s.active_binding_id"
+			" WHERE s.relid OPERATOR(pg_catalog.=) $1";
 		ret = SPI_execute_with_args(sql, 1, &argtype, &arg, NULL, true, 1);
 		if (ret != SPI_OK_SELECT)
 			elog(ERROR, "could not read lakehouse capture binding");
 		if (SPI_processed == 1)
 		{
-			required = true;
-			if (binding_id != NULL)
-			{
-				bool		isnull;
-				Datum		id = SPI_getbinval(SPI_tuptable->vals[0],
-											   SPI_tuptable->tupdesc, 1, &isnull);
+			bool		isnull;
+			Datum		id = SPI_getbinval(SPI_tuptable->vals[0],
+										   SPI_tuptable->tupdesc, 1, &isnull);
 
-				if (isnull)
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("managed capture binding is inactive")));
-				memcpy(binding_id, DatumGetUUIDP(id), sizeof(*binding_id));
-				id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
-				if (isnull || !DatumGetBool(id))
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("managed capture source schema changed"),
-							 errhint("Re-enroll the table against a verified Iceberg schema.")));
-			}
+			required = true;
+			if (isnull)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed capture binding is inactive")));
+			memcpy(binding_id, DatumGetUUIDP(id), sizeof(*binding_id));
+			id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
+			if (isnull || !DatumGetBool(id))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed capture source schema changed"),
+						 errhint("Re-enroll the table against a verified Iceberg schema.")));
 		}
 	}
 	PG_FINALLY();
@@ -217,30 +243,30 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
  * Planner-hook predicate: a capture-bound relation must keep its ordinary
  * aggregate — the count rewrite cannot preserve the managed scan's
  * admission, snapshot and cut, and the executor's bound scan now serves
- * exactly that multiplicity. Runs SPI inside the planner the same way
- * scan_begin does.
+ * exactly that multiplicity.  Asked in parallel mode too, by a statement
+ * planned inside another one's parallel section.
  */
 bool
 lakehouse_rel_is_capture_bound(Oid relid)
 {
-	/*
-	 * Planning inside a parallel worker cannot take the latest snapshot
-	 * (snapmgr raises an internal error); decline the count rewrite and let
-	 * the executor's bound gate refuse parallel scans catalog-locally with
-	 * the ordinary 0A000.
-	 */
-	if (IsInParallelMode())
-		return false;
-	return lookup_capture_binding(relid, NULL);
+	return capture_binding_required(relid);
 }
 
+/*
+ * May managed_count() read this table here?  It counts from the ledger and from
+ * this transaction's write state, which a worker does not have.
+ */
 void
 lakehouse_check_capture_read(Oid relid)
 {
-	if (lookup_capture_binding(relid, NULL))
+	if (capture_binding_required(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support table scans")));
+	if (IsParallelWorker())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: a managed table cannot be counted in a parallel worker")));
 }
 
 /* ---------------- identity catalog lookup ---------------- */
@@ -312,11 +338,12 @@ static bool ExtractManagedIdentity(Oid relid, LakehouseOptions *opts,
  * role core checked for the executing statement). A named role is the
  * planner's statistics path: a bound read server, which a scan refuses, or
  * an attach row whose server is gone, sets *declined and returns false
- * there instead of raising while planning.
+ * there instead of raising while planning.  The row is read as of command
+ * `attach_cid` of this transaction.
  */
 static bool
 ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
-						 Oid mapping_role, bool *declined)
+						 Oid mapping_role, bool *declined, CommandId attach_cid)
 {
 	/*
 	 * merge mode: caller's opts (possibly from WITH-options) keeps its
@@ -339,7 +366,7 @@ ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
 	/*
 	 * Scan under a PRIVATE, registered copy of the current snapshot.
 	 * Registering the shared snapshot itself would decrement the executor's
-	 * registration inside a statement.  Refresh the command id so rows this
+	 * registration inside a statement.  Set the command id so rows this
 	 * transaction wrote earlier are visible to the copy.  (No snapshot is
 	 * active only outside a statement; the ON COMMIT path never reaches here,
 	 * because the same-transaction TRUNCATE refuses before resolving identity
@@ -349,17 +376,16 @@ ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
 					   ? GetActiveSnapshot()
 					   : GetTransactionSnapshot());
 
-	/*
-	 * A parallel worker has no writes of its own and may not touch the active
-	 * snapshot's command id (core: "cannot modify commandid in active
-	 * snapshot during a parallel operation"); the ids differ there for a CTAS
-	 * or SELECT INTO, whose statement snapshot predates the target table's
-	 * creation.  The leader's serialized snapshot already carries this
-	 * statement's visibility.
-	 */
-	if (!IsInParallelMode())
-		UpdateActiveSnapshotCommandId();
 	ledger_snap = GetActiveSnapshot();
+
+	/*
+	 * Set directly, not by UpdateActiveSnapshotCommandId, which refuses a
+	 * change in parallel mode to protect the snapshot the workers share. This
+	 * copy is nobody else's.  The leader reads as of its current command, so
+	 * a scan that opens inside a parallel section finds the attachment a
+	 * serial run would; a worker reads as of the leader's open.
+	 */
+	ledger_snap->curcid = attach_cid;
 	owned_snap = true;
 	scan = table_beginscan(mt, ledger_snap, 0, NULL, 0);
 
@@ -2232,6 +2258,7 @@ typedef struct LakehouseTableScanDescData
 	/* Which file is read, its handle and the current batch. */
 	LakehouseBatchSource source;
 	LakehouseReadPolicy policy; /* the settings at scan begin */
+	CommandId	attach_cid;		/* the attach row is read as of this command */
 	uint64		rescan_calls;
 	LakehouseHelperSource helpers;	/* attached for a CustomScan only */
 	LakehouseFileOpen file_open;
@@ -2651,11 +2678,13 @@ lakehouse_scan_release(void *arg)
 		pg_datalake_delta_rows_close(scan->delta_rows[i]);
 }
 
+/* `leader_attach_cid` is for a plan importer, a parallel worker, alone. */
 static TableScanDesc
 lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 							ScanKey key, ParallelTableScanDesc pscan,
 							uint32 flags, const char *pred_json,
-							List *projection_attrs, bool plan_importer, bool cut_candidate)
+							List *projection_attrs, bool plan_importer, bool cut_candidate,
+							CommandId leader_attach_cid)
 {
 	LakehouseTableScanDesc scan;
 	ListCell   *lc;
@@ -2686,6 +2715,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 						"(quals are pushed as predicates in slice 15 parity, M2)")));
 
 	scan = (LakehouseTableScanDesc) palloc0(sizeof(LakehouseTableScanDescData));
+	scan->attach_cid = worker ? leader_attach_cid : GetCurrentCommandId(false);
 	scan->cleanup.func = lakehouse_scan_release;
 	scan->cleanup.arg = scan;
 	MemoryContextRegisterResetCallback(GetMemoryChunkContext(scan), &scan->cleanup);
@@ -2733,18 +2763,6 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		 */
 		if (lookup_capture_binding(RelationGetRelid(rel), &binding))
 		{
-			/*
-			 * The cut's admission reads policy and proofs under snapshots
-			 * fresher than the statement's; a leader in parallel mode cannot
-			 * take them.  The ExecutorRun hook keeps such statements out of
-			 * parallel mode, so this is a guard: refuse with a remedy rather
-			 * than fail deeper down on the snapshot rule.
-			 */
-			if (IsInParallelMode())
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("lakehouse: a capture-bound managed scan cannot start inside a parallel statement"),
-						 errhint("Run the statement without parallelism: SET max_parallel_workers_per_gather = 0.")));
 			if (has_subclass(RelationGetRelid(rel)))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2762,7 +2780,8 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	{
 		bool		with_identity = decode_lakehouse_reloptions(rel, &scan->opts);
 		bool		attach_identity =
-			ExtractManagedIdentity(RelationGetRelid(rel), &scan->opts, false);
+			ExtractManagedIdentityAs(RelationGetRelid(rel), &scan->opts, false,
+									 InvalidOid, NULL, scan->attach_cid);
 
 		if (!with_identity && !attach_identity)
 		{
@@ -2830,7 +2849,7 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 					 ParallelTableScanDesc pscan, uint32 flags)
 {
 	return lakehouse_scan_begin_common(rel, snapshot, nkeys, key, pscan, flags,
-									   NULL, NIL, false, false);
+									   NULL, NIL, false, false, InvalidCommandId);
 }
 
 /*
@@ -2845,19 +2864,22 @@ lakehouse_begin_managed_custom_scan(Relation rel, Snapshot snapshot,
 {
 	return lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs, false, cut_candidate);
+									   projection_attrs, false, cut_candidate,
+									   InvalidCommandId);
 }
 
 /*
  * Build a managed scan in a PARALLEL WORKER for the CustomScan provider
  * (spec 22 follow-up Slice 2).  No catalog request and no SPI: the caller
- * hands the leader's exported plan, which becomes this worker's session.
+ * hands the leader's exported plan, which becomes this worker's session, and
+ * the command the leader's open read the attach row at.
  */
 TableScanDesc
 lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 									const char *pred_json,
 									List *projection_attrs,
 									const char *plan_json,
+									CommandId attach_cid,
 									pg_atomic_uint32 *claim_next)
 {
 	LakehouseTableScanDesc scan;
@@ -2871,7 +2893,7 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 				 errmsg("lakehouse: the leader's scan plan can only be imported by a parallel worker")));
 	base = lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs, true, false);
+									   projection_attrs, true, false, attach_cid);
 	if (plan_json == NULL || plan_json[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2882,8 +2904,11 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * The plan carries no credentials — it lives in shared memory — so
 	 * this process supplies its own.  scan_begin_common resolved them for a
 	 * worker exactly as for the leader: the attach row's server, the checked
-	 * role's USER MAPPING.  (The capture-binding lookup is the one step a
-	 * worker skips; it is SPI, and a capture-bound read is never parallel.)
+	 * role's USER MAPPING.  The row is the one the leader's open read, even
+	 * if this transaction changed it before the workers started: the plan
+	 * names the storage of that server, and only its credentials belong
+	 * there.  (The capture-binding lookup is the one step a worker skips: a
+	 * capture-bound read is never parallel.)
 	 *
 	 * That skip is also why a worker never consults the v3 tombstone ledger
 	 * (load_managed_v3_tombstone runs from install_managed_cut, leader only)
@@ -2897,10 +2922,10 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * (lakehouse_managed_plan_needs_serial,
 	 * lakehouse_table_needs_serial_read); the DSM guard
 	 * lakehouse_scan_parallel_capable refuses a capture-bound scan; and
-	 * lakehouse_scan_begin_common refuses a bound scan that starts inside a
-	 * parallel statement, or any plain managed scan begun by a worker.  A
-	 * worker cannot refuse this itself: it has no catalog or ledger access,
-	 * and the exported plan carries no marker.
+	 * lookup_capture_binding refuses a bound scan that starts inside a
+	 * parallel statement, and lakehouse_scan_begin_common any plain managed
+	 * scan begun by a worker.  A worker does not check this itself, and the
+	 * exported plan carries no marker.
 	 */
 	session = lakehouse_import_session(plan_json, &scan->opts, errbuf, sizeof(errbuf));
 	if (session == NULL)
@@ -3044,6 +3069,13 @@ ScanSession *
 lakehouse_scan_session(TableScanDesc bscan)
 {
 	return bscan == NULL ? NULL : ((LakehouseTableScanDesc) bscan)->session;
+}
+
+/* The command at which this scan read its attach row, for its workers. */
+CommandId
+lakehouse_scan_attach_cid(TableScanDesc bscan)
+{
+	return ((LakehouseTableScanDesc) bscan)->attach_cid;
 }
 
 /*
@@ -7447,7 +7479,8 @@ lakehouse_inventory_managed_options(Relation rel, LakehouseOptions *opts)
 static bool
 ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
 {
-	return ExtractManagedIdentityAs(relid, opts, inventory, InvalidOid, NULL);
+	return ExtractManagedIdentityAs(relid, opts, inventory, InvalidOid, NULL,
+									GetCurrentCommandId(false));
 }
 
 /*
@@ -7462,7 +7495,7 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
  * may read: a staged table (its unpublished delta is not in the snapshot),
  * one without an identity, and one attached through a bound read server
  * (which its scan refuses). Such a table keeps its recorded statistics. The
- * caller declines a capture-bound table first: that test runs SPI.
+ * caller declines a capture-bound table first.
  */
 bool
 lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
@@ -7471,7 +7504,7 @@ lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
 	bool		staged;
 	bool		declined = false;
 
-	/* The caller has declined a capture-bound table (it runs SPI). */
+	/* The caller has declined a capture-bound table. */
 	rel = table_open(relid, AccessShareLock);
 	staged = lakehouse_rel_is_staged_write_mode(rel);
 	memset(opts, 0, sizeof(*opts));
@@ -7485,7 +7518,8 @@ lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
 	 * WITH-options merge with the attach row; a table that names no Iceberg
 	 * table after both (an unattached one) has no snapshot to read.
 	 */
-	if (!ExtractManagedIdentityAs(relid, opts, false, GetUserId(), &declined) &&
+	if (!ExtractManagedIdentityAs(relid, opts, false, GetUserId(), &declined,
+								  GetCurrentCommandId(false)) &&
 		declined)
 		return false;
 	return opts->table != NULL && opts->endpoint != NULL;

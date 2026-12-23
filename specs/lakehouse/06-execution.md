@@ -308,23 +308,19 @@ non-base read shape at execution time (staged mode, a bound cut), runs
 without parallelism for that execution; inside a parallel-aware parent the
 leader is merely one participant, so no "workers idle, leader serial"
 fallback exists. A serial managed `CustomScan` outside every `Gather` is not
-a reason to run without workers: no scan may begin inside a parallel
-section, so the hook opens those of the main plan just before a run that will
-enter one, and the leader alone reads them while the workers read the
-parallel part. The walks that decide and that open reach every managed read
-of the plan, the init plans and sub plans under a managed node included. A
-managed read in an init plan or a sub plan keeps the statement out of
-parallel mode: such a plan may be evaluated inside the parallel section or
-never evaluated. A non-parallel-aware scan in one opens on demand or not at
-all; a parallel-aware managed `CustomScan` still opens at executor start.
-In a parallel run the hook opens serial managed `CustomScan` nodes of the
-main plan whether or not execution reaches them. It does so with the
-statement's scope running, so an enabled scope can reuse a matching,
-usable observation from planning or an earlier read (spec 23 §4). It
-can reload if reuse is disabled or no usable observation is available. A run
-core executes locally keeps the demand open for non-parallel-aware scans.
-A no-movement run, such as `EXPLAIN ANALYZE` of `CREATE TABLE AS … WITH NO
-DATA`, does not open a serial scan through this hook. See the
+a reason to run without workers, in the main plan or in an init plan. It opens
+at its first fetch, inside the parallel section, and the leader alone reads it
+while the workers read the parallel part. One that execution never reaches is
+never opened. An init plan whose value the parallel part uses is evaluated
+before the workers start, needed or not, as core does for any table. The open
+reads the capture policy itself, under a catalog snapshot, which core grants in
+parallel mode. Inside a parallel section a capture-bound table is refused with
+`0A000`. So is any managed scan a worker begins without the leader's plan, for
+example in a function labelled `PARALLEL SAFE`. A statement nested in another
+one's parallel section follows the same rules. The walk that decides reaches every managed read
+of the plan, those under a managed node included. A managed read in a sub plan
+keeps the statement out of parallel mode: a worker may evaluate the sub plan. A
+parallel-aware managed `CustomScan` opens at executor start. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13
@@ -390,6 +386,16 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
 
 ## Superseded
+
+On 2026-12-23 the rule that a managed read in an init plan keeps its statement
+out of parallel mode was superseded, and with it the rule that the
+`ExecutorRun` hook opens the serial managed scans of the main plan before a
+parallel run. Both rested on a third, that no managed scan may begin inside a
+parallel section, because the capture policy was read under a latest snapshot.
+A catalog snapshot is as current and core grants it there, so the scan now opens
+when it is read. The old rules cost the workers of every statement with such an
+init plan, could open a table the statement never read, and refused every
+managed read nested in another statement's parallel section.
 
 On 2026-12-13 the lakehouse participant budget superseded direct use
 of PostgreSQL's built-in per-Gather default. The old small-dimension

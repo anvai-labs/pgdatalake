@@ -72,7 +72,7 @@ values can make the estimate inaccurate.
 | `helper_source.c` | A provider behind the batch source: reads a serial scan's files on CPU helper threads when `lakehouse.scan_helpers` asks, hands them join bounds that arrive late, names the reason when it declines, and counts what the helpers did for `EXPLAIN` |
 | `batch_fill.c` | FFI batch → TupleTableSlot conversion (physical ordinals, delete filtering) |
 | `tableam.c` | **The managed TableAM** (~4.6k lines): scan lifecycle, bound-table gate, executor admission, the demand-time managed-cut install, staged/delta row serving, rescan, DML staging, evidence function; its scan loop takes batches from `batch_source.c` and adds visibility, tombstones and TIDs |
-| `managed_scan.c` | The managed face's `CustomScan` (`LakehouseManagedScan`): the planner hook and its parallel twin, the `ExecutorRun` hook that opens serial scans before a parallel run, and the managed plug for the runtime join filter |
+| `managed_scan.c` | The managed face's `CustomScan` (`LakehouseManagedScan`): the planner hook and its parallel twin, the `ExecutorRun` hook that decides whether a statement may use workers, and the managed plug for the runtime join filter |
 | `managed_credentials.c` | Loads credential material from a role's user mapping on the `lakehouse_publication_credentials` wrapper; purposes are exact-matched (`send` / `lookup` / `read`) — one purpose never serves another |
 | `managed_send.c` | Publication admission on the send side: claim intent, single-attempt submission helpers |
 | `managed_lookup.c` | Publication lookup/reconciliation after a lost catalog reply |

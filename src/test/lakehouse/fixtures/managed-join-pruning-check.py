@@ -31,8 +31,8 @@ Pins (the numbers are those of the comments in exercise()):
       the file's order is.
   3.  A two-level star join: two ranges AND on one probe.  JOIN_SEMI prunes;
       JOIN_LEFT and JOIN_ANTI keep the ordinary scan.
-  4.  An InitPlan parameter on the build, in a serial plan.  The same query
-      in a parallel-aware plan that launches no worker is not pruned.  Empty
+  4.  An InitPlan parameter on the build, in a serial plan and in a
+      parallel one, whose workers launch.  Empty
       and all-NULL builds match nothing.
   5.  A rescan: a serial one retires pruning; a Gather rescan re-arms it and
       each pass skips its own files.
@@ -428,15 +428,13 @@ def exercise(db, directory):
         assert sql(db, serial + off + q_init) == sql(db, serial + q_init) == "3|781201"
         init_plan = json.loads(sql(db, serial + ex + q_init))[0]["Plan"]
         assert pruned(init_plan) == ["managed:fact"], init_plan
-        # A parallel-aware plan that runs without its workers is not pruned:
-        # here the init plan holds a managed read, which keeps the whole
-        # statement out of parallel mode, and without shared memory one
-        # process's build is no complete build.
+        # The init plan's managed read leaves the statement its workers, and
+        # the parallel probe is pruned.
         assert sql(db, parallel + q_init) == "3|781201"
-        no_workers = json.loads(sql(db, parallel + ex + q_init))[0]["Plan"]
-        assert all(n.get("Workers Launched", 0) == 0 for n in pruning.iter_plans(no_workers)
-                   if n["Node Type"] == "Gather"), no_workers
-        assert pruned(no_workers) == [], no_workers
+        with_workers = json.loads(sql(db, parallel + ex + q_init))[0]["Plan"]
+        assert all(n["Workers Launched"] > 0 for n in pruning.iter_plans(with_workers)
+                   if n["Node Type"] == "Gather"), with_workers
+        assert pruned(with_workers) == ["managed:fact"], with_workers
 
         # Empty and all-NULL builds match nothing.
         for pred in ("d.d_month = -1", "d.d_month = 3"):

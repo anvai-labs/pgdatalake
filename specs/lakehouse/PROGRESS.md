@@ -508,13 +508,14 @@ cover detached packaging and explicit-root integration.
 
 2026-12-20 UTC · [A serial managed scan beside a parallel one](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 A statement whose plan holds a serial managed `CustomScan` beside a parallel
-one no longer runs without workers. Before a run enters parallel mode the
-executor hook opens those scans in the statement's own scope, where they
-can reuse matching load-table answers. On the SF10 rig, an earlier build
+one no longer runs without workers. The build measured here opened those scans
+before a run entered parallel mode; since
+[follow-up 8](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04) they open
+at their first fetch. On the SF10 rig, an earlier build
 brought managed q30 from 3.45× to 1.15× the foreign time (0 → 3 workers).
 That measured q30 shape has no managed init plan. The q68 result from the
-same build (2.60× → 1.14×) is historical only: the code now keeps its
-recorded managed init-plan shape serial. Neither timing was remeasured
+same build (2.60× → 1.14×) is historical only: later code kept its recorded
+managed init-plan shape serial until follow-up 8. Neither timing was remeasured
 with that restriction.
 [Receipt](modules/fixtures/serial-managed-scan-beside-parallel.md).
 
