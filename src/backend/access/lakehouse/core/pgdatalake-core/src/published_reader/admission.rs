@@ -131,7 +131,7 @@ mod tests {
         std::fs::write(dir.path().join("metadata.json"), &metadata).unwrap();
         std::fs::write(
             dir.path().join("list.avro"),
-            crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap(),
+            crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap(),
         )
         .unwrap();
         let root =

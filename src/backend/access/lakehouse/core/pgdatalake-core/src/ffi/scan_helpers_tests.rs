@@ -416,7 +416,7 @@ fn budgeted_begin_refuses_before_projection_and_request_setup() {
         }
         // With no cached address every owner claim needs a lookup.
         crate::reuse::ranges::instance::set_owner(None);
-        set_test_memory_refresh(refresh);
+        crate::reuse::ranges::instance::set_published_address(Some(refresh));
         assert_eq!(front::acquire(1), front::Credit::Refused);
         assert_eq!(LOOKUPS.replace(0), 1);
     }
@@ -458,7 +458,7 @@ fn budgeted_begin_refuses_before_projection_and_request_setup() {
     #[cfg(target_os = "linux")]
     {
         assert_eq!(LOOKUPS.get(), 0);
-        PUBLISHED_MEMORY_ADDRESS.set(None);
+        crate::reuse::ranges::instance::set_published_address(None);
     }
 
     front::set_enabled(false);

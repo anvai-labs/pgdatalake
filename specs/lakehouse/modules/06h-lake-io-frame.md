@@ -540,11 +540,14 @@ Three gates change:
 A module may use the ones before it. Nothing points back.
 
 ```text
-contracts, plan -> memory -> storage -> cache -> read root -> catalog
-  -> reuse -> parquet -> scan -> read binding -> published reader
+contracts, plan -> manifest -> memory -> storage -> cache -> read root
+  -> catalog -> reuse -> parquet -> scan -> read binding -> published reader
   -> host: ffi, session, scan helpers, statistics head, managed tables,
      publication, writers
 ```
+
+`manifest` decodes and encodes manifests and manifest lists. It names only
+the contracts crate, so it comes first.
 
 The read root is the checked way to open one object: its path rules,
 limits and errors, for a bound table and for a plain location. It knows no
@@ -773,6 +776,29 @@ The Reader's tests also name `scan_helpers`, `session`, `managed_delete`,
 
 With them 11 Reader modules form one loop, or 6 without
 `host-integration`. The published reader and the read binding form another.
+
+**Preparation, 2026-12-23.** The owner lifted the freeze for a trial of the
+split and for one preparing change, for review and not as a restart of the
+track. The trial compiled the Reader as its own crate: loops inside one
+crate do not stop it, only links to host modules do. The change has three
+parts:
+
+* The host passes the marker store when it attaches a memory table, and the
+  published address has its slot in `reuse`, as [Internal ports](#internal-ports)
+  asks.
+* Commits, publication lookups and staged Parquet generations are the traits
+  `CommitCatalog`, `LookupPublication` and `StageGeneration`, because a crate
+  cannot add methods to another crate's types. Rust callers import the trait.
+* The Avro manifest encoder is `manifest::encode`. The old paths in
+  `snapshot_write` stay.
+
+The scan that produced the table above, run again on this change, finds two
+of its links gone, both to `ffi` and one place each. Both existed only with
+`host-integration`: the store call carries that gate, and `reuse::instance`
+is compiled only with the feature. So 10 remain, in 33 places, and without
+the feature the scan finds the same links as before, 8 in 19 places. No
+Reader module names `ffi` outside its tests. The link from `parquet` to `scan_helpers` remains, and
+everything else stays frozen.
 
 **To respect when resuming.**
 

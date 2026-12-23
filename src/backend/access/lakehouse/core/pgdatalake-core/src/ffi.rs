@@ -22,6 +22,8 @@ mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
 pub use rewrite::*;
+#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
+mod instance_tests;
 #[cfg(test)]
 mod managed_read_tests;
 #[cfg(all(test, feature = "host-integration"))]
@@ -3514,7 +3516,7 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
                     &name,
                     memory_kb as u64 * 1024,
                     &config,
-                    Some(table),
+                    Some((table, store_memory_marker)),
                     epoch,
                     limits,
                 )
@@ -3596,10 +3598,25 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
     }
 }
 
+// Markers this thread's store published. Tests use the count to prove that
+// an owner attached through this store and not through a plain write.
+#[cfg(test)]
+thread_local! {
+    static MARKER_STORES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many markers this thread's store published.
+#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
+pub(crate) fn markers_stored() -> u64 {
+    MARKER_STORES.with(std::cell::Cell::get)
+}
+
 /// Publish an aligned DSM marker. The host is the only process that has
 /// a mutable view of the segment when this runs.
-pub(crate) fn store_memory_marker(word: &mut [u8; 8], value: u64) {
+fn store_memory_marker(word: &mut [u8; 8], value: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(test)]
+    MARKER_STORES.with(|stored| stored.set(stored.get() + 1));
     // SAFETY: every bit pattern in the initialized bytes is a valid u64.
     let (_, aligned, _) = unsafe { word.align_to_mut::<u64>() };
     let [word] = aligned else {
@@ -3616,35 +3633,6 @@ pub(crate) fn store_memory_marker(word: &mut [u8; 8], value: u64) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_memory_table_bytes(slots: u32) -> usize {
     crate::memory::host::table_bytes(slots as usize).unwrap_or(0)
-}
-
-/// Host callback that copies the current owner address, without waiting or
-/// raising a PostgreSQL error. Zero means that no owner is published.
-#[cfg(target_os = "linux")]
-type PublishedMemoryAddress = extern "C" fn(*mut u8, usize) -> usize;
-
-#[cfg(target_os = "linux")]
-thread_local! {
-    static PUBLISHED_MEMORY_ADDRESS: std::cell::Cell<Option<PublishedMemoryAddress>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
-pub(crate) fn set_test_memory_refresh(refresh: PublishedMemoryAddress) {
-    PUBLISHED_MEMORY_ADDRESS.set(Some(refresh));
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn published_memory_address() -> Option<String> {
-    let read = PUBLISHED_MEMORY_ADDRESS.get()?;
-    let mut path = [0; 128];
-    let len = read(path.as_mut_ptr(), path.len());
-    if len == 0 {
-        return None;
-    }
-    std::str::from_utf8(path.get(..len)?)
-        .ok()
-        .map(str::to_owned)
 }
 
 /// Record the owner address and how to refresh it if that socket disappears.
@@ -3665,7 +3653,7 @@ pub unsafe extern "C" fn pg_datalake_instance_owner(
         std::panic::catch_unwind(|| {
             #[cfg(feature = "host-integration")]
             crate::memory::front::set_enabled(enabled);
-            PUBLISHED_MEMORY_ADDRESS.set(refresh);
+            crate::reuse::ranges::instance::set_published_address(refresh);
             let _ = enabled;
             crate::reuse::ranges::instance::set_owner(path.as_deref());
             if enabled && path.is_some() {

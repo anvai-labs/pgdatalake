@@ -1,4 +1,5 @@
-use super::{publication::Generation, DirectLimits};
+use super::publication::{Generation, StageGeneration as _};
+use super::DirectLimits;
 use crate::storage::{Location, ReadCancellation, StorageError, StorageIo};
 use anvai_io_writer::WritePolicy;
 use arrow::{array::Int64Array, record_batch::RecordBatch};

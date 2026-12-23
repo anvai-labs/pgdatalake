@@ -142,7 +142,7 @@ fn recorded_fixture(
     crate::catalog::run_input::RunRequest,
     crate::catalog::run_input::RunRecord,
 ) {
-    use crate::catalog::publication::{hex_digest, sha256};
+    use crate::catalog::digest::{hex_digest, sha256};
     use crate::catalog::run_input::{RunRecord, RunRequest};
     let objects = filter_objects(metrics);
     let digest = hex_digest(sha256(&objects["list.avro"]));

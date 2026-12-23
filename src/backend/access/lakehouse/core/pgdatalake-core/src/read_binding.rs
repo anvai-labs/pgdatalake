@@ -1305,7 +1305,7 @@ mod tests {
             manifest
                 .respond(
                     Response::from_data(
-                        crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap(),
+                        crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap(),
                     )
                     .with_header(etag)
                     .with_header(modified),

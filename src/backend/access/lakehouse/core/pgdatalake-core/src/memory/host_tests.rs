@@ -1,7 +1,9 @@
 use super::super::admission::{
     AdmissionError, BackendGeneration, Class, Holder, Limits, ReservationId,
 };
-use super::{record_offset, table_bytes, Fenced, Host, HostError, Interrupt, Liveness};
+use super::{
+    record_offset, table_bytes, Fenced, Host, HostError, Interrupt, Liveness, MarkerStore,
+};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 const SLOTS: usize = 8;
@@ -30,14 +32,72 @@ fn table() -> Vec<u8> {
 /// Every booked generation is alive as far as these tests observe: credit
 /// is reclaimed only through a release, never through a probe.
 fn attach(bytes: &mut [u8], epoch: u64) -> Host<'_> {
+    attach_storing(bytes, epoch, plain)
+}
+
+/// No test here crashes inside a store, so tearing cannot occur.
+fn plain(word: &mut [u8; 8], value: u64) {
+    *word = value.to_le_bytes();
+}
+
+fn attach_storing(bytes: &mut [u8], epoch: u64, store: MarkerStore) -> Host<'_> {
     Host::attach_with(
         bytes,
         epoch,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        store,
         |_| Liveness::Alive,
     )
     .expect("a consistent table attaches")
+}
+
+#[test]
+fn only_the_hosts_store_publishes_a_transition() {
+    // A store that publishes nothing: whatever still reaches the next owner
+    // was written past it.
+    fn lost(_: &mut [u8; 8], _: u64) {}
+    let holder = Holder::Backend(backend(42, 100));
+    let mut bytes = table();
+    let kept = attach(&mut bytes, 7)
+        .reserve(holder, Class::Retention, sized(MIB), 1)
+        .unwrap();
+    // A clean attach folds that grant, so no published image is pending.
+    drop(attach(&mut bytes, 7));
+    {
+        let mut owner = attach_storing(&mut bytes, 7, lost);
+        owner
+            .reserve(holder, Class::Retention, sized(8 * MIB), 2)
+            .unwrap();
+        assert!(owner.release(holder, kept).unwrap());
+    }
+    let owner = attach(&mut bytes, 7);
+    assert_eq!(owner.records(), 1, "a grant was committed past the store");
+    assert_eq!(
+        owner.reservation(kept),
+        Some((holder, Class::Retention, MIB)),
+        "a release was committed past the store"
+    );
+}
+
+#[test]
+fn the_hosts_store_publishes_a_new_epoch() {
+    fn lost(_: &mut [u8; 8], _: u64) {}
+    let mut bytes = table();
+    drop(attach(&mut bytes, 7));
+    drop(attach_storing(&mut bytes, 8, lost));
+    // Epoch 7 is stale once 8 is published, and only then.
+    drop(attach(&mut bytes, 7));
+    drop(attach(&mut bytes, 8));
+    let refused = Host::attach_with(
+        &mut bytes,
+        7,
+        limits(100 * MIB, 25 * MIB),
+        NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
+        |_| Liveness::Alive,
+    );
+    assert!(matches!(refused, Err(Fenced::StaleEpoch)));
 }
 
 #[test]
@@ -276,6 +336,7 @@ fn an_unreadable_table_fences_new_admission() {
         8,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |_| Liveness::Alive,
     )
     .err();
@@ -310,6 +371,7 @@ fn an_unreadable_table_fences_new_admission() {
         8,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |_| Liveness::Alive,
     )
     .err();
@@ -356,7 +418,8 @@ fn a_restore_continues_the_identifier_sequence_and_the_epoch() {
         &mut bytes,
         7,
         limits(100 * MIB, 25 * MIB),
-        NonZeroUsize::new(SLOTS).unwrap()
+        NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
     )
     .is_err());
 }
@@ -427,6 +490,7 @@ fn a_dead_owner_generation_has_its_credit_settled() {
         8,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |generation| {
             if generation.pid.get() == 777 {
                 Liveness::Gone
@@ -477,6 +541,7 @@ fn an_unknown_generation_never_reclaims_credit() {
         8,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |generation| match generation.pid.get() {
             777 | 42 => Liveness::Unknown,
             43 => Liveness::Gone,
@@ -503,6 +568,7 @@ fn a_live_previous_owner_fences_the_table() {
         8,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |_| Liveness::Alive,
     )
     .err();
@@ -607,6 +673,7 @@ fn idle_holders_keep_their_credit_without_stopping_a_successor() {
         8,
         limits(50, 10),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |generation| {
             if generation.pid.get() == 42 {
                 Liveness::Alive
@@ -641,6 +708,7 @@ fn attach_publishes_the_resolved_limits() {
         8,
         limits(20, 5),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |_| Liveness::Gone,
     )
     .unwrap();
@@ -662,6 +730,7 @@ fn the_document_is_bounded_and_groups_by_full_generation() {
         1,
         limits(1 << 30, 1 << 28),
         NonZeroUsize::new(300).unwrap(),
+        plain,
         |_| Liveness::Alive,
     )
     .unwrap();
@@ -777,9 +846,14 @@ fn grants_and_releases_stay_fast_at_near_full_occupancy() {
     let limits = limits(1 << 30, 1 << 28);
     let bigger: &'static mut [u8] =
         Box::leak(vec![0; table_bytes(slots).unwrap()].into_boxed_slice());
-    let mut host = Host::attach_with(bigger, 1, limits, NonZeroUsize::new(slots).unwrap(), |_| {
-        Liveness::Alive
-    })
+    let mut host = Host::attach_with(
+        bigger,
+        1,
+        limits,
+        NonZeroUsize::new(slots).unwrap(),
+        plain,
+        |_| Liveness::Alive,
+    )
     .unwrap();
     let holder = Holder::Backend(backend(42, 100));
     let empty = rate(&mut host, holder, 20_000);
@@ -841,6 +915,7 @@ fn a_later_owner_exit_does_not_reap_an_unconfirmed_earlier_owner() {
             8,
             limits(100 * MIB, 25 * MIB),
             NonZeroUsize::new(SLOTS).unwrap(),
+            plain,
             |_| Liveness::Unknown,
         )
         .unwrap();
@@ -860,6 +935,7 @@ fn a_later_owner_exit_does_not_reap_an_unconfirmed_earlier_owner() {
         9,
         limits(100 * MIB, 25 * MIB),
         NonZeroUsize::new(SLOTS).unwrap(),
+        plain,
         |generation| match generation.pid.get() {
             778 => Liveness::Gone,
             pid if pid == current_pid => Liveness::Alive,

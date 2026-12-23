@@ -12,7 +12,7 @@ use uuid::Uuid;
 mod stage;
 mod wire;
 #[cfg(feature = "host-integration")]
-pub use stage::Prepared;
+pub use stage::{Prepared, StageGeneration};
 
 const MAX_MANIFEST: usize = 4 << 20;
 

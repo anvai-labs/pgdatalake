@@ -292,10 +292,96 @@ impl TableUpdate {
     }
 }
 
-impl RestCatalog {
+/// Commits through a REST catalog. A trait and not methods of
+/// [`RestCatalog`], because the client also serves embedded readers, which
+/// must stay free of commits (06h). Callers bring it into scope:
+///
+/// ```no_run
+/// use pgdatalake_core::catalog::commit::{CommitCatalog as _, TableRequirement, TableUpdate};
+/// use pgdatalake_core::catalog::rest::RestCatalog;
+///
+/// fn sends(
+///     catalog: &RestCatalog,
+///     requirements: &[TableRequirement],
+///     updates: &[TableUpdate],
+/// ) {
+///     let _ = catalog.commit_table(&["analytics"], "events", requirements, updates);
+/// }
+/// ```
+///
+/// Without the trait there is no such method:
+///
+/// ```compile_fail
+/// use pgdatalake_core::catalog::commit::{TableRequirement, TableUpdate};
+/// use pgdatalake_core::catalog::rest::RestCatalog;
+///
+/// fn sends(
+///     catalog: &RestCatalog,
+///     requirements: &[TableRequirement],
+///     updates: &[TableUpdate],
+/// ) {
+///     let _ = catalog.commit_table(&["analytics"], "events", requirements, updates);
+/// }
+/// ```
+pub trait CommitCatalog {
     /// Package the writer's immutable append snapshot for a bound v2 table
     /// on main. Preparation performs no network calls or catalog mutations.
-    pub fn prepare_staged_append(
+    fn prepare_staged_append(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        base: &TableMetadata,
+        snapshot: Snapshot,
+        identity: PublicationIdentity,
+        manifest_list_digest: [u8; 32],
+    ) -> Result<PreparedPublication, RestError>;
+
+    /// Rebuild the proposal that committed `carrier`, a bound append already
+    /// on `main` (04b, "A lost tail on a bound table"). The request has the
+    /// shape `prepare_staged_append` gives a proposal, with `carrier` as its
+    /// snapshot and the carrier's parent as the expected head. It is recorded
+    /// like any proposal and never submitted: a lookup confirms it against
+    /// the catalog and the carrier's manifest list.
+    fn rebuild_staged_append(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        base: &TableMetadata,
+        carrier: &Snapshot,
+        identity: PublicationIdentity,
+    ) -> Result<PreparedPublication, RestError>;
+
+    /// Send one commit proposal. Only a 409 carrying a catalog requirement
+    /// failure permits replanning. Ambiguous outcomes require reconciliation.
+    fn commit_table(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        requirements: &[TableRequirement],
+        updates: &[TableUpdate],
+    ) -> Result<CommitTableResponse, RestError>;
+
+    /// Commit with bounded re-plan retry (doc 07 §2 step 3). On each
+    /// conflict the table is RELOADED and `plan` is called again with the
+    /// fresh base — "409 -> re-plan delta" is a fresh commit, not a blind
+    /// replay of stale requirements. `max_retries` bounds total attempts
+    /// AFTER the first (SQL: `lakehouse.commit_retries`, default 3, for
+    /// append commits; the caller passes 0 for overwrites, which never retry);
+    /// `backoff` sleeps between attempts (tests pass ZERO).
+    fn commit_with_retry<F>(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        plan: F,
+        max_retries: u32,
+        backoff: Duration,
+    ) -> Result<CommitTableResponse, RestError>
+    where
+        F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>;
+}
+
+impl CommitCatalog for RestCatalog {
+    fn prepare_staged_append(
         &self,
         namespace: &[&str],
         table: &str,
@@ -373,13 +459,7 @@ impl RestCatalog {
         })
     }
 
-    /// Rebuild the proposal that committed `carrier`, a bound append already
-    /// on `main` (04b, "A lost tail on a bound table"). The request has the
-    /// shape `prepare_staged_append` gives a proposal, with `carrier` as its
-    /// snapshot and the carrier's parent as the expected head. It is recorded
-    /// like any proposal and never submitted: a lookup confirms it against
-    /// the catalog and the carrier's manifest list.
-    pub fn rebuild_staged_append(
+    fn rebuild_staged_append(
         &self,
         namespace: &[&str],
         table: &str,
@@ -439,9 +519,7 @@ impl RestCatalog {
         })
     }
 
-    /// Send one commit proposal. Only a 409 carrying a catalog requirement
-    /// failure permits replanning. Ambiguous outcomes require reconciliation.
-    pub fn commit_table(
+    fn commit_table(
         &self,
         namespace: &[&str],
         table: &str,
@@ -453,6 +531,48 @@ impl RestCatalog {
         self.post_commit_payload(&url, serialize_commit(requirements, updates)?)
     }
 
+    fn commit_with_retry<F>(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        mut plan: F,
+        max_retries: u32,
+        backoff: Duration,
+    ) -> Result<CommitTableResponse, RestError>
+    where
+        F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>,
+    {
+        let mut attempt = 0u32;
+        loop {
+            let loaded = self.load_table(namespace, table)?;
+            let (requirements, updates) = plan(&loaded)?;
+            match self.commit_table(namespace, table, &requirements, &updates) {
+                Ok(resp) => return Ok(resp),
+                Err(e @ RestError::Conflict(_)) if attempt < max_retries => {
+                    let _ = e;
+                    attempt += 1;
+                    if !backoff.is_zero() {
+                        std::thread::sleep(backoff);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The one place that sends a commit.
+trait PostCommit {
+    fn commit_url(&self, namespace: &[&str], table: &str, prefix: Option<&str>) -> String;
+
+    fn post_commit_payload(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError>;
+}
+
+impl PostCommit for RestCatalog {
     fn commit_url(&self, namespace: &[&str], table: &str, prefix: Option<&str>) -> String {
         let ns = namespace
             .iter()
@@ -515,42 +635,6 @@ impl RestCatalog {
         resp.json()
             .map_err(|e| RestError::CommitStateUnknown(e.without_url().to_string()))
     }
-
-    /// Commit with bounded re-plan retry (doc 07 §2 step 3). On each
-    /// conflict the table is RELOADED and `plan` is called again with the
-    /// fresh base — "409 -> re-plan delta" is a fresh commit, not a blind
-    /// replay of stale requirements. `max_retries` bounds total attempts
-    /// AFTER the first (SQL: `lakehouse.commit_retries`, default 3, for
-    /// append commits; the caller passes 0 for overwrites, which never retry);
-    /// `backoff` sleeps between attempts (tests pass ZERO).
-    pub fn commit_with_retry<F>(
-        &self,
-        namespace: &[&str],
-        table: &str,
-        mut plan: F,
-        max_retries: u32,
-        backoff: Duration,
-    ) -> Result<CommitTableResponse, RestError>
-    where
-        F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>,
-    {
-        let mut attempt = 0u32;
-        loop {
-            let loaded = self.load_table(namespace, table)?;
-            let (requirements, updates) = plan(&loaded)?;
-            match self.commit_table(namespace, table, &requirements, &updates) {
-                Ok(resp) => return Ok(resp),
-                Err(e @ RestError::Conflict(_)) if attempt < max_retries => {
-                    let _ = e;
-                    attempt += 1;
-                    if !backoff.is_zero() {
-                        std::thread::sleep(backoff);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -559,6 +643,7 @@ mod tests {
     use crate::catalog::metadata::{
         FormatVersion, IcebergTypeMarker, Schema, SnapshotRef, TableMetadata,
     };
+    use crate::catalog::publication::LookupPublication as _;
     use crate::catalog::rest::StaticToken;
     use std::collections::VecDeque;
 
@@ -964,11 +1049,14 @@ mod tests {
 
         // The original request can still arrive after an inconclusive lookup.
         assert_eq!(
-            catalog
-                .lookup_staged_append(&["ns"], "t", authorized, |_| panic!(
-                    "unexpected manifest read"
-                ))
-                .unwrap(),
+            super::super::publication::lookup_staged_append(
+                &catalog,
+                &["ns"],
+                "t",
+                authorized,
+                |_| panic!("unexpected manifest read")
+            )
+            .unwrap(),
             PublicationLookup::Unresolved
         );
         assert!(matches!(
@@ -1219,17 +1307,17 @@ mod tests {
         );
         // A mismatched retained digest is rejected before the catalog lookup.
         assert_eq!(
-            catalog
-                .lookup_staged_append(
-                    &["ns"],
-                    "t",
-                    AuthorizedPublication {
-                        request_digest: [1; 32],
-                        ..authorized
-                    },
-                    |_| panic!("unexpected manifest read")
-                )
-                .unwrap(),
+            super::super::publication::lookup_staged_append(
+                &catalog,
+                &["ns"],
+                "t",
+                AuthorizedPublication {
+                    request_digest: [1; 32],
+                    ..authorized
+                },
+                |_| panic!("unexpected manifest read")
+            )
+            .unwrap(),
             PublicationLookup::Unresolved
         );
         mock.join();

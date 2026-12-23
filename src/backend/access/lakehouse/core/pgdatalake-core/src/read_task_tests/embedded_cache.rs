@@ -1,6 +1,6 @@
 //! The provider sees every new admission, including a warm one.
 use super::*;
-use crate::catalog::publication::{hex_digest, sha256};
+use crate::catalog::digest::{hex_digest, sha256};
 use crate::catalog::run_input::{RunRecord, RunRequest};
 use crate::published_reader::catalog_run::CatalogRunBinding;
 use crate::published_reader::run::{
