@@ -730,9 +730,10 @@ starts until the owner names it. This section is the place to resume.
 (#571), the run records are in the contracts crate (#572) and the read root
 is a module (#574). Admission of a published plan, `open_for` and the
 inventory have moved as described above. The ScanUnit record (#578), the
-admission port (#582), direct imports of shared types (#581) and tests of
-finite work over tiles (#585) landed too. No host mints or executes a unit,
-and the Reader reserves only `Output`.
+admission port (#582) and tests of finite work over tiles (#585) landed too.
+So did direct imports of shared types, with the claim records in their own
+module `publication_claim` (#581). No host mints or executes a unit, and the
+Reader reserves only `Output`.
 
 **Left from step 1.** Only the ScanUnit record has a fixture file. The F1
 vector has nothing to run against until a C Stream port exists. The rest of
@@ -742,9 +743,14 @@ many batches, and one that shows directly that retained output never
 reaches the 21a ledger.
 
 **Links that still point back.** By a text scan of the code without tests,
-12 links in 35 places break the module order. Such a scan misses links made
-through method calls, so compile the split on a throwaway branch before
-planning the move.
+with `host-integration` on, 12 links that start in a Reader module break the
+module order or name a host module, in 35 places. Without the feature 8 of
+them remain, in 19 places. Links among host modules are left out: those
+modules stay in `pgdatalake-core`, so they do not block the split.
+
+Such a scan misses links made through method calls, doc links and test code.
+The Reader's tests also name `session`, `managed_delete`, `snapshot_write`
+and `ffi`. Compile the split on a throwaway branch before planning the move.
 
 | From | To, with the number of places |
 | --- | --- |
@@ -772,8 +778,9 @@ With them 11 Reader modules form one loop, or 6 without
   cannot do.
 * How a host announces the ScanUnit versions it executes is undecided.
 * Two older gaps belong to the Authority port: only an SQL fixture covers
-  the table location that `from_catalog_pointer` compares, and no test pins
-  the format version that a published stream reports.
+  the table location that `from_catalog_pointer` compares, and no Rust test
+  pins the format version that a published stream reports. The embedded
+  reader fixture checks that version through the example program.
 
 ## Group 4 scoped S3 request accounting (2026-12-21)
 

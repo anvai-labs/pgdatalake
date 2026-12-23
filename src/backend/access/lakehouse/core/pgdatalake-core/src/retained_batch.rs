@@ -125,8 +125,9 @@ impl<G: Send + Sync + 'static> HostGrant for WholeLease<G> {}
 /// Optional process-local capacity shared by recorded reads. Clones share
 /// limits, consumers and any host funding source. Only
 /// [`ReaderAdmission::with_credit_funding`] gives the owner it returns new
-/// funding that its earlier clones do not see. Cache authority and
-/// cancellation stay with each caller.
+/// limits, counts and funding for `Execution` and `Retention`, which its
+/// earlier clones do not see. Cache authority and cancellation stay with
+/// each caller.
 #[derive(Clone, Debug)]
 pub struct ReaderAdmission {
     ranges: Option<crate::range_admission::RangeAdmission>,
