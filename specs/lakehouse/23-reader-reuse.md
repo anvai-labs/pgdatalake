@@ -837,7 +837,9 @@ to no catalog request once its answers are kept. The fixtures that pin
 per-statement request shapes, or read after another engine's commit in one
 backend, set the age to zero. A fixture that ends a commit with its outcome
 unknown holds its instance for the ceiling: `catalog-reply-loss-check.py`
-runs on a cluster of its own.
+runs on a cluster of its own, and `fdw-direct-write-check.py`, whose
+lost-reply case holds too, runs after every fixture that needs a kept
+answer.
 
 What remains: the metadata objects read at a kept pointer are still
 validated (§6) when `lakehouse.validation_max_age` does not cover them.
