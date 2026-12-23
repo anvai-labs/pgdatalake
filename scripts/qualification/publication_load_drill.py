@@ -4,44 +4,55 @@
 Inserts one row per transaction into one staged table at a declared rate for
 a declared time. The roadmap's R2 gate asks that the age of the oldest
 unpublished commit stays within the table's delay plus one worker sleep. The
-worker sleeps at most min(publish_max_lag, publish_max_delay), so
+worker's sleep is the smaller of publish_max_lag and publish_max_delay, and
+never under one second, so
 
-    bound = publish_max_delay + min(publish_max_lag, publish_max_delay)
+    bound = publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))
+
+A worker that finds a segment just short of its deadline wakes again one
+floor second later, so a segment can wait publish_max_delay + 1 second for
+the claim on a healthy worker. What the bound leaves for the publish itself
+is the sleep minus that second. At a sleep of one second (publish_max_lag of
+0 or 1) it leaves nothing, and the drill refuses to run: it would fail a
+healthy publisher.
 
 Two measures are judged against the bound.
 
-1. Sampled age: `lakehouse.publication_status.oldest_age`, read once a
-   second. The samples run in step with the inserts and can miss the peak
-   just before a publish by up to a second.
+1. Sampled age: `lakehouse.publication_status.oldest_age`, read about once a
+   second. The samples run in step with the inserts and miss what happens
+   between them; the receipt records the longest gap between two samples.
 2. Ledger lag, for every segment: the commit time of the transaction that
    marked it published in the ledger, minus its `staged_at`. The commit time
    is `pg_xact_commit_timestamp` of the ledger row, so the server needs
-   `track_commit_timestamp = on`; the drill refuses to run without it. A
-   segment counts as unpublished until that commit, which is also when the
-   view stops showing it. `staged_at` is the start of the inserting
-   transaction, a little before its commit, so the lag is never understated.
+   `track_commit_timestamp = on`; the drill refuses to run without it.
+   `staged_at` is the start of the inserting transaction, a little before
+   its commit, which overstates the lag. The commit timestamp is taken a few
+   milliseconds before other sessions stop seeing the segment as unpublished
+   (up to 5 ms in a probe), which understates it by that much.
 
 The drill passes when both measures stay within the bound, the declared rate
-was achieved, no insert and no publish failed, every inserted row is
-published at the end, and the table returns exactly the inserted rows with
+was achieved, no insert, no sample and no publish failed, every inserted row
+is published at the end, and the table returns exactly the inserted rows with
 their values. The rows are read back through the extension's own reader: the
 drill makes no independent read of the remote table.
 
 The receipt also reports, per publish (one ledger commit), two intervals
 around the stamp the writer puts on the publish's first snapshot
 (`timestamp-ms`). The writer takes that stamp after it has claimed the
-segments and before it uploads the manifests and commits to the catalog. So
-"staged to stamp" is an upper bound on the time the oldest segment waited for
-the worker's claim, and "stamp to ledger commit" is a lower bound on the time
-the publish took. They are reported, not judged.
+segments and uploaded the data file, and before it uploads the manifests and
+commits to the catalog. So "staged to stamp" holds the wait for the worker,
+the claim and the data upload, and "stamp to ledger commit" holds the rest of
+the publish. Neither separates a late worker from a slow data upload. They
+are reported, not judged, and they are wrong for a publish that adopts the
+snapshot of an earlier, interrupted attempt.
 
 It needs a PostgreSQL server with the lakehouse library preloaded, the
 publisher worker running for the target database, and the fixture stack's
 REST catalog and S3 store. It creates one remote table (and its namespace if
 absent) and the SQL objects named below, and drops what it created at the
 end. If a run was killed, drop its leftovers by hand (table pub_drill_load,
-wrapper pubdrill_wrapper, remote table pubdrill.load). Python 3 standard
-library and `psql` only.
+wrapper pubdrill_wrapper, remote table pubdrill.load and, if empty, the
+namespace pubdrill). Python 3 standard library and `psql` only.
 
 The ages and lags are an operational distribution over a sustained load, not
 timing samples of a benchmark arm (RULES section 10). Percentiles are nearest
@@ -93,9 +104,14 @@ def summarize(values):
     return out
 
 
+def sleep_seconds(delay_s, lag_s):
+    """The worker's sleep between cycles: never under one second."""
+    return max(1, min(lag_s, delay_s))
+
+
 def bound_seconds(delay_s, lag_s):
-    """The gate's bound: the delay plus the longest sleep of the worker."""
-    return delay_s + min(lag_s, delay_s)
+    """The gate's bound: the delay plus one worker sleep."""
+    return delay_s + sleep_seconds(delay_s, lag_s)
 
 
 def judge(run):
@@ -205,7 +221,7 @@ def around_stamp(ledger_rows, snapshot_ms):
         commit[xmin] = commit_ms
         stamp[xmin] = min(stamp.get(xmin, snapshot_ms[snapshot_id]),
                           snapshot_ms[snapshot_id])
-    order = sorted(oldest)
+    order = sorted(oldest, key=lambda x: (commit[x], x))
     return ([(stamp[x] - oldest[x]) / 1000.0 for x in order],
             [(commit[x] - stamp[x]) / 1000.0 for x in order])
 
@@ -349,6 +365,10 @@ def main(argv=None):
     lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
     target_bytes = db.value("SHOW lakehouse.publish_target_bytes")
     bound_s = bound_seconds(delay_s, lag_s)
+    if sleep_seconds(delay_s, lag_s) < 2:
+        raise SystemExit(
+            "at a worker sleep of one second the gate's bound leaves no time for a"
+            " publish; set lakehouse.publish_max_lag to 2 or more")
 
     prefix = catalog_prefix(args.catalog, args.warehouse)
     created_namespace = create_remote(args.catalog, prefix)
@@ -374,12 +394,14 @@ def main(argv=None):
         # appended to and read by one thread each; read here after the join
         ages, loads = [], []
         sample_errors = [0]
+        worst_sample_gap = [0.0]
         worst_failures = [0]
         worst_sample_at = [time.time()]
         stop_sampling = threading.Event()
 
         def sampler():
             next_at = time.monotonic()
+            last_sample = None
             while not stop_sampling.is_set():
                 try:
                     out = db.value(
@@ -391,6 +413,11 @@ def main(argv=None):
                     if not ages or float(age) > max(ages):
                         worst_sample_at[0] = time.time()
                     ages.append(float(age))
+                    taken = time.monotonic()
+                    if last_sample is not None:
+                        worst_sample_gap[0] = max(worst_sample_gap[0],
+                                                  taken - last_sample)
+                    last_sample = taken
                     worst_failures[0] = max(worst_failures[0], int(fails))
                 except (subprocess.CalledProcessError, ValueError):
                     sample_errors[0] += 1
@@ -410,11 +437,10 @@ def main(argv=None):
         n = inserted = insert_errors = 0
         last_done = t0
         worst_insert_gap = 0.0
-        while True:
+        planned = max(1, round(args.rate * args.duration))
+        while n < planned:
             due = t0 + n * period
             now = time.monotonic()
-            if due - t0 >= args.duration:
-                break
             if due > now:
                 time.sleep(due - now)
             try:
@@ -486,7 +512,7 @@ def main(argv=None):
                 "publish_target_bytes": target_bytes,
             },
             "bound_s": bound_s,
-            "bound_rule": "publish_max_delay + min(publish_max_lag, publish_max_delay)",
+            "bound_rule": "publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))",
             "load": {
                 "declared_rate_per_s": args.rate,
                 "declared_duration_s": args.duration,
@@ -500,25 +526,28 @@ def main(argv=None):
             "sampled_oldest_age": summarize(ages),
             "sampled_method": "one-second samples of lakehouse.publication_status.oldest_age"
                               " during the inserts and the drain. They run in step with"
-                              " the inserts and can miss the peak before a publish by up"
-                              " to a second",
+                              " the inserts and miss what happens between them",
+            "longest_gap_between_samples_s": round(worst_sample_gap[0], 2),
             "worst_sample_at_utc": utc(worst_sample_at[0]),
             "samples_failed": sample_errors[0],
             "ledger_lag": summarize(lags),
             "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of"
                                  " its ledger row (the commit that marked it published)"
                                  " minus its staged_at (the start of the inserting"
-                                 " transaction)",
+                                 " transaction). Other sessions see the commit a few"
+                                 " milliseconds after its timestamp",
             "worst_lag_staged_at_utc": utc(worst_row[1] / 1000.0) if worst_row else None,
-            "publishes": len(staged_to_stamp),
+            "publishes": len({r[3] for r in ledger}),
             "staged_to_first_snapshot_stamp": summarize(staged_to_stamp),
             "first_snapshot_stamp_to_ledger_commit": summarize(stamp_to_commit),
             "stamp_method": "per publish (one ledger commit): the stamp is the smallest"
                             " timestamp-ms of its snapshots, taken by the writer after the"
-                            " claim and before the uploads and the catalog commit. The"
-                            " first interval starts at the publish's oldest staged_at and"
-                            " bounds the wait for the claim from above; the second bounds"
-                            " the publish's duration from below",
+                            " claim and the data file upload and before the manifest"
+                            " uploads and the catalog commit. The first interval starts at"
+                            " the publish's oldest staged_at and holds the wait for the"
+                            " worker, the claim and the data upload; the second holds the"
+                            " rest of the publish. Neither separates a late worker from a"
+                            " slow data upload",
             "host_load_1min": ({"min": min(loads), "max": max(loads)} if loads
                                else "not available on this platform"),
             "worst_consecutive_publish_failures": worst_failures[0],

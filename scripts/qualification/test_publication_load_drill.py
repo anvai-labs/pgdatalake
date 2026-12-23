@@ -3,7 +3,8 @@
 import unittest
 
 from publication_load_drill import (around_stamp, bound_seconds, judge, ledger_lags,
-                                    literal, parse_ledger, percentile, summarize)
+                                    literal, parse_ledger, percentile, sleep_seconds,
+                                    summarize)
 
 
 class PercentileTests(unittest.TestCase):
@@ -44,7 +45,14 @@ class BoundTests(unittest.TestCase):
         self.assertEqual(bound_seconds(60, 30), 90)
         self.assertEqual(bound_seconds(5, 5), 10)
         self.assertEqual(bound_seconds(5, 30), 10)
-        self.assertEqual(bound_seconds(60, 0), 60)
+        self.assertEqual(bound_seconds(60, 300), 120)
+
+    def test_the_sleep_never_falls_below_one_second(self):
+        self.assertEqual(bound_seconds(60, 0), 61)
+        self.assertEqual(bound_seconds(5, 1), 6)
+        self.assertEqual(sleep_seconds(5, 0), 1)
+        self.assertEqual(sleep_seconds(5, 2), 2)
+        self.assertEqual(sleep_seconds(5, 30), 5)
 
 
 class LedgerTests(unittest.TestCase):
@@ -70,6 +78,9 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(before, [5.4, 5.1])
         self.assertEqual(after, [2.6, 0.8])
         self.assertEqual(around_stamp([], {}), ([], []))
+        # the ledger comes in no order: the minimum counts, not the first row
+        self.assertEqual(around_stamp(list(reversed(ledger)), {8: 7000, 9: 14200, 7: 6400}),
+                         (before, after))
 
     def test_literal(self):
         self.assertEqual(literal("a'b"), "'a''b'")
@@ -90,6 +101,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(self.verdict(), [])
         self.assertEqual(self.verdict(ages=[10.0] * 114), [])
         self.assertEqual(self.verdict(achieved_rate=4.75), [])
+        self.assertEqual(self.verdict(achieved_rate=1.9, declared_rate=2.0), [])
 
     def test_each_failure_is_named(self):
         cases = {
@@ -97,16 +109,18 @@ class JudgeTests(unittest.TestCase):
             "no age was sampled": dict(ages=[]),
             "never showed pending work": dict(ages=[0.0] * 120),
             "only 113 of about 120 samples": dict(ages=[1.0] * 113),
-            "3 samples failed": dict(sample_errors=3),
+            "1 samples failed": dict(sample_errors=1),
+            "marked published 10.50s after": dict(lags=[10.5] + [1.0] * 500),
             "marked published 10.01s after": dict(lags=[5.0, 10.01]),
             "ledger lag could be computed": dict(lags=[]),
             "have no commit time": dict(segments_without_commit_time=1),
             "no row was inserted": dict(inserted=0, published_rows=0, read_rows=0,
                                         distinct_ids=0),
-            "2 inserts failed": dict(insert_errors=2),
+            "1 inserts failed": dict(insert_errors=1),
             "achieved rate was 4.74": dict(achieved_rate=4.74),
+            "achieved rate was 9.40": dict(achieved_rate=9.4, declared_rate=10.0),
             "consecutive failures": dict(failures=1),
-            "still unpublished": dict(unpublished_at_end=2),
+            "1 segments were still unpublished": dict(unpublished_at_end=1),
             "599 rows are in published segments": dict(published_rows=599),
             "601 rows are in published segments": dict(published_rows=601),
             "the table returns 599 rows, 600": dict(read_rows=599, distinct_ids=599),
