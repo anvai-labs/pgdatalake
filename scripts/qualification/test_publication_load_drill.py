@@ -2,7 +2,8 @@
 
 import unittest
 
-from publication_load_drill import decompose, judge, parse_ledger, percentile, segment_lags, summarize
+from publication_load_drill import (around_stamp, bound_seconds, judge, ledger_lags,
+                                    literal, parse_ledger, percentile, summarize)
 
 
 class PercentileTests(unittest.TestCase):
@@ -23,68 +24,104 @@ class PercentileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             percentile([1], 101)
 
-    def test_summary(self):
+    def test_summary_reports_a_percentile_only_where_the_count_supports_it(self):
         self.assertEqual(summarize([]), {"count": 0})
         self.assertEqual(summarize([1.0, 2.0, 3.0, 4.0]),
-                         {"count": 4, "p50_s": 2.0, "p95_s": 4.0, "p99_s": 4.0, "max_s": 4.0})
+                         {"count": 4, "p50_s": 2.0, "max_s": 4.0})
+        twenty = [float(i) for i in range(1, 21)]
+        self.assertEqual(summarize(twenty),
+                         {"count": 20, "p50_s": 10.0, "p95_s": 19.0, "max_s": 20.0})
+        self.assertNotIn("p95_s", summarize(twenty[:19]))
+        hundred = [float(i) for i in range(1, 101)]
+        self.assertEqual(summarize(hundred), {"count": 100, "p50_s": 50.0, "p95_s": 95.0,
+                                              "p99_s": 99.0, "max_s": 100.0})
+        self.assertNotIn("p99_s", summarize(hundred[:99]))
+        self.assertEqual(summarize([1.004, 1.006])["max_s"], 1.01)
 
 
-class LagTests(unittest.TestCase):
-    def test_lags(self):
-        lags, unknown = segment_lags([(7, 1000), (7, 3500), (8, 4000), (9, 1)],
-                                     {7: 6000, 8: 4250})
-        self.assertEqual(lags, [5.0, 2.5, 0.25])
-        self.assertEqual(unknown, 1)
-        self.assertEqual(segment_lags([], {}), ([], 0))
+class BoundTests(unittest.TestCase):
+    def test_the_worker_sleeps_the_smaller_of_lag_and_delay(self):
+        self.assertEqual(bound_seconds(60, 30), 90)
+        self.assertEqual(bound_seconds(5, 5), 10)
+        self.assertEqual(bound_seconds(5, 30), 10)
+        self.assertEqual(bound_seconds(60, 0), 60)
 
-    def test_split_into_wait_and_publish(self):
-        waits, publishes = decompose(
-            [(7, 1000), (7, 3500), (7, 6000), (8, 6200), (9, 1)], {7: 6400, 8: 9200})
-        self.assertEqual(waits, [5.0, 0.0])
-        self.assertEqual(publishes, [0.4, 3.0])
-        self.assertEqual(decompose([], {}), ([], []))
-        capped = [(7, 1000 + i) for i in range(256)] + [(8, 5000)]
-        self.assertEqual(decompose(capped, {7: 9000, 8: 9500}), (None, None))
-        self.assertEqual(decompose(capped[1:], {7: 9000, 8: 9500})[1], [7.745, 4.5])
 
+class LedgerTests(unittest.TestCase):
     def test_ledger_keeps_every_digit_of_a_snapshot_id(self):
-        rows = parse_ledger("1885377268565939685|1798041563123.456000\n"
-                            "-9223372036854775807|1000.000000")
-        self.assertEqual(rows, [(1885377268565939685, 1798041563123),
-                                (-9223372036854775807, 1000)])
+        rows = parse_ledger("1885377268565939685|1798041563123.456000|1798041569000.5|812\n"
+                            "-9223372036854775807|1000.000000||813")
+        self.assertEqual(rows, [(1885377268565939685, 1798041563123, 1798041569000, 812),
+                                (-9223372036854775807, 1000, None, 813)])
         self.assertEqual(parse_ledger(""), [])
+
+    def test_lags(self):
+        lags, missing = ledger_lags([(7, 1000, 6000, 1), (7, 3500, 6000, 1),
+                                     (8, 4000, 4250, 2), (9, 1, None, 3)])
+        self.assertEqual(lags, [5.0, 2.5, 0.25])
+        self.assertEqual(missing, 1)
+        self.assertEqual(ledger_lags([]), ([], 0))
+
+    def test_intervals_around_the_first_snapshot_stamp_of_a_publish(self):
+        # publish 1 (xmin 10) wrote snapshots 7 and 8; publish 2 (xmin 11) wrote 9
+        ledger = [(7, 1000, 9000, 10), (7, 3000, 9000, 10), (8, 5000, 9000, 10),
+                  (9, 9100, 15000, 11), (9, 9500, None, 12), (6, 1, 2, 13)]
+        before, after = around_stamp(ledger, {7: 6400, 8: 7000, 9: 14200})
+        self.assertEqual(before, [5.4, 5.1])
+        self.assertEqual(after, [2.6, 0.8])
+        self.assertEqual(around_stamp([], {}), ([], []))
+
+    def test_literal(self):
+        self.assertEqual(literal("a'b"), "'a''b'")
+        self.assertEqual(literal("x"), "'x'")
 
 
 class JudgeTests(unittest.TestCase):
-    GOOD = dict(ages=[0.0, 4.0, 9.9] * 40, bound_s=10, inserted=600, published_rows=600,
-                read_rows=600, failures=0, unpublished_at_end=0, expected_samples=120,
-                lags=[5.2, 9.9, 0.4], unknown_snapshots=0)
+    GOOD = dict(bound_s=10, ages=[0.0, 4.0, 10.0] * 40, lags=[5.2, 10.0, 0.4],
+                expected_samples=120, sample_errors=0, segments_without_commit_time=0,
+                inserted=600, insert_errors=0, achieved_rate=5.0, declared_rate=5.0,
+                failures=0, unpublished_at_end=0, published_rows=600, read_rows=600,
+                distinct_ids=600, wrong_values=0)
 
     def verdict(self, **change):
-        return judge(**{**self.GOOD, **change})
+        return judge({**self.GOOD, **change})
 
-    def test_pass(self):
+    def test_pass_at_the_edges(self):
         self.assertEqual(self.verdict(), [])
-        self.assertEqual(self.verdict(ages=[10.0] * 120), [])
+        self.assertEqual(self.verdict(ages=[10.0] * 114), [])
+        self.assertEqual(self.verdict(achieved_rate=4.75), [])
 
     def test_each_failure_is_named(self):
         cases = {
-            "over the bound": dict(ages=[0.0] * 119 + [10.1]),
+            "was sampled at 10.01s": dict(ages=[1.0] * 119 + [10.01]),
             "no age was sampled": dict(ages=[]),
-            "samples were taken": dict(ages=[1.0] * 100),
-            "no row was inserted": dict(inserted=0, published_rows=0, read_rows=0),
+            "never showed pending work": dict(ages=[0.0] * 120),
+            "only 113 of about 120 samples": dict(ages=[1.0] * 113),
+            "3 samples failed": dict(sample_errors=3),
+            "marked published 10.01s after": dict(lags=[5.0, 10.01]),
+            "ledger lag could be computed": dict(lags=[]),
+            "have no commit time": dict(segments_without_commit_time=1),
+            "no row was inserted": dict(inserted=0, published_rows=0, read_rows=0,
+                                        distinct_ids=0),
+            "2 inserts failed": dict(insert_errors=2),
+            "achieved rate was 4.74": dict(achieved_rate=4.74),
             "consecutive failures": dict(failures=1),
             "still unpublished": dict(unpublished_at_end=2),
-            "rows are in published segments": dict(published_rows=599),
-            "the table returns": dict(read_rows=601),
-            "after it was staged": dict(lags=[5.0, 10.2]),
-            "publication lag could be computed": dict(lags=[]),
-            "does not list": dict(unknown_snapshots=1),
+            "599 rows are in published segments": dict(published_rows=599),
+            "601 rows are in published segments": dict(published_rows=601),
+            "the table returns 599 rows, 600": dict(read_rows=599, distinct_ids=599),
+            "the table returns 601 rows, 600": dict(read_rows=601, distinct_ids=601),
+            "but 599 distinct ids": dict(distinct_ids=599),
+            "1 rows do not carry their value": dict(wrong_values=1),
         }
         for text, change in cases.items():
             with self.subTest(text=text):
                 reasons = self.verdict(**change)
                 self.assertTrue(any(text in r for r in reasons), reasons)
+
+    def test_one_fault_gives_one_reason(self):
+        self.assertEqual(len(self.verdict(lags=[5.0, 10.01])), 1)
+        self.assertEqual(len(self.verdict(wrong_values=1)), 1)
 
 
 if __name__ == "__main__":

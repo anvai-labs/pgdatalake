@@ -1,33 +1,51 @@
 #!/usr/bin/env python3
 """R2 load drill for the publication scheduler (module 04c, delivery row 5).
 
-Inserts into one staged table at a declared rate for a declared time and
-samples the age of its oldest unpublished segment once a second from
-`lakehouse.publication_status`. The roadmap's R2 gate asks that this age
-stays within the table's delay plus one worker sleep:
+Inserts one row per transaction into one staged table at a declared rate for
+a declared time. The roadmap's R2 gate asks that the age of the oldest
+unpublished commit stays within the table's delay plus one worker sleep. The
+worker sleeps at most min(publish_max_lag, publish_max_delay), so
 
-    bound = lakehouse.publish_max_delay + lakehouse.publish_max_lag
+    bound = publish_max_delay + min(publish_max_lag, publish_max_delay)
 
-The samples run in step with the inserts, so the drill also computes the
-exact lag of every segment: its snapshot's commit time in the remote table
-minus its staging time in the ledger.
+Two measures are judged against the bound.
 
-The drill passes when every sampled age and every segment's lag is within
-the bound, no publish of the table failed, every inserted row is published at the end and the table
-then returns exactly the inserted rows.
+1. Sampled age: `lakehouse.publication_status.oldest_age`, read once a
+   second. The samples run in step with the inserts and can miss the peak
+   just before a publish by up to a second.
+2. Ledger lag, for every segment: the commit time of the transaction that
+   marked it published in the ledger, minus its `staged_at`. The commit time
+   is `pg_xact_commit_timestamp` of the ledger row, so the server needs
+   `track_commit_timestamp = on`; the drill refuses to run without it. A
+   segment counts as unpublished until that commit, which is also when the
+   view stops showing it. `staged_at` is the start of the inserting
+   transaction, a little before its commit, so the lag is never understated.
 
-It needs a PostgreSQL server with the lakehouse library preloaded and the
+The drill passes when both measures stay within the bound, the declared rate
+was achieved, no insert and no publish failed, every inserted row is
+published at the end, and the table returns exactly the inserted rows with
+their values. The rows are read back through the extension's own reader: the
+drill makes no independent read of the remote table.
+
+The receipt also reports, per publish (one ledger commit), two intervals
+around the stamp the writer puts on the publish's first snapshot
+(`timestamp-ms`). The writer takes that stamp after it has claimed the
+segments and before it uploads the manifests and commits to the catalog. So
+"staged to stamp" is an upper bound on the time the oldest segment waited for
+the worker's claim, and "stamp to ledger commit" is a lower bound on the time
+the publish took. They are reported, not judged.
+
+It needs a PostgreSQL server with the lakehouse library preloaded, the
 publisher worker running for the target database, and the fixture stack's
-REST catalog and S3 store. It creates one remote table and the SQL objects
-named below, and drops them at the end. It drops only what it created: if a
-run was killed, drop its leftovers by hand (table pub_drill_load, wrapper
-pubdrill_wrapper, remote table pubdrill.load). Python 3 standard library and
-`psql` only.
+REST catalog and S3 store. It creates one remote table (and its namespace if
+absent) and the SQL objects named below, and drops what it created at the
+end. If a run was killed, drop its leftovers by hand (table pub_drill_load,
+wrapper pubdrill_wrapper, remote table pubdrill.load). Python 3 standard
+library and `psql` only.
 
-The ages are an operational distribution over a sustained load, not timing
-samples of a benchmark arm (RULES section 10), so the receipt reports
-percentiles of them and the method: nearest rank over the one-second samples
-taken while rows were being inserted and until the table drained.
+The ages and lags are an operational distribution over a sustained load, not
+timing samples of a benchmark arm (RULES section 10). Percentiles are nearest
+rank and are reported only where the count supports them.
 """
 
 import argparse
@@ -39,15 +57,16 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 NAMESPACE = "pubdrill"
 REMOTE_TABLE = "load"
 LOCAL_TABLE = "pub_drill_load"
 WRAPPER = "pubdrill_wrapper"
-# segments one publish takes at most (publisher.c)
-CLAIM_CAP = 256
 SERVER = "pubdrill_srv"
+# the share of the declared rate and of the expected samples a run must reach
+MIN_SHARE = 0.95
 
 
 def percentile(values, pct):
@@ -61,56 +80,139 @@ def percentile(values, pct):
     return ordered[rank - 1]
 
 
-def judge(ages, bound_s, inserted, published_rows, read_rows, failures,
-          unpublished_at_end, expected_samples, lags, unknown_snapshots):
-    """The drill's verdict: a list of reasons it failed, empty on a pass."""
+def summarize(values):
+    """Count, median and maximum; p95 from 20 values, p99 from 100."""
+    if not values:
+        return {"count": 0}
+    out = {"count": len(values), "p50_s": round(percentile(values, 50), 2)}
+    if len(values) >= 20:
+        out["p95_s"] = round(percentile(values, 95), 2)
+    if len(values) >= 100:
+        out["p99_s"] = round(percentile(values, 99), 2)
+    out["max_s"] = round(max(values), 2)
+    return out
+
+
+def bound_seconds(delay_s, lag_s):
+    """The gate's bound: the delay plus the longest sleep of the worker."""
+    return delay_s + min(lag_s, delay_s)
+
+
+def judge(run):
+    """The drill's verdict: a list of reasons it failed, empty on a pass.
+
+    run: a dict with the keys read below.
+    """
     reasons = []
-    if not lags:
-        reasons.append("no segment's publication lag could be computed")
-    elif max(lags) > bound_s:
-        reasons.append(
-            f"a segment was published {max(lags):.1f}s after it was staged, "
-            f"over the bound of {bound_s}s")
-    if unknown_snapshots:
-        reasons.append(
-            f"{unknown_snapshots} published segments name a snapshot the remote "
-            "table does not list")
+    bound = run["bound_s"]
+    ages, lags = run["ages"], run["lags"]
     if not ages:
         reasons.append("no age was sampled")
-    elif max(ages) > bound_s:
+    else:
+        if max(ages) > bound:
+            reasons.append(
+                f"the oldest unpublished segment was sampled at {max(ages):.2f}s, "
+                f"over the bound of {bound}s")
+        if max(ages) <= 0:
+            reasons.append("the status view never showed pending work for the table")
+    if len(ages) < MIN_SHARE * run["expected_samples"]:
         reasons.append(
-            f"the oldest unpublished segment reached {max(ages):.1f}s, "
-            f"over the bound of {bound_s}s")
-    # a sampler that mostly failed proves nothing about the age
-    if len(ages) < 0.9 * expected_samples:
+            f"only {len(ages)} of about {run['expected_samples']} samples were taken")
+    if run["sample_errors"]:
+        reasons.append(f"{run['sample_errors']} samples failed")
+    if not lags:
+        reasons.append("no segment's ledger lag could be computed")
+    elif max(lags) > bound:
         reasons.append(
-            f"only {len(ages)} of about {expected_samples} samples were taken")
+            f"a segment was marked published {max(lags):.2f}s after it was staged, "
+            f"over the bound of {bound}s")
+    if run["segments_without_commit_time"]:
+        reasons.append(
+            f"{run['segments_without_commit_time']} published segments have no "
+            "commit time")
+    inserted = run["inserted"]
     if inserted <= 0:
         reasons.append("no row was inserted")
-    if failures:
+    if run["insert_errors"]:
+        reasons.append(f"{run['insert_errors']} inserts failed")
+    if run["achieved_rate"] < MIN_SHARE * run["declared_rate"]:
         reasons.append(
-            f"the table's publish failed: up to {failures} consecutive failures were seen")
-    if unpublished_at_end:
+            f"the achieved rate was {run['achieved_rate']:.2f} rows/s, under "
+            f"{MIN_SHARE:.0%} of the declared {run['declared_rate']}")
+    if run["failures"]:
         reasons.append(
-            f"{unpublished_at_end} segments were still unpublished at the end")
-    if published_rows != inserted:
+            f"the table's publish failed: up to {run['failures']} consecutive "
+            "failures were seen")
+    if run["unpublished_at_end"]:
         reasons.append(
-            f"{published_rows} rows are in published segments, {inserted} were inserted")
-    if read_rows != inserted:
-        reasons.append(f"the table returns {read_rows} rows, {inserted} were inserted")
+            f"{run['unpublished_at_end']} segments were still unpublished at the end")
+    if run["published_rows"] != inserted:
+        reasons.append(
+            f"{run['published_rows']} rows are in published segments, "
+            f"{inserted} were inserted")
+    if run["read_rows"] != inserted:
+        reasons.append(
+            f"the table returns {run['read_rows']} rows, {inserted} were inserted")
+    if run["distinct_ids"] != run["read_rows"]:
+        reasons.append(
+            f"the table returns {run['read_rows']} rows but "
+            f"{run['distinct_ids']} distinct ids")
+    if run["wrong_values"]:
+        reasons.append(f"{run['wrong_values']} rows do not carry their value")
     return reasons
 
 
-def summarize(ages):
-    if not ages:
-        return {"count": 0}
-    return {
-        "count": len(ages),
-        "p50_s": round(percentile(ages, 50), 2),
-        "p95_s": round(percentile(ages, 95), 2),
-        "p99_s": round(percentile(ages, 99), 2),
-        "max_s": round(max(ages), 2),
-    }
+def parse_ledger(text):
+    """psql's `snapshot_id|staged_ms|commit_ms|xmin` lines as tuples of ints.
+
+    The snapshot id is read as an integer: a float cannot hold its 19 digits.
+    commit_ms is None where the server has no commit time for the row.
+    """
+    rows = []
+    for line in text.splitlines():
+        snapshot_id, staged_ms, commit_ms, xmin = line.split("|")
+        rows.append((int(snapshot_id), int(float(staged_ms)),
+                     int(float(commit_ms)) if commit_ms else None, int(xmin)))
+    return rows
+
+
+def ledger_lags(ledger_rows):
+    """Seconds from each segment's staging to the commit that published it.
+
+    Returns the lags and the count of segments without a commit time.
+    """
+    lags, missing = [], 0
+    for _, staged_ms, commit_ms, _ in ledger_rows:
+        if commit_ms is None:
+            missing += 1
+        else:
+            lags.append((commit_ms - staged_ms) / 1000.0)
+    return lags, missing
+
+
+def around_stamp(ledger_rows, snapshot_ms):
+    """Per publish, the two intervals around its first snapshot's stamp.
+
+    A publish is one ledger commit (one xmin). Returns (staged_to_stamp,
+    stamp_to_commit) in seconds, for the publishes whose commit time and
+    snapshot stamps are known.
+    """
+    oldest, commit, stamp = {}, {}, {}
+    for snapshot_id, staged_ms, commit_ms, xmin in ledger_rows:
+        if commit_ms is None or snapshot_id not in snapshot_ms:
+            continue
+        oldest[xmin] = min(oldest.get(xmin, staged_ms), staged_ms)
+        commit[xmin] = commit_ms
+        stamp[xmin] = min(stamp.get(xmin, snapshot_ms[snapshot_id]),
+                          snapshot_ms[snapshot_id])
+    order = sorted(oldest)
+    return ([(stamp[x] - oldest[x]) / 1000.0 for x in order],
+            [(commit[x] - stamp[x]) / 1000.0 for x in order])
+
+
+def literal(text):
+    """A SQL string literal."""
+    return "'" + str(text).replace("'", "''") + "'"
 
 
 def utc(epoch_s):
@@ -118,16 +220,18 @@ def utc(epoch_s):
 
 
 class Psql:
+    """Runs statements through psql's standard input, never its arguments."""
+
     def __init__(self, psql, dbname):
         self.base = [psql, "-X", "-v", "ON_ERROR_STOP=1", "-d", dbname]
 
     def run(self, sql):
-        subprocess.run(self.base + ["-q", "-c", sql], check=True,
-                       stdout=subprocess.DEVNULL)
+        subprocess.run(self.base + ["-q", "-1", "-f", "-"], input=sql, text=True,
+                       check=True, stdout=subprocess.DEVNULL)
 
     def value(self, sql):
-        out = subprocess.run(self.base + ["-tAq", "-c", sql], check=True,
-                             capture_output=True, text=True).stdout
+        out = subprocess.run(self.base + ["-tAq", "-f", "-"], input=sql, text=True,
+                             check=True, capture_output=True).stdout
         return out.strip()
 
 
@@ -144,7 +248,8 @@ def rest(uri, method, path, body=None):
 
 
 def catalog_prefix(uri, warehouse):
-    status, cfg = rest(uri, "GET", f"/v1/config?warehouse={warehouse}")
+    status, cfg = rest(uri, "GET",
+                       "/v1/config?warehouse=" + urllib.parse.quote(warehouse, safe=""))
     if status != 200:
         raise SystemExit(f"catalog config: HTTP {status}")
     prefix = cfg.get("defaults", {}).get("prefix") or cfg.get("overrides", {}).get("prefix")
@@ -154,10 +259,12 @@ def catalog_prefix(uri, warehouse):
 
 
 def create_remote(uri, prefix):
+    """Creates the remote table; returns whether it created the namespace."""
     status, _ = rest(uri, "POST", f"/v1/{prefix}/namespaces",
                      {"namespace": [NAMESPACE], "properties": {}})
     if status not in (200, 201, 409):
         raise SystemExit(f"namespace create: HTTP {status}")
+    created_namespace = status != 409
     status, _ = rest(uri, "POST", f"/v1/{prefix}/namespaces/{NAMESPACE}/tables", {
         "name": REMOTE_TABLE,
         "schema": {"type": "struct", "fields": [
@@ -166,20 +273,27 @@ def create_remote(uri, prefix):
         "properties": {"format-version": "2"},
         "write": {"order": {"order-id": 0, "fields": []}}})
     if status != 200:
+        if created_namespace:
+            rest(uri, "DELETE", f"/v1/{prefix}/namespaces/{NAMESPACE}")
         raise SystemExit(
             f"create of {NAMESPACE}.{REMOTE_TABLE}: HTTP {status} "
             "(409: it exists; another drill may be running, or one left it)")
+    return created_namespace
 
 
-def drop_remote(uri, prefix):
+def drop_remote(uri, prefix, drop_namespace):
     status, _ = rest(
         uri, "DELETE",
         f"/v1/{prefix}/namespaces/{NAMESPACE}/tables/{REMOTE_TABLE}?purge=true")
-    return status in (204, 404)
+    done = status in (204, 404)
+    if drop_namespace:
+        status, _ = rest(uri, "DELETE", f"/v1/{prefix}/namespaces/{NAMESPACE}")
+        done = done and status in (204, 404)
+    return done
 
 
 def remote_snapshots(uri, prefix):
-    """Snapshot id -> commit time in epoch milliseconds, or None."""
+    """Snapshot id -> the writer's stamp in epoch milliseconds, or None."""
     status, body = rest(uri, "GET",
                         f"/v1/{prefix}/namespaces/{NAMESPACE}/tables/{REMOTE_TABLE}")
     if status != 200:
@@ -188,58 +302,10 @@ def remote_snapshots(uri, prefix):
             for snap in (body.get("metadata") or {}).get("snapshots", [])}
 
 
-def decompose(ledger_rows, snapshot_ms):
-    """Split each snapshot's lag into the wait and the publish.
-
-    The newest segment of a snapshot was staged just before the worker
-    claimed the batch, so (to within one insert period) the claim time is
-    that segment's staging time. Per snapshot this gives the wait of its
-    oldest segment before the claim, and the time from the claim to the
-    snapshot's commit. Returns (waits, publish_durations) in seconds.
-
-    A publish takes at most CLAIM_CAP segments. When one snapshot holds that
-    many, its newest segment was not the newest one waiting, the claim time
-    is unknown, and the split is not computed: (None, None).
-    """
-    first, last, count = {}, {}, {}
-    for snapshot_id, staged_ms in ledger_rows:
-        if snapshot_id in snapshot_ms:
-            first[snapshot_id] = min(first.get(snapshot_id, staged_ms), staged_ms)
-            last[snapshot_id] = max(last.get(snapshot_id, staged_ms), staged_ms)
-            count[snapshot_id] = count.get(snapshot_id, 0) + 1
-    if any(n >= CLAIM_CAP for n in count.values()):
-        return None, None
-    waits = [(last[sid] - first[sid]) / 1000.0 for sid in sorted(first)]
-    publishes = [(snapshot_ms[sid] - last[sid]) / 1000.0 for sid in sorted(first)]
-    return waits, publishes
-
-
-def parse_ledger(text):
-    """psql's `snapshot_id|staged_ms` lines as (int, int) pairs.
-
-    The snapshot id is read as an integer: a float cannot hold its 19 digits.
-    """
-    rows = []
-    for line in text.splitlines():
-        snapshot_id, staged_ms = line.split("|")
-        rows.append((int(snapshot_id), int(float(staged_ms))))
-    return rows
-
-
-def segment_lags(ledger_rows, snapshot_ms):
-    """Seconds from each segment's staging to its snapshot's commit time.
-
-    ledger_rows: (published_snapshot_id, staged_at in epoch ms) per published
-    segment. Returns the lags and the count of segments whose snapshot the
-    remote table does not list.
-    """
-    lags, unknown = [], 0
-    for snapshot_id, staged_ms in ledger_rows:
-        if snapshot_id not in snapshot_ms:
-            unknown += 1
-        else:
-            lags.append((snapshot_ms[snapshot_id] - staged_ms) / 1000.0)
-    return lags, unknown
+def setting_seconds(db, name):
+    return int(db.value(
+        "SELECT (setting::bigint * CASE unit WHEN 'ms' THEN 1 ELSE 1000 END) / 1000"
+        f" FROM pg_settings WHERE name = {literal(name)}"))
 
 
 def main(argv=None):
@@ -261,6 +327,9 @@ def main(argv=None):
                     help="the commit the server was built from, for the receipt")
     ap.add_argument("--build", default="unknown",
                     help="the build type (for example cassert or release), for the receipt")
+    ap.add_argument("--fixture", action="append", default=[],
+                    help="a fixture's name and version or image digest, for the"
+                         " receipt; repeat for each")
     ap.add_argument("--receipt", help="write the receipt as JSON to this path")
     args = ap.parse_args(argv)
     if args.rate <= 0 or args.duration <= 0:
@@ -268,33 +337,33 @@ def main(argv=None):
 
     db = Psql(args.psql, args.dbname)
     if db.value("SELECT count(*) FROM pg_stat_activity"
-                " WHERE backend_type = 'lakehouse publisher'") == "0":
-        raise SystemExit("no lakehouse publisher worker is running on this server")
+                " WHERE backend_type = 'lakehouse publisher'"
+                " AND datname = current_database()") == "0":
+        raise SystemExit("no lakehouse publisher worker serves this database")
+    if db.value("SHOW track_commit_timestamp") != "on":
+        raise SystemExit("the drill needs track_commit_timestamp = on (set at server start)")
     version = db.value("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
     if not version:
         raise SystemExit("the lakehouse extension is not installed in this database")
-    delay_s = int(db.value(
-        "SELECT (setting::bigint * CASE unit WHEN 'ms' THEN 1 ELSE 1000 END) / 1000"
-        " FROM pg_settings WHERE name = 'lakehouse.publish_max_delay'"))
-    lag_s = int(db.value(
-        "SELECT (setting::bigint * CASE unit WHEN 'ms' THEN 1 ELSE 1000 END) / 1000"
-        " FROM pg_settings WHERE name = 'lakehouse.publish_max_lag'"))
+    delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
+    lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
     target_bytes = db.value("SHOW lakehouse.publish_target_bytes")
-    bound_s = delay_s + lag_s
+    bound_s = bound_seconds(delay_s, lag_s)
 
     prefix = catalog_prefix(args.catalog, args.warehouse)
-    create_remote(args.catalog, prefix)
+    created_namespace = create_remote(args.catalog, prefix)
     created_sql = False
     try:
         db.run(f"""
             CREATE FOREIGN DATA WRAPPER {WRAPPER}
                 HANDLER lakehouse.lakehouse_fdw_handler;
             CREATE SERVER {SERVER} FOREIGN DATA WRAPPER {WRAPPER}
-                OPTIONS (endpoint '{args.catalog}', warehouse '{args.warehouse}',
-                         s3_endpoint '{args.s3}');
+                OPTIONS (endpoint {literal(args.catalog)},
+                         warehouse {literal(args.warehouse)},
+                         s3_endpoint {literal(args.s3)});
             CREATE USER MAPPING FOR CURRENT_USER SERVER {SERVER}
-                OPTIONS (s3_access_key '{args.s3_access_key}',
-                         s3_secret_key '{args.s3_secret_key}');
+                OPTIONS (s3_access_key {literal(args.s3_access_key)},
+                         s3_secret_key {literal(args.s3_secret_key)});
             CREATE TABLE {LOCAL_TABLE} (id bigint, val text) USING lakehouse
                 WITH (write_mode = 'staged', auto_publish = 'on');
             SELECT lakehouse.attach_table('{LOCAL_TABLE}'::regclass,
@@ -302,14 +371,11 @@ def main(argv=None):
         """)
         created_sql = True
 
-        started_wall = time.time()
-        ages = []
+        # appended to and read by one thread each; read here after the join
+        ages, loads = [], []
         sample_errors = [0]
         worst_failures = [0]
-        loads = []
-        worst_sample_at = [started_wall]
-        inserted = [0]
-        insert_errors = [0]
+        worst_sample_at = [time.time()]
         stop_sampling = threading.Event()
 
         def sampler():
@@ -322,9 +388,9 @@ def main(argv=None):
                         " FROM lakehouse.publication_status"
                         f" WHERE relation = '{LOCAL_TABLE}'::regclass")
                     age, fails = out.split()
-                    ages.append(float(age))
-                    if float(age) >= max(ages):
+                    if not ages or float(age) > max(ages):
                         worst_sample_at[0] = time.time()
+                    ages.append(float(age))
                     worst_failures[0] = max(worst_failures[0], int(fails))
                 except (subprocess.CalledProcessError, ValueError):
                     sample_errors[0] += 1
@@ -341,7 +407,9 @@ def main(argv=None):
         watcher.start()
         period = 1.0 / args.rate
         t0 = time.monotonic()
-        n = 0
+        n = inserted = insert_errors = 0
+        last_done = t0
+        worst_insert_gap = 0.0
         while True:
             due = t0 + n * period
             now = time.monotonic()
@@ -351,58 +419,65 @@ def main(argv=None):
                 time.sleep(due - now)
             try:
                 db.run(f"INSERT INTO {LOCAL_TABLE} VALUES ({n}, 'drill-{n}')")
-                inserted[0] += 1
+                inserted += 1
             except subprocess.CalledProcessError:
-                insert_errors[0] += 1
+                insert_errors += 1
+            done = time.monotonic()
+            worst_insert_gap = max(worst_insert_gap, done - last_done)
+            last_done = done
             n += 1
         insert_seconds = time.monotonic() - t0
 
         # the last rows are published within the bound; allow one publish more
+        pending_sql = ("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+                       f" WHERE relid = '{LOCAL_TABLE}'::regclass AND NOT published")
         drain_deadline = time.monotonic() + bound_s + 30
         while time.monotonic() < drain_deadline:
-            if db.value("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
-                        f" WHERE relid = '{LOCAL_TABLE}'::regclass AND NOT published") == "0":
+            if db.value(pending_sql) == "0":
                 break
             time.sleep(1)
         drain_seconds = time.monotonic() - t0 - insert_seconds
         stop_sampling.set()
         watcher.join(timeout=30)
 
-        unpublished = int(db.value(
-            "SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
-            f" WHERE relid = '{LOCAL_TABLE}'::regclass AND NOT published"))
+        unpublished = int(db.value(pending_sql))
         published_rows = int(db.value(
             "SELECT coalesce(sum(row_count), 0) FROM lakehouse.lakehouse_delta_segments"
             f" WHERE relid = '{LOCAL_TABLE}'::regclass AND published"))
-        # a failure that a later success cleared is seen only by the sampler
-        failures = worst_failures[0]
-        read_rows = int(db.value(
-            f"SELECT count(*) FROM (SELECT DISTINCT id FROM {LOCAL_TABLE}) t"))
-        total_rows = int(db.value(f"SELECT count(*) FROM {LOCAL_TABLE}"))
+        read_rows, distinct_ids, wrong_values = (int(x) for x in db.value(
+            "SELECT count(*), count(DISTINCT id),"
+            " count(*) FILTER (WHERE val IS DISTINCT FROM 'drill-' || id"
+            f" OR id NOT BETWEEN 0 AND {n - 1})"
+            f" FROM {LOCAL_TABLE}").split("|"))
         snapshot_ms = remote_snapshots(args.catalog, prefix) or {}
         ledger = parse_ledger(db.value(
-            "SELECT published_snapshot_id, extract(epoch FROM staged_at) * 1000"
+            "SELECT published_snapshot_id, extract(epoch FROM staged_at) * 1000,"
+            " extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000, xmin"
             " FROM lakehouse.lakehouse_delta_segments"
             f" WHERE relid = '{LOCAL_TABLE}'::regclass AND published"))
-        lags, unknown_snapshots = segment_lags(ledger, snapshot_ms)
-        waits, publishes = decompose(ledger, snapshot_ms)
-        worst_staged_ms = max(
-            ((snapshot_ms[sid] - staged, staged) for sid, staged in ledger
-             if sid in snapshot_ms), default=(0, 0))[1]
+        lags, without_commit_time = ledger_lags(ledger)
+        staged_to_stamp, stamp_to_commit = around_stamp(ledger, snapshot_ms)
+        worst_row = max((r for r in ledger if r[2] is not None),
+                        key=lambda r: r[2] - r[1], default=None)
 
-        expected_samples = int(insert_seconds + drain_seconds)
-        reasons = judge(ages, bound_s, inserted[0], published_rows, read_rows,
-                        failures, unpublished, expected_samples, lags,
-                        unknown_snapshots)
-        if total_rows != read_rows:
-            reasons.append(f"the table returns {total_rows} rows but {read_rows} distinct ids")
-        if insert_errors[0]:
-            reasons.append(f"{insert_errors[0]} inserts failed")
+        run = {
+            "bound_s": bound_s, "ages": ages, "lags": lags,
+            "expected_samples": int(insert_seconds + drain_seconds),
+            "sample_errors": sample_errors[0],
+            "segments_without_commit_time": without_commit_time,
+            "inserted": inserted, "insert_errors": insert_errors,
+            "achieved_rate": inserted / insert_seconds, "declared_rate": args.rate,
+            "failures": worst_failures[0], "unpublished_at_end": unpublished,
+            "published_rows": published_rows, "read_rows": read_rows,
+            "distinct_ids": distinct_ids, "wrong_values": wrong_values,
+        }
+        reasons = judge(run)
         receipt = {
             "drill": "publication load drill (module 04c, R2 gate)",
             "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
             "commit": args.commit,
             "build": args.build,
+            "fixtures": args.fixture,
             "extension_version": version,
             "started_utc": utc(started),
             "settings": {
@@ -410,42 +485,50 @@ def main(argv=None):
                 "publish_max_lag_s": lag_s,
                 "publish_target_bytes": target_bytes,
             },
+            "bound_s": bound_s,
+            "bound_rule": "publish_max_delay + min(publish_max_lag, publish_max_delay)",
             "load": {
                 "declared_rate_per_s": args.rate,
                 "declared_duration_s": args.duration,
-                "rows_inserted": inserted[0],
-                "achieved_rate_per_s": round(inserted[0] / insert_seconds, 2),
+                "rows_inserted": inserted,
+                "inserts_failed": insert_errors,
+                "achieved_rate_per_s": round(run["achieved_rate"], 2),
+                "longest_gap_between_inserts_s": round(worst_insert_gap, 2),
                 "insert_seconds": round(insert_seconds, 1),
                 "drain_seconds": round(drain_seconds, 1),
             },
-            "oldest_unpublished_age": summarize(ages),
-            "age_method": "one-second samples of lakehouse.publication_status.oldest_age"
-                          " during the inserts and the drain; nearest-rank percentiles."
-                          " The samples run in step with the inserts, so they can miss"
-                          " the peak just before a publish by up to a second",
+            "sampled_oldest_age": summarize(ages),
+            "sampled_method": "one-second samples of lakehouse.publication_status.oldest_age"
+                              " during the inserts and the drain. They run in step with"
+                              " the inserts and can miss the peak before a publish by up"
+                              " to a second",
             "worst_sample_at_utc": utc(worst_sample_at[0]),
-            "segment_publication_lag": summarize(lags),
-            "worst_lag_staged_at_utc": utc(worst_staged_ms / 1000.0),
-            "lag_method": "for every published segment, its snapshot's timestamp-ms in"
-                          " the remote table minus its staged_at in the ledger; both"
-                          " are read from this host's clock",
-            "wait_before_claim": (summarize(waits) if waits is not None else
-                                  "not computed: a publish took the claim cap of"
-                                  f" {CLAIM_CAP} segments"),
-            "claim_to_commit": (summarize(publishes) if publishes is not None else
-                                "not computed, for the same reason"),
-            "split_method": "per snapshot: its newest segment's staged_at stands for the"
-                            " worker's claim (to within one insert period); the wait is"
-                            " that minus its oldest segment's staged_at, and the publish"
-                            " is the snapshot's timestamp-ms minus it",
-            "bound_s": bound_s,
+            "samples_failed": sample_errors[0],
+            "ledger_lag": summarize(lags),
+            "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of"
+                                 " its ledger row (the commit that marked it published)"
+                                 " minus its staged_at (the start of the inserting"
+                                 " transaction)",
+            "worst_lag_staged_at_utc": utc(worst_row[1] / 1000.0) if worst_row else None,
+            "publishes": len(staged_to_stamp),
+            "staged_to_first_snapshot_stamp": summarize(staged_to_stamp),
+            "first_snapshot_stamp_to_ledger_commit": summarize(stamp_to_commit),
+            "stamp_method": "per publish (one ledger commit): the stamp is the smallest"
+                            " timestamp-ms of its snapshots, taken by the writer after the"
+                            " claim and before the uploads and the catalog commit. The"
+                            " first interval starts at the publish's oldest staged_at and"
+                            " bounds the wait for the claim from above; the second bounds"
+                            " the publish's duration from below",
             "host_load_1min": ({"min": min(loads), "max": max(loads)} if loads
                                else "not available on this platform"),
-            "sample_errors": sample_errors[0],
-            "worst_consecutive_publish_failures": failures,
+            "worst_consecutive_publish_failures": worst_failures[0],
             "unpublished_segments_at_end": unpublished,
             "rows_in_published_segments": published_rows,
-            "rows_read_back": total_rows,
+            "rows_read_back": read_rows,
+            "distinct_ids_read_back": distinct_ids,
+            "rows_with_a_wrong_value": wrong_values,
+            "read_back_method": "through the extension's reader; no independent read of"
+                                " the remote table",
             "remote_snapshots": len(snapshot_ms),
             "verdict": "PASS" if not reasons else "FAIL",
             "reasons": reasons,
@@ -463,8 +546,9 @@ def main(argv=None):
                        f" DROP FOREIGN DATA WRAPPER IF EXISTS {WRAPPER} CASCADE")
             except subprocess.CalledProcessError:
                 print("cleanup: could not drop the drill's SQL objects", file=sys.stderr)
-        if not drop_remote(args.catalog, prefix):
-            print("cleanup: could not drop the drill's remote table", file=sys.stderr)
+        if not drop_remote(args.catalog, prefix, created_namespace):
+            print("cleanup: could not drop the drill's remote table or namespace",
+                  file=sys.stderr)
 
 
 if __name__ == "__main__":
