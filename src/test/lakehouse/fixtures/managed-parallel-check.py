@@ -244,7 +244,8 @@ def check_cursor_identity(db, headers):
     with login(db, os.environ["PGUSER"]) as run:
         run("BEGIN")
         run(SERIAL + "SET LOCAL lakehouse.stats_source = recorded; "
-            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0")
+            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0; "
+            "SET LOCAL lakehouse.table_max_age = 0")
         run("CREATE ROLE par_peer NOLOGIN")
         run("CREATE USER MAPPING FOR par_peer SERVER catalog OPTIONS "
             "(s3_access_key 'peer', s3_secret_key 'fixture-secret')")
@@ -311,7 +312,8 @@ def check_cursor_overlay(db, calls, route, total):
         run("SET LOCAL parallel_setup_cost = 1e12; SET LOCAL lakehouse.scan_helpers = 2; "
             "SET LOCAL lakehouse.instance_cache = off; "
             "SET LOCAL lakehouse.stats_source = recorded; "
-            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0")
+            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0; "
+            "SET LOCAL lakehouse.table_max_age = 0")
         run("SAVEPOINT outer_write")
         run("UPDATE events SET score = -1 WHERE score = 0")
         run("SAVEPOINT inner_write")
@@ -1266,7 +1268,8 @@ def exercise(db, directory):
         planned = planning_loads(PARALLEL, scope_join, (route,))
         assert len(one_load) == planned, ("two scans of one table take the plan's loadTable "
                                           "under the defaults", planned, one_load)
-        scope_off = "SET lakehouse.reuse_scope = off; "
+        # no table answers kept (spec 23 §4): each scan asks for its table
+        scope_off = "SET lakehouse.reuse_scope = off; SET lakehouse.table_max_age = 0; "
         n_before = len(calls)
         assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]

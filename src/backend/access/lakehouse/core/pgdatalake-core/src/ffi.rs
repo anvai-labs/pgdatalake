@@ -4021,6 +4021,9 @@ pub struct PgDatalakeRequestStats {
     pub invalidated_discards: u64,
     /// Probes answered 401 or 403.
     pub auth_failures: u64,
+    /// Table answers kept across statements that a lookup used instead of
+    /// a load-table request (spec 23 §4, `lakehouse.table_max_age`).
+    pub table_answers_used: u64,
 }
 
 impl PgDatalakeRequestStats {
@@ -4039,6 +4042,8 @@ impl PgDatalakeRequestStats {
             validated_reuses: reuse.validated_reuses,
             invalidated_discards: reuse.invalidated_discards,
             auth_failures: reuse.auth_failures,
+            // The export fills this in too.
+            table_answers_used: 0,
         }
     }
 }
@@ -4055,6 +4060,10 @@ pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequ
             crate::reuse::store::snapshot(),
             crate::reuse::scope::paused() as u64,
         );
+        #[cfg(feature = "host-integration")]
+        {
+            out.table_answers_used = crate::reuse::table_answers::used();
+        }
     }
 }
 
@@ -4066,6 +4075,8 @@ pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequ
 pub unsafe extern "C" fn pg_datalake_core_request_stats_reset() {
     crate::reuse::meter::reset();
     crate::reuse::store::reset();
+    #[cfg(feature = "host-integration")]
+    crate::reuse::table_answers::reset_used();
 }
 
 /// Statement reuse policy codes (spec 23 §4).
@@ -4256,6 +4267,50 @@ pub unsafe extern "C" fn pg_datalake_catalog_batch_load(
 #[no_mangle]
 pub extern "C" fn pg_datalake_catalog_batch_open() -> bool {
     contained("catalog batch open", false, crate::catalog_batch::open)
+}
+
+/// The default of `lakehouse.table_max_age`, in seconds.
+pub const PG_DATALAKE_TABLE_MAX_AGE_DEFAULT: i32 = 300;
+
+/// The ceiling of `lakehouse.table_max_age`, in seconds.
+pub const PG_DATALAKE_TABLE_MAX_AGE_MAX: i32 = 600;
+
+/// How long this backend keeps each table's load-table answer across its
+/// statements (spec 23 §4, "Table answers across statements";
+/// `lakehouse.table_max_age`). Zero keeps nothing. Any change drops what
+/// was kept.
+///
+/// # Safety
+/// No pointers; always safe.
+#[cfg(feature = "host-integration")]
+#[no_mangle]
+pub extern "C" fn pg_datalake_table_answers_max_age_set(seconds: i32) {
+    contained("table answer age", (), || {
+        crate::reuse::table_answers::set_max_age(std::time::Duration::from_secs(
+            u64::try_from(seconds).unwrap_or(0),
+        ));
+    });
+}
+
+/// Register the instance-wide catalog write epoch: `read` returns it, `bump`
+/// moves it after every commit or table creation this process sends. Both
+/// are called on the calling thread from inside the core and must never
+/// throw. Called once when the library loads; NULL leaves the core on its
+/// process-local epoch.
+///
+/// # Safety
+/// The function pointers must be NULL or valid for the process's lifetime.
+#[cfg(feature = "host-integration")]
+#[no_mangle]
+pub extern "C" fn pg_datalake_table_answers_epoch_hooks(
+    read: Option<extern "C" fn() -> u64>,
+    bump: Option<extern "C" fn()>,
+) {
+    contained("table answer epoch", (), || {
+        if let (Some(read), Some(bump)) = (read, bump) {
+            crate::reuse::table_answers::set_epoch_hooks(read, bump);
+        }
+    });
 }
 
 /// The ceiling of `lakehouse.catalog_concurrency`: the most table lookups one

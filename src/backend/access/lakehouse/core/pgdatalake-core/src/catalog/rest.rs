@@ -670,7 +670,7 @@ impl RestCatalog {
             "schema": schema,
             "properties": {},
         });
-        let resp = self
+        let sent = self
             .inner
             .post(&url)
             .bearer_auth(
@@ -680,8 +680,12 @@ impl RestCatalog {
             )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&payload).map_err(|e| RestError::Http(e.to_string()))?)
-            .send()
-            .map_err(|e| RestError::Http(e.to_string()))?;
+            .send();
+        // A table created by this instance: no backend uses an answer kept
+        // before (spec 23 §4, "Table answers across statements").
+        #[cfg(feature = "host-integration")]
+        crate::reuse::table_answers::moved();
+        let resp = sent.map_err(|e| RestError::Http(e.to_string()))?;
         let status = resp.status();
         // 409 (table already exists) surfaces as Conflict — typed, so the
         // create_remote caller reacts by error KIND, never by searching

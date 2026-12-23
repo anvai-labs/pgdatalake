@@ -108,6 +108,7 @@ pub(crate) fn load_all(
         });
     }
     let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
+    let asked_at = crate::reuse::table_answers::epoch();
     // no client: each walk asks for itself
     let Ok(http) = crate::catalog::rest::RestCatalog::batch_client() else {
         return Ok(Report::default());
@@ -141,6 +142,7 @@ pub(crate) fn load_all(
                 config: item.config.clone(),
                 s3: item.s3.clone(),
                 fresh_config: item.fresh_config,
+                asked_at,
             },
         );
     }
@@ -172,7 +174,11 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         let Some(key) = client.observation_key(&namespace, &lookup.table) else {
             continue;
         };
-        if client.catalog().is_scoped() || !seen.insert(key) || scope::planned_or_batched(&key) {
+        if client.catalog().is_scoped()
+            || !seen.insert(key)
+            || scope::planned_or_batched(&key)
+            || crate::reuse::table_answers::holds(&key)
+        {
             continue;
         }
         chosen.push((lookup, key));

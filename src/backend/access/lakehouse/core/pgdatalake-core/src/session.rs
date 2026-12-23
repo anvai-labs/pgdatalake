@@ -18,7 +18,7 @@ use crate::catalog::commit::CommitCatalog as _;
 use crate::catalog::publication::{REWRITE_KEY, REWRITE_LIST, REWRITE_OUTPUTS};
 use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
-use crate::reuse::{config_cache, scope};
+use crate::reuse::{config_cache, scope, table_answers};
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::S3Options;
 
@@ -951,10 +951,67 @@ impl CatalogClient {
         table: &str,
     ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
     {
+        // The backend's answer for this table, while it is young enough and
+        // no write of this instance has moved the epoch since (spec 23 §4,
+        // "Table answers across statements"): no request at all.
+        let observed = self.observation_key(namespace, table);
+        if let Some((pointer, s3)) = observed.as_ref().and_then(table_answers::answer) {
+            return Ok((table_answers::as_load(pointer), s3));
+        }
         let (config, asked) = self.lent_config()?;
+        let asked_at = table_answers::epoch();
         match self.rest.load_table(namespace, table) {
-            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
-            Err(error) => self.after_failed_load(namespace, table, &error, asked),
+            Ok(lt) => {
+                let s3 = self.s3_client.merged(&config);
+                if let Some(observed) = observed {
+                    table_answers::remember(observed, &lt, &config, &s3, asked_at);
+                }
+                Ok((lt, s3))
+            }
+            Err(error) => {
+                if let Some(observed) = observed.as_ref() {
+                    table_answers::forget(observed);
+                }
+                self.after_failed_load(namespace, table, &error, asked)
+            }
+        }
+    }
+
+    /// `load`, and the metadata at its pointer read as `observe_loaded`
+    /// reads it, keeping the observation under `keep`. An answer the backend
+    /// kept whose pointer cannot be read any more (expired metadata, a
+    /// dropped table) is dropped, and the table is loaded again at once.
+    fn load_observed(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        keep: Option<[u8; 32]>,
+    ) -> Result<
+        (
+            crate::catalog::types::LoadTableResult,
+            S3Options,
+            Arc<scope::TableObservation>,
+        ),
+        crate::storage::StorageError,
+    > {
+        let observed = self.observation_key(namespace, table);
+        let kept = observed.as_ref().is_some_and(table_answers::holds);
+        let (lt, s3) = self.load(namespace, table)?;
+        match Self::observe_loaded(&lt.metadata_location, &s3, keep) {
+            Ok(observation) => Ok((lt, s3, observation)),
+            Err(error) => {
+                // a pointer that cannot be read is never kept; one that was
+                // kept is asked for again, one the catalog just gave is not
+                if let Some(observed) = observed.as_ref() {
+                    table_answers::forget(observed);
+                }
+                if !kept {
+                    return Err(error);
+                }
+                let (lt, s3) = self.load(namespace, table)?;
+                let observation = Self::observe_loaded(&lt.metadata_location, &s3, keep)?;
+                Ok((lt, s3, observation))
+            }
         }
     }
 
@@ -1100,8 +1157,8 @@ impl CatalogClient {
                 return Ok(observation);
             }
         }
-        let (lt, s3) = self.load(namespace, table)?;
-        Self::observe_loaded(&lt.metadata_location, &s3, key)
+        self.load_observed(namespace, table, key)
+            .map(|(_, _, observation)| observation)
     }
 
     /// The key an observation of `namespace.table` is kept under: one
@@ -1154,9 +1211,26 @@ impl CatalogClient {
         let batched = self
             .observation_key(namespace, table)
             .and_then(|observed| scope::take_batched_load(&observed));
+        // whether the answer below is one the backend kept, not one the
+        // catalog gives now
+        let was_kept = batched.is_none()
+            && self
+                .observation_key(namespace, table)
+                .is_some_and(|observed| table_answers::holds(&observed));
         let (lt, s3) = match batched {
             Some(batched) => match batched.answer {
-                Ok(lt) => (lt, batched.s3),
+                Ok(lt) => {
+                    if let Some(observed) = self.observation_key(namespace, table) {
+                        table_answers::remember(
+                            observed,
+                            &lt,
+                            &batched.config,
+                            &batched.s3,
+                            batched.asked_at,
+                        );
+                    }
+                    (lt, batched.s3)
+                }
                 // Another walk of this cycle has renewed the configuration
                 // since the batch asked (it followed a moved route): this
                 // walk loads under the new one, as it would have.
@@ -1186,7 +1260,25 @@ impl CatalogClient {
         if let Some(stats) = crate::stats_head::lookup(&key, &lt.metadata_location, table_uuid) {
             return Ok((stats, true));
         }
-        let observation = Self::observe_loaded(&lt.metadata_location, &s3, None)?;
+        let observation = match Self::observe_loaded(&lt.metadata_location, &s3, None) {
+            Ok(observation) => observation,
+            // a kept answer whose pointer cannot be read any more: drop it
+            // and walk the table afresh; a pointer the catalog just gave
+            // that cannot be read fails the walk, and is not kept either
+            Err(error) => {
+                if let Some(observed) = self.observation_key(namespace, table) {
+                    table_answers::forget(&observed);
+                }
+                if !was_kept {
+                    return Err(error.into());
+                }
+                let (lt, s3, observation) = self.load_observed(namespace, table, None)?;
+                if let Some(observed) = self.observation_key(namespace, table) {
+                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3);
+                }
+                observation
+            }
+        };
         let plan = observation.plan(selector, None)?;
         plan.validate_task_readers(false)?;
         let schema = observation.schema()?;

@@ -188,6 +188,7 @@ extern bool lakehouse_parallel_small_ranges;
 extern int	lakehouse_range_prefetch_concurrency;
 extern int	lakehouse_catalog_concurrency;
 extern void lakehouse_stats_batch_level(PlannerInfo *root, bool built);
+extern void lakehouse_catalog_epoch_init(void);
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,

@@ -291,8 +291,11 @@ Three rules make the reuse tiers satisfy them:
   callback. The core joins only a scope the host is running. A scan opened
   at any other time gets an implicit per-call scope.
 - **R3 — cross-statement reuse validates before it serves.** The catalog
-  pointer is re-read every statement. A conditional GET decides whether cached
-  bytes may be reused. A refusal fails closed.
+  pointer is re-read every statement, except where the backend keeps the
+  table's answer within `lakehouse.table_max_age` and no commit of this
+  instance has been sent since ([§4](#table-answers-across-statements--2026-12-22)).
+  A conditional GET decides whether cached bytes may be reused. A refusal
+  fails closed.
 
 ## 4. Slice 1 — statement scope (implemented)
 
@@ -730,6 +733,82 @@ backend's statistics memo does not hold its table, and the executor's own
 first observation of each table; the executor batch is the next step.
 [Batch](../../src/backend/access/lakehouse/core/pgdatalake-core/src/catalog_batch.rs) ·
 [Host](../../src/backend/access/lakehouse/fdw_stats.c)
+
+### Table answers across statements · 2026-12-22
+
+With the configuration kept and the lookups of a level sent together, a
+statement still asked the catalog for each of its tables: about 28 ms a
+table on the qualification rig, on every statement, for an answer that
+changes only when someone commits.
+
+**What changes.** A backend keeps each table's load-table answer, the
+metadata pointer and the storage options its configuration merged, for at
+most `lakehouse.table_max_age` (`USERSET`, seconds, 0 to 600, default 300;
+`reuse/table_answers.rs`). Within that age a statement's lookup of the table
+takes the kept answer and sends no request: neither the load-table request
+nor the configuration request the lookup would make. The key is the
+observation key of §4: the catalog, its token, the storage credentials, the
+namespace and the table. The answer is kept when a walk, a statement or a
+batched lookup gets it from the catalog. The metadata, manifest list and
+manifests are read at the kept pointer as at an answered one, through the
+same handles and the same validation (§6).
+
+**What ends a kept answer.**
+
+- Age: an answer older than the setting is not used, and is dropped.
+- A commit of this instance: each commit request or table creation this
+  instance sends to a catalog, whatever its outcome, moves an
+  instance-wide count (`catalog_epoch.c`). An answer kept under an older
+  count is not used, in any backend. The count sits in the instance's
+  shared memory when the library is preloaded and in a named DSM segment
+  otherwise, attached when the library loads. So a backend reads a write
+  of its own, of another backend or of the publisher in its next
+  statement.
+- A failure: a refusal or a 404 for the table drops its answer, as does a
+  kept pointer whose metadata cannot be read. The table is then loaded
+  again in the same lookup, and the new answer is kept.
+- A change of the setting, including `RESET`, a rollback and the end of a
+  `SET LOCAL`, drops every answer the backend kept.
+
+**What is never kept.** An answer whose catalog sends storage credentials
+with the configuration or the table, or one whose credentials come from
+the server's options, the same rule as the configuration's (§4). A lookup
+with no observation key also keeps nothing (a token provider, a bound or
+scoped read). Writes never use a kept answer: a write session asks the
+catalog afresh (§4) and its commit then moves the count.
+
+**The trade-off.** A commit by another engine (Trino, Spark, another
+PostgreSQL instance) is unseen for up to the age: a statement within it
+reads the table at the pointer kept before. `SET lakehouse.table_max_age =
+0` gives every statement a fresh answer, as before this change. A statement
+that writes a table while reading it (`INSERT INTO t SELECT … FROM t`)
+reads through the kept answer and writes on the catalog's current head,
+which an external commit may have moved. The setting grants nothing:
+everything read at a kept pointer is still read under the session's own
+credentials and validated as in §6, and a revoked catalog grant is seen
+within the age. The ceiling is the configuration's.
+
+**Trace.** `lakehouse.request_stats()` counts the kept answers used,
+`table_answers_used`: each one is a load-table request not sent.
+
+**Tests.** The core's tests (`reuse/table_answers.rs`) pin a kept answer
+to no catalog request, an age of zero to the old shape, age expiry, a
+commit to no answer kept before it, other credentials to another key, a
+vending catalog to nothing kept, a pointer that cannot be read any more to
+one more load-table request, and a new setting to an empty memory.
+`table-answers-check.py` pins it against the live catalog: a kept answer
+sends nothing, a Trino commit is unseen within the age and seen at zero,
+and an FDW insert from another backend or from the backend itself is read
+by the next statement. `fdw-dynamic-stats-check.py` pins a two-table plan
+to no catalog request once its answers are kept. The fixtures that pin
+per-statement request shapes, or read after another engine's commit in one
+backend, set the age to zero.
+
+What remains: the metadata objects read at a kept pointer are still
+validated (§6) when `lakehouse.validation_max_age` does not cover them.
+The executor batch is still the next step for a first statement.
+[Table answers](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/table_answers.rs) ·
+[Epoch](../../src/backend/access/lakehouse/catalog_epoch.c)
 
 ### Scoped PostgreSQL reads · proposed 2026-12-13
 
@@ -2145,6 +2224,18 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-22
+
+R3's “The catalog pointer is re-read every statement”, §4's “A commit by
+another engine in between is seen by the next statement”, and the REST
+configuration lifetime's “Neither setting skips a new statement's table
+lookup” held for every statement until 2026-12-22. They still hold with
+`lakehouse.table_max_age = 0`, and the last still holds of the two settings
+it names. Since then a backend uses a table's answer it kept within the
+age, when no commit of this instance has been sent since; another engine's
+commit is seen once the age has passed (§4, "Table answers across
+statements").
 
 ## Superseded · 2026-12-18
 

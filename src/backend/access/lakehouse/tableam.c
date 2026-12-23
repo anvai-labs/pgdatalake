@@ -7259,6 +7259,8 @@ _PG_init(void)
 		 */
 		install_lakehouse_count_exec();
 		lakehouse_stats_provider_init();
+		/* every process that may commit moves the instance's epoch */
+		lakehouse_catalog_epoch_init();
 		install_lakehouse_managed_scan();
 		install_lakehouse_managed_identity();
 		install_lakehouse_managed_ddl();
