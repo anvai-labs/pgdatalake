@@ -17,7 +17,10 @@
 # lakehouse extension reachable via psql. Defaults match the dev instance:
 #   PGHOST/PGPORT/PGUSER/PGDATABASE  (localhost:52018 postgres/postgres)
 #   PSQL    psql binary
-#   PDI_VENV    host venv holding pyiceberg (default /tmp/pdi-venv); run
+#   PDI_VENV    host venv holding pyiceberg[pyarrow] and s3fs (default
+#               /tmp/pdi-venv; Python 3.12, the image's version). s3fs is
+#               needed because Lakekeeper's table config selects remote
+#               signing, which PyIceberg serves through its fsspec IO. Run
 #               INSIDE the fixture docker network — the `smoke` warehouse's
 #               storage profile carries the docker-internal S3 endpoint
 #               (s3:9000), so host-side pyiceberg scans cannot reach it
@@ -69,6 +72,21 @@ TBL=staged_pub
 REMTBL="$NS.$TBL"
 
 echo "== staged-publish acceptance: $REMTBL =="
+
+psql_run() {
+    "$PSQL" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
+        -v ON_ERROR_STOP=1 "$@"
+}
+
+# --- publisher race guard ---------------------------------------------------
+# the background worker (backend_type "lakehouse publisher") publishes every
+# opted-in table of its database; this script proves the MANUAL path, so it
+# refuses to run beside a worker. First of all, before anything is created.
+PUBWORKERS=$(psql_run -tAq -c "SELECT count(*) FROM pg_stat_activity
+    WHERE backend_type = 'lakehouse publisher'")
+[ "$PUBWORKERS" = "0" ] || { echo "FAIL: $PUBWORKERS lakehouse publisher worker(s) running — stop them (restart with lakehouse.publisher_enabled=off, or use a fresh instance) before running this acceptance"; exit 1; }
+echo "publisher race guard: no publisher worker running OK"
+
 # in-container hostnames: lakekeeper:8181 / s3:9000 (docker-internal)
 PDI <<PYEOF
 import pyarrow as pa
@@ -92,15 +110,11 @@ cat.create_table("$REMTBL", schema=schema,
 print("remote table created: $REMTBL (0 snapshots)")
 PYEOF
 
-psql_run() {
-    "$PSQL" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
-        -v ON_ERROR_STOP=1 "$@"
-}
-
 # clean recreate: CASCADE drops any stale server/user-mapping OPTIONS, so
 # edited credentials in this script always take effect on re-runs (the old
 # idempotent-create guards silently kept the OLD options)
 psql_run -q <<EOF
+CREATE EXTENSION IF NOT EXISTS lakehouse;
 DROP TABLE IF EXISTS pub_$TBL CASCADE;
 DROP FOREIGN DATA WRAPPER IF EXISTS pubcheck_wrapper CASCADE;
 CREATE FOREIGN DATA WRAPPER pubcheck_wrapper
@@ -115,16 +129,6 @@ CREATE USER MAPPING FOR CURRENT_USER SERVER pubcheck_srv
 CREATE TABLE pub_$TBL (id bigint, val text) USING lakehouse;
 SELECT lakehouse.attach_table('pub_$TBL'::regclass, '$REMTBL', 'pubcheck_srv');
 EOF
-
-# --- publisher race guard ---------------------------------------------------
-# the bgworker ("lakehouse publisher" in pg_stat_activity) loops
-# publish_staged over every managed table; if a prior start_publisher() /
-# preload left one running it can pre-publish or co-publish our segments and
-# break every assertion below. This script wants the MANUAL path only.
-PUBWORKERS=$(psql_run -tAq -c "SELECT count(*) FROM pg_stat_activity
-    WHERE backend_type = 'bg worker' AND query LIKE '%publish%'")
-[ "$PUBWORKERS" = "0" ] || { echo "FAIL: $PUBWORKERS lakehouse publisher bgworker(s) running — stop them (restart without lakehouse.publisher_enabled, or use a fresh instance) before running this acceptance"; exit 1; }
-echo "publisher race guard: no bgworker running OK"
 
 # --- stage TWO transactions: 2 delta segments, nothing remote yet ---------
 psql_run -q <<EOF
@@ -163,10 +167,13 @@ $CAT_PY
 t = cat.load_table("$REMTBL")
 snaps = t.metadata.snapshots
 assert len(snaps) == 1, f"expected exactly ONE snapshot, got {len(snaps)}"
+op = snaps[0].summary.operation.value
+assert op == "append", f"expected an append snapshot, got {op}"
 rows = t.scan().to_arrow().to_pydict()
-ids = sorted(rows["id"])
-assert ids == [1, 2, 3, 4, 5], f"remote rows wrong: {ids}"
-print(f"remote: 1 snapshot, 5 rows OK (snapshot {snaps[0].snapshot_id})")
+got = sorted(zip(rows["id"], rows["val"]))
+want = [(1, "one"), (2, "two"), (3, "three"), (4, "four"), (5, "five")]
+assert got == want, f"remote rows wrong: {got}"
+print(f"remote: 1 append snapshot, 5 rows with their values OK (snapshot {snaps[0].snapshot_id})")
 PYEOF
 
 psql_run -q -c "DROP TABLE pub_$TBL CASCADE"

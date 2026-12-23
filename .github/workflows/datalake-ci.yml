@@ -442,11 +442,25 @@ jobs:
           printf '%s\n' "lakehouse.publish_max_lag = 30" "lakehouse.publish_max_delay = 5" >> "$DEADLINE_PGHOST/data/postgresql.conf"
           pg_ctl -D "$DEADLINE_PGHOST/data" -l "$DEADLINE_PGHOST/server.log" -o "-k $DEADLINE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_database=postgres" -w start
           SERVER_LOG="$DEADLINE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-deadline-check.sh
+          # PyIceberg reads a staged append (M2 gate). The fixture proves the
+          # manual path and must refuse to run beside the publisher worker:
+          # first prove that refusal on this server, whose worker is on
+          python3 -m venv "$RUNNER_TEMP/pdi-venv"
+          "$RUNNER_TEMP/pdi-venv/bin/pip" install --quiet 'pyiceberg[pyarrow]==0.10.0' 'pyarrow==20.0.0' 's3fs==2026.9.0'
+          export PDI_VENV="$RUNNER_TEMP/pdi-venv"
+          guard_rc=0
+          sh src/test/lakehouse/fixtures/staged-publish-check.sh > "$RUNNER_TEMP/staged-guard.log" 2>&1 || guard_rc=$?
+          cat "$RUNNER_TEMP/staged-guard.log"
+          [ "$guard_rc" -ne 0 ] || { echo "FAIL: the staged-publish fixture ran beside a publisher worker"; exit 1; }
+          grep -q 'lakehouse publisher worker(s) running' "$RUNNER_TEMP/staged-guard.log"
           pg_ctl -D "$DEADLINE_PGHOST/data" -m fast -w stop
           # a standby session cannot register the publisher (04b, 06i's hold)
           mkdir -m 700 "$RUNNER_TEMP/standby-smoke"
           sh src/test/lakehouse/fixtures/publisher-standby-check.sh "$RUNNER_TEMP/standby-smoke" 52597
           export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
+          # worker off here: two staged transactions, one manual publish,
+          # then PyIceberg reads one append snapshot with the five rows
+          sh src/test/lakehouse/fixtures/staged-publish-check.sh
           rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
           (
             cd src/backend/access/lakehouse/core
