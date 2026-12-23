@@ -71,6 +71,11 @@ pub(crate) struct Limits {
     pub(crate) caller_bytes: usize,
 }
 
+/// How many times the queue's batch limit the caller may hold collected. The
+/// queue's byte limit, counted once more, is the real bound. This one is for
+/// batches of almost no bytes.
+const COLLECT_BATCHES: usize = 64;
+
 impl Limits {
     /// A worker is useful only with a file, a batch slot and a byte of its
     /// own. The queue itself is shared by all of them.
@@ -315,6 +320,10 @@ pub(crate) struct ScanPool {
     pending: VecDeque<usize>,
     requested: u32,
     visible: bool,
+    // Batches the caller took while it waited for files to open, oldest
+    // first and older than the queue. Only the caller touches them.
+    collected: VecDeque<(OutputBatch, usize)>,
+    collected_bytes: usize,
     /// The first file not chosen or skipped yet.
     next_file: usize,
     files: usize,
@@ -432,6 +441,8 @@ impl ScanPool {
             pending: VecDeque::new(),
             requested: 0,
             visible: false,
+            collected: VecDeque::new(),
+            collected_bytes: 0,
             next_file: if plan_missing { files } else { 0 },
             files,
         };
@@ -582,6 +593,15 @@ impl ScanPool {
                     continue;
                 }
             }
+            if !self.collected.is_empty() {
+                if interrupted() || self.shared.token.is_cancelled() {
+                    return Err(self.fail(UnitError::Cancelled));
+                }
+                self.visible = true;
+                let (batch, bytes) = self.collected.pop_front().expect("checked above");
+                self.collected_bytes -= bytes;
+                return Ok(Pull::Batch(batch));
+            }
             // An empty queue is worth leaving when a worker went idle and a
             // file remains, or when nothing can arrive any more.
             let more = self.next_file < self.files || !self.pending.is_empty();
@@ -629,7 +649,9 @@ impl ScanPool {
     }
 
     /// The backend holds its DSM grant for this call only. Never return
-    /// while a worker can still be inside an authorized open.
+    /// while a worker can still be inside an authorized open. The caller has
+    /// no other work meanwhile, so it takes finished batches: a full queue
+    /// must not stop the workers whose files are open already.
     pub(crate) fn open(
         &mut self,
         grant: u32,
@@ -640,6 +662,7 @@ impl ScanPool {
         }
         self.dispatch(grant)?;
         let since = Instant::now();
+        let most = self.shared.max_batches.saturating_mul(COLLECT_BATCHES);
         loop {
             let mut state = self.shared.lock();
             if self.shared.token.is_cancelled() {
@@ -649,6 +672,17 @@ impl ScanPool {
             if state.opening == 0 {
                 state.work.open += since.elapsed();
                 return Ok(());
+            }
+            while self.collected.len() < most
+                && state.queue.front().is_some_and(|(_, bytes)| {
+                    *bytes <= self.shared.max_bytes - self.collected_bytes
+                })
+            {
+                let (batch, bytes) = state.queue.pop_front().expect("checked above");
+                state.bytes -= bytes;
+                self.collected_bytes += bytes;
+                self.collected.push_back((batch, bytes));
+                self.shared.changed.notify_all();
             }
             drop(self.shared.wait(state));
             if interrupted() {
@@ -716,6 +750,8 @@ impl ScanPool {
         self.requested = 0;
         self.cancel();
         self.join();
+        self.collected.clear();
+        self.collected_bytes = 0;
         let mut state = self.shared.lock();
         state.queue.clear();
         state.bytes = 0;

@@ -2,7 +2,7 @@ use super::*;
 use crate::scan_helpers::TIMEOUT;
 use arrow::array::{ArrayRef, BinaryArray, Int64Array};
 use arrow::record_batch::RecordBatch;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 fn batch(file: u64, start_abs: u64) -> FileBatch {
@@ -862,6 +862,110 @@ fn first_batch(pool: &mut ScanPool) {
     pool.wait_for_running(0);
     // An idle worker and an unopened file do not justify a second open.
     assert!(matches!(poll(pool), Pull::Batch(b) if b.file == 0));
+}
+
+/// `sent[f]` batches of each file on two workers. After the first, files open
+/// in pairs: the second of a pair reports its open only when the other has sent
+/// all its batches. The queue holds two of them, and its bytes `room`.
+fn opening_in_pairs(sent: &'static [u64], room: usize) -> ScanPool {
+    let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
+    let token = plan.token().clone();
+    let finished = AtomicU64::new(0);
+    ScanPool::launch_inner(
+        sent.len(),
+        token.clone(),
+        Limits {
+            bytes: room * batch(0, 0).charge().unwrap(),
+            ..limits(2)
+        },
+        Some(plan),
+        move |file, _, opened, emit| {
+            while file > 0 && file % 2 == 0 && finished.load(Ordering::SeqCst) < file {
+                token.check()?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            opened(RowGroupStats::default(), 0);
+            for start in 0..sent[file as usize] {
+                emit(batch(file, start))?;
+            }
+            finished.fetch_max(file + 1, Ordering::SeqCst);
+            Ok(())
+        },
+        spawn,
+    )
+    .unwrap()
+}
+
+/// Open two files, of which the second never opens, until the other worker
+/// stays blocked. Returns how many batches the workers handed over in all.
+fn handed_over_until_blocked(pool: &mut ScanPool) -> u64 {
+    let shared = pool.shared.clone();
+    let (deadline, mut settled, mut last) = (Instant::now() + TIMEOUT, 0, 0);
+    let stopped = pool.open(2, || {
+        let state = shared.lock();
+        // A full queue alone may have been emptied and filled since the last look.
+        let handed: u64 = state.work.batches.iter().sum();
+        let full = state.turns.len() == 1 && state.queue.len() == 2;
+        settled = if full && handed == last {
+            settled + 1
+        } else {
+            0
+        };
+        last = handed;
+        settled > 5 || Instant::now() > deadline
+    });
+    assert!(matches!(stopped, Err(UnitError::Cancelled)));
+    assert!(settled > 5, "the producer was not blocked");
+    assert!(pool.collected.is_empty(), "a stopped pool keeps nothing");
+    let handed = shared.lock().work.batches.iter().sum();
+    handed
+}
+
+#[test]
+fn the_caller_collects_batches_while_a_file_opens() {
+    let mut pool = opening_in_pairs(&[1, 20, 1], 32);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // Returns only if the first file could send all its batches meanwhile.
+    grant(&mut pool, 2);
+    let seen = drain(pool);
+    let of = |file| -> Vec<_> { seen.iter().filter(|b| b.0 == file).map(|b| b.1).collect() };
+    assert_eq!(of(1), (0..20).collect::<Vec<_>>());
+    assert_eq!(of(2), [0]);
+}
+
+#[test]
+fn what_the_caller_collects_while_a_file_opens_is_bounded() {
+    let mut pool = opening_in_pairs(&[1, 1000, 1], 2);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // One of the first file, two collected and two queued.
+    assert_eq!(handed_over_until_blocked(&mut pool), 5);
+}
+
+#[test]
+fn what_the_caller_collects_while_a_file_opens_is_bounded_in_batches() {
+    // The byte limit alone would hold every batch of a file of nearly empty ones.
+    let mut pool = opening_in_pairs(&[1, 1000, 1], 2000);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // One of the first file, 64 times the queue's two batches collected, two queued.
+    assert_eq!(handed_over_until_blocked(&mut pool), 1 + 64 * 2 + 2);
+}
+
+#[test]
+fn several_opens_share_one_bound_for_what_is_collected() {
+    let mut pool = opening_in_pairs(&[1, 4, 1, 1000, 1], 3);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    grant(&mut pool, 2);
+    pool.wait_for_running(0);
+    let kept = pool.collected.len() as u64;
+    assert!(kept >= 2, "the queue alone holds two of the four");
+    // Both workers are idle, so the next open comes before any delivery.
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    // Files 0 to 2 sent six. Three collected and two queued remain the most.
+    assert_eq!(handed_over_until_blocked(&mut pool), 1 + 3 + 2);
 }
 
 #[test]
