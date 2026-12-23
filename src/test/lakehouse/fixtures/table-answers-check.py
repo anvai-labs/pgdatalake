@@ -15,8 +15,11 @@ ledger (lakehouse.request_stats()).
   the long-lived backend reads it in its next statement.
 - Changing the setting drops what was kept.
 
-The CI clusters run with lakehouse.table_max_age = 0 so the other fixtures pin
-request shapes without the cache; this fixture sets the age itself.
+The CI clusters run at the default age. A fixture that pins per-statement
+request shapes, or reads another engine's commit in one backend, sets
+lakehouse.table_max_age = 0 for itself; most fixtures run each statement in a
+backend of its own and never see a kept answer. This fixture sets the age
+itself.
 """
 
 import importlib

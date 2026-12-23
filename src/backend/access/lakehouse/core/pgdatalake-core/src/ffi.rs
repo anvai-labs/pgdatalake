@@ -4296,10 +4296,12 @@ pub extern "C" fn pg_datalake_table_answers_max_age_set(seconds: i32) {
 }
 
 /// Register the instance-wide catalog write epoch: `read` returns it, `bump`
-/// moves it after every commit or table creation this process sends. Both
-/// are called on the calling thread from inside the core and must never
-/// throw. Called once when the library loads; NULL leaves the core on its
-/// process-local epoch.
+/// moves it after every commit or table creation this process sends, with
+/// `true` when the change's outcome is unknown (the host then makes `read`
+/// return a value no kept answer matches for the ceiling of
+/// `lakehouse.table_max_age`). Both are called on the calling thread from
+/// inside the core and must never throw. Called once when the library loads;
+/// until it is, the core keeps no table answer.
 ///
 /// # Safety
 /// The function pointers must be NULL or valid for the process's lifetime.
@@ -4307,7 +4309,7 @@ pub extern "C" fn pg_datalake_table_answers_max_age_set(seconds: i32) {
 #[no_mangle]
 pub extern "C" fn pg_datalake_table_answers_epoch_hooks(
     read: Option<extern "C" fn() -> u64>,
-    bump: Option<extern "C" fn()>,
+    bump: Option<extern "C" fn(bool)>,
 ) {
     contained("table answer epoch", (), || {
         if let (Some(read), Some(bump)) = (read, bump) {

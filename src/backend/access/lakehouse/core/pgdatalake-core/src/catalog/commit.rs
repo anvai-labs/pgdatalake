@@ -472,6 +472,21 @@ impl RestCatalog {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError> {
+        let result = self.post_commit_payload_once(url, payload);
+        // The catalog may still apply a commit whose outcome is unknown: no
+        // backend of the instance keeps or uses a table answer until it
+        // must have landed (spec 23 §4, "Table answers across statements").
+        if matches!(result, Err(RestError::CommitStateUnknown(_))) {
+            crate::reuse::table_answers::unsettled();
+        }
+        result
+    }
+
+    fn post_commit_payload_once(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError> {
         let token = self
             .tokens
             .token()
@@ -826,7 +841,10 @@ mod tests {
             catalog.commit_with_retry(&["ns"], "t", |t| Ok(append_plan(t)), 3, Duration::ZERO);
         // A commit sent moves the instance's catalog change count whatever
         // comes back, a lost reply included (spec 23 §4).
-        assert_eq!(crate::reuse::table_answers::epoch(), before + 1);
+        // once for the send and once more for the unknown outcome
+        assert_eq!(crate::reuse::table_answers::epoch(), before + 2);
+        // and no table answer is kept or used while it may still land
+        assert!(crate::reuse::table_answers::held());
         let observed = catalog.load_table(&["ns"], "t").unwrap();
         server.unblock();
         assert_eq!(worker.join().unwrap(), 1);

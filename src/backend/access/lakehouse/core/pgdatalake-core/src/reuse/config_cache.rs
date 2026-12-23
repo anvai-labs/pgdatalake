@@ -64,6 +64,8 @@ const CREDENTIAL_KEYS: [&str; 3] = [
 pub(crate) fn set_enabled(on: bool) {
     if ENABLED.with(|cell| cell.replace(on)) != on {
         KEPT.with(|kept| kept.borrow_mut().clear());
+        // a kept table answer carries the storage options merged from it
+        crate::reuse::table_answers::clear_all();
     }
 }
 
@@ -71,7 +73,13 @@ pub(crate) fn set_max_age(age: Duration) {
     let age = age.min(MAX_AGE);
     if AGE.with(|cell| cell.replace(age)) != age {
         KEPT.with(|kept| kept.borrow_mut().clear());
+        crate::reuse::table_answers::clear_all();
     }
+}
+
+/// How long a kept configuration is used.
+pub(crate) fn max_age() -> Duration {
+    AGE.with(Cell::get)
 }
 
 pub(crate) fn enabled() -> bool {
