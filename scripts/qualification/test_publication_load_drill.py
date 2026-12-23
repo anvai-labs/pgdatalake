@@ -3,8 +3,8 @@
 import unittest
 
 from publication_load_drill import (around_stamp, bound_seconds, judge, ledger_lags,
-                                    literal, parse_ledger, percentile, sleep_seconds,
-                                    summarize)
+                                    literal, parse_ledger, percentile, server_wide,
+                                    sleep_seconds, summarize)
 
 
 class PercentileTests(unittest.TestCase):
@@ -138,6 +138,35 @@ class JudgeTests(unittest.TestCase):
             with self.subTest(text=text):
                 reasons = self.verdict(**change)
                 self.assertTrue(any(text in r for r in reasons), reasons)
+
+    def test_a_run_of_full_size_at_another_bound(self):
+        ok = dict(bound_s=90, ages=[61.0] * 606, lags=[61.2] * 3000,
+                  expected_samples=606, inserted=3000, published_rows=3000,
+                  read_rows=3000, distinct_ids=3000)
+        self.assertEqual(self.verdict(**ok), [])
+        self.assertEqual(self.verdict(**{**ok, "ages": [90.0] * 606,
+                                         "lags": [90.0] * 3000}), [])
+        for at in (0, 3, 5, 1500, 2997, 2999):
+            lags = [61.2] * 3000
+            lags[at] = 90.01
+            with self.subTest(lag_at=at):
+                self.assertEqual(len(self.verdict(**{**ok, "lags": lags})), 1)
+        for at in (0, 1, 300, 604, 605):
+            ages = [61.0] * 606
+            ages[at] = 90.01
+            with self.subTest(age_at=at):
+                self.assertEqual(len(self.verdict(**{**ok, "ages": ages})), 1)
+        # under this bound, over the other test's
+        self.assertEqual(self.verdict(**{**ok, "lags": [11.0] * 3000,
+                                         "ages": [11.0] * 606}), [])
+
+    def test_only_a_server_wide_setting_is_the_workers(self):
+        for source in ("default", "configuration file", "command line",
+                       "environment variable", "global"):
+            self.assertTrue(server_wide(source), source)
+        for source in ("user", "database", "database user", "client", "session",
+                       "override", ""):
+            self.assertFalse(server_wide(source), source)
 
     def test_one_fault_gives_one_reason(self):
         self.assertEqual(len(self.verdict(lags=[5.0, 10.01])), 1)

@@ -40,16 +40,18 @@ drill makes no independent read of the remote table.
 The receipt also reports, per publish (one ledger commit), two intervals
 around the stamp the writer puts on the publish's first snapshot
 (`timestamp-ms`). Before that stamp lie the wait for the worker, the claim,
-the catalog reads of the publish (its session, the target check, the base
-table) and the first data file's upload. After it lie the manifest uploads,
+the catalog reads of the publish (four table loads: its session, the target
+check, the reconciliation and the base table), the read of the base's
+manifest list and the first data file's upload. After it lie the manifest uploads,
 the catalog commit, its verification, any further snapshots of the same
 publish and the ledger commit. The intervals are reported, not judged. They
 do not tell a late worker from a slow catalog or a slow store, and they are
 wrong for a publish that adopts the snapshot of an earlier, interrupted
 attempt.
 
-The drill reads the two settings from its own session and removes PGOPTIONS
-from psql's environment so that they are the server's. It does not look for
+The drill reads the two settings from its own session. It removes PGOPTIONS
+from psql's environment and refuses to run when a setting comes from a role,
+a database or the connection string, because the worker would not see it. It does not look for
 other tables with pending work in the database; one worker serves them all,
 so run it in a database where it is alone.
 
@@ -119,6 +121,12 @@ def sleep_seconds(delay_s, lag_s):
 def bound_seconds(delay_s, lag_s):
     """The gate's bound: the delay plus one worker sleep."""
     return delay_s + sleep_seconds(delay_s, lag_s)
+
+
+def server_wide(source):
+    """Whether a pg_settings source is one the worker shares with a session."""
+    return source in ("default", "configuration file", "command line",
+                      "environment variable", "global")
 
 
 def judge(run):
@@ -328,6 +336,10 @@ def remote_snapshots(uri, prefix):
 
 
 def setting_seconds(db, name):
+    source = db.value(f"SELECT source FROM pg_settings WHERE name = {literal(name)}")
+    if not server_wide(source):
+        raise SystemExit(f"{name} is set by '{source}' for this session only;"
+                         " the worker uses the server's value")
     return int(db.value(
         "SELECT (setting::bigint * CASE unit WHEN 'ms' THEN 1 ELSE 1000 END) / 1000"
         f" FROM pg_settings WHERE name = {literal(name)}"))

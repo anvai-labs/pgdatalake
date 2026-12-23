@@ -6,7 +6,7 @@
 status view below are what the worker and extension 0.6 do. The
 [load drill](#the-load-drill) held the gate's bound at the default settings;
 at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
-run and went over it in two, under heavier machine load.
+run and went over it in two, for a cause not measured.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
 stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
@@ -251,11 +251,14 @@ What they support, and what they do not:
 - **At the default settings the age stayed within the bound** in the recorded
   run.
 - **At a delay of 5 s with a sleep of 5 s it stayed within the bound in one
-  recorded run and went over it in two.** The pass saw a load of up to about
-  19, the failures up to about 27 and 32.
-- **The failure of the current drill** is one segment marked published 10.10 s
-  after its staging, 12 s into the run; no sampled age passed 10 s (the
-  largest is 9.2 s, 21 s into the run). In
+  recorded run and went over it in two.** Over its whole run the pass saw a
+  load of up to about 19 and the failures up to about 27 and 32; the passing
+  default run saw up to about 26, so the load alone explains nothing.
+- **In the failure of the current drill** the largest ledger lag is 10.10 s,
+  of a segment staged 12 s into the run; no sampled age passed 10 s (the
+  largest is 9.2 s, 21 s into the run). Only one of the 102 publishes can
+  hold a lag over 10 s; how many of its segments were over is not recorded,
+  and neither is the machine's load at that moment. In
   that run the time from a publish's oldest staging to its first snapshot's
   stamp reached 10.05 s, and from the stamp to the ledger commit 0.07 s. The
   inserter's longest gap was 4.3 s. The drill does not record how long each
@@ -269,8 +272,10 @@ What they support, and what they do not:
   images, and the two fields it calls `wait_before_claim` and
   `claim_to_commit` rest on an assumption that does not hold and support
   nothing.
-- The earlier pass was written by the drill one revision before the final
-  one. Its ages, lags and intervals are computed the same way; its achieved
+- The default run and the failing run of the current drill were written by
+  the drill as it is here, before it gained its refusal of a setting that a
+  role, a database or the connection string sets; that check changes no
+  figure. The earlier pass was written by the revision before that. Its ages, lags and intervals are computed the same way; its achieved
   rate is taken over one insert period too few, and its two method texts on
   the stamp and on the milliseconds are superseded by this section.
 - Three other runs of the first version at these settings were made the same
