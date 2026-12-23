@@ -3749,7 +3749,9 @@ fn range_parent_follows_file_tiles_and_rejects_oversize_before_dispatch() {
             &["ns"],
             "events",
             fixture_credentials(),
-            VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+            // The tiles share this batch limit and are read in parallel. It
+            // leaves room for all of them, since only range admission is tested.
+            VisibleScanRequest::new(PIN, &[7], 16, BYTE_BUDGET),
         )
         .unwrap();
     let limits = ReadTileLimits {

@@ -8227,6 +8227,10 @@ mod tests {
         );
     }
 
+    /// Held by the tests that reset the process-global request ledger: a
+    /// reset between another test's request and its read hides the request.
+    static LEDGER_RESET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Spec 23 §2: the request ledger reaches SQL. A scan opened through
     /// the FFI export walks config and loadTable once each, and the export
     /// reports it. The ledger is process-global and tests run in parallel,
@@ -8234,6 +8238,7 @@ mod tests {
     /// asserted monotonically.
     #[test]
     fn request_stats_export_reports_the_catalog_walk() {
+        let _reset = crate::lock::lock(&LEDGER_RESET);
         let dir = tempfile::tempdir().unwrap();
         crate::storage::test_allow_local_stores();
         std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
@@ -8557,14 +8562,20 @@ mod tests {
     /// reset moves their baseline with the catalog's.
     #[test]
     fn request_stats_counts_the_validators_events() {
+        // More probes than other tests can record between the reset and the
+        // read that follows it.
+        const PROBES: u64 = 10_000;
+        let _reset = crate::lock::lock(&LEDGER_RESET);
         let mut stats = PgDatalakeRequestStats::default();
         unsafe { pg_datalake_core_request_stats_reset() };
-        crate::reuse::store::record(crate::reuse::store::Event::Probe);
+        for _ in 0..PROBES {
+            crate::reuse::store::record(crate::reuse::store::Event::Probe);
+        }
         crate::reuse::store::record(crate::reuse::store::Event::Reuse);
         unsafe { pg_datalake_core_request_stats(&raw mut stats) };
         // process-global: other threads may record meanwhile; ours are a floor
         assert!(
-            stats.validate_gets >= 1 && stats.validated_reuses >= 1,
+            stats.validate_gets >= PROBES && stats.validated_reuses >= 1,
             "{stats:?}"
         );
         let before = stats.validate_gets;
