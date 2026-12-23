@@ -215,4 +215,117 @@ mod tests {
             }
         }
     }
+
+    /// The numbers PostgreSQL reads at the ends of each type and below its
+    /// unit, with every row live and with one row in many.
+    #[test]
+    fn a_batch_converts_the_ends_of_each_type() {
+        use arrow::array::*;
+        let day = 86_400_i64;
+        let numbers: [(ArrayRef, Vec<i64>); 7] = [
+            (
+                Arc::new(Int32Array::from(vec![i32::MIN, -1, 65_536, i32::MAX])),
+                vec![i32::MIN.into(), -1, 65_536, i32::MAX.into()],
+            ),
+            (
+                Arc::new(Int64Array::from(vec![i64::MIN, -1, 1 << 32, i64::MAX])),
+                vec![i64::MIN, -1, 1 << 32, i64::MAX],
+            ),
+            (
+                Arc::new(Date32Array::from(vec![i32::MIN, -1, 65_536, i32::MAX])),
+                vec![i32::MIN.into(), -1, 65_536, i32::MAX.into()],
+            ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![-day, -1, 1, 1 << 40])),
+                vec![
+                    -day * 1_000_000,
+                    -1_000_000,
+                    1_000_000,
+                    (1 << 40) * 1_000_000,
+                ],
+            ),
+            (
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    -1_001,
+                    -1,
+                    7,
+                    1 << 50,
+                ])),
+                vec![-1_001_000, -1_000, 7_000, (1 << 50) * 1_000],
+            ),
+            (
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    i64::MIN,
+                    -1,
+                    7,
+                    i64::MAX,
+                ])),
+                vec![i64::MIN, -1, 7, i64::MAX],
+            ),
+            // Digits below a microsecond are cut off, toward zero.
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    -1_999,
+                    -1,
+                    1_234_567_999,
+                    i64::MAX,
+                ])),
+                vec![-1, 0, 1_234_567, i64::MAX / 1_000],
+            ),
+        ];
+        // Alone, each row is less than a quarter of the batch only when the
+        // batch is longer: repeat the values.
+        let sparse = |array: &ArrayRef| {
+            let parts = [array.as_ref(); 8];
+            arrow::compute::concat(&parts).unwrap()
+        };
+        let convert = |column: ArrayRef, live: &[u32]| {
+            let batch = RecordBatch::try_from_iter([("c", column)]).unwrap();
+            ParquetRows::batch_columns(&batch, 0..1, &["c".into()], live)
+                .map(|mut views| (views.remove(0), batch))
+        };
+        for (array, want) in numbers {
+            let (all, _batch) = convert(array.clone(), &[0, 1, 2, 3]).unwrap();
+            assert_eq!(all.i64s, want, "{}", array.data_type());
+            for (row, want) in (0_u32..).zip(want) {
+                let (one, _batch) = convert(sparse(&array), &[row]).unwrap();
+                let got = one.i64s[row as usize];
+                assert_eq!(got, want, "{} row {row}", array.data_type());
+            }
+        }
+
+        let small = [f32::MIN, -0.0, 0.1, f32::MAX, f32::INFINITY, f32::NAN];
+        let wide = [f64::MIN, -0.0, 0.1, f64::MAX, f64::INFINITY, f64::NAN];
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let every = [0, 1, 2, 3, 4, 5];
+        let (got, _batch) = convert(Arc::new(Float32Array::from(small.to_vec())), &every).unwrap();
+        assert_eq!(bits(&got.f64s), bits(&small.map(f64::from)));
+        let (got, _batch) = convert(Arc::new(Float64Array::from(wide.to_vec())), &every).unwrap();
+        assert_eq!(bits(&got.f64s), bits(&wide));
+
+        // The ends of the fast decimal form, and one step beyond each.
+        let ends = [i64::MIN, i64::MAX].map(i128::from);
+        let decimal = |values: [i128; 2]| {
+            let array = Decimal128Array::from(values.to_vec());
+            Arc::new(array.with_precision_and_scale(38, 0).unwrap()) as ArrayRef
+        };
+        let (fast, _batch) = convert(decimal(ends), &[0, 1]).unwrap();
+        assert_eq!(fast.i64s, [i64::MIN, i64::MAX]);
+        let beyond = [ends[0] - 1, ends[1] + 1];
+        let (text, _batch) = convert(decimal(beyond), &[0, 1]).unwrap();
+        assert_eq!(text.rendered, beyond.map(|value| value.to_string()));
+
+        // A text longer than two length bytes, and a NUL wherever it stands.
+        let long = "é".repeat(40_000);
+        let (got, _batch) = convert(Arc::new(StringArray::from(vec![&*long])), &[0]).unwrap();
+        assert_eq!(super::super::text_at(&got, 0), long);
+        for bad in ["\0", "\0ab", "a\0b", "ab\0"] {
+            for column in [
+                Arc::new(StringArray::from(vec![bad])) as ArrayRef,
+                Arc::new(LargeStringArray::from(vec![bad])),
+            ] {
+                assert!(convert(column, &[0]).is_err(), "{bad:?}");
+            }
+        }
+    }
 }
