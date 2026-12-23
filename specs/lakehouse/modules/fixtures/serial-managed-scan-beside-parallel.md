@@ -11,7 +11,8 @@ a managed node; the early open's assertion covers only what all its callers
 keep; and a managed read in an init plan or a sub plan keeps the statement
 out of parallel mode. The recorded q30 shape has no such plan. The
 recorded managed q68 shape has a `CTE cross_sales` init plan with managed
-scans; the corrected hook keeps that shape serial. **The q68 worker and
+scans; the corrected hook kept that shape serial, until
+[follow-up 8](../../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04). **The q68 worker and
 timing results below are historical, not gains established for the
 corrected code. Neither query was remeasured after the corrections.**
 [Shared read planning](read-planning-faces.md) had made the faces' plans

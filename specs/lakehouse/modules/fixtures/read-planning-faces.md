@@ -69,7 +69,8 @@ The foreign face launched the same workers in both passes.
   hold one. q60 and q72 no longer do, so their Gathers launch.
   [Follow-up measurements](serial-managed-scan-beside-parallel.md) show q30
   launching workers on the measured build. Its q68 result is historical:
-  the current hook keeps q68's recorded managed init-plan shape serial.
+  the code merged with it kept q68's recorded managed init-plan shape serial,
+  until [follow-up 8](../../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 - **q22: no completed join bound.** The foreign scan of `inventory` skips
   132 of 145 files with the join keys the hash side observed. The managed
   scan reads all 145, about 33.3 million rows per process against 3.0

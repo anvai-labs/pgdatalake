@@ -73,7 +73,8 @@ The driver's logical reads from the object store fell with the files: 812 GETs o
   A parallel-aware join
   without DSM keeps ordinary coverage on both faces, including the fixture's
   managed InitPlan. With DSM and zero workers launched, the leader can
-  complete the shared build and prune. Reads through an owner-rights view,
+  complete the shared build and prune. Since follow-up 8 (2026-12-23) that
+  init plan keeps its workers, and the fixture pins the pruned probe. Reads through an owner-rights view,
   rows this transaction staged or deleted, truncate intents, capture-bound
   cuts and staged-mode reads are outside managed filter admission.
 

@@ -224,7 +224,9 @@ extern TableScanDesc lakehouse_begin_managed_worker_scan(Relation rel,
 														 const char *pred_json,
 														 List *projection_attrs,
 														 const char *plan_json,
+														 CommandId attach_cid,
 														 pg_atomic_uint32 *claim_next);
+extern CommandId lakehouse_scan_attach_cid(TableScanDesc scan);
 extern char *lakehouse_export_scan_plan(TableScanDesc scan, bool *has_session,
 										char *errbuf, size_t errlen);
 extern bool lakehouse_scan_parallel_capable(TableScanDesc scan);

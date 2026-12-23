@@ -1050,7 +1050,7 @@ lakehouse_stats_get(Oid relid, const char *selector)
 
 	/*
 	 * A capture-bound managed table is served from its own admitted ledger.
-	 * The test runs SPI under a pushed snapshot, so it stays outside the
+	 * The test reads the policy table and may throw, so it stays outside the
 	 * fail-open block below, which flushes errors without a subtransaction.
 	 */
 #ifndef LAKEHOUSE_STOCK_FDW
