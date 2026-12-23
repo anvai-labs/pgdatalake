@@ -45,8 +45,8 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "tcop/tcopprot.h"
 #include "tcop/utility.h"
-#include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 
 #include "lakehouse_fdw.h"
@@ -276,37 +276,64 @@ limit_scan_gather(PlanState *node, void *context)
 }
 
 /*
- * Whether this process runs statements for no client: an autovacuum worker,
- * an apply worker, a publisher. What it reads is there to be stored. A
- * parallel worker belongs to its leader's statement.
+ * Planning cycles open now, one inside another, and utility commands running
+ * now that only read.
  */
-bool
-lakehouse_process_asks(void)
+int			lakehouse_planning_depth = 0;
+static int	reading_commands = 0;
+
+/* Whether a statement of this backend is running now. */
+static bool
+running_scope(void)
 {
-	return !AmRegularBackendProcess() && !IsParallelWorker();
+	for (int i = 0; i < n_tracked_scopes; i++)
+	{
+		if (tracked_scopes[i].running)
+			return true;
+	}
+	return false;
 }
 
 /*
- * Whether what a statement reads can decide what is written, so that it
- * takes no table answer kept from an earlier statement (spec 23 section 4):
- * it changes data in its own command or in a CTE; it is the action of a rule
- * on a statement of another kind, which alone does not set the command tag;
- * it runs in a trigger (a deferred one fires at the commit, when no command
- * and no outer statement is running to say so); or it runs for no client.
- * What runs inside such a statement asks by its scope, and what runs inside
- * a utility command by reader_scope_utility.
+ * Whether `source` is what the client sent, or runs inside something that is
+ * served: a statement or a command being run, or a planning cycle. Those
+ * tell for themselves whether they ask, and what runs inside them follows.
+ *
+ * What is left is a statement a function runs while nothing of the client's
+ * is planned or run: while a statement is parsed or bound (the CHECK of a
+ * domain a literal or a parameter has), in a deferred trigger at the commit,
+ * or in a process with no client. What it reads may be stored, and nothing
+ * else says so: the client's text is not its text.
+ */
+static bool
+runs_for_client(const char *source)
+{
+	if (reading_commands > 0 || lakehouse_planning_depth > 0)
+		return true;
+	if (running_scope())
+		return true;
+	return debug_query_string != NULL && source != NULL &&
+		strcmp(debug_query_string, source) == 0;
+}
+
+/*
+ * Whether a statement takes no table answer kept from an earlier one (spec
+ * 23 section 4). A kept answer serves the client's plain SELECT and what
+ * runs inside it. One that changes data, in its own command or in a CTE,
+ * asks, and so does the action of a rule on a statement of another kind,
+ * which alone does not set the command tag.
  *
  * A parallel worker starts with no answers, so one it keeps is no older than
  * the statement it works for.
  */
 bool
-lakehouse_statement_writes(CmdType command, bool modifying_cte, bool sets_tag)
+lakehouse_statement_asks(CmdType command, bool modifying_cte, bool sets_tag,
+						 const char *source)
 {
 	if (IsParallelWorker())
 		return false;
 	return command != CMD_SELECT || modifying_cte || !sets_tag ||
-		DatumGetInt32(DirectFunctionCall1(pg_trigger_depth, (Datum) 0)) > 0 ||
-		lakehouse_process_asks();
+		!runs_for_client(source);
 }
 
 static bool
@@ -341,10 +368,10 @@ prepared_reads(const char *name)
 /*
  * Whether a utility command only reads: it declares, fetches or closes a
  * cursor, executes a prepared statement that only reads, or explains one of
- * these or a statement of the executor. Every other
- * command asks: it may store what a function or a scan in it reads (COPY,
- * ANALYZE, ALTER TABLE, a routine, an event trigger it fires), and so may
- * one this file has not heard of.
+ * these or a statement of the executor. Every other command asks: it may
+ * store what a function or a scan in it reads (COPY, ANALYZE, ALTER TABLE, a
+ * routine, an event trigger it fires), and so may one this file has not
+ * heard of.
  */
 static bool
 utility_reads(Node *command)
@@ -382,20 +409,41 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 	ProcessUtility_hook_type run = prev_scope_utility_hook
 		? prev_scope_utility_hook
 		: standard_ProcessUtility;
-	bool		reads = utility_reads(pstmt->utilityStmt);
+	bool		reads = runs_for_client(queryString) &&
+		utility_reads(pstmt->utilityStmt);
+	volatile bool ran = false;
 
-	if (!reads)
+	if (reads)
+		reading_commands++;
+	else
 		pg_datalake_core_table_answers_ask(true);
 	PG_TRY();
 	{
 		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		ran = true;
 	}
 	PG_FINALLY();
 	{
-		if (!reads)
+		if (reads)
+			reading_commands--;
+		else
 			pg_datalake_core_table_answers_ask(false);
+		if (!ran)
+			pg_datalake_core_table_answers_drop();	/* see the run hook */
 	}
 	PG_END_TRY();
+}
+
+/*
+ * Whether two snapshots of a table could meet in this parallel plan: its
+ * leader's, from a kept answer, and the one a function reads in a worker,
+ * which has none. The planner lists each function that is not built in.
+ */
+static bool
+workers_may_read(const PlannedStmt *plan)
+{
+	return plan->parallelModeNeeded && plan->invalItems != NIL &&
+		!IsParallelWorker();
 }
 
 static void
@@ -410,12 +458,35 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	 */
 	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
 	{
+		PlannedStmt *plan = queryDesc->plannedstmt;
+		bool		asks = lakehouse_statement_asks(plan->commandType, plan->hasModifyingCTE,
+													plan->canSetTag, queryDesc->sourceText);
+
+		if (!asks && workers_may_read(plan) &&
+			pg_datalake_core_table_answers_serving())
+		{
+			/*
+			 * The client's own SELECT asks. One a function runs inside a
+			 * served SELECT must read what that one reads: it runs without
+			 * workers, by a copy of its plan's header, as the plan may be a
+			 * cached one.
+			 */
+			if (running_scope())
+			{
+				MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(queryDesc));
+
+				plan = palloc_object(PlannedStmt);
+				*plan = *queryDesc->plannedstmt;
+				plan->parallelModeNeeded = false;
+				queryDesc->plannedstmt = plan;
+				MemoryContextSwitchTo(old);
+			}
+			else
+				asks = true;
+		}
 		lakehouse_origin_stats_prepare();
 		statement = ++next_statement_id;
-		pg_datalake_core_read_scope_enter(statement,
-										  lakehouse_statement_writes(queryDesc->plannedstmt->commandType,
-																	 queryDesc->plannedstmt->hasModifyingCTE,
-																	 queryDesc->plannedstmt->canSetTag));
+		pg_datalake_core_read_scope_enter(statement, asks);
 		track_scope(queryDesc, statement);
 	}
 

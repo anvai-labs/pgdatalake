@@ -355,7 +355,7 @@ mod tests {
             let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
             TABLES.map(|table| {
                 let key = client.observation_key(&["analytics"], table).unwrap();
-                table_answers::holds(&key)
+                scope::as_statement(9, || table_answers::holds(&key))
             })
         };
         let during = kept(true);

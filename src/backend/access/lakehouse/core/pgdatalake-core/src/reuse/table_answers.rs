@@ -372,6 +372,13 @@ pub(crate) fn holds(key: &[u8; 32]) -> bool {
     usable(key).is_some()
 }
 
+/// Whether a statement that starts now, inside what runs, could be served
+/// from an answer this thread keeps. Without one, a parallel statement's
+/// leader has nothing its workers lack.
+pub(crate) fn serving() -> bool {
+    open() && !crate::reuse::scope::surroundings_ask() && KEPT.with(|map| !map.borrow().is_empty())
+}
+
 /// Drop the answer kept for `key`: its pointer could not be read, or the
 /// catalog refused or did not know the table.
 pub(crate) fn forget(key: &[u8; 32]) {
@@ -890,7 +897,7 @@ mod tests {
         origin.point(DEFAULT_ROUTE, METADATA_V2);
         let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
         let plan = |column: &str| {
-            let _scope = scope::implicit();
+            scope::enter(71);
             crate::reuse::meter::begin_capture();
             let (observed, plan) = client
                 .observe_and_plan(&["analytics"], "events", false, &[column.into()], |read| {
@@ -898,6 +905,7 @@ mod tests {
                 })
                 .unwrap();
             let counters = crate::reuse::meter::end_capture();
+            scope::leave(71);
             (plan.snapshot_id, observed.kept(), counters)
         };
         assert_eq!(plan("id"), (42, true, catalog(0, 0)));
@@ -963,7 +971,7 @@ mod tests {
         ));
         assert_eq!(calls.get(), 1);
         let key = client.observation_key(&["analytics"], "events").unwrap();
-        assert!(holds(&key));
+        assert!(scope::as_statement(9, || holds(&key)));
     }
 
     /// A statement that writes uses no kept answer, nor does one that runs
@@ -1066,7 +1074,8 @@ mod tests {
                     ..asking(None)
                 };
                 remember([1; 32], [2; 32], &answer, &config, &s3, asked);
-                assert_eq!(holds(&[1; 32]), place == "nowhere", "{key} in {place}");
+                let kept = scope::as_statement(9, || holds(&[1; 32]));
+                assert_eq!(kept, place == "nowhere", "{key} in {place}");
             }
         }
     }
@@ -1131,6 +1140,34 @@ mod tests {
         scope::leave(91);
         assert_eq!(planned, catalog(0, 1));
         assert_eq!((read.unwrap(), counters), (43, catalog(0, 0)));
+    }
+
+    /// A scan opened outside any statement and any plan, as autovacuum's
+    /// ANALYZE opens one, asks; what it received serves the next statement.
+    #[test]
+    fn a_scan_outside_a_statement_asks() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        assert_eq!(snapshot_of(&origin).1, catalog(0, 1));
+        assert_eq!(backend.scan().1, catalog(0, 0));
+    }
+
+    /// What a statement that starts now could be served: nothing before the
+    /// first answer, at an age of zero, or inside a statement that asks.
+    #[test]
+    fn serving_needs_an_answer_that_may_be_used() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert!(!serving());
+        backend.scan();
+        assert!(serving());
+        scope::enter_as(87, true);
+        let inside = serving();
+        scope::leave(87);
+        assert!(!inside);
+        set_max_age(Duration::ZERO);
+        assert!(!serving());
     }
 
     /// Creating a table moves the epoch, whatever the catalog answers.

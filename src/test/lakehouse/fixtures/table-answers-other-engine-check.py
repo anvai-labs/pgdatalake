@@ -564,19 +564,99 @@ def cursor_in_a_write(t):
     assert got == ["20"], ("a cursor a write reads", got)
 
 
+def parallel_functions(t):
+    """A worker starts with no answers. A parallel plan whose function reads
+    the table must not see two snapshots, the leader's and the workers': run
+    by the client it asks, and inside a served SELECT it runs serially."""
+    t.foreign().keep()
+    fn, inner = f"{t.name}_slow", f"{t.name}_inner"
+    t.run(f"CREATE FUNCTION {fn}(x int) RETURNS bigint LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$ BEGIN "
+          f"PERFORM pg_sleep(0.02); RETURN (SELECT max(k) FROM {t.name}); END $$")
+    t.run(f"CREATE TABLE {t.name}_h WITH (parallel_workers = 2) AS "
+          "SELECT x, repeat('f', 1500) AS filler FROM generate_series(1, 60) x")
+    query = (f"SELECT string_agg(v::text, ',' ORDER BY v) FROM "
+             f"(SELECT {fn}(x) AS v FROM {t.name}_h GROUP BY 1) g")
+    t.run(f"CREATE FUNCTION {inner}() RETURNS text LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN ({query}); END $$")
+    for setting in ("parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_table_scan_size = 0"):
+        t.run(f"SET {setting}")
+    assert "Workers Planned: 2" in "\n".join(t.run(f"EXPLAIN {query}")), "the plan is parallel"
+    t.keep()
+    t.commit("20")
+    got = t.run(f"SELECT {inner}(), (SELECT max(k) FROM {t.name})")
+    assert got == ["3|3"], ("a parallel query in a served SELECT", got)
+    got = t.run(query)
+    assert got == ["20"], ("a parallel SELECT with a function", got)
+    # with nothing kept there is nothing to mix: the workers stay
+    t.run(f"CREATE FUNCTION {t.name}_pid(x int) RETURNS int LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$ "
+          "BEGIN PERFORM pg_sleep(0.02); RETURN pg_backend_pid(); END $$")
+    t.run(f"CREATE FUNCTION {t.name}_pids() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN "
+          f"(SELECT count(*) FROM (SELECT {t.name}_pid(x) FROM {t.name}_h GROUP BY 1) g); END $$")
+    assert t.run(f"SELECT {t.name}_pids()") == ["1"], "an answer is kept"
+    t.run("SET lakehouse.table_max_age = 0")
+    assert int(t.run(f"SELECT {t.name}_pids()")[0]) > 1, "nothing is kept"
+    t.run("SET lakehouse.table_max_age = '5min'")
+    t.keep()
+    if not t.stock:
+        # no function that could read in a worker: served as a serial one is
+        query = f"SELECT count(*), (SELECT max(k) FROM {t.name}) FROM {t.name}_h"
+        assert "Workers Planned: 2" in "\n".join(t.run(f"EXPLAIN {query}")), "the plan is parallel"
+        t.served(query, ["60|20"])
+
+
+def domain_check(t):
+    """A domain's CHECK of a literal or a bound value runs while the
+    statement is parsed or bound, before any plan or executor."""
+    t.foreign().keep()
+    top = loop_top(t)
+    t.run(f"CREATE FUNCTION {t.name}_plain() RETURNS bigint LANGUAGE plpgsql STABLE AS "
+          f"$$ BEGIN RETURN (SELECT max(k) FROM {t.name}); END $$")
+    value = 20
+    for kind, check in (("loop", top), ("plain", f"{t.name}_plain")):
+        t.run(f"CREATE DOMAIN {t.name}_{kind} AS bigint CHECK (VALUE > {check}())")
+        table = f"{t.name}_{kind}_log"
+        t.run(f"CREATE TABLE {table} (v {t.name}_{kind}[])")
+        t.keep()
+        t.commit(str(value))
+        t.run(f"INSERT INTO {table} VALUES ('{{{value - 1}}}')", "23514")
+        t.run(f"CREATE TABLE {table}_scalar (v {t.name}_{kind})")
+        t.keep()
+        t.commit(str(value + 1))
+        t.run(f"INSERT INTO {table}_scalar VALUES ($1) \\bind {value}\n", "23514")
+        value += 10
+
+
+def error_does_not_repeat(t):
+    """An error raised while planning, or by a parameter of EXECUTE, for what
+    a kept answer lacks fails one statement."""
+    t.foreign().keep()
+    fn = f"{t.name}_need"
+    t.run(f"CREATE FUNCTION {fn}(n bigint) RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN "
+          f"IF (SELECT max(k) FROM {t.name}) < n THEN RAISE 'not yet'; END IF; RETURN n; END $$")
+    t.run(f"CREATE TABLE {t.name}_h AS SELECT x FROM generate_series(1, 100) x")
+    t.run(f"ANALYZE {t.name}_h")
+    t.run(f"PREPARE {t.name}_p(bigint) AS SELECT $1")
+    for value, query, want in ((20, f"SELECT count(*) FROM {t.name}_h WHERE x < {fn}(20)", "19"),
+                               (30, f"EXECUTE {t.name}_p({fn}(30))", "30")):
+        t.keep()
+        t.commit(str(value))
+        t.run(query, "P0001")
+        assert t.run(query) == [want], ("the statement after the failed one", query)
+
+
 def worker_keeps(t):
     """A function in a parallel worker keeps what the worker received."""
     t.foreign()
     fn = f"{t.name}_used"
-    t.run(f"CREATE FUNCTION {fn}() RETURNS text LANGUAGE plpgsql PARALLEL SAFE AS $$ DECLARE used int; BEGIN "
+    t.run(f"CREATE FUNCTION {fn}() RETURNS text LANGUAGE plpgsql PARALLEL SAFE AS $$ DECLARE seen text; BEGIN "
           f"PERFORM count(k) FROM {t.name}; PERFORM lakehouse.request_stats_reset(); "
-          f"PERFORM count(k) FROM {t.name}; SELECT (s->>'table_answers_used')::int INTO used "
-          "FROM lakehouse.request_stats() s; RETURN pg_backend_pid() || ' ' || used; END $$")
+          f"PERFORM count(k) FROM {t.name}; SELECT (s->>'table_answers_used') || ' ' || "
+          "(s->>'catalog_load_table_gets') INTO seen FROM lakehouse.request_stats() s; "
+          "RETURN pg_backend_pid() || ' ' || seen; END $$")
     leader = t.run("SELECT pg_backend_pid()")[0]
     t.run("SET debug_parallel_query = on")
-    pid, used = t.run(f"SELECT {fn}()")[0].split()
+    pid, used, loads = t.run(f"SELECT {fn}()")[0].split()
     t.run("RESET debug_parallel_query")
-    assert pid != leader and int(used) > 0, ("a parallel worker", pid, leader, used)
+    assert pid != leader and int(used) > 0 and loads == "0", ("a parallel worker", pid, leader, used, loads)
 
 
 def planned_function(t):
@@ -655,7 +735,8 @@ def reads_still_keep(t):
 STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
          rollback_keeps, execute_select_keeps, execute_params, execute_params_cte,
          explain_execute_params, cursor_keeps, routine_asks, deferred_trigger_loop, rule_through_utility,
-         event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function, create_as_asks]
+         event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
+         parallel_functions, domain_check, error_does_not_repeat, create_as_asks]
 FORK = [reads_still_keep, explain_keeps, worker_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column]

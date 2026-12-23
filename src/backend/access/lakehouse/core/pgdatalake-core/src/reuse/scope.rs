@@ -261,6 +261,15 @@ pub(crate) fn set_mode(mode: ReuseScope) {
     MODE.with(|cell| cell.set(mode));
 }
 
+/// Run `f` as statement `id`, which only reads.
+#[cfg(test)]
+pub(crate) fn as_statement<R>(id: u64, f: impl FnOnce() -> R) -> R {
+    enter(id);
+    let result = f();
+    leave(id);
+    result
+}
+
 /// Enter the scope of statement `id`, running: the host is starting the
 /// statement's executor, which is when its scans open. Every executor
 /// statement gets one with an id of its own, so a live statement always
@@ -273,7 +282,7 @@ pub(crate) fn enter(id: u64) {
 /// [`enter`], for a statement that `writes` or not. One that runs inside a
 /// writing statement (a function it calls) counts as writing too.
 pub(crate) fn enter_as(id: u64, writes: bool) {
-    let writes = writes || must_ask();
+    let writes = writes || surroundings_ask();
     STACK.with(|stack| stack.borrow_mut().push(Scope::start(id, writes)));
     set_running(id, true);
 }
@@ -291,6 +300,12 @@ pub(crate) fn set_asking(begin: bool) {
     });
 }
 
+/// Whether the host runs or plans a statement now. A scan opened at any
+/// other time (ANALYZE by autovacuum) serves no statement, and may be stored.
+fn in_a_statement_or_plan() -> bool {
+    in_a_statement() || PLAN.with(|slot| slot.borrow().is_some())
+}
+
 /// Whether any statement being run writes, and not only the one taken up
 /// last: a writing statement may fetch from a cursor opened before it.
 fn a_running_scope_writes() -> bool {
@@ -306,9 +321,14 @@ fn a_running_scope_writes() -> bool {
 }
 
 /// Whether table answers kept from an earlier statement may not be used now:
-/// a statement being run writes, the one being planned does, or both run
+/// a statement being run writes, the one being planned does, none is, or both run
 /// inside a command that may ([`set_asking`]).
 pub(crate) fn must_ask() -> bool {
+    surroundings_ask() || !in_a_statement_or_plan()
+}
+
+/// Whether what runs or is planned now asks, and so what starts inside it.
+pub(crate) fn surroundings_ask() -> bool {
     ASKING.with(Cell::get) > 0
         || a_running_scope_writes()
         || PLAN.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.writes))

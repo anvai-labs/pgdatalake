@@ -133,6 +133,9 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("table answers ask", &(), || {
         pg_datalake_core_table_answers_ask(false);
     });
+    refuses("table answers serving", &true, || {
+        pg_datalake_core_table_answers_serving()
+    });
     refuses("table answers drop", &(), || {
         pg_datalake_core_table_answers_drop();
     });

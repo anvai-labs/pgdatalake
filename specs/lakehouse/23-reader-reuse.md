@@ -810,47 +810,57 @@ again; any other, one of a tag or a time included, would read another
 snapshot than the earlier scan did, so its error stands. What only the rows
 show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
-planned. An error does not repeat for the age, though: a statement whose
-run fails, or is cancelled, drops every answer the backend keeps, so the
-next one asks the catalog. A transaction that ends with `ROLLBACK`, or a
+planned. An error does not repeat for the age, though: a statement that
+fails or is cancelled while it is planned or run, and a command that fails,
+drops every answer the backend keeps, so the next one asks the catalog. A transaction that ends with `ROLLBACK`, or a
 `ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.
 
-**A kept answer serves a plain `SELECT` only.** Everything else asks the
-catalog as it did before answers were kept, for every table it reads:
+**A kept answer serves a plain `SELECT` only**: one the client sent, and
+what runs inside it. The text of the client's statement tells it from one a
+function runs. Everything else asks the catalog as it did before answers
+were kept, for every table it reads:
 
 - a statement that changes data, by its own command (`INSERT`, `UPDATE`,
   `DELETE`, `MERGE`) or in a CTE: its plan, its target, any other table it
-  reads, and what runs inside it or in a trigger it fires, whenever that is
-  (for `COPY`, or deferred to the commit);
+  reads, and what runs inside it;
 - the action of a rule on a statement of another kind, planned or run, by
   the user or by a function: a `SELECT` a rule made of an `INSERT`, or added
   to it;
+- a statement a function runs while nothing of the client's is planned or
+  run: the `CHECK` of a domain, which a literal meets while its statement is
+  parsed and a parameter while it is bound; a deferred trigger, which fires
+  at the commit; and a process with no client, as an apply worker;
 - the parameters `EXECUTE` evaluates, before its statement starts, unless
   the prepared statement only reads;
 - every other command: `COPY`, `CREATE TABLE AS`,
   `REFRESH MATERIALIZED VIEW`, `ANALYZE`, `ALTER TABLE`, `DO`, `CALL`,
   `COMMIT` and each one not named here, with what an event trigger it fires
-  reads;
-- a process that serves no client: autovacuum, a replication apply worker,
-  the publisher.
+  reads. A scan opened outside any statement asks too, as autovacuum's.
 
-`EXPLAIN` of a statement that only reads, a cursor's `DECLARE`, `FETCH` and
+`EXPLAIN` of a statement of the executor, a cursor's `DECLARE`, `FETCH` and
 `CLOSE`, and `EXECUTE` of a prepared statement that only reads, read as a
 `SELECT` does; a prepared statement is planned when it is first run. Each
-table a command that asks reads costs the
-requests it cost before answers were kept. Otherwise a `DELETE` could miss
-a row another engine had committed and report success, an `INSERT … WHERE
-NOT EXISTS` could store that row twice, and a trigger or a rule could write
-from a row it no longer held. The answers such a command receives are kept
-for the reads that follow, and a write session asks the catalog as before
-(§4).
+table a command that asks reads costs the requests it cost before answers
+were kept. Otherwise a `DELETE` could miss a row another engine had
+committed and report success, an `INSERT … WHERE NOT EXISTS` could store
+that row twice, and a trigger or a rule could write from a row the table no
+longer held. The answers such a command receives are kept for the reads that
+follow, and a write session asks the catalog as before (§4).
+
+**A parallel plan reads one snapshot.** A parallel worker starts with no
+answers. A function that reads a table in a worker would ask, and could see
+another snapshot than the leader took from a kept answer. So a `SELECT` that
+runs in parallel and calls a function that is not built in asks. One that a
+function runs inside a served `SELECT` runs without workers instead, and
+reads what that `SELECT` reads: whatever tables it names, while the backend
+keeps an answer, and not otherwise. Other parallel plans are served: their
+workers read by the leader's plan.
 
 **Where the rule stops.** It is one command's. A value one `SELECT` read,
 in a transaction or a routine, and a later statement writes, is as old as
 that read was; so are the rows of a cursor opened before the statement that
 fetches them, though a function its query calls at that `FETCH` asks. A
-parallel worker starts with no answers, and what it keeps is no older than
-the statement it works for. A function a `SELECT` calls may store what it reads
+function a `SELECT` calls may store what it reads
 (`SELECT setval(…, (SELECT max(k) FROM t))`): the statement is a plain
 `SELECT` all the same. Two spellings of one table in one statement, as two
 servers whose storage endpoints are written differently, are two keys with
@@ -913,7 +923,10 @@ prepared statement, a CTE read or not, a function, a trigger, `ANALYZE`,
 trigger and a rule's
 action, typed, run by a function or folded while it is planned, all see the
 other engine's row, as do a prepared write whose last analysis failed and a
-function in a cursor a write fetches from; the parameters of `EXECUTE` do, for
+function in a cursor a write fetches from, and a domain's `CHECK` of a
+literal or a bound value; an error a kept answer causes in planning or in a
+parameter of `EXECUTE` fails one statement; a parallel query whose function
+reads the table sees one snapshot; the parameters of `EXECUTE` do, for
 an `INSERT`, for the same in a CTE, and under `EXPLAIN ANALYZE`; a function
 folded while a write is planned stores the current value; a `ROLLBACK` keeps
 what was read; and `EXECUTE` of a prepared `SELECT`, with its planning, a
@@ -1822,7 +1835,9 @@ With `on`, every reuse path validates exactly as today (R3, I1). With
 `off`, stored bytes are served without the probe — metadata objects through
 the metadata store, data ranges through the private pool and the instance
 cache — and a cold miss is fetched and kept as today without any later
-check. The catalog pointer is still re-read every statement. This is the
+check. The catalog pointer is still re-read every statement *(amended
+2026-12-22: unless the backend kept the table's answer, §4, "Table answers
+across statements")*. This is the
 administrator's explicit waiver of A (and of P against a replaced object):
 it is correct only where the catalog's authorization of the snapshot is the
 authority and objects are immutable as Iceberg requires. R1 still holds (a

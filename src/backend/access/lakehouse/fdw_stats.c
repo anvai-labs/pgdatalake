@@ -1811,8 +1811,9 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	PlannedStmt *result = NULL;
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
 	bool		outermost = lakehouse_stats_depth == 0;
-	bool		writes = lakehouse_statement_writes(parse->commandType,
-													parse->hasModifyingCTE, parse->canSetTag);
+	bool		asks = lakehouse_statement_asks(parse->commandType, parse->hasModifyingCTE,
+												parse->canSetTag, query_string);
+	volatile bool planned = false;
 
 	/* whatever plan was made before, this cycle's is the one made last */
 	if (outermost)
@@ -1824,8 +1825,9 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	 * statement stores: the planning asks, whatever the statistics source
 	 * (spec 23 §4).
 	 */
-	if (writes)
+	if (asks)
 		pg_datalake_core_table_answers_ask(true);
+	lakehouse_planning_depth++;
 
 	if (active)
 	{
@@ -1841,7 +1843,7 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		 * plan (lakehouse_plan_is_fresh). A statement that writes is planned,
 		 * as it is run, without the answers earlier statements kept.
 		 */
-		pg_datalake_core_plan_scope_enter(writes);
+		pg_datalake_core_plan_scope_enter(asks);
 	}
 
 	PG_TRY();
@@ -1852,11 +1854,15 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		else
 			result = standard_planner(parse, query_string, cursorOptions,
 									  boundParams, es);
+		planned = true;
 	}
 	PG_FINALLY();
 	{
-		if (writes)
+		lakehouse_planning_depth--;
+		if (asks)
 			pg_datalake_core_table_answers_ask(false);
+		if (!planned)
+			pg_datalake_core_table_answers_drop();	/* see reader_scope.c */
 		if (active)
 		{
 			pg_datalake_core_plan_scope_leave();
