@@ -986,6 +986,25 @@ mod tests {
         assert_eq!(backend.scan(), (43, catalog(0, 0)));
     }
 
+    /// A cursor opened before a writing statement, and read by it, asks; read
+    /// on its own again, it does not.
+    #[test]
+    fn a_cursor_a_write_reads_asks() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        scope::enter(85);
+        scope::set_running(85, false);
+        scope::enter_as(86, true);
+        scope::set_running(85, true);
+        let inside = snapshot_of(&origin).1;
+        scope::set_running(85, false);
+        scope::leave(86);
+        scope::leave(85);
+        assert_eq!(inside, catalog(0, 1));
+        assert_eq!(backend.scan().1, catalog(0, 0));
+    }
+
     /// The plan of a writing statement asks as well, and hands its answer to
     /// the statement. A writing statement takes over no answer that was kept
     /// before its plan, whoever made the plan.

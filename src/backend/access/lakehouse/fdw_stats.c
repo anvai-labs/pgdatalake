@@ -1812,7 +1812,7 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
 	bool		outermost = lakehouse_stats_depth == 0;
 	bool		writes = lakehouse_statement_writes(parse->commandType,
-													parse->hasModifyingCTE);
+													parse->hasModifyingCTE, parse->canSetTag);
 
 	/* whatever plan was made before, this cycle's is the one made last */
 	if (outermost)

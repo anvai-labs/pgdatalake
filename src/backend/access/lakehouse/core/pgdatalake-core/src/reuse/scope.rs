@@ -291,12 +291,26 @@ pub(crate) fn set_asking(begin: bool) {
     });
 }
 
+/// Whether any statement being run writes, and not only the one taken up
+/// last: a writing statement may fetch from a cursor opened before it.
+fn a_running_scope_writes() -> bool {
+    RUNNING.with(|running| {
+        let running = running.borrow();
+        STACK.with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .any(|scope| scope.writes && running.contains(&scope.id))
+        })
+    })
+}
+
 /// Whether table answers kept from an earlier statement may not be used now:
-/// the statement being run writes, the one being planned does, or both run
+/// a statement being run writes, the one being planned does, or both run
 /// inside a command that may ([`set_asking`]).
 pub(crate) fn must_ask() -> bool {
     ASKING.with(Cell::get) > 0
-        || running_scope(|scope| scope.writes).unwrap_or(false)
+        || a_running_scope_writes()
         || PLAN.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.writes))
 }
 

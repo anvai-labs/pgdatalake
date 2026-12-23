@@ -956,8 +956,8 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 
 	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
-	/* autovacuum's ANALYZE stores what it reads, outside any command */
-	if (AmAutoVacuumWorkerProcess())
+	/* autovacuum's ANALYZE, for one, reads outside any statement */
+	if (lakehouse_process_asks())
 		pg_datalake_core_table_answers_ask(true);
 	errbuf[0] = '\0';
 	session = pg_datalake_scan_new_guarded_interruptible(opts->endpoint,
@@ -977,7 +977,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 														 &status,
 														 errbuf,
 														 sizeof(errbuf));
-	if (AmAutoVacuumWorkerProcess())
+	if (lakehouse_process_asks())
 		pg_datalake_core_table_answers_ask(false);
 	if (session == NULL)
 	{

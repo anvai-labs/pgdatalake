@@ -478,6 +478,8 @@ def event_trigger(t):
     t.commit("30")
     t.run(f"REFRESH MATERIALIZED VIEW {t.name}_mv")
     assert t.catalog_rows()[-2:] == [30, 31], ("an event trigger of REFRESH", t.catalog_rows())
+    # or it would write at every later DDL, and so end what later cases keep
+    t.run(f"DROP EVENT TRIGGER {fn}")
 
 
 def rule_actions(t):
@@ -500,6 +502,81 @@ def rule_actions(t):
     t.commit("30")
     t.run(f"INSERT INTO {log} VALUES (0)")
     assert t.catalog_rows()[-2:] == [30, 31], ("a rule's ALSO action", t.catalog_rows())
+
+
+def rule_in_function(t):
+    """A rule's action, where a function runs the INSERT and the user typed a
+    SELECT; and one whose function is folded while it is planned."""
+    t.foreign().keep()
+    folded = loop_top(t, volatility="IMMUTABLE")
+    t.run(f"CREATE TABLE {t.name}_seen (v bigint)")
+    t.run(f"CREATE FUNCTION {t.name}_note(v bigint) RETURNS bigint LANGUAGE sql AS "
+          f"'INSERT INTO {t.name}_seen VALUES (v) RETURNING v'")
+    for view, value in (("a", f"(SELECT max(k) FROM {t.name})"), ("b", f"{folded}()")):
+        t.run(f"CREATE VIEW {t.name}_{view} AS SELECT 1 AS k")
+        t.run(f"CREATE RULE r AS ON INSERT TO {t.name}_{view} DO INSTEAD SELECT {t.name}_note({value})")
+    t.run(f"CREATE FUNCTION {t.name}_go() RETURNS void LANGUAGE plpgsql AS "
+          f"$$ BEGIN INSERT INTO {t.name}_a VALUES (0); END $$")
+    t.commit("20")
+    t.run(f"SELECT {t.name}_go()")
+    got = t.run(f"SELECT max(v) FROM {t.name}_seen")
+    assert got == ["20"], ("a rule's action in a function", got)
+    t.run("SET lakehouse.stats_source = recorded")
+    t.keep()
+    t.commit("30")
+    t.run(f"INSERT INTO {t.name}_b VALUES (0)")
+    t.run("RESET lakehouse.stats_source")
+    got = t.run(f"SELECT max(v) FROM {t.name}_seen")
+    assert got == ["30"], ("planning a rule's action", got)
+
+
+def failed_revalidation(t):
+    """A prepared write whose last analysis failed keeps no query to judge."""
+    t.foreign()
+    top = loop_top(t)
+    log = f"CREATE TABLE {t.name}_log (v bigint)"
+    t.run(log)
+    t.run(f"PREPARE {t.name}_p(bigint) AS WITH d AS (INSERT INTO {t.name}_log VALUES ($1)) SELECT 1")
+    t.run(f"DROP TABLE {t.name}_log")
+    t.run(f"EXECUTE {t.name}_p(0)", "42P01")
+    t.run(log)
+    t.keep()
+    t.commit("20")
+    t.run(f"EXECUTE {t.name}_p({top}())")
+    got = t.run(f"SELECT v FROM {t.name}_log")
+    assert got == ["20"], ("a prepared write after a failed analysis", got)
+
+
+def cursor_in_a_write(t):
+    """A cursor opened before a write, and read by it: what the FETCH
+    evaluates is read for the write."""
+    t.foreign().keep()
+    top = loop_top(t)
+    t.run(f"CREATE TABLE {t.name}_log (v bigint)")
+    t.run(f"CREATE FUNCTION {t.name}_next(c refcursor) RETURNS bigint LANGUAGE plpgsql AS "
+          "$$ DECLARE v bigint; BEGIN FETCH c INTO v; RETURN v; END $$")
+    t.run("BEGIN")
+    t.run(f"DECLARE c CURSOR FOR SELECT {top}()")
+    t.commit("20")
+    t.run(f"INSERT INTO {t.name}_log SELECT {t.name}_next('c')")
+    t.run("COMMIT")
+    got = t.run(f"SELECT v FROM {t.name}_log")
+    assert got == ["20"], ("a cursor a write reads", got)
+
+
+def worker_keeps(t):
+    """A function in a parallel worker keeps what the worker received."""
+    t.foreign()
+    fn = f"{t.name}_used"
+    t.run(f"CREATE FUNCTION {fn}() RETURNS text LANGUAGE plpgsql PARALLEL SAFE AS $$ DECLARE used int; BEGIN "
+          f"PERFORM count(k) FROM {t.name}; PERFORM lakehouse.request_stats_reset(); "
+          f"PERFORM count(k) FROM {t.name}; SELECT (s->>'table_answers_used')::int INTO used "
+          "FROM lakehouse.request_stats() s; RETURN pg_backend_pid() || ' ' || used; END $$")
+    leader = t.run("SELECT pg_backend_pid()")[0]
+    t.run("SET debug_parallel_query = on")
+    pid, used = t.run(f"SELECT {fn}()")[0].split()
+    t.run("RESET debug_parallel_query")
+    assert pid != leader and int(used) > 0, ("a parallel worker", pid, leader, used)
 
 
 def planned_function(t):
@@ -578,8 +655,8 @@ def reads_still_keep(t):
 STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
          rollback_keeps, execute_select_keeps, execute_params, execute_params_cte,
          explain_execute_params, cursor_keeps, routine_asks, deferred_trigger_loop, rule_through_utility,
-         event_trigger, rule_actions, planned_function, create_as_asks]
-FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
+         event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function, create_as_asks]
+FORK = [reads_still_keep, explain_keeps, worker_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column]
 

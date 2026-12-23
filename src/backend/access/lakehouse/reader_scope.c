@@ -39,12 +39,12 @@
  */
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include "commands/prepare.h"
-#include "commands/trigger.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
-#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
@@ -276,35 +276,37 @@ limit_scan_gather(PlanState *node, void *context)
 }
 
 /*
- * Whether what a statement reads can decide what is written: it changes data
- * in its own command or in a CTE, or it runs in a trigger. It then takes no
- * table answer kept from an earlier statement (spec 23 section 4). A
- * deferred trigger fires at the commit, when no command and no outer
- * statement is running to say so: only the trigger depth tells.
+ * Whether this process runs statements for no client: an autovacuum worker,
+ * an apply worker, a publisher. What it reads is there to be stored. A
+ * parallel worker belongs to its leader's statement.
  */
 bool
-lakehouse_statement_writes(CmdType command, bool modifying_cte)
+lakehouse_process_asks(void)
 {
-	return command != CMD_SELECT || modifying_cte ||
-		DatumGetInt32(DirectFunctionCall1(pg_trigger_depth, (Datum) 0)) > 0;
+	return !AmRegularBackendProcess() && !IsParallelWorker();
 }
 
 /*
- * Whether the statement starting belongs to a command that only reads. The
- * tag of a portal is that of the statement as typed, whatever a rule made of
- * it: an INSERT a rule rewrote to a SELECT is still an INSERT. A query a
- * function runs has no portal of its own, so the tag is the command's it
- * runs in; one a function opens as a cursor, as a FOR loop does, has one
- * tagged SELECT, and what must ask there is told by the outer statement's
- * scope or by the command (reader_scope_utility). With no portal the
- * statement asks.
+ * Whether what a statement reads can decide what is written, so that it
+ * takes no table answer kept from an earlier statement (spec 23 section 4):
+ * it changes data in its own command or in a CTE; it is the action of a rule
+ * on a statement of another kind, which alone does not set the command tag;
+ * it runs in a trigger (a deferred one fires at the commit, when no command
+ * and no outer statement is running to say so); or it runs for no client.
+ * What runs inside such a statement asks by its scope, and what runs inside
+ * a utility command by reader_scope_utility.
+ *
+ * A parallel worker starts with no answers, so one it keeps is no older than
+ * the statement it works for.
  */
-static bool
-command_reads(void)
+bool
+lakehouse_statement_writes(CmdType command, bool modifying_cte, bool sets_tag)
 {
-	return ActivePortal != NULL &&
-		(ActivePortal->commandTag == CMDTAG_SELECT ||
-		 ActivePortal->commandTag == CMDTAG_EXPLAIN);
+	if (IsParallelWorker())
+		return false;
+	return command != CMD_SELECT || modifying_cte || !sets_tag ||
+		DatumGetInt32(DirectFunctionCall1(pg_trigger_depth, (Datum) 0)) > 0 ||
+		lakehouse_process_asks();
 }
 
 static bool
@@ -316,14 +318,17 @@ query_reads(const Query *query)
 /*
  * Whether the prepared statement `name` only reads: as typed, for a rule may
  * have made a SELECT of an INSERT, and by the queries it was rewritten to.
- * One that cannot be found makes the command ask; the command reports it.
+ * One that cannot be found makes the command ask; the command reports it. So
+ * does one with no query: its last analysis failed, and what it will run is
+ * not known before the next.
  */
 static bool
 prepared_reads(const char *name)
 {
 	PreparedStatement *prepared = FetchPreparedStatement(name, false);
 
-	if (prepared == NULL || prepared->plansource->commandTag != CMDTAG_SELECT)
+	if (prepared == NULL || prepared->plansource->commandTag != CMDTAG_SELECT ||
+		prepared->plansource->query_list == NIL)
 		return false;
 	foreach_node(Query, query, prepared->plansource->query_list)
 	{
@@ -335,7 +340,8 @@ prepared_reads(const char *name)
 
 /*
  * Whether a utility command only reads: it declares, fetches or closes a
- * cursor, or explains or executes a statement that only reads. Every other
+ * cursor, executes a prepared statement that only reads, or explains one of
+ * these or a statement of the executor. Every other
  * command asks: it may store what a function or a scan in it reads (COPY,
  * ANALYZE, ALTER TABLE, a routine, an event trigger it fires), and so may
  * one this file has not heard of.
@@ -352,12 +358,11 @@ utility_reads(Node *command)
 
 		case T_ExplainStmt:
 			{
-				/* analyzed, and not yet rewritten: the statement as typed */
+				/* a statement of the executor decides for itself */
 				Query	   *query = castNode(Query, ((ExplainStmt *) command)->query);
 
-				return query->commandType == CMD_UTILITY
-					? utility_reads(query->utilityStmt)
-					: query_reads(query);
+				return query->commandType != CMD_UTILITY ||
+					utility_reads(query->utilityStmt);
 			}
 
 		case T_ExecuteStmt:
@@ -409,8 +414,8 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 		statement = ++next_statement_id;
 		pg_datalake_core_read_scope_enter(statement,
 										  lakehouse_statement_writes(queryDesc->plannedstmt->commandType,
-																	 queryDesc->plannedstmt->hasModifyingCTE)
-										  || !command_reads());
+																	 queryDesc->plannedstmt->hasModifyingCTE,
+																	 queryDesc->plannedstmt->canSetTag));
 		track_scope(queryDesc, statement);
 	}
 

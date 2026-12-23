@@ -822,15 +822,17 @@ catalog as it did before answers were kept, for every table it reads:
   `DELETE`, `MERGE`) or in a CTE: its plan, its target, any other table it
   reads, and what runs inside it or in a trigger it fires, whenever that is
   (for `COPY`, or deferred to the commit);
-- a statement of another command than the user typed, whatever a rule made
-  of it: an `INSERT` a rule rewrote to a `SELECT`, or gave a `SELECT` to run
-  as well. The command's tag is the statement's as typed;
+- the action of a rule on a statement of another kind, planned or run, by
+  the user or by a function: a `SELECT` a rule made of an `INSERT`, or added
+  to it;
 - the parameters `EXECUTE` evaluates, before its statement starts, unless
   the prepared statement only reads;
 - every other command: `COPY`, `CREATE TABLE AS`,
   `REFRESH MATERIALIZED VIEW`, `ANALYZE`, `ALTER TABLE`, `DO`, `CALL`,
   `COMMIT` and each one not named here, with what an event trigger it fires
-  reads. Autovacuum asks too.
+  reads;
+- a process that serves no client: autovacuum, a replication apply worker,
+  the publisher.
 
 `EXPLAIN` of a statement that only reads, a cursor's `DECLARE`, `FETCH` and
 `CLOSE`, and `EXECUTE` of a prepared statement that only reads, read as a
@@ -845,7 +847,10 @@ for the reads that follow, and a write session asks the catalog as before
 
 **Where the rule stops.** It is one command's. A value one `SELECT` read,
 in a transaction or a routine, and a later statement writes, is as old as
-that read was. A function a `SELECT` calls may store what it reads
+that read was; so are the rows of a cursor opened before the statement that
+fetches them, though a function its query calls at that `FETCH` asks. A
+parallel worker starts with no answers, and what it keeps is no older than
+the statement it works for. A function a `SELECT` calls may store what it reads
 (`SELECT setval(…, (SELECT max(k) FROM t))`): the statement is a plain
 `SELECT` all the same. Two spellings of one table in one statement, as two
 servers whose storage endpoints are written differently, are two keys with
@@ -906,12 +911,14 @@ time read one snapshot; a `DELETE`, an `UPDATE`, an anti-join `INSERT`, a
 prepared statement, a CTE read or not, a function, a trigger, `ANALYZE`,
 `CREATE TABLE AS`, a `DO` block, a procedure, a deferred trigger, an event
 trigger and a rule's
-action all see the other engine's row; the parameters of `EXECUTE` do, for
+action, typed, run by a function or folded while it is planned, all see the
+other engine's row, as do a prepared write whose last analysis failed and a
+function in a cursor a write fetches from; the parameters of `EXECUTE` do, for
 an `INSERT`, for the same in a CTE, and under `EXPLAIN ANALYZE`; a function
 folded while a write is planned stores the current value; a `ROLLBACK` keeps
 what was read; and `EXECUTE` of a prepared `SELECT`, with its planning, a
-cursor's plan and rows, and `EXPLAIN ANALYZE` of a plain `SELECT` are
-served. The stock package runs the cases it has.
+cursor's plan and rows, `EXPLAIN ANALYZE` of a plain `SELECT` and a function
+in a parallel worker are served. The stock package runs the cases it has.
 `table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the
