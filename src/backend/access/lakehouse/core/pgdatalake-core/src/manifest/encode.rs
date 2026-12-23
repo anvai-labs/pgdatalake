@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use anvai_io_contracts::StorageError;
+use anvai_io_contracts::{metadata::Schema, StorageError};
 use apache_avro::{Schema as AvroSchema, Writer};
 
 use super::DataContent;
@@ -181,7 +181,7 @@ fn field_schema(schema: &AvroSchema, name: &str) -> Option<AvroSchema> {
 /// Standalone fixture encoders have no table definition to advertise.
 #[derive(Clone, Copy)]
 pub(crate) struct ManifestHeader<'a> {
-    pub(crate) schema: &'a crate::catalog::metadata::Schema,
+    pub(crate) schema: &'a Schema,
     pub(crate) spec_id: i32,
 }
 

@@ -540,11 +540,14 @@ Three gates change:
 A module may use the ones before it. Nothing points back.
 
 ```text
-contracts, plan -> memory -> storage -> cache -> read root -> catalog
-  -> reuse -> parquet -> scan -> read binding -> published reader
+contracts, plan -> manifest -> memory -> storage -> cache -> read root
+  -> catalog -> reuse -> parquet -> scan -> read binding -> published reader
   -> host: ffi, session, scan helpers, statistics head, managed tables,
      publication, writers
 ```
+
+`manifest` decodes and encodes manifests and manifest lists. It names only
+the contracts crate, so it comes first.
 
 The read root is the checked way to open one object: its path rules,
 limits and errors, for a bound table and for a plain location. It knows no
@@ -789,10 +792,12 @@ parts:
 * The Avro manifest encoder is `manifest::encode`. The old paths in
   `snapshot_write` stay.
 
-It removes two of the links in the table above, both to `ffi`, each in one
-place and behind `host-integration`. After it 10 remain, in 33 places, and
-the 8 without the feature are unchanged. No Reader module names `ffi`
-outside its tests. The link from `parquet` to `scan_helpers` remains, and
+The scan that produced the table above, run again on this change, finds two
+of its links gone, both to `ffi` and one place each. Both existed only with
+`host-integration`: the store call carries that gate, and `reuse::instance`
+is compiled only with the feature. So 10 remain, in 33 places, and without
+the feature the scan finds the same links as before, 8 in 19 places. No
+Reader module names `ffi` outside its tests. The link from `parquet` to `scan_helpers` remains, and
 everything else stays frozen.
 
 **To respect when resuming.**

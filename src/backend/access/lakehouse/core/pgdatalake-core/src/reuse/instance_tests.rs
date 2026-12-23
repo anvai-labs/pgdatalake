@@ -36,6 +36,15 @@ fn publish(word: &mut [u8; 8], value: u64) {
     *word = value.to_le_bytes();
 }
 
+/// How many times the counting store published.
+static STORE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A store that publishes as the host's does and counts its calls.
+fn counting_store(word: &mut [u8; 8], value: u64) {
+    STORE_CALLS.fetch_add(1, Ordering::SeqCst);
+    *word = value.to_le_bytes();
+}
+
 /// The owner lives in a thread-local: `start` and every `tick` run on the
 /// thread that created it.
 struct Server {
@@ -53,6 +62,18 @@ impl Server {
         table: Option<&'static mut [u8]>,
         back: &Table,
     ) -> Server {
+        Self::start_storing(epoch, total, reserve, table, back, publish)
+    }
+
+    /// As `start`, with the store the owner attaches the table with.
+    fn start_storing(
+        epoch: u64,
+        total: u64,
+        reserve: u64,
+        table: Option<&'static mut [u8]>,
+        back: &Table,
+        store: crate::memory::host::MarkerStore,
+    ) -> Server {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = format!(
             "/tmp/lh-admission-test-{}-{}.sock",
@@ -69,7 +90,7 @@ impl Server {
             std::thread::spawn(move || {
                 let config = segments::parse("none", 7, std::path::Path::new("/pgdata")).unwrap();
                 let limits = (total > 0).then(|| Limits::new(total, reserve).unwrap());
-                let table = table.map(|bytes| (bytes, publish as crate::memory::host::MarkerStore));
+                let table = table.map(|bytes| (bytes, store));
                 super::local::start_with_table(&path, 4096, &config, table, epoch, limits).unwrap();
                 // The socket path exists before listen and table attachment.
                 let _ = started.send(());
@@ -1071,4 +1092,22 @@ fn a_poisoned_release_queue_keeps_its_receipts() {
     assert_eq!(client.register(), Some(Budget::On));
     ledger.flush(&client);
     assert_eq!(ledger.pending_count(), 0);
+}
+
+#[test]
+fn an_owner_publishes_through_the_store_it_was_given() {
+    // A fresh table is written in one piece. A later owner at a new epoch
+    // publishes it, and nothing but the store it was handed can.
+    let table = Table::new();
+    {
+        let server = Server::start_storing(7, MIB, 0, table.bytes(), &table, counting_store);
+        assert_eq!(server.memory()["epoch"], 7);
+    }
+    let before = STORE_CALLS.load(Ordering::SeqCst);
+    let server = Server::start_storing(8, MIB, 0, table.bytes(), &table, counting_store);
+    assert_eq!(server.memory()["epoch"], 8);
+    assert!(
+        STORE_CALLS.load(Ordering::SeqCst) > before,
+        "the owner attached without the store it was given"
+    );
 }

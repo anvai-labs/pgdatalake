@@ -22,6 +22,8 @@ mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
 pub use rewrite::*;
+#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
+mod instance_tests;
 #[cfg(test)]
 mod managed_read_tests;
 #[cfg(all(test, feature = "host-integration"))]
@@ -3596,10 +3598,25 @@ pub unsafe extern "C" fn pg_datalake_instance_reconfigure(
     }
 }
 
+// Markers this thread's store published. Tests use the count to prove that
+// an owner attached through this store and not through a plain write.
+#[cfg(test)]
+thread_local! {
+    static MARKER_STORES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many markers this thread's store published.
+#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
+pub(crate) fn markers_stored() -> u64 {
+    MARKER_STORES.with(std::cell::Cell::get)
+}
+
 /// Publish an aligned DSM marker. The host is the only process that has
 /// a mutable view of the segment when this runs.
 fn store_memory_marker(word: &mut [u8; 8], value: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(test)]
+    MARKER_STORES.with(|stored| stored.set(stored.get() + 1));
     // SAFETY: every bit pattern in the initialized bytes is a valid u64.
     let (_, aligned, _) = unsafe { word.align_to_mut::<u64>() };
     let [word] = aligned else {
