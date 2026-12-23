@@ -734,8 +734,9 @@ live index. Check each allocation size and the sum for overflow.
   while borrowing their bytes. Already funded Arrow backing and the live
   index keep their existing charge.
 * Include spans, and for a decimal column in text form its string
-  descriptors and rendered bytes. A decimal column switches to text if any
-  non-null value cannot fit the narrow representation. Release the
+  descriptors and rendered bytes. Count the text form if any non-null value
+  of the batch cannot fit the narrow representation. The conversion looks at
+  live rows only, so it may still take the narrow form. Release the
   speculative integer vector before allocating the larger representation.
   *(Superseded 2026-12-23: a text column also counted a string descriptor
   and a copy of its UTF-8 bytes for each row. A text value is read from the

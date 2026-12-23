@@ -5442,6 +5442,57 @@ mod tests {
     }
 
     #[test]
+    fn a_large_batch_applies_every_condition_and_delete_at_its_own_row() {
+        use arrow::array::{Int32Array, StringArray};
+        const ROWS: i32 = 3_000;
+        let wanted = |id: i32| id % 3 == 0;
+        let words = (0..ROWS).map(|id| if wanted(id) { "yes" } else { "no" });
+        let batch = |first: i32| {
+            RecordBatch::try_from_iter([
+                (
+                    "k",
+                    Arc::new(StringArray::from_iter_values(words.clone())) as ArrayRef,
+                ),
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(first..first + ROWS)) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        // The second batch has file positions of its own.
+        let batches = [Ok(batch(0)), Ok(batch(ROWS))];
+        let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+        rows.projection_len = 2;
+        rows.column_indices = vec![0, 1];
+        rows.column_names = ["k", "id"].map(String::from).to_vec();
+        let by_position = [0, 1_026, 2_997, 3_003];
+        let by_vector = [3, 1_500, 2_100, 5_997];
+        rows.deletes.positions.extend(by_position);
+        rows.deletes.deletion_vector = Some(Arc::new(by_vector.into_iter().collect()));
+        let yes = ScanPredicate::Eq {
+            field: "k".into(),
+            value: "yes".into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&yes, &["k", "id"]));
+        let mut got = Vec::new();
+        while let Some(view) = rows.next_batch().unwrap() {
+            for row in view.live_idx.iter().map(|&row| row as usize) {
+                assert_eq!(view.cols[0].spans[row].len, 3);
+                got.push(view.cols[1].i64s[row]);
+            }
+        }
+        let want: Vec<i64> = (0..i64::from(2 * ROWS))
+            .filter(|id| id % 3 == 0)
+            .filter(|&id| {
+                let at = u64::try_from(id).unwrap();
+                !by_position.contains(&at) && !by_vector.contains(&at)
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
     fn a_batch_that_deletes_cover_whole_stays_hidden_under_a_filter() {
         use arrow::array::Int32Array;
         // The condition holds for a deleted row, and then for no row at all.

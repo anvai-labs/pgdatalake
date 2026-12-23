@@ -16,14 +16,16 @@ further requests against the 64 KiB prototype, with the same bytes on
 both the full q9 and short LIMIT control. Independent phase measurements point to PostgreSQL row materialization for
 full-coverage scans. R4 owns that work (landed 2026-12-12, Gap 2c): the typed
 batch ABI adds `BatchKind::Decimal64 = 9`, an `int64` unscaled value per row
-with the column's `decimal_scale >= 0`, delivered when every non-null value of
-the batch fits in `int64`. The scan turns such a column into a `numeric`
+with the column's `decimal_scale >= 0`, delivered when every non-null value in
+the batch's live rows, those the reader's row filter and the deletes leave,
+fits in `int64`. The scan turns such a column into a `numeric`
 through `int64_div_fast_to_numeric` when the attribute is an unconstrained
 `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the
-column's scale and every value of the batch below `10^P` in absolute value;
+column's scale and every value in the live rows below `10^P` in absolute value;
 anything else (a value outside `int64`, a declared precision above 18, another
 scale, a value the precision excludes) is rendered and goes through
 `numeric_in`, so rounding and the `22003` error stay those of the text path.
+*(Superseded 2026-12-23: every row of the batch counted, live or not.)*
 For unscoped reads an Arrow `Date64` hint yields raw milliseconds in both
 row and batch decoding, including equality-delete matching. A hint on a
 physical INT64 remains insufficient to bind an Iceberg date by field ID.
