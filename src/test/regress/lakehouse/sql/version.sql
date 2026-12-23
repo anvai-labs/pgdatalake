@@ -33,7 +33,8 @@ $$;
 -- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
 -- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
--- lakehouse--0.4--0.5.sql, 2026-12-19); bump it in the same commit that adds
+-- lakehouse--0.4--0.5.sql, 2026-12-19; 0.6 with lakehouse--0.5--0.6.sql,
+-- 2026-12-23); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -295,5 +296,31 @@ SELECT * FROM lakehouse.shadow_full_pass_io(
   '{"target":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
     "samples":[{"scope":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
     "execution_id":"first","completed_full_pass":true,"logical_requests":8,"body_bytes":1024}]}');
+
+-- 0.6's objects (module 04c, slice 3): the publisher's state table is
+-- internal, the status view is public and a security barrier, and the retry
+-- rule is min(2^n, 300) seconds after the last failed attempt.
+SELECT has_table_privilege('public', 'lakehouse.publisher_state', 'SELECT') AS state_public,
+       has_table_privilege('public', 'lakehouse.publication_status', 'SELECT') AS status_public,
+       (SELECT reloptions FROM pg_class
+         WHERE oid = 'lakehouse.publication_status'::regclass) AS status_options,
+       (SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+         WHERE c.oid = 'lakehouse.publisher_state'::regclass) AS state_am;
+SELECT n,
+       lakehouse.publisher_retry_after('2026-01-01 00:00:00+00', n)
+         - '2026-01-01 00:00:00+00'::timestamptz AS backoff
+  FROM (VALUES (0), (1), (2), (8), (9), (40), (NULL)) v(n) ORDER BY n;
+SELECT attname, format_type(atttypid, atttypmod) AS type
+  FROM pg_attribute
+ WHERE attrelid = 'lakehouse.publication_status'::regclass AND attnum > 0
+ ORDER BY attnum;
+-- no pending work and no attempt: no row, and the due rule is false for it
+SELECT count(*) AS status_rows FROM lakehouse.publication_status;
+SELECT lakehouse.publication_due(NULL, NULL) AS due_null,
+       lakehouse.publication_due(now() - interval '1 day', 0) AS due_by_age,
+       lakehouse.publication_due(now(), 0) AS due_fresh_small,
+       lakehouse.publication_due(now(), 9223372036854775807) AS due_by_size;
+SELECT evtname, evtevent FROM pg_event_trigger
+ WHERE evtname = 'lakehouse_publisher_state_drop_gc';
 
 DROP EXTENSION lakehouse;

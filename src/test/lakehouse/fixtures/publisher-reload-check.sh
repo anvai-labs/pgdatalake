@@ -118,6 +118,7 @@ set_lag() {
 reset_lag() {
     psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_max_lag" || true
     psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_max_delay" || true
+    psql_run -q -c "ALTER SYSTEM RESET log_min_messages" || true
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
 CAUSE_FILE=$(mktemp)
@@ -250,14 +251,17 @@ OTHERS=$(tail -n +$((MARK + 1)) "$SERVER_LOG" | grep -E "publish of [0-9]+ faile
 echo "cause: the failed publish logs its SQLSTATE and message under its own table OK"
 
 # --- 4. a zero lag does not spin ----------------------------------------------
+# The failing table backs off (module 04c, slice 3), so its failure lines no
+# longer count the cycles: the worker's DEBUG1 line per cycle does.
+psql_run -q -c "ALTER SYSTEM SET log_min_messages = 'debug1'"
 set_lag 0
 sleep 2
 MARK=$(wc -l < "$SERVER_LOG")
 sleep 5
-N=$(failed_lines "$MARK" "$BAD_RELID")
-[ "$N" -ge 2 ] || { echo "FAIL: only $N retries in 5 s at lag 0, the worker is not cycling"; exit 1; }
-[ "$N" -le 8 ] || { echo "FAIL: $N retries in 5 s at lag 0, the worker spins"; exit 1; }
-echo "floor: $N retries in 5 s at lag 0 OK"
+N=$(tail -n +$((MARK + 1)) "$SERVER_LOG" | grep -c "lakehouse publisher: cycle with" || true)
+[ "$N" -ge 2 ] || { echo "FAIL: only $N cycles in 5 s at lag 0, the worker is not cycling"; exit 1; }
+[ "$N" -le 8 ] || { echo "FAIL: $N cycles in 5 s at lag 0, the worker spins"; exit 1; }
+echo "floor: $N cycles in 5 s at lag 0 OK"
 
 reset_lag
 psql_run -q -c "DROP TABLE pub_reload_a, pub_reload_b, pub_reload_c, pub_reload_bad CASCADE"

@@ -328,10 +328,10 @@ starts at the earliest age deadline among them, and no later than
 `lakehouse.publish_max_delay` or `lakehouse.publish_max_lag` after this one
 started. A
 publish that fails is logged with the SQLSTATE and message it raised, and
-is retried at the next cycle. Until the
-[backoff of the scheduler's third slice](modules/04c-publication-scheduler.md#failure-and-backoff),
-that is every cycle, and cycles follow every table's deadline, so a failing
-table is retried more often than once per lag. The worker reloads its configuration on
+is retried after a
+[backoff per table](modules/04c-publication-scheduler.md#failure-and-backoff)
+that doubles from two seconds to five minutes (extension 0.6; a database
+whose extension is older retries at every cycle). The worker reloads its configuration on
 SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
 and applies from then on. After a cycle it waits at least one
 second: a lag of zero means that floor, not a loop without a pause. A lag
@@ -360,8 +360,11 @@ Two adjacent questions are deliberately OUT of this scope and remain as they
 were: (a) an opted-in table that has no `lakehouse.managed_tables` identity
 row passes the predicate (relam + option only) and then fails per table
 inside `publish_staged_core` with the existing "no lakehouse identity" error
-— logged every cycle, never published, and it cannot affect other tables; the
-operator opted it in, so the loud per-cycle log is the right feedback. (b)
+— logged at every attempt, never published, and it cannot affect other
+tables; the operator opted it in, so the log line and the failure on
+`lakehouse.publication_status` are the right feedback. From extension 0.6 the
+attempts back off like any failing table's
+([module 04c](modules/04c-publication-scheduler.md#failure-and-backoff)). (b)
 No age watermark refuses old restored segments: an opted-in table's segments
 are due at once by their age and are drained at the worker's next cycle
 (the age rule takes old segments; it refuses none). The predicate also fails soft for a table whose
@@ -759,8 +762,9 @@ before a legacy carrier can commit above it. Two consequences are accepted as-is
 The publisher's check costs one extra table load per publish (per restart).
 And the discovery skip covers gap (c) only: an UNBOUND legacy relation
 pointing at a table another relation certified-writes to (the gap-(b)
-shape) is still selected every cycle and now fails with the refusal each
-time — a per-cycle failure line that demands operator action, honest
+shape) is still selected and fails with the refusal at each attempt, with
+the backoff of any failing table from extension 0.6 — a failure line and a
+row on `lakehouse.publication_status` that demand operator action, honest
 rather than silent, since no local state says that remote table is
 certified; a legacy-only relation poisoned that way can neither publish nor
 use `drop` (which needs a capture-binding state row): copy-out per the

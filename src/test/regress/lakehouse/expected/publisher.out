@@ -163,6 +163,15 @@ SELECT lakehouse.legacy_publish_pending('pub_legacy_bound'::regclass) AS bound_s
  f
 (1 row)
 
+-- the status view counts what discovery counts: the free table's segment,
+-- not the bound table's
+SELECT relation, pending_segments, auto_publish FROM lakehouse.publication_status
+    WHERE relation::text LIKE 'pub_legacy_%' ORDER BY 1;
+    relation     | pending_segments | auto_publish 
+-----------------+------------------+--------------
+ pub_legacy_free |                1 | t
+(1 row)
+
 SELECT lakehouse.publish_staged('pub_legacy_bound');
 ERROR:  managed capture binding is inactive
 -- the operator tool: only on a bound relation; deletes the stranded rows

@@ -83,6 +83,10 @@ SELECT lakehouse.legacy_publish_pending('pub_legacy_free'::regclass) AS free_pen
 -- so the refusal names that; a live binding refuses with 0A000)
 INSERT INTO lakehouse.managed_capture_state (relid) VALUES ('pub_legacy_bound'::regclass);
 SELECT lakehouse.legacy_publish_pending('pub_legacy_bound'::regclass) AS bound_skipped;
+-- the status view counts what discovery counts: the free table's segment,
+-- not the bound table's
+SELECT relation, pending_segments, auto_publish FROM lakehouse.publication_status
+    WHERE relation::text LIKE 'pub_legacy_%' ORDER BY 1;
 SELECT lakehouse.publish_staged('pub_legacy_bound');
 -- the operator tool: only on a bound relation; deletes the stranded rows
 SELECT lakehouse.ledger_drop_legacy_segments('pub_legacy_free'::regclass);
