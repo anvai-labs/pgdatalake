@@ -196,6 +196,61 @@ close to one. Cache settings cannot change that.
 
 #### Evidence
 
+- **2026-12-23 at `c646c5dba3d`: the SF10 cache-off pair passes under a
+  memory cap; with nothing retained the gain is fetch work** (local
+  runtime under [RULES §10](RULES.md#10-cloud-and-runtime-evidence), not
+  a provider claim; release build on the wsl2-dev host; the 2026-12-11
+  oracle pins and fixtures, schemas rebuilt, tables analyzed,
+  `stats_source=recorded`). It answers the open-evidence question the
+  failed 2026-12-17 arm left. The server ran in a user systemd scope
+  with `MemoryMax=16G` and `MemorySwapMax=0` (the receipts carry this
+  only in their configuration label), at the same
+  `max_parallel_workers_per_gather` (2) as the other receipts. The host
+  figures below are the operator's, from a sidecar record and not from
+  the receipts: it sampled the load, the scope's memory, memory
+  pressure and the host's TCP SYN retransmits every fifteen seconds
+  ([host record](modules/fixtures/q35-pullup-20261223-host.json)). The
+  host was quiet by agreement, with no other build, test or review: the
+  highest sampled one-minute load was 2.25, and the host counted three
+  TCP SYN retransmits in the forty minutes of the pair. Three samples
+  per arm, each passing with the digest of the other arm.
+
+  | Scale, setting | `agg_pullup` off | on | Range GETs off / on | Range bytes off / on |
+  | --- | --- | --- | --- | --- |
+  | SF10, defaults | 118.90 s (118.83–138.04) | 1.42 s (1.32–1.46) | 266 / 50–72 | 96.6 MB / 12.6–17.8 MB |
+  | SF10, `cache_enabled` off | 358.50 s (358.48–360.44) | 1.52 s (1.51–1.68) | 28,461 / 72–88 | 11.56 GB / 13.1–20.0 MB |
+
+  - *The defaults pair repeats 2026-12-17* (122.31 s against 1.54 s
+    then; 266 against 64–78 range GETs). Every defaults sample again has
+    block-cache misses equal to its origin GETs (`agg_pullup` off: 278
+    misses = 266 range + 12 whole, against 28,205–28,213 hits).
+  - *Without retention the gain is not a cache effect.* With
+    `lakehouse.cache_enabled` off no tier retains bytes and the cache
+    counters read zero, yet the rewrite is about 236× faster. Both arms
+    keep the plan shapes of the defaults run: the correlated subplan
+    still runs 123 times, and one execution sends 28,461 range GETs and
+    11.56 GB, against 72–88 GETs and 13–20 MB once it is rewritten. The
+    block cache thus saves the correlated plan about two thirds of its
+    unretained time (358.50 s to 118.90 s; derived, not a measured phase
+    split).
+  - *Memory (sidecar record, not receipted per sample).* The scope's
+    memory peaked at 0.21 GB over the pair, against the 16 GB cap, and
+    memory pressure stayed at zero in every sidecar sample: the 11.56 GB
+    is streamed, not held. So this arm, at this
+    worker setting, does not need the memory that ran out on the host
+    on 2026-12-17. What held about 120 GB then is still not shown.
+  - *Cost.* No execution cost receipt is published for this pair
+    ([RULES §10.1](RULES.md#101-benchmark-cost-reporting-2026-12-15)).
+    The local rig has no cloud allocation, billed launch interval,
+    measured storage residency or network tariff, and GET attempts are
+    counted for the timed samples and the warmups only, not for setup
+    or the analyzed-plan executions. Neither Spot nor On-Demand total cost nor
+    cost per correct result is known.
+
+  Receipts:
+  [SF10 defaults](modules/fixtures/q35-pullup-20261223-defaults-sf10.json),
+  [SF10 cache off](modules/fixtures/q35-pullup-20261223-nocache-sf10.json),
+  and the [host record](modules/fixtures/q35-pullup-20261223-host.json).
 - **2026-12-17 at `8d530762522`: the block cache absorbs most repeats;
   with caching off the SF1 passes refetch** (local runtime under
   [RULES §10](RULES.md#10-cloud-and-runtime-evidence), not a provider
@@ -246,7 +301,8 @@ close to one. Cache settings cannot change that.
     962.57 s and partial counters (11,846 range GETs). The receipt holds
     no error text or host state; the operator observed host memory
     exhaustion at that time (kernel log, not receipted). This arm
-    qualifies no timing and supports no SF10 claim.
+    qualifies no timing and supports no SF10 claim. It was rerun under a
+    memory cap on 2026-12-23 and passed (above).
 
   Receipts:
   [SF1 defaults](modules/fixtures/q35-pullup-20261217-defaults-sf1.json),
@@ -380,8 +436,8 @@ retained rows exceed the budget.
 | Question | Evidence that settles it |
 |---|---|
 | Why did the 2026-12-03 control see zero block-cache hits when the 2026-12-11 pair sent equal requests in both arms: the reuse defaults between them, the forced join order, or eviction? | Rerun the date-first control on current defaults. Record the inner's working-set bytes against each retention budget, hits per pass, `rescan_calls` and file-open counters. |
-| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Partly answered on 2026-12-17 (Evidence) for bound tables: the block cache serves most repeats, the arms' range GETs now differ, and with caching off every pass refetches (at SF1 roughly three quarters of the correlated plan's time). Open: the instance and private validated-range tiers, which need the pair on unbound tables with a static storage grant and recorded delivery counters, and a working set above memory plus disk. |
-| Does the SF10 cache-off arm qualify a timing? | Rerun both SF10 arms (defaults and cache off) under a memory cap for the cluster (for example a user scope with `MemoryMax`), with the same parallel-worker setting as the other receipts, and record memory pressure with each sample. Its first run (2026-12-17) failed during host memory exhaustion. |
+| How much of the gain is network once bytes are not retained, and is the 12-11 result unchanged at the current head? | Partly answered on 2026-12-17 and 2026-12-23 (Evidence) for bound tables: the block cache serves most repeats, the arms' range GETs now differ, and with caching off every pass refetches (at SF1 roughly three quarters and at SF10 about two thirds of the correlated plan's time). The 12-11 medians did not hold at the current head: SF10 fell from 570.75 s to 118.90 s without the rewrite and from 35.73 s to 1.42 s with it, while plan shape, telemetry setting and statistics also changed, so no single change is credited. Open: the instance and private validated-range tiers, which need the pair on unbound tables with a static storage grant and recorded delivery counters, and a working set above memory plus disk. |
+| Does the SF10 cache-off arm qualify a timing? | Answered on 2026-12-23 (Evidence): yes. Both SF10 arms passed three samples with the server in a user scope with `MemoryMax=16G`, at the same parallel-worker setting as the other receipts. Memory pressure and the scope's memory were sampled every fifteen seconds into the published host record, not per sample; the scope peaked at 0.21 GB. Its first run (2026-12-17) failed during host memory exhaustion. |
 | What do parallel rescans cost? | A Gather-under-SubPlan control that counts conditional requests per pass and per worker. |
 | What does the rewrite cost on heap tables? | Paired heap and lakehouse runs of q1, q6 and q35 at one scale. The heap gain bounds the share of the gain that is independent of storage. |
 

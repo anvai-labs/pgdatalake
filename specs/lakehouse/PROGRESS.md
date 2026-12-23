@@ -506,6 +506,20 @@ cover detached packaging and explicit-root integration.
 
 ## Reader and planner performance
 
+2026-12-23 UTC · [Spec 19 §2: the q35 pair rerun at `c646c5dba3d`, with
+the server under a 16 GB memory cap](19-query-shape-taxonomy-and-cost-model.md).
+Both SF10 arms passed three samples. With caching on the medians are
+118.90 s without the rewrite and 1.42 s with it, repeating 2026-12-17.
+With caching off, where no tier retains bytes, they are 358.50 s and
+1.52 s: one execution sends 28,461 range GETs and 11.56 GB against 72–88
+GETs and 13–20 MB. The scope peaked at 0.21 GB and memory pressure
+stayed at zero (sidecar record, not receipted per sample). This answers the
+open-evidence question left by the failed 2026-12-17 arm; the instance
+and private tiers stay open for q35.
+[Defaults receipt](modules/fixtures/q35-pullup-20261223-defaults-sf10.json) ·
+[Cache-off receipt](modules/fixtures/q35-pullup-20261223-nocache-sf10.json) ·
+[Host record](modules/fixtures/q35-pullup-20261223-host.json)
+
 2026-12-20 UTC · [A serial managed scan beside a parallel one](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 A statement whose plan holds a serial managed `CustomScan` beside a parallel
 one no longer runs without workers. The build measured here opened those scans
