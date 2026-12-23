@@ -89,6 +89,16 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(literal("a'b'c"), "'a''b''c'")
 
 
+class SettingSourceTests(unittest.TestCase):
+    def test_only_a_source_every_backend_has_is_admitted(self):
+        for source in ("default", "configuration file", "command line",
+                       "environment variable"):
+            self.assertTrue(server_wide(source), source)
+        for source in ("global", "user", "database", "database user", "client",
+                       "session", "override", ""):
+            self.assertFalse(server_wide(source), source)
+
+
 class JudgeTests(unittest.TestCase):
     GOOD = dict(bound_s=10, ages=[0.0, 4.0, 10.0] * 40, lags=[5.2, 10.0, 0.4],
                 expected_samples=120, sample_errors=0, segments_without_commit_time=0,
@@ -165,14 +175,6 @@ class JudgeTests(unittest.TestCase):
                                           lags=[5.0])), 1)
         self.assertEqual(len(self.verdict(bound_s=7, ages=[1.0] * 120,
                                           lags=[5.0, 7.5])), 1)
-
-    def test_only_a_server_wide_setting_is_the_workers(self):
-        for source in ("default", "configuration file", "command line",
-                       "environment variable", "global"):
-            self.assertTrue(server_wide(source), source)
-        for source in ("user", "database", "database user", "client", "session",
-                       "override", ""):
-            self.assertFalse(server_wide(source), source)
 
     def test_one_fault_gives_one_reason(self):
         self.assertEqual(len(self.verdict(lags=[5.0, 10.01])), 1)

@@ -225,7 +225,9 @@ The drill judges two measures against the bound:
   loaded machine saw 3 to 12 ms, and nothing bounds it.
 
 The drill also fails if the achieved rate is under 95% of the declared one,
-if an insert, a sample or a publish failed, or if the table does not return
+if fewer than 95% of the expected samples were taken or none showed pending
+work, if a published segment has no commit time, if an insert, a sample or a
+publish failed, or if the table does not return
 exactly the inserted rows with their values. It reads the rows back through
 the extension's own reader; it makes no independent read of the remote table.
 It does not look for other tables with pending work in the database.
@@ -252,8 +254,9 @@ What they support, and what they do not:
   run.
 - **At a delay of 5 s with a sleep of 5 s it stayed within the bound in one
   recorded run and went over it in two.** Over its whole run the pass saw a
-  load of up to about 19 and the failures up to about 27 and 32; the passing
-  default run saw up to about 26, so the load alone explains nothing.
+  load of up to about 19 and the failures up to about 27 and 32. The load at
+  the moment of a failure is not recorded, so these ranges neither show nor
+  exclude it as the cause.
 - **In the failure of the current drill** the largest ledger lag is 10.10 s,
   of a segment staged 12 s into the run; no sampled age passed 10 s (the
   largest is 9.2 s, 21 s into the run). Only one of the 102 publishes can
@@ -273,14 +276,17 @@ What they support, and what they do not:
   `claim_to_commit` rest on an assumption that does not hold and support
   nothing.
 - The default run and the failing run of the current drill were written by
-  the drill as it is here, before it gained its refusal of a setting that a
-  role, a database or the connection string sets; that check changes no
-  figure. The earlier pass was written by the revision before that. Its ages, lags and intervals are computed the same way; its achieved
+  the drill as it is here, before it gained its refusal of a setting that the
+  worker may not have (one from a role, a database or the connection
+  string); that check changes no figure. The drill cannot see a worker that
+  still runs with a role or database setting since removed. The earlier pass was written by the revision before that. Its ages, lags and intervals are computed the same way; its achieved
   rate is taken over one insert period too few, and its two method texts on
   the stamp and on the milliseconds are superseded by this section.
 - Three other runs of the first version at these settings were made the same
   day and are not kept: by their output at the time one stayed within the
-  bound and two went over. No claim rests on them.
+  bound and two went over. Four more runs passed and were replaced by reruns
+  as the drill changed: one at these settings and three at the defaults. No
+  claim rests on any of them.
 - **Why the runs went over was not measured.** Before the stamp of a
   publish's first snapshot lie the wait for the worker, the claim, the
   publish's catalog reads (four table loads) and the first data file's

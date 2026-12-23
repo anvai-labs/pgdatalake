@@ -32,8 +32,10 @@ Two measures are judged against the bound.
    much. Probes on a loaded machine saw 3 to 12 ms; nothing bounds it.
 
 The drill passes when both measures stay within the bound, the achieved rate
-is at least 95% of the declared one, no insert, no sample and no publish failed, every inserted row
-is published at the end, and the table returns exactly the inserted rows with
+is at least 95% of the declared one, at least 95% of the expected samples
+were taken and one of them showed pending work, every published segment has
+a commit time, no insert, no sample and no publish failed, every inserted
+row is published at the end, and the table returns exactly the inserted rows with
 their values. The rows are read back through the extension's own reader: the
 drill makes no independent read of the remote table.
 
@@ -49,9 +51,12 @@ do not tell a late worker from a slow catalog or a slow store, and they are
 wrong for a publish that adopts the snapshot of an earlier, interrupted
 attempt.
 
-The drill reads the two settings from its own session. It removes PGOPTIONS
-from psql's environment and refuses to run when a setting comes from a role,
-a database or the connection string, because the worker would not see it. It does not look for
+The drill reads the two settings from its own session, and the worker took
+its own when it connected. So the drill removes PGOPTIONS from psql's
+environment and refuses to run when a setting comes from a role, a database
+or the connection string, or when `pg_db_role_setting` holds one: the worker
+may not have that value. It cannot see a worker that still runs with a role
+or database setting since removed; restart the worker after such a change. It does not look for
 other tables with pending work in the database; one worker serves them all,
 so run it in a database where it is alone.
 
@@ -124,9 +129,9 @@ def bound_seconds(delay_s, lag_s):
 
 
 def server_wide(source):
-    """Whether a pg_settings source is one the worker shares with a session."""
+    """Whether a pg_settings source is one every backend of the server has."""
     return source in ("default", "configuration file", "command line",
-                      "environment variable", "global")
+                      "environment variable")
 
 
 def judge(run):
@@ -338,8 +343,12 @@ def remote_snapshots(uri, prefix):
 def setting_seconds(db, name):
     source = db.value(f"SELECT source FROM pg_settings WHERE name = {literal(name)}")
     if not server_wide(source):
-        raise SystemExit(f"{name} is set by '{source}' for this session only;"
-                         " the worker uses the server's value")
+        raise SystemExit(f"{name} comes from the source '{source}';"
+                         " the worker may not have that value")
+    if db.value("SELECT count(*) FROM pg_db_role_setting, unnest(setconfig) AS c"
+                f" WHERE c LIKE {literal(name + '=%')}") != "0":
+        raise SystemExit(f"a role or database setting of {name} exists;"
+                         " the worker may not have that value")
     return int(db.value(
         "SELECT (setting::bigint * CASE unit WHEN 'ms' THEN 1 ELSE 1000 END) / 1000"
         f" FROM pg_settings WHERE name = {literal(name)}"))
