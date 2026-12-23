@@ -1088,8 +1088,9 @@ translate_integer_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bou
  * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
- * not pruning). Integer constants retain their numeric values.
- * Temporal and floating-point comparisons stay local. Text types push
+ * not pruning). Integer constants retain their numeric values. A date
+ * column pushes against a finite date constant, as days since 1970.
+ * Timestamp and floating-point comparisons stay local. Text types push
  * only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility

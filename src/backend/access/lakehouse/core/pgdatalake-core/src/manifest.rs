@@ -658,7 +658,7 @@ fn partition_field_names<'a>(
     Ok(Some(mapping))
 }
 
-fn normalize_partition(
+pub(crate) fn normalize_partition(
     partition: Option<&apache_avro::types::Value>,
     field_names: &[(String, &str)],
     allow_opaque: bool,
@@ -694,7 +694,9 @@ fn normalize_partition(
     Ok(Some(serde_json::Value::Object(canonical)))
 }
 
-/// Ordinary and scoped v2 reads can keep a file when a member cannot be compared
+/// The members that ordinary and scoped v2 reads compare, with a predicate to
+/// prune files and with a delete file's tuple to see whether it applies.
+/// They can keep a file when a member cannot be compared
 /// to the JSON predicate. Omit those members from pruning, including values
 /// such as decimals or NaN that would lose information if coerced to JSON.
 fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {

@@ -7,15 +7,16 @@ PostgreSQL 19). A heap table with the same rows gives each answer.
 
   spread  one file per range of days, with manifest bounds: files are pruned
   one     the same rows in one file, one row group: the row filter decides alone
-  other   timestamp, int and string fields, each declared as date or read by a
-          date constant: no date layer may decide for them
+  other   a timestamp field read by a date constant and a string field declared
+          as date: no layer may decide for them
 
 Pins:
   1. A date column against a finite date constant reaches the reader: `spread`
      skips files, and on `one` PostgreSQL's own condition removes only rows
      whose date is NULL.
-  2. infinity, a timestamp or timestamptz constant, and a timestamp column
-     against a date constant stay local.
+  2. infinity, a timestamp or timestamptz constant, and a timestamp or
+     timestamptz column against a date constant stay local. Such a column over
+     the date field of `spread` skips no file.
   3. Every answer equals the heap table's, with days before 1970 and before
      2000, year 1 and year 9999 among them, serial and in a parallel plan.
 """
@@ -84,16 +85,15 @@ def build(root, namespace):
     days = [day for part in RANGES for day in part]
     write(root, namespace, objects, "one", fields, ice,
           [("one.parquet", [pa.array(days, type=pa.date32()), pa.array(range(len(days)), type=pa.int32())], None)])
-    other = [pruning.fid("ts", pa.timestamp("us"), 1), pruning.fid("n", pa.int32(), 2),
-             pruning.fid("s", pa.string(), 3), pruning.fid("i", pa.int32(), 4)]
+    other = [pruning.fid("ts", pa.timestamp("us"), 1), pruning.fid("s", pa.string(), 2),
+             pruning.fid("i", pa.int32(), 3)]
     other_ice = [{"id": 1, "name": "ts", "required": False, "type": "timestamp"},
-                 {"id": 2, "name": "n", "required": False, "type": "int"},
-                 {"id": 3, "name": "s", "required": False, "type": "string"},
-                 {"id": 4, "name": "i", "required": False, "type": "int"}]
+                 {"id": 2, "name": "s", "required": False, "type": "string"},
+                 {"id": 3, "name": "i", "required": False, "type": "int"}]
     middle = [day for day in days if day is not None and -30000 < day < 30000]
     stamps = [datetime(1970, 1, 1) + timedelta(days=day, hours=5) for day in middle]
     write(root, namespace, objects, "other", other, other_ice,
-          [("other.parquet", [pa.array(stamps, type=pa.timestamp("us")), pa.array(middle, type=pa.int32()),
+          [("other.parquet", [pa.array(stamps, type=pa.timestamp("us")),
                               pa.array([str(EPOCH + timedelta(days=day)) for day in middle]),
                               pa.array(range(len(middle)), type=pa.int32())], None)])
     return objects, days, middle, stamps
@@ -127,6 +127,8 @@ def exercise(db, endpoint, namespace, days, middle, stamps):
         CREATE FOREIGN TABLE one (d date, i int) SERVER catalog OPTIONS (table '{namespace}.one');
         CREATE FOREIGN TABLE stamped (ts timestamp, i int) SERVER catalog OPTIONS (table '{namespace}.other');
         CREATE FOREIGN TABLE texted (s date, i int) SERVER catalog OPTIONS (table '{namespace}.other');
+        CREATE FOREIGN TABLE midnight (d timestamp, i int) SERVER catalog OPTIONS (table '{namespace}.spread');
+        CREATE FOREIGN TABLE zoned (d timestamptz, i int) SERVER catalog OPTIONS (table '{namespace}.spread');
         CREATE TABLE heap (d date, i int); INSERT INTO heap VALUES {values};
         CREATE TABLE heap_other (ts timestamp, s date, i int); INSERT INTO heap_other VALUES {others};
     """)
@@ -172,6 +174,17 @@ def exercise(db, endpoint, namespace, days, middle, stamps):
                 predicate = f"{column} {op} '{day}'::date"
                 want = rows(db, "heap_other", predicate)
                 assert rows(db, table, predicate) == want, (table, predicate)
+                pruned, removed = scan(db, table, predicate)
+                assert (pruned, removed) == (0, len(middle) - len(want.split(",") if want else [])), (table, predicate)
+                checked += 1
+    for table in ("midnight", "zoned"):
+        for day in ("1969-12-31", "1970-01-01", "2000-01-01"):
+            for op in OPS:
+                predicate = f"d {op} '{day}'::date"
+                want = rows(db, "heap", predicate)
+                assert rows(db, table, predicate) == want, (table, predicate)
+                pruned, removed = scan(db, table, predicate)
+                assert (pruned, removed) == (0, len(days) - len(want.split(",") if want else [])), (table, predicate)
                 checked += 1
     return dict(answers_checked=checked, comparisons_that_pruned_files=pushed, constants=len(constants))
 

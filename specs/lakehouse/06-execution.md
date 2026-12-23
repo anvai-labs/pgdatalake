@@ -40,9 +40,10 @@ types, and collations whose semantics the byte-order pruner can model:
   qualify. An integer literal is admitted only against an `int2`, `int4` or
   `int8` column: `xid` compares unsigned. A `date` column against a finite
   `date` constant is admitted as `{"date": N}`, days since 1970-01-01, so that
-  no layer can read it as a plain number. It decides for a `date` field only:
-  by identity partition, file bounds, row-group statistics of a column the file
-  annotates as a date, and row by row. `infinity` and `-infinity` stay local,
+  no layer can read it as a plain number. Identity partitions
+  and file bounds decide by it for a `date` field only. Row-group statistics and
+  the row filter decide where the file itself stores the column as a date,
+  whatever the type of the field. `infinity` and `-infinity` stay local,
   and so does a date compared with a timestamp. Timestamp comparisons remain
   local until the contract conveys their units and rounding. A capture-bound
   managed table still admits integer comparisons alone.
@@ -133,6 +134,9 @@ load at scan planning (eager; small relative to data) into
   vector supersession can discard a row. An omitted reference permits a
   position-delete file with multiple data paths.
   Ignore a position row for a different partition or an older delete.
+  A partition value stored as a date counts in that comparison.
+  *(Superseded 2026-12-23: it was left out, so a position delete filed under
+  another day still applied.)*
   A matching row outside the file's declared row count is an error.
   Keep the pruned target's sequence, count and bound partition for this
   check when position rows exist. Do not open the skipped data file or
