@@ -1082,8 +1082,10 @@ caller retains the session and decides how to handle the diagnostic.
 
 ### Worker conversion and live row indices (S4s)
 
-A worker uses typed column views to validate values and apply the row
-filter. A caller later builds its own views to return the batch. Use
+A worker uses typed column views to validate the values of the rows that
+its row filter and the deletes leave. *(Superseded 2026-12-23: the row
+filter read these views too. It runs on the Arrow batch before them.)* A
+caller later builds its own views to return the batch. Use
 [one Rust size calculation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_budget.rs)
 for both. Only the [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
 adds C descriptors. Its reserved caller share remains separate.
@@ -1112,7 +1114,7 @@ adds C descriptors. Its reserved caller share remains separate.
   deleted rows when a batch has survivors. Skip private equality keys.
   An empty projection costs zero view bytes. An entirely deleted batch
   skips conversion.
-* Keep the debit through conversion and filtering. Drop the views
+* Keep the debit through conversion. Drop the views
   before returning the credit. An unknown size, arithmetic overflow or
   shortfall terminates the cursor before conversion. A conversion error
   also ends the cursor and returns the credit. Neither path contacts

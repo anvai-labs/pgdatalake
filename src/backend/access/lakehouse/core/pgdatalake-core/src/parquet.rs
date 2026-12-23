@@ -4339,20 +4339,13 @@ impl ParquetRows {
             // The vector reserves one slot per physical row before deletes.
             let credit =
                 reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
-            let live_idx = match self.filter_mask() {
-                // No delete needs a look.
-                Some(mask) if mask.count_set_bits() == 0 => Vec::new(),
-                mask => {
-                    let live = self.live_indices(mask.as_ref());
-                    // Hand a batch over even without rows, so that the host
-                    // can poll between batches, unless deletes cover it all.
-                    let mut rows = 0..self.num_rows_in_current;
-                    if live.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
-                        continue;
-                    }
-                    live
-                }
-            };
+            let live_idx = self.live_indices(self.filter_mask().as_ref());
+            // Hand a batch over even without rows, so that the host can poll
+            // between batches, unless deletes cover it all.
+            let mut rows = 0..self.num_rows_in_current;
+            if live_idx.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
+                continue;
+            }
             return Ok(Some(LiveIndices {
                 rows: live_idx,
                 credit,
@@ -4635,7 +4628,7 @@ impl ParquetRows {
             return Ok(None);
         };
         // The temporary views include deleted rows. Fund them before
-        // conversion and release them after filtering, before projection.
+        // conversion and release them after the check, before projection.
         let credit = column_budget::worker(
             self.current.as_ref().expect("current batch"),
             &self.column_indices[..self.projection_len],
@@ -5446,6 +5439,31 @@ mod tests {
             assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, [0_u32; 0]);
         }
         assert!(rows.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_batch_that_deletes_cover_whole_stays_hidden_under_a_filter() {
+        use arrow::array::Int32Array;
+        // The condition holds for a deleted row, and then for no row at all.
+        for wanted in [2, 99] {
+            let batches = [[1, 2], [3, 4]].map(|ids| {
+                let ids = Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef;
+                Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+            });
+            let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+            rows.projection_len = 1;
+            rows.column_indices = vec![0];
+            rows.column_names = vec!["id".into()];
+            rows.deletes.positions.extend([0, 1]);
+            let wanted = ScanPredicate::Eq {
+                field: "id".into(),
+                value: wanted.into(),
+            };
+            rows.row_filter = Some(RowFilter::compile(&wanted, &["id"]));
+            let only = rows.next_batch().unwrap().unwrap();
+            assert_eq!((only.start_abs, only.live_idx.len()), (2, 0));
+            assert!(rows.next_batch().unwrap().is_none());
+        }
     }
 
     #[test]
