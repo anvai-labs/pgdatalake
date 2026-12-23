@@ -8675,9 +8675,14 @@ mod pos_delete_applicability_tests {
     // this long, so the value leaves room for a loaded machine.
     const OVERLAP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
     // A held response outlasts that wait. If it ended first, a reader that
-    // sends one request at a time could reach the expected count.
+    // sends one request at a time could reach the expected count. It must
+    // also end before the storage client gives up on the held request. A
+    // reader then asks for the rest of the body again, and that request
+    // would count as an overlapping read.
     const HELD_RESPONSE: std::time::Duration =
         std::time::Duration::from_secs(OVERLAP_WAIT.as_secs() + 5);
+    const _: () =
+        assert!(HELD_RESPONSE.as_secs() < crate::storage::transport::REQUEST_TIMEOUT.as_secs());
 
     struct RangeFixture {
         server: std::sync::Arc<tiny_http::Server>,
@@ -9373,8 +9378,7 @@ mod pos_delete_applicability_tests {
     fn sparse_small_batch_overlaps_signed_ranges_without_fetching_the_gap() {
         use arrow::array::{ArrayRef, Int64Array};
         use parquet::arrow::ArrowWriter;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         let values = Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef;
         let batch = RecordBatch::try_from_iter([
@@ -9411,12 +9415,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range(held.clone());
         std::thread::scope(|scope| {
             let recorded = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                fixture.overlapping(&held, prefix, 2);
                 let mut requested = fixture.ranges()[prefix..].to_vec();
                 requested.sort_by_key(|range| range.start);
                 // Cancel with the first response still outstanding.
@@ -12089,8 +12088,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
@@ -12143,13 +12141,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range(held.clone());
         let observed = std::thread::scope(|scope| {
             let watcher = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 3)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - prefix;
+                let in_flight = fixture.overlapping(&held, prefix, 3);
                 cancellation.cancel();
                 in_flight
             });

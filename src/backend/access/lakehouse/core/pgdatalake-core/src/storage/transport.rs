@@ -246,6 +246,10 @@ impl HttpConnector for ReadTransport {
     }
 }
 
+/// How long one direct request may take, from connecting until its body
+/// has finished.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Fresh and pooled scoped clients share the direct connection policy.
 fn direct_client(pooled: bool) -> object_store::Result<reqwest_s3::Client> {
     let mut builder = reqwest_s3::Client::builder()
@@ -255,7 +259,7 @@ fn direct_client(pooled: bool) -> object_store::Result<reqwest_s3::Client> {
         .no_brotli()
         .no_zstd()
         .no_deflate()
-        .timeout(Duration::from_secs(30));
+        .timeout(REQUEST_TIMEOUT);
     if pooled {
         builder = builder
             .pool_idle_timeout(IDLE_TTL)
