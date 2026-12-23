@@ -590,7 +590,13 @@ fn shared_batch_builder_preserves_scaled_and_rendered_values() {
         rows: 1,
         start_abs: 10,
         live_idx: vec![0],
-        cols: ParquetRows::batch_columns(&data, 0..data.num_columns(), &[]).unwrap(),
+        cols: ParquetRows::batch_columns(
+            &data,
+            0..data.num_columns(),
+            &[],
+            &(0..data.num_rows() as u32).collect::<Vec<_>>(),
+        )
+        .unwrap(),
     };
     let mut columns = Vec::new();
     let batch = batch_for_c(&view, &mut columns);

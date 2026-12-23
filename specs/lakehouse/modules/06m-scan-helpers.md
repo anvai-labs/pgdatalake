@@ -733,10 +733,13 @@ live index. Check each allocation size and the sum for overflow.
   booleans, widened values and timestamp conversions. Count binary spans
   while borrowing their bytes. Already funded Arrow backing and the live
   index keep their existing charge.
-* Include string descriptors, spans and copied UTF-8 or rendered decimal
-  bytes. A decimal column switches to text if any non-null value cannot
-  fit the narrow representation. Release the speculative integer vector
-  before allocating the larger representation.
+* Include spans, and for a decimal column in text form its string
+  descriptors and rendered bytes. A decimal column switches to text if any
+  non-null value cannot fit the narrow representation. Release the
+  speculative integer vector before allocating the larger representation.
+  *(Superseded 2026-12-23: a text column also counted a string descriptor
+  and a copy of its UTF-8 bytes for each row. A text value is read from the
+  Arrow batch since then.)*
 * Refuse a shortfall or a renderer without a bound. The
   [caller](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers.rs)
   frees vector capacity and invalidates prior pointers on the next pull
@@ -747,8 +750,11 @@ These bounds cover the requested capacities of column vectors and string
 contents in the scripted path. Allocator overhead, error messages, the
 plan storage, metadata, worker conversion, decoder scratch, other temporary
 storage and PostgreSQL slot conversion remain outside this calculation.
-The worker still checks conversion before its row filter. Keep real budgeted
-helper plans ineligible pending the remaining gates.
+The row filter runs on the Arrow columns before any conversion, so a row it
+excludes is not checked for conversion, while these bounds still count every
+physical row. Keep real budgeted helper plans ineligible pending the
+remaining gates. *(Superseded 2026-12-23: the worker checked conversion
+before its row filter.)*
 
 ### Sharing one admitted inventory with helpers (S4j)
 

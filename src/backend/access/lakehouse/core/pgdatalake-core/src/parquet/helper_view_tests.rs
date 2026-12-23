@@ -89,10 +89,7 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
         Arc::new(StringArray::from(vec!["é", "a\0b"])) as ArrayRef,
     )])
     .unwrap();
-    let bytes = 8
-        + size_of::<BatchColumnView>()
-        + 2 * (1 + size_of::<String>() + size_of::<BatchSpan>())
-        + 5;
+    let bytes = 8 + size_of::<BatchColumnView>() + 2 * (1 + size_of::<BatchSpan>());
     std::thread::spawn(move || {
         let credit = ReadBudget::for_test(bytes as u64);
         front::install_helper(Some(credit.clone()));
@@ -116,6 +113,17 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
             Err(StorageError::MemoryBudgetExhausted(_))
         ));
 
+        // The bad text sits in the deleted row, which nobody reads.
+        let view = cursor().next_batch().unwrap().unwrap();
+        assert_eq!(view.live_idx, [0]);
+        assert!(cursor().next_file_batch(0).unwrap().is_some());
+
+        // In a live row it is an error, the same for both readers.
+        let cursor = || {
+            let mut rows = cursor();
+            rows.deletes.positions.clear();
+            rows
+        };
         let serial = cursor().next_batch().unwrap_err();
         let mut funded = cursor();
         let Err(StorageError::Decode(message)) = funded.next_file_batch(0) else {
@@ -128,7 +136,7 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
         // A completely deleted batch never starts conversion.
         let all = front::ExecutionPermit::take(bytes as u64 - 8).unwrap();
         let mut deleted = cursor();
-        deleted.deletes.positions.insert(0);
+        deleted.deletes.positions.extend([0, 1]);
         assert!(deleted.next_file_batch(0).unwrap().is_none());
         drop(all);
     })
@@ -144,7 +152,7 @@ fn helper_views_skip_private_keys_and_filter_with_no_extra_credit() {
         let credit = ReadBudget::for_test(bytes as u64);
         front::install_helper(Some(credit.clone()));
         let mut rows = duplicate();
-        rows.row_filter = Some(super::RowFilterSet::compile(
+        rows.row_filter = Some(super::RowFilter::compile(
             &ScanPredicate::Eq { field: "id".into(), value: 9.into() },
             &["id", "id"],
         ));

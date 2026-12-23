@@ -165,9 +165,13 @@ impl Scan {
             super::column_budget::admit(arrays, limit)?;
             self.columns = Vec::with_capacity(arrays.num_columns());
         }
-        self.view =
-            ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), self.pool.projection())
-                .map_err(|e| e.to_string())?;
+        self.view = ParquetRows::batch_columns(
+            arrays,
+            0..arrays.num_columns(),
+            self.pool.projection(),
+            &output.live_idx,
+        )
+        .map_err(|e| e.to_string())?;
         Ok((
             output.file,
             batch_parts_for_c(

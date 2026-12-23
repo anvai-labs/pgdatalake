@@ -63,7 +63,7 @@ mod tests {
         ];
         for column in columns {
             let batch = RecordBatch::try_from_iter([("c", column.clone())]).unwrap();
-            let views = ParquetRows::batch_columns(&batch, 0..1, &[]).unwrap();
+            let views = ParquetRows::batch_columns(&batch, 0..1, &[], &[0, 1]).unwrap();
             let v = &views[0];
             let borrowed = matches!(
                 column.data_type(),
