@@ -25,8 +25,12 @@ sql() {
 
 # The table's snapshots as the catalog reports them, one "id added" line
 # each (the writer records no running total in the summary). The catalog, not PostgreSQL, is the witness.
+# Through exec in a running service, never "compose run": run reconciles the
+# project's network first, and with another QUICKSTART_SUBNET in this shell
+# than the stack was started with it would replace the network under the
+# running containers.
 snapshots() {
-    $COMPOSE run --rm -T --no-deps --entrypoint sh catalog-setup -c '
+    $COMPOSE exec -T s3 sh -c '
         set -e
         prefix=$(curl -sf "http://lakekeeper:8181/catalog/v1/config?warehouse=demo" |
                  tr -d " \n" | sed -n "s/.*\"prefix\":\"\([^\"]*\)\".*/\1/p")
@@ -134,7 +138,10 @@ verify)
     # every unpacked file carries the date its member has
     tar -tzf "$tarball" | grep -v '/$' | sed 's|^|/|' > "$work/files"
     docker cp "$work/files" "$container:/tmp/package.files"
-    found=$(docker exec "$container" sh -c 'xargs -d "\n" stat -c %Y < /tmp/package.files | sort -u')
+    # stat on its own, so that a listed file that is missing fails the check
+    docker exec "$container" sh -c 'xargs -d "\n" stat -c %Y < /tmp/package.files > /tmp/package.times' \
+        || { echo "FAIL: a file the tarball lists is not there after unpacking" >&2; exit 1; }
+    found=$(docker exec "$container" sort -u /tmp/package.times)
     [ "$found" = "$dated" ] \
         || { echo "FAIL: the unpacked files are dated $(echo $found), their members $dated" >&2; exit 1; }
     i=0
