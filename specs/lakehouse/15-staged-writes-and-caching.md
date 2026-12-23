@@ -328,10 +328,10 @@ starts at the earliest age deadline among them, and no later than
 `lakehouse.publish_max_delay` or `lakehouse.publish_max_lag` after this one
 started. A
 publish that fails is logged with the SQLSTATE and message it raised, and
-is retried at the next cycle. Until the
-[backoff of the scheduler's third slice](modules/04c-publication-scheduler.md#failure-and-backoff),
-that is every cycle, and cycles follow every table's deadline, so a failing
-table is retried more often than once per lag. The worker reloads its configuration on
+is retried after a
+[backoff per table](modules/04c-publication-scheduler.md#failure-and-backoff)
+that doubles from two seconds to five minutes (extension 0.6; a database
+whose extension is older retries at every cycle). The worker reloads its configuration on
 SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
 and applies from then on. After a cycle it waits at least one
 second: a lag of zero means that floor, not a loop without a pause. A lag

@@ -121,7 +121,9 @@ operator releases it, and 0.4 (`lakehouse--0.3--0.4.sql`) adopts the members
 a carrier of this ledger already holds and releases the claim for the
 remainder, and 0.5 (`lakehouse--0.4--0.5.sql`) enrols a drained table
 again as a new lineage anchored at the lake's head, so its reads leave the
-overlay (04b, "A lost tail on a bound table"). The next SQL change adds the
+overlay (04b, "A lost tail on a bound table"), and 0.6
+(`lakehouse--0.5--0.6.sql`) adds the publisher worker's state table, its
+backoff rule and the `lakehouse.publication_status` view (04c). The next SQL change adds the
 next upgrade script and moves `default_version`, as before. The stock
 package did the same: `stock/lakehouse--0.1-fdw.sql` is what 1.5-fdw
 created, with the bridge `lakehouse--1.5-fdw--0.1-fdw.sql`. Key objects:

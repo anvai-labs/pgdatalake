@@ -65,6 +65,8 @@ REM_SMALL="$NS.small"
 REM_LATE="$NS.late"
 # never created in the catalog: every publish of its table fails
 REM_BROKEN="$NS.never_created"
+# created late, in case E: its table fails until then
+REM_FLAKY="$NS.flaky"
 
 # usage: rest create <ns.table> | drop <ns.table> | count <ns.table>
 # count prints the number of snapshots
@@ -134,6 +136,7 @@ reset_conf() {
     for g in publish_max_lag publish_max_delay publish_target_bytes; do
         psql_run -q -c "ALTER SYSTEM RESET lakehouse.$g" || true
     done
+    psql_run -q -c "ALTER SYSTEM RESET log_min_messages" || true
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
 HOLDER=
@@ -159,20 +162,34 @@ reset_conf
 [ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "5s" ] && [ "$(psql_val "SHOW lakehouse.publish_max_lag")" = "30s" ] \
     || { echo "FAIL: the server must start with publish_max_delay=5 and publish_max_lag=30 in postgresql.conf"; exit 1; }
 DELAY=5
+# the worker logs one DEBUG1 line per cycle: the cycle counts below read it
+set_conf log_min_messages debug1
+reload_conf
 
 for t in "$REM_TRICKLE" "$REM_BIG" "$REM_SMALL" "$REM_LATE"; do
     rest drop "$t" || true
     rest create "$t"
 done
+rest drop "$REM_FLAKY" || true
 [ -f "$SERVER_LOG" ] || { echo "FAIL: no server log at the given path"; exit 1; }
 # usage: failed_lines <log line to start after> <relid>
 failed_lines() {
     tail -n +$(($1 + 1)) "$SERVER_LOG" | grep -c "publish of $2 failed" || true
 }
+# usage: cycle_lines <log line to start after>
+cycle_lines() {
+    tail -n +$(($1 + 1)) "$SERVER_LOG" | grep -c "lakehouse publisher: cycle with" || true
+}
 
 psql_run -q <<EOF
 DROP TABLE IF EXISTS pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late,
-    pub_dl_broken, pub_dl_out CASCADE;
+    pub_dl_broken, pub_dl_out, pub_dl_flaky CASCADE;
+DO \$\$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pub_dl_reader') THEN
+        DROP OWNED BY pub_dl_reader;
+        DROP ROLE pub_dl_reader;
+    END IF;
+END \$\$;
 DROP FOREIGN DATA WRAPPER IF EXISTS pubdeadline_wrapper CASCADE;
 CREATE FOREIGN DATA WRAPPER pubdeadline_wrapper
     HANDLER lakehouse.lakehouse_fdw_handler;
@@ -263,8 +280,7 @@ done
 WAITED=$(( $(date +%s) - STAGED ))
 [ "$WAITED" -ge 8 ] || { echo "FAIL: the late row was published after ${WAITED}s, before its 10s delay"; exit 1; }
 [ "$WAITED" -le 15 ] || { echo "FAIL: the late row waited ${WAITED}s with publish_max_delay=10s"; exit 1; }
-# the failing table is due at every cycle: its log lines count the cycles
-CYCLES=$(failed_lines "$MARK" "$BROKEN_RELID")
+CYCLES=$(cycle_lines "$MARK")
 [ "$CYCLES" -ge 1 ] && [ "$CYCLES" -le 4 ] \
     || { echo "FAIL: the worker ran $CYCLES cycles while one row waited ${WAITED}s for its deadline"; exit 1; }
 [ "$(unpublished pub_dl_out)" = "1" ] \
@@ -284,7 +300,7 @@ while [ "$(unpublished pub_dl_trickle)" != "0" ]; do
     sleep 1
 done
 WAITED=$(( $(date +%s) - STAGED ))
-CYCLES=$(failed_lines "$MARK" "$BROKEN_RELID")
+CYCLES=$(cycle_lines "$MARK")
 [ "$WAITED" -ge 8 ] && [ "$WAITED" -le 15 ] \
     || { echo "FAIL: the row seen young waited ${WAITED}s with publish_max_delay=10s"; exit 1; }
 [ "$CYCLES" -ge 2 ] && [ "$CYCLES" -le 4 ] \
@@ -443,6 +459,141 @@ echo "size rule: $BIG_BYTES bytes in two segments (largest $BIG_LARGEST) publish
     || { echo "FAIL: manual publish_staged did not publish the waiting segment"; exit 1; }
 [ "$(rest count "$REM_SMALL")" = "1" ] || { echo "FAIL: the small table has no snapshot after the manual publish"; exit 1; }
 echo "manual publish_staged drains a table that is not due OK"
+
+# --- E. the record of attempts, the backoff and the status view ------------------
+set_conf lakehouse.publish_max_delay 5
+set_conf lakehouse.publish_max_lag 30
+psql_run -q -c "ALTER SYSTEM RESET lakehouse.publish_target_bytes"
+reload_conf
+# The table that failed since the start: every failure in the log is on its
+# record, and the backoff kept them few. Without it the worker would have
+# tried at every cycle of this run.
+B_LINES=$(failed_lines 0 "$BROKEN_RELID")
+B_FAILS=$(psql_val "SELECT consecutive_failures FROM lakehouse.publication_status
+    WHERE relation = 'pub_dl_broken'::regclass")
+[ "$B_LINES" = "$(failed_lines 0 "$BROKEN_RELID")" ] || B_FAILS=$(psql_val "SELECT consecutive_failures
+    FROM lakehouse.publication_status WHERE relation = 'pub_dl_broken'::regclass")
+[ "$B_FAILS" = "$(failed_lines 0 "$BROKEN_RELID")" ] && [ "$B_FAILS" -ge 3 ] && [ "$B_FAILS" -le 9 ] \
+    || { echo "FAIL: the table failing since the start has $B_FAILS failures on record, $(failed_lines 0 "$BROKEN_RELID") in the log (3 to 9 expected)"; exit 1; }
+
+# A new failing table and a healthy one staged together. The failing one is
+# retried 2, 4 and 8 seconds after its first three failures; the healthy one
+# is published at its deadline meanwhile.
+psql_run -q <<EOF
+CREATE TABLE pub_dl_flaky (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+SELECT lakehouse.attach_table('pub_dl_flaky'::regclass, '$REM_FLAKY', 'pubdeadline_srv');
+EOF
+GAPS=$(psql_run -tAq <<'EOF'
+CREATE TEMP TABLE seen (n integer PRIMARY KEY, at timestamptz);
+INSERT INTO pub_dl_flaky VALUES (1, 'fails-until-created');
+INSERT INTO pub_dl_late VALUES (20, 'healthy-beside-it');
+DO $$
+DECLARE
+    r record;
+BEGIN
+    FOR i IN 1..300 LOOP
+        SELECT consecutive_failures AS n, last_attempt_at AS at INTO r
+          FROM lakehouse.publication_status WHERE relation = 'pub_dl_flaky'::regclass;
+        IF r.n > 0 THEN
+            INSERT INTO seen VALUES (r.n, r.at) ON CONFLICT DO NOTHING;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM lakehouse.lakehouse_delta_segments
+                        WHERE relid = 'pub_dl_late'::regclass AND NOT published) THEN
+            INSERT INTO seen VALUES (0, clock_timestamp()) ON CONFLICT DO NOTHING;
+        END IF;
+        EXIT WHEN r.n >= 4;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+END $$;
+SELECT concat_ws(' ',
+    (SELECT count(*) FROM seen WHERE n BETWEEN 1 AND 4),
+    round(extract(epoch FROM (SELECT at FROM seen WHERE n = 2) - (SELECT at FROM seen WHERE n = 1))::numeric, 1),
+    round(extract(epoch FROM (SELECT at FROM seen WHERE n = 3) - (SELECT at FROM seen WHERE n = 2))::numeric, 1),
+    round(extract(epoch FROM (SELECT at FROM seen WHERE n = 4) - (SELECT at FROM seen WHERE n = 3))::numeric, 1),
+    round(extract(epoch FROM (SELECT at FROM seen WHERE n = 0)
+        - (SELECT max(staged_at) FROM lakehouse.lakehouse_delta_segments
+            WHERE relid = 'pub_dl_late'::regclass))::numeric, 1));
+EOF
+)
+set -- $GAPS
+[ "$#" = "5" ] && [ "$1" = "4" ] \
+    || { echo "FAIL: the failing table's four attempts and the healthy table's publish were not all seen ($GAPS)"; exit 1; }
+[ "$(psql_val "SELECT $2 BETWEEN 2 AND 4.5 AND $3 BETWEEN 4 AND 7 AND $4 BETWEEN 8 AND 12")" = "t" ] \
+    || { echo "FAIL: the retries came ${2}s, ${3}s and ${4}s apart (2, 4 and 8 expected)"; exit 1; }
+[ "$(psql_val "SELECT $5 BETWEEN 4 AND 9")" = "t" ] \
+    || { echo "FAIL: the healthy table beside a failing one was published ${5}s after staging at a 5s delay"; exit 1; }
+echo "backoff: retries ${2}s, ${3}s and ${4}s apart; the healthy table beside it published after ${5}s OK"
+
+# A cycle that runs inside a backoff must still wake when the backoff ends.
+# After the fifth failure (a 32 s backoff) the delay is raised to 25 s: the
+# reload makes the worker scan at once, inside the backoff, and its fallback
+# sleep is then 25 s. The sixth attempt must come when the backoff ends, not
+# two fallback sleeps after the reload (about 50 s).
+deadline=$(( $(date +%s) + 40 ))
+while [ "$(psql_val "SELECT consecutive_failures FROM lakehouse.publication_status
+        WHERE relation = 'pub_dl_flaky'::regclass")" -lt 5 ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no fifth failure within 40s"; exit 1; }
+    sleep 1
+done
+set_conf lakehouse.publish_max_delay 25
+reload_conf
+FIFTH=$(psql_val "SELECT last_attempt_at FROM lakehouse.publication_status
+    WHERE relation = 'pub_dl_flaky'::regclass AND consecutive_failures = 5")
+[ -n "$FIFTH" ] || { echo "FAIL: the failing table is not at its fifth failure after the reload"; exit 1; }
+deadline=$(( $(date +%s) + 70 ))
+while [ "$(psql_val "SELECT consecutive_failures FROM lakehouse.publication_status
+        WHERE relation = 'pub_dl_flaky'::regclass")" -lt 6 ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: no sixth attempt within 70s of the reload"; exit 1; }
+    sleep 1
+done
+SIXTH_GAP=$(psql_val "SELECT round(extract(epoch FROM last_attempt_at - '$FIFTH'::timestamptz)::numeric, 1)
+    FROM lakehouse.publication_status WHERE relation = 'pub_dl_flaky'::regclass")
+[ "$(psql_val "SELECT $SIXTH_GAP BETWEEN 32 AND 40")" = "t" ] \
+    || { echo "FAIL: the sixth attempt came ${SIXTH_GAP}s after the fifth (32s backoff, a scan inside it)"; exit 1; }
+echo "backoff: a scan inside a 32s backoff still woke at its end (${SIXTH_GAP}s) OK"
+
+[ "$(psql_val "SELECT auto_publish AND due AND pending_segments = 1 AND pending_rows = 1
+        AND pending_bytes > 0 AND oldest_age > interval '10 seconds'
+        AND consecutive_failures >= 4 AND last_error_sqlstate ~ '^[0-9A-Z]{5}\$'
+        AND length(last_error) > 0 AND last_success_at IS NULL
+        AND retry_after = last_attempt_at + make_interval(secs => least(2 ^ consecutive_failures, 300))
+      FROM lakehouse.publication_status WHERE relation = 'pub_dl_flaky'::regclass")" = "t" ] \
+    || { echo "FAIL: the status view does not show the failing table's pending work and last failure"; exit 1; }
+# due says the rules hold; auto_publish says whether the worker acts on it
+[ "$(psql_val "SELECT NOT auto_publish AND due AND pending_segments = 1 AND last_attempt_at IS NULL
+        AND consecutive_failures = 0 AND retry_after IS NULL
+      FROM lakehouse.publication_status WHERE relation = 'pub_dl_out'::regclass")" = "t" ] \
+    || { echo "FAIL: the status view does not show the table that did not opt in"; exit 1; }
+# rows are limited to the tables the caller may SELECT
+# (a role reaches the view once it has USAGE on the schema, as for every
+# object of the extension)
+psql_run -q -c "CREATE ROLE pub_dl_reader" -c "GRANT USAGE ON SCHEMA lakehouse TO pub_dl_reader"
+[ "$(psql_val "SET ROLE pub_dl_reader; SELECT count(*) FROM lakehouse.publication_status")" = "0" ] \
+    || { echo "FAIL: a role with no privilege sees rows of the status view"; exit 1; }
+psql_run -q -c "GRANT SELECT ON pub_dl_flaky TO pub_dl_reader"
+[ "$(psql_val "SET ROLE pub_dl_reader; SELECT string_agg(relation::text, ',') FROM lakehouse.publication_status")" = "pub_dl_flaky" ] \
+    || { echo "FAIL: a role with SELECT on one table does not see exactly its row"; exit 1; }
+echo "status view: pending work, last failure and retry time; rows by SELECT privilege OK"
+
+# a manual publish ignores the backoff and, on success, ends it
+rest create "$REM_FLAKY"
+[ "$(psql_val "SELECT retry_after > clock_timestamp() + interval '5 seconds'
+      FROM lakehouse.publication_status WHERE relation = 'pub_dl_flaky'::regclass")" = "t" ] \
+    || { echo "FAIL: the failing table is not in a backoff before the manual publish"; exit 1; }
+[ "$(psql_val "SELECT lakehouse.publish_staged('pub_dl_flaky'::regclass)")" = "1" ] \
+    || { echo "FAIL: a manual publish of a table in backoff did not publish its segment"; exit 1; }
+[ "$(psql_val "SELECT consecutive_failures = 0 AND last_error IS NULL AND last_error_sqlstate IS NULL
+        AND retry_after IS NULL AND last_success_at IS NOT NULL AND pending_segments = 0 AND NOT due
+      FROM lakehouse.publication_status WHERE relation = 'pub_dl_flaky'::regclass")" = "t" ] \
+    || { echo "FAIL: a successful manual publish did not clear the failure record"; exit 1; }
+FLAKY_RELID=$(psql_val "SELECT 'pub_dl_flaky'::regclass::oid")
+psql_run -q -c "DROP TABLE pub_dl_flaky"
+[ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state WHERE relid = $FLAKY_RELID")" = "0" ] \
+    || { echo "FAIL: a dropped table kept its state row"; exit 1; }
+psql_run -q -c "DROP OWNED BY pub_dl_reader" -c "DROP ROLE pub_dl_reader"
+rest drop "$REM_FLAKY"
+echo "manual publish ends a backoff; a dropped table loses its record OK"
 
 reset_conf
 psql_run -q -c "DROP TABLE pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late, pub_dl_broken, pub_dl_out CASCADE"

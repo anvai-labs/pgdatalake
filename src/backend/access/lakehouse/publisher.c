@@ -38,6 +38,8 @@
 
 
 
+static int	internal_exec(const char *table, const char *sql, bool read_only);
+
 /* The legacy segments: ledger rows no capture binding authorizes. */
 static const char *
 legacy_segment_filter(void)
@@ -70,6 +72,154 @@ legacy_discovery_filter(void)
 {
 	return psprintf("%s%s", legacy_segment_filter(),
 					bound_capture_exclusion("lakehouse.lakehouse_delta_segments"));
+}
+
+/*
+ * Whether this database's extension has lakehouse.publisher_state (0.6).
+ * The library can be newer than the extension's SQL: until ALTER EXTENSION
+ * UPDATE the worker runs without the record and without backoff, as before.
+ * Needs a transaction.
+ */
+static bool
+publisher_state_present(void)
+{
+	Oid			nsp = get_namespace_oid("lakehouse", true);
+
+	return OidIsValid(nsp) &&
+		OidIsValid(get_relname_relid("publisher_state", nsp));
+}
+
+/*
+ * The worker's two rules (module 04c): the oldest unpublished segment is at
+ * least publish_max_delay old, or the unpublished payloads sum to
+ * publish_target_bytes. *age_us_out is the oldest segment's age.
+ */
+static bool
+publish_due(TimestampTz now, TimestampTz oldest, int64 pending,
+			int64 *age_us_out)
+{
+	int64		delay_us = (int64) lakehouse_publish_max_delay * USECS_PER_SEC;
+	int64		target = (int64) lakehouse_publish_target_kb * 1024;
+	int64		age_us = now - oldest;
+
+	if (age_us_out != NULL)
+		*age_us_out = age_us;
+	return age_us >= delay_us || pending >= target;
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_publication_due);
+
+Datum
+pg_lakehouse_publication_due(PG_FUNCTION_ARGS)
+{
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		PG_RETURN_BOOL(false);
+	PG_RETURN_BOOL(publish_due(GetCurrentTimestamp(), PG_GETARG_TIMESTAMPTZ(0),
+							   PG_GETARG_INT64(1), NULL));
+}
+
+/*
+ * Record a failed attempt of the worker, in a transaction of its own: the
+ * failed publish rolled back. Never raises. A manual publish of the same
+ * table may hold the row in an open transaction; the worker serves every
+ * table, so it waits a second for the row and then goes on without the
+ * record.
+ *
+ * Returns when the table's backoff ends, or 0 without a record. The cycle
+ * that failed computed its sleep before the failure, so the caller folds
+ * this into it: the retry would otherwise wait for a later cycle to see it.
+ */
+static TimestampTz
+record_publish_failure(Oid relid, int sqlerrcode, const char *message)
+{
+	volatile TimestampTz retry_after = 0;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	SPI_connect();
+	PG_TRY();
+	{
+		Oid			argtypes[3] = {OIDOID, TEXTOID, TEXTOID};
+		Datum		values[3];
+
+		values[0] = ObjectIdGetDatum(relid);
+		values[1] = CStringGetTextDatum(unpack_sql_state(sqlerrcode));
+		values[2] = CStringGetTextDatum(message ? message : "no message");
+		SPI_execute("SET LOCAL lock_timeout = '1s'", false, 0);
+		SPI_execute_with_args("INSERT INTO lakehouse.publisher_state AS s"
+							  " (relid, last_attempt_at, consecutive_failures,"
+							  " last_error_sqlstate, last_error)"
+							  " VALUES ($1, pg_catalog.clock_timestamp(), 1, $2, $3)"
+							  " ON CONFLICT (relid) DO UPDATE SET"
+							  " last_attempt_at = EXCLUDED.last_attempt_at,"
+							  " consecutive_failures ="
+							  " LEAST(s.consecutive_failures, 1000000) + 1,"
+							  " last_error_sqlstate = EXCLUDED.last_error_sqlstate,"
+							  " last_error = EXCLUDED.last_error"
+							  " RETURNING lakehouse.publisher_retry_after("
+							  "s.last_attempt_at, s.consecutive_failures)",
+							  3, argtypes, values, NULL, false, 0);
+		if (SPI_processed == 1)
+		{
+			bool		isnull;
+			Datum		after = SPI_getbinval(SPI_tuptable->vals[0],
+											  SPI_tuptable->tupdesc, 1, &isnull);
+
+			if (!isnull)
+				retry_after = DatumGetTimestampTz(after);
+		}
+		SPI_finish();
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(TopMemoryContext);
+		FlushErrorState();
+		AbortCurrentTransaction();
+		ereport(LOG,
+				(errmsg("lakehouse publisher: could not record the failed"
+						" publish of %u", (unsigned) relid)));
+	}
+	PG_END_TRY();
+	return retry_after;
+}
+
+/*
+ * Record a successful publish in the caller's transaction, so it commits
+ * with the ledger flip: the worker's and a manual one alike. It ends a
+ * backoff. A publish that found nothing writes no new row.
+ */
+static void
+record_publish_success(Oid relid, int published_count)
+{
+	if (!publisher_state_present())
+		return;
+	SPI_connect();
+	if (published_count > 0)
+		internal_exec("publisher_state",
+					  psprintf("INSERT INTO lakehouse.publisher_state AS s"
+							   " (relid, last_attempt_at, last_success_at)"
+							   " VALUES (%u, pg_catalog.clock_timestamp(),"
+							   " pg_catalog.clock_timestamp())"
+							   " ON CONFLICT (relid) DO UPDATE SET"
+							   " last_attempt_at = EXCLUDED.last_attempt_at,"
+							   " last_success_at = EXCLUDED.last_success_at,"
+							   " consecutive_failures = 0,"
+							   " last_error_sqlstate = NULL, last_error = NULL",
+							   (unsigned) relid), false);
+	else
+		internal_exec("publisher_state",
+					  psprintf("UPDATE lakehouse.publisher_state SET"
+							   " last_attempt_at = pg_catalog.clock_timestamp(),"
+							   " last_success_at = pg_catalog.clock_timestamp(),"
+							   " consecutive_failures = 0,"
+							   " last_error_sqlstate = NULL, last_error = NULL"
+							   " WHERE relid OPERATOR(pg_catalog.=) %u"
+							   " AND consecutive_failures OPERATOR(pg_catalog.>) 0",
+							   (unsigned) relid), false);
+	SPI_finish();
 }
 
 void
@@ -225,6 +375,9 @@ lakehouse_publisher_main(Datum main_arg)
 		/* when this cycle read the clock for the ages above */
 		volatile TimestampTz cycle_at = GetCurrentTimestamp();
 
+		/* whether this database has the state table: read in each cycle */
+		volatile bool have_state = false;
+
 		/*
 		 * relids lives in TopMemoryContext so it survives the discovery
 		 * transaction's commit; it is pfree'd at the end of every cycle (and
@@ -249,12 +402,21 @@ lakehouse_publisher_main(Datum main_arg)
 		SPI_connect();
 		PG_TRY();
 		{
+			have_state = publisher_state_present();
 			ret = SPI_execute(psprintf("SELECT relid, pg_catalog.min(staged_at),"
-									   " pg_catalog.sum(pg_catalog.octet_length(payload))"
+									   " pg_catalog.sum(pg_catalog.octet_length(payload)),"
+									   " %s"
 									   " FROM lakehouse.lakehouse_delta_segments"
 									   " WHERE NOT published%s"
 									   " GROUP BY relid"
 									   " ORDER BY pg_catalog.min(staged_at), relid",
+									   have_state
+									   ? "(SELECT lakehouse.publisher_retry_after("
+									   "s.last_attempt_at, s.consecutive_failures)"
+									   " FROM lakehouse.publisher_state s"
+									   " WHERE s.relid OPERATOR(pg_catalog.=)"
+									   " lakehouse.lakehouse_delta_segments.relid)"
+									   : "NULL::pg_catalog.timestamptz",
 									   legacy_discovery_filter()), true, 0);
 			if (ret == SPI_OK_SELECT && SPI_processed > 0)
 			{
@@ -267,6 +429,7 @@ lakehouse_publisher_main(Datum main_arg)
 				 */
 				MemoryContext sc = MemoryContextSwitchTo(TopMemoryContext);
 				TimestampTz *oldest;
+				TimestampTz *retry;
 				int64	   *pending;
 
 				relids = (Oid *) palloc(sizeof(Oid) * SPI_processed);
@@ -274,13 +437,16 @@ lakehouse_publisher_main(Datum main_arg)
 				/* read inside this transaction only */
 				oldest = (TimestampTz *) palloc(sizeof(TimestampTz) * SPI_processed);
 				pending = (int64 *) palloc(sizeof(int64) * SPI_processed);
+				retry = (TimestampTz *) palloc(sizeof(TimestampTz) * SPI_processed);
 				for (int i = 0; i < SPI_processed; i++)
 				{
 					bool		isnull;
 					bool		agenull;
 					bool		sizenull;
+					bool		retrynull;
 					Datum		age;
 					Datum		size;
+					Datum		after;
 
 					relids[nrels] = DatumGetObjectId(SPI_getbinval(
 																   SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1,
@@ -289,11 +455,15 @@ lakehouse_publisher_main(Datum main_arg)
 										SPI_tuptable->tupdesc, 2, &agenull);
 					size = SPI_getbinval(SPI_tuptable->vals[i],
 										 SPI_tuptable->tupdesc, 3, &sizenull);
+					after = SPI_getbinval(SPI_tuptable->vals[i],
+										  SPI_tuptable->tupdesc, 4, &retrynull);
 					if (isnull)
 						continue;
 					/* a group has a row, so neither aggregate is NULL */
 					oldest[nrels] = agenull ? 0 : DatumGetTimestampTz(age);
 					pending[nrels] = sizenull ? 0 : DatumGetInt64(size);
+					/* no failure on record: retry at any time */
+					retry[nrels] = retrynull ? 0 : DatumGetTimestampTz(after);
 					nrels++;
 				}
 
@@ -313,7 +483,6 @@ lakehouse_publisher_main(Datum main_arg)
 					int			k = 0;
 					TimestampTz now = GetCurrentTimestamp();
 					int64		delay_us = (int64) lakehouse_publish_max_delay * USECS_PER_SEC;
-					int64		target = (int64) lakehouse_publish_target_kb * 1024;
 
 					cycle_at = now;
 
@@ -323,9 +492,18 @@ lakehouse_publisher_main(Datum main_arg)
 
 						if (!lakehouse_publisher_scoped(relids[i]))
 							continue;
-						age_us = now - oldest[i];
-						if (age_us >= delay_us || pending[i] >= target)
-							relids[k++] = relids[i];
+						if (publish_due(now, oldest[i], pending[i], &age_us))
+						{
+							/*
+							 * A due table that keeps failing waits out its
+							 * backoff, and the worker wakes when it ends.
+							 */
+							if (retry[i] > now)
+								next_due_ms = Min(next_due_ms,
+												  (retry[i] - now + 999) / 1000);
+							else
+								relids[k++] = relids[i];
+						}
 						else
 
 							/*
@@ -359,6 +537,11 @@ lakehouse_publisher_main(Datum main_arg)
 		SPI_finish();
 		PopActiveSnapshot();
 		CommitTransactionCommand();
+
+		/* one line per cycle for a test to count; silent at the default level */
+		ereport(DEBUG1,
+				(errmsg_internal("lakehouse publisher: cycle with %d due",
+								 nrels)));
 
 		for (int i = 0; i < nrels; i++)
 		{
@@ -401,11 +584,23 @@ lakehouse_publisher_main(Datum main_arg)
 				AbortCurrentTransaction();
 				ereport(LOG,
 						(errmsg("lakehouse publisher: publish of %u failed,"
-								" retrying next cycle",
-								(unsigned) relids[i]),
+								" retrying %s",
+								(unsigned) relids[i],
+								have_state ? "after its backoff" : "next cycle"),
 						 errdetail("The publish raised %s: %s",
 								   unpack_sql_state(cause->sqlerrcode),
 								   cause->message ? cause->message : "no message")));
+				if (have_state)
+				{
+					TimestampTz retry = record_publish_failure(relids[i],
+															   cause->sqlerrcode,
+															   cause->message);
+
+					/* like the deadlines, counted from cycle_at */
+					if (retry > cycle_at)
+						next_due_ms = Min(next_due_ms,
+										  (retry - cycle_at + 999) / 1000);
+				}
 				FreeErrorData(cause);
 			}
 			PG_END_TRY();
@@ -1312,6 +1507,7 @@ publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
 	}
 	PG_END_TRY();
 	table_close(rel, AccessShareLock);
+	record_publish_success(relid, *published_count_out);
 }
 
 PG_FUNCTION_INFO_V1(pg_lakehouse_publish_staged);
