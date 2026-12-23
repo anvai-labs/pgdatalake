@@ -1,0 +1,3243 @@
+{
+  "version": 1,
+  "status": "PASS",
+  "source_sha": "c646c5dba3daf19177fc21d6c3e090cd053e6d38",
+  "package_sha256": "3af9efb7db714e7039dd64ca038eec53b80698870cc88fbacb95f537ba638d7e",
+  "configuration": "release build (-O3, gcc 14.2.0) of lakehouse-dev c646c5dba3daf19177fc21d6c3e090cd053e6d38; PostgreSQL 20devel server on this WSL2 host (AMD Ryzen 9 7950X, 16 CPUs, 125.8 GiB, unix socket only) inside a user systemd scope with MemoryMax=16G and MemorySwapMax=0, shared host; Lakekeeper and Garage on ds3 over the LAN through loopback TCP forwarders 127.0.0.1:18181 and 127.0.0.1:19000; tables ANALYZEd, lakehouse.stats_source=recorded; shared_buffers 128MB, work_mem 4MB, jit off, max_parallel_workers_per_gather 2 (default); lakehouse.cache_enabled=off (no tier retains bytes)",
+  "warmup": "one warmup requested per arm or query, recorded separately if run, excluded from summaries",
+  "workload": "shipped_tpcds_q35_pullup",
+  "fixture_schema": "q35_sf10",
+  "timeout_seconds": 1500,
+  "profile_id": "wsl2-dev",
+  "requested_samples_per_query": 3,
+  "queries": {
+    "query35": {
+      "status": "PASS",
+      "samples": [],
+      "arms": {
+        "off": {
+          "samples": [
+            {
+              "status": "PASS",
+              "row_count": 1,
+              "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+              "elapsed_seconds": 358.48193229199387,
+              "origin": {
+                "head_gets": 0,
+                "range_gets": 28461,
+                "whole_gets": 22,
+                "range_bytes": 11555201090,
+                "stream_gets": 5,
+                "whole_bytes": 200775,
+                "stream_bytes": 5924
+              },
+              "cache": {
+                "hits": 0,
+                "misses": 0,
+                "fetched_bytes": 0
+              }
+            },
+            {
+              "status": "PASS",
+              "row_count": 1,
+              "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+              "elapsed_seconds": 358.5045385400299,
+              "origin": {
+                "head_gets": 0,
+                "range_gets": 28461,
+                "whole_gets": 22,
+                "range_bytes": 11555201090,
+                "stream_gets": 5,
+                "whole_bytes": 200775,
+                "stream_bytes": 5924
+              },
+              "cache": {
+                "hits": 0,
+                "misses": 0,
+                "fetched_bytes": 0
+              }
+            },
+            {
+              "status": "PASS",
+              "row_count": 1,
+              "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+              "elapsed_seconds": 360.43563629395794,
+              "origin": {
+                "head_gets": 0,
+                "range_gets": 28461,
+                "whole_gets": 22,
+                "range_bytes": 11555201090,
+                "stream_gets": 5,
+                "whole_bytes": 200775,
+                "stream_bytes": 5924
+              },
+              "cache": {
+                "hits": 0,
+                "misses": 0,
+                "fetched_bytes": 0
+              }
+            }
+          ],
+          "plan": [
+            {
+              "Plan": {
+                "Node Type": "Limit",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 22329911.97,
+                "Total Cost": 22329911.98,
+                "Plan Rows": 1,
+                "Plan Width": 32,
+                "Disabled": false,
+                "Output": [
+                  "(sum(catalog_sales.cs_ext_discount_amt))"
+                ],
+                "Plans": [
+                  {
+                    "Node Type": "Aggregate",
+                    "Strategy": "Plain",
+                    "Partial Mode": "Simple",
+                    "Parent Relationship": "Outer",
+                    "Parallel Aware": false,
+                    "Async Capable": false,
+                    "Startup Cost": 22329911.97,
+                    "Total Cost": 22329911.98,
+                    "Plan Rows": 1,
+                    "Plan Width": 32,
+                    "Disabled": false,
+                    "Output": [
+                      "sum(catalog_sales.cs_ext_discount_amt)"
+                    ],
+                    "Plans": [
+                      {
+                        "Node Type": "Hash Join",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Join Type": "Inner",
+                        "Startup Cost": 18506.25,
+                        "Total Cost": 22329911.96,
+                        "Plan Rows": 5,
+                        "Plan Width": 6,
+                        "Disabled": false,
+                        "Output": [
+                          "catalog_sales.cs_ext_discount_amt"
+                        ],
+                        "Inner Unique": false,
+                        "Hash Cond": "(catalog_sales.cs_item_sk = item.i_item_sk)",
+                        "Join Filter": "(catalog_sales.cs_ext_discount_amt > (SubPlan expr_1))",
+                        "Plans": [
+                          {
+                            "Node Type": "Gather",
+                            "Parent Relationship": "Outer",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 8302.91,
+                            "Total Cost": 608215.34,
+                            "Plan Rows": 17640,
+                            "Plan Width": 14,
+                            "Disabled": false,
+                            "Output": [
+                              "catalog_sales.cs_ext_discount_amt",
+                              "catalog_sales.cs_item_sk"
+                            ],
+                            "Workers Planned": 3,
+                            "Single Copy": false,
+                            "Plans": [
+                              {
+                                "Node Type": "Hash Join",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": true,
+                                "Async Capable": false,
+                                "Join Type": "Inner",
+                                "Startup Cost": 7302.91,
+                                "Total Cost": 605451.34,
+                                "Plan Rows": 5690,
+                                "Plan Width": 14,
+                                "Disabled": false,
+                                "Output": [
+                                  "catalog_sales.cs_ext_discount_amt",
+                                  "catalog_sales.cs_item_sk"
+                                ],
+                                "Inner Unique": false,
+                                "Hash Cond": "(catalog_sales.cs_sold_date_sk = date_dim.d_date_sk)",
+                                "Plans": [
+                                  {
+                                    "Node Type": "Foreign Scan",
+                                    "Operation": "Select",
+                                    "Parent Relationship": "Outer",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Relation Name": "catalog_sales",
+                                    "Schema": "q35_sf10",
+                                    "Alias": "catalog_sales",
+                                    "Startup Cost": 0.0,
+                                    "Total Cost": 580694.04,
+                                    "Plan Rows": 4645568,
+                                    "Plan Width": 22,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "catalog_sales.cs_sold_date_sk",
+                                      "catalog_sales.cs_item_sk",
+                                      "catalog_sales.cs_ext_discount_amt"
+                                    ]
+                                  },
+                                  {
+                                    "Node Type": "Hash",
+                                    "Parent Relationship": "Inner",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Startup Cost": 7302.25,
+                                    "Total Cost": 7302.25,
+                                    "Plan Rows": 53,
+                                    "Plan Width": 8,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "date_dim.d_date_sk"
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Relation Name": "date_dim",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "date_dim",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 7302.25,
+                                        "Plan Rows": 53,
+                                        "Plan Width": 8,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "date_dim.d_date_sk"
+                                        ],
+                                        "Filter": "((date_dim.d_date >= '2001-03-09'::date) AND (date_dim.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "Node Type": "Hash",
+                            "Parent Relationship": "Inner",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 10202.23,
+                            "Total Cost": 10202.23,
+                            "Plan Rows": 89,
+                            "Plan Width": 8,
+                            "Disabled": false,
+                            "Output": [
+                              "item.i_item_sk"
+                            ],
+                            "Plans": [
+                              {
+                                "Node Type": "Foreign Scan",
+                                "Operation": "Select",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": false,
+                                "Async Capable": false,
+                                "Relation Name": "item",
+                                "Schema": "q35_sf10",
+                                "Alias": "item",
+                                "Startup Cost": 0.0,
+                                "Total Cost": 10202.23,
+                                "Plan Rows": 89,
+                                "Plan Width": 8,
+                                "Disabled": false,
+                                "Output": [
+                                  "item.i_item_sk"
+                                ],
+                                "Filter": "(item.i_manufact_id = 722)"
+                              }
+                            ]
+                          },
+                          {
+                            "Node Type": "Aggregate",
+                            "Strategy": "Plain",
+                            "Partial Mode": "Simple",
+                            "Parent Relationship": "SubPlan",
+                            "Subplan Name": "SubPlan expr_1",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 1447428.45,
+                            "Total Cost": 1447428.46,
+                            "Plan Rows": 1,
+                            "Plan Width": 32,
+                            "Disabled": false,
+                            "Output": [
+                              "(1.3 * avg(catalog_sales_1.cs_ext_discount_amt))"
+                            ],
+                            "Plans": [
+                              {
+                                "Node Type": "Hash Join",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": false,
+                                "Async Capable": false,
+                                "Join Type": "Inner",
+                                "Startup Cost": 7303.38,
+                                "Total Cost": 1447428.44,
+                                "Plan Rows": 1,
+                                "Plan Width": 6,
+                                "Disabled": false,
+                                "Output": [
+                                  "catalog_sales_1.cs_ext_discount_amt"
+                                ],
+                                "Inner Unique": false,
+                                "Hash Cond": "(catalog_sales_1.cs_sold_date_sk = date_dim_1.d_date_sk)",
+                                "Plans": [
+                                  {
+                                    "Node Type": "Foreign Scan",
+                                    "Operation": "Select",
+                                    "Parent Relationship": "Outer",
+                                    "Parallel Aware": false,
+                                    "Async Capable": false,
+                                    "Relation Name": "catalog_sales",
+                                    "Schema": "q35_sf10",
+                                    "Alias": "catalog_sales_1",
+                                    "Startup Cost": 0.0,
+                                    "Total Cost": 1440124.4,
+                                    "Plan Rows": 176,
+                                    "Plan Width": 14,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "catalog_sales_1.cs_sold_date_sk",
+                                      "catalog_sales_1.cs_item_sk",
+                                      "catalog_sales_1.cs_ext_discount_amt"
+                                    ],
+                                    "Filter": "(catalog_sales_1.cs_item_sk = item.i_item_sk)"
+                                  },
+                                  {
+                                    "Node Type": "Hash",
+                                    "Parent Relationship": "Inner",
+                                    "Parallel Aware": false,
+                                    "Async Capable": false,
+                                    "Startup Cost": 7302.25,
+                                    "Total Cost": 7302.25,
+                                    "Plan Rows": 90,
+                                    "Plan Width": 8,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "date_dim_1.d_date_sk"
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": false,
+                                        "Async Capable": false,
+                                        "Relation Name": "date_dim",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "date_dim_1",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 7302.25,
+                                        "Plan Rows": 90,
+                                        "Plan Width": 8,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "date_dim_1.d_date_sk"
+                                        ],
+                                        "Filter": "((date_dim_1.d_date >= '2001-03-09'::date) AND (date_dim_1.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "Settings": {
+                "search_path": "pg_catalog, q35_sf10, pg_temp"
+              },
+              "Query Identifier": -7296816019587098561
+            }
+          ],
+          "warmup": {
+            "status": "PASS",
+            "row_count": 1,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "elapsed_seconds": 364.6603262090357,
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 28473,
+              "whole_gets": 22,
+              "range_bytes": 11560365592,
+              "stream_gets": 5,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "cache": {
+              "hits": 0,
+              "misses": 0,
+              "fetched_bytes": 0
+            }
+          },
+          "analyzed_plan": [
+            {
+              "Plan": {
+                "Node Type": "Limit",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 22329911.97,
+                "Total Cost": 22329911.98,
+                "Plan Rows": 1,
+                "Plan Width": 32,
+                "Actual Rows": 1.0,
+                "Actual Loops": 1,
+                "Disabled": false,
+                "Output": [
+                  "(sum(catalog_sales.cs_ext_discount_amt))"
+                ],
+                "Shared Hit Blocks": 0,
+                "Shared Read Blocks": 0,
+                "Shared Dirtied Blocks": 0,
+                "Shared Written Blocks": 0,
+                "Local Hit Blocks": 0,
+                "Local Read Blocks": 0,
+                "Local Dirtied Blocks": 0,
+                "Local Written Blocks": 0,
+                "Temp Read Blocks": 0,
+                "Temp Written Blocks": 0,
+                "Plans": [
+                  {
+                    "Node Type": "Aggregate",
+                    "Strategy": "Plain",
+                    "Partial Mode": "Simple",
+                    "Parent Relationship": "Outer",
+                    "Parallel Aware": false,
+                    "Async Capable": false,
+                    "Startup Cost": 22329911.97,
+                    "Total Cost": 22329911.98,
+                    "Plan Rows": 1,
+                    "Plan Width": 32,
+                    "Actual Rows": 1.0,
+                    "Actual Loops": 1,
+                    "Disabled": false,
+                    "Output": [
+                      "sum(catalog_sales.cs_ext_discount_amt)"
+                    ],
+                    "Shared Hit Blocks": 0,
+                    "Shared Read Blocks": 0,
+                    "Shared Dirtied Blocks": 0,
+                    "Shared Written Blocks": 0,
+                    "Local Hit Blocks": 0,
+                    "Local Read Blocks": 0,
+                    "Local Dirtied Blocks": 0,
+                    "Local Written Blocks": 0,
+                    "Temp Read Blocks": 0,
+                    "Temp Written Blocks": 0,
+                    "Plans": [
+                      {
+                        "Node Type": "Hash Join",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Join Type": "Inner",
+                        "Startup Cost": 18506.25,
+                        "Total Cost": 22329911.96,
+                        "Plan Rows": 5,
+                        "Plan Width": 6,
+                        "Actual Rows": 39.0,
+                        "Actual Loops": 1,
+                        "Disabled": false,
+                        "Output": [
+                          "catalog_sales.cs_ext_discount_amt"
+                        ],
+                        "Inner Unique": false,
+                        "Hash Cond": "(catalog_sales.cs_item_sk = item.i_item_sk)",
+                        "Join Filter": "(catalog_sales.cs_ext_discount_amt > (SubPlan expr_1))",
+                        "Rows Removed by Join Filter": 84,
+                        "Shared Hit Blocks": 0,
+                        "Shared Read Blocks": 0,
+                        "Shared Dirtied Blocks": 0,
+                        "Shared Written Blocks": 0,
+                        "Local Hit Blocks": 0,
+                        "Local Read Blocks": 0,
+                        "Local Dirtied Blocks": 0,
+                        "Local Written Blocks": 0,
+                        "Temp Read Blocks": 0,
+                        "Temp Written Blocks": 0,
+                        "Plans": [
+                          {
+                            "Node Type": "Gather",
+                            "Parent Relationship": "Outer",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 8302.91,
+                            "Total Cost": 608215.34,
+                            "Plan Rows": 17640,
+                            "Plan Width": 14,
+                            "Actual Rows": 413940.0,
+                            "Actual Loops": 1,
+                            "Disabled": false,
+                            "Output": [
+                              "catalog_sales.cs_ext_discount_amt",
+                              "catalog_sales.cs_item_sk"
+                            ],
+                            "Workers Planned": 3,
+                            "Workers Launched": 3,
+                            "Single Copy": false,
+                            "Shared Hit Blocks": 0,
+                            "Shared Read Blocks": 0,
+                            "Shared Dirtied Blocks": 0,
+                            "Shared Written Blocks": 0,
+                            "Local Hit Blocks": 0,
+                            "Local Read Blocks": 0,
+                            "Local Dirtied Blocks": 0,
+                            "Local Written Blocks": 0,
+                            "Temp Read Blocks": 0,
+                            "Temp Written Blocks": 0,
+                            "Plans": [
+                              {
+                                "Node Type": "Hash Join",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": true,
+                                "Async Capable": false,
+                                "Join Type": "Inner",
+                                "Startup Cost": 7302.91,
+                                "Total Cost": 605451.34,
+                                "Plan Rows": 5690,
+                                "Plan Width": 14,
+                                "Actual Rows": 103485.0,
+                                "Actual Loops": 4,
+                                "Disabled": false,
+                                "Output": [
+                                  "catalog_sales.cs_ext_discount_amt",
+                                  "catalog_sales.cs_item_sk"
+                                ],
+                                "Inner Unique": false,
+                                "Hash Cond": "(catalog_sales.cs_sold_date_sk = date_dim.d_date_sk)",
+                                "Shared Hit Blocks": 0,
+                                "Shared Read Blocks": 0,
+                                "Shared Dirtied Blocks": 0,
+                                "Shared Written Blocks": 0,
+                                "Local Hit Blocks": 0,
+                                "Local Read Blocks": 0,
+                                "Local Dirtied Blocks": 0,
+                                "Local Written Blocks": 0,
+                                "Temp Read Blocks": 0,
+                                "Temp Written Blocks": 0,
+                                "Workers": [
+                                  {
+                                    "Worker Number": 0,
+                                    "Actual Rows": 139044.0,
+                                    "Actual Loops": 1,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  },
+                                  {
+                                    "Worker Number": 1,
+                                    "Actual Rows": 254326.0,
+                                    "Actual Loops": 1,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  },
+                                  {
+                                    "Worker Number": 2,
+                                    "Actual Rows": 16285.0,
+                                    "Actual Loops": 1,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  }
+                                ],
+                                "Plans": [
+                                  {
+                                    "Node Type": "Foreign Scan",
+                                    "Operation": "Select",
+                                    "Parent Relationship": "Outer",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Relation Name": "catalog_sales",
+                                    "Schema": "q35_sf10",
+                                    "Alias": "catalog_sales",
+                                    "Startup Cost": 0.0,
+                                    "Total Cost": 580694.04,
+                                    "Plan Rows": 4645568,
+                                    "Plan Width": 22,
+                                    "Actual Rows": 1249618.25,
+                                    "Actual Loops": 4,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "catalog_sales.cs_sold_date_sk",
+                                      "catalog_sales.cs_item_sk",
+                                      "catalog_sales.cs_ext_discount_amt"
+                                    ],
+                                    "Iceberg rescan calls": 0,
+                                    "Iceberg row groups examined": 1,
+                                    "Iceberg row groups pruned": 0,
+                                    "Iceberg retried empty bound probe": false,
+                                    "Iceberg observed join keys": 91,
+                                    "Iceberg completed join bound": true,
+                                    "Iceberg sparse projection checks": 0,
+                                    "Iceberg files skipped by join": 36,
+                                    "Lakehouse table": "tpcds.catalog_sales",
+                                    "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                    "Iceberg files examined": 55,
+                                    "Iceberg scan tasks": 55,
+                                    "Iceberg rows (parquet metadata)": 14401261,
+                                    "Iceberg cache hits": 0,
+                                    "Iceberg cache misses": 0,
+                                    "Iceberg cache fetched bytes": 0,
+                                    "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                    "Lakehouse Projection": "[\"cs_sold_date_sk\",\"cs_item_sk\",\"cs_ext_discount_amt\"] (3 columns)",
+                                    "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0,
+                                    "Workers": [
+                                      {
+                                        "Worker Number": 0,
+                                        "Actual Rows": 2890487.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 1,
+                                        "Actual Rows": 1059410.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 2,
+                                        "Actual Rows": 786432.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "Node Type": "Hash",
+                                    "Parent Relationship": "Inner",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Startup Cost": 7302.25,
+                                    "Total Cost": 7302.25,
+                                    "Plan Rows": 53,
+                                    "Plan Width": 8,
+                                    "Actual Rows": 22.75,
+                                    "Actual Loops": 4,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "date_dim.d_date_sk"
+                                    ],
+                                    "Hash Buckets": 1024,
+                                    "Original Hash Buckets": 1024,
+                                    "Hash Batches": 1,
+                                    "Original Hash Batches": 1,
+                                    "Peak Memory Usage": 40,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0,
+                                    "Workers": [
+                                      {
+                                        "Worker Number": 0,
+                                        "Actual Rows": 0.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 1,
+                                        "Actual Rows": 0.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 2,
+                                        "Actual Rows": 0.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      }
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Relation Name": "date_dim",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "date_dim",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 7302.25,
+                                        "Plan Rows": 53,
+                                        "Plan Width": 8,
+                                        "Actual Rows": 22.75,
+                                        "Actual Loops": 4,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "date_dim.d_date_sk"
+                                        ],
+                                        "Filter": "((date_dim.d_date >= '2001-03-09'::date) AND (date_dim.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))",
+                                        "Rows Removed by Filter": 18240,
+                                        "Iceberg rescan calls": 0,
+                                        "Iceberg row groups examined": 1,
+                                        "Iceberg row groups pruned": 0,
+                                        "Lakehouse table": "tpcds.date_dim",
+                                        "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                        "Iceberg files examined": 1,
+                                        "Iceberg scan tasks": 1,
+                                        "Iceberg rows (parquet metadata)": 73049,
+                                        "Iceberg cache hits": 0,
+                                        "Iceberg cache misses": 0,
+                                        "Iceberg cache fetched bytes": 0,
+                                        "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                        "Lakehouse Projection": "[\"d_date_sk\",\"d_date\"] (2 columns)",
+                                        "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0,
+                                        "Workers": [
+                                          {
+                                            "Worker Number": 0,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 1,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 2,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "Node Type": "Hash",
+                            "Parent Relationship": "Inner",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 10202.23,
+                            "Total Cost": 10202.23,
+                            "Plan Rows": 89,
+                            "Plan Width": 8,
+                            "Actual Rows": 28.0,
+                            "Actual Loops": 1,
+                            "Disabled": false,
+                            "Output": [
+                              "item.i_item_sk"
+                            ],
+                            "Hash Buckets": 1024,
+                            "Original Hash Buckets": 1024,
+                            "Hash Batches": 1,
+                            "Original Hash Batches": 1,
+                            "Peak Memory Usage": 10,
+                            "Shared Hit Blocks": 0,
+                            "Shared Read Blocks": 0,
+                            "Shared Dirtied Blocks": 0,
+                            "Shared Written Blocks": 0,
+                            "Local Hit Blocks": 0,
+                            "Local Read Blocks": 0,
+                            "Local Dirtied Blocks": 0,
+                            "Local Written Blocks": 0,
+                            "Temp Read Blocks": 0,
+                            "Temp Written Blocks": 0,
+                            "Plans": [
+                              {
+                                "Node Type": "Foreign Scan",
+                                "Operation": "Select",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": false,
+                                "Async Capable": false,
+                                "Relation Name": "item",
+                                "Schema": "q35_sf10",
+                                "Alias": "item",
+                                "Startup Cost": 0.0,
+                                "Total Cost": 10202.23,
+                                "Plan Rows": 89,
+                                "Plan Width": 8,
+                                "Actual Rows": 28.0,
+                                "Actual Loops": 1,
+                                "Disabled": false,
+                                "Output": [
+                                  "item.i_item_sk"
+                                ],
+                                "Filter": "(item.i_manufact_id = 722)",
+                                "Rows Removed by Filter": 247,
+                                "Iceberg rescan calls": 0,
+                                "Iceberg row groups examined": 1,
+                                "Iceberg row groups pruned": 0,
+                                "Lakehouse table": "tpcds.item",
+                                "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                "Iceberg files examined": 1,
+                                "Iceberg scan tasks": 1,
+                                "Iceberg rows (parquet metadata)": 102000,
+                                "Iceberg cache hits": 0,
+                                "Iceberg cache misses": 0,
+                                "Iceberg cache fetched bytes": 0,
+                                "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                "Lakehouse Projection": "[\"i_item_sk\",\"i_manufact_id\"] (2 columns)",
+                                "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                "Shared Hit Blocks": 0,
+                                "Shared Read Blocks": 0,
+                                "Shared Dirtied Blocks": 0,
+                                "Shared Written Blocks": 0,
+                                "Local Hit Blocks": 0,
+                                "Local Read Blocks": 0,
+                                "Local Dirtied Blocks": 0,
+                                "Local Written Blocks": 0,
+                                "Temp Read Blocks": 0,
+                                "Temp Written Blocks": 0
+                              }
+                            ]
+                          },
+                          {
+                            "Node Type": "Aggregate",
+                            "Strategy": "Plain",
+                            "Partial Mode": "Simple",
+                            "Parent Relationship": "SubPlan",
+                            "Subplan Name": "SubPlan expr_1",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 1447428.45,
+                            "Total Cost": 1447428.46,
+                            "Plan Rows": 1,
+                            "Plan Width": 32,
+                            "Actual Rows": 1.0,
+                            "Actual Loops": 123,
+                            "Disabled": false,
+                            "Output": [
+                              "(1.3 * avg(catalog_sales_1.cs_ext_discount_amt))"
+                            ],
+                            "Shared Hit Blocks": 0,
+                            "Shared Read Blocks": 0,
+                            "Shared Dirtied Blocks": 0,
+                            "Shared Written Blocks": 0,
+                            "Local Hit Blocks": 0,
+                            "Local Read Blocks": 0,
+                            "Local Dirtied Blocks": 0,
+                            "Local Written Blocks": 0,
+                            "Temp Read Blocks": 0,
+                            "Temp Written Blocks": 0,
+                            "Plans": [
+                              {
+                                "Node Type": "Hash Join",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": false,
+                                "Async Capable": false,
+                                "Join Type": "Inner",
+                                "Startup Cost": 7303.38,
+                                "Total Cost": 1447428.44,
+                                "Plan Rows": 1,
+                                "Plan Width": 6,
+                                "Actual Rows": 8.25,
+                                "Actual Loops": 123,
+                                "Disabled": false,
+                                "Output": [
+                                  "catalog_sales_1.cs_ext_discount_amt"
+                                ],
+                                "Inner Unique": false,
+                                "Hash Cond": "(catalog_sales_1.cs_sold_date_sk = date_dim_1.d_date_sk)",
+                                "Shared Hit Blocks": 0,
+                                "Shared Read Blocks": 0,
+                                "Shared Dirtied Blocks": 0,
+                                "Shared Written Blocks": 0,
+                                "Local Hit Blocks": 0,
+                                "Local Read Blocks": 0,
+                                "Local Dirtied Blocks": 0,
+                                "Local Written Blocks": 0,
+                                "Temp Read Blocks": 0,
+                                "Temp Written Blocks": 0,
+                                "Plans": [
+                                  {
+                                    "Node Type": "Foreign Scan",
+                                    "Operation": "Select",
+                                    "Parent Relationship": "Outer",
+                                    "Parallel Aware": false,
+                                    "Async Capable": false,
+                                    "Relation Name": "catalog_sales",
+                                    "Schema": "q35_sf10",
+                                    "Alias": "catalog_sales_1",
+                                    "Startup Cost": 0.0,
+                                    "Total Cost": 1440124.4,
+                                    "Plan Rows": 176,
+                                    "Plan Width": 14,
+                                    "Actual Rows": 165.9,
+                                    "Actual Loops": 123,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "catalog_sales_1.cs_sold_date_sk",
+                                      "catalog_sales_1.cs_item_sk",
+                                      "catalog_sales_1.cs_ext_discount_amt"
+                                    ],
+                                    "Filter": "(catalog_sales_1.cs_item_sk = item.i_item_sk)",
+                                    "Rows Removed by Filter": 14401095,
+                                    "Iceberg rescan calls": 123,
+                                    "Iceberg row groups examined": 6765,
+                                    "Iceberg row groups pruned": 0,
+                                    "Lakehouse table": "tpcds.catalog_sales",
+                                    "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                    "Iceberg files examined": 55,
+                                    "Iceberg scan tasks": 55,
+                                    "Iceberg rows (parquet metadata)": 14401261,
+                                    "Iceberg cache hits": 0,
+                                    "Iceberg cache misses": 0,
+                                    "Iceberg cache fetched bytes": 0,
+                                    "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                    "Lakehouse Projection": "[\"cs_sold_date_sk\",\"cs_item_sk\",\"cs_ext_discount_amt\"] (3 columns)",
+                                    "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  },
+                                  {
+                                    "Node Type": "Hash",
+                                    "Parent Relationship": "Inner",
+                                    "Parallel Aware": false,
+                                    "Async Capable": false,
+                                    "Startup Cost": 7302.25,
+                                    "Total Cost": 7302.25,
+                                    "Plan Rows": 90,
+                                    "Plan Width": 8,
+                                    "Actual Rows": 91.0,
+                                    "Actual Loops": 1,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "date_dim_1.d_date_sk"
+                                    ],
+                                    "Hash Buckets": 1024,
+                                    "Original Hash Buckets": 1024,
+                                    "Hash Batches": 1,
+                                    "Original Hash Batches": 1,
+                                    "Peak Memory Usage": 12,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0,
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": false,
+                                        "Async Capable": false,
+                                        "Relation Name": "date_dim",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "date_dim_1",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 7302.25,
+                                        "Plan Rows": 90,
+                                        "Plan Width": 8,
+                                        "Actual Rows": 91.0,
+                                        "Actual Loops": 1,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "date_dim_1.d_date_sk"
+                                        ],
+                                        "Filter": "((date_dim_1.d_date >= '2001-03-09'::date) AND (date_dim_1.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))",
+                                        "Rows Removed by Filter": 72958,
+                                        "Iceberg rescan calls": 0,
+                                        "Iceberg row groups examined": 1,
+                                        "Iceberg row groups pruned": 0,
+                                        "Lakehouse table": "tpcds.date_dim",
+                                        "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                        "Iceberg files examined": 1,
+                                        "Iceberg scan tasks": 1,
+                                        "Iceberg rows (parquet metadata)": 73049,
+                                        "Iceberg cache hits": 0,
+                                        "Iceberg cache misses": 0,
+                                        "Iceberg cache fetched bytes": 0,
+                                        "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                        "Lakehouse Projection": "[\"d_date_sk\",\"d_date\"] (2 columns)",
+                                        "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "Settings": {
+                "search_path": "pg_catalog, q35_sf10, pg_temp"
+              },
+              "Query Identifier": -7296816019587098561,
+              "Planning": {
+                "Shared Hit Blocks": 0,
+                "Shared Read Blocks": 0,
+                "Shared Dirtied Blocks": 0,
+                "Shared Written Blocks": 0,
+                "Local Hit Blocks": 0,
+                "Local Read Blocks": 0,
+                "Local Dirtied Blocks": 0,
+                "Local Written Blocks": 0,
+                "Temp Read Blocks": 0,
+                "Temp Written Blocks": 0
+              },
+              "Planning Time": 0.375,
+              "Triggers": [],
+              "Execution Time": 359509.765
+            }
+          ],
+          "summary": {
+            "attempts": 3,
+            "matches": 3,
+            "median_seconds": 358.5045385400299,
+            "min_seconds": 358.48193229199387,
+            "max_seconds": 360.43563629395794,
+            "p95_seconds": null,
+            "p99_seconds": null
+          }
+        },
+        "on": {
+          "samples": [
+            {
+              "status": "PASS",
+              "row_count": 1,
+              "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+              "elapsed_seconds": 1.6776030820328742,
+              "origin": {
+                "head_gets": 0,
+                "range_gets": 88,
+                "whole_gets": 22,
+                "range_bytes": 19989626,
+                "stream_gets": 5,
+                "whole_bytes": 200775,
+                "stream_bytes": 5924
+              },
+              "cache": {
+                "hits": 0,
+                "misses": 0,
+                "fetched_bytes": 0
+              }
+            },
+            {
+              "status": "PASS",
+              "row_count": 1,
+              "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+              "elapsed_seconds": 1.5130854040617123,
+              "origin": {
+                "head_gets": 0,
+                "range_gets": 72,
+                "whole_gets": 22,
+                "range_bytes": 13086312,
+                "stream_gets": 5,
+                "whole_bytes": 200775,
+                "stream_bytes": 5924
+              },
+              "cache": {
+                "hits": 0,
+                "misses": 0,
+                "fetched_bytes": 0
+              }
+            },
+            {
+              "status": "PASS",
+              "row_count": 1,
+              "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+              "elapsed_seconds": 1.5174171179533005,
+              "origin": {
+                "head_gets": 0,
+                "range_gets": 72,
+                "whole_gets": 22,
+                "range_bytes": 13162040,
+                "stream_gets": 5,
+                "whole_bytes": 200775,
+                "stream_bytes": 5924
+              },
+              "cache": {
+                "hits": 0,
+                "misses": 0,
+                "fetched_bytes": 0
+              }
+            }
+          ],
+          "plan": [
+            {
+              "Plan": {
+                "Node Type": "Limit",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 1226447.58,
+                "Total Cost": 1226447.59,
+                "Plan Rows": 1,
+                "Plan Width": 32,
+                "Disabled": false,
+                "Output": [
+                  "(sum(catalog_sales.cs_ext_discount_amt))"
+                ],
+                "Plans": [
+                  {
+                    "Node Type": "Aggregate",
+                    "Strategy": "Plain",
+                    "Partial Mode": "Simple",
+                    "Parent Relationship": "Outer",
+                    "Parallel Aware": false,
+                    "Async Capable": false,
+                    "Startup Cost": 1226447.58,
+                    "Total Cost": 1226447.59,
+                    "Plan Rows": 1,
+                    "Plan Width": 32,
+                    "Disabled": false,
+                    "Output": [
+                      "sum(catalog_sales.cs_ext_discount_amt)"
+                    ],
+                    "Plans": [
+                      {
+                        "Node Type": "Hash Join",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Join Type": "Inner",
+                        "Startup Cost": 628292.2,
+                        "Total Cost": 1226447.57,
+                        "Plan Rows": 1,
+                        "Plan Width": 6,
+                        "Disabled": false,
+                        "Output": [
+                          "catalog_sales.cs_ext_discount_amt"
+                        ],
+                        "Inner Unique": true,
+                        "Hash Cond": "(item.i_item_sk = agg_pullup.corr1)",
+                        "Join Filter": "(catalog_sales.cs_ext_discount_amt > agg_pullup.agg)",
+                        "Plans": [
+                          {
+                            "Node Type": "Gather",
+                            "Parent Relationship": "Outer",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 18505.79,
+                            "Total Cost": 616661.12,
+                            "Plan Rows": 15,
+                            "Plan Width": 22,
+                            "Disabled": false,
+                            "Output": [
+                              "catalog_sales.cs_ext_discount_amt",
+                              "catalog_sales.cs_item_sk",
+                              "item.i_item_sk"
+                            ],
+                            "Workers Planned": 3,
+                            "Single Copy": false,
+                            "Plans": [
+                              {
+                                "Node Type": "Hash Join",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": true,
+                                "Async Capable": false,
+                                "Join Type": "Inner",
+                                "Startup Cost": 17505.79,
+                                "Total Cost": 615659.62,
+                                "Plan Rows": 5,
+                                "Plan Width": 22,
+                                "Disabled": false,
+                                "Output": [
+                                  "catalog_sales.cs_ext_discount_amt",
+                                  "catalog_sales.cs_item_sk",
+                                  "item.i_item_sk"
+                                ],
+                                "Inner Unique": false,
+                                "Hash Cond": "(catalog_sales.cs_sold_date_sk = date_dim.d_date_sk)",
+                                "Plans": [
+                                  {
+                                    "Node Type": "Hash Join",
+                                    "Parent Relationship": "Outer",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Join Type": "Inner",
+                                    "Startup Cost": 10202.88,
+                                    "Total Cost": 608341.48,
+                                    "Plan Rows": 4054,
+                                    "Plan Width": 30,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "catalog_sales.cs_ext_discount_amt",
+                                      "catalog_sales.cs_item_sk",
+                                      "catalog_sales.cs_sold_date_sk",
+                                      "item.i_item_sk"
+                                    ],
+                                    "Inner Unique": false,
+                                    "Hash Cond": "(catalog_sales.cs_item_sk = item.i_item_sk)",
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Relation Name": "catalog_sales",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "catalog_sales",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 580694.04,
+                                        "Plan Rows": 4645568,
+                                        "Plan Width": 22,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "catalog_sales.cs_sold_date_sk",
+                                          "catalog_sales.cs_item_sk",
+                                          "catalog_sales.cs_ext_discount_amt"
+                                        ]
+                                      },
+                                      {
+                                        "Node Type": "Hash",
+                                        "Parent Relationship": "Inner",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Startup Cost": 10202.23,
+                                        "Total Cost": 10202.23,
+                                        "Plan Rows": 52,
+                                        "Plan Width": 8,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "item.i_item_sk"
+                                        ],
+                                        "Plans": [
+                                          {
+                                            "Node Type": "Foreign Scan",
+                                            "Operation": "Select",
+                                            "Parent Relationship": "Outer",
+                                            "Parallel Aware": true,
+                                            "Async Capable": false,
+                                            "Relation Name": "item",
+                                            "Schema": "q35_sf10",
+                                            "Alias": "item",
+                                            "Startup Cost": 0.0,
+                                            "Total Cost": 10202.23,
+                                            "Plan Rows": 52,
+                                            "Plan Width": 8,
+                                            "Disabled": false,
+                                            "Output": [
+                                              "item.i_item_sk"
+                                            ],
+                                            "Filter": "(item.i_manufact_id = 722)"
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "Node Type": "Hash",
+                                    "Parent Relationship": "Inner",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Startup Cost": 7302.25,
+                                    "Total Cost": 7302.25,
+                                    "Plan Rows": 53,
+                                    "Plan Width": 8,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "date_dim.d_date_sk"
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Relation Name": "date_dim",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "date_dim",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 7302.25,
+                                        "Plan Rows": 53,
+                                        "Plan Width": 8,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "date_dim.d_date_sk"
+                                        ],
+                                        "Filter": "((date_dim.d_date >= '2001-03-09'::date) AND (date_dim.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "Node Type": "Hash",
+                            "Parent Relationship": "Inner",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 609565.92,
+                            "Total Cost": 609565.92,
+                            "Plan Rows": 17639,
+                            "Plan Width": 40,
+                            "Disabled": false,
+                            "Output": [
+                              "agg_pullup.corr1",
+                              "agg_pullup.agg"
+                            ],
+                            "Plans": [
+                              {
+                                "Node Type": "Subquery Scan",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": false,
+                                "Async Capable": false,
+                                "Alias": "agg_pullup",
+                                "Startup Cost": 606806.27,
+                                "Total Cost": 609565.92,
+                                "Plan Rows": 17639,
+                                "Plan Width": 40,
+                                "Disabled": false,
+                                "Output": [
+                                  "agg_pullup.corr1",
+                                  "agg_pullup.agg"
+                                ],
+                                "Plans": [
+                                  {
+                                    "Node Type": "Aggregate",
+                                    "Strategy": "Sorted",
+                                    "Partial Mode": "Finalize",
+                                    "Parent Relationship": "Subquery",
+                                    "Parallel Aware": false,
+                                    "Async Capable": false,
+                                    "Startup Cost": 606806.27,
+                                    "Total Cost": 609389.53,
+                                    "Plan Rows": 17639,
+                                    "Plan Width": 40,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "(1.3 * avg(catalog_sales_1.cs_ext_discount_amt))",
+                                      "catalog_sales_1.cs_item_sk"
+                                    ],
+                                    "Group Key": [
+                                      "catalog_sales_1.cs_item_sk"
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Gather Merge",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": false,
+                                        "Async Capable": false,
+                                        "Startup Cost": 606806.27,
+                                        "Total Cost": 608992.66,
+                                        "Plan Rows": 17639,
+                                        "Plan Width": 40,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "catalog_sales_1.cs_item_sk",
+                                          "(PARTIAL avg(catalog_sales_1.cs_ext_discount_amt))"
+                                        ],
+                                        "Workers Planned": 3,
+                                        "Plans": [
+                                          {
+                                            "Node Type": "Aggregate",
+                                            "Strategy": "Sorted",
+                                            "Partial Mode": "Partial",
+                                            "Parent Relationship": "Outer",
+                                            "Parallel Aware": false,
+                                            "Async Capable": false,
+                                            "Startup Cost": 605806.23,
+                                            "Total Cost": 605920.03,
+                                            "Plan Rows": 5690,
+                                            "Plan Width": 40,
+                                            "Disabled": false,
+                                            "Output": [
+                                              "catalog_sales_1.cs_item_sk",
+                                              "PARTIAL avg(catalog_sales_1.cs_ext_discount_amt)"
+                                            ],
+                                            "Group Key": [
+                                              "catalog_sales_1.cs_item_sk"
+                                            ],
+                                            "Plans": [
+                                              {
+                                                "Node Type": "Sort",
+                                                "Parent Relationship": "Outer",
+                                                "Parallel Aware": false,
+                                                "Async Capable": false,
+                                                "Startup Cost": 605806.23,
+                                                "Total Cost": 605820.46,
+                                                "Plan Rows": 5690,
+                                                "Plan Width": 14,
+                                                "Disabled": false,
+                                                "Output": [
+                                                  "catalog_sales_1.cs_item_sk",
+                                                  "catalog_sales_1.cs_ext_discount_amt"
+                                                ],
+                                                "Sort Key": [
+                                                  "catalog_sales_1.cs_item_sk"
+                                                ],
+                                                "Plans": [
+                                                  {
+                                                    "Node Type": "Hash Join",
+                                                    "Parent Relationship": "Outer",
+                                                    "Parallel Aware": true,
+                                                    "Async Capable": false,
+                                                    "Join Type": "Inner",
+                                                    "Startup Cost": 7302.91,
+                                                    "Total Cost": 605451.34,
+                                                    "Plan Rows": 5690,
+                                                    "Plan Width": 14,
+                                                    "Disabled": false,
+                                                    "Output": [
+                                                      "catalog_sales_1.cs_item_sk",
+                                                      "catalog_sales_1.cs_ext_discount_amt"
+                                                    ],
+                                                    "Inner Unique": false,
+                                                    "Hash Cond": "(catalog_sales_1.cs_sold_date_sk = date_dim_1.d_date_sk)",
+                                                    "Plans": [
+                                                      {
+                                                        "Node Type": "Foreign Scan",
+                                                        "Operation": "Select",
+                                                        "Parent Relationship": "Outer",
+                                                        "Parallel Aware": true,
+                                                        "Async Capable": false,
+                                                        "Relation Name": "catalog_sales",
+                                                        "Schema": "q35_sf10",
+                                                        "Alias": "catalog_sales_1",
+                                                        "Startup Cost": 0.0,
+                                                        "Total Cost": 580694.04,
+                                                        "Plan Rows": 4645568,
+                                                        "Plan Width": 22,
+                                                        "Disabled": false,
+                                                        "Output": [
+                                                          "catalog_sales_1.cs_sold_date_sk",
+                                                          "catalog_sales_1.cs_item_sk",
+                                                          "catalog_sales_1.cs_ext_discount_amt"
+                                                        ]
+                                                      },
+                                                      {
+                                                        "Node Type": "Hash",
+                                                        "Parent Relationship": "Inner",
+                                                        "Parallel Aware": true,
+                                                        "Async Capable": false,
+                                                        "Startup Cost": 7302.25,
+                                                        "Total Cost": 7302.25,
+                                                        "Plan Rows": 53,
+                                                        "Plan Width": 8,
+                                                        "Disabled": false,
+                                                        "Output": [
+                                                          "date_dim_1.d_date_sk"
+                                                        ],
+                                                        "Plans": [
+                                                          {
+                                                            "Node Type": "Foreign Scan",
+                                                            "Operation": "Select",
+                                                            "Parent Relationship": "Outer",
+                                                            "Parallel Aware": true,
+                                                            "Async Capable": false,
+                                                            "Relation Name": "date_dim",
+                                                            "Schema": "q35_sf10",
+                                                            "Alias": "date_dim_1",
+                                                            "Startup Cost": 0.0,
+                                                            "Total Cost": 7302.25,
+                                                            "Plan Rows": 53,
+                                                            "Plan Width": 8,
+                                                            "Disabled": false,
+                                                            "Output": [
+                                                              "date_dim_1.d_date_sk"
+                                                            ],
+                                                            "Filter": "((date_dim_1.d_date >= '2001-03-09'::date) AND (date_dim_1.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))"
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "Settings": {
+                "search_path": "pg_catalog, q35_sf10, pg_temp"
+              },
+              "Query Identifier": -7296816019587098561
+            }
+          ],
+          "warmup": {
+            "status": "PASS",
+            "row_count": 1,
+            "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+            "elapsed_seconds": 1.6663272610167041,
+            "origin": {
+              "head_gets": 0,
+              "range_gets": 88,
+              "whole_gets": 22,
+              "range_bytes": 19971492,
+              "stream_gets": 5,
+              "whole_bytes": 200775,
+              "stream_bytes": 5924
+            },
+            "cache": {
+              "hits": 0,
+              "misses": 0,
+              "fetched_bytes": 0
+            }
+          },
+          "analyzed_plan": [
+            {
+              "Plan": {
+                "Node Type": "Limit",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 1226447.58,
+                "Total Cost": 1226447.59,
+                "Plan Rows": 1,
+                "Plan Width": 32,
+                "Actual Rows": 1.0,
+                "Actual Loops": 1,
+                "Disabled": false,
+                "Output": [
+                  "(sum(catalog_sales.cs_ext_discount_amt))"
+                ],
+                "Shared Hit Blocks": 21,
+                "Shared Read Blocks": 0,
+                "Shared Dirtied Blocks": 0,
+                "Shared Written Blocks": 0,
+                "Local Hit Blocks": 0,
+                "Local Read Blocks": 0,
+                "Local Dirtied Blocks": 0,
+                "Local Written Blocks": 0,
+                "Temp Read Blocks": 1248,
+                "Temp Written Blocks": 1252,
+                "Plans": [
+                  {
+                    "Node Type": "Aggregate",
+                    "Strategy": "Plain",
+                    "Partial Mode": "Simple",
+                    "Parent Relationship": "Outer",
+                    "Parallel Aware": false,
+                    "Async Capable": false,
+                    "Startup Cost": 1226447.58,
+                    "Total Cost": 1226447.59,
+                    "Plan Rows": 1,
+                    "Plan Width": 32,
+                    "Actual Rows": 1.0,
+                    "Actual Loops": 1,
+                    "Disabled": false,
+                    "Output": [
+                      "sum(catalog_sales.cs_ext_discount_amt)"
+                    ],
+                    "Shared Hit Blocks": 21,
+                    "Shared Read Blocks": 0,
+                    "Shared Dirtied Blocks": 0,
+                    "Shared Written Blocks": 0,
+                    "Local Hit Blocks": 0,
+                    "Local Read Blocks": 0,
+                    "Local Dirtied Blocks": 0,
+                    "Local Written Blocks": 0,
+                    "Temp Read Blocks": 1248,
+                    "Temp Written Blocks": 1252,
+                    "Plans": [
+                      {
+                        "Node Type": "Hash Join",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Join Type": "Inner",
+                        "Startup Cost": 628292.2,
+                        "Total Cost": 1226447.57,
+                        "Plan Rows": 1,
+                        "Plan Width": 6,
+                        "Actual Rows": 39.0,
+                        "Actual Loops": 1,
+                        "Disabled": false,
+                        "Output": [
+                          "catalog_sales.cs_ext_discount_amt"
+                        ],
+                        "Inner Unique": true,
+                        "Hash Cond": "(item.i_item_sk = agg_pullup.corr1)",
+                        "Join Filter": "(catalog_sales.cs_ext_discount_amt > agg_pullup.agg)",
+                        "Rows Removed by Join Filter": 84,
+                        "Shared Hit Blocks": 21,
+                        "Shared Read Blocks": 0,
+                        "Shared Dirtied Blocks": 0,
+                        "Shared Written Blocks": 0,
+                        "Local Hit Blocks": 0,
+                        "Local Read Blocks": 0,
+                        "Local Dirtied Blocks": 0,
+                        "Local Written Blocks": 0,
+                        "Temp Read Blocks": 1248,
+                        "Temp Written Blocks": 1252,
+                        "Plans": [
+                          {
+                            "Node Type": "Gather",
+                            "Parent Relationship": "Outer",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 18505.79,
+                            "Total Cost": 616661.12,
+                            "Plan Rows": 15,
+                            "Plan Width": 22,
+                            "Actual Rows": 123.0,
+                            "Actual Loops": 1,
+                            "Disabled": false,
+                            "Output": [
+                              "catalog_sales.cs_ext_discount_amt",
+                              "catalog_sales.cs_item_sk",
+                              "item.i_item_sk"
+                            ],
+                            "Workers Planned": 3,
+                            "Workers Launched": 3,
+                            "Single Copy": false,
+                            "Shared Hit Blocks": 0,
+                            "Shared Read Blocks": 0,
+                            "Shared Dirtied Blocks": 0,
+                            "Shared Written Blocks": 0,
+                            "Local Hit Blocks": 0,
+                            "Local Read Blocks": 0,
+                            "Local Dirtied Blocks": 0,
+                            "Local Written Blocks": 0,
+                            "Temp Read Blocks": 0,
+                            "Temp Written Blocks": 0,
+                            "Plans": [
+                              {
+                                "Node Type": "Hash Join",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": true,
+                                "Async Capable": false,
+                                "Join Type": "Inner",
+                                "Startup Cost": 17505.79,
+                                "Total Cost": 615659.62,
+                                "Plan Rows": 5,
+                                "Plan Width": 22,
+                                "Actual Rows": 30.75,
+                                "Actual Loops": 4,
+                                "Disabled": false,
+                                "Output": [
+                                  "catalog_sales.cs_ext_discount_amt",
+                                  "catalog_sales.cs_item_sk",
+                                  "item.i_item_sk"
+                                ],
+                                "Inner Unique": false,
+                                "Hash Cond": "(catalog_sales.cs_sold_date_sk = date_dim.d_date_sk)",
+                                "Shared Hit Blocks": 0,
+                                "Shared Read Blocks": 0,
+                                "Shared Dirtied Blocks": 0,
+                                "Shared Written Blocks": 0,
+                                "Local Hit Blocks": 0,
+                                "Local Read Blocks": 0,
+                                "Local Dirtied Blocks": 0,
+                                "Local Written Blocks": 0,
+                                "Temp Read Blocks": 0,
+                                "Temp Written Blocks": 0,
+                                "Workers": [
+                                  {
+                                    "Worker Number": 0,
+                                    "Actual Rows": 0.0,
+                                    "Actual Loops": 1,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  },
+                                  {
+                                    "Worker Number": 1,
+                                    "Actual Rows": 121.0,
+                                    "Actual Loops": 1,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  },
+                                  {
+                                    "Worker Number": 2,
+                                    "Actual Rows": 2.0,
+                                    "Actual Loops": 1,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0
+                                  }
+                                ],
+                                "Plans": [
+                                  {
+                                    "Node Type": "Hash Join",
+                                    "Parent Relationship": "Outer",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Join Type": "Inner",
+                                    "Startup Cost": 10202.88,
+                                    "Total Cost": 608341.48,
+                                    "Plan Rows": 4054,
+                                    "Plan Width": 30,
+                                    "Actual Rows": 360.75,
+                                    "Actual Loops": 4,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "catalog_sales.cs_ext_discount_amt",
+                                      "catalog_sales.cs_item_sk",
+                                      "catalog_sales.cs_sold_date_sk",
+                                      "item.i_item_sk"
+                                    ],
+                                    "Inner Unique": false,
+                                    "Hash Cond": "(catalog_sales.cs_item_sk = item.i_item_sk)",
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0,
+                                    "Workers": [
+                                      {
+                                        "Worker Number": 0,
+                                        "Actual Rows": 316.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 1,
+                                        "Actual Rows": 396.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 2,
+                                        "Actual Rows": 359.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      }
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Relation Name": "catalog_sales",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "catalog_sales",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 580694.04,
+                                        "Plan Rows": 4645568,
+                                        "Plan Width": 22,
+                                        "Actual Rows": 1249618.25,
+                                        "Actual Loops": 4,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "catalog_sales.cs_sold_date_sk",
+                                          "catalog_sales.cs_item_sk",
+                                          "catalog_sales.cs_ext_discount_amt"
+                                        ],
+                                        "Iceberg rescan calls": 0,
+                                        "Iceberg row groups examined": 5,
+                                        "Iceberg row groups pruned": 0,
+                                        "Iceberg retried empty bound probe": false,
+                                        "Iceberg observed join keys": 119,
+                                        "Iceberg completed join bound": true,
+                                        "Iceberg sparse projection checks": 0,
+                                        "Iceberg files skipped by join": 36,
+                                        "Lakehouse table": "tpcds.catalog_sales",
+                                        "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                        "Iceberg files examined": 55,
+                                        "Iceberg scan tasks": 55,
+                                        "Iceberg rows (parquet metadata)": 14401261,
+                                        "Iceberg cache hits": 0,
+                                        "Iceberg cache misses": 0,
+                                        "Iceberg cache fetched bytes": 0,
+                                        "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                        "Lakehouse Projection": "[\"cs_sold_date_sk\",\"cs_item_sk\",\"cs_ext_discount_amt\"] (3 columns)",
+                                        "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0,
+                                        "Workers": [
+                                          {
+                                            "Worker Number": 0,
+                                            "Actual Rows": 1048576.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 1,
+                                            "Actual Rows": 1321554.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 2,
+                                            "Actual Rows": 1317623.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          }
+                                        ]
+                                      },
+                                      {
+                                        "Node Type": "Hash",
+                                        "Parent Relationship": "Inner",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Startup Cost": 10202.23,
+                                        "Total Cost": 10202.23,
+                                        "Plan Rows": 52,
+                                        "Plan Width": 8,
+                                        "Actual Rows": 7.0,
+                                        "Actual Loops": 4,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "item.i_item_sk"
+                                        ],
+                                        "Hash Buckets": 1024,
+                                        "Original Hash Buckets": 1024,
+                                        "Hash Batches": 1,
+                                        "Original Hash Batches": 1,
+                                        "Peak Memory Usage": 40,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0,
+                                        "Workers": [
+                                          {
+                                            "Worker Number": 0,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 1,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 2,
+                                            "Actual Rows": 28.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          }
+                                        ],
+                                        "Plans": [
+                                          {
+                                            "Node Type": "Foreign Scan",
+                                            "Operation": "Select",
+                                            "Parent Relationship": "Outer",
+                                            "Parallel Aware": true,
+                                            "Async Capable": false,
+                                            "Relation Name": "item",
+                                            "Schema": "q35_sf10",
+                                            "Alias": "item",
+                                            "Startup Cost": 0.0,
+                                            "Total Cost": 10202.23,
+                                            "Plan Rows": 52,
+                                            "Plan Width": 8,
+                                            "Actual Rows": 7.0,
+                                            "Actual Loops": 4,
+                                            "Disabled": false,
+                                            "Output": [
+                                              "item.i_item_sk"
+                                            ],
+                                            "Filter": "(item.i_manufact_id = 722)",
+                                            "Rows Removed by Filter": 62,
+                                            "Iceberg rescan calls": 0,
+                                            "Iceberg row groups examined": 0,
+                                            "Iceberg row groups pruned": 0,
+                                            "Lakehouse table": "tpcds.item",
+                                            "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                            "Iceberg files examined": 1,
+                                            "Iceberg scan tasks": 1,
+                                            "Iceberg rows (parquet metadata)": 102000,
+                                            "Iceberg cache hits": 0,
+                                            "Iceberg cache misses": 0,
+                                            "Iceberg cache fetched bytes": 0,
+                                            "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                            "Lakehouse Projection": "[\"i_item_sk\",\"i_manufact_id\"] (2 columns)",
+                                            "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0,
+                                            "Workers": [
+                                              {
+                                                "Worker Number": 0,
+                                                "Actual Rows": 0.0,
+                                                "Actual Loops": 1,
+                                                "Shared Hit Blocks": 0,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 0,
+                                                "Temp Written Blocks": 0
+                                              },
+                                              {
+                                                "Worker Number": 1,
+                                                "Actual Rows": 0.0,
+                                                "Actual Loops": 1,
+                                                "Shared Hit Blocks": 0,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 0,
+                                                "Temp Written Blocks": 0
+                                              },
+                                              {
+                                                "Worker Number": 2,
+                                                "Actual Rows": 28.0,
+                                                "Actual Loops": 1,
+                                                "Shared Hit Blocks": 0,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 0,
+                                                "Temp Written Blocks": 0
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "Node Type": "Hash",
+                                    "Parent Relationship": "Inner",
+                                    "Parallel Aware": true,
+                                    "Async Capable": false,
+                                    "Startup Cost": 7302.25,
+                                    "Total Cost": 7302.25,
+                                    "Plan Rows": 53,
+                                    "Plan Width": 8,
+                                    "Actual Rows": 22.75,
+                                    "Actual Loops": 4,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "date_dim.d_date_sk"
+                                    ],
+                                    "Hash Buckets": 1024,
+                                    "Original Hash Buckets": 1024,
+                                    "Hash Batches": 1,
+                                    "Original Hash Batches": 1,
+                                    "Peak Memory Usage": 40,
+                                    "Shared Hit Blocks": 0,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 0,
+                                    "Temp Written Blocks": 0,
+                                    "Workers": [
+                                      {
+                                        "Worker Number": 0,
+                                        "Actual Rows": 0.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 1,
+                                        "Actual Rows": 0.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      },
+                                      {
+                                        "Worker Number": 2,
+                                        "Actual Rows": 0.0,
+                                        "Actual Loops": 1,
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0
+                                      }
+                                    ],
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Foreign Scan",
+                                        "Operation": "Select",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": true,
+                                        "Async Capable": false,
+                                        "Relation Name": "date_dim",
+                                        "Schema": "q35_sf10",
+                                        "Alias": "date_dim",
+                                        "Startup Cost": 0.0,
+                                        "Total Cost": 7302.25,
+                                        "Plan Rows": 53,
+                                        "Plan Width": 8,
+                                        "Actual Rows": 22.75,
+                                        "Actual Loops": 4,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "date_dim.d_date_sk"
+                                        ],
+                                        "Filter": "((date_dim.d_date >= '2001-03-09'::date) AND (date_dim.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))",
+                                        "Rows Removed by Filter": 18240,
+                                        "Iceberg rescan calls": 0,
+                                        "Iceberg row groups examined": 1,
+                                        "Iceberg row groups pruned": 0,
+                                        "Lakehouse table": "tpcds.date_dim",
+                                        "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                        "Iceberg files examined": 1,
+                                        "Iceberg scan tasks": 1,
+                                        "Iceberg rows (parquet metadata)": 73049,
+                                        "Iceberg cache hits": 0,
+                                        "Iceberg cache misses": 0,
+                                        "Iceberg cache fetched bytes": 0,
+                                        "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                        "Lakehouse Projection": "[\"d_date_sk\",\"d_date\"] (2 columns)",
+                                        "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                        "Shared Hit Blocks": 0,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 0,
+                                        "Temp Written Blocks": 0,
+                                        "Workers": [
+                                          {
+                                            "Worker Number": 0,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 1,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          },
+                                          {
+                                            "Worker Number": 2,
+                                            "Actual Rows": 0.0,
+                                            "Actual Loops": 1,
+                                            "Shared Hit Blocks": 0,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 0,
+                                            "Temp Written Blocks": 0
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "Node Type": "Hash",
+                            "Parent Relationship": "Inner",
+                            "Parallel Aware": false,
+                            "Async Capable": false,
+                            "Startup Cost": 609565.92,
+                            "Total Cost": 609565.92,
+                            "Plan Rows": 17639,
+                            "Plan Width": 40,
+                            "Actual Rows": 50978.0,
+                            "Actual Loops": 1,
+                            "Disabled": false,
+                            "Output": [
+                              "agg_pullup.corr1",
+                              "agg_pullup.agg"
+                            ],
+                            "Hash Buckets": 65536,
+                            "Original Hash Buckets": 32768,
+                            "Hash Batches": 1,
+                            "Original Hash Batches": 1,
+                            "Peak Memory Usage": 3060,
+                            "Shared Hit Blocks": 21,
+                            "Shared Read Blocks": 0,
+                            "Shared Dirtied Blocks": 0,
+                            "Shared Written Blocks": 0,
+                            "Local Hit Blocks": 0,
+                            "Local Read Blocks": 0,
+                            "Local Dirtied Blocks": 0,
+                            "Local Written Blocks": 0,
+                            "Temp Read Blocks": 1248,
+                            "Temp Written Blocks": 1252,
+                            "Plans": [
+                              {
+                                "Node Type": "Subquery Scan",
+                                "Parent Relationship": "Outer",
+                                "Parallel Aware": false,
+                                "Async Capable": false,
+                                "Alias": "agg_pullup",
+                                "Startup Cost": 606806.27,
+                                "Total Cost": 609565.92,
+                                "Plan Rows": 17639,
+                                "Plan Width": 40,
+                                "Actual Rows": 50978.0,
+                                "Actual Loops": 1,
+                                "Disabled": false,
+                                "Output": [
+                                  "agg_pullup.corr1",
+                                  "agg_pullup.agg"
+                                ],
+                                "Shared Hit Blocks": 21,
+                                "Shared Read Blocks": 0,
+                                "Shared Dirtied Blocks": 0,
+                                "Shared Written Blocks": 0,
+                                "Local Hit Blocks": 0,
+                                "Local Read Blocks": 0,
+                                "Local Dirtied Blocks": 0,
+                                "Local Written Blocks": 0,
+                                "Temp Read Blocks": 1248,
+                                "Temp Written Blocks": 1252,
+                                "Plans": [
+                                  {
+                                    "Node Type": "Aggregate",
+                                    "Strategy": "Sorted",
+                                    "Partial Mode": "Finalize",
+                                    "Parent Relationship": "Subquery",
+                                    "Parallel Aware": false,
+                                    "Async Capable": false,
+                                    "Startup Cost": 606806.27,
+                                    "Total Cost": 609389.53,
+                                    "Plan Rows": 17639,
+                                    "Plan Width": 40,
+                                    "Actual Rows": 50978.0,
+                                    "Actual Loops": 1,
+                                    "Disabled": false,
+                                    "Output": [
+                                      "(1.3 * avg(catalog_sales_1.cs_ext_discount_amt))",
+                                      "catalog_sales_1.cs_item_sk"
+                                    ],
+                                    "Group Key": [
+                                      "catalog_sales_1.cs_item_sk"
+                                    ],
+                                    "Shared Hit Blocks": 21,
+                                    "Shared Read Blocks": 0,
+                                    "Shared Dirtied Blocks": 0,
+                                    "Shared Written Blocks": 0,
+                                    "Local Hit Blocks": 0,
+                                    "Local Read Blocks": 0,
+                                    "Local Dirtied Blocks": 0,
+                                    "Local Written Blocks": 0,
+                                    "Temp Read Blocks": 1248,
+                                    "Temp Written Blocks": 1252,
+                                    "Plans": [
+                                      {
+                                        "Node Type": "Gather Merge",
+                                        "Parent Relationship": "Outer",
+                                        "Parallel Aware": false,
+                                        "Async Capable": false,
+                                        "Startup Cost": 606806.27,
+                                        "Total Cost": 608992.66,
+                                        "Plan Rows": 17639,
+                                        "Plan Width": 40,
+                                        "Actual Rows": 103593.0,
+                                        "Actual Loops": 1,
+                                        "Disabled": false,
+                                        "Output": [
+                                          "catalog_sales_1.cs_item_sk",
+                                          "(PARTIAL avg(catalog_sales_1.cs_ext_discount_amt))"
+                                        ],
+                                        "Workers Planned": 3,
+                                        "Workers Launched": 3,
+                                        "Shared Hit Blocks": 21,
+                                        "Shared Read Blocks": 0,
+                                        "Shared Dirtied Blocks": 0,
+                                        "Shared Written Blocks": 0,
+                                        "Local Hit Blocks": 0,
+                                        "Local Read Blocks": 0,
+                                        "Local Dirtied Blocks": 0,
+                                        "Local Written Blocks": 0,
+                                        "Temp Read Blocks": 1248,
+                                        "Temp Written Blocks": 1252,
+                                        "Plans": [
+                                          {
+                                            "Node Type": "Aggregate",
+                                            "Strategy": "Sorted",
+                                            "Partial Mode": "Partial",
+                                            "Parent Relationship": "Outer",
+                                            "Parallel Aware": false,
+                                            "Async Capable": false,
+                                            "Startup Cost": 605806.23,
+                                            "Total Cost": 605920.03,
+                                            "Plan Rows": 5690,
+                                            "Plan Width": 40,
+                                            "Actual Rows": 25898.25,
+                                            "Actual Loops": 4,
+                                            "Disabled": false,
+                                            "Output": [
+                                              "catalog_sales_1.cs_item_sk",
+                                              "PARTIAL avg(catalog_sales_1.cs_ext_discount_amt)"
+                                            ],
+                                            "Group Key": [
+                                              "catalog_sales_1.cs_item_sk"
+                                            ],
+                                            "Shared Hit Blocks": 21,
+                                            "Shared Read Blocks": 0,
+                                            "Shared Dirtied Blocks": 0,
+                                            "Shared Written Blocks": 0,
+                                            "Local Hit Blocks": 0,
+                                            "Local Read Blocks": 0,
+                                            "Local Dirtied Blocks": 0,
+                                            "Local Written Blocks": 0,
+                                            "Temp Read Blocks": 1248,
+                                            "Temp Written Blocks": 1252,
+                                            "Workers": [
+                                              {
+                                                "Worker Number": 0,
+                                                "Actual Rows": 47366.0,
+                                                "Actual Loops": 1,
+                                                "Shared Hit Blocks": 7,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 421,
+                                                "Temp Written Blocks": 422
+                                              },
+                                              {
+                                                "Worker Number": 1,
+                                                "Actual Rows": 50795.0,
+                                                "Actual Loops": 1,
+                                                "Shared Hit Blocks": 7,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 827,
+                                                "Temp Written Blocks": 830
+                                              },
+                                              {
+                                                "Worker Number": 2,
+                                                "Actual Rows": 1328.0,
+                                                "Actual Loops": 1,
+                                                "Shared Hit Blocks": 7,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 0,
+                                                "Temp Written Blocks": 0
+                                              }
+                                            ],
+                                            "Plans": [
+                                              {
+                                                "Node Type": "Sort",
+                                                "Parent Relationship": "Outer",
+                                                "Parallel Aware": false,
+                                                "Async Capable": false,
+                                                "Startup Cost": 605806.23,
+                                                "Total Cost": 605820.46,
+                                                "Plan Rows": 5690,
+                                                "Plan Width": 14,
+                                                "Actual Rows": 103485.0,
+                                                "Actual Loops": 4,
+                                                "Disabled": false,
+                                                "Output": [
+                                                  "catalog_sales_1.cs_item_sk",
+                                                  "catalog_sales_1.cs_ext_discount_amt"
+                                                ],
+                                                "Sort Key": [
+                                                  "catalog_sales_1.cs_item_sk"
+                                                ],
+                                                "Sort Method": "quicksort",
+                                                "Sort Space Used": 328,
+                                                "Sort Space Type": "Memory",
+                                                "Shared Hit Blocks": 21,
+                                                "Shared Read Blocks": 0,
+                                                "Shared Dirtied Blocks": 0,
+                                                "Shared Written Blocks": 0,
+                                                "Local Hit Blocks": 0,
+                                                "Local Read Blocks": 0,
+                                                "Local Dirtied Blocks": 0,
+                                                "Local Written Blocks": 0,
+                                                "Temp Read Blocks": 1248,
+                                                "Temp Written Blocks": 1252,
+                                                "Workers": [
+                                                  {
+                                                    "Worker Number": 0,
+                                                    "Actual Rows": 137691.0,
+                                                    "Actual Loops": 1,
+                                                    "Sort Method": "external merge",
+                                                    "Sort Space Used": 3368,
+                                                    "Sort Space Type": "Disk",
+                                                    "Shared Hit Blocks": 7,
+                                                    "Shared Read Blocks": 0,
+                                                    "Shared Dirtied Blocks": 0,
+                                                    "Shared Written Blocks": 0,
+                                                    "Local Hit Blocks": 0,
+                                                    "Local Read Blocks": 0,
+                                                    "Local Dirtied Blocks": 0,
+                                                    "Local Written Blocks": 0,
+                                                    "Temp Read Blocks": 421,
+                                                    "Temp Written Blocks": 422
+                                                  },
+                                                  {
+                                                    "Worker Number": 1,
+                                                    "Actual Rows": 270611.0,
+                                                    "Actual Loops": 1,
+                                                    "Sort Method": "external merge",
+                                                    "Sort Space Used": 6616,
+                                                    "Sort Space Type": "Disk",
+                                                    "Shared Hit Blocks": 7,
+                                                    "Shared Read Blocks": 0,
+                                                    "Shared Dirtied Blocks": 0,
+                                                    "Shared Written Blocks": 0,
+                                                    "Local Hit Blocks": 0,
+                                                    "Local Read Blocks": 0,
+                                                    "Local Dirtied Blocks": 0,
+                                                    "Local Written Blocks": 0,
+                                                    "Temp Read Blocks": 827,
+                                                    "Temp Written Blocks": 830
+                                                  },
+                                                  {
+                                                    "Worker Number": 2,
+                                                    "Actual Rows": 1353.0,
+                                                    "Actual Loops": 1,
+                                                    "Sort Method": "quicksort",
+                                                    "Sort Space Used": 91,
+                                                    "Sort Space Type": "Memory",
+                                                    "Shared Hit Blocks": 7,
+                                                    "Shared Read Blocks": 0,
+                                                    "Shared Dirtied Blocks": 0,
+                                                    "Shared Written Blocks": 0,
+                                                    "Local Hit Blocks": 0,
+                                                    "Local Read Blocks": 0,
+                                                    "Local Dirtied Blocks": 0,
+                                                    "Local Written Blocks": 0,
+                                                    "Temp Read Blocks": 0,
+                                                    "Temp Written Blocks": 0
+                                                  }
+                                                ],
+                                                "Plans": [
+                                                  {
+                                                    "Node Type": "Hash Join",
+                                                    "Parent Relationship": "Outer",
+                                                    "Parallel Aware": true,
+                                                    "Async Capable": false,
+                                                    "Join Type": "Inner",
+                                                    "Startup Cost": 7302.91,
+                                                    "Total Cost": 605451.34,
+                                                    "Plan Rows": 5690,
+                                                    "Plan Width": 14,
+                                                    "Actual Rows": 103485.0,
+                                                    "Actual Loops": 4,
+                                                    "Disabled": false,
+                                                    "Output": [
+                                                      "catalog_sales_1.cs_item_sk",
+                                                      "catalog_sales_1.cs_ext_discount_amt"
+                                                    ],
+                                                    "Inner Unique": false,
+                                                    "Hash Cond": "(catalog_sales_1.cs_sold_date_sk = date_dim_1.d_date_sk)",
+                                                    "Shared Hit Blocks": 0,
+                                                    "Shared Read Blocks": 0,
+                                                    "Shared Dirtied Blocks": 0,
+                                                    "Shared Written Blocks": 0,
+                                                    "Local Hit Blocks": 0,
+                                                    "Local Read Blocks": 0,
+                                                    "Local Dirtied Blocks": 0,
+                                                    "Local Written Blocks": 0,
+                                                    "Temp Read Blocks": 0,
+                                                    "Temp Written Blocks": 0,
+                                                    "Workers": [
+                                                      {
+                                                        "Worker Number": 0,
+                                                        "Actual Rows": 137691.0,
+                                                        "Actual Loops": 1,
+                                                        "Shared Hit Blocks": 0,
+                                                        "Shared Read Blocks": 0,
+                                                        "Shared Dirtied Blocks": 0,
+                                                        "Shared Written Blocks": 0,
+                                                        "Local Hit Blocks": 0,
+                                                        "Local Read Blocks": 0,
+                                                        "Local Dirtied Blocks": 0,
+                                                        "Local Written Blocks": 0,
+                                                        "Temp Read Blocks": 0,
+                                                        "Temp Written Blocks": 0
+                                                      },
+                                                      {
+                                                        "Worker Number": 1,
+                                                        "Actual Rows": 270611.0,
+                                                        "Actual Loops": 1,
+                                                        "Shared Hit Blocks": 0,
+                                                        "Shared Read Blocks": 0,
+                                                        "Shared Dirtied Blocks": 0,
+                                                        "Shared Written Blocks": 0,
+                                                        "Local Hit Blocks": 0,
+                                                        "Local Read Blocks": 0,
+                                                        "Local Dirtied Blocks": 0,
+                                                        "Local Written Blocks": 0,
+                                                        "Temp Read Blocks": 0,
+                                                        "Temp Written Blocks": 0
+                                                      },
+                                                      {
+                                                        "Worker Number": 2,
+                                                        "Actual Rows": 1353.0,
+                                                        "Actual Loops": 1,
+                                                        "Shared Hit Blocks": 0,
+                                                        "Shared Read Blocks": 0,
+                                                        "Shared Dirtied Blocks": 0,
+                                                        "Shared Written Blocks": 0,
+                                                        "Local Hit Blocks": 0,
+                                                        "Local Read Blocks": 0,
+                                                        "Local Dirtied Blocks": 0,
+                                                        "Local Written Blocks": 0,
+                                                        "Temp Read Blocks": 0,
+                                                        "Temp Written Blocks": 0
+                                                      }
+                                                    ],
+                                                    "Plans": [
+                                                      {
+                                                        "Node Type": "Foreign Scan",
+                                                        "Operation": "Select",
+                                                        "Parent Relationship": "Outer",
+                                                        "Parallel Aware": true,
+                                                        "Async Capable": false,
+                                                        "Relation Name": "catalog_sales",
+                                                        "Schema": "q35_sf10",
+                                                        "Alias": "catalog_sales_1",
+                                                        "Startup Cost": 0.0,
+                                                        "Total Cost": 580694.04,
+                                                        "Plan Rows": 4645568,
+                                                        "Plan Width": 22,
+                                                        "Actual Rows": 1249618.25,
+                                                        "Actual Loops": 4,
+                                                        "Disabled": false,
+                                                        "Output": [
+                                                          "catalog_sales_1.cs_sold_date_sk",
+                                                          "catalog_sales_1.cs_item_sk",
+                                                          "catalog_sales_1.cs_ext_discount_amt"
+                                                        ],
+                                                        "Iceberg rescan calls": 0,
+                                                        "Iceberg row groups examined": 5,
+                                                        "Iceberg row groups pruned": 0,
+                                                        "Iceberg retried empty bound probe": false,
+                                                        "Iceberg observed join keys": 91,
+                                                        "Iceberg completed join bound": true,
+                                                        "Iceberg sparse projection checks": 0,
+                                                        "Iceberg files skipped by join": 36,
+                                                        "Lakehouse table": "tpcds.catalog_sales",
+                                                        "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                                        "Iceberg files examined": 55,
+                                                        "Iceberg scan tasks": 55,
+                                                        "Iceberg rows (parquet metadata)": 14401261,
+                                                        "Iceberg cache hits": 0,
+                                                        "Iceberg cache misses": 0,
+                                                        "Iceberg cache fetched bytes": 0,
+                                                        "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                                        "Lakehouse Projection": "[\"cs_sold_date_sk\",\"cs_item_sk\",\"cs_ext_discount_amt\"] (3 columns)",
+                                                        "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                                        "Shared Hit Blocks": 0,
+                                                        "Shared Read Blocks": 0,
+                                                        "Shared Dirtied Blocks": 0,
+                                                        "Shared Written Blocks": 0,
+                                                        "Local Hit Blocks": 0,
+                                                        "Local Read Blocks": 0,
+                                                        "Local Dirtied Blocks": 0,
+                                                        "Local Written Blocks": 0,
+                                                        "Temp Read Blocks": 0,
+                                                        "Temp Written Blocks": 0,
+                                                        "Workers": [
+                                                          {
+                                                            "Worker Number": 0,
+                                                            "Actual Rows": 1310720.0,
+                                                            "Actual Loops": 1,
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0
+                                                          },
+                                                          {
+                                                            "Worker Number": 1,
+                                                            "Actual Rows": 1059410.0,
+                                                            "Actual Loops": 1,
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0
+                                                          },
+                                                          {
+                                                            "Worker Number": 2,
+                                                            "Actual Rows": 1317623.0,
+                                                            "Actual Loops": 1,
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0
+                                                          }
+                                                        ]
+                                                      },
+                                                      {
+                                                        "Node Type": "Hash",
+                                                        "Parent Relationship": "Inner",
+                                                        "Parallel Aware": true,
+                                                        "Async Capable": false,
+                                                        "Startup Cost": 7302.25,
+                                                        "Total Cost": 7302.25,
+                                                        "Plan Rows": 53,
+                                                        "Plan Width": 8,
+                                                        "Actual Rows": 22.75,
+                                                        "Actual Loops": 4,
+                                                        "Disabled": false,
+                                                        "Output": [
+                                                          "date_dim_1.d_date_sk"
+                                                        ],
+                                                        "Hash Buckets": 1024,
+                                                        "Original Hash Buckets": 1024,
+                                                        "Hash Batches": 1,
+                                                        "Original Hash Batches": 1,
+                                                        "Peak Memory Usage": 40,
+                                                        "Shared Hit Blocks": 0,
+                                                        "Shared Read Blocks": 0,
+                                                        "Shared Dirtied Blocks": 0,
+                                                        "Shared Written Blocks": 0,
+                                                        "Local Hit Blocks": 0,
+                                                        "Local Read Blocks": 0,
+                                                        "Local Dirtied Blocks": 0,
+                                                        "Local Written Blocks": 0,
+                                                        "Temp Read Blocks": 0,
+                                                        "Temp Written Blocks": 0,
+                                                        "Workers": [
+                                                          {
+                                                            "Worker Number": 0,
+                                                            "Actual Rows": 0.0,
+                                                            "Actual Loops": 1,
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0
+                                                          },
+                                                          {
+                                                            "Worker Number": 1,
+                                                            "Actual Rows": 0.0,
+                                                            "Actual Loops": 1,
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0
+                                                          },
+                                                          {
+                                                            "Worker Number": 2,
+                                                            "Actual Rows": 0.0,
+                                                            "Actual Loops": 1,
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0
+                                                          }
+                                                        ],
+                                                        "Plans": [
+                                                          {
+                                                            "Node Type": "Foreign Scan",
+                                                            "Operation": "Select",
+                                                            "Parent Relationship": "Outer",
+                                                            "Parallel Aware": true,
+                                                            "Async Capable": false,
+                                                            "Relation Name": "date_dim",
+                                                            "Schema": "q35_sf10",
+                                                            "Alias": "date_dim_1",
+                                                            "Startup Cost": 0.0,
+                                                            "Total Cost": 7302.25,
+                                                            "Plan Rows": 53,
+                                                            "Plan Width": 8,
+                                                            "Actual Rows": 22.75,
+                                                            "Actual Loops": 4,
+                                                            "Disabled": false,
+                                                            "Output": [
+                                                              "date_dim_1.d_date_sk"
+                                                            ],
+                                                            "Filter": "((date_dim_1.d_date >= '2001-03-09'::date) AND (date_dim_1.d_date <= '2001-06-07 00:00:00'::timestamp without time zone))",
+                                                            "Rows Removed by Filter": 18240,
+                                                            "Iceberg rescan calls": 0,
+                                                            "Iceberg row groups examined": 1,
+                                                            "Iceberg row groups pruned": 0,
+                                                            "Lakehouse table": "tpcds.date_dim",
+                                                            "Lakehouse endpoint": "http://127.0.0.1:18181/catalog",
+                                                            "Iceberg files examined": 1,
+                                                            "Iceberg scan tasks": 1,
+                                                            "Iceberg rows (parquet metadata)": 73049,
+                                                            "Iceberg cache hits": 0,
+                                                            "Iceberg cache misses": 0,
+                                                            "Iceberg cache fetched bytes": 0,
+                                                            "Iceberg cache counters scope": "backend-wide block-cache deltas since scan begin. Intervals may overlap.",
+                                                            "Lakehouse Projection": "[\"d_date_sk\",\"d_date\"] (2 columns)",
+                                                            "Lakehouse Pushdown": "projection only; quals evaluated locally (M1)",
+                                                            "Shared Hit Blocks": 0,
+                                                            "Shared Read Blocks": 0,
+                                                            "Shared Dirtied Blocks": 0,
+                                                            "Shared Written Blocks": 0,
+                                                            "Local Hit Blocks": 0,
+                                                            "Local Read Blocks": 0,
+                                                            "Local Dirtied Blocks": 0,
+                                                            "Local Written Blocks": 0,
+                                                            "Temp Read Blocks": 0,
+                                                            "Temp Written Blocks": 0,
+                                                            "Workers": [
+                                                              {
+                                                                "Worker Number": 0,
+                                                                "Actual Rows": 0.0,
+                                                                "Actual Loops": 1,
+                                                                "Shared Hit Blocks": 0,
+                                                                "Shared Read Blocks": 0,
+                                                                "Shared Dirtied Blocks": 0,
+                                                                "Shared Written Blocks": 0,
+                                                                "Local Hit Blocks": 0,
+                                                                "Local Read Blocks": 0,
+                                                                "Local Dirtied Blocks": 0,
+                                                                "Local Written Blocks": 0,
+                                                                "Temp Read Blocks": 0,
+                                                                "Temp Written Blocks": 0
+                                                              },
+                                                              {
+                                                                "Worker Number": 1,
+                                                                "Actual Rows": 0.0,
+                                                                "Actual Loops": 1,
+                                                                "Shared Hit Blocks": 0,
+                                                                "Shared Read Blocks": 0,
+                                                                "Shared Dirtied Blocks": 0,
+                                                                "Shared Written Blocks": 0,
+                                                                "Local Hit Blocks": 0,
+                                                                "Local Read Blocks": 0,
+                                                                "Local Dirtied Blocks": 0,
+                                                                "Local Written Blocks": 0,
+                                                                "Temp Read Blocks": 0,
+                                                                "Temp Written Blocks": 0
+                                                              },
+                                                              {
+                                                                "Worker Number": 2,
+                                                                "Actual Rows": 0.0,
+                                                                "Actual Loops": 1,
+                                                                "Shared Hit Blocks": 0,
+                                                                "Shared Read Blocks": 0,
+                                                                "Shared Dirtied Blocks": 0,
+                                                                "Shared Written Blocks": 0,
+                                                                "Local Hit Blocks": 0,
+                                                                "Local Read Blocks": 0,
+                                                                "Local Dirtied Blocks": 0,
+                                                                "Local Written Blocks": 0,
+                                                                "Temp Read Blocks": 0,
+                                                                "Temp Written Blocks": 0
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "Settings": {
+                "search_path": "pg_catalog, q35_sf10, pg_temp"
+              },
+              "Query Identifier": -7296816019587098561,
+              "Planning": {
+                "Shared Hit Blocks": 12,
+                "Shared Read Blocks": 0,
+                "Shared Dirtied Blocks": 0,
+                "Shared Written Blocks": 0,
+                "Local Hit Blocks": 0,
+                "Local Read Blocks": 0,
+                "Local Dirtied Blocks": 0,
+                "Local Written Blocks": 0,
+                "Temp Read Blocks": 0,
+                "Temp Written Blocks": 0
+              },
+              "Planning Time": 0.637,
+              "Triggers": [],
+              "Execution Time": 1670.34
+            }
+          ],
+          "summary": {
+            "attempts": 3,
+            "matches": 3,
+            "median_seconds": 1.5174171179533005,
+            "min_seconds": 1.5130854040617123,
+            "max_seconds": 1.6776030820328742,
+            "p95_seconds": null,
+            "p99_seconds": null
+          }
+        }
+      },
+      "origin_counters": "storage_operations",
+      "backend_pid": 1071678
+    }
+  },
+  "oracle": {
+    "version": 1,
+    "reference_engine": "DuckDB 1.4.4: the shipped query text run verbatim over pyiceberg 0.12.0 scans of the pinned snapshots; a PostgreSQL heap copy of the same scans queried with an equivalent decorrelated form agrees",
+    "dataset": "TPC-DS SF10 on the LAN rig: Lakekeeper warehouse 'smoke', namespace 'tpcds' on ds3 (192.168.1.89), Garage object store, exact snapshots pinned",
+    "tables": {
+      "catalog_sales": {
+        "table": "tpcds.catalog_sales",
+        "snapshot_id": "1016580327535227548",
+        "server": {
+          "endpoint": "http://127.0.0.1:18181/catalog",
+          "warehouse": "smoke",
+          "catalog_prefix": "01a1f6a0-7ee1-70cb-a62d-93b40593d633",
+          "s3_endpoint": "http://127.0.0.1:19000",
+          "s3_region": "us-east-1",
+          "expected_table_uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+          "storage_root": "s3://warehouse/01a1f6c8-92f2-7275-9b16-36b22be8bb48"
+        }
+      },
+      "date_dim": {
+        "table": "tpcds.date_dim",
+        "snapshot_id": "4331476042592330844",
+        "server": {
+          "endpoint": "http://127.0.0.1:18181/catalog",
+          "warehouse": "smoke",
+          "catalog_prefix": "01a1f6a0-7ee1-70cb-a62d-93b40593d633",
+          "s3_endpoint": "http://127.0.0.1:19000",
+          "s3_region": "us-east-1",
+          "expected_table_uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+          "storage_root": "s3://warehouse/01a1f6c8-af13-74a9-bc5a-96fb7846dd60"
+        }
+      },
+      "item": {
+        "table": "tpcds.item",
+        "snapshot_id": "3689458578731196815",
+        "server": {
+          "endpoint": "http://127.0.0.1:18181/catalog",
+          "warehouse": "smoke",
+          "catalog_prefix": "01a1f6a0-7ee1-70cb-a62d-93b40593d633",
+          "s3_endpoint": "http://127.0.0.1:19000",
+          "s3_region": "us-east-1",
+          "expected_table_uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870",
+          "storage_root": "s3://warehouse/01a1f6c8-affe-74a9-a79b-09a0a302e870"
+        }
+      }
+    },
+    "queries": {
+      "query35": {
+        "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+        "row_count": 1,
+        "sha256": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781"
+      }
+    }
+  },
+  "observed_settings": {
+    "postgres": "PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit",
+    "lakehouse": "pgdatalake-core 0.1.0 (M0)",
+    "work_mem": "4MB",
+    "max_parallel_workers_per_gather": "2",
+    "jit": "off",
+    "effective_cache_size": "4GB",
+    "enable_async_append": "on",
+    "enable_async_merge_append": "on",
+    "enable_bitmapscan": "on",
+    "enable_distinct_reordering": "on",
+    "enable_eager_aggregate": "on",
+    "enable_gathermerge": "on",
+    "enable_group_by_reordering": "on",
+    "enable_groupagg": "on",
+    "enable_hashagg": "on",
+    "enable_hashjoin": "on",
+    "enable_incremental_sort": "on",
+    "enable_indexonlyscan": "on",
+    "enable_indexscan": "on",
+    "enable_material": "on",
+    "enable_memoize": "on",
+    "enable_mergejoin": "on",
+    "enable_nestloop": "on",
+    "enable_parallel_append": "on",
+    "enable_parallel_hash": "on",
+    "enable_partition_pruning": "on",
+    "enable_partitionwise_aggregate": "off",
+    "enable_partitionwise_join": "off",
+    "enable_presorted_aggregate": "on",
+    "enable_self_join_elimination": "on",
+    "enable_seqscan": "on",
+    "enable_sort": "on",
+    "enable_tidscan": "on",
+    "from_collapse_limit": "8",
+    "geqo": "on",
+    "geqo_effort": "5",
+    "geqo_generations": "0",
+    "geqo_pool_size": "0",
+    "geqo_seed": "0",
+    "geqo_selection_bias": "2",
+    "geqo_threshold": "12",
+    "hash_mem_multiplier": "2",
+    "join_collapse_limit": "8",
+    "lakehouse.cache_enabled": "off",
+    "lakehouse.cache_max_bytes": "256MB",
+    "lakehouse.cte_pivot": "on",
+    "lakehouse.cte_stats_hook": "on",
+    "lakehouse.file_open_concurrency": "1",
+    "lakehouse.file_open_server_limit": "4",
+    "lakehouse.parallel_small_ranges": "off",
+    "lakehouse.plan_rows_max": "1e+12",
+    "lakehouse.plan_rows_mode": "default",
+    "lakehouse.plan_rows_scale": "1",
+    "lakehouse.read_coalescing": "on",
+    "lakehouse.read_profile": "off",
+    "lakehouse.read_window_growth": "budgeted",
+    "lakehouse.rowgroup_pruning": "on",
+    "lakehouse.telemetry": "off",
+    "lakehouse.transport_pool": "off",
+    "plan_cache_mode": "auto",
+    "quote_all_identifiers": "off"
+  },
+  "block_cache": "exposed",
+  "foreign_table_statistics": {
+    "catalog_sales": {
+      "reltuples": 14401261.0,
+      "relpages": 144012,
+      "columns": {
+        "cs_ext_discount_amt": {
+          "visible": true,
+          "n_distinct": 145936.0,
+          "null_frac": 0.0055333334,
+          "avg_width": 6
+        },
+        "cs_item_sk": {
+          "visible": true,
+          "n_distinct": 81627.0,
+          "null_frac": 0.0,
+          "avg_width": 8
+        },
+        "cs_sold_date_sk": {
+          "visible": true,
+          "n_distinct": 106.0,
+          "null_frac": 0.0058,
+          "avg_width": 8
+        }
+      }
+    },
+    "date_dim": {
+      "reltuples": 73049.0,
+      "relpages": 730,
+      "columns": {
+        "d_date": {
+          "visible": true,
+          "n_distinct": -1.0,
+          "null_frac": 0.0,
+          "avg_width": 4
+        },
+        "d_date_sk": {
+          "visible": true,
+          "n_distinct": -1.0,
+          "null_frac": 0.0,
+          "avg_width": 8
+        }
+      }
+    },
+    "item": {
+      "reltuples": 102000.0,
+      "relpages": 1020,
+      "columns": {
+        "i_item_sk": {
+          "visible": true,
+          "n_distinct": -1.0,
+          "null_frac": 0.0,
+          "avg_width": 8
+        },
+        "i_manufact_id": {
+          "visible": true,
+          "n_distinct": 1000.0,
+          "null_frac": 0.0024666667,
+          "avg_width": 8
+        }
+      }
+    }
+  }
+}
