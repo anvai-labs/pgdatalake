@@ -19,6 +19,7 @@
 #include "reader_quals.h"
 #include "batch_fill.h"
 #include "batch_source.h"
+#include "scan_report.h"
 #include "lib/stringinfo.h"
 
 extern void lakehouse_writer_guc_init(void);
@@ -90,12 +91,7 @@ typedef struct LakehouseExecState
 	LakehouseSlotProfile slot_profile;
 	uint64		rescan_calls;
 	int			projected_fields;
-	int			window_mode;
-	bool		parallel_ranges;
-	bool		cache_enabled;
-	bool		join_pruning_enabled;
-	bool		rowgroup_pruning_enabled;
-	bool		read_coalescing;
+	LakehouseReadPolicy policy; /* the settings at Begin */
 
 	/* The runtime join filter (join_filter.c), this scan's own. */
 	LakehouseJoinFilter join;
@@ -146,6 +142,9 @@ typedef struct LakehouseExecState
 	char	   *count_selector; /* descriptor from the plan (no count) */
 	Oid			count_ftid;
 } LakehouseExecState;
+
+/* False when the scan has nothing to report: a count, or no open session. */
+extern bool lakehouse_foreign_scan_report(ForeignScanState *node, LakehouseScanReport *report);
 
 extern bool lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc);
 extern void lakehouse_join_bound_init(void);

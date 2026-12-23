@@ -51,6 +51,7 @@
 #include "utils/json.h"
 
 #include "lakehouse_fdw.h"
+#include "scan_report.h"
 #include "batch_fill.h"
 #include "cte_pred_pushdown.h"
 #include "pg_datalake_core.h"
@@ -301,6 +302,17 @@ static void
 assign_cache_capacity(int kb, void *extra)
 {
 	pg_datalake_core_cache_init((int64) kb * 1024);
+}
+
+void
+lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
+{
+	policy->window_mode = lakehouse_read_window_growth;
+	policy->parallel_ranges = lakehouse_parallel_small_ranges;
+	policy->cache_enabled = lakehouse_cache_enabled;
+	policy->join_pruning = lakehouse_join_key_pruning;
+	policy->rowgroup_pruning = lakehouse_rowgroup_pruning;
+	policy->read_coalescing = lakehouse_read_coalescing;
 }
 
 static void
