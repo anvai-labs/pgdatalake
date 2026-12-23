@@ -1,9 +1,10 @@
 # Publication scheduler: when the worker publishes a table
 
 **Status · 2026-12-23.** A design for the R2 train of the
-[roadmap](../12-roadmap.md#release-trains). Slices 1 to 3 of
+[roadmap](../12-roadmap.md#release-trains). All five slices of
 [Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
-status view below are what the worker and extension 0.6 do.
+status view below are what the worker and extension 0.6 do, and the
+[load drill](#the-load-drill) has a receipt at the default settings.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
 stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
@@ -183,9 +184,57 @@ and says nothing of pending work.
 | 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
 | 3 | **Landed.** `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in extension 0.6. | The same fixture: a failing table is retried 2, 4 and 8 seconds apart while a healthy one beside it publishes at its deadline; the view shows pending work, the last failure and the retry time, by `SELECT` privilege; a manual publish ends a backoff. |
 | 4 | **Landed** (#597). The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, and its worker guard is corrected. | The `fork-tests` CI job: it proves the guard refuses beside a worker, then runs the fixture. |
-| 5 | The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second. | A receipt under [RULES §10](../RULES.md#10-cloud-and-runtime-evidence). |
+| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second. | [The load drill](#the-load-drill) and its two receipts. |
 
 Each slice updates this table when it lands.
+
+## The load drill
+
+[publication_load_drill.py](../../../scripts/qualification/publication_load_drill.py)
+inserts one row per transaction into one staged table at a declared rate and
+samples `oldest_age` from the status view each second. The roadmap's R2 gate
+asks that this age stays within `publish_max_delay` plus one worker sleep
+(`publish_max_lag`). The samples run in step with the inserts, so the drill
+also computes every segment's exact lag: its snapshot's commit time in the
+remote table minus its `staged_at`. It fails if either passes the bound, if a
+publish failed, or if the table does not return exactly the inserted rows.
+
+Both receipts are local-runtime evidence against the emulator fixture stack
+([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
+of `34a4369d5be`, at 5 rows a second for 600 seconds (3,000 rows), on a
+workstation that other work shared: its one-minute load is in each receipt.
+The catalog and the object store ran as containers on the same machine.
+
+| Settings | Bound | Sampled age, p99 / max | Segment lag, p99 / max | Snapshots | Verdict |
+|---|---|---|---|---|---|
+| Defaults: delay 60 s, sleep 30 s ([receipt](fixtures/publication-load-drill-defaults-receipt.json)) | 90 s | 60.1 s / 61.1 s | 60.1 s / 61.1 s | 20 | Pass |
+| Tightest: delay 5 s, sleep 5 s ([receipt](fixtures/publication-load-drill-tight-receipt.json)) | 10 s | 8.2 s / 10.8 s | 6.3 s / 10.0 s | 103 | **Fail** |
+
+What the two runs say:
+
+- **At the defaults the gate holds with room.** A segment waits to its
+  deadline and is published about a second later, under a machine load of 8
+  to 56.
+- **At the tightest settings the bound was passed once in the recorded run,
+  by the publish and not by the worker.** That receipt splits each snapshot's
+  lag: the worker claimed every batch within 6.4 s (the 5 s delay, the
+  one-second sleep floor and one insert period), and the time from the claim
+  to the commit reached 4.6 s. With a delay of 5 s and a sleep of 5 s, only
+  about 4 s are left for a publish.
+- Three more runs at the tightest settings on the same day are not kept as
+  receipts. One passed with a worst lag of 8.9 s at loads up to 30, and its
+  log shows the worker's cycles on time throughout. Two failed with worst
+  lags of 10.4 s and 12.8 s, each at a moment when other work on the machine
+  began. Their cause was not measured: the split was added after them.
+- The bound the gate names has no term for the time a publish takes. What the
+  worker itself keeps is the wait before a claim: the delay plus the sleep
+  floor, plus the rest of a cycle that is already running.
+- At 5 commits a second and a delay of 60 s, 300 segments wait at each
+  deadline and one publish takes at most 256, so each deadline produces two
+  snapshots. The drill does not compute the split for such a run.
+
+A run on a quiet machine, and one against a store that is not on the same
+disk, are not recorded.
 
 ## Acceptance cases
 

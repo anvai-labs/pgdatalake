@@ -39,6 +39,10 @@ PGDATABASE=${PGDATABASE:-postgres}
 PSQL=${PSQL:-psql}
 PDI_VENV=${PDI_VENV:-/tmp/pdi-venv}
 # By digest, not by tag: the tag moves, and a required CI job runs this.
+# Docker ignores the tag once a digest is given; it is kept for the reader.
+# This is the multi-platform index of Python 3.12.16 on Debian trixie, as
+# the tag pointed on 2026-12-23. For the next one, take the "Digest:" line
+# that `docker pull python:3.12-slim` prints.
 PDI_IMAGE=${PDI_IMAGE:-python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14}
 # Makefile pins the compose project (-p pgdatalake), so the network name is
 # deterministic; the label query handles custom COMPOSE_PROJECT_NAME setups.
@@ -57,7 +61,7 @@ PDI_SITE=$(ls -d "$PDI_VENV"/lib/python3.*/site-packages 2>/dev/null | head -1)
 PDI_PY_MINOR=$(basename "$(dirname "$PDI_SITE")")
 PDI() {
     docker run --rm -i --network "$PDI_NET" \
-        -v "$PDI_VENV":/venv \
+        -v "$PDI_VENV":/venv:ro \
         -e PYTHONPATH="/venv/lib/$PDI_PY_MINOR/site-packages" \
         "$PDI_IMAGE" python3 -
 }

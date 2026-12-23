@@ -1,0 +1,70 @@
+{
+  "drill": "publication load drill (module 04c, R2 gate)",
+  "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
+  "commit": "34a4369d5be1ce1664856e8de66795c5d9c24e14",
+  "build": "cassert",
+  "extension_version": "0.6",
+  "started_utc": "2026-12-23T19:02:52Z",
+  "settings": {
+    "publish_max_delay_s": 5,
+    "publish_max_lag_s": 5,
+    "publish_target_bytes": "128MB"
+  },
+  "load": {
+    "declared_rate_per_s": 5.0,
+    "declared_duration_s": 600,
+    "rows_inserted": 3000,
+    "achieved_rate_per_s": 5.0,
+    "insert_seconds": 599.8,
+    "drain_seconds": 1.0
+  },
+  "oldest_unpublished_age": {
+    "count": 601,
+    "p50_s": 3.02,
+    "p95_s": 6.0,
+    "p99_s": 8.2,
+    "max_s": 10.8
+  },
+  "age_method": "one-second samples of lakehouse.publication_status.oldest_age during the inserts and the drain; nearest-rank percentiles. The samples run in step with the inserts, so they can miss the peak just before a publish by up to a second",
+  "worst_sample_at_utc": "2026-12-23T19:12:34Z",
+  "segment_publication_lag": {
+    "count": 3000,
+    "p50_s": 3.02,
+    "p95_s": 5.81,
+    "p99_s": 6.33,
+    "max_s": 10.02
+  },
+  "worst_lag_staged_at_utc": "2026-12-23T19:07:40Z",
+  "lag_method": "for every published segment, its snapshot's timestamp-ms in the remote table minus its staged_at in the ledger; both are read from this host's clock",
+  "wait_before_claim": {
+    "count": 103,
+    "p50_s": 5.8,
+    "p95_s": 5.81,
+    "p99_s": 6.27,
+    "max_s": 6.41
+  },
+  "claim_to_commit": {
+    "count": 103,
+    "p50_s": 0.2,
+    "p95_s": 1.33,
+    "p99_s": 2.26,
+    "max_s": 4.62
+  },
+  "split_method": "per snapshot: its newest segment's staged_at stands for the worker's claim (to within one insert period); the wait is that minus its oldest segment's staged_at, and the publish is the snapshot's timestamp-ms minus it",
+  "bound_s": 10,
+  "host_load_1min": {
+    "min": 8.87,
+    "max": 31.91
+  },
+  "sample_errors": 0,
+  "worst_consecutive_publish_failures": 0,
+  "unpublished_segments_at_end": 0,
+  "rows_in_published_segments": 3000,
+  "rows_read_back": 3000,
+  "remote_snapshots": 103,
+  "verdict": "FAIL",
+  "reasons": [
+    "a segment was published 10.0s after it was staged, over the bound of 10s",
+    "the oldest unpublished segment reached 10.8s, over the bound of 10s"
+  ]
+}
