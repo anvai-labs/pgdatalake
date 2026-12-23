@@ -2261,9 +2261,11 @@ scope and the per-handle block cache lifetime.
 ## Superseded · 2026-12-22
 
 R3's “The catalog pointer is re-read every statement”, §4's “A commit by
-another engine in between is seen by the next statement”, and the REST
-configuration lifetime's “Neither setting skips a new statement's table
-lookup” held for every statement until 2026-12-22. They still hold with
+another engine in between is seen by the next statement”, the published
+reads row of [17](17-anvai-lake-product.md), “An unpinned prepared query
+follows the changed ref”, and the REST configuration lifetime's “Neither
+setting skips a new statement's table lookup” held for every statement
+until 2026-12-22. They still hold with
 `lakehouse.table_max_age = 0`, and the last still holds of the two settings
 it names. Since then a backend uses a table's answer it kept within the
 age, when no commit of this instance has been sent since; another engine's
