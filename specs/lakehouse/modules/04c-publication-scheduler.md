@@ -66,7 +66,8 @@ transaction, never late. The promise is therefore one-sided.
 > that becomes due by size, is taken by the next cycle, which starts at most
 > `min(publish_max_lag, publish_max_delay)` after the one before started,
 > or one second after that one ends if it took longer. That is within
-> `publish_max_delay` of the segment's commit. It can be past the segment's
+> `publish_max_delay` of the segment's commit unless the cycle then running
+> lasts longer. It can be past the segment's
 > age deadline by as long as its transaction was open before the last scan,
 > because the age counts from the transaction's start.
 
@@ -89,9 +90,9 @@ deciding where the writer rolls a file.
 
 Starting a cycle at the earliest deadline, and never more than
 `publish_max_delay` after the one before, gives the age rule its bound
-without shared memory. A wake at commit would shorten the wait of a table
-that becomes due between cycles: by size, or at the commit of a long
-transaction. It is a later slice, taken if the load drill shows the wait
+without shared memory. A wake at commit would shorten the wait of a
+segment no cycle has seen that is due by age at its commit or soon after,
+and of a table that becomes due by size. It is a later slice, taken if the load drill shows the wait
 matters.
 
 ## Failure and backoff

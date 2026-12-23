@@ -138,7 +138,13 @@ reset_conf() {
 }
 HOLDER=
 cleanup() {
-    [ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null || true
+    # End the holder's session in the server too: killing its client leaves
+    # the backend asleep with the lock, and a rerun would wait behind it.
+    if [ -n "$HOLDER" ]; then
+        psql_val "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted
+            AND objid = 'pub_dl_trickle'::regclass::oid" >/dev/null 2>&1 || true
+        kill "$HOLDER" 2>/dev/null || true
+    fi
     reset_conf
 }
 trap cleanup EXIT
@@ -384,8 +390,10 @@ worker_waits_on_lock
 [ "$(within "$YOUNG" 13)" = "t" ] \
     || { echo "FAIL: the worker reached the lock too late for this case ($(elapsed "$YOUNG")s after the young row)"; exit 1; }
 age_reaches pub_dl_late 19
-[ "$(unpublished pub_dl_late)" = "1" ] \
-    || { echo "FAIL: the young table was published before its deadline"; exit 1; }
+[ "$(psql_val "SELECT count(*) FROM pg_stat_activity
+        WHERE backend_type = 'lakehouse publisher' AND wait_event_type = 'Lock'")" = "1" ] \
+    && [ "$(unpublished pub_dl_late)" = "1" ] \
+    || { echo "FAIL: the slow cycle ended, or the young table was published, before the hold ended"; exit 1; }
 release_lock pub_dl_trickle
 deadline=$(( $(date +%s) + 25 ))
 while [ "$(unpublished pub_dl_late)" != "0" ]; do
@@ -394,7 +402,7 @@ while [ "$(unpublished pub_dl_late)" != "0" ]; do
 done
 # its deadline is 20 s; a worker that slept on without the cycle's time needs
 # about 29 s
-[ "$(within "$YOUNG" 24)" = "t" ] \
+[ "$(within "$YOUNG" 26)" = "t" ] \
     || { echo "FAIL: a table the slow cycle left was published $(elapsed "$YOUNG")s after staging at a 20s delay"; exit 1; }
 echo "slow cycle: a table it left was published $(elapsed "$YOUNG")s after staging at a 20s delay OK"
 

@@ -432,8 +432,9 @@ sleep_cycle:
 			 * All three bounds count from cycle_at. Publishing the due tables
 			 * took time since: sleep only what is left. A segment this scan
 			 * did not see committed after cycle_at, so the next cycle starts
-			 * within the delay of its commit. That can be past its age
-			 * deadline by as long as its transaction was open before this
+			 * within the delay of its commit, unless this cycle itself lasts
+			 * longer: then it starts one floor after it. That can be past its
+			 * age deadline by as long as its transaction was open before this
 			 * scan: the age counts from the transaction's start.
 			 */
 			sleep_ms -= Max(spent_ms, 0);
