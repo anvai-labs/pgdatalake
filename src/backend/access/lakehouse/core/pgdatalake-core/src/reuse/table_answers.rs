@@ -72,8 +72,34 @@ struct Kept {
     table: [u8; 32],
     pointer: String,
     s3: S3Options,
+    /// When the request that returned it was about to be sent.
     born: Instant,
     epoch: u64,
+    /// When the configuration its storage options were merged from may no
+    /// longer be used.
+    config_until: Option<Instant>,
+}
+
+/// What a lookup notes before it sends the request whose answer may be
+/// kept: the instance's epoch, the time, and until when the catalog's
+/// configuration it asks under may be used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Asked {
+    epoch: u64,
+    at: Instant,
+    config_until: Option<Instant>,
+}
+
+/// Note what [`remember`] needs, before the request is sent, for the catalog
+/// `catalog` (the lookup's statement key).
+pub(crate) fn asking(catalog: Option<&[u8; 32]>) -> Asked {
+    Asked {
+        epoch: epoch(),
+        at: Instant::now(),
+        config_until: catalog
+            .and_then(crate::reuse::config_cache::kept_at)
+            .map(|at| at + crate::reuse::config_cache::max_age()),
+    }
 }
 
 thread_local! {
@@ -190,15 +216,31 @@ pub(crate) fn unsettled() {
 
 /// A fresh answer for `table` (see [`Kept::table`]) names `pointer`: an
 /// answer kept for the same table under another pointer shows the table has
-/// moved, so the instance's epoch moves and none kept before is used.
+/// moved. Every such answer is dropped; when one of them could still have
+/// been used, the instance's epoch moves, so no backend uses one kept before.
+/// One no lookup could use any more moves nothing.
 pub(crate) fn seen(table: &[u8; 32], pointer: &str) {
-    let moved_on = KEPT.with(|map| {
-        map.borrow()
-            .values()
-            .any(|kept| &kept.table == table && kept.pointer != pointer)
+    let now = epoch();
+    let age = usable_age();
+    let live_one = KEPT.with(|map| {
+        let mut live = false;
+        map.borrow_mut().retain(|_, kept| {
+            let old = &kept.table == table && kept.pointer != pointer;
+            live |= old && kept.usable(now, age);
+            !old
+        });
+        live
     });
-    if moved_on {
+    if live_one {
         moved();
+    }
+}
+
+impl Kept {
+    fn usable(&self, epoch: u64, age: Duration) -> bool {
+        self.epoch == epoch
+            && self.born.elapsed() < age
+            && self.config_until.is_none_or(|until| Instant::now() < until)
     }
 }
 
@@ -225,7 +267,7 @@ fn credential(map: &BTreeMap<String, String>) -> bool {
 }
 
 /// Keep `answer` for the table under `key`, asked under `config` and merged
-/// into `s3`, when it may be kept; `asked_at` is the [`epoch`] read before
+/// into `s3`, when it may be kept; `asked` is what [`asking`] noted before
 /// its request was sent.
 pub(crate) fn remember(
     key: [u8; 32],
@@ -233,7 +275,7 @@ pub(crate) fn remember(
     answer: &LoadTableResult,
     config: &CatalogConfig,
     s3: &S3Options,
-    asked_at: u64,
+    asked: Asked,
 ) {
     seen(&table, &answer.metadata_location);
     if !open()
@@ -247,8 +289,9 @@ pub(crate) fn remember(
         table,
         pointer: answer.metadata_location.clone(),
         s3: s3.clone(),
-        born: Instant::now(),
-        epoch: asked_at,
+        born: asked.at,
+        epoch: asked.epoch,
+        config_until: asked.config_until,
     };
     KEPT.with(|map| {
         let mut map = map.borrow_mut();
@@ -297,9 +340,7 @@ fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
     KEPT.with(|map| {
         let mut map = map.borrow_mut();
         match map.get(key) {
-            Some(kept) if kept.epoch == now && kept.born.elapsed() < age => {
-                Some((kept.pointer.clone(), kept.s3.clone()))
-            }
+            Some(kept) if kept.usable(now, age) => Some((kept.pointer.clone(), kept.s3.clone())),
             Some(_) => {
                 map.remove(key);
                 None
@@ -692,6 +733,101 @@ mod tests {
             backend.scan().1,
             catalog(0, 1),
             "older than the configuration's age"
+        );
+    }
+
+    /// A fresh answer past an answer no lookup could use any more drops it
+    /// and moves nothing: the backend's live answers stay in use.
+    #[test]
+    fn a_dead_answer_past_its_pointer_moves_nothing() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan_as("secret-b").0, 42);
+        KEPT.with(|map| {
+            for kept in map.borrow_mut().values_mut() {
+                kept.born -= DEFAULT_AGE;
+            }
+        });
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let before = epoch();
+        assert_eq!(backend.scan_as("secret-a"), (43, catalog(0, 1)));
+        assert_eq!(epoch(), before, "a dead answer moves nothing");
+        assert_eq!(backend.scan_as("secret-a"), (43, catalog(0, 0)));
+        assert_eq!(
+            KEPT.with(|map| map.borrow().len()),
+            1,
+            "the dead answer was dropped"
+        );
+    }
+
+    /// An answer is used no longer than the configuration it was merged
+    /// from: it carries that configuration's deadline.
+    #[test]
+    fn an_answer_ends_with_its_configuration() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        let until = KEPT.with(|map| {
+            map.borrow()
+                .values()
+                .next()
+                .and_then(|kept| kept.config_until)
+        });
+        assert!(until.is_some_and(|until| until > Instant::now()));
+        KEPT.with(|map| {
+            for kept in map.borrow_mut().values_mut() {
+                kept.config_until = Some(Instant::now());
+            }
+        });
+        assert_eq!(
+            backend.scan().1,
+            catalog(0, 1),
+            "past the configuration's deadline"
+        );
+    }
+
+    /// A selector naming a snapshot the kept pointer does not have (another
+    /// engine committed it since): the scan asks the catalog once and plans
+    /// it, instead of failing for up to the age.
+    #[test]
+    fn a_snapshot_the_kept_pointer_lacks_is_asked_for() {
+        use crate::catalog::metadata::SnapshotSelector;
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(origin.scan("", "secret-a", None).0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let newer = SnapshotSelector::Id { value: 43 };
+        let (snapshot, _, counters) = origin.scan("", "secret-a", Some(&newer));
+        assert_eq!((snapshot, counters), (43, catalog(0, 1)));
+    }
+
+    /// An answer's age counts from before its request was sent, not from its
+    /// arrival: a slow answer is not used past the age of what it says.
+    #[test]
+    fn an_answers_age_counts_from_its_request() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, Duration::from_secs(2));
+        let (held, holds) = std::sync::mpsc::channel();
+        origin.script(
+            DEFAULT_ROUTE,
+            Answer::HoldFor(Duration::from_secs(10), held),
+        );
+        let releaser = std::thread::spawn(move || {
+            let release = holds.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(1800));
+            release.send(()).unwrap();
+        });
+        let sent = Instant::now();
+        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+        releaser.join().unwrap();
+        // 2.05 s after the request, about 0.25 s after the answer arrived
+        std::thread::sleep(
+            (sent + Duration::from_millis(2050)).saturating_duration_since(Instant::now()),
+        );
+        assert_eq!(
+            backend.scan(),
+            (42, catalog(0, 1)),
+            "older than the age, counted from the request"
         );
     }
 

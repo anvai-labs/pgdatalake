@@ -114,7 +114,7 @@ pub(crate) struct BatchedLoad {
     /// The instance's catalog change count before the batch was sent
     /// (spec 23 §4, "Table answers across statements").
     #[cfg(feature = "host-integration")]
-    pub(crate) asked_at: u64,
+    pub(crate) asked: crate::reuse::table_answers::Asked,
 }
 
 /// What the first scan through a catalog learned from it.

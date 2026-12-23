@@ -69,6 +69,9 @@ struct Ready {
     config: crate::catalog::types::CatalogConfig,
     s3: crate::storage::S3Options,
     fresh_config: bool,
+    /// Noted before the wave is sent (spec 23 §4, "Table answers across
+    /// statements").
+    asked: crate::reuse::table_answers::Asked,
     namespace: Vec<String>,
     table: String,
 }
@@ -108,7 +111,6 @@ pub(crate) fn load_all(
         });
     }
     let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
-    let asked_at = crate::reuse::table_answers::epoch();
     // no client: each walk asks for itself
     let Ok(http) = crate::catalog::rest::RestCatalog::batch_client() else {
         return Ok(Report::default());
@@ -142,7 +144,7 @@ pub(crate) fn load_all(
                 config: item.config.clone(),
                 s3: item.s3.clone(),
                 fresh_config: item.fresh_config,
-                asked_at,
+                asked: item.asked,
             },
         );
     }
@@ -202,12 +204,14 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
             return Vec::new();
         };
         let s3 = client.merged_storage(&config);
+        let noted = client.asking();
         ready.push(Ready {
             client,
             key,
             config,
             s3,
             fresh_config: asked,
+            asked: noted,
             namespace: lookup.namespace.clone(),
             table: lookup.table.clone(),
         });

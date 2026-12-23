@@ -91,9 +91,19 @@ catalog_epoch_shmem_startup(void)
 static uint64
 catalog_epoch_read(void)
 {
-	if (catalog_epoch != NULL &&
-		(int64) pg_atomic_read_u64(&catalog_epoch->unsettled_until) <= (int64) GetCurrentTimestamp())
-		return pg_atomic_read_u64(&catalog_epoch->epoch);
+	if (catalog_epoch != NULL)
+	{
+		/*
+		 * The epoch first, then the hold: a writer sets the hold before it
+		 * moves the epoch, so whoever sees the moved epoch sees the hold.
+		 */
+		uint64		epoch = pg_atomic_read_u64(&catalog_epoch->epoch);
+
+		pg_read_barrier();
+		if ((int64) pg_atomic_read_u64(&catalog_epoch->unsettled_until) <=
+			(int64) GetCurrentTimestamp())
+			return epoch;
+	}
 
 	/*
 	 * No shared epoch, or a change of unknown outcome may still land: an
@@ -110,7 +120,6 @@ catalog_epoch_bump(bool unknown_outcome)
 		detached_epoch++;
 		return;
 	}
-	(void) pg_atomic_fetch_add_u64(&catalog_epoch->epoch, 1);
 	if (unknown_outcome)
 	{
 		/* the ceiling of lakehouse.table_max_age, from now */
@@ -124,6 +133,8 @@ catalog_epoch_bump(bool unknown_outcome)
 											   &seen, (uint64) until))
 			;
 	}
+	/* after the hold (a full barrier): see catalog_epoch_read */
+	(void) pg_atomic_fetch_add_u64(&catalog_epoch->epoch, 1);
 }
 
 /*
