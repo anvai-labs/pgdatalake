@@ -2338,6 +2338,7 @@ fn rg_bounds(
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
 ) -> Option<(RgVal, RgVal)> {
+    use parquet::basic::{ConvertedType, LogicalType};
     use parquet::file::statistics::Statistics;
     // An empty name marks an unavailable field in the pruning map.
     let idx = names.iter().position(|n| !n.is_empty() && *n == field)?;
@@ -2345,6 +2346,15 @@ fn rg_bounds(
         return None;
     }
     let st = rg.column(idx).statistics()?;
+    // The host may read the column as another type: a decimal, binary or uuid
+    // value as text, say. Bytes order text only in a text column, and a
+    // decimal's statistics are unscaled.
+    let column = rg.column(idx).column_descr();
+    let (logical, converted) = (column.logical_type_ref(), column.converted_type());
+    let is_text = matches!(logical, Some(LogicalType::String)) || converted == ConvertedType::UTF8;
+    if matches!(logical, Some(LogicalType::Decimal { .. })) || converted == ConvertedType::DECIMAL {
+        return None;
+    }
     // parquet 60: min/max are Option (absent stats = Unknown); pruning
     // only on EXACT bounds (writer-emitted, not stale/truncated)
     macro_rules! exact_bounds {
@@ -2373,16 +2383,16 @@ fn rg_bounds(
             let (a, b) = exact_bounds!(t);
             (RgVal::I(*a), RgVal::I(*b))
         }
-        Statistics::ByteArray(t) => {
-            let (a, b) = exact_bounds!(t);
-            (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
-        }
-        Statistics::FixedLenByteArray(t) => {
+        Statistics::ByteArray(t) if is_text => {
             let (a, b) = exact_bounds!(t);
             (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
         }
         // Finite float statistics cannot exclude NaN matches under host ordering.
-        Statistics::Float(_) | Statistics::Double(_) | Statistics::Int96(_) => {
+        Statistics::ByteArray(_)
+        | Statistics::FixedLenByteArray(_)
+        | Statistics::Float(_)
+        | Statistics::Double(_)
+        | Statistics::Int96(_) => {
             return None;
         }
     })
@@ -8146,6 +8156,76 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A host may declare another type than the file's: `text` over a decimal,
+    /// binary or uuid field reads the rendered value, whose order is not the
+    /// order of the stored bytes. Only text statistics speak for text, and
+    /// unscaled decimal statistics speak for nothing.
+    #[test]
+    fn statistics_speak_only_for_values_the_host_compares() {
+        use arrow::array::{
+            ArrayRef, BinaryArray, Decimal128Array, FixedSizeBinaryArray, Int64Array, StringArray,
+        };
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::FileReader;
+
+        let decimal = |precision| {
+            Arc::new(
+                Decimal128Array::from(vec![250, 1000])
+                    .with_precision_and_scale(precision, 2)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["b", "c"])) as ArrayRef,
+            ),
+            ("binary", Arc::new(BinaryArray::from(vec![&b"b"[..], b"c"]))),
+            (
+                "uuid",
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter([[1u8; 16], [2; 16]].into_iter()).unwrap(),
+                ),
+            ),
+            ("wide", decimal(30)),
+            ("long", decimal(15)),
+            ("short", decimal(9)),
+            ("number", Arc::new(Int64Array::from(vec![250, 1000]))),
+        ])
+        .unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let reader =
+            parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(file)).unwrap();
+        let group = reader.metadata().row_group(0);
+        let schema = batch.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let truth = |field: &str, op, value| rg_leaf_truth(field, op, &value, group, &names);
+
+        for field in ["binary", "uuid", "wide", "long", "short"] {
+            for op in ["eq", "lt", "le", "gt", "ge"] {
+                for value in [serde_json::json!("a"), serde_json::json!("z")] {
+                    assert_eq!(truth(field, op, value), RgTruth::Unknown, "{field} {op}");
+                }
+                for value in [serde_json::json!(5), serde_json::json!(5000)] {
+                    assert_eq!(truth(field, op, value), RgTruth::Unknown, "{field} {op}");
+                }
+            }
+        }
+        // The types they do speak for still exclude the group.
+        assert_eq!(
+            truth("text", "lt", serde_json::json!("b")),
+            RgTruth::NoMatch
+        );
+        assert_eq!(truth("text", "ge", serde_json::json!("c")), RgTruth::Match);
+        assert_eq!(
+            truth("number", "lt", serde_json::json!(5)),
+            RgTruth::NoMatch
+        );
     }
 
     #[test]
