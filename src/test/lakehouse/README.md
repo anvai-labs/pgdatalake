@@ -12,9 +12,23 @@ Entry points (from the repo root, via the root `Makefile` forward):
 
 The stack's network is `10.213.80.0/24`. If that range is in use, export
 `LAKEHOUSE_FIXTURE_SUBNET` with another one and keep it for every command on
-the stack. A stack started before the subnet was fixed (2026-12-23) has
-another network: take it down before the next `up`, because `up` with a
-changed subnet replaces the network under the running containers.
+the stack.
+
+A running stack must only be used from checkouts whose compose file agrees
+on that network block. A stack started from a checkout without the block
+(or with another subnet) has another network configuration, and the reverse
+holds too: a full `up` then replaces the network and restarts the containers
+without their service names, and `make lakehouse-up` stops services and
+fails. Before changing sides, take the whole stack down and check that its
+network is gone:
+
+```sh
+docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake --profile trino down
+docker network inspect pgdatalake_default    # must fail
+```
+
+This keeps the volumes. `make lakehouse-down` deletes them, and it leaves
+Trino and the network behind when the `trino` profile service is running.
 
 ## Endpoints after `lakehouse-up` (fixture-local fake creds — never use real ones)
 
