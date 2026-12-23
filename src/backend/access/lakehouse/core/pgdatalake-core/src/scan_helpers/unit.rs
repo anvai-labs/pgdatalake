@@ -1,6 +1,7 @@
 //! One file per call, with a private cursor. The pool owns scheduling,
 //! backpressure and joining. No thread is started by this module.
 
+use crate::ffi::ColumnViews;
 use crate::memory::front::{self, ExecutionPermit};
 use crate::published_reader::RowGroupStats;
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
@@ -12,13 +13,16 @@ use std::sync::{Arc, Mutex};
 
 /// Preserve physical row numbers. Only `live_idx` is eligible for delivery.
 /// These arrays own their buffers, including binary values. No `BatchSpan`
-/// or other view into the cursor crosses the thread boundary.
+/// or other view into the cursor crosses the thread boundary: those of `view`
+/// lead into `data`.
 pub(crate) struct FileBatch {
     pub(crate) file: u64,
     pub(crate) start_abs: u64,
     pub(crate) live_idx: Vec<u32>,
     pub(crate) index_credit: Option<super::output::IndexCredit>,
     pub(crate) data: RecordBatch,
+    /// Absent under a memory budget, whose copy of the arrays it would not fit.
+    pub(crate) view: Option<ColumnViews>,
 }
 
 #[derive(Debug)]

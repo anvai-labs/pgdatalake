@@ -330,6 +330,7 @@ fn binary_spans_survive_until_the_next_pull() {
     let mut err = Error::default();
     let id = err.begin(&ScanSession::from_read_plan(read), c"[\"prefix\"]", None);
     assert_ne!(id, 0);
+    let converted = crate::parquet::CONVERTED.get();
     let mut pos = 0usize;
     while let Ok((file, b)) = err.next(id) {
         assert_eq!((file, b.start_abs), (0, pos as u64));
@@ -349,6 +350,8 @@ fn binary_spans_survive_until_the_next_pull() {
         }
     }
     assert_eq!(pos, 2051);
+    // The helper's own conversion is the one the caller reads.
+    assert_eq!(crate::parquet::CONVERTED.get(), converted);
     assert!(matches!(err.next(id), Err(1)));
     assert_eq!(err.stop(id), 0);
 }

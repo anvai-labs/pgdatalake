@@ -2066,6 +2066,12 @@ pub struct BatchColumnView {
     pub nulls: Vec<u8>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many batches this thread converted for PostgreSQL.
+    pub(crate) static CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One materialized arrow batch: typed column views plus the live-row
 /// index list (deletion vectors and position/equality deletes applied —
 /// slice 20 + doc 14 V1). C iterates `live_idx` only; positions of dead
@@ -4392,6 +4398,8 @@ impl ParquetRows {
             TimestampSecondArray,
         };
         use arrow::datatypes::DataType as DT;
+        #[cfg(test)]
+        CONVERTED.set(CONVERTED.get() + 1);
         let mut cols = Vec::with_capacity(indices.len());
         let nrows = batch.num_rows();
         for (c, arr_idx) in indices.enumerate() {
@@ -4627,15 +4635,17 @@ impl ParquetRows {
         else {
             return Ok(None);
         };
-        // The temporary views include deleted rows. Fund them before
-        // conversion and release them after the check, before projection.
+        // The views keep a slot for every physical row. Under a budget they are
+        // temporary: fund them before conversion and release them after the
+        // check, before projection. Otherwise they travel with the batch.
         let credit = column_budget::worker(
             self.current.as_ref().expect("current batch"),
             &self.column_indices[..self.projection_len],
         )
         .map_err(|error| self.stop_after_error(error))?;
         let view = self.current_view(live.rows)?;
-        drop(view.cols);
+        let converted =
+            (!crate::memory::front::enabled()).then(|| crate::ffi::ColumnViews::new(view.cols));
         drop(credit);
         let data = self
             .current
@@ -4649,6 +4659,7 @@ impl ParquetRows {
             start_abs: view.start_abs,
             live_idx: view.live_idx,
             data,
+            view: converted,
         }))
     }
 

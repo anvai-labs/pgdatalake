@@ -10,6 +10,7 @@ fn batch(file: u64, start_abs: u64) -> FileBatch {
         RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
             .unwrap();
     FileBatch {
+        view: None,
         index_credit: None,
         file,
         start_abs,
@@ -47,6 +48,32 @@ fn drain(mut pool: ScanPool) -> Vec<(u64, u64)> {
     let seen = rx.recv_timeout(TIMEOUT).expect("stalled drain");
     consumer.join().unwrap();
     seen
+}
+
+#[test]
+fn a_converted_batch_is_charged_for_its_columns_once() {
+    let views = |b: &FileBatch| {
+        let cols = crate::parquet::ParquetRows::batch_columns(
+            &b.data,
+            0..1,
+            &["n".into()],
+            &(0..b.data.num_rows() as u32).collect::<Vec<_>>(),
+        );
+        Some(crate::ffi::ColumnViews::new(cols.unwrap()))
+    };
+    let mut b = batch(0, 0);
+    let bare = b.charge().unwrap();
+    b.view = views(&b);
+    // The view shares the 64-bit values. Its own are the null flags.
+    let column = size_of::<crate::parquet::BatchColumnView>();
+    assert_eq!(b.charge().unwrap(), bare + column + 1);
+    // 32-bit values are widened into a buffer of the view's own.
+    let narrow = Arc::new(arrow::array::Int32Array::from(vec![42; 1000])) as ArrayRef;
+    b.view = None;
+    b.data = RecordBatch::try_from_iter([("n", narrow)]).unwrap();
+    let bare = b.charge().unwrap();
+    b.view = views(&b);
+    assert!(b.charge().unwrap() >= bare + column + 1000 + 8000);
 }
 
 #[test]

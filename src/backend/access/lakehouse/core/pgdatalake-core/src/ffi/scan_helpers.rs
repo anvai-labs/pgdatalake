@@ -158,20 +158,24 @@ impl Scan {
         self.present(batch).map(Pull::Batch)
     }
 
-    fn present(&mut self, batch: OutputBatch) -> Result<(u64, PgDatalakeRowBatch), String> {
+    fn present(&mut self, mut batch: OutputBatch) -> Result<(u64, PgDatalakeRowBatch), String> {
+        let converted = batch.view.take();
         let output = self.output.insert(batch);
         let arrays = &output.data;
         if let Some(limit) = self.pool.caller_limit() {
             super::column_budget::admit(arrays, limit)?;
             self.columns = Vec::with_capacity(arrays.num_columns());
         }
-        self.view = ParquetRows::batch_columns(
-            arrays,
-            0..arrays.num_columns(),
-            self.pool.projection(),
-            &output.live_idx,
-        )
-        .map_err(|e| e.to_string())?;
+        self.view = match converted {
+            Some(view) => view.into_inner(),
+            None => ParquetRows::batch_columns(
+                arrays,
+                0..arrays.num_columns(),
+                self.pool.projection(),
+                &output.live_idx,
+            )
+            .map_err(|e| e.to_string())?,
+        };
         Ok((
             output.file,
             batch_parts_for_c(
@@ -704,6 +708,7 @@ fn caller_conversion_names_the_original_escaped_field_after_input_release() {
     let mut scan = registry(|scans| Ok(scans.remove(&id).unwrap())).unwrap();
     scan.pool.stop();
     let batch = |live: Vec<u32>| OutputBatch {
+        view: None,
         file: 0,
         start_abs: 0,
         live_idx: live.into(),

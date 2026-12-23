@@ -15,7 +15,9 @@
 use std::ffi::{c_char, CStr, CString};
 
 mod column_budget;
+mod column_views;
 mod managed_read;
+pub(crate) use column_views::ColumnViews;
 mod scan_helpers;
 pub use scan_helpers::*;
 mod rewrite;

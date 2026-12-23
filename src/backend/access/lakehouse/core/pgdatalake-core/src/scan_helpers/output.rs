@@ -1,5 +1,6 @@
 //! PostgreSQL funding and queue policy for private helper output.
 use super::{FileBatch, UnitError};
+use crate::ffi::ColumnViews;
 use crate::memory::front::{self, ExecutionPermit};
 use crate::retained_batch::{retain_indexed, RetainedBatchError};
 use crate::storage::StorageError;
@@ -12,6 +13,7 @@ pub(crate) struct OutputBatch {
     pub(crate) start_abs: u64,
     pub(crate) live_idx: ScalarBuffer<u32>,
     pub(crate) data: arrow::record_batch::RecordBatch,
+    pub(crate) view: Option<ColumnViews>,
 }
 
 pub(crate) struct IndexCredit {
@@ -51,8 +53,10 @@ impl FileBatch {
         }))
     }
 
-    pub(super) fn transfer(self, limit: usize) -> Result<(OutputBatch, usize), UnitError> {
+    pub(super) fn transfer(mut self, limit: usize) -> Result<(OutputBatch, usize), UnitError> {
         let (data, live_idx, bytes) = if front::enabled() {
+            // The copy below leaves the converted columns pointing elsewhere.
+            self.view = None;
             // Keep a share here until retain_indexed has either freed the
             // vector on error or attached the grant to its new owner.
             let index = self.index_credit.map(Arc::new);
@@ -77,6 +81,7 @@ impl FileBatch {
                 start_abs: self.start_abs,
                 live_idx,
                 data,
+                view: self.view,
             },
             bytes,
         ))

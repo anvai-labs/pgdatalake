@@ -56,6 +56,14 @@ impl FileBatch {
                 }
             }
         }
+        if let Some(view) = &self.view {
+            let shared = |ptr| {
+                seen.iter()
+                    .any(|(buffer, _)| buffer.as_ptr().cast_const() == ptr)
+            };
+            let extra = view.charge(shared).ok_or(UnitError::ByteOverflow)?;
+            bytes = bytes.checked_add(extra).ok_or(UnitError::ByteOverflow)?;
+        }
         Ok(bytes)
     }
 }

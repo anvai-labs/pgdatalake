@@ -1085,8 +1085,11 @@ caller retains the session and decides how to handle the diagnostic.
 
 A worker uses typed column views to validate the values of the rows that
 its row filter and the deletes leave. *(Superseded 2026-12-23: the row
-filter read these views too. It runs on the Arrow batch before them.)* A
-caller later builds its own views to return the batch. Use
+filter read these views too. It runs on the Arrow batch before them.)*
+Without a memory budget the views travel with the batch, and the caller
+returns those. In a funded pool the arrays are copied, so the worker drops
+its views and the caller later builds its own. *(Superseded 2026-12-23: the
+caller built its own views in every pool.)* Use
 [one Rust size calculation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_budget.rs)
 for both. Only the [PostgreSQL adapter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/column_budget.rs)
 adds C descriptors. Its reserved caller share remains separate.
