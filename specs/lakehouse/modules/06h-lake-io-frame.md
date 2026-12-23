@@ -775,10 +775,10 @@ With them 11 Reader modules form one loop, or 6 without
 `host-integration`. The published reader and the read binding form another.
 
 **Preparation, 2026-12-23.** The owner lifted the freeze for a trial of the
-split and for one preparing change. The trial compiled the Reader as its own
-crate: loops inside one crate do not stop it, only links to host modules do.
-The table above is the state before this change, which removes the two links
-to `ffi`:
+split and for one preparing change, for review and not as a restart of the
+track. The trial compiled the Reader as its own crate: loops inside one
+crate do not stop it, only links to host modules do. The change has three
+parts:
 
 * The host passes the marker store when it attaches a memory table, and the
   published address has its slot in `reuse`, as [Internal ports](#internal-ports)
@@ -789,8 +789,11 @@ to `ffi`:
 * The Avro manifest encoder is `manifest::encode`. The old paths in
   `snapshot_write` stay.
 
-The link from `parquet` to `scan_helpers` remains. Everything else stays
-frozen.
+It removes two of the links in the table above, both to `ffi`, each in one
+place and behind `host-integration`. After it 10 remain, in 33 places, and
+the 8 without the feature are unchanged. No Reader module names `ffi`
+outside its tests. The link from `parquet` to `scan_helpers` remains, and
+everything else stays frozen.
 
 **To respect when resuming.**
 

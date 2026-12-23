@@ -384,6 +384,32 @@ impl Host<'_> {
 impl<'a> Host<'a> {
     /// Attach to the table with the host's own liveness probe. `store`
     /// publishes every marker for as long as this owner holds the table.
+    /// The store is an argument, so no host attaches without one:
+    ///
+    /// ```
+    /// use pgdatalake_core::memory::admission::Limits;
+    /// use pgdatalake_core::memory::host::{Host, MarkerStore};
+    /// use std::num::NonZeroUsize;
+    ///
+    /// fn plain(word: &mut [u8; 8], value: u64) {
+    ///     *word = value.to_le_bytes();
+    /// }
+    ///
+    /// fn attaches(bytes: &mut [u8], limits: Limits, slots: NonZeroUsize) {
+    ///     let store: MarkerStore = plain;
+    ///     let _ = Host::attach(bytes, 7, limits, slots, store);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use pgdatalake_core::memory::admission::Limits;
+    /// use pgdatalake_core::memory::host::Host;
+    /// use std::num::NonZeroUsize;
+    ///
+    /// fn attaches(bytes: &mut [u8], limits: Limits, slots: NonZeroUsize) {
+    ///     let _ = Host::attach(bytes, 7, limits, slots);
+    /// }
+    /// ```
     ///
     /// # Errors
     /// The table is unreadable, already fenced, or held by a newer epoch.

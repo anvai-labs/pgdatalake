@@ -257,16 +257,17 @@ visibility modules that changes no behaviour, test evidence for finite work,
 and a closing documentation change that records where the plan restarts.
 Everything else of the plan in
 [06h](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
-is frozen, except for the
-[preparing change](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22)
-the owner named on 2026-12-23, and in particular the lease and credit ports among its
+is frozen, and in particular the lease and credit ports among its
 [internal ports](modules/06h-lake-io-frame.md#internal-ports) (`RangeLease`,
 `CreditOwner`), and steps 3 and 4 of its
 [order of work](modules/06h-lake-io-frame.md#order-of-work): a Reader that
 executes ScanUnits, hosts that use the admission port, and the move of the
 files to `anvai-io-reader`. This holds for
 [06e](modules/06e-lake-io-transition.md) too, whose step B Groups 3 to 5 of
-06h refine.
+06h refine. The owner allowed one exception on 2026-12-23: a
+[preparing change](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22)
+that cuts the Reader's links to the C interface, for review and not as a
+restart of the track.
 A frozen track restarts only when
 the owner names it; the R2 gate passing is the occasion to ask.
 

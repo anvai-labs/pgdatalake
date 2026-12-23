@@ -294,7 +294,35 @@ impl TableUpdate {
 
 /// Commits through a REST catalog. A trait and not methods of
 /// [`RestCatalog`], because the client also serves embedded readers, which
-/// must stay free of commits (06h). Bring it into scope to call it.
+/// must stay free of commits (06h). Callers bring it into scope:
+///
+/// ```no_run
+/// use pgdatalake_core::catalog::commit::{CommitCatalog as _, TableRequirement, TableUpdate};
+/// use pgdatalake_core::catalog::rest::RestCatalog;
+///
+/// fn sends(
+///     catalog: &RestCatalog,
+///     requirements: &[TableRequirement],
+///     updates: &[TableUpdate],
+/// ) {
+///     let _ = catalog.commit_table(&["analytics"], "events", requirements, updates);
+/// }
+/// ```
+///
+/// Without the trait there is no such method:
+///
+/// ```compile_fail
+/// use pgdatalake_core::catalog::commit::{TableRequirement, TableUpdate};
+/// use pgdatalake_core::catalog::rest::RestCatalog;
+///
+/// fn sends(
+///     catalog: &RestCatalog,
+///     requirements: &[TableRequirement],
+///     updates: &[TableUpdate],
+/// ) {
+///     let _ = catalog.commit_table(&["analytics"], "events", requirements, updates);
+/// }
+/// ```
 pub trait CommitCatalog {
     /// Package the writer's immutable append snapshot for a bound v2 table
     /// on main. Preparation performs no network calls or catalog mutations.
