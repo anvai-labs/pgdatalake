@@ -1,0 +1,495 @@
+//! What one backend remembers of each table's load-table answer
+//! (specs/lakehouse/23-reader-reuse.md §4, "Table answers across
+//! statements"): the metadata pointer the catalog named for one table, under
+//! one catalog and token, one set of storage credentials, and the storage
+//! options its configuration merged, kept from one statement to the next for
+//! at most `lakehouse.table_max_age`.
+//!
+//! A kept answer replaces the walk's load-table request (and its
+//! configuration request): the walk then reads the metadata at the kept
+//! pointer as it reads it at a fresh one. What a kept answer can miss is a
+//! commit some other engine made since; three rules bound that.
+//!
+//! - **Age.** An answer is used for the setting's age at most, measured from
+//!   the request that returned it; a hit never renews it. Zero keeps nothing.
+//! - **This instance's writes.** Every commit or table creation this
+//!   PostgreSQL instance sends to a catalog moves an instance-wide epoch (the
+//!   host keeps it in shared memory); an answer kept under an older epoch is
+//!   not used. A backend, its publisher and every other backend of the
+//!   instance therefore read their own writes at once.
+//! - **What is never kept.** An answer whose table configuration, or whose
+//!   catalog configuration, carries storage credentials (the catalog ends
+//!   their life, and the client cannot see when); an answer for a client
+//!   that shares nothing (a token provider). A metadata pointer that cannot
+//!   be read any more drops the answer, and the walk asks again at once.
+//!
+//! The memory belongs to the thread that asks the catalog, which under
+//! PostgreSQL is the backend's: a parallel worker starts with none, and
+//! imports its leader's plan in any case.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use crate::catalog::types::{CatalogConfig, LoadTableResult};
+use crate::storage::S3Options;
+
+/// The ceiling of `lakehouse.table_max_age`, the same ten minutes the
+/// catalog configuration may be kept: it bounds how long a commit by another
+/// engine, or a revoked catalog grant, can go unseen.
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(600);
+
+/// The default of `lakehouse.table_max_age`.
+pub(crate) const DEFAULT_AGE: Duration = Duration::from_secs(300);
+
+/// The most tables one thread keeps an answer for. Past it, all are dropped
+/// together before the new one is kept.
+const CAPACITY: usize = 256;
+
+/// Keys whose presence in a table's or a catalog's configuration means the
+/// catalog sends storage credentials with it.
+const CREDENTIAL_KEYS: [&str; 3] = [
+    "s3.access-key-id",
+    "s3.secret-access-key",
+    "s3.session-token",
+];
+
+struct Kept {
+    pointer: String,
+    s3: S3Options,
+    born: Instant,
+    epoch: u64,
+}
+
+thread_local! {
+    /// Zero until the host's assign hook runs with the setting's value, as a
+    /// host does before the first statement: the crate's own tests start
+    /// from it, and a reader without a host keeps nothing.
+    static AGE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static KEPT: RefCell<BTreeMap<[u8; 32], Kept>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// The instance-wide write epoch: read and moved through the host's shared
+/// memory once the host registers it, else a process-local counter (tests,
+/// and a reader without a host, where this process is the only writer).
+struct EpochHooks {
+    read: extern "C" fn() -> u64,
+    bump: extern "C" fn(),
+}
+
+static HOOKS: OnceLock<EpochHooks> = OnceLock::new();
+#[cfg(not(test))]
+static LOCAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+// The crate's tests run in parallel threads of one process, and some of them
+// commit: each test thread has its own epoch.
+// A test may hand its thread's epoch to another thread, as another backend.
+#[cfg(test)]
+thread_local! {
+    static TEST_EPOCH: std::sync::Arc<AtomicU64> = std::sync::Arc::new(AtomicU64::new(0));
+}
+
+fn local_epoch<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
+    #[cfg(not(test))]
+    return f(&LOCAL_EPOCH);
+    #[cfg(test)]
+    return TEST_EPOCH.with(|epoch| f(epoch));
+}
+
+#[cfg(test)]
+fn shared_epoch() -> std::sync::Arc<AtomicU64> {
+    TEST_EPOCH.with(std::sync::Arc::clone)
+}
+
+/// Register the host's epoch: `read` returns it, `bump` moves it. Called
+/// once, when the library loads; a second registration is ignored.
+pub(crate) fn set_epoch_hooks(read: extern "C" fn() -> u64, bump: extern "C" fn()) {
+    let _ = HOOKS.set(EpochHooks { read, bump });
+}
+
+/// The instance's count of catalog changes. Read it before the request whose
+/// answer may be kept and pass it to [`remember`]: a commit sent while the
+/// request was out then ends the answer.
+pub(crate) fn epoch() -> u64 {
+    match HOOKS.get() {
+        Some(hooks) => (hooks.read)(),
+        None => local_epoch(|epoch| epoch.load(Ordering::Acquire)),
+    }
+}
+
+/// This process sent a catalog a change (a commit, whatever its outcome, or
+/// a table creation): no backend of the instance uses an answer kept before.
+pub(crate) fn moved() {
+    match HOOKS.get() {
+        Some(hooks) => (hooks.bump)(),
+        None => {
+            local_epoch(|epoch| epoch.fetch_add(1, Ordering::AcqRel));
+        }
+    }
+}
+
+/// How long an answer is kept (the host's setting, at most [`MAX_AGE`]).
+/// Any change drops what was kept: an answer kept under a longer age may be
+/// older than the new one allows, and turning it on again must not revive
+/// what was kept before.
+pub(crate) fn set_max_age(age: Duration) {
+    let age = age.min(MAX_AGE);
+    if AGE.with(|cell| cell.replace(age)) != age {
+        KEPT.with(|kept| kept.borrow_mut().clear());
+    }
+}
+
+fn credential(map: &BTreeMap<String, String>) -> bool {
+    map.keys()
+        .any(|key| CREDENTIAL_KEYS.contains(&key.as_str()))
+}
+
+/// Keep `answer` for the table under `key`, asked under `config` and merged
+/// into `s3`, when it may be kept; `asked_at` is the [`epoch`] read before
+/// its request was sent.
+pub(crate) fn remember(
+    key: [u8; 32],
+    answer: &LoadTableResult,
+    config: &CatalogConfig,
+    s3: &S3Options,
+    asked_at: u64,
+) {
+    if AGE.with(Cell::get).is_zero()
+        || credential(&answer.config)
+        || credential(&config.defaults)
+        || credential(&config.overrides)
+    {
+        return;
+    }
+    let kept = Kept {
+        pointer: answer.metadata_location.clone(),
+        s3: s3.clone(),
+        born: Instant::now(),
+        epoch: asked_at,
+    };
+    KEPT.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() >= CAPACITY && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, kept);
+    });
+}
+
+thread_local! {
+    /// Kept answers this backend used, and the count at the last reset
+    /// (`lakehouse.request_stats()`, `table_answers_used`).
+    static USED: Cell<u64> = const { Cell::new(0) };
+    static USED_AT_RESET: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Kept answers used since the last [`reset_used`]: each one a load-table
+/// request this backend did not send.
+pub(crate) fn used() -> u64 {
+    USED.with(Cell::get) - USED_AT_RESET.with(Cell::get)
+}
+
+pub(crate) fn reset_used() {
+    USED_AT_RESET.with(|at| at.set(USED.with(Cell::get)));
+}
+
+/// The kept answer for the table under `key`, when it is young enough and no
+/// write of this instance has moved the epoch since: the metadata pointer and
+/// the storage options. An answer that no longer qualifies is dropped.
+/// Each answer returned is counted as used: a load-table request not sent.
+pub(crate) fn answer(key: &[u8; 32]) -> Option<(String, S3Options)> {
+    let found = usable(key);
+    if found.is_some() {
+        USED.with(|used| used.set(used.get() + 1));
+    }
+    found
+}
+
+fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
+    let age = AGE.with(Cell::get);
+    if age.is_zero() {
+        return None;
+    }
+    let now = epoch();
+    KEPT.with(|map| {
+        let mut map = map.borrow_mut();
+        match map.get(key) {
+            Some(kept) if kept.epoch == now && kept.born.elapsed() < age => {
+                Some((kept.pointer.clone(), kept.s3.clone()))
+            }
+            Some(_) => {
+                map.remove(key);
+                None
+            }
+            None => None,
+        }
+    })
+}
+
+/// Whether a usable answer is kept for `key` (see [`answer`]).
+pub(crate) fn holds(key: &[u8; 32]) -> bool {
+    usable(key).is_some()
+}
+
+/// Drop the answer kept for `key`: its pointer could not be read, or the
+/// catalog refused or did not know the table.
+pub(crate) fn forget(key: &[u8; 32]) {
+    KEPT.with(|map| {
+        map.borrow_mut().remove(key);
+    });
+}
+
+/// The load-table answer a kept one stands for: the pointer alone. The
+/// catalog's copy of the metadata is not kept; the walk reads the metadata
+/// at the pointer as it always does.
+pub(crate) fn as_load(pointer: String) -> LoadTableResult {
+    LoadTableResult {
+        metadata_location: pointer,
+        config: BTreeMap::new(),
+        metadata: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear() {
+    KEPT.with(|map| map.borrow_mut().clear());
+}
+
+// The setting's limits as the host sees them are these.
+const _: () = assert!(
+    MAX_AGE.as_secs() == crate::ffi::PG_DATALAKE_TABLE_MAX_AGE_MAX as u64
+        && DEFAULT_AGE.as_secs() == crate::ffi::PG_DATALAKE_TABLE_MAX_AGE_DEFAULT as u64
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reuse::meter::RequestCounters;
+    use crate::reuse::scope::{self, ReuseScope};
+    use crate::reuse::test_origin::{
+        object_path, table_objects, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE,
+        METADATA, METADATA_V2,
+    };
+
+    fn catalog(config: u64, load_table: u64) -> RequestCounters {
+        RequestCounters {
+            config,
+            load_table,
+            ..RequestCounters::default()
+        }
+    }
+
+    /// A backend at `age`, statements `n`: the snapshot each scan planned
+    /// and the catalog requests it made.
+    struct Backend<'a> {
+        origin: &'a Origin,
+        statement: u64,
+    }
+
+    impl<'a> Backend<'a> {
+        fn new(origin: &'a Origin, age: Duration) -> Self {
+            scope::set_mode(ReuseScope::Statement);
+            crate::reuse::config_cache::set_enabled(false);
+            clear();
+            set_max_age(age);
+            Self {
+                origin,
+                statement: 0,
+            }
+        }
+
+        fn scan_as(&mut self, secret: &str) -> (i64, RequestCounters) {
+            // the statement's scope ends even when the scan fails the test
+            struct Statement(u64);
+            impl Drop for Statement {
+                fn drop(&mut self) {
+                    scope::leave(self.0);
+                }
+            }
+            self.statement += 1;
+            scope::enter(self.statement);
+            let _statement = Statement(self.statement);
+            let (snapshot, _, counters) = self.origin.scan("", secret, None);
+            (snapshot, counters)
+        }
+
+        fn scan(&mut self) -> (i64, RequestCounters) {
+            self.scan_as("secret-a")
+        }
+    }
+
+    impl Drop for Backend<'_> {
+        fn drop(&mut self) {
+            set_max_age(Duration::ZERO);
+            clear();
+        }
+    }
+
+    /// Within the age a statement asks the catalog for nothing: no
+    /// load-table request and no configuration request.
+    #[test]
+    fn a_kept_answer_replaces_the_catalog_requests() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        reset_used();
+        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+        assert_eq!(used(), 0);
+        assert_eq!(backend.scan(), (42, catalog(0, 0)));
+        assert_eq!(backend.scan(), (42, catalog(0, 0)));
+        assert_eq!(used(), 2, "each kept answer used is counted");
+        reset_used();
+        assert_eq!(used(), 0);
+    }
+
+    /// At an age of zero every statement asks, as before.
+    #[test]
+    fn age_zero_keeps_nothing() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, Duration::ZERO);
+        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+    }
+
+    /// Past the age the next statement asks again, and sees what another
+    /// engine committed meanwhile; within it, it does not.
+    #[test]
+    fn an_old_answer_is_not_used() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, Duration::from_secs(30));
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        assert_eq!(
+            backend.scan(),
+            (42, catalog(0, 0)),
+            "within the age: the kept answer"
+        );
+        KEPT.with(|map| {
+            for kept in map.borrow_mut().values_mut() {
+                kept.born -= Duration::from_secs(31);
+            }
+        });
+        assert_eq!(
+            backend.scan(),
+            (43, catalog(1, 1)),
+            "past the age: asked again"
+        );
+    }
+
+    /// A commit this instance sends moves the epoch: no kept answer is used,
+    /// and the backend reads its own write at once.
+    #[test]
+    fn this_instances_write_ends_every_kept_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        moved();
+        assert_eq!(backend.scan(), (43, catalog(1, 1)));
+        assert_eq!(backend.scan(), (43, catalog(0, 0)));
+    }
+
+    /// A commit sent while the table's request is out (another backend's,
+    /// between the request and its answer) ends that answer: it is kept
+    /// under the count read before the request was sent.
+    #[test]
+    fn a_commit_during_the_request_ends_its_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        let (held, holds) = std::sync::mpsc::channel();
+        origin.script(
+            DEFAULT_ROUTE,
+            Answer::HoldFor(Duration::from_secs(10), held),
+        );
+        let epoch = shared_epoch();
+        let committer = std::thread::spawn(move || {
+            let release = holds.recv().unwrap();
+            epoch.fetch_add(1, Ordering::AcqRel);
+            release.send(()).unwrap();
+        });
+        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+        committer.join().unwrap();
+        assert_eq!(
+            backend.scan(),
+            (42, catalog(1, 1)),
+            "kept under the count before the commit"
+        );
+        assert_eq!(backend.scan(), (42, catalog(0, 0)));
+    }
+
+    /// Another set of storage credentials is another key: it never finds the
+    /// answer kept for the first.
+    #[test]
+    fn other_credentials_find_nothing() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan_as("secret-a").1, catalog(1, 1));
+        assert_eq!(backend.scan_as("secret-b").1, catalog(1, 1));
+        assert_eq!(backend.scan_as("secret-a").1, catalog(0, 0));
+    }
+
+    /// A catalog that sends storage credentials with its configuration: its
+    /// answers are never kept.
+    #[test]
+    fn a_vending_catalog_is_never_kept() {
+        let origin = Origin::start(table_objects(), METADATA);
+        origin.vend(DEFAULT_WAREHOUSE);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        assert_eq!(backend.scan().1, catalog(1, 1));
+    }
+
+    /// A kept pointer whose metadata is gone (another engine committed and
+    /// expired the old version): the answer is dropped and the table loaded
+    /// again in the same statement, which reads the new version.
+    #[test]
+    fn a_pointer_that_cannot_be_read_is_asked_again() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        origin.remove(&object_path(METADATA));
+        // the kept answer cost nothing; asking again costs the walk's own
+        // configuration and load-table requests
+        assert_eq!(backend.scan(), (43, catalog(1, 1)));
+        assert_eq!(backend.scan(), (43, catalog(0, 0)));
+    }
+
+    /// A pointer the catalog has just given that cannot be read fails the
+    /// walk after one load-table request, as with no answers kept, for a
+    /// scan and for a planner's statistics walk; and it is not kept.
+    #[test]
+    fn a_fresh_pointer_that_cannot_be_read_is_not_asked_again() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        origin.remove(&object_path(METADATA));
+        for walk in ["scan", "statistics", "scan again"] {
+            let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+            crate::reuse::meter::begin_capture();
+            let failed = if walk == "statistics" {
+                client
+                    .stats_head(&["analytics"], "events", None, [9; 32])
+                    .is_err()
+            } else {
+                client
+                    .scan_table(&["analytics"], "events", None, None)
+                    .is_err()
+            };
+            let counters = crate::reuse::meter::end_capture();
+            assert!(failed, "{walk}");
+            assert_eq!(counters, catalog(1, 1), "{walk}");
+        }
+    }
+
+    /// Changing the age drops what was kept.
+    #[test]
+    fn a_new_age_drops_the_kept_answers() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        set_max_age(Duration::from_secs(120));
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        set_max_age(Duration::from_secs(120));
+        assert_eq!(backend.scan().1, catalog(0, 0));
+    }
+}

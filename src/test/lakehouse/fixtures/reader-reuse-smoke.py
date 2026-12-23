@@ -67,10 +67,13 @@ VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_li
 # A backend's memory of a catalog's configuration (spec 23 §4) is off for the
 # workloads and the probes: their shape is "each walk that shares no scope
 # asks the catalog for its configuration and its table". `probe_config_memory`
-# turns it on and pins what it saves.
+# turns it on and pins what it saves. Kept table answers (spec 23 §4,
+# lakehouse.table_max_age) are off for the same reason: each walk asks the
+# catalog for its table.
 SETTINGS = {
     "lakehouse.cache_enabled": "on",
     "lakehouse.cache_catalog_config": "off",
+    "lakehouse.table_max_age": "0",
     "lakehouse.read_coalescing": "off",
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",

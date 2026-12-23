@@ -111,6 +111,10 @@ pub(crate) struct BatchedLoad {
     pub(crate) config: CatalogConfig,
     pub(crate) s3: S3Options,
     pub(crate) fresh_config: bool,
+    /// The instance's catalog change count before the batch was sent
+    /// (spec 23 §4, "Table answers across statements").
+    #[cfg(feature = "host-integration")]
+    pub(crate) asked_at: u64,
 }
 
 /// What the first scan through a catalog learned from it.

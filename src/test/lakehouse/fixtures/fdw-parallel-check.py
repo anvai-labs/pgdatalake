@@ -270,11 +270,15 @@ def exercise(db, directory):
         one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         assert len(one_load) == 1, ("one leader loadTable for two scans of one table"
                                     " under the defaults", one_load)
-        n_before = len(calls)
-        assert sql(db, PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; " + two) == str(total)
-        two_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(two_loads) == 2, ("one leader loadTable per foreign scan with the scope off",
-                                     two_loads)
+        # With the scope off each scan asks for its table, unless the
+        # backend keeps table answers (spec 23 §4): then the second scan takes
+        # the answer the first one got.
+        scope_off = PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; "
+        for age, loads in (("0", 2), ("'5min'", 1)):
+            n_before = len(calls)
+            assert sql(db, scope_off + f"SET lakehouse.table_max_age = {age}; " + two) == str(total)
+            got = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
+            assert len(got) == loads, ("leader loadTable requests with the scope off", age, got)
         # Rescan: the Gather over the foreign scan is the INNER side of a
         # nested loop, restarted once per outer row; each pass reads the whole
         # table again.  (With statistics the planner makes the 3-row table the

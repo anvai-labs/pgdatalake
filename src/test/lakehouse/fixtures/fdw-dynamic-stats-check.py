@@ -678,8 +678,11 @@ def main():
                 # nothing. One backend throughout: the memo is the backend's, and
                 # so is its memory of the configuration (spec 23 §4): the first
                 # look asks for it, the later ones take what was learned.
+                # The ledgers below pin the memo with no table answers kept
+                # (lakehouse.table_max_age = 0); the last ones turn them on.
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     run(DYNAMIC)
+                    run("SET lakehouse.table_max_age = 0")
 
                     def ledger(plan_sql, expected, note):
                         before = (len(catalog_requests), len(object_requests))
@@ -725,6 +728,18 @@ def main():
                         ledger(one_table, (2, 0), f"after {end}: the memory starts empty")
                         ledger(one_table, (1, 0), f"after {end}: the memory is in use")
                     receipt["memo_requests"] = {"first": [2, 22], "hit": [1, 0]}
+
+                    # Table answers across statements (spec 23 §4): with the
+                    # age on, a plan of tables this backend read within it
+                    # makes no catalog request at all. Turning the age on
+                    # drops what was kept, so the first plan still asks.
+                    run("SET lakehouse.table_max_age = '5min'")
+                    ledger(two_tables, (2, 0), "the age on: the first plan asks")
+                    ledger(two_tables, (0, 0), "kept table answers: no catalog request")
+                    ledger(one_table, (0, 0), "kept table answers: one table")
+                    run("SET lakehouse.table_max_age = 0")
+                    ledger(two_tables, (2, 0), "the age at zero asks again")
+                    receipt["table_answer_requests"] = {"first": [2, 0], "kept": [0, 0]}
 
                     # Concurrent table lookups (spec 23 §4): the two-table
                     # plans above sent their load-table requests together, at

@@ -654,6 +654,10 @@ def check_lakehouse_scan_boundary(db):
             sess = PsqlSession(db)
             custom = PsqlSession(db)
             try:
+                # the sessions read the catalog's new answers at once: no
+                # table answers kept (spec 23 §4)
+                for session in (sess, custom):
+                    assert session.run("SET lakehouse.table_max_age = 0;") == []
                 assert custom.run(per_exec + f"PREPARE cc AS {race_query}; PREPARE cd AS {body_query};"
                                         " EXECUTE cc; EXECUTE cd;") == ["1", "1"], "promotion: cached plan under force_custom_plan, schema 0"
                 # Each join strategy can skip an input. Once the inner table
@@ -787,6 +791,9 @@ def check_lakehouse_scan_boundary(db):
                     slow_query = race_query.replace("FROM race)", "FROM race_slow)")
                     timed = PsqlSession(db)
                     try:
+                        # every statement asks the slow catalog: no table
+                        # answers kept (spec 23 §4)
+                        assert timed.run("SET lakehouse.table_max_age = 0;") == []
                         for pushdown in ("on", "off"):
                             timed.err.clear()
                             out = timed.run(f"SET statement_timeout = '100ms'; SET lakehouse.stats_source=dynamic;"

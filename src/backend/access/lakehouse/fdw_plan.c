@@ -290,6 +290,13 @@ static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 static bool lakehouse_cache_catalog_config;
 static int	lakehouse_catalog_config_ttl;
 int			lakehouse_catalog_concurrency = PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT;
+static int	lakehouse_table_max_age = PG_DATALAKE_TABLE_MAX_AGE_DEFAULT;
+
+static void
+assign_table_max_age(int seconds, void *extra)
+{
+	pg_datalake_table_answers_max_age_set(seconds);
+}
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = PG_DATALAKE_PARALLEL_RANGES_DEFAULT;
 int			lakehouse_range_prefetch_concurrency = PG_DATALAKE_RANGE_PREFETCH_DEFAULT;
@@ -596,6 +603,14 @@ lakehouse_fdw_plan_guc_init(void)
 							&lakehouse_catalog_config_ttl,
 							pg_datalake_core_catalog_config_max_ms(), 0, pg_datalake_core_catalog_config_max_ms(),
 							PGC_USERSET, GUC_UNIT_MS, NULL, assign_catalog_config_ttl, NULL);
+	DefineCustomIntVariable("lakehouse.table_max_age",
+							"Maximum time a backend uses a table's catalog answer across statements.",
+							"Within it a statement makes no load-table request for a table it read recently. Any commit or table creation "
+							"this instance sends to a catalog ends every kept answer at once; a commit by another engine can go unseen "
+							"for this long. Zero asks the catalog on every statement. Changes drop the backend's answers.",
+							&lakehouse_table_max_age,
+							PG_DATALAKE_TABLE_MAX_AGE_DEFAULT, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
+							PGC_USERSET, GUC_UNIT_S, NULL, assign_table_max_age, NULL);
 	DefineCustomIntVariable("lakehouse.catalog_concurrency",
 							"Maximum table lookups one statement has in flight at once.",
 							"When a query level over several lakehouse tables is planned, their catalog lookups are sent together, this many at a time; "

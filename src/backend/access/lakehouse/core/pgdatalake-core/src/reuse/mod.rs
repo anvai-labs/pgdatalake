@@ -17,6 +17,8 @@ pub(crate) mod scope;
 pub(crate) mod store;
 #[cfg(all(test, feature = "host-integration"))]
 mod store_tests;
+#[cfg(feature = "host-integration")]
+pub(crate) mod table_answers;
 #[cfg(all(test, feature = "host-integration"))]
 pub(crate) mod test_origin;
 #[cfg(all(test, feature = "host-integration"))]
