@@ -55,6 +55,9 @@ variables, so update the checked-in manifest to roll out new digests to
 every job. The manifest pairs Compose service names with registry references
 pinned by SHA-256 digest. It covers the five fixtures mirrored from Docker
 Hub. Azurite and Lakekeeper default to the Microsoft and Quay registries.
+One more Docker Hub image is outside the manifest: the Python image in which
+[staged-publish-check.sh](fixtures/staged-publish-check.sh) runs PyIceberg. It
+is pinned by digest in that script and still pulled from Docker Hub.
 
 From a host with the tested linux/amd64 images cached, preview the mirror
 then publish with credentials for an approved registry namespace. The
