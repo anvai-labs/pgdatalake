@@ -649,7 +649,7 @@ impl ScanPool {
         self.requested = 0;
         let mut state = self.shared.lock();
         state.continued = self.visible;
-        state.opening = files.len();
+        state.opening += files.len();
         state.open.extend(files);
         state.last = self.next_file == self.files && self.pending.is_empty();
         self.shared.changed.notify_all();
@@ -660,10 +660,15 @@ impl ScanPool {
     /// while a worker can still be inside an authorized open. The caller has
     /// no other work meanwhile, so it takes finished batches: a full queue
     /// must not stop the workers whose files are open already.
-    pub(crate) fn open(
+    ///
+    /// A worker may finish its file before a slower open ends. `more` is asked
+    /// for as many further permits as files wait, and answers at once with how
+    /// many it added to the grant. What it refuses is asked for by a later pull.
+    pub(crate) fn open_with(
         &mut self,
         grant: u32,
         mut interrupted: impl FnMut() -> bool,
+        mut more: impl FnMut(u32) -> u32,
     ) -> Result<(), UnitError> {
         if interrupted() {
             return Err(self.fail(UnitError::Cancelled));
@@ -679,6 +684,8 @@ impl ScanPool {
             }
             if state.opening == 0 {
                 state.work.open += since.elapsed();
+                // More workers may be idle by the next pull. Ask for all then.
+                self.requested = 0;
                 return Ok(());
             }
             while self.collected.len() < most
@@ -692,11 +699,36 @@ impl ScanPool {
                 self.collected.push_back((batch, bytes));
                 self.shared.changed.notify_all();
             }
+            let idle = self.visible && state.running + state.open.len() < self.handles.len();
+            if idle && self.next_file < self.files || !self.pending.is_empty() {
+                drop(state);
+                // Neither may run under the queue lock.
+                self.choose(&mut interrupted)?;
+                let want = self.requested;
+                let got = if want == 0 { 0 } else { more(want).min(want) };
+                if got != 0 {
+                    self.dispatch(got)?;
+                }
+                state = self.shared.lock();
+                if state.opening == 0 {
+                    continue;
+                }
+            }
             drop(self.shared.wait(state));
             if interrupted() {
                 return Err(self.fail(UnitError::Cancelled));
             }
         }
+    }
+
+    /// `open_with` for a caller without permits to spare.
+    #[cfg(test)]
+    pub(crate) fn open(
+        &mut self,
+        grant: u32,
+        interrupted: impl FnMut() -> bool,
+    ) -> Result<(), UnitError> {
+        self.open_with(grant, interrupted, |_| 0)
     }
 
     /// Scripted queue tests have no plan and supply no diagnostic names.

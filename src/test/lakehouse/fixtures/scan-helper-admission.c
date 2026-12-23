@@ -298,7 +298,8 @@ pg_datalake_scan_helpers_next_batch(uint64_t id, uint64_t *file, PgDatalakeRowBa
 }
 
 int32_t
-pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, char *err, uintptr_t len)
+pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, uint32_t (*more) (uint32_t),
+							  char *err, uintptr_t len)
 {
 	opened = count;
 	if (open_mode == 2)

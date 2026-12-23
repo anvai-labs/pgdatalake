@@ -446,12 +446,17 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_batch_cell_text(
 /// between one and the requested number of file-open permits throughout
 /// this call. Returns 0 after all opens finish or 2 on error.
 ///
+/// `more` may be null. It is called on this thread for up to so many further
+/// permits while helpers are idle, must neither wait nor raise an error, and
+/// returns how many the host now holds in addition.
+///
 /// # Safety
 /// Error storage is null or writable for `err_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
     id: u64,
     grant: u32,
+    more: Option<extern "C" fn(u32) -> u32>,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> i32 {
@@ -464,7 +469,11 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
             scan.run(|scan| {
                 let probe = scan.probe;
                 scan.pool
-                    .open(grant, || probe.is_some_and(|f| f()))
+                    .open_with(
+                        grant,
+                        || probe.is_some_and(|f| f()),
+                        |want| more.map_or(0, |f| f(want)),
+                    )
                     .map_err(describe)
             })
         })

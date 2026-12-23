@@ -55,7 +55,7 @@ impl Error {
     }
 
     fn open(&mut self, id: u64, grant: u32) -> i32 {
-        unsafe { pg_datalake_scan_helpers_open(id, grant, self.0.as_mut_ptr(), self.0.len()) }
+        unsafe { pg_datalake_scan_helpers_open(id, grant, None, self.0.as_mut_ptr(), self.0.len()) }
     }
 
     fn next(&mut self, id: u64) -> Result<(u64, PgDatalakeRowBatch), i32> {

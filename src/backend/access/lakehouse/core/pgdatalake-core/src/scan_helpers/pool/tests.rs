@@ -891,10 +891,10 @@ fn first_batch(pool: &mut ScanPool) {
     assert!(matches!(poll(pool), Pull::Batch(b) if b.file == 0));
 }
 
-/// `sent[f]` batches of each file on two workers. After the first, files open
-/// in pairs: the second of a pair reports its open only when the other has sent
-/// all its batches. The queue holds two of them, and its bytes `room`.
-fn opening_in_pairs(sent: &'static [u64], room: usize) -> ScanPool {
+/// `sent[f]` batches of each file on two workers. File `f` reports its open
+/// once the files before number `after(f)` are finished. The queue holds two
+/// batches, and `room` of them in bytes.
+fn opening_after(sent: &'static [u64], room: usize, after: fn(u64) -> u64) -> ScanPool {
     let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
     let token = plan.token().clone();
     let finished = AtomicU64::new(0);
@@ -907,7 +907,7 @@ fn opening_in_pairs(sent: &'static [u64], room: usize) -> ScanPool {
         },
         Some(plan),
         move |file, _, opened, emit| {
-            while file > 0 && file % 2 == 0 && finished.load(Ordering::SeqCst) < file {
+            while finished.load(Ordering::SeqCst) < after(file) {
                 token.check()?;
                 thread::sleep(Duration::from_millis(1));
             }
@@ -921,6 +921,63 @@ fn opening_in_pairs(sent: &'static [u64], room: usize) -> ScanPool {
         spawn,
     )
     .unwrap()
+}
+
+/// Files open in pairs: the second waits until the first has sent everything.
+fn opening_in_pairs(sent: &'static [u64], room: usize) -> ScanPool {
+    opening_after(sent, room, |file| if file % 2 == 0 { file } else { 0 })
+}
+
+#[test]
+fn an_idle_worker_opens_another_file_during_a_long_open() {
+    // File 2 opens only after file 3 is finished, on the other worker.
+    let mut pool = opening_after(&[1; 5], 32, |file| if file == 2 { 4 } else { 0 });
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    let (deadline, mut asked) = (Instant::now() + TIMEOUT, Vec::new());
+    pool.open_with(
+        2,
+        || Instant::now() > deadline,
+        |want| {
+            asked.push(want);
+            // The host has none to spare at first.
+            u32::from(asked.len() > 1)
+        },
+    )
+    .unwrap();
+    assert!(
+        asked.len() > 1 && asked.iter().all(|&n| n == 1),
+        "{asked:?}"
+    );
+    assert_eq!(sorted(drain(pool)), [(1, 0), (2, 0), (3, 0), (4, 0)]);
+}
+
+#[test]
+fn a_file_without_a_spare_permit_is_asked_for_after_the_open() {
+    let mut pool = opening_in_pairs(&[1, 1, 1, 1], 32);
+    first_batch(&mut pool);
+    assert!(matches!(poll(&mut pool), Pull::Open(2)));
+    let (shared, deadline) = (pool.shared.clone(), Instant::now() + TIMEOUT);
+    let mut refused = 0;
+    pool.open_with(
+        2,
+        || Instant::now() > deadline,
+        |_| {
+            refused += 1;
+            0
+        },
+    )
+    .unwrap();
+    assert_eq!(shared.lock().opening, 0);
+    let mut seen = Vec::new();
+    loop {
+        match poll(&mut pool) {
+            Pull::Open(ask) => grant(&mut pool, ask),
+            Pull::Batch(b) => seen.push((b.file, b.start_abs)),
+            Pull::End => break,
+        }
+    }
+    assert_eq!(sorted(seen), [(1, 0), (2, 0), (3, 0)]);
 }
 
 /// Open two files, of which the second never opens, until the other worker
@@ -982,7 +1039,7 @@ fn what_the_caller_collects_while_a_file_opens_is_bounded_in_batches() {
 
 #[test]
 fn several_opens_share_one_bound_for_what_is_collected() {
-    let mut pool = opening_in_pairs(&[1, 4, 1, 1000, 1], 3);
+    let mut pool = opening_in_pairs(&[1, 4, 0, 1000, 1], 3);
     first_batch(&mut pool);
     assert!(matches!(poll(&mut pool), Pull::Open(2)));
     grant(&mut pool, 2);
@@ -991,7 +1048,7 @@ fn several_opens_share_one_bound_for_what_is_collected() {
     assert!(kept >= 2, "the queue alone holds two of the four");
     // Both workers are idle, so the next open comes before any delivery.
     assert!(matches!(poll(&mut pool), Pull::Open(2)));
-    // Files 0 to 2 sent six. Three collected and two queued remain the most.
+    // Beyond the first, three collected and two queued remain the most.
     assert_eq!(handed_over_until_blocked(&mut pool), 1 + 3 + 2);
 }
 
