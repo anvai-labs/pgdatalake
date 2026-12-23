@@ -225,7 +225,7 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         ("constant names C, ordering", "def", "k < 'b' COLLATE \"C\"", True, None),
         ("column in C, constant on the left", "c", "'b' > k", True, None),
         ("column in C, constant on the left, the other way", "c", "'bz' < k", True, None),
-        ("column in C, constant on the left, or equal", "c", "'c' <= k", True, None),
+        ("column in C, constant on the left, or equal", "c", "'cherry' <= k", True, None),
         ("column in C, constant on the left, or equal, the other way", "c", "'apple' >= k", True, None),
         ("a name constant orders in C", "def", "k < 'b'::name", True, None),
         ("column in C, constant names another libc locale, ordering", "c", "k < 'b' COLLATE {other}", False, "other"),

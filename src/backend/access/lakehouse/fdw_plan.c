@@ -38,6 +38,7 @@
 #include "utils/typcache.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -1209,6 +1210,21 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 									 (long long) DatumGetInt64(con->constvalue));
 				break;
 			case DATEOID:
+
+				/*
+				 * A date column against a finite date, in days since 1970 and
+				 * marked as a date, so that the reader cannot take it for a
+				 * plain number. PostgreSQL orders dates as their day numbers.
+				 */
+				{
+					DateADT		date = DatumGetDateADT(con->constvalue);
+
+					if (var->vartype != DATEOID || DATE_NOT_FINITE(date))
+						return NULL;
+					value_buf = psprintf("{\"date\":%d}",
+										 date + (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE));
+					break;
+				}
 			case TIMESTAMPOID:
 			case TIMESTAMPTZOID:
 			case FLOAT4OID:

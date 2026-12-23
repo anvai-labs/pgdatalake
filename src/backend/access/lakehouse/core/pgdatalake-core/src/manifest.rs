@@ -701,7 +701,9 @@ fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_js
     use apache_avro::types::Value as V;
     match value {
         V::Union(_, inner) => partition_pruning_value(inner),
-        V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) => avro_to_json(value),
+        V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) | V::Date(_) => {
+            avro_to_json(value)
+        }
         _ => None,
     }
 }
@@ -1008,6 +1010,24 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a comparison can use of a partition tuple. The rest is left out,
+    /// so it never decides.
+    #[test]
+    fn partition_values_that_pruning_can_compare() {
+        use apache_avro::types::Value as V;
+        let optional = |value| V::Union(1, Box::new(value));
+        for (value, want) in [
+            (V::Date(-1), Some(serde_json::json!(-1))),
+            (optional(V::Date(10_957)), Some(serde_json::json!(10_957))),
+            (V::Int(7), Some(serde_json::json!(7))),
+            (V::Null, Some(serde_json::Value::Null)),
+            (V::TimeMillis(5), None),
+            (V::Double(1.5), None),
+        ] {
+            assert_eq!(partition_pruning_value(&value), want, "{value:?}");
+        }
+    }
 
     #[test]
     fn preserves_exact_manifest_deletion_vector_descriptors() {

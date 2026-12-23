@@ -5,8 +5,10 @@
 //! without a rule here and a column outside the projection keep the row, and
 //! the host checks its own condition again.
 use crate::scan::ScanPredicate;
+use anvai_io_contracts::predicate::date_literal;
 use arrow::array::{
-    Array, BooleanArray, Datum, Int32Array, Int64Array, LargeStringArray, Scalar, StringArray,
+    Array, BooleanArray, Date32Array, Datum, Int32Array, Int64Array, LargeStringArray, Scalar,
+    StringArray,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
@@ -26,6 +28,8 @@ enum Op {
 enum Literal {
     Integer(i64),
     Boolean(bool),
+    /// Days since 1970-01-01.
+    Date(i32),
     /// Compared by its UTF-8 bytes. The host sends one only under a collation
     /// that agrees with them.
     Text(String),
@@ -77,7 +81,7 @@ impl RowFilter {
             serde_json::Value::Number(n) => n.as_i64().map(Literal::Integer),
             serde_json::Value::Bool(b) => Some(Literal::Boolean(*b)),
             serde_json::Value::String(s) => Some(Literal::Text(s.clone())),
-            _ => None,
+            value => date_literal(value).map(Literal::Date),
         };
         let column = projection.iter().position(|name| name == field);
         if let (Some(column), Some(literal)) = (column, literal) {
@@ -118,6 +122,9 @@ impl Condition {
             }
             (DataType::Int64, Literal::Integer(n)) => {
                 self.compare(&column, &Int64Array::new_scalar(*n))
+            }
+            (DataType::Date32, Literal::Date(day)) => {
+                self.compare(&column, &Date32Array::new_scalar(*day))
             }
             (DataType::Boolean, Literal::Boolean(b)) => {
                 self.compare(&column, &BooleanArray::new_scalar(*b))
@@ -256,6 +263,20 @@ mod tests {
             &[1 << 53, (1 << 53) + 1, i64::MIN, i64::MAX],
             |n| json!(n),
         );
+        let days = [
+            Some(i32::MIN),
+            Some(-1),
+            None,
+            Some(0),
+            Some(10_957),
+            Some(i32::MAX),
+        ];
+        check(
+            &(Arc::new(Date32Array::from(days.to_vec())) as ArrayRef),
+            &days,
+            &[i32::MIN, -1, 0, 10_957, i32::MAX],
+            |day| json!({ "date": day }),
+        );
         let flags = [Some(true), None, Some(false), Some(true), Some(false), None];
         check(
             &(Arc::new(BooleanArray::from(flags.to_vec())) as ArrayRef),
@@ -304,6 +325,14 @@ mod tests {
     fn what_has_no_rule_excludes_nothing() {
         let dates = Arc::new(Date32Array::from(vec![1, 2])) as ArrayRef;
         assert_eq!(kept(dates, Op::Eq, json!(1)), None);
+        for literal in [
+            json!({"date": 1}),
+            json!({"date": 1, "x": 1}),
+            json!({"date": 1.5}),
+        ] {
+            let numbers = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+            assert_eq!(kept(numbers, Op::Eq, literal), None);
+        }
         let floats = Arc::new(Float64Array::from(vec![1.0, f64::NAN])) as ArrayRef;
         assert_eq!(kept(floats, Op::Gt, json!(1)), None);
         let numbers = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
