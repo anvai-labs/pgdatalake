@@ -134,6 +134,30 @@ services:
     ports:
       - "18081:8080"
 
+# An explicit subnet. Left to itself Docker takes the next free range of its
+# address pools, and once the 172.x ones are in use that is a 192.168.x range:
+# the host then loses its route to machines on a LAN in that range for as
+# long as the stack is up. Set LAKEHOUSE_FIXTURE_SUBNET if 10.213.80.0/24 is
+# in use, and keep the same value for every command on the stack.
+#
+# Compose compares the network's configuration with the one the stack was
+# started with, so a file with this block and a file without it must never
+# be used on the same running stack, in either order: a full `up` replaces
+# the network and restarts the containers without their service names, and
+# a partial `up` or a `run` stops services and then fails. Before the first
+# `up` from a checkout that differs in this block, take the whole stack
+# down, Trino included, and check that the network is gone:
+#   docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake \
+#       --profile trino down
+#   docker network inspect pgdatalake_default    # must fail
+# That keeps the volumes. Every checkout that uses a shared stack needs
+# this block.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${LAKEHOUSE_FIXTURE_SUBNET:-10.213.80.0/24}
+
 volumes:
   s3-data:
   lakekeeper-db-data:
