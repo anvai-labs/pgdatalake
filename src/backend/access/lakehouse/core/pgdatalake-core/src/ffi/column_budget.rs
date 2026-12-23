@@ -221,7 +221,6 @@ mod tests {
     #[test]
     fn a_batch_converts_the_ends_of_each_type() {
         use arrow::array::*;
-        let day = 86_400_i64;
         let numbers: [(ArrayRef, Vec<i64>); 7] = [
             (
                 Arc::new(Int32Array::from(vec![i32::MIN, -1, 65_536, i32::MAX])),
@@ -236,22 +235,33 @@ mod tests {
                 vec![i32::MIN.into(), -1, 65_536, i32::MAX.into()],
             ),
             (
-                Arc::new(TimestampSecondArray::from(vec![-day, -1, 1, 1 << 40])),
+                // Each scaled kind takes the values whose product still fits.
+                Arc::new(TimestampSecondArray::from(vec![
+                    i64::MIN / 1_000_000,
+                    -1,
+                    1,
+                    i64::MAX / 1_000_000,
+                ])),
                 vec![
-                    -day * 1_000_000,
+                    (i64::MIN / 1_000_000) * 1_000_000,
                     -1_000_000,
                     1_000_000,
-                    (1 << 40) * 1_000_000,
+                    (i64::MAX / 1_000_000) * 1_000_000,
                 ],
             ),
             (
                 Arc::new(TimestampMillisecondArray::from(vec![
+                    i64::MIN / 1_000,
                     -1_001,
-                    -1,
                     7,
-                    1 << 50,
+                    i64::MAX / 1_000,
                 ])),
-                vec![-1_001_000, -1_000, 7_000, (1 << 50) * 1_000],
+                vec![
+                    (i64::MIN / 1_000) * 1_000,
+                    -1_001_000,
+                    7_000,
+                    (i64::MAX / 1_000) * 1_000,
+                ],
             ),
             (
                 Arc::new(TimestampMicrosecondArray::from(vec![
@@ -265,12 +275,12 @@ mod tests {
             // Digits below a microsecond are cut off, toward zero.
             (
                 Arc::new(TimestampNanosecondArray::from(vec![
+                    i64::MIN,
                     -1_999,
-                    -1,
                     1_234_567_999,
                     i64::MAX,
                 ])),
-                vec![-1, 0, 1_234_567, i64::MAX / 1_000],
+                vec![i64::MIN / 1_000, -1, 1_234_567, i64::MAX / 1_000],
             ),
         ];
         // Alone, each row is less than a quarter of the batch only when the

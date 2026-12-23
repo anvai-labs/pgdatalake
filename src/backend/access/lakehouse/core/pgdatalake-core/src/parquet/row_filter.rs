@@ -263,7 +263,14 @@ mod tests {
             &[true, false],
             |b| json!(b),
         );
+        // A blank at the end and a difference in the last of many characters
+        // both decide.
+        let long_a = "ab".repeat(19) + "a";
+        let long_b = "ab".repeat(19) + "b";
         let words = [
+            Some("ab "),
+            Some(&long_a),
+            Some(&long_b),
             Some(""),
             Some("Z"),
             None,
@@ -274,7 +281,9 @@ mod tests {
             Some("\u{10ffff}"),
         ];
         let owned: Vec<_> = words.iter().map(|w| w.map(str::to_owned)).collect();
-        let literals = ["", "a", "é", "zz"].map(str::to_owned);
+        let literals = ["", "a", "é", "zz", "ab ", &long_b]
+            .map(std::borrow::ToOwned::to_owned)
+            .to_vec();
         check(
             &(Arc::new(StringArray::from(words.to_vec())) as ArrayRef),
             &owned,

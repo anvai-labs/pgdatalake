@@ -283,9 +283,9 @@ naming the column and the problem. Cell-level rules:
   out of range. The reader spares a row its conversion only when a delete
   covers it or when its own row filter evaluates a pushed comparison on the
   row and finds it false. It converts every other row it keeps, and such a
-  row can raise even if PostgreSQL's own conditions then reject it. *(Superseded
-  2026-12-23: the scan converted whole batches and applied its row filter to
-  the converted rows.)*
+  row can raise even if PostgreSQL's own conditions then reject it.
+  *(Superseded 2026-12-23: the scan converted whole batches and applied its
+  row filter to the converted rows.)*
 - Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.
   *(2026-12-22: so do opening a write session, creating the remote table,
   discarding staged rows, and the four publication checks that load the
