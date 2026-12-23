@@ -447,6 +447,8 @@ jobs:
           # first prove that refusal on this server, whose worker is on
           python3 -m venv "$RUNNER_TEMP/pdi-venv"
           "$RUNNER_TEMP/pdi-venv/bin/pip" install --quiet 'pyiceberg[pyarrow]==0.10.0' 'pyarrow==20.0.0' 's3fs==2026.9.0'
+          # the three pins leave their dependencies to the resolver: record them
+          "$RUNNER_TEMP/pdi-venv/bin/pip" freeze
           export PDI_VENV="$RUNNER_TEMP/pdi-venv"
           guard_rc=0
           sh src/test/lakehouse/fixtures/staged-publish-check.sh > "$RUNNER_TEMP/staged-guard.log" 2>&1 || guard_rc=$?

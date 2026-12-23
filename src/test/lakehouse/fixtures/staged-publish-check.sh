@@ -11,7 +11,8 @@
 #   4. ledger: both segments flipped, SAME published_snapshot_id
 #   5. post-publish read-your-writes: rows now served from the remote
 #      parquet (delta table empty), not from the delta segments
-#   6. pyiceberg: exactly ONE snapshot, 5 rows
+#   6. pyiceberg: exactly ONE snapshot, an append, with the 5 rows and
+#      their values
 #
 # Requires: docker fixtures up (make lakehouse-up), a postgres with the
 # lakehouse extension reachable via psql. Defaults match the dev instance:
@@ -24,6 +25,8 @@
 #               INSIDE the fixture docker network — the `smoke` warehouse's
 #               storage profile carries the docker-internal S3 endpoint
 #               (s3:9000), so host-side pyiceberg scans cannot reach it
+#   PDI_IMAGE   the Python image the PyIceberg blocks run in, pinned by
+#               digest (default below); its Python must be PDI_VENV's
 #   PDI_NET     docker network (default: pgdatalake_default; auto-detected
 #               via compose project label when docker is reachable)
 # Re-runnable: cleans up its own objects first (pg table + remote table).
@@ -35,6 +38,8 @@ PGUSER=${PGUSER:-postgres}
 PGDATABASE=${PGDATABASE:-postgres}
 PSQL=${PSQL:-psql}
 PDI_VENV=${PDI_VENV:-/tmp/pdi-venv}
+# By digest, not by tag: the tag moves, and a required CI job runs this.
+PDI_IMAGE=${PDI_IMAGE:-python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14}
 # Makefile pins the compose project (-p pgdatalake), so the network name is
 # deterministic; the label query handles custom COMPOSE_PROJECT_NAME setups.
 PDI_NET=${PDI_NET:-$(docker network ls --filter label=com.docker.compose.project=pgdatalake --format '{{.Name}}' 2>/dev/null | head -1)}
@@ -54,7 +59,7 @@ PDI() {
     docker run --rm -i --network "$PDI_NET" \
         -v "$PDI_VENV":/venv \
         -e PYTHONPATH="/venv/lib/$PDI_PY_MINOR/site-packages" \
-        python:3.12-slim python3 -
+        "$PDI_IMAGE" python3 -
 }
 
 # one catalog-setup snippet, interpolated into every PDI block below
@@ -161,7 +166,7 @@ UNPUB=$(psql_run -tAq -c "SELECT count(*) FROM lakehouse.lakehouse_delta_segment
 [ "$UNPUB" = "0" ] || { echo "FAIL: $UNPUB segments still unpublished"; exit 1; }
 echo "post-publish scan: 5 rows from remote parquet, delta table drained OK"
 
-# --- pyiceberg verdict: ONE snapshot carrying all 5 rows -------------------
+# --- pyiceberg verdict: ONE append snapshot carrying the 5 rows as staged ----
 PDI <<PYEOF
 $CAT_PY
 t = cat.load_table("$REMTBL")
