@@ -10,7 +10,8 @@
 #       unpack at /, the source archive of the committed HEAD, and SHA256SUMS.
 #   stock_package.sh verify <directory collect wrote>
 #       Unpack the tarball over a plain PostgreSQL image, as the README
-#       tells a user to, and create the extension there.
+#       tells a user to, and create the extension there. It reads only that
+#       directory and the base image named in the Dockerfile.
 #
 # Run from the repository root.
 set -eu
@@ -34,6 +35,14 @@ snapshots() {
 import json, sys
 for s in json.load(sys.stdin)["metadata"].get("snapshots", []):
     print(s["snapshot-id"], s.get("summary", {}).get("added-records", "?"))'
+}
+
+# The distinct modification times of a tarball's members, one a line.
+member_times() {
+    python3 -c '
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as t:
+    print("\n".join(str(m) for m in sorted({m.mtime for m in t})))' "$1"
 }
 
 work=
@@ -95,6 +104,8 @@ collect)
     if grep -qxE '\.?/?' "$work/members"; then
         echo "FAIL: the tarball has an entry for its root" >&2; exit 1
     fi
+    [ "$(member_times "$tarball")" = "$committed" ] \
+        || { echo "FAIL: not every member of the tarball is dated with the commit ($committed)" >&2; exit 1; }
     python3 scripts/reader_conformance.py build "$work/candidate" >/dev/null
     cp "$work/candidate/pgdatalake-pg19-fdw-source-v1.zip" "$out/anvai-lake-fdw-$label-source.zip"
     (cd "$out" && sha256sum -- * > SHA256SUMS)
@@ -109,14 +120,23 @@ verify)
     docker cp "$tarball" "$container:/tmp/package.tar.gz"
     mode=$(docker exec "$container" stat -c %a /)
     work=$(mktemp -d)
-    docker exec "$container" tar -C / -xzf /tmp/package.tar.gz 2> "$work/tar.err"
-    [ ! -s "$work/tar.err" ] \
-        || { cat "$work/tar.err" >&2; echo "FAIL: unpacking the tarball printed diagnostics" >&2; exit 1; }
+    dated=$(member_times "$tarball")
+    [ "$(printf '%s\n' "$dated" | grep -c .)" = 1 ] && [ "$dated" -gt 1500000000 ] \
+        || { echo "FAIL: the tarball's members do not carry one plausible date: $dated" >&2; exit 1; }
+    failed=0
+    docker exec "$container" tar -C / -xzf /tmp/package.tar.gz 2> "$work/tar.err" || failed=1
+    if [ "$failed" = 1 ] || [ -s "$work/tar.err" ]; then
+        cat "$work/tar.err" >&2
+        echo "FAIL: unpacking the tarball failed or printed diagnostics" >&2; exit 1
+    fi
     [ "$(docker exec "$container" stat -c %a /)" = "$mode" ] \
         || { echo "FAIL: unpacking the tarball changed the mode of /" >&2; exit 1; }
-    control=$(docker exec "$container" sh -c 'find /usr/share/postgresql -name lakehouse.control')
-    [ "$(docker exec "$container" stat -c %Y "$control")" = "$(git log -1 --format=%ct)" ] \
-        || { echo "FAIL: the unpacked files are not dated with the commit" >&2; exit 1; }
+    # every unpacked file carries the date its member has
+    tar -tzf "$tarball" | grep -v '/$' | sed 's|^|/|' > "$work/files"
+    docker cp "$work/files" "$container:/tmp/package.files"
+    found=$(docker exec "$container" sh -c 'xargs -d "\n" stat -c %Y < /tmp/package.files | sort -u')
+    [ "$found" = "$dated" ] \
+        || { echo "FAIL: the unpacked files are dated $(echo $found), their members $dated" >&2; exit 1; }
     i=0
     until docker exec "$container" env PGPASSWORD=verify-password psql -h 127.0.0.1 -U postgres -Atqc 'SELECT 1' >/dev/null 2>&1; do
         i=$((i + 1))

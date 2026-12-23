@@ -24,7 +24,10 @@ services:
     healthcheck:
       # Healthy once the master can place a write. After a restart on kept
       # volumes it reports status, and S3 answers reads, well before that.
-      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:9333/dir/assign"]
+      # The probe names the warehouse bucket's collection: without one it
+      # would grow volumes in the default collection, which nothing here
+      # uses, and on a small disk take the slots the warehouse needs.
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:9333/dir/assign?collection=warehouse"]
       interval: 2s
       timeout: 5s
       retries: 30
