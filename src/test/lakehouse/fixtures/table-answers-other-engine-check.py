@@ -11,8 +11,9 @@ A kept answer may delay when a read sees another engine's commit. It may not:
 - decide a write. A statement that writes uses no kept answer, for its target
   or for any other table it reads, in a subquery or in a function it calls.
 
-`--stock` runs the cases the stock package has: no managed table and no
-FOR VERSION AS OF.
+Each case first proves that the kept answer is in play: a plain read after
+Trino's commit still shows the old count. `--stock` runs the cases the stock
+package has: no managed table, no FOR VERSION AS OF and no request ledger.
 """
 
 import argparse
@@ -37,8 +38,9 @@ LOADS = ("SELECT (s->>'catalog_load_table_gets')::int, (s->>'table_answers_used'
 
 
 class Case:
-    def __init__(self, ns, run, name):
-        self.run, self.name = run, name
+    def __init__(self, ns, run, name, stock):
+        self.run, self.name, self.stock = run, name, stock
+        self.kept = None
         self.remote = f"iceberg.{ns}.{name}"
         self.ns = ns
         trino(f"CREATE TABLE {self.remote} (k bigint) WITH (format_version = 2)")
@@ -64,14 +66,22 @@ class Case:
     def keep(self):
         """Read the table until this backend holds its answer."""
         count = f"SELECT count(k) FROM {self.name}"
-        self.run(count)
-        rows, loads, used = self.loads(count)
-        assert loads == 0 and used > 0, ("the answer is kept", loads, used)
-        return rows
+        self.kept = self.run(count)
+        self.served(count, self.kept)
+
+    def served(self, query, rows):
+        """`query` returns `rows` from a kept answer, without a load-table request."""
+        if self.stock:
+            assert self.run(query) == rows
+            return
+        got, loads, used = self.loads(query)
+        assert got == rows and loads == 0 and used > 0, ("a kept answer", got, loads, used)
 
     def commit(self, values):
-        """Another engine's commit, which the kept answer does not show."""
+        """Another engine's commit, which a kept answer does not show."""
         trino(f"INSERT INTO {self.remote} VALUES {values}")
+        if self.kept is not None:
+            assert self.run(f"SELECT count(k) FROM {self.name}") == self.kept, "the kept answer is in play"
 
     def catalog_rows(self):
         out = trino(f"SELECT k FROM {self.remote} ORDER BY k")
@@ -86,7 +96,7 @@ def new_snapshot(t):
     query = f"SELECT count(k) FROM {t.name} FOR VERSION AS OF {snapshot}"
     assert t.run(query) == ["4"], "a snapshot the kept pointer lacks"
     # the retry kept the new answer
-    assert t.loads(query)[:2] == (["4"], 0)
+    t.served(query, ["4"])
 
 
 def new_column(t):
@@ -97,7 +107,7 @@ def new_column(t):
     # a definition change alone does not end the answer: the scan does
     query = f"SELECT k, extra FROM {t.name} ORDER BY k"
     assert t.run(query) == ["1|", "2|", "3|", "4|40"], "a column the kept pointer lacks"
-    assert t.loads(query)[:2] == (["1|", "2|", "3|", "4|40"], 0)
+    t.served(query, ["1|", "2|", "3|", "4|40"])
 
 
 def expired_files(t):
@@ -109,7 +119,7 @@ def expired_files(t):
           f"ALTER TABLE {t.remote} EXECUTE expire_snapshots(retention_threshold => '0s')")
     query = f"SELECT count(k), sum(k) FROM {t.name}"
     assert t.run(query) == ["4|10"], "files the kept pointer names were expired"
-    assert t.loads(query)[:2] == (["4|10"], 0)
+    t.served(query, ["4|10"])
 
 
 def delete_unseen_row(t):
@@ -198,8 +208,8 @@ def reads_still_keep(t):
     assert t.loads(f"SELECT count(k) FROM {t.name}")[1:] == (0, 1), "the next read uses the kept answer"
 
 
-STOCK = [new_column, expired_files, insert_missing_rows, reads_still_keep]
-FORK = [new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
+STOCK = [new_column, expired_files, insert_missing_rows]
+FORK = [reads_still_keep, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte]
 
 
@@ -233,7 +243,7 @@ def main():
                         run("LOAD 'anvai_lake_fdw'")
                     run("SET lakehouse.table_max_age = '5min'")
                     try:
-                        case(Case(ns, run, f"t{n}"))
+                        case(Case(ns, run, f"t{n}", stock))
                     except AssertionError as error:
                         failed[case.__name__] = str(error)[:300]
         finally:

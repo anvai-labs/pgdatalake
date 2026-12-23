@@ -588,8 +588,8 @@ lakehouse_fdw_plan_guc_init(void)
 	DefineCustomBoolVariable("lakehouse.cache_catalog_config",
 							 "Whether a backend keeps each catalog's configuration response from one statement to the next.",
 							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
-							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: the first scan of a "
-							 "statement still loads its table afresh. A configuration that carries storage keys is never kept; a load-table request "
+							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: it does not decide "
+							 "whether a statement loads its table (lakehouse.table_max_age does). A configuration that carries storage keys is never kept; a load-table request "
 							 "that fails drops what was kept; when it failed under a kept or lent configuration with 404, the walk asks again at once "
 							 "and loads once more. A change of the catalog's storage settings "
 							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
@@ -607,7 +607,7 @@ lakehouse_fdw_plan_guc_init(void)
 							"Maximum time a backend uses a table's catalog answer across statements.",
 							"Within it a statement makes no load-table request for a table it read recently. Any commit or table creation "
 							"this instance sends to a catalog ends every kept answer at once; a commit by another engine can go unseen "
-							"for this long. Zero asks the catalog on every statement. Changes drop the backend's answers.",
+							"by a read for this long. A statement that writes uses no kept answer. Zero asks the catalog on every statement. Changes drop the backend's answers.",
 							&lakehouse_table_max_age,
 							PG_DATALAKE_TABLE_MAX_AGE_DEFAULT, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
 							PGC_USERSET, GUC_UNIT_S, NULL, assign_table_max_age, NULL);

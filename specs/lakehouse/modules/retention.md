@@ -35,7 +35,8 @@ can lag `main` — is exposed too (`tableam.c`, `install_staged_read`). An FDW
 read, pinned or
 unpinned, has the same exposure: a pinned one names its snapshot explicitly
 (`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current
-snapshot at executor start. Both are separate slices.
+snapshot at executor start, or the one a table answer the backend kept names
+(within `lakehouse.table_max_age`, 2026-12-22, spec 23 §4). Both are separate slices.
 
 ## Why a lease row cannot be the hold
 
@@ -519,3 +520,10 @@ The lock, delete-without-key, outage and denied-read cases are red today;
 the removal, key-ordering, key-taking-path and profile cases are blocked,
 and `WITH HOLD` is unqualified: no test in the tree covers it. No lock is
 taken.
+
+## Superseded · 2026-12-22
+
+An unpinned FDW read was said always to resolve the current snapshot at
+executor start. A backend now keeps a table's
+answer within `lakehouse.table_max_age` (default 300 s), ended by any commit
+of this instance ([spec 23](../23-reader-reuse.md) §4).

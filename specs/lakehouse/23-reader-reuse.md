@@ -397,7 +397,9 @@ the table afresh (its metadata and manifests, and the catalog's answer:
 since 2026-12-17 the configuration response may be the backend's, and
 since 2026-12-18 the load-table answer may be the one the statement's own
 planning cycle received in the same client message, moments before or, for
-a scan that opens at its first fetch, earlier; see below), and nothing that
+a scan that opens at its first fetch, earlier; and since 2026-12-22 the
+load-table answer may be one the backend kept within
+`lakehouse.table_max_age`, "Table answers across statements"; see below), and nothing that
 runs between a cursor's fetches changes what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
@@ -480,7 +482,7 @@ other backend, and no parallel worker, reads it. Changing the setting, off
 or on, empties it: off, no walk routes by an older answer; on again, what
 it held may be old. What a statement does for itself is unchanged: its
 first scan of a table loads the table (or takes the answer its own
-planning cycle received, below) and reads the metadata and the manifests
+planning cycle received, or one the backend kept, below) and reads the metadata and the manifests
 afresh ("What changes for rows" above).
 
 A kept answer can go stale, and two rules bound that. A load-table request
@@ -592,13 +594,15 @@ credentials, a corrupt file) thus costs one more load-table request and a
 second read, and the second error is the one reported. Data files expired
 between the planning and the first fetch fail the read as they would fail
 any reader of that snapshot. A statement over T tables thus makes T
-load-table requests.
+load-table requests, less one for each table whose answer the backend kept
+(2026-12-22, "Table answers across statements").
 
 Nothing is adopted by:
 
 - an `EXPLAIN` without `ANALYZE`;
 - a cached plan run again, which plans nothing: its executor loads afresh
-  and sees a commit made since;
+  and sees a commit made since (2026-12-22: or uses an answer the backend
+  kept, and then sees another engine's commit once that answer ends);
 - a statement whose executor starts in a later client message than its
   planning: through the extended protocol a DML statement is planned at
   Bind and started at Execute, where PostgreSQL takes its snapshot;
@@ -785,34 +789,50 @@ the request that returned the answer was sent.
   those answers; when one of them could still have been used, it moves the
   count: another engine's commit seen by one lookup, or by a write session,
   ends every kept answer. An answer no lookup could use any more moves
-  nothing. A copy-on-write `DELETE`, `UPDATE` or
-  `TRUNCATE` whose scan took a kept answer from before another engine's
-  commit fails with 40001 once, as a real race does, and its retry scans the
-  write's base.
+  nothing.
 - A failure: a refusal or a 404 for the table drops its answer and fails
-  the walk, as without kept answers. A kept pointer whose metadata cannot
-  be read, or whose metadata lacks the snapshot a selector names, drops the
-  answer, and the table is loaded again in the same lookup; a pointer the
-  catalog has just given that cannot be read fails the walk and is not
-  kept.
+  the walk, as without kept answers. A pointer the catalog has just given
+  that cannot be read fails the walk and is not kept. A kept one is asked
+  for again (next).
 - A change of the setting, including `RESET`, a rollback and the end of a
   `SET LOCAL`, drops every answer the backend kept.
 
+**A kept answer fails no read.** When a scan or a statistics walk cannot be
+planned from a kept answer (its metadata or manifests are gone, or its
+metadata lacks the snapshot the selector names), or when the kept schema
+lacks a column the scan reads, the answer is dropped and the table is loaded
+and planned once more in the same statement. The catalog's own answer is
+final. A table whose local definition names a column the catalog's schema
+does not have therefore costs one load-table request in each statement that
+reads that column. When an earlier scan of the statement already planned
+from the kept answer, only a scan that names its snapshot is planned again;
+any other would read another snapshot than the earlier scan did, so its
+error stands, the answer is dropped, and the statement can be run again. A
+data file expired after the scan was planned fails the read, as before.
+
+**A kept answer decides no write.** A statement that writes, by its own
+command (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) or in a CTE, uses no kept
+answer: not for its target, not for another table it reads, not in its
+planning, and not in the statements of a function it calls. Each table it
+reads costs the requests it cost before answers were kept. Otherwise a
+`DELETE` could miss a row another engine had committed and report success,
+and an `INSERT … WHERE NOT EXISTS` could store that row twice. The answers
+such a statement receives are kept for the reads that follow, and its write
+session asks the catalog as before (§4). `CREATE TABLE AS`, `COPY` of a
+query and `REFRESH MATERIALIZED VIEW` run a query that only reads, and read
+as it would.
+
 **What is never kept.** An answer whose catalog sends storage credentials
-with the configuration or the table, or one whose credentials come from
-the server's options, the same rule as the configuration's (§4). A lookup
-with no observation key also keeps nothing (a token provider, a bound or
-scoped read). The core keeps nothing until the host has registered the
-instance's count. Writes never use a kept answer: a write session asks the
-catalog afresh (§4) and its commit then moves the count.
+with the configuration or the table. A lookup with no observation key also
+keeps nothing (a token provider, a bound or scoped read). The core keeps
+nothing until the host has registered the instance's count.
 
 **The trade-off.** A commit by another engine (Trino, Spark, another
 PostgreSQL instance) is unseen for up to the age: a statement within it
 reads the table at the pointer kept before. `SET lakehouse.table_max_age =
-0` gives every statement a fresh answer, as before this change. A statement
-that writes a table while reading it (`INSERT INTO t SELECT … FROM t`)
-reads through the kept answer and writes on the catalog's current head,
-which an external commit may have moved. The setting grants nothing:
+0` gives every statement a fresh answer, as before this change. The count
+is one instance's: a streaming standby does not see its primary's commits
+in it, and is another instance in this sense. The setting grants nothing:
 everything read at a kept pointer is still read under the session's own
 credentials and validated as in §6, and a catalog grant revoked meanwhile
 is seen once the age has passed, at the latest. The ceiling is the
@@ -831,9 +851,16 @@ configuration's.
 - other credentials to another key, and a vending catalog to nothing kept;
 - a statement that shares nothing, or a configuration not kept, to nothing
   kept;
-- a dead kept pointer, or a selector naming a snapshot the kept pointer
-  lacks, to one more load-table request, and a fresh unreadable pointer to
-  none;
+- a kept pointer whose metadata or manifests are gone, or that lacks the
+  snapshot or a column the scan names, to one more load-table request, and
+  a fresh pointer with the same fault to none;
+- the scans of one statement to one snapshot when a later one finds the kept
+  answer outdated;
+- a writing statement, its plan and the statements inside it to no kept
+  answer;
+- storage keys in the catalog's defaults, its overrides or the table's
+  configuration to nothing kept, and a table creation or a commit sent
+  during a batch to no answer kept before it;
 - an answer's age to count from its request, and its end to the
   configuration's;
 - an answer no lookup could use any more to move nothing;
@@ -841,7 +868,12 @@ configuration's.
 `table-answers-check.py` pins it against the live catalog: a kept answer
 sends nothing, a Trino commit is unseen within the age and seen at zero,
 an FDW insert from another backend or from the backend itself is read by
-the next statement. `table-answers-hold-check.py`, on a cluster of its
+the next statement. `table-answers-other-engine-check.py` runs the two rules
+above with Trino as the other engine: a new snapshot, a new column and
+expired files are read at once, and a `DELETE`, an `UPDATE`, an anti-join
+`INSERT`, a prepared statement, a CTE and a function all see the other
+engine's row; the stock package runs the cases it has.
+`table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the
 catalog again. `fdw-dynamic-stats-check.py` pins a two-table plan
@@ -1032,7 +1064,9 @@ at its first fetch and takes that answer then, however much later in its
 transaction. A count the count path serves is handed nothing and loads
 the table at its first fetch; any other count over a foreign table is a
 scan like any other, and takes that answer at executor start. A plan run
-again visits the catalog as before.)* Within a handle the normal block cache
+again visits the catalog as before.)* *(Amended 2026-12-22: within
+`lakehouse.table_max_age` either may use the load-table answer the backend
+kept instead, §4, "Table answers across statements".)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
@@ -1665,7 +1699,9 @@ resolving the current catalog pointer under its own policy. The shadow
 counters never authorize a read.
 
 **A commit inside the window.** For a current-head scan, the next statement
-resolves the catalog pointer even one second after the last scan. A reader
+resolves the catalog pointer even one second after the last scan. *(Amended
+2026-12-22: unless the backend kept the table's answer within
+`lakehouse.table_max_age`; with that setting at zero it always does.)* A reader
 already pinned to snapshot S1 keeps S1. If the head now names S2, follow
 S2's metadata, manifest list and delete membership. An immutable manifest
 that S2 carries forward can supply cached bytes after its applicable access
@@ -2287,6 +2323,16 @@ it names. Since then a backend uses a table's answer it kept within the
 age, when no commit of this instance has been sent since; another engine's
 commit is seen once the age has passed (§4, "Table answers across
 statements").
+
+The same date and reason amend these sentences, which held for every
+statement: §4's “Across statements nothing changes: the first scan of each
+statement observes the table afresh”, “its first scan of a table loads the
+table (or takes the answer its own planning cycle received, below)”, “A
+statement over T tables thus makes T load-table requests” and, of a cached
+plan run again, “its executor loads afresh and sees a commit made since”;
+and §6's “A fresh executor handle still visits the catalog”, “A plan run
+again visits the catalog as before” and “For a current-head scan, the next
+statement resolves the catalog pointer even one second after the last scan”.
 
 ## Superseded · 2026-12-18
 
