@@ -345,7 +345,14 @@ jobs:
           python3 src/test/lakehouse/fixtures/managed-capture-binding-check.py --provider --restart-fixture "$PGHOST/data"
           python3 src/test/lakehouse/fixtures/publication-admission-check.py
           sh src/test/lakehouse/fixtures/cow-delete-guard.sh
-          python3 src/test/lakehouse/fixtures/catalog-reply-loss-check.py
+          # its lost commit reply holds every table answer off for ten minutes
+          # (spec 23 §4): a cluster of its own, apart from the shared one
+          export REPLY_PGHOST="$RUNNER_TEMP/reply-smoke"
+          mkdir -m 700 "$REPLY_PGHOST"
+          initdb -D "$REPLY_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$REPLY_PGHOST/data" -l "$REPLY_PGHOST/server.log" -o "-k $REPLY_PGHOST -p 52598 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          PGHOST="$REPLY_PGHOST" PGPORT=52598 python3 src/test/lakehouse/fixtures/catalog-reply-loss-check.py
+          pg_ctl -D "$REPLY_PGHOST/data" -m fast -w stop
           # staged read = published base + unpublished delta (#149); needs the
           # publisher OFF (drives publish_staged by hand) — this server has it off
           sh src/test/lakehouse/fixtures/staged-read-check.sh

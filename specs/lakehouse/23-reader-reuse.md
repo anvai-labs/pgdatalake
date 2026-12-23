@@ -835,7 +835,9 @@ and an FDW insert from another backend or from the backend itself is read
 by the next statement. `fdw-dynamic-stats-check.py` pins a two-table plan
 to no catalog request once its answers are kept. The fixtures that pin
 per-statement request shapes, or read after another engine's commit in one
-backend, set the age to zero.
+backend, set the age to zero. A fixture that ends a commit with its outcome
+unknown holds its instance for the ceiling: `catalog-reply-loss-check.py`
+runs on a cluster of its own.
 
 What remains: the metadata objects read at a kept pointer are still
 validated (§6) when `lakehouse.validation_max_age` does not cover them.
