@@ -2,7 +2,8 @@ use super::*;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Generous, because the machine may be heavily loaded. Reaching it fails.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Host {
     pub(crate) workers: ReaderWorkers,

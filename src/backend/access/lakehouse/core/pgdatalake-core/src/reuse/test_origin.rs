@@ -75,6 +75,11 @@ pub(crate) enum Answer {
     Natural,
     /// Hold this response while the server accepts independent requests.
     Hold(std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>),
+    /// `Hold`, but for up to this time instead of ten seconds.
+    HoldFor(
+        std::time::Duration,
+        std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
+    ),
     /// Return a normal response plus another header with the same name.
     Additional(&'static str, &'static str),
     /// This status and no body, with the object's `ETag`.
@@ -199,7 +204,10 @@ impl Origin {
                     .get_mut(&path)
                     .and_then(VecDeque::pop_front);
                 let hold = match &answer {
-                    Some(Answer::Hold(sender)) => Some(sender.clone()),
+                    Some(Answer::Hold(sender)) => {
+                        Some((std::time::Duration::from_secs(10), sender.clone()))
+                    }
+                    Some(Answer::HoldFor(time, sender)) => Some((*time, sender.clone())),
                     _ => None,
                 };
                 let extra = match &answer {
@@ -281,11 +289,11 @@ impl Origin {
                 if let Some((name, value)) = extra {
                     response.add_header(Header::from_bytes(name, value).unwrap());
                 }
-                if let Some(sender) = hold {
+                if let Some((time, sender)) = hold {
                     std::thread::spawn(move || {
                         let (release, wait) = std::sync::mpsc::channel();
                         let _ = sender.send(release);
-                        let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+                        let _ = wait.recv_timeout(time);
                         let _ = request.respond(response);
                     });
                 } else {
@@ -498,7 +506,7 @@ fn serve_object(
     let e_tag = etag(object);
     if let Some(answer) = answer {
         return match answer {
-            Answer::Natural | Answer::Hold(_) | Answer::Additional(..) => {
+            Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..) | Answer::Additional(..) => {
                 ranged(object, byte_range, Some(e_tag))
             }
             Answer::Status(status) => (status, Vec::new(), None, Some(e_tag)),

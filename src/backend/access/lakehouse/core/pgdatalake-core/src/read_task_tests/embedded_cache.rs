@@ -10,6 +10,7 @@ use crate::published_reader::s3_run::S3PublishedTable;
 use crate::reuse::test_origin::{Answer, Origin};
 use crate::ReaderCache;
 
+mod finite_tiles;
 mod inventory;
 
 fn assignment(generation: i64, witness: &str, fields: &[i64]) -> (RunRequest, RunRecord) {

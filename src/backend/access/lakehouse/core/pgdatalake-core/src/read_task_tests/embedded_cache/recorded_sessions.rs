@@ -604,3 +604,105 @@ fn reserved_worker_closes_a_held_recorded_read_and_reopens() {
     assert!(meter.range_get.http_2xx > 0);
     assert_eq!(pool.active_streams(), 0);
 }
+
+/// Each range is one recorded open. Two streams serve four opens on two
+/// workers. With a single one the second open is refused before it sends
+/// anything, and the first gives its stream, its batch and its range permits
+/// back. So do both when the work of one panics with its stream open.
+#[test]
+fn a_finite_stage_of_recorded_opens_keeps_the_stream_limit() {
+    use crate::published_reader::{
+        finite::{run_finite, StageError},
+        workers::{tests::Host, WorkerError},
+        RangeAdmission, ReaderAdmission,
+    };
+    use crate::read_task_tests::embedded_cache::finite_tiles::{
+        assert_ranges_returned, block_on, one_request_per_connection, until, until_cancelled,
+        Meeting,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let host = Host::new(2);
+    for (streams, panics) in [(2, false), (1, false), (2, true)] {
+        let mut f = verified_fixture(false, 1 << 20);
+        let ranges = RangeAdmission::new(8, 1 << 20).unwrap();
+        let pool = ReaderAdmission::new(streams, 2, BYTE_BUDGET).with_range_admission(&ranges);
+        f.admission = Some(pool.clone());
+        one_request_per_connection(&mut f.origin);
+        // The evidence names the endpoint, which has just changed.
+        f.validators = Some(trusted_data(&f));
+        let f = Arc::new(f);
+        let (reader, seen) = (f.clone(), pool.clone());
+        let meters: Arc<Vec<_>> = Arc::new((0..4).map(|_| S3RequestMeter::default()).collect());
+        let used = meters.clone();
+        let both = Meeting::default();
+        let injected = Arc::new(AtomicBool::new(false));
+        let panicking = injected.clone();
+        let token = ReadCancellation::default();
+        let group = host.workers.try_reserve(2).unwrap();
+        let stage = run_finite(
+            group,
+            4,
+            NonZeroUsize::MIN,
+            token.clone(),
+            move |range, token| {
+                let refused = streams == 1 && range.start == 1;
+                if refused {
+                    both.wait(2);
+                }
+                let mut rows = Vec::new();
+                let consume = |stream: &mut crate::published_reader::run::RunStream<'_>| {
+                    while let Some(batch) = stream.next_batch()? {
+                        if rows.is_empty() && range.start < 2 {
+                            both.wait(2);
+                            assert_eq!(seen.active_streams(), streams);
+                            if streams == 2 {
+                                // Both have counted before either may close.
+                                both.wait(4);
+                            }
+                            if panics && range.start == 1 {
+                                panicking.store(true, Ordering::SeqCst);
+                                panic!("injected");
+                            }
+                            if streams == 1 || panics {
+                                until_cancelled(token);
+                            }
+                        }
+                        rows.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
+                    }
+                    Ok(())
+                };
+                let meter = &used[range.start];
+                reader.with_stream(reader.key, token, meter, || grant(true), consume)?;
+                assert!(!refused, "a second stream was admitted");
+                Ok(rows)
+            },
+        );
+        let result = block_on(stage);
+        // An assertion that fails in a job is a panic as well.
+        assert_eq!(injected.load(Ordering::SeqCst), panics);
+        if panics {
+            assert!(matches!(
+                result,
+                Err(StageError::Worker(WorkerError::Panicked))
+            ));
+        } else if streams == 2 {
+            assert_eq!(result.unwrap(), vec![vec![11, 12, 20, 21, 22]; 4]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(StageError::Work(VisibleReadError::Unavailable(detail)))
+                    if detail.contains("stream limit")
+            ));
+            for idle in &meters[1..] {
+                assert_eq!(idle.snapshot(), S3RequestMetrics::default());
+            }
+        }
+        assert_eq!(pool.active_streams(), 0);
+        assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+        assert!(ranges.stats().admitted > 0);
+        assert_ranges_returned(&ranges, 8);
+        until("the workers are idle", || host.workers.available() == 2);
+    }
+}
