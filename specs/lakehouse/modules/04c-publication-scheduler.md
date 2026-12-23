@@ -1,8 +1,9 @@
 # Publication scheduler: when the worker publishes a table
 
 **Status · 2026-12-22.** A design for the R2 train of the
-[roadmap](../12-roadmap.md#release-trains). Nothing below is implemented
-unless a slice in [Delivery](#delivery) says it has landed.
+[roadmap](../12-roadmap.md#release-trains). Slices 1 and 2 of
+[Delivery](#delivery) have landed: the rule and the sleep below are what the
+worker does. Backoff and the status view are not implemented.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
 stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
@@ -19,13 +20,13 @@ The scheduler covers the legacy staged path: the segments that
 A manual `lakehouse.publish_staged` or `lakehouse.publish_table` call is
 explicit intent and never consults the scheduler.
 
-## What the worker does today
+## What the worker did before
 
-The worker wakes every `lakehouse.publish_max_lag` seconds and publishes
-every opted-in table that has an unpublished segment, oldest first. A table
-that receives one small insert per second therefore gets one small file per
-wake. Nothing bounds how long a committed row waits when the catalog is slow
-or failing, and nothing reports how long it has waited.
+The worker woke every `lakehouse.publish_max_lag` seconds and published
+every opted-in table that had an unpublished segment, oldest first. A table
+that received one small insert per second therefore got one small file per
+wake. Nothing reports how long a committed row has waited when the catalog
+is slow or failing; that is slice 3.
 
 ## The rule
 
@@ -35,16 +36,17 @@ A table is **due** when either holds:
   `lakehouse.publish_max_delay` ago.
 - **Size.** Its unpublished payload bytes reach `lakehouse.publish_target_bytes`.
 
-Each wake, the worker publishes the due tables, oldest segment first, and
-leaves the others to coalesce. It then sleeps until the earliest of: the
-next table's age deadline, `publish_max_delay`, and `publish_max_lag`. The
-sleep never falls below one second.
+Each cycle, the worker publishes the due tables, oldest segment first, and
+leaves the others to coalesce. The next cycle starts at the earliest of: the
+age deadline of a table it left, and `publish_max_delay` or
+`publish_max_lag` after this cycle started. The time the cycle took comes
+off the sleep, which never falls below one second.
 
 | Setting | Default | Range | Meaning |
 |---|---|---|---|
 | `lakehouse.publish_max_delay` | 60 s | 5 s to 300 s | The longest a committed segment waits before its table is due. |
 | `lakehouse.publish_target_bytes` | 128 MiB | 1 MiB to 4 GiB | Pending payload bytes that make a table due before its age deadline. |
-| `lakehouse.publish_max_lag` | 30 s | unchanged | The fallback scan interval. It no longer decides how often a table publishes. |
+| `lakehouse.publish_max_lag` | 30 s | unchanged | The fallback scan interval. It no longer decides how often a table publishes, and a value above `publish_max_delay` has no effect. |
 
 All three follow a configuration reload. A per-table override waits for the
 option store that the stock managed package introduces, so that a table's
@@ -58,13 +60,21 @@ than the time since commit: a table can become due early after a long
 transaction, never late. The promise is therefore one-sided.
 
 > With a healthy catalog and store, a committed segment's table is due
-> within `publish_max_delay` of its commit, and the worker starts on the due
-> tables within one second of the first of them becoming due.
+> within `publish_max_delay` of its commit. A table that a cycle left is
+> taken by a cycle that starts within one second of its deadline, once the
+> cycle then running is over. A table that becomes due between two cycles,
+> at the commit of a transaction longer than the delay or by size, is taken
+> by the next cycle, which starts at most
+> `min(publish_max_lag, publish_max_delay)` after the one before started,
+> or one second after that one ends if it took longer.
 
 One worker publishes one table at a time. The time it spends uploading and
 committing the tables ahead of a given one, and that table's own publish,
 come after that and are reported, not bounded. The R2 gate's load drill
 measures the whole wait.
+
+A short `publish_max_lag` alone no longer publishes fast: the shortest wait
+for a small table is `publish_max_delay`, whose minimum is 5 s.
 
 ### What the size measures
 
@@ -75,17 +85,20 @@ deciding where the writer rolls a file.
 
 ### Why there is no commit wake yet
 
-Sleeping until the earliest deadline, and never longer than
-`publish_max_delay`, gives the age rule its bound without shared memory. A
-wake at commit would only shorten the wait for the size rule, which is then
-at most `publish_max_delay`. It is a later slice, taken if the load drill
-shows the wait matters.
+Starting a cycle at the earliest deadline, and never more than
+`publish_max_delay` after the one before, gives the age rule its bound
+without shared memory. A wake at commit would shorten the wait of a table
+that becomes due between cycles: by size, or at the commit of a long
+transaction. It is a later slice, taken if the load drill shows the wait
+matters.
 
 ## Failure and backoff
 
-A table whose publish fails stays due. Retrying it at every wake hides the
-other tables' log lines and loads a failing catalog. The worker therefore
-records each attempt and backs off per table:
+A table whose publish fails stays due, and until slice 3 the worker retries
+it at every cycle. Cycles follow every table's deadline, so that is more
+often than the once per lag of the worker before slice 2: each retry is a
+catalog request and two log lines. Slice 3 ends that. The worker will
+record each attempt and back off per table:
 
 - after the n-th consecutive failure the table is skipped until
   `min(2^n seconds, 300 s)` have passed since the attempt;
@@ -135,8 +148,8 @@ and says nothing of pending work.
 
 | Slice | Content | Evidence |
 |---|---|---|
-| 1 | Reload, sleep floor, failure cause in the log, oldest first. No SQL object changes. | `publisher-reload-check.sh` |
-| 2 | The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | A fixture that shows a small table coalescing until its deadline, a large one publishing at once, and pick-up within the bound. |
+| 1 | **Landed.** Reload, sleep floor, failure cause in the log, oldest first. No SQL object changes. | [publisher-reload-check.sh](../../../src/test/lakehouse/fixtures/publisher-reload-check.sh) |
+| 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
 | 3 | `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in a new extension version. | The same fixture reads the view; a failing table backs off and a healthy one beside it publishes on time. |
 | 4 | The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, after its worker guard is corrected. | The CI job. |
 | 5 | The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second. | A receipt under [RULES §10](../RULES.md#10-cloud-and-runtime-evidence). |

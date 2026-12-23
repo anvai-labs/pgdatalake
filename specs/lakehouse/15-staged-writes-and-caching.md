@@ -313,25 +313,29 @@ One **dynamic background worker** (per instance; leases tables via a
 shared-memory work queue, 13-review #7's lesson: per-table, never a
 process global). Wake triggers: (a) delta bytes/rows above threshold,
 (b) age of oldest unpublished segment above a deadline, (c) idle
-(quiesce: publish anything left, then park). *(2026-12-17: none of the
-three triggers is implemented. The worker discovers eligible tables, then
-sleeps `lakehouse.publish_max_lag` (default 30 s) between cycles; there is
-no byte or row threshold, no age deadline and no idle quiesce. Spec 17 §4
-proposes the size and age triggers, with the deadline as
-`publish_max_delay`.)*
+(quiesce: publish anything left, then park). *(Superseded 2026-12-22: a
+note of 2026-12-17 here said that none of the three triggers was
+implemented and that the worker slept `lakehouse.publish_max_lag` between
+cycles. The byte and age triggers now exist, as the next paragraph says;
+there is still no row threshold and no idle quiesce.)*
 
 **The loop as it runs (2026-12-22).** Each cycle takes the tables that are
 due under the [scheduler's two rules](modules/04c-publication-scheduler.md#the-rule)
 (the age of the oldest unpublished segment, or pending payload bytes),
 oldest unpublished segment first, and publishes them one at a time, each in
-its own transaction. It leaves the others to coalesce and sleeps until the
-earliest age deadline. A
+its own transaction. It leaves the others to coalesce. The next cycle
+starts at the earliest age deadline among them, and no later than
+`lakehouse.publish_max_delay` or `lakehouse.publish_max_lag` after this one
+started. A
 publish that fails is logged with the SQLSTATE and message it raised, and
-is retried at the next cycle. The worker reloads its configuration on
+is retried at the next cycle. Until the
+[backoff of the scheduler's third slice](modules/04c-publication-scheduler.md#failure-and-backoff),
+that is every cycle, and cycles follow every table's deadline, so a failing
+table is retried more often than once per lag. The worker reloads its configuration on
 SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
-and applies from then on. Between cycles it waits the lag, and at least one
-second: a lag of zero means that floor, not a loop without a pause. It wakes
-earlier for the earliest age deadline. A reload or a shutdown ends the wait
+and applies from then on. After a cycle it waits at least one
+second: a lag of zero means that floor, not a loop without a pause. A lag
+above `publish_max_delay` has no effect. A reload or a shutdown ends the wait
 early, and after a reload the next cycle starts at once. The lag is at most
 2147483 s, so that the wait fits the latch timeout in milliseconds. Pinned by
 `fixtures/publisher-reload-check.sh` and `fixtures/publisher-deadline-check.sh`
@@ -359,8 +363,8 @@ inside `publish_staged_core` with the existing "no lakehouse identity" error
 — logged every cycle, never published, and it cannot affect other tables; the
 operator opted it in, so the loud per-cycle log is the right feedback. (b)
 No age watermark refuses old restored segments: an opted-in table's segments
-are drained at the worker's next cycle regardless of age (`publish_max_lag`
-is the cycle interval, not an age policy). The predicate also fails soft for a table whose
+are due at once by their age and are drained at the worker's next cycle
+(the age rule takes old segments; it refuses none). The predicate also fails soft for a table whose
 `pg_class.reloptions` cannot be loaded at all (the relation open sits inside
 its own `PG_TRY`): such a table is skipped with a log line and the cycle
 continues for every other table, preserving the worker's "one bad table never

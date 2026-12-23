@@ -158,8 +158,8 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 
 /*
  * publisher_main (P4c, spec 15 §4/§G5): the hands-off publisher loop.
- * One cycle per publish_max_lag: find every table with unpublished
- * delta segments and run lakehouse.publish_staged() for it (the
+ * Each cycle finds the tables with unpublished delta segments and runs
+ * lakehouse.publish_staged() for those that are due (the
  * emission core + ledger flip of slices P4.1/2). Each table publishes
  * in its OWN transaction so one bad table never wedges the loop; a
  * failing table (e.g. unreachable catalog) is logged with its cause and
@@ -172,9 +172,13 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * here is never less than the time since commit: a table can be due early,
  * never late. Due tables are taken oldest unpublished segment first (spec 17
  * §4: "Prefer the oldest eligible segment across tables"), so a slow or
- * failing table delays the newer ones only. The worker then sleeps until the
- * earliest age deadline among the tables it left, and never longer than
- * publish_max_delay or publish_max_lag.
+ * failing table delays the newer ones only. The next cycle starts at the
+ * earliest age deadline among the tables this one left, and no later than
+ * publish_max_delay or publish_max_lag after this one started: the time a
+ * cycle takes comes off the sleep, so a segment committed during a slow
+ * cycle is not left a whole delay more. A table that becomes due between
+ * two cycles (at the commit of a long transaction, or by size) is found by
+ * the next one.
  * The worker reloads its configuration on SIGHUP: publish_max_lag follows a
  * reload without a restart. A lag of zero sleeps the floor below, never a
  * zero timeout that would spin the loop.
@@ -324,8 +328,13 @@ lakehouse_publisher_main(Datum main_arg)
 						if (age_us >= delay_us || pending[i] >= target)
 							relids[k++] = relids[i];
 						else
+
+							/*
+							 * rounded up: a wake just short of it costs the
+							 * floor
+							 */
 							next_due_ms = Min(next_due_ms,
-											  (delay_us - age_us) / 1000);
+											  (delay_us - age_us + 999) / 1000);
 					}
 					nrels = k;
 				}
@@ -415,16 +424,18 @@ sleep_cycle:
 			int64		sleep_ms = Min((int64) lakehouse_publish_max_lag,
 									   (int64) lakehouse_publish_max_delay) * 1000;
 
-			/*
-			 * The deadline was measured at cycle_at. Publishing the due
-			 * tables took time since: sleep only what is left of it.
-			 */
-			if (next_due_ms != PG_INT64_MAX)
-			{
-				int64		spent_ms = (GetCurrentTimestamp() - cycle_at) / 1000;
+			int64		spent_ms = (GetCurrentTimestamp() - cycle_at) / 1000;
 
-				sleep_ms = Min(sleep_ms, next_due_ms - Max(spent_ms, 0));
-			}
+			if (next_due_ms != PG_INT64_MAX)
+				sleep_ms = Min(sleep_ms, next_due_ms);
+
+			/*
+			 * All three bounds count from cycle_at. Publishing the due tables
+			 * took time since: sleep only what is left. A segment committed
+			 * meanwhile is in none of them, and its deadline is no earlier
+			 * than cycle_at plus the delay, so this wake is in time for it.
+			 */
+			sleep_ms -= Max(spent_ms, 0);
 			sleep_ms = Max(sleep_ms, (int64) PUBLISHER_MIN_SLEEP_S * 1000);
 			rc = WaitLatch(MyLatch,
 						   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,

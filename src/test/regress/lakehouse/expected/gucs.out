@@ -200,6 +200,16 @@ SET lakehouse.publish_max_lag = 2147483;
 SET lakehouse.publish_max_lag = 2147484;
 ERROR:  2147484 s is outside the valid range for parameter "lakehouse.publish_max_lag" (0 s .. 2147483 s)
 RESET lakehouse.publish_max_lag;
+-- the scheduler's two settings as module 04c states them
+SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
+    WHERE name IN ('lakehouse.publish_max_delay', 'lakehouse.publish_target_bytes')
+    ORDER BY name;
+              name              | boot_val | min_val | max_val | unit | context 
+--------------------------------+----------+---------+---------+------+---------
+ lakehouse.publish_max_delay    | 60       | 5       | 300     | s    | sighup
+ lakehouse.publish_target_bytes | 131072   | 1024    | 4194304 | kB   | sighup
+(2 rows)
+
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;
  lakehouse.cache_max_bytes 

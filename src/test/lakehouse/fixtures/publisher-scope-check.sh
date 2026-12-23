@@ -53,7 +53,8 @@ PSQL=${PSQL:-psql}
 CAT_URI=${CAT_URI:-http://localhost:8181/catalog}
 S3_URI=${S3_URI:-http://localhost:9000}
 # how long to wait for a worker cycle (seconds); the server must be started
-# with lakehouse.publish_max_lag comfortably below this
+# with lakehouse.publish_max_lag and lakehouse.publish_max_delay comfortably
+# below this
 SCOPE_WAIT=${SCOPE_WAIT:-40}
 # a relid that has no relation in this database: the shape of a delta ledger
 # restored from a dump of another database (ds3 pilot)

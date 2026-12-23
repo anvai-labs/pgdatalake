@@ -7144,7 +7144,7 @@ _PG_init(void)
 	/* the worker waits the lag in milliseconds, in an int: hence the maximum */
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
 							"Fallback scan interval of the staged-delta publisher.",
-							"The publisher waits this long between cycles and at least one second, and wakes earlier for a table's age deadline. A configuration reload ends the wait and applies the new value.",
+							"A cycle starts at most this long after the one before, and at least one second after it ends. It starts earlier for a table's age deadline, and never later than publish_max_delay, so a larger value has no effect. A configuration reload ends the wait and applies the new value.",
 							&lakehouse_publish_max_lag,
 							30, 0, PG_INT32_MAX / 1000,
 							PGC_SUSET,

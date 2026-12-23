@@ -441,7 +441,7 @@ jobs:
           initdb -D "$DEADLINE_PGHOST/data" -A trust -U "$PGUSER" --no-locale
           printf '%s\n' "lakehouse.publish_max_lag = 30" "lakehouse.publish_max_delay = 5" >> "$DEADLINE_PGHOST/data/postgresql.conf"
           pg_ctl -D "$DEADLINE_PGHOST/data" -l "$DEADLINE_PGHOST/server.log" -o "-k $DEADLINE_PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=on -c lakehouse.publish_database=postgres" -w start
-          sh src/test/lakehouse/fixtures/publisher-deadline-check.sh
+          SERVER_LOG="$DEADLINE_PGHOST/server.log" sh src/test/lakehouse/fixtures/publisher-deadline-check.sh
           pg_ctl -D "$DEADLINE_PGHOST/data" -m fast -w stop
           # a standby session cannot register the publisher (04b, 06i's hold)
           mkdir -m 700 "$RUNNER_TEMP/standby-smoke"
