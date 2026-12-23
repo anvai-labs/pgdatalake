@@ -11,13 +11,11 @@
 #include "access/transam.h"
 #include "catalog/pg_opfamily_d.h"
 #include "utils/array.h"
-#include "catalog/pg_collation_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
-#include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_namespace_d.h"
 #include "utils/syscache.h"
@@ -46,6 +44,7 @@
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/cost.h"
 #include "utils/json.h"
@@ -938,42 +937,41 @@ operator_is_builtin(Oid opno)
 }
 
 /*
- * Non-deterministic collations (case/accent-insensitive) make PG's text
- * equality broader than byte equality — pushing `name = 'APPLE'` as a
- * byte-eq prunes files that DO contain matches under the collation
- * (live-verified: ground truth 1 row, returned 0). Deterministic
- * collations define equality as byte equality, so eq pushdown is safe.
+ * PostgreSQL's text equality is byte equality exactly for a deterministic
+ * collation: texteq() compares the bytes when the locale is deterministic.
+ * A non-deterministic collation (case/accent-insensitive) makes equality
+ * broader, so pushing `name = 'APPLE'` as byte equality prunes files that
+ * DO contain matches under the collation (live-verified: ground truth 1
+ * row, returned 0). PostgreSQL keeps the flag for every collation; the
+ * default collation of a database is always deterministic.
  */
 static bool
 collation_is_deterministic(Oid collid)
 {
-	HeapTuple	tp;
-	Form_pg_collation collform;
-	bool		det;
-
-	if (collid == InvalidOid || collid == DEFAULT_COLLATION_OID)
-		return true;			/* implicit / deterministic database default */
-	tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(collid));
-	if (!HeapTupleIsValid(tp))
-		return false;
-	collform = (Form_pg_collation) GETSTRUCT(tp);
-	det = collform->collisdeterministic;
-	ReleaseSysCache(tp);
-	return det;
+	if (collid == InvalidOid)
+		return true;			/* no collation: by bytes */
+	return pg_newlocale_from_collation(collid)->deterministic;
 }
 
 /*
  * Ordering (lt/le/gt/ge) pushdown compares byte order on the Rust side
- * (spec-wise deterministic for Iceberg strings). Only the collations
- * DEFINED as byte order (C) may push — a locale-ordered column
+ * (spec-wise deterministic for Iceberg strings). Ask PostgreSQL where its
+ * own comparison is by bytes: varstr_cmp() calls memcmp() exactly when the
+ * locale's collate_is_c is set. That holds for the "C" and "POSIX"
+ * collations and for a named collation with either locale under the libc
+ * provider, for every collation of the builtin provider, and for the
+ * database's default collation only when its LC_COLLATE is "C" or "POSIX".
+ * Any other locale orders by its rules: a locale-ordered column
  * (en-US-x-icu) has rows where 'apple' < 'B' holds locally while every
  * byte comparison says otherwise (live-verified: ground truth 2 rows,
- * returned 0).
+ * returned 0). A type without a collation (name) compares by bytes.
  */
 static bool
 collation_is_byte_ordered(Oid collid)
 {
-	return collid == C_COLLATION_OID || collid == InvalidOid;
+	if (collid == InvalidOid)
+		return true;
+	return pg_newlocale_from_collation(collid)->collate_is_c;
 }
 
 /*
@@ -1230,14 +1228,19 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 					bool		coll_ok;
 					StringInfoData buf;
 
-					/* Remote comparisons use UTF-8 bytes and ordering. */
+					/*
+					 * Remote comparisons use UTF-8 bytes and ordering. The
+					 * comparison runs in the operator's input collation: it
+					 * is the column's own unless the constant carries an
+					 * explicit COLLATE, which then decides alone.
+					 */
 					if (GetDatabaseEncoding() != PG_UTF8)
 						return NULL;
 					ordering = strcmp(json_op, "eq") != 0;
 					if (ordering)
-						coll_ok = collation_is_byte_ordered(var->varcollid);
+						coll_ok = collation_is_byte_ordered(op->inputcollid);
 					else
-						coll_ok = collation_is_deterministic(var->varcollid);
+						coll_ok = collation_is_deterministic(op->inputcollid);
 					if (!coll_ok)
 						return NULL;	/* stay local: collation semantics are
 										 * not byte semantics */

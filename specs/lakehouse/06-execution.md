@@ -45,11 +45,24 @@ types, and collations whose semantics the byte-order pruner can model:
   if a caller passes comparison JSON directly. This includes an integer
   JSON literal applied to a floating column. Floating data can still be
   projected normally.
-- **Collation rules**: ordering (`< <= > >=`) pushes only under
-  byte-ordered collations (C); equality (`=`) pushes only under
-  deterministic collations. Otherwise the qual stays local — locale
-  ordering (ICU en-US) and non-deterministic equality (case-folded)
-  match rows byte comparisons reject.
+- **Collation rules**: ordering (`< <= > >=`) pushes only under collations
+  PostgreSQL itself compares by bytes: those whose locale is `C` or
+  `POSIX` (the built-in ones and a named one under the libc provider),
+  every collation of the builtin provider, and the database's default
+  collation when the database's `LC_COLLATE` is `C` or `POSIX`. Equality
+  (`=`) pushes only under deterministic collations. Each rule reads the
+  comparison's own collation, which a constant's explicit `COLLATE` sets, and
+  asks PostgreSQL for the locale's own flags, which loads a named collation's
+  locale while the statement is planned: one the server cannot load fails
+  there.
+  Otherwise the qual stays local — locale ordering (ICU en-US, an
+  `LC_COLLATE` such as `C.UTF-8`) and non-deterministic equality
+  (case-folded) match rows byte comparisons reject. The
+  [text order fixture](../../src/test/lakehouse/fixtures/text-order-pushdown-check.py)
+  pins each case. *(Superseded 2026-12-23: ordering pushed only for a column
+  declared with the built-in `C` collation, so a database created with
+  locale `C` pushed none; and both rules read the column's collation alone,
+  so a constant's explicit `COLLATE` was not seen.)*
 - **Safe encoding**: values and field names are JSON-encoded with a
   growable buffer (quote, backslash, `\b\f\n\r\t`, other control bytes
   as `\u00XX`) — control characters in a constant previously produced

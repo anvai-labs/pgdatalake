@@ -509,6 +509,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py
           python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py
           python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
+          # which text comparisons reach the reader, and by which collation each is decided
+          python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py
           # the managed face takes the same runtime join filter: its twin of
           # the fixture above, and the two faces mixed
           python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py
@@ -715,6 +717,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py --stock
           python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py
           python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
+          # fdw_plan.c is a shared source: the stock package decides by the same collation rules
+          python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py
           python3 scripts/perf/parallel_window_probe.py --validated
           python3 scripts/perf/instance_cache_probe.py --identity
           python3 scripts/perf/instance_cache_probe.py
