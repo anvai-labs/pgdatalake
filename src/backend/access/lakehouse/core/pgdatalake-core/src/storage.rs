@@ -21,6 +21,10 @@ pub(crate) mod identity;
 mod immutable;
 #[cfg(all(test, feature = "host-integration"))]
 mod immutable_tests;
+#[cfg(feature = "host-integration")]
+mod listing;
+#[cfg(feature = "host-integration")]
+pub use listing::ListedObject;
 #[cfg(target_os = "linux")]
 pub(crate) mod local_file;
 mod reader_runtime;

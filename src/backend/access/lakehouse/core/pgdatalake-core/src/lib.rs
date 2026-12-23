@@ -60,6 +60,8 @@ mod read_root;
 mod read_task_tests;
 mod read_tile;
 mod retained_batch;
+#[cfg(feature = "host-integration")]
+pub mod retention;
 mod reuse;
 mod row_file;
 pub mod scan;
