@@ -130,6 +130,12 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("read scope clear", &(), || {
         pg_datalake_core_read_scope_clear();
     });
+    refuses("table answers ask", &(), || {
+        pg_datalake_core_table_answers_ask(false);
+    });
+    refuses("table answers drop", &(), || {
+        pg_datalake_core_table_answers_drop();
+    });
     refuses("plan scope enter", &(), || {
         pg_datalake_core_plan_scope_enter(false);
     });

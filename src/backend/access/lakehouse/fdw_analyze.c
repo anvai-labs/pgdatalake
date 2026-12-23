@@ -369,9 +369,6 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 	PG_TRY();
 	{
 		ExtractOptions(relid, GetUserId(), &opts);
-		analyze_setup_column_map(rel, &in_funcs, &typioparams, &slot_index,
-								 &maps, &projection_json);
-		opts.projection_json = projection_json;
 		errbuf[0] = '\0';
 		session = lakehouse_OpenSession(&opts, NULL);
 
@@ -401,6 +398,8 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 				selected = analyze_select_files(ntasks, task_bytes, total_bytes, budget_bytes);
 		}
 
+		analyze_setup_column_map(rel, &in_funcs, &typioparams, &slot_index,
+								 &maps, &projection_json);
 		row_values = (Datum *) palloc0(tupdesc->natts * sizeof(Datum));
 		row_nulls = (bool *) palloc0(tupdesc->natts * sizeof(bool));
 

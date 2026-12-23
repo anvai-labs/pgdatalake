@@ -1830,8 +1830,8 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		 * plan (lakehouse_plan_is_fresh). A statement that writes is planned,
 		 * as it is run, without the answers earlier statements kept.
 		 */
-		pg_datalake_core_plan_scope_enter(parse->commandType != CMD_SELECT ||
-										  parse->hasModifyingCTE);
+		pg_datalake_core_plan_scope_enter(lakehouse_statement_writes(parse->commandType,
+																	 parse->hasModifyingCTE));
 	}
 
 	PG_TRY();

@@ -62,6 +62,9 @@ thread_local! {
     /// walks the planner makes with no statement running.
     static PLAN: RefCell<Option<Scope>> = const { RefCell::new(None) };
     static PLAN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// How many commands the host runs now, one inside another, that may
+    /// store what they read without being a statement of the executor.
+    static ASKING: Cell<u32> = const { Cell::new(0) };
     /// The load-table answers of the planning cycle that ended last, for the
     /// statement that runs its plan (spec 23 §4): the host hands them to
     /// that statement or drops them when the next executor starts.
@@ -275,10 +278,25 @@ pub(crate) fn enter_as(id: u64, writes: bool) {
     set_running(id, true);
 }
 
+/// The host begins (`true`) or ends a command that is no executor statement
+/// and may store what is read in it (COPY FROM, ANALYZE, DDL). A transaction
+/// may end inside it, so [`clear`] leaves the count alone.
+pub(crate) fn set_asking(begin: bool) {
+    ASKING.with(|depth| {
+        depth.set(if begin {
+            depth.get() + 1
+        } else {
+            depth.get().saturating_sub(1)
+        });
+    });
+}
+
 /// Whether table answers kept from an earlier statement may not be used now:
-/// the statement being run writes, or the one being planned does.
+/// the statement being run writes, the one being planned does, or both run
+/// inside a command that may ([`set_asking`]).
 pub(crate) fn must_ask() -> bool {
-    running_scope(|scope| scope.writes).unwrap_or(false)
+    ASKING.with(Cell::get) > 0
+        || running_scope(|scope| scope.writes).unwrap_or(false)
         || PLAN.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.writes))
 }
 

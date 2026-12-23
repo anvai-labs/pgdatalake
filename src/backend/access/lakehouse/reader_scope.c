@@ -40,8 +40,11 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "commands/trigger.h"
 #include "executor/executor.h"
 #include "nodes/nodeFuncs.h"
+#include "tcop/utility.h"
+#include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 
 #include "lakehouse_fdw.h"
@@ -59,7 +62,9 @@ int			lakehouse_reuse_scope = PG_DATALAKE_REUSE_SCOPE_STATEMENT;
 
 static ExecutorStart_hook_type prev_scope_start_hook = NULL;
 static ExecutorRun_hook_type prev_scope_run_hook = NULL;
+static ExecutorFinish_hook_type prev_scope_finish_hook = NULL;
 static ExecutorEnd_hook_type prev_scope_end_hook = NULL;
+static ProcessUtility_hook_type prev_scope_utility_hook = NULL;
 
 /*
  * Scopes this backend remembers, in the order they were entered. Each
@@ -180,6 +185,8 @@ reader_scope_xact_callback(XactEvent event, void *arg)
 			 * observes afresh.)
 			 */
 			pg_datalake_core_read_scope_clear();
+			if (event == XACT_EVENT_ABORT)
+				pg_datalake_core_table_answers_drop();
 			(void) lakehouse_plan_is_fresh(NULL);
 			n_tracked_scopes = 0;
 			lakehouse_origin_stats_flush();
@@ -212,6 +219,7 @@ reader_scope_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 	 */
 	(void) lakehouse_plan_is_fresh(NULL);
 	pg_datalake_core_plan_loads_drop();
+	pg_datalake_core_table_answers_drop();
 	while (n_tracked_scopes > 0 &&
 		   tracked_scopes[n_tracked_scopes - 1].subxact >= mySubid)
 		leave_scope(tracked_scopes[n_tracked_scopes - 1].id);
@@ -269,14 +277,74 @@ limit_scan_gather(PlanState *node, void *context)
 }
 
 /*
- * Whether running this plan changes data, in its own command or in a CTE.
- * What such a statement reads can decide what it writes, so it takes no
- * table answer kept from an earlier statement (spec 23 section 4).
+ * Whether what a statement reads can decide what is written: it changes data
+ * in its own command or in a CTE, or it runs in a trigger. It then takes no
+ * table answer kept from an earlier statement (spec 23 section 4). The
+ * trigger depth covers what no scope does: a trigger COPY FROM fires, and a
+ * deferred one, which fires when the transaction commits.
+ */
+bool
+lakehouse_statement_writes(CmdType command, bool modifying_cte)
+{
+	return command != CMD_SELECT || modifying_cte ||
+		DatumGetInt32(DirectFunctionCall1(pg_trigger_depth, (Datum) 0)) > 0;
+}
+
+/*
+ * Whether a utility command only runs a query or a routine, whose own
+ * statements then decide. Every other command may store what a function or
+ * a scan in it reads (COPY FROM, ALTER TABLE, ANALYZE), so an unknown one
+ * counts among those.
  */
 static bool
-plan_writes(const PlannedStmt *plan)
+utility_only_reads(Node *command)
 {
-	return plan->commandType != CMD_SELECT || plan->hasModifyingCTE;
+	switch (nodeTag(command))
+	{
+		case T_CopyStmt:
+			return !((CopyStmt *) command)->is_from;
+		case T_CallStmt:
+		case T_ClosePortalStmt:
+		case T_CreateTableAsStmt:
+		case T_DeclareCursorStmt:
+		case T_DoStmt:
+		case T_ExecuteStmt:
+		case T_ExplainStmt:
+		case T_FetchStmt:
+		case T_PrepareStmt:
+		case T_RefreshMatViewStmt:
+		case T_TransactionStmt:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static void
+reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
+					 bool readOnlyTree, ProcessUtilityContext context,
+					 ParamListInfo params, QueryEnvironment *queryEnv,
+					 DestReceiver *dest, QueryCompletion *qc)
+{
+	ProcessUtility_hook_type run = prev_scope_utility_hook
+		? prev_scope_utility_hook
+		: standard_ProcessUtility;
+
+	if (utility_only_reads(pstmt->utilityStmt))
+	{
+		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		return;
+	}
+	pg_datalake_core_table_answers_ask(true);
+	PG_TRY();
+	{
+		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		pg_datalake_core_table_answers_ask(false);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -293,7 +361,9 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	{
 		lakehouse_origin_stats_prepare();
 		statement = ++next_statement_id;
-		pg_datalake_core_read_scope_enter(statement, plan_writes(queryDesc->plannedstmt));
+		pg_datalake_core_read_scope_enter(statement,
+										  lakehouse_statement_writes(queryDesc->plannedstmt->commandType,
+																	 queryDesc->plannedstmt->hasModifyingCTE));
 		track_scope(queryDesc, statement);
 	}
 
@@ -364,6 +434,36 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 	PG_END_TRY();
 }
 
+/*
+ * The executor's last phase is the statement's too: it runs AFTER triggers,
+ * and a modifying CTE the query did not read to its end.
+ */
+static void
+reader_scope_exec_finish(QueryDesc *queryDesc)
+{
+	uint64		statement = 0;
+	int			i = query_scope(queryDesc);
+
+	if (i >= 0)
+	{
+		statement = tracked_scopes[i].id;
+		set_scope_running(statement, true);
+	}
+	PG_TRY();
+	{
+		if (prev_scope_finish_hook)
+			prev_scope_finish_hook(queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		if (statement != 0)
+			set_scope_running(statement, false);
+	}
+	PG_END_TRY();
+}
+
 static void
 reader_scope_exec_end(QueryDesc *queryDesc)
 {
@@ -421,6 +521,10 @@ lakehouse_reader_scope_init(void)
 	ExecutorStart_hook = reader_scope_exec_start;
 	prev_scope_run_hook = ExecutorRun_hook;
 	ExecutorRun_hook = reader_scope_exec_run;
+	prev_scope_finish_hook = ExecutorFinish_hook;
+	ExecutorFinish_hook = reader_scope_exec_finish;
+	prev_scope_utility_hook = ProcessUtility_hook;
+	ProcessUtility_hook = reader_scope_utility;
 	prev_scope_end_hook = ExecutorEnd_hook;
 	ExecutorEnd_hook = reader_scope_exec_end;
 	RegisterXactCallback(reader_scope_xact_callback, NULL);

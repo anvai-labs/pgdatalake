@@ -32,10 +32,12 @@
 //! - **It fails no read.** When what the kept pointer names cannot serve the
 //!   scan (its metadata or manifests are gone, it lacks the snapshot or a
 //!   column the scan names), the answer is dropped and the walk asks the
-//!   catalog once more (`CatalogClient::observe_and_plan`).
+//!   catalog once more (`CatalogClient::observe_and_plan`). What only the
+//!   rows show fails one statement: an error drops every kept answer.
 //! - **It decides no write.** A statement that writes uses none, for its
-//!   target or any other table it reads (`scope::must_ask`); the answers it
-//!   receives are kept for the reads that follow.
+//!   target or any other table it reads, nor does what runs inside it or in
+//!   a trigger, nor a command that is not a query (`scope::must_ask`); the
+//!   answers received are kept for the reads that follow.
 //!
 //! An answer is kept and used only while the statement shares (`lakehouse.
 //! reuse_scope`), and only while the catalog's configuration may be kept
@@ -87,7 +89,7 @@ struct Kept {
     epoch: u64,
     /// When the configuration its storage options were merged from may no
     /// longer be used.
-    config_until: Option<Instant>,
+    config_until: Instant,
 }
 
 /// What a lookup notes before it sends the request whose answer may be
@@ -97,18 +99,22 @@ struct Kept {
 pub(crate) struct Asked {
     epoch: u64,
     at: Instant,
-    config_until: Option<Instant>,
+    config_until: Instant,
 }
 
 /// Note what [`remember`] needs, before the request is sent, for the catalog
 /// `catalog` (the lookup's statement key).
+///
+/// A statement may still lend a configuration the backend keeps no longer
+/// (its age passed meanwhile). An answer merged from that one is not kept.
 pub(crate) fn asking(catalog: Option<&[u8; 32]>) -> Asked {
+    let at = Instant::now();
     Asked {
         epoch: epoch(),
-        at: Instant::now(),
+        at,
         config_until: catalog
             .and_then(crate::reuse::config_cache::kept_at)
-            .map(|at| at + crate::reuse::config_cache::max_age()),
+            .map_or(at, |kept| kept + crate::reuse::config_cache::max_age()),
     }
 }
 
@@ -248,14 +254,14 @@ pub(crate) fn seen(table: &[u8; 32], pointer: &str) {
 
 impl Kept {
     fn usable(&self, epoch: u64, age: Duration) -> bool {
-        self.epoch == epoch
-            && self.born.elapsed() < age
-            && self.config_until.is_none_or(|until| Instant::now() < until)
+        self.epoch == epoch && self.born.elapsed() < age && Instant::now() < self.config_until
     }
 }
 
 /// Drop every kept answer: the configuration they were merged from may not
-/// be kept any more, or was replaced.
+/// be kept any more, or was replaced; or a statement failed, which may be
+/// for what a kept answer lacks (a column replaced under its old name), and
+/// the next one must not fail for the same reason.
 pub(crate) fn clear_all() {
     KEPT.with(|map| map.borrow_mut().clear());
 }
@@ -777,16 +783,11 @@ mod tests {
         let origin = Origin::start(table_objects(), METADATA);
         let mut backend = Backend::new(&origin, DEFAULT_AGE);
         assert_eq!(backend.scan().1, catalog(1, 1));
-        let until = KEPT.with(|map| {
-            map.borrow()
-                .values()
-                .next()
-                .and_then(|kept| kept.config_until)
-        });
+        let until = KEPT.with(|map| map.borrow().values().next().map(|kept| kept.config_until));
         assert!(until.is_some_and(|until| until > Instant::now()));
         KEPT.with(|map| {
             for kept in map.borrow_mut().values_mut() {
-                kept.config_until = Some(Instant::now());
+                kept.config_until = Instant::now();
             }
         });
         assert_eq!(
@@ -1040,10 +1041,76 @@ mod tests {
                 let s3 = origin
                     .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
                     .merged_storage(&config);
-                remember([1; 32], [2; 32], &answer, &config, &s3, asking(None));
+                let asked = Asked {
+                    config_until: Instant::now() + MAX_AGE,
+                    ..asking(None)
+                };
+                remember([1; 32], [2; 32], &answer, &config, &s3, asked);
                 assert_eq!(holds(&[1; 32]), place == "nowhere", "{key} in {place}");
             }
         }
+    }
+
+    /// A command that may store what it reads asks, with no statement of its
+    /// own and for the statements inside it, until the outermost one ends.
+    #[test]
+    fn a_command_that_may_store_asks() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        scope::set_asking(true);
+        scope::set_asking(true);
+        let outside = snapshot_of(&origin).1;
+        scope::set_asking(false);
+        // a transaction may end inside the command
+        scope::clear();
+        let inside = backend.scan().1;
+        scope::set_asking(false);
+        assert_eq!(outside, catalog(0, 1));
+        assert_eq!(inside, catalog(0, 1));
+        assert_eq!(backend.scan().1, catalog(0, 0));
+        scope::set_asking(false);
+        assert_eq!(backend.scan().1, catalog(0, 0), "the count stops at zero");
+    }
+
+    /// A configuration a statement still lends after the backend stopped
+    /// keeping it gives an answer no deadline to use: it is not kept.
+    #[test]
+    fn a_configuration_kept_no_longer_leaves_nothing_kept() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+        assert!(client.asking().config_until > Instant::now());
+        assert!(asking(None).config_until <= Instant::now());
+    }
+
+    /// The statistics walk's second load is the one its statement starts
+    /// from: the statement asks for nothing.
+    #[test]
+    fn a_plans_second_walk_serves_its_statement() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        origin.remove(&object_path(LIST));
+        scope::enter_plan();
+        crate::reuse::meter::begin_capture();
+        // a key of its own: the statistics memo may know the usual one
+        origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .stats_head(&["analytics"], "events", None, [91; 32])
+            .unwrap();
+        let planned = crate::reuse::meter::end_capture();
+        scope::leave_plan();
+        // only what the plan hands over may serve the statement
+        clear();
+        scope::enter(91);
+        scope::adopt_plan_loads();
+        let (read, counters) = snapshot_of(&origin);
+        scope::leave(91);
+        assert_eq!(planned, catalog(0, 1));
+        assert_eq!((read.unwrap(), counters), (43, catalog(0, 0)));
     }
 
     /// Creating a table moves the epoch, whatever the catalog answers.

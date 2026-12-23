@@ -1847,7 +1847,7 @@ relsize slice grounds the cost model in Iceberg metadata:
   one load-table request per table, except for a foreign count the count
   path serves (module 06d, 2026-12-18), and at most one configuration request
   per plan, none while the backend keeps the catalog's configuration
-  (2026-12-17; before, two requests per table), and none for a table whose answer the backend kept, within `lakehouse.table_max_age` and with no commit of this instance since (2026-12-22, spec 23 §4). For an
+  (2026-12-17; before, two requests per table), and none for a table whose answer the backend kept, within `lakehouse.table_max_age` and with no commit of this instance since, unless the statement writes (2026-12-22, spec 23 §4). For an
   isolated profile, a superuser can opt into `metadata` for an unbound
   base foreign relation checked as the same role. This resolves the
   requested snapshot and sums checked manifest row counts per plan. A

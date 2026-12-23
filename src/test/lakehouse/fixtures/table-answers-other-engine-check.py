@@ -206,6 +206,117 @@ def modifying_cte(t):
     assert rows == ["4"], ("DELETE in a CTE", rows)
 
 
+def unread_cte(t):
+    """A modifying CTE the query does not read runs as the executor ends."""
+    prepared = f"{t.name}_unread"
+    t.managed().keep()
+    t.run("SET plan_cache_mode = force_generic_plan")
+    t.run(f"PREPARE {prepared}(bigint) AS WITH d AS (DELETE FROM {t.name} WHERE k = $1) SELECT 1")
+    t.run(f"EXECUTE {prepared}(100)")
+    t.keep()
+    t.commit("4")
+    assert t.run(f"EXECUTE {prepared}(4)") == ["1"]
+    t.run("RESET plan_cache_mode")
+    assert t.catalog_rows() == [1, 2, 3], ("an unread DELETE", t.catalog_rows())
+
+
+def triggers(t):
+    """What a trigger reads decides what it writes, whenever it fires: before
+    or after a row, for COPY, and deferred to the commit."""
+    t.foreign()
+    top = f"(SELECT max(k) FROM {t.name})"
+    t.run(f"CREATE TEMP TABLE {t.name}_seen (fired text, top bigint)")
+    t.run(f"CREATE FUNCTION {t.name}_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          f"INSERT INTO {t.name}_seen SELECT TG_ARGV[0], x FROM {top} m(x); RETURN NEW; END $$")
+    t.run(f"CREATE FUNCTION {t.name}_read() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; BEGIN "
+          f"v := {top}; NEW.top := v; RETURN NEW; END $$")
+    value = 4
+    for fired, clause, act in (
+            ("before", "BEFORE INSERT", "INSERT INTO {0} VALUES (0, 0)"),
+            ("after", "AFTER INSERT", "INSERT INTO {0} VALUES (0, 0)"),
+            ("copy", "BEFORE INSERT", "COPY {0} FROM PROGRAM 'echo 0,0' WITH (FORMAT csv)"),
+            ("deferred", "deferred", "INSERT INTO {0} VALUES (0, 0)")):
+        table = f"{t.name}_{fired}"
+        t.run(f"CREATE TEMP TABLE {table} (k bigint, top bigint)")
+        if fired == "deferred":
+            t.run(f"CREATE CONSTRAINT TRIGGER g AFTER INSERT ON {table} INITIALLY DEFERRED "
+                  f"FOR EACH ROW EXECUTE FUNCTION {t.name}_note('{fired}')")
+        elif clause.startswith("BEFORE"):
+            t.run(f"CREATE TRIGGER g {clause} ON {table} FOR EACH ROW EXECUTE FUNCTION {t.name}_read()")
+        else:
+            t.run(f"CREATE TRIGGER g {clause} ON {table} FOR EACH ROW "
+                  f"EXECUTE FUNCTION {t.name}_note('{fired}')")
+        t.keep()
+        t.commit(str(value))
+        t.run(act.format(table))
+        source = table if clause.startswith("BEFORE") else f"{t.name}_seen WHERE fired = '{fired}'"
+        got = t.run(f"SELECT max(top) FROM {source}")
+        assert got == [str(value)], (fired, got, value)
+        value += 1
+
+
+def analyze(t):
+    """ANALYZE stores what it reads, past the age."""
+    t.foreign().keep()
+    t.commit("4, 5, 6, 7")
+    t.run(f"ANALYZE {t.name}")
+    got = t.run(f"SELECT reltuples FROM pg_class WHERE oid = '{t.name}'::regclass")
+    assert got == ["7"], ("ANALYZE", got)
+
+
+def replaced_column(t):
+    """A column replaced under its old name: only the rows show it, so one
+    statement fails, and the next one reads the table."""
+    t.foreign()
+    trino(f"ALTER TABLE {t.remote} ADD COLUMN v varchar")
+    trino(f"INSERT INTO {t.remote} VALUES (4, 'x')")
+    t.run(f"ALTER FOREIGN TABLE {t.name} ADD COLUMN v text")
+    t.run(f"SELECT v FROM {t.name}")
+    t.keep()
+    trino(f"ALTER TABLE {t.remote} DROP COLUMN v")
+    trino(f"ALTER TABLE {t.remote} ADD COLUMN v bigint")
+    t.commit("(5, 50)")
+    t.run(f"ALTER FOREIGN TABLE {t.name} ALTER COLUMN v TYPE bigint")
+    query = f"SELECT k, v FROM {t.name} WHERE k > 3 ORDER BY k"
+    t.run(query, "22P02")
+    assert t.run(query) == ["4|", "5|50"], "the statement after the failed one"
+
+
+def one_statement_one_snapshot(t):
+    """A tag and a time name another snapshot once the table has moved: a
+    second scan of one statement does not follow."""
+    t.foreign().keep()
+    trino(f"ALTER TABLE {t.remote} ADD COLUMN extra bigint")
+    t.commit("(4, 40)")
+    t.run(f"ALTER FOREIGN TABLE {t.name} ADD COLUMN extra bigint")
+    for selector in ("FOR VERSION AS OF 'main'", f"FOR TIMESTAMP AS OF '{trino('SELECT current_timestamp(6)')}'"):
+        # each round starts from the kept answer of the first commit
+        t.run("SET lakehouse.stats_source = recorded")
+        query = (f"SELECT count(*) FROM (SELECT k FROM {t.name} {selector}) a "
+                 f"FULL JOIN (SELECT k, extra FROM {t.name} {selector}) b USING (k) "
+                 "WHERE a.k IS NULL OR b.k IS NULL")
+        try:
+            got = t.run(query)
+        except AssertionError:
+            continue  # refused: the statement can be run again
+        assert got == ["0"], (selector, got)
+    t.run("RESET lakehouse.stats_source")
+
+
+def managed_new_column(t):
+    """A managed table attached after another engine added a column, while
+    the backend keeps an answer the foreign table left."""
+    t.foreign().keep()
+    trino(f"ALTER TABLE {t.remote} ADD COLUMN extra bigint")
+    t.commit("(4, 40)")
+    managed = f"{t.name}_managed"
+    t.run(f"CREATE TABLE {managed} (k bigint, extra bigint) USING lakehouse WITH (write_mode='cow')")
+    t.run("SET lakehouse.stats_source = recorded")
+    t.run(f"SELECT lakehouse.attach_table('{managed}'::regclass, '{t.ns}.{t.name}', 's')")
+    assert t.run(f"SELECT max(extra) FROM {managed}") == ["40"]
+    t.run("RESET lakehouse.stats_source")
+
+
 def reads_still_keep(t):
     """The rule ends with the writing statement: a read after it is served."""
     t.foreign().keep()
@@ -215,9 +326,10 @@ def reads_still_keep(t):
     assert t.loads(f"SELECT count(k) FROM {t.name}")[1:] == (0, 1), "the next read uses the kept answer"
 
 
-STOCK = [new_column, expired_files, insert_missing_rows]
+STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column]
 FORK = [reads_still_keep, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
-        delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte]
+        delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
+        one_statement_one_snapshot, managed_new_column]
 
 
 def main():

@@ -789,7 +789,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             let (observation, plan) = client.observe_and_plan(
                 &ns_levels,
                 &table,
-                selector.is_some(),
+                crate::session::names_snapshot(selector.as_ref()),
                 &columns,
                 |observation| {
                     observation.plan_interruptible(
@@ -4344,6 +4344,31 @@ pub const PG_DATALAKE_CATALOG_CONCURRENCY_MAX: i32 = 32;
 
 /// The default of `lakehouse.catalog_concurrency`.
 pub const PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT: i32 = 8;
+
+/// Begin (`true`) or end a command that is no executor statement and may
+/// store what is read in it: until it ends no table answer kept from an
+/// earlier statement is used (spec 23 §4). Calls nest and must balance.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_table_answers_ask(begin: bool) {
+    contained("table answers ask", (), || {
+        crate::reuse::scope::set_asking(begin);
+    });
+}
+
+/// A statement failed: drop every table answer this backend keeps, so that
+/// the next one cannot fail for what a kept answer lacks (spec 23 §4).
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_table_answers_drop() {
+    contained("table answers drop", (), || {
+        crate::reuse::table_answers::clear_all();
+    });
+}
 
 /// Enter the scope of the planning cycle the host begins (spec 23 §4):
 /// until `pg_datalake_core_plan_scope_leave` the table walks the planner
@@ -9179,15 +9204,21 @@ unsafe fn inventory_plan(
             }
         };
         let unavailable = std::cell::Cell::new(false);
-        let walked = client.observe_and_plan(&levels, &table, selector.is_some(), &[], |read| {
-            unavailable.set(!valid(read.metadata()));
-            if unavailable.get() {
-                return Err(crate::storage::StorageError::Config(
-                    "inventory pin is absent or ambiguous".into(),
-                ));
-            }
-            read.plan(selector.as_ref(), None)
-        });
+        let walked = client.observe_and_plan(
+            &levels,
+            &table,
+            crate::session::names_snapshot(selector.as_ref()),
+            &[],
+            |read| {
+                unavailable.set(!valid(read.metadata()));
+                if unavailable.get() {
+                    return Err(crate::storage::StorageError::Config(
+                        "inventory pin is absent or ambiguous".into(),
+                    ));
+                }
+                read.plan(selector.as_ref(), None)
+            },
+        );
         let (read, plan) = match walked {
             Err(_) if unavailable.get() => {
                 return Err(ReadError(

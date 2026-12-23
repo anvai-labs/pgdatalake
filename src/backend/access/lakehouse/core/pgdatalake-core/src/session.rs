@@ -938,10 +938,13 @@ impl CatalogClient {
     > {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
-        let (observation, plan) =
-            self.observe_and_plan(namespace, table, selector.is_some(), &[], |observation| {
-                observation.plan(selector, predicate)
-            })?;
+        let (observation, plan) = self.observe_and_plan(
+            namespace,
+            table,
+            names_snapshot(selector),
+            &[],
+            |observation| observation.plan(selector, predicate),
+        )?;
         let schema = observation.schema()?;
         Ok((
             plan,
@@ -962,9 +965,9 @@ impl CatalogClient {
     /// final.
     ///
     /// When an earlier scan of the statement already took the observation,
-    /// only a scan with a selector (`pinned`) is planned again, and the
-    /// statement's observation stays: the selector names its own snapshot.
-    /// Any other scan would read another snapshot than the earlier one did,
+    /// only a scan of a snapshot named by its id (`pinned`,
+    /// [`names_snapshot`]) is planned again, and the statement's observation
+    /// stays. Any other scan, one of a tag or a time included, would read another snapshot than the earlier one did,
     /// so its error stands; the answer is dropped all the same, and the
     /// statement succeeds when it is run again.
     pub(crate) fn observe_and_plan<P>(
@@ -1392,6 +1395,18 @@ impl CatalogClient {
         crate::stats_head::remember(&key, stats.clone());
         Ok((stats, false))
     }
+}
+
+/// Whether `selector` names one snapshot whatever metadata resolves it: by
+/// its id. A timestamp, a tag or a branch names another one once the table
+/// has moved.
+pub(crate) fn names_snapshot(
+    selector: Option<&crate::catalog::metadata::SnapshotSelector>,
+) -> bool {
+    matches!(
+        selector,
+        Some(crate::catalog::metadata::SnapshotSelector::Id { .. })
+    )
 }
 
 #[cfg(test)]

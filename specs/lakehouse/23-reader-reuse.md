@@ -800,27 +800,37 @@ the request that returned the answer was sent.
 **A kept answer fails no read.** When a scan or a statistics walk cannot be
 planned from a kept answer (its metadata or manifests are gone, or its
 metadata lacks the snapshot the selector names), or when the kept schema
-lacks a column the scan reads, the answer is dropped and the table is loaded
+lacks a column of a name the scan reads, the answer is dropped and the table is loaded
 and planned once more in the same statement. The catalog's own answer is
 final. A table whose local definition names a column the catalog's schema
 does not have therefore costs one load-table request in each statement that
 reads that column. When an earlier scan of the statement already planned
-from the kept answer, only a scan that names its snapshot is planned again;
-any other would read another snapshot than the earlier scan did, so its
-error stands, the answer is dropped, and the statement can be run again. A
-data file expired after the scan was planned fails the read, as before.
+from the kept answer, only a scan that names its snapshot by id is planned
+again; any other, one of a tag or a time included, would read another
+snapshot than the earlier scan did, so its error stands. What only the rows
+show fails the statement as well: a column another engine replaced under
+its old name with another type, or a data file expired after the scan was
+planned. An error does not repeat for the age, though: a statement or a
+subtransaction that fails drops every answer the backend keeps, so the next
+one asks the catalog.
 
 **A kept answer decides no write.** A statement that writes, by its own
 command (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) or in a CTE, uses no kept
 answer: not for its target, not for another table it reads, not in its
-planning, and not in the statements of a function it calls. Each table it
+planning, and not in the statements of a function it calls. Neither does
+what runs in a trigger, whenever it fires (for `COPY`, or deferred to the
+commit), nor what runs in a utility command, unless that command only runs
+a query or a routine: `COPY … FROM`, `ALTER TABLE` and `ANALYZE` ask, and
+so does autovacuum. Each table such a statement
 reads costs the requests it cost before answers were kept. Otherwise a
 `DELETE` could miss a row another engine had committed and report success,
 and an `INSERT … WHERE NOT EXISTS` could store that row twice. The answers
 such a statement receives are kept for the reads that follow, and its write
-session asks the catalog as before (§4). `CREATE TABLE AS`, `COPY` of a
-query and `REFRESH MATERIALIZED VIEW` run a query that only reads, and read
-as it would.
+session asks the catalog as before (§4). `CREATE TABLE AS`, `COPY … TO`
+and `REFRESH MATERIALIZED VIEW` run a query that only reads, and read as it
+would. The rule is one statement's: a value an earlier `SELECT` of the
+transaction or the routine read, and a later statement writes, is as old as
+that read was.
 
 **What is never kept.** An answer whose catalog sends storage credentials
 with the configuration or the table. A lookup with no observation key also
@@ -856,8 +866,9 @@ configuration's.
   a fresh pointer with the same fault to none;
 - the scans of one statement to one snapshot when a later one finds the kept
   answer outdated;
-- a writing statement, its plan and the statements inside it to no kept
-  answer;
+- a writing statement, its plan and the statements inside it, and a command
+  that may store what it reads, to no kept answer;
+- a configuration the backend keeps no longer to nothing kept;
 - storage keys in the catalog's defaults, its overrides or the table's
   configuration to nothing kept, and a table creation or a commit sent
   during a batch to no answer kept before it;
@@ -870,9 +881,11 @@ sends nothing, a Trino commit is unseen within the age and seen at zero,
 an FDW insert from another backend or from the backend itself is read by
 the next statement. `table-answers-other-engine-check.py` runs the two rules
 above with Trino as the other engine: a new snapshot, a new column and
-expired files are read at once, and a `DELETE`, an `UPDATE`, an anti-join
-`INSERT`, a prepared statement, a CTE and a function all see the other
-engine's row; the stock package runs the cases it has.
+expired files are read at once, a replaced column fails one statement, and
+two scans of a tag or a time read one snapshot; a `DELETE`, an `UPDATE`, an
+anti-join `INSERT`, a prepared statement, a CTE, read or not, a function, a
+trigger and `ANALYZE` all see the other engine's row. The stock package runs
+the cases it has.
 `table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the
