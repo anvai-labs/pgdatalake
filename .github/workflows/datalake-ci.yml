@@ -568,6 +568,14 @@ jobs:
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/scan-helper-parity-check.py
           pg_ctl -D "$BUDGET_PGHOST/data" -m fast -w stop
+          # a commit of unknown outcome holds every table answer off for the
+          # setting's ceiling, ten minutes (spec 23 §4): a cluster of its own
+          HOLD_PGHOST="$RUNNER_TEMP/hold-smoke"
+          mkdir -m 700 "$HOLD_PGHOST"
+          initdb -D "$HOLD_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$HOLD_PGHOST/data" -l "$HOLD_PGHOST/server.log" -o "-k $HOLD_PGHOST -p 52599 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          PGHOST="$HOLD_PGHOST" PGPORT=52599 python3 src/test/lakehouse/fixtures/table-answers-hold-check.py
+          pg_ctl -D "$HOLD_PGHOST/data" -m fast -w stop
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py

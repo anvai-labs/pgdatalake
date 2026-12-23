@@ -758,8 +758,10 @@ same handles and the same validation (§6).
 and only while the backend keeps the catalog's configuration
 (`lakehouse.cache_catalog_config` on and `lakehouse.catalog_config_ttl`
 above zero). An answer carries the storage options merged from that
-configuration, so it is used for the shorter of the two ages, and any change
-of either configuration setting drops every kept answer.
+configuration, so it ends when that configuration may no longer be used or
+the setting's age has passed, whichever comes first; any change of either
+configuration setting drops every kept answer. Ages count from just before
+the request that returned the answer was sent.
 
 **What ends a kept answer.**
 
@@ -779,17 +781,20 @@ of either configuration setting drops every kept answer.
   any answer. A commit the catalog applies later still than that can go
   unseen for up to the age.
 - A fresh answer that names another pointer than one kept for the same
-  table, under any storage credentials of the same catalog and token, moves
-  the count: another engine's commit seen by one lookup, or by a write
-  session, ends every kept answer. A copy-on-write `DELETE`, `UPDATE` or
+  table, under any storage credentials of the same catalog and token, drops
+  those answers; when one of them could still have been used, it moves the
+  count: another engine's commit seen by one lookup, or by a write session,
+  ends every kept answer. An answer no lookup could use any more moves
+  nothing. A copy-on-write `DELETE`, `UPDATE` or
   `TRUNCATE` whose scan took a kept answer from before another engine's
   commit fails with 40001 once, as a real race does, and its retry scans the
   write's base.
 - A failure: a refusal or a 404 for the table drops its answer and fails
   the walk, as without kept answers. A kept pointer whose metadata cannot
-  be read drops the answer, and the table is loaded again in the same
-  lookup; a pointer the catalog has just given that cannot be read fails
-  the walk and is not kept.
+  be read, or whose metadata lacks the snapshot a selector names, drops the
+  answer, and the table is loaded again in the same lookup; a pointer the
+  catalog has just given that cannot be read fails the walk and is not
+  kept.
 - A change of the setting, including `RESET`, a rollback and the end of a
   `SET LOCAL`, drops every answer the backend kept.
 
@@ -826,13 +831,20 @@ configuration's.
 - other credentials to another key, and a vending catalog to nothing kept;
 - a statement that shares nothing, or a configuration not kept, to nothing
   kept;
-- a dead kept pointer to one more load-table request, and a fresh unreadable
-  one to none;
+- a dead kept pointer, or a selector naming a snapshot the kept pointer
+  lacks, to one more load-table request, and a fresh unreadable pointer to
+  none;
+- an answer's age to count from its request, and its end to the
+  configuration's;
+- an answer no lookup could use any more to move nothing;
 - a new setting to an empty memory.
 `table-answers-check.py` pins it against the live catalog: a kept answer
 sends nothing, a Trino commit is unseen within the age and seen at zero,
-and an FDW insert from another backend or from the backend itself is read
-by the next statement. `fdw-dynamic-stats-check.py` pins a two-table plan
+an FDW insert from another backend or from the backend itself is read by
+the next statement. `table-answers-hold-check.py`, on a cluster of its
+own since the hold lasts the ceiling, pins the hold: a commit a proxy
+answers with 503 makes each of a backend's next statements ask the
+catalog again. `fdw-dynamic-stats-check.py` pins a two-table plan
 to no catalog request once its answers are kept. The fixtures that pin
 per-statement request shapes, or read after another engine's commit in one
 backend, set the age to zero. A fixture that ends a commit with its outcome

@@ -938,8 +938,24 @@ impl CatalogClient {
     > {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
+        let key = self.observation_key(namespace, table);
+        let kept = key.as_ref().is_some_and(table_answers::holds);
         let observation = self.observe(namespace, table)?;
-        let plan = observation.plan(selector, predicate)?;
+        let (observation, plan) = match observation.plan(selector, predicate) {
+            Ok(plan) => (observation, plan),
+            // a kept answer whose metadata does not have the snapshot the
+            // selector names (another engine committed it since): drop it
+            // and plan from the catalog's answer
+            Err(_) if kept && selector.is_some() => {
+                if let Some(key) = key.as_ref() {
+                    table_answers::forget(key);
+                }
+                let (_, _, observation) = self.load_observed(namespace, table, key)?;
+                let plan = observation.plan(selector, predicate)?;
+                (observation, plan)
+            }
+            Err(error) => return Err(error),
+        };
         let schema = observation.schema()?;
         Ok((
             plan,
@@ -966,13 +982,13 @@ impl CatalogClient {
             return Ok((table_answers::as_load(pointer), s3));
         }
         let (config, asked) = self.lent_config()?;
-        let asked_at = table_answers::epoch();
+        let noted = self.asking();
         match self.rest.load_table(namespace, table) {
             Ok(lt) => {
                 let s3 = self.s3_client.merged(&config);
                 if let Some(observed) = observed {
                     if let Some(identity) = self.table_identity(namespace, table) {
-                        table_answers::remember(observed, identity, &lt, &config, &s3, asked_at);
+                        table_answers::remember(observed, identity, &lt, &config, &s3, noted);
                     }
                 }
                 Ok((lt, s3))
@@ -1170,11 +1186,15 @@ impl CatalogClient {
             .map(|(_, _, observation)| observation)
     }
 
-    /// The key an observation of `namespace.table` is kept under: one
-    /// catalog and token, one set of storage credentials, and one table.
-    /// None for a client that shares nothing (a token provider).
+    /// What a lookup notes before its load-table request, for the answer it
+    /// may keep (spec 23 §4).
+    pub(crate) fn asking(&self) -> table_answers::Asked {
+        table_answers::asking(self.statement_key.as_ref())
+    }
+
     /// The table under its catalog and token, without the storage
     /// credentials: the same for every set of credentials that reads it.
+    /// None for a client that shares nothing (a token provider).
     pub(crate) fn table_identity(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
         self.statement_key.map(|catalog| {
             let mut hex = String::with_capacity(2 * catalog.len());
@@ -1185,6 +1205,9 @@ impl CatalogClient {
         })
     }
 
+    /// The key an observation of `namespace.table` is kept under: one
+    /// catalog and token, one set of storage credentials, and one table.
+    /// None for a client that shares nothing (a token provider).
     pub(crate) fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
         let s3 = &self.s3_client;
         self.statement_key.map(|catalog| {
@@ -1249,7 +1272,7 @@ impl CatalogClient {
                                 &lt,
                                 &batched.config,
                                 &batched.s3,
-                                batched.asked_at,
+                                batched.asked,
                             );
                         }
                     }
@@ -1284,11 +1307,17 @@ impl CatalogClient {
         if let Some(stats) = crate::stats_head::lookup(&key, &lt.metadata_location, table_uuid) {
             return Ok((stats, true));
         }
-        let observation = match Self::observe_loaded(&lt.metadata_location, &s3, None) {
-            Ok(observation) => observation,
-            // a kept answer whose pointer cannot be read any more: drop it
-            // and walk the table afresh; a pointer the catalog just gave
-            // that cannot be read fails the walk, and is not kept either
+        // A kept answer whose pointer cannot be read any more, or whose
+        // metadata does not have the snapshot the selector names: drop it
+        // and walk the table afresh. A pointer the catalog has just given
+        // that cannot be read fails the walk, and is not kept either.
+        let first =
+            Self::observe_loaded(&lt.metadata_location, &s3, None).and_then(|observation| {
+                let plan = observation.plan(selector, None)?;
+                Ok((observation, plan))
+            });
+        let (lt, observation, plan) = match first {
+            Ok((observation, plan)) => (lt, observation, plan),
             Err(error) => {
                 if let Some(observed) = self.observation_key(namespace, table) {
                     table_answers::forget(&observed);
@@ -1300,10 +1329,10 @@ impl CatalogClient {
                 if let Some(observed) = self.observation_key(namespace, table) {
                     scope::remember_plan_load(observed, lt.metadata_location.clone(), s3);
                 }
-                observation
+                let plan = observation.plan(selector, None)?;
+                (lt, observation, plan)
             }
         };
-        let plan = observation.plan(selector, None)?;
         plan.validate_task_readers(false)?;
         let schema = observation.schema()?;
         let stats = crate::stats_head::compose(

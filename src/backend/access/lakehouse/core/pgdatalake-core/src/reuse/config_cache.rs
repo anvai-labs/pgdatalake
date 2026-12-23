@@ -125,6 +125,21 @@ pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
     })
 }
 
+/// When the configuration kept for the catalog `key` was learned, while it
+/// may be used.
+pub(crate) fn kept_at(key: &[u8; 32]) -> Option<Instant> {
+    if !enabled() {
+        return None;
+    }
+    let age = AGE.with(Cell::get);
+    KEPT.with(|kept| {
+        kept.borrow()
+            .get(key)
+            .map(|(at, _)| *at)
+            .filter(|at| at.elapsed() < age)
+    })
+}
+
 /// Keep the configuration learned for the catalog `key`, when it may be kept.
 pub(crate) fn remember(key: [u8; 32], config: CatalogConfig) {
     if !enabled() || !cacheable(&config) {
