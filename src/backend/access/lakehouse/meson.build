@@ -40,6 +40,7 @@ lakehouse_sources = files(fs.read('stock/SHARED_SOURCES').split())
 lakehouse_sources += files(
   'tableam.c',
   'publisher.c',
+  'publish_policy.c',
   'managed_credentials.c',
   'managed_lookup.c',
   'managed_send.c',
@@ -101,7 +102,7 @@ if host_system == 'darwin'
 endif
 
 install_data(
-  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--1.48--0.1.sql'],
+  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--1.48--0.1.sql'],
   install_dir: dir_data_extension,
 )
 
@@ -114,7 +115,8 @@ tests += {
   'sd': meson.project_source_root() / 'src/test/regress/lakehouse',
   'bd': meson.current_build_dir(),
   'regress': {
-    'sql': ['version', 'scan_files', 'file_inventory', 'rewrite_data_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'cte_pivot', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats'],
+    'sql': ['version', 'scan_files', 'file_inventory', 'rewrite_data_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'cte_pivot', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher',
+      'publish_policy', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats'],
     'test_kwargs': {'timeout': 120},
     'deps': [lakehouse],
   },

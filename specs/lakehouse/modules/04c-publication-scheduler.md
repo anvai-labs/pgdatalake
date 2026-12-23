@@ -3,9 +3,9 @@
 **Status · 2026-12-23.** A design for the R2 train of the
 [roadmap](../12-roadmap.md#release-trains). All five slices of
 [Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
-status view below are what the worker and extension 0.6 do. The
-[load drill](#the-load-drill) held the gate's bound at the default settings;
-at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
+status view below are what the worker and extension 0.7 do. The
+[load drill](#the-load-drill) held the gate's bound at the default settings of
+its day, a delay of 60 s; at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
 run and went over it in two, for a cause not measured.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
@@ -36,24 +36,78 @@ was slow or failing; [the status view](#status) does since slice 3.
 A table is **due** when either holds:
 
 - **Age.** Its oldest unpublished segment was staged at least
-  `lakehouse.publish_max_delay` ago.
-- **Size.** Its unpublished payload bytes reach `lakehouse.publish_target_bytes`.
+  `publish_max_delay` ago.
+- **Size.** Its unpublished payload bytes reach `publish_target_bytes`.
+
+Either rule can be off for a table, and the other then decides alone. With the
+age off, rows that never reach the size wait, and the [status view](#status)
+shows how long they have.
 
 Each cycle, the worker publishes the due tables, oldest segment first, and
-leaves the others to coalesce. The next cycle starts at the earliest of: the
-age deadline of a table it left, and `publish_max_delay` or
-`publish_max_lag` after this cycle started. The time the cycle took comes
-off the sleep, which never falls below one second.
+leaves the others to coalesce. The next cycle starts at the earliest age
+deadline of a table it left, and no later after this cycle started than
+`lakehouse.publish_max_lag`, the instance's `publish_max_delay`, or the
+shortest delay among the tables with `auto_publish`. The time the cycle took
+comes off the sleep, which never falls below one second.
 
-| Setting | Default | Range | Meaning |
+### Where a table's values come from
+
+Each value is looked up on its own. The most specific place that sets it wins:
+
+1. the table: `ALTER TABLE t SET (publish_max_delay = '6h')`;
+2. the foreign server it is attached to: `ALTER SERVER s OPTIONS (ADD publish_max_delay '6h')`;
+3. the instance: `lakehouse.publish_max_delay` in the server configuration.
+
+| Value | Default | Range | Off |
 |---|---|---|---|
-| `lakehouse.publish_max_delay` | 60 s | 5 s to 300 s | The longest a committed segment waits before its table is due. |
-| `lakehouse.publish_target_bytes` | 128 MiB | 1 MiB to 4 GiB | Pending payload bytes that make a table due before its age deadline. |
-| `lakehouse.publish_max_lag` | 30 s | unchanged | The fallback scan interval. It no longer decides how often a table publishes, and a value above `publish_max_delay` has no effect. |
+| `publish_max_delay` | 1 hour | 5 seconds to 30 days | `off`; `-1` for the instance |
+| `publish_target_bytes` | 128 MiB | 1 MiB to 4 GiB | `off`; `-1` for the instance |
+| `lakehouse.publish_max_lag` | 30 s | 0 to 2147483 s | instance only: the longest time between two cycles |
 
-All three follow a configuration reload. A per-table override waits for the
-option store that the stock managed package introduces, so that a table's
-options live in one place on both packages.
+```sql
+-- size alone: a table that receives rows without a pattern
+ALTER TABLE events SET (publish_max_delay = 'off', publish_target_bytes = '128MB');
+-- which values apply to a table, and where each comes from
+SELECT * FROM lakehouse.publish_policy('events');
+```
+
+A table or server that turns both rules off itself is refused when it does:
+`auto_publish = off` says that. Rules turned off in two different places can
+still leave a table with none. It is then never due, and the view shows both
+values as NULL.
+
+`publish_policy.c` owns the names, units, bounds, the lookup and the rule. The
+worker asks it whether a table is due and how long to wait. The table's values
+are reloptions, beside `auto_publish` and `write_mode`; the option store that
+the stock managed package introduces replaces that one source.
+
+The two options on a server are for the managed tables attached to it. A
+foreign table on the same server does not read them, and its statements are
+not refused because of them.
+
+**Going back.** A library older than 0.7 knows neither the two names nor the
+wider range of the instance's settings. Before going back to one:
+
+- **Tables.** `ALTER TABLE ... RESET (publish_max_delay, publish_target_bytes)`
+  on each table that sets them. The older library cannot open such a table, so
+  it cannot reset it either.
+- **Servers.** `ALTER SERVER ... OPTIONS (DROP publish_max_delay, DROP
+  publish_target_bytes)`, naming those that are set. Under the older library
+  every read of a foreign table on such a server fails. The options can still
+  be dropped there.
+- **Instance.** Set `lakehouse.publish_max_delay` to a value from 5 to 300
+  seconds, and `lakehouse.publish_target_bytes` to one from 1 MB to 4 GB. The
+  older library drops any other value with a warning and uses its own
+  defaults, 60 s and 128 MB, as it does for a setting that is not there.
+- **View.** `lakehouse.publication_status` and `lakehouse.publish_policy()` of
+  extension 0.7 fail under the older library, which lacks their functions.
+
+An option changes the next cycle. An instance value follows a configuration
+reload.
+
+**Choosing.** A short delay makes rows visible to other engines sooner and
+writes more, smaller files. The size is measured on the staged payload, before
+Parquet encodes it, so the files come out smaller than the target.
 
 ### What the age measures
 
@@ -63,16 +117,21 @@ than the time since commit: a table can become due early after a long
 transaction, never late. The promise is therefore one-sided.
 
 > With a healthy catalog and store, a committed segment's table is due
-> within `publish_max_delay` of its commit. A table that a cycle left is
+> within its `publish_max_delay` of the commit. A table that a cycle left is
 > taken by a cycle that starts within one second of its deadline, once the
 > cycle then running is over. A segment that no cycle has seen, or a table
 > that becomes due by size, is taken by the next cycle, which starts at most
-> `min(publish_max_lag, publish_max_delay)` after the one before started,
+> the shorter of `publish_max_lag` and that delay after the one before started,
 > or one second after that one ends if it took longer. That is within
 > `publish_max_delay` of the segment's commit unless the cycle then running
 > lasts longer. It can be past the segment's
 > age deadline by as long as its transaction was open before the last scan,
 > because the age counts from the transaction's start.
+>
+> The worker knows a delay from its last scan. One that is set or shortened
+> after it, on a table, on its server or with a new table, counts from the next
+> scan, so the first segment after the change can be taken up to that scan
+> late: at most `publish_max_lag`, or the instance's delay if that is shorter.
 
 One worker publishes one table at a time. The time it spends uploading and
 committing the tables ahead of a given one, and that table's own publish,
@@ -81,7 +140,7 @@ come after that and are reported, not bounded. The R2 gate's
 staging to the commit that marks it published.
 
 A short `publish_max_lag` alone no longer publishes fast: the shortest wait
-for a small table is `publish_max_delay`, whose minimum is 5 s.
+for a small table is its `publish_max_delay`, whose minimum is 5 s.
 
 ### What the size measures
 
@@ -149,17 +208,22 @@ barrier over two tables its callers cannot read. Any role with `USAGE` on the
 | `auto_publish` | Whether the worker drains it. |
 | `pending_segments`, `pending_rows`, `pending_bytes` | Unpublished work. |
 | `oldest_staged_at`, `oldest_age` | The age rule's input. |
-| `due` | Whether either rule holds now (`lakehouse.publication_due`, the worker's predicate). The worker acts on it only when `auto_publish` is true and no backoff applies. |
+| `max_delay`, `max_delay_source`, `target_bytes`, `target_bytes_source` | The table's own values and whether each comes from the `table`, its `server` or the `instance` (extension 0.7). A NULL value beside a source means that rule is off. |
+| `due` | Whether either rule holds now under those values (`lakehouse.publication_due`, the worker's predicate). The worker acts on it only when `auto_publish` is true and no backoff applies. |
 | `last_attempt_at`, `last_success_at` | From the state row. |
 | `consecutive_failures`, `last_error_sqlstate`, `last_error` | From the state row. |
 | `retry_after` | When the backoff ends, if one applies. |
 
-`auto_publish` opens the table as the worker's discovery does. A query on the
-view therefore waits behind an `ACCESS EXCLUSIVE` lock on a listed table. The
-predicate reports false for a table whose options it cannot load, and at
-present it also does so when that wait is cancelled or times out, without an
-error. Fixing that belongs to the predicate (`lakehouse_publisher_scoped`) and
-is owed.
+`auto_publish` and each value that the table sets itself are read from
+`pg_class`, as the worker reads them for its scan. Nothing here opens the
+table, so a query on the view never waits for a session that holds one, and a
+table locked against readers keeps its place in the worker's scan. A value the
+table does not set is looked up on its server, through
+`lakehouse.managed_tables`, and then comes from the instance. That lookup
+waits for a session that holds `managed_tables` against readers, as `VACUUM
+FULL` of it does; a cancel or a timeout ends the statement. A table whose options cannot be
+read shows `auto_publish` as false and no policy; the cause is in the log and
+the other rows are whole.
 
 `due` reads the clock at each call, like the worker.
 
@@ -200,6 +264,11 @@ within the table's delay plus one worker sleep. The worker's sleep is the
 smaller of `publish_max_lag` and `publish_max_delay` and never under one
 second, so the drill's bound is
 `publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))`.
+*(2026-12-23: the drill and its receipts are older than the values a table or
+its server can set and the one-hour default. It reads the instance's settings
+alone, so its bound is that of a table that sets no delay, on a server that
+sets none. "The defaults" in this section are a delay of 60 s and a sleep of
+30 s.)*
 
 A worker that finds a segment just short of its deadline wakes again one floor
 second later, so on a healthy worker a segment can wait `publish_max_delay`
@@ -324,3 +393,35 @@ Each is written to fail first.
    never taken, as today.
 6. A manual publish of a table in backoff succeeds and clears the count.
 7. Restart with pending segments: they are due by their original `staged_at`.
+8. Each table by its own policy in one worker, under a scan interval of 30 s:
+   a table at 5 s and one whose server says 5 s publish at their deadline, and
+   one with the age off waits for its size.
+9. Who drives the scan. A table with the age off and a table that did not opt
+   in do not make the worker scan more often; the instance's delay bounds the
+   scan while no table follows it; and a table locked against readers delays
+   neither the worker nor the status view.
+10. Each value finds its own source, and a foreign table on a server that
+    carries the publish options is not refused on use (`publish_policy.sql`).
+11. A role that may not SELECT a table learns its policy from no function, and
+    the options are read safely while the caches are discarded at every
+    chance (`publish_policy.sql`).
+12. A timeout during the policy lookup ends the statement; it is not taken for
+    options that cannot be read.
+
+Cases 8, 9 and 12 are cases F to I of
+[publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
+
+## Superseded
+
+On 2026-12-23 the instance-wide settings stopped being the only ones, and the
+default age moved from 60 seconds to one hour. The old default wrote up to 1,440
+small files a day for a table with a trickle of rows, and nobody could trade
+latency for file size per table or let the size decide alone. The age was
+limited to 300 seconds.
+
+On 2026-12-23 the worker's scan and the status view stopped opening a table to
+read its options. Both waited behind an `ACCESS EXCLUSIVE` lock on a table
+with pending rows, and while the worker waited it published no other table.
+Both read `pg_class` now. A cancel or a timeout during the read was taken for
+options that cannot be read, and the predicate then answered false; it ends
+the statement now.

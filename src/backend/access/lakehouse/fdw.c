@@ -28,6 +28,9 @@
 #include "foreign/foreign.h"
 #include "optimizer/planmain.h"
 #include "lakehouse_fdw.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "publish_policy.h"
+#endif
 #include "optimizer/tlist.h"
 #include "nodes/makefuncs.h"
 #include "utils/fmgroids.h"
@@ -107,6 +110,11 @@ static const LakehouseOptSpec lakehouse_opt_specs[] = {
 	{"storage_root", LOPT_SERVER},
 	{"catalog_prefix", LOPT_SERVER},
 	{"s3_region", LOPT_SERVER},
+#ifndef LAKEHOUSE_STOCK_FDW
+	/* for the managed tables attached to the server (publish_policy.c) */
+	{LAKEHOUSE_PUBLISH_MAX_DELAY, LOPT_SERVER},
+	{LAKEHOUSE_PUBLISH_TARGET_BYTES, LOPT_SERVER},
+#endif
 	{"token", LOPT_MAPPING},
 	{"s3_access_key", LOPT_MAPPING},
 	{"s3_secret_key", LOPT_MAPPING},
@@ -389,6 +397,10 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 	ListCell   *lc;
 	int			home_flag = 0;
 	const char *object_kind = "this object type";
+#ifndef LAKEHOUSE_STOCK_FDW
+	const char *max_delay = NULL;
+	const char *target_bytes = NULL;
+#endif
 
 	switch (catalog)
 	{
@@ -445,7 +457,16 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 						 errmsg("option \"writable\" requires a Boolean value")));
 		}
+#ifndef LAKEHOUSE_STOCK_FDW
+		if (strcmp(def->defname, LAKEHOUSE_PUBLISH_MAX_DELAY) == 0)
+			max_delay = defGetString(def);
+		else if (strcmp(def->defname, LAKEHOUSE_PUBLISH_TARGET_BYTES) == 0)
+			target_bytes = defGetString(def);
+#endif
 	}
+#ifndef LAKEHOUSE_STOCK_FDW
+	lakehouse_publish_policy_validate(max_delay, target_bytes);
+#endif
 
 	PG_RETURN_VOID();
 }
@@ -834,6 +855,16 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 			opts->read_binding.catalog_prefix = defGetString(def);
 		else if (strcmp(def->defname, "s3_region") == 0)
 			opts->read_binding.s3_region = defGetString(def);
+#ifndef LAKEHOUSE_STOCK_FDW
+
+		/*
+		 * These two are for the managed tables attached to the server
+		 * (publish_policy.c).  A foreign table does not read them.
+		 */
+		else if (strcmp(def->defname, LAKEHOUSE_PUBLISH_MAX_DELAY) == 0 ||
+				 strcmp(def->defname, LAKEHOUSE_PUBLISH_TARGET_BYTES) == 0)
+			continue;
+#endif
 		else
 			reject_misplaced_option(def->defname, "servers", LOPT_SERVER);
 	}

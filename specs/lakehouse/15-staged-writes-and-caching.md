@@ -324,9 +324,9 @@ due under the [scheduler's two rules](modules/04c-publication-scheduler.md#the-r
 (the age of the oldest unpublished segment, or pending payload bytes),
 oldest unpublished segment first, and publishes them one at a time, each in
 its own transaction. It leaves the others to coalesce. The next cycle
-starts at the earliest age deadline among them, and no later than
-`lakehouse.publish_max_delay` or `lakehouse.publish_max_lag` after this one
-started. A
+starts at the earliest age deadline among them, and no later after this one
+started than `lakehouse.publish_max_lag` or the shortest
+[delay in use](modules/04c-publication-scheduler.md#where-a-tables-values-come-from). A
 publish that fails is logged with the SQLSTATE and message it raised, and
 is retried after a
 [backoff per table](modules/04c-publication-scheduler.md#failure-and-backoff)
@@ -335,7 +335,7 @@ whose extension is older retries at every cycle). The worker reloads its configu
 SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
 and applies from then on. After a cycle it waits at least one
 second: a lag of zero means that floor, not a loop without a pause. A lag
-above `publish_max_delay` has no effect. A reload or a shutdown ends the wait
+above the shortest delay in use has no effect. A reload or a shutdown ends the wait
 early, and after a reload the next cycle starts at once. The lag is at most
 2147483 s, so that the wait fits the latch timeout in milliseconds. Pinned by
 `fixtures/publisher-reload-check.sh` and `fixtures/publisher-deadline-check.sh`

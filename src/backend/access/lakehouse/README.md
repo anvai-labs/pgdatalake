@@ -81,6 +81,7 @@ values can make the estimate inaccurate.
 | `grouped_membership.c` | Prove key-only membership, estimate paired and grouped work and emit a grouped producer. |
 | `planner_rewrites.c` | CTE settings, cost comparison and scope, stock planner registration, hook chaining and prepared plan dependencies. |
 | `managed_count.c` | Managed COUNT and fork-specific planner hooks. Eligible bound counts use the managed cut and otherwise fall back to the ordinary scan. |
+| `publish_policy.c` | When a staged table publishes: the age and size rules, and their values from the table, its foreign server or the instance |
 | `publisher.c` | The staged publication worker entry points (claims → provider append → ledger transition) |
 | `lakehouse_sql.c` | SQL-callable C functions that are not tied to scans |
 | `core/` | **Rust core** (`pgdatalake-core`): catalog/storage clients, scan planning, Parquet, and the FFI surface below |
@@ -123,7 +124,14 @@ remainder, and 0.5 (`lakehouse--0.4--0.5.sql`) enrols a drained table
 again as a new lineage anchored at the lake's head, so its reads leave the
 overlay (04b, "A lost tail on a bound table"), and 0.6
 (`lakehouse--0.5--0.6.sql`) adds the publisher worker's state table, its
-backoff rule and the `lakehouse.publication_status` view (04c). The next SQL change adds the
+backoff rule and the `lakehouse.publication_status` view (04c), and 0.7
+(`lakehouse--0.6--0.7.sql`) shows each table's own publish policy there and in
+`lakehouse.publish_policy()`. A library older than 0.7 knows neither the two
+options nor the wider range of the instance's settings, and cannot open a table
+that sets one: before going back, reset them on the tables, the servers and the
+instance as module 04c lists
+([04c](../../../../specs/lakehouse/modules/04c-publication-scheduler.md#where-a-tables-values-come-from)).
+The next SQL change adds the
 next upgrade script and moves `default_version`, as before. The stock
 package did the same: `stock/lakehouse--0.1-fdw.sql` is what 1.5-fdw
 created, with the bridge `lakehouse--1.5-fdw--0.1-fdw.sql`. Key objects:

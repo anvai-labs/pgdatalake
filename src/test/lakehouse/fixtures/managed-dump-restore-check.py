@@ -62,6 +62,10 @@ deliberate:
      behind, while the table's history holds its carrier. The next publish
      reconciles it — `(1,<the carrier>,published)`, no snapshot added — and
      moves the pointer to the carrier by ancestry.
+  10. The server's publish option is for the managed tables attached to it
+     (module 04c). A foreign table on the same server does not read it: a
+     read, a write and an import through that server are not refused on use.
+     (Until 2026-12-23 each of the three failed with HV00D there.)
 
 Module 03 "Logical dump and restore" records the consequences and the
 procedure; the hazards it names are this fixture's assertions.
@@ -156,16 +160,18 @@ def main():
         status = reply.status
         reply.read()
         assert 200 <= status < 300, status
-        conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables",
-                     json.dumps({"name": "events", "schema": schema,
-                                 "properties": {"format-version": "2"},
-                                 "write": {"order": {"order-id": 0, "fields": []}}}),
-                     {"Content-Type": "application/json"})
-        reply = conn.getresponse()
-        status = reply.status
-        reply.read()
+        # events for the managed tables, fdw_events for the foreign face (step 10)
+        for name in ("events", "fdw_events"):
+            conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables",
+                         json.dumps({"name": name, "schema": schema,
+                                     "properties": {"format-version": "2"},
+                                     "write": {"order": {"order-id": 0, "fields": []}}}),
+                         {"Content-Type": "application/json"})
+            reply = conn.getresponse()
+            status = reply.status
+            reply.read()
+            assert 200 <= status < 300, (name, status)
         conn.close()
-        assert 200 <= status < 300, status
         # 1. a staged managed table: two rows published, one staged
         for db in (SRC, DST, DST2):
             run(["dropdb", "--if-exists", db])
@@ -175,10 +181,11 @@ CREATE EXTENSION IF NOT EXISTS lakehouse;
 CREATE FOREIGN DATA WRAPPER {ns} HANDLER lakehouse.lakehouse_fdw_handler;
 CREATE SERVER {ns}_srv FOREIGN DATA WRAPPER {ns} OPTIONS
     (endpoint 'http://127.0.0.1:{CATALOG[1]}/catalog', warehouse 'smoke',
-     s3_endpoint 'http://localhost:9000');
+     s3_endpoint 'http://localhost:9000', publish_max_delay '2h');
 CREATE USER MAPPING FOR CURRENT_USER SERVER {ns}_srv OPTIONS
     (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
-CREATE TABLE t_att (id bigint, val text) USING lakehouse WITH (write_mode = 'staged');
+CREATE TABLE t_att (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', publish_max_delay = 'off', publish_target_bytes = '64MB');
 SELECT lakehouse.attach_table('t_att'::regclass, '{table}', '{ns}_srv');
 -- a second table whose record follows a rename before the dump
 CREATE TABLE t_before (id bigint, val text) USING lakehouse WITH (write_mode = 'staged');
@@ -244,6 +251,12 @@ INSERT INTO t_att VALUES (3, 'three');
         assert unattached.returncode != 0 and "no lakehouse identity" in unattached.stderr, unattached.stderr[-400:]
         # 4. re-attached: nothing to read — and nothing staged, so a publish is a no-op
         psql(DST, f"SELECT lakehouse.attach_table('t_att'::regclass, '{table}', '{ns}_srv');")
+        # when it publishes travels with it: the table's option and its server's
+        policy = "SELECT * FROM lakehouse.publish_policy('t_att');"
+        assert q(DST, policy) == q(SRC, policy) == "|table|67108864|table", q(DST, policy)
+        policy = policy.replace("t_att", "t_ren")
+        psql(DST, f"SELECT lakehouse.attach_table('t_ren'::regclass, '{table}', '{ns}_srv');")
+        assert q(DST, policy) == q(SRC, policy) == "02:00:00|server|134217728|instance", q(DST, policy)
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_att;") == "<none>"
         noop = q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);")
         assert noop == '(0,,"no change")', noop
@@ -340,6 +353,18 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
         head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
         assert q(DST2, "SELECT lakehouse.adopt_base('t_ren'::regclass);") == str(head)
         assert q(DST2, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_ren;") == "1,1,1,2,2,2,3,3"
+        # 10. a foreign table on the server that carries the publish option: its
+        # read, its write and an import through the server are not refused on use
+        psql(SRC, f"""
+CREATE FOREIGN TABLE t_fdw (id bigint, val text) SERVER {ns}_srv
+    OPTIONS (table '{ns}.fdw_events', writable 'true');
+INSERT INTO t_fdw VALUES (10, 'by-the-foreign-face');
+IMPORT FOREIGN SCHEMA {ns} LIMIT TO (fdw_events) FROM SERVER {ns}_srv INTO public;
+""")
+        assert q(SRC, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_fdw;") == "10", "the foreign table does not read its row"
+        assert q(SRC, "SELECT count(*) FROM fdw_events;") == "1", "the imported foreign table does not read"
+        print("managed-dump-restore: a foreign table on a server that carries the publish option reads, "
+              "writes and imports")
         print("managed-dump-restore: the identity and the unpublished rows do not travel; the restored table "
               "reads nothing until a write of its own; data loaded after a restore duplicates the published "
               "rows, under the carried ledger identity as once it is rotated, and is never lost; adopt_base, after the rotation, makes the "
@@ -350,6 +375,7 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
         for db in (SRC, DST, DST2):
             run(["dropdb", "--if-exists", db], check=False)
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true", "DELETE")
+        rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/fdw_events?purge=true", "DELETE")
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}", "DELETE")
 
 

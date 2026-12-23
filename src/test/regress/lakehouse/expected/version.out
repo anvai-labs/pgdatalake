@@ -44,13 +44,13 @@ $$;
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
 -- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
 -- lakehouse--0.4--0.5.sql, 2026-12-19; 0.6 with lakehouse--0.5--0.6.sql,
--- 2026-12-23); bump it in the same commit that adds
+-- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 0.6
+ 0.7
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -515,7 +515,11 @@ SELECT attname, format_type(atttypid, atttypmod) AS type
  last_error_sqlstate  | text
  last_error           | text
  retry_after          | timestamp with time zone
-(14 rows)
+ max_delay            | interval
+ max_delay_source     | text
+ target_bytes         | bigint
+ target_bytes_source  | text
+(18 rows)
 
 -- no pending work and no attempt: no row, and the due rule is false for it
 SELECT count(*) AS status_rows FROM lakehouse.publication_status;
@@ -539,5 +543,18 @@ SELECT evtname, evtevent FROM pg_event_trigger
 -----------------------------------+----------
  lakehouse_publisher_state_drop_gc | sql_drop
 (1 row)
+
+-- 0.7's objects (module 04c): what applies to a table, and the due rule
+-- under it; publish_policy.sql pins what they answer
+SELECT p.oid::regprocedure AS function, p.provolatile, p.proisstrict
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname IN ('publish_policy', 'publication_due')
+ ORDER BY 1::text;
+                              function                               | provolatile | proisstrict 
+---------------------------------------------------------------------+-------------+-------------
+ lakehouse.publication_due(timestamp with time zone,bigint)          | v           | f
+ lakehouse.publication_due(regclass,timestamp with time zone,bigint) | v           | f
+ lakehouse.publish_policy(regclass)                                  | s           | t
+(3 rows)
 
 DROP EXTENSION lakehouse;

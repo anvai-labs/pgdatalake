@@ -81,6 +81,9 @@ RESET lakehouse.publish_max_lag;
 SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
     WHERE name IN ('lakehouse.publish_max_delay', 'lakehouse.publish_target_bytes')
     ORDER BY name;
+-- -1 is off; nothing lies between it and the minimum
+ALTER SYSTEM SET lakehouse.publish_max_delay = 4;
+ALTER SYSTEM SET lakehouse.publish_target_bytes = '1000kB';
 
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;

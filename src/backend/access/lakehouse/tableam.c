@@ -87,6 +87,7 @@
 #include "batch_fill.h"
 #include "batch_source.h"
 #include "lakehouse_tableam.h"
+#include "publish_policy.h"
 #include "cte_stats_hook.h"
 #include "lakehouse_fdw.h"
 #include "lakehouse_slot.h"
@@ -1399,8 +1400,19 @@ static const char *lakehouse_relopt_keys[] = {
 	"table", "endpoint", "warehouse", "s3_endpoint", "write_mode",
 	"auto_publish", "target_file_size", "parquet_compression",
 	"parquet_row_group_size", "parquet_row_group_rows",
+	LAKEHOUSE_PUBLISH_MAX_DELAY, LAKEHOUSE_PUBLISH_TARGET_BYTES,
 };
 #define LAKEHOUSE_NUM_RELOPTS lengthof(lakehouse_relopt_keys)
+
+/* The value the raw list gives `name`, one of our keys; NULL when unset. */
+static const char *
+raw_relopt(char *const *values, const char *name)
+{
+	for (int i = 0; i < LAKEHOUSE_NUM_RELOPTS; i++)
+		if (strcmp(lakehouse_relopt_keys[i], name) == 0)
+			return values[i];
+	pg_unreachable();
+}
 
 /*
  * credentials (token, s3_access_key, s3_secret_key) are deliberately NOT
@@ -1468,7 +1480,8 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 						 errhint("Known options: table, endpoint, warehouse, "
 								 "s3_endpoint, write_mode, auto_publish, "
 								 "target_file_size, parquet_compression, "
-								 "parquet_row_group_size, parquet_row_group_rows "
+								 "parquet_row_group_size, parquet_row_group_rows, "
+								 "publish_max_delay, publish_target_bytes "
 								 "(credentials come from the attach row or "
 								 "secure settings, never table options).")));
 
@@ -1490,6 +1503,11 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 								val)));
 		}
 	}
+
+	/* Like auto_publish, checked when it is set. */
+	if (validate)
+		lakehouse_publish_policy_validate(raw_relopt(values, LAKEHOUSE_PUBLISH_MAX_DELAY),
+										  raw_relopt(values, LAKEHOUSE_PUBLISH_TARGET_BYTES));
 
 	/*
 	 * write_mode alone is legal (R2: mode can be set at CREATE, identity
@@ -1555,6 +1573,21 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 	out->blob_len = blob.len;
 	memcpy(out->blob, blob.data, blob.len);
 	return (bytea *) out;
+}
+
+/* auto_publish as every reader takes it: on, true or 1, else off, false or 0. */
+static bool
+auto_publish_value(const char *value)
+{
+	if (strcmp(value, "on") == 0 || strcmp(value, "true") == 0 ||
+		strcmp(value, "1") == 0)
+		return true;
+	if (strcmp(value, "off") == 0 || strcmp(value, "false") == 0 ||
+		strcmp(value, "0") == 0)
+		return false;
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("invalid auto_publish \"%s\" (on|off)", value)));
 }
 
 /*
@@ -1630,19 +1663,7 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 					break;
 				case 5:			/* auto_publish: bool, not a char* field */
 					if (p > start)
-					{
-						if (strcmp(start, "on") == 0 || strcmp(start, "true") == 0 ||
-							strcmp(start, "1") == 0)
-							opts->auto_publish = true;
-						else if (strcmp(start, "off") == 0 || strcmp(start, "false") == 0 ||
-								 strcmp(start, "0") == 0)
-							opts->auto_publish = false;
-						else
-							ereport(ERROR,
-									(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-									 errmsg("invalid auto_publish \"%s\" (on|off)",
-											start)));
-					}
+						opts->auto_publish = auto_publish_value(start);
 					break;
 				default:
 					break;
@@ -1672,6 +1693,104 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 }
 
 /*
+ * The options a managed table has in pg_class, as stored: a copy of its
+ * text[] of "key=value".  False for a relation that is gone or is not a
+ * managed table of this database.  Only the catalog is read: the table is
+ * neither opened nor locked, so a session that holds it is never waited for,
+ * and the answer is what the last ALTER TABLE committed.
+ */
+bool
+lakehouse_stored_reloptions(Oid relid, Datum *reloptions)
+{
+	HeapTuple	classtuple;
+	Form_pg_class form;
+	bool		isnull;
+
+	classtuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(classtuple))
+		return false;
+	form = (Form_pg_class) GETSTRUCT(classtuple);
+	if (form->relam != lakehouse_am_oid())
+	{
+		ReleaseSysCache(classtuple);
+		return false;
+	}
+	*reloptions = SysCacheGetAttr(RELOID, classtuple, Anum_pg_class_reloptions,
+								  &isnull);
+	/* it points into the cached tuple: copy it before the release */
+	if (isnull)
+		*reloptions = (Datum) 0;
+	else
+		*reloptions = datumCopy(*reloptions, false, -1);
+	ReleaseSysCache(classtuple);
+	return true;
+}
+
+/*
+ * The value of `name` among a table's stored options (lakehouse_stored_
+ * reloptions), or NULL when the table does not set it.  A copy, made in the
+ * current memory context.
+ */
+const char *
+lakehouse_reloptions_option(Datum reloptions, const char *name)
+{
+	ArrayType  *array;
+	Datum	   *elems;
+	int			nelems;
+	const char *value = NULL;
+
+	if (DatumGetPointer(reloptions) == NULL)
+		return NULL;
+	array = DatumGetArrayTypeP(reloptions);
+	deconstruct_array(array, TEXTOID, -1, false, TYPALIGN_INT,
+					  &elems, NULL, &nelems);
+	for (int i = 0; i < nelems && value == NULL; i++)
+	{
+		char	   *raw = TextDatumGetCString(elems[i]);
+		char	   *eq = strchr(raw, '=');
+
+		if (eq != NULL)
+		{
+			*eq = '\0';
+			if (strcmp(raw, name) == 0 && eq[1] != '\0')
+				value = pstrdup(eq + 1);
+		}
+	}
+	return value;
+}
+
+/*
+ * The foreign server a managed table is attached to, or InvalidOid.  The
+ * attach row is internal state: it is read directly, whoever asks, and only
+ * the server's OID leaves here.
+ */
+Oid
+lakehouse_attached_server(Oid relid)
+{
+	Relation	mt = table_open(get_managed_tables_relid(), AccessShareLock);
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tuple;
+	Oid			serverid = InvalidOid;
+
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(mt, RelationGetPrimaryKeyIndex(mt, false), true,
+							  NULL, 1, &key);
+	tuple = systable_getnext(scan);
+	if (HeapTupleIsValid(tuple))
+	{
+		bool		isnull;
+		Datum		server = heap_getattr(tuple, 3, RelationGetDescr(mt), &isnull);
+
+		if (!isnull)
+			serverid = DatumGetObjectId(server);
+	}
+	systable_endscan(scan);
+	table_close(mt, AccessShareLock);
+	return serverid;
+}
+
+/*
  * Publisher scope (spec 15 §4.1): may the background worker drain this
  * relation's unpublished legacy segments on its own cycle? Only an explicit
  * WITH (auto_publish = on) says yes — nothing is handed to the worker by
@@ -1683,69 +1802,101 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 bool
 lakehouse_publisher_scoped(Oid relid)
 {
-	volatile Relation rel = NULL;
-	volatile bool scoped = false;
+	bool		auto_publish;
+
+	return lakehouse_publisher_table(relid, &auto_publish, NULL) && auto_publish;
+}
+
+/*
+ * Did reading a table's options fail for a reason that is not the table's?
+ * Such an error ends the statement that asked: to go on would spend a timeout
+ * and then wait without one.  Judged by class, so that no member is missed: an
+ * intervention (a cancel, statement_timeout), a rollback (a deadlock, a
+ * conflict with recovery on a standby) and a lack of resources; and a lock
+ * timeout, whose class says less.  A damaged value raises none of these.
+ */
+static bool
+ends_the_statement(int sqlerrcode)
+{
+	int			category = ERRCODE_TO_CATEGORY(sqlerrcode);
+
+	return category == ERRCODE_OPERATOR_INTERVENTION ||
+		category == ERRCODE_TRANSACTION_ROLLBACK ||
+		category == ERRCODE_INSUFFICIENT_RESOURCES ||
+		sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE;
+}
+
+/*
+ * What the publisher needs of one table: whether it opted in, and its policy
+ * (publish_policy.c). Either output may be NULL. False, with nothing set, for
+ * a relation that is not a managed table of this database, and for one whose
+ * options cannot be read; the reason of the latter is logged, not raised.
+ *
+ * The options come from pg_class (lakehouse_stored_reloptions): the table is
+ * neither opened nor locked.  So the worker never waits for a session that
+ * holds a table, and the status view, which asks this of every row, takes no
+ * lock on any listed table.  A value that the table does not set itself is
+ * looked up on its server, through lakehouse.managed_tables: that read waits
+ * for a session that holds managed_tables itself, and a cancel or a timeout
+ * of the wait is raised (ends_the_statement).  Before 2026-12-23 the read
+ * opened the relation.
+ *
+ * A damaged pg_class.reloptions raises here too, so the read sits inside a
+ * PG_TRY: without the guard one bad table failed the worker's whole
+ * discovery at every cycle, for every table (review-reproduced), where a
+ * failure of one table leaves the others their turn.
+ *
+ * `readable` is volatile: assigned in the TRY, read after a CATCH, across a
+ * longjmp.
+ */
+bool
+lakehouse_publisher_table(Oid relid, bool *auto_publish,
+						  LakehousePublishPolicy *policy)
+{
+	volatile bool readable = false;
+	MemoryContext caller = CurrentMemoryContext;
 
 	if (!OidIsValid(relid))
 		return false;
 
-	/*
-	 * The OPEN sits inside the PG_TRY on purpose. Relcache load runs
-	 * lakehouse_relation_reloptions with validate = false, but two of its
-	 * checks are not gated on that — an unrecognized key, or endpoint/
-	 * warehouse/s3_endpoint without "table" — so a damaged
-	 * pg_class.reloptions throws inside try_relation_open itself. With the
-	 * open outside the guard that ERROR landed in the worker's outer CATCH
-	 * and aborted the whole discovery every cycle for EVERY table
-	 * (review-reproduced), which is the wedge this predicate exists to
-	 * prevent: base discovery never opened relations, so a bad table failed
-	 * per table inside publish_staged_core and the rest still published.
-	 *
-	 * The relam check comes first: a non-lakehouse relation's rd_options (a
-	 * heap's StdRdOptions) is not a LakehouseRelOptions blob, and the
-	 * decode's size check must never read a blob_len past that struct.
-	 *
-	 * Read the FLAG, not decode's return value: it reports whether the
-	 * identity "table" slot is set, and an attached table (identity from
-	 * lakehouse.attach_table) legitimately carries only auto_publish. Zero
-	 * the struct first — decode returns early without touching it for a
-	 * relation with no options or a legacy blob.
-	 *
-	 * Both `rel` and `scoped` are volatile: assigned in the TRY, read after a
-	 * CATCH, across a longjmp. A lock taken by a relation_open that then
-	 * errored before the entry existed is owned by the resource owner and
-	 * leaves with the discovery transaction.
-	 */
 	PG_TRY();
 	{
-		rel = try_relation_open(relid, AccessShareLock);
-		if (rel != NULL && rel->rd_rel->relam == lakehouse_am_oid() &&
-			rel->rd_options != NULL)
-		{
-			LakehouseOptions opts;
+		Datum		reloptions;
 
-			memset(&opts, 0, sizeof(opts));
-			decode_lakehouse_reloptions(rel, &opts);
-			scoped = opts.auto_publish;
+		if (lakehouse_stored_reloptions(relid, &reloptions))
+		{
+			const char *value = lakehouse_reloptions_option(reloptions, "auto_publish");
+			bool		opted_in = value != NULL && auto_publish_value(value);
+			LakehousePublishPolicy resolved;
+
+			if (policy != NULL)
+				lakehouse_publish_policy_resolve(relid, reloptions, &resolved);
+
+			/* everything was read: now set the outputs */
+			if (policy != NULL)
+				*policy = resolved;
+			if (auto_publish != NULL)
+				*auto_publish = opted_in;
+			readable = true;
 		}
 	}
 	PG_CATCH();
 	{
+		ErrorData  *cause;
+
+		if (ends_the_statement(geterrcode()))
+			PG_RE_THROW();
+		MemoryContextSwitchTo(caller);
+		cause = CopyErrorData();
 		FlushErrorState();
-		if (rel != NULL)
-		{
-			/* opened, then the decode failed: give the lock back now */
-			table_close((Relation) rel, AccessShareLock);
-			rel = NULL;
-		}
 		ereport(LOG,
-				(errmsg("lakehouse publisher: ignoring table %u: its lakehouse options cannot be loaded or decoded",
-						(unsigned) relid)));
+				(errmsg("lakehouse publisher: ignoring table %u: its lakehouse options cannot be read",
+						(unsigned) relid),
+				 errdetail("%s", cause->message)));
+		FreeErrorData(cause);
 	}
 	PG_END_TRY();
-	if (rel != NULL)
-		table_close((Relation) rel, AccessShareLock);
-	return scoped;
+	return readable;
 }
 
 /* A read must not create transaction-local write state. */
@@ -7128,8 +7279,6 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 
 int			lakehouse_publish_max_lag = 30; /* s */
-int			lakehouse_publish_max_delay = 60;	/* s */
-int			lakehouse_publish_target_kb = 128 * 1024;	/* kB */
 bool		lakehouse_publisher_enabled = true;
 char	   *lakehouse_publish_database = NULL;	/* default: "postgres" */
 
@@ -7159,28 +7308,12 @@ _PG_init(void)
 
 	lakehouse_writer_guc_init();
 
-	DefineCustomIntVariable("lakehouse.publish_max_delay",
-							"Longest a committed staged segment waits before the publisher takes its table.",
-							"A table is due when its oldest unpublished segment reaches this age (module 04c).",
-							&lakehouse_publish_max_delay,
-							60, 5, 300,
-							PGC_SIGHUP,
-							GUC_UNIT_S,
-							NULL, NULL, NULL);
-
-	DefineCustomIntVariable("lakehouse.publish_target_bytes",
-							"Unpublished payload size at which the publisher takes a table before its age deadline.",
-							"Measured on the staged representation, not on encoded Parquet (module 04c).",
-							&lakehouse_publish_target_kb,
-							128 * 1024, 1024, 4 * 1024 * 1024,
-							PGC_SIGHUP,
-							GUC_UNIT_KB,
-							NULL, NULL, NULL);
+	lakehouse_publish_policy_guc_init();
 
 	/* the worker waits the lag in milliseconds, in an int: hence the maximum */
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
 							"Fallback scan interval of the staged-delta publisher.",
-							"A cycle starts at most this long after the one before, and at least one second after it ends. It starts earlier for a table's age deadline, and never later than publish_max_delay, so a larger value has no effect. A configuration reload ends the wait and applies the new value.",
+							"A cycle starts at most this long after the one before, and at least one second after it ends. It starts earlier for a table's age deadline, and never later than publish_max_delay, the instance's or the shortest of a table with auto_publish. A configuration reload ends the wait and applies the new value.",
 							&lakehouse_publish_max_lag,
 							30, 0, PG_INT32_MAX / 1000,
 							PGC_SUSET,
