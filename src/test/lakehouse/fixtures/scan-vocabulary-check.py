@@ -421,6 +421,12 @@ def check_other_access_method(db):
                     "UPDATE decoy SET b = 'y' WHERE a = 6; SELECT count(ctid) FROM decoy; "
                     "SELECT ctid FROM decoy LIMIT 1;")
     assert reads.split() == ["9", "(0,1)"], reads
+    # Nor may the hook that decides about workers take one for ours: this
+    # database has no lakehouse schema to look anything up in.
+    joined = sql(db, "CREATE TABLE big AS SELECT g AS a FROM generate_series(1, 100000) g; ANALYZE big; "
+                     + PARALLEL + "SET enable_hashjoin = off; SET enable_mergejoin = off; "
+                     "SELECT count(d.ctid) FROM big b, decoy d WHERE b.a % 10000 = 0")
+    assert joined == "90", joined
 
 
 if __name__ == "__main__":

@@ -8,8 +8,8 @@ release build of this change's code on it (after; its commit was
 by this change alone. The code was corrected after the measurement, as its
 first two reviews named: the walks of the `ExecutorRun` hook continue under
 a managed node; the early open's assertion covers only what all its callers
-keep; and a managed read in an init plan or a sub plan keeps the statement
-out of parallel mode. The recorded q30 shape has no such plan. The
+keep; and a managed read in an init plan or a sub plan kept the statement
+out of parallel mode, until follow-ups 8 and 9. The recorded q30 shape has no such plan. The
 recorded managed q68 shape has a `CTE cross_sales` init plan with managed
 scans; the corrected hook kept that shape serial, until
 [follow-up 8](../../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04). **The q68 worker and

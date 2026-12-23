@@ -96,7 +96,9 @@ defines its numeric fields and holds the timeline.
 
 - **q10 still runs without workers.** Its two `EXISTS` conditions joined by
   `OR` are sub plans, and it reads `customer_demographics` with the access
-  method's sequential scan. The rule keeps both out of a parallel run.
+  method's sequential scan. The measured rule keeps both out of a parallel run;
+  [follow-up 9](../../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04)
+  changed it after this measurement.
 - **Slower with workers.** q4 (1.23×), q26 (1.39×), q30 (1.22×), q60 (1.36×), q62 (1.26×), q68 (1.22×) and q79 (1.18×)
   stay more than 15% behind. The causes are not established. With one or two
   samples a face, single ratios are rough.

@@ -2694,10 +2694,13 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	 * Parallel execution of a managed table exists only as the parallel-aware
 	 * CustomScan (managed_scan.c), whose workers are built by
 	 * lakehouse_begin_managed_worker_scan from the leader's exported plan.
-	 * The planner hook keeps every other managed path out of parallel
-	 * sections; should one ever reach a worker anyway, refuse — a worker
-	 * cannot see this transaction's staged rows, tombstones or truncate
-	 * intent, so a plain scan here would silently disagree with the leader.
+	 * The planner hook makes every other managed path it sees
+	 * parallel-unsafe. Core can still build one anew, parallel-safe, for a
+	 * member of a parameterized Append (reparameterize_path); the ExecutorRun
+	 * hook then keeps the run serial (lakehouse_managed_plan_needs_serial).
+	 * Should one ever reach a worker anyway, refuse — a worker cannot see
+	 * this transaction's staged rows, tombstones or truncate intent, so a
+	 * plain scan here would silently disagree with the leader.
 	 */
 	if (IsParallelWorker() && !plan_importer)
 		ereport(ERROR,
@@ -2916,9 +2919,10 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * serve the tombstoned row.  Bound scans never run in parallel, and that
 	 * rests on these guards, in order: the planner hook declines the parallel
 	 * CustomScan twin for a capture-bound relation
-	 * (lakehouse_managed_set_rel_pathlist) and confines its plain paths to
-	 * serial (lakehouse_managed_confine_parallel); the ExecutorRun hook keeps
-	 * such a statement out of parallel mode altogether
+	 * (lakehouse_managed_set_rel_pathlist) and makes the plain paths it sees
+	 * parallel-unsafe (lakehouse_managed_confine_parallel), which core can
+	 * undo for a member of a parameterized Append; the ExecutorRun hook keeps
+	 * such a statement out of parallel mode altogether, that one included
 	 * (lakehouse_managed_plan_needs_serial,
 	 * lakehouse_table_needs_serial_read); the DSM guard
 	 * lakehouse_scan_parallel_capable refuses a capture-bound scan; and
