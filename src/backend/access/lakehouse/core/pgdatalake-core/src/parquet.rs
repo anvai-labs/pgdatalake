@@ -71,11 +71,13 @@ const _: () = assert!(DecodeBatchRows::MIN == PG_DATALAKE_BATCH_ROWS_DEFAULT as 
 const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usize);
 
 mod membership;
+mod row_filter;
 mod row_positions;
 #[cfg(test)]
 use group_ranges::GroupReadPolicy;
 #[cfg(any(test, feature = "host-integration"))]
 pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
+use row_filter::RowFilter;
 
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
@@ -2083,199 +2085,59 @@ pub struct BatchView {
     pub cols: Vec<BatchColumnView>,
 }
 
-/// One compiled row-level filter conjunct: compares the batch column at
-/// `col` (position within the masked batch) against `lit` with `op`,
-/// for rows of `kind`. Compiled conservatively at open: conjuncts we
-/// cannot evaluate (unknown field, incomparable literal or kind) are
-/// DROPPED — PG re-checks every row locally (never-trust law). NULL rows
-/// are KEPT (NULL fails every op at the SQL layer; the local re-check
-/// decides).
-#[derive(Debug, Clone)]
-enum RowFilter {
-    Eq {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Lt {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Le {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Gt {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Ge {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-}
-
-impl RowFilter {
-    fn col(&self) -> usize {
-        match self {
-            RowFilter::Eq { col, .. }
-            | RowFilter::Lt { col, .. }
-            | RowFilter::Le { col, .. }
-            | RowFilter::Gt { col, .. }
-            | RowFilter::Ge { col, .. } => *col,
-        }
-    }
-
-    fn val(&self) -> &RgVal {
-        match self {
-            RowFilter::Eq { val, .. }
-            | RowFilter::Lt { val, .. }
-            | RowFilter::Le { val, .. }
-            | RowFilter::Gt { val, .. }
-            | RowFilter::Ge { val, .. } => val,
-        }
-    }
-
-    fn kind(&self) -> BatchKind {
-        match self {
-            RowFilter::Eq { kind, .. }
-            | RowFilter::Lt { kind, .. }
-            | RowFilter::Le { kind, .. }
-            | RowFilter::Gt { kind, .. }
-            | RowFilter::Ge { kind, .. } => *kind,
-        }
-    }
-
-    /// Drop a row only for a supported, decidable comparison. The host
-    /// rechecks NULL, floating, mismatched and unhandled column views.
-    fn row_keeps(&self, view: &BatchColumnView, row: usize) -> bool {
-        use std::cmp::Ordering::{Equal, Greater, Less};
-        if self.kind() != view.kind {
-            return true; // per-batch kind differs — undecidable here, keep
-        }
-        if row >= view.nulls.len() || view.nulls[row] != 0 {
-            return true; // NULL fails every op — decided by PG's re-check
-        }
-        let lit = self.val();
-        let ord = match (view.kind, lit) {
-            (BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32, RgVal::I(v)) => {
-                view.i64s.get(row).map(|x| x.cmp(v))
-            }
-            (BatchKind::Bool, RgVal::B(b)) => view
-                .bools
-                .get(row)
-                .map(|x| i8::from(*x != 0).cmp(&i8::from(*b))),
-            _ => return true,
-        };
-        let Some(ord) = ord else {
-            return true;
-        };
-        match self {
-            RowFilter::Eq { .. } => ord == Equal,
-            RowFilter::Lt { .. } => ord == Less,
-            RowFilter::Le { .. } => ord != Greater,
-            RowFilter::Gt { .. } => ord == Greater,
-            RowFilter::Ge { .. } => ord != Less,
+impl BatchSpan {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len() as u64,
         }
     }
 }
 
-/// A compiled conjunction: row passes only when EVERY conjunct keeps it.
-#[derive(Debug, Clone, Default)]
-struct RowFilterSet {
-    conjuncts: Vec<RowFilter>,
+/// One value per physical row. When most rows are live, a plain pass over all
+/// of them beats picking the live ones.
+fn per_row<T: Copy + Default>(rows: usize, live: &[u32], value: impl Fn(usize) -> T) -> Vec<T> {
+    if live.len() >= rows / 4 {
+        return (0..rows).map(value).collect();
+    }
+    let mut out = vec![T::default(); rows];
+    for row in live.iter().map(|&row| row as usize) {
+        out[row] = value(row);
+    }
+    out
 }
 
-impl RowFilterSet {
-    fn keeps(&self, views: &[BatchColumnView], row: usize) -> bool {
-        self.conjuncts
-            .iter()
-            .all(|c| c.row_keeps(&views[c.col()], row))
-    }
+fn rendered_spans(rendered: &[String]) -> Vec<BatchSpan> {
+    rendered
+        .iter()
+        .map(|text| BatchSpan::of(text.as_bytes()))
+        .collect()
+}
 
-    fn is_empty(&self) -> bool {
-        self.conjuncts.is_empty()
-    }
-
-    /// Compile a `ScanPredicate` against the caller's projection: each leaf
-    /// resolves its field to a projected-column position; conjuncts on
-    /// non-projected fields or with unsupported literals are DROPPED (PG
-    /// re-checks every row locally — never-trust law).
-    fn compile(pred: &ScanPredicate, projection: &[&str]) -> RowFilterSet {
-        let mut out = RowFilterSet::default();
-        out.compile_into(pred, projection);
-        out
-    }
-
-    fn compile_into(&mut self, pred: &ScanPredicate, projection: &[&str]) {
-        use ScanPredicate as P;
-
-        match pred {
-            P::PruningOnly(_) | P::IntegerIn { .. } => {}
-            P::And(v) => {
-                for sub in v {
-                    self.compile_into(sub, projection);
-                }
-            }
-            P::Eq { field, value } => self.push_leaf(field, "eq", value, projection),
-            P::Lt { field, value } => self.push_leaf(field, "lt", value, projection),
-            P::Le { field, value } => self.push_leaf(field, "le", value, projection),
-            P::Gt { field, value } => self.push_leaf(field, "gt", value, projection),
-            P::Ge { field, value } => self.push_leaf(field, "ge", value, projection),
+/// Text of the array itself: PostgreSQL reads it by pointer and length, so it
+/// needs no copy. It cannot take an interior NUL.
+fn text_spans<O: arrow::array::OffsetSizeTrait>(
+    array: &arrow::array::GenericStringArray<O>,
+    live: &[u32],
+    name: Option<&String>,
+) -> Result<Vec<BatchSpan>, StorageError> {
+    use arrow::array::Array as _;
+    let mut spans = vec![BatchSpan::of(&[]); array.len()];
+    for row in live.iter().map(|&row| row as usize) {
+        if array.is_null(row) {
+            continue;
         }
-    }
-
-    fn push_leaf(&mut self, field: &str, op: &str, value: &serde_json::Value, projection: &[&str]) {
-        // fields outside the caller's projection are re-checked by PG
-        let Some(col) = projection.iter().position(|n| **n == *field) else {
-            return;
-        };
-        let Some(val) = rg_json_val(value) else {
-            return;
-        };
-        // Only signed integer JSON numbers reach this step.
-        let mk = |kind: BatchKind| match op {
-            "eq" => RowFilter::Eq {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "lt" => RowFilter::Lt {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "le" => RowFilter::Le {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "gt" => RowFilter::Gt {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            _ => RowFilter::Ge {
-                kind,
-                col,
-                val: val.clone(),
-            },
-        };
-        match value {
-            serde_json::Value::Number(_) => self.conjuncts.push(mk(BatchKind::Int64)),
-            serde_json::Value::String(_) => {
-                self.conjuncts.push(mk(BatchKind::Text));
-            }
-            serde_json::Value::Bool(_) => {
-                self.conjuncts.push(mk(BatchKind::Bool));
-            }
-            _ => {}
+        let text = array.value(row).as_bytes();
+        if text.contains(&0) {
+            return Err(StorageError::Decode(format!(
+                "column {:?} value contains an interior NUL byte and \
+                     cannot be returned as text",
+                name.map_or("", String::as_str)
+            )));
         }
+        spans[row] = BatchSpan::of(text);
     }
+    Ok(spans)
 }
 
 /// Three-valued row-group predicate truth over min/max statistics:
@@ -2289,7 +2151,7 @@ enum RgTruth {
     Unknown,
 }
 
-/// Typed comparison value for row-group statistics and row filters.
+/// Typed comparison value for row-group statistics.
 #[derive(Debug, Clone)]
 enum RgVal {
     I(i64),
@@ -3150,7 +3012,7 @@ pub struct ParquetRows {
     pub(crate) row_groups_pruned: usize,
     pub(crate) row_groups_total: usize,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
-    row_filter: Option<RowFilterSet>,
+    row_filter: Option<RowFilter>,
     num_rows_in_current: usize,
     /// Absolute position of the current row within the FILE (position
     /// deletes are file-scoped, doc 07).
@@ -4092,7 +3954,7 @@ impl ParquetRows {
         // projection. Predicate fields outside the projection are dropped
         // (PG re-checks every row); conservative by construction.
         let row_filter = predicate
-            .map(|p| RowFilterSet::compile(p, projection))
+            .map(|p| RowFilter::compile(p, projection))
             .filter(|f| !f.is_empty());
 
         // eq columns resolve within the masked batch too (they may be
@@ -4376,13 +4238,25 @@ impl ParquetRows {
         false
     }
 
-    fn undeleted_indices(&self) -> Vec<u32> {
+    /// The rows the conditions of the scan do not exclude, before deletes.
+    fn filter_mask(&self) -> Option<arrow::buffer::BooleanBuffer> {
+        let batch = self.current.as_ref().expect("just set");
+        self.row_filter
+            .as_ref()?
+            .keeps(batch, &self.column_indices[..self.projection_len])
+    }
+
+    /// Rows of `mask`, or of the whole batch, that no delete covers. Room is
+    /// always reserved for every physical row, as it was paid for.
+    fn live_indices(&self, mask: Option<&arrow::buffer::BooleanBuffer>) -> Vec<u32> {
         let mut indices = Vec::with_capacity(self.num_rows_in_current);
-        indices.extend(
-            (0..self.num_rows_in_current)
-                .filter(|&row| !self.row_deleted_at(row))
-                .map(|row| row as u32),
-        );
+        let live = |row: &usize| !self.row_deleted_at(*row);
+        if let Some(mask) = mask {
+            indices.extend(mask.set_indices().filter(live).map(|row| row as u32));
+        } else {
+            let rows = 0..self.num_rows_in_current;
+            indices.extend(rows.filter(live).map(|row| row as u32));
+        }
         indices
     }
 
@@ -4401,7 +4275,7 @@ impl ParquetRows {
         if !self.advance_batch()? {
             return Ok(None);
         }
-        let live = self.undeleted_indices();
+        let live = self.live_indices(None);
         let batch = self.current.take().expect("just set");
         if schema.fields().len() != self.projection_len
             || schema
@@ -4465,8 +4339,11 @@ impl ParquetRows {
             // The vector reserves one slot per physical row before deletes.
             let credit =
                 reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
-            let live_idx = self.undeleted_indices();
-            if live_idx.is_empty() {
+            let live_idx = self.live_indices(self.filter_mask().as_ref());
+            // Hand a batch over even without rows, so that the host can poll
+            // between batches, unless deletes cover it all.
+            let mut rows = 0..self.num_rows_in_current;
+            if live_idx.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
                 continue;
             }
             return Ok(Some(LiveIndices {
@@ -4478,36 +4355,36 @@ impl ParquetRows {
 
     fn current_view(&mut self, live_idx: Vec<u32>) -> Result<BatchView, StorageError> {
         let batch = self.current.as_ref().expect("just set");
+        // Conditions and deletes ran on the Arrow batch. Convert what is left.
         let cols = Self::batch_columns(
             batch,
             self.column_indices[..self.projection_len].iter().copied(),
             &self.column_names,
+            &live_idx,
         )
         .map_err(|error| self.stop_after_error(error))?;
         Ok(BatchView {
             rows: self.num_rows_in_current,
-            // 2b: row-level predicate filter applied AFTER deletes —
-            // dead rows never re-enter; dropped conjuncts keep rows
-            // (never-trust law: PG re-checks everything)
-            live_idx: match &self.row_filter {
-                Some(rf) => {
-                    let mut li = live_idx;
-                    li.retain(|&r| rf.keeps(&cols, r as usize));
-                    li
-                }
-                None => live_idx,
-            },
+            live_idx,
             start_abs: self.batch_start_abs,
             cols,
         })
     }
 
-    /// Both readers borrow binary spans from the supplied Arrow arrays.
+    /// Convert the `live` rows. Every buffer keeps one slot per physical row,
+    /// so positions stay valid. Text, binary, decimal and rendered columns are
+    /// checked and filled for live rows only; borrowed columns are taken as
+    /// they are. The other kinds go through `per_row`, which passes over every
+    /// row once a quarter or more of them are live. The slot of a row that is
+    /// not live never becomes a value of the host. It may take part in the
+    /// host's range check of the whole batch, which only picks the slower path.
+    /// Both readers borrow text and binary spans from the supplied Arrow arrays.
     /// Their callers retain those arrays until the next pull or close.
     pub(crate) fn batch_columns(
         batch: &arrow::record_batch::RecordBatch,
         indices: impl ExactSizeIterator<Item = usize>,
         names: &[String],
+        live: &[u32],
     ) -> Result<Vec<BatchColumnView>, StorageError> {
         use arrow::array::Array as _;
         use arrow::array::{
@@ -4522,7 +4399,7 @@ impl ParquetRows {
             let nulls = if col.null_count() == 0 {
                 vec![0u8; nrows]
             } else {
-                (0..nrows).map(|r| u8::from(col.is_null(r))).collect()
+                per_row(nrows, live, |r| u8::from(col.is_null(r)))
             };
             let mut view = BatchColumnView {
                 kind: BatchKind::Rendered,
@@ -4541,7 +4418,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::BooleanArray>()
                         .expect("boolean array");
-                    view.bools = (0..nrows).map(|r| u8::from(a.value(r))).collect();
+                    view.bools = per_row(nrows, live, |r| u8::from(a.value(r)));
                 }
                 DT::Int32 => {
                     view.kind = BatchKind::Int64;
@@ -4549,7 +4426,8 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::Int32Array>()
                         .expect("int32 array");
-                    view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
+                    let v = a.values();
+                    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
                 }
                 DT::Int64 => {
                     view.kind = BatchKind::Int64;
@@ -4573,7 +4451,8 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::Float32Array>()
                         .expect("float32 array");
-                    view.f64s = a.values().iter().map(|&v| f64::from(v)).collect();
+                    let v = a.values();
+                    view.f64s = per_row(nrows, live, |r| f64::from(v[r])).into();
                 }
                 DT::Float64 => {
                     view.kind = BatchKind::Float64;
@@ -4589,16 +4468,15 @@ impl ParquetRows {
                         .downcast_ref::<arrow::array::Decimal128Array>()
                         .expect("decimal128 array");
                     let vals = a.values();
-                    let mut i64s = Vec::with_capacity(nrows);
+                    let mut i64s = vec![0i64; nrows];
                     let mut all_fit = true;
-                    for (r, &v) in vals.iter().enumerate() {
-                        if view.nulls[r] != 0 {
-                            i64s.push(0);
-                        } else if let Ok(v64) = i64::try_from(v) {
-                            i64s.push(v64);
-                        } else {
-                            all_fit = false;
-                            break;
+                    for r in live.iter().map(|&r| r as usize) {
+                        if view.nulls[r] == 0 {
+                            let Ok(v) = i64::try_from(vals[r]) else {
+                                all_fit = false;
+                                break;
+                            };
+                            i64s[r] = v;
                         }
                     }
                     if all_fit {
@@ -4608,23 +4486,13 @@ impl ParquetRows {
                     } else {
                         drop(i64s);
                         view.kind = BatchKind::Rendered;
-                        view.rendered = (0..nrows)
-                            .map(|r| {
-                                if view.nulls[r] != 0 {
-                                    String::new()
-                                } else {
-                                    format_decimal128(vals[r], *scale)
-                                }
-                            })
-                            .collect();
-                        view.spans = view
-                            .rendered
-                            .iter()
-                            .map(|s| BatchSpan {
-                                ptr: s.as_ptr(),
-                                len: s.len() as u64,
-                            })
-                            .collect();
+                        view.rendered = vec![String::new(); nrows];
+                        for r in live.iter().map(|&r| r as usize) {
+                            if view.nulls[r] == 0 {
+                                view.rendered[r] = format_decimal128(vals[r], *scale);
+                            }
+                        }
+                        view.spans = rendered_spans(&view.rendered);
                     }
                 }
                 DT::Timestamp(unit, _) => {
@@ -4638,14 +4506,16 @@ impl ParquetRows {
                                     .as_any()
                                     .downcast_ref::<TimestampSecondArray>()
                                     .expect("timestamp array");
-                                a.values().iter().map(|&v| v * 1_000_000).collect()
+                                let v = a.values();
+                                per_row(nrows, live, |r| v[r] * 1_000_000)
                             }
                             arrow::datatypes::TimeUnit::Millisecond => {
                                 let a = col
                                     .as_any()
                                     .downcast_ref::<TimestampMillisecondArray>()
                                     .expect("timestamp array");
-                                a.values().iter().map(|&v| v * 1_000).collect()
+                                let v = a.values();
+                                per_row(nrows, live, |r| v[r] * 1_000)
                             }
                             arrow::datatypes::TimeUnit::Microsecond => {
                                 let a = col
@@ -4659,7 +4529,8 @@ impl ParquetRows {
                                     .as_any()
                                     .downcast_ref::<TimestampNanosecondArray>()
                                     .expect("timestamp array");
-                                a.values().iter().map(|&v| v / 1_000).collect()
+                                let v = a.values();
+                                per_row(nrows, live, |r| v[r] / 1_000)
                             }
                         };
                         view.i64s = scaled.into();
@@ -4671,7 +4542,8 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::Date32Array>()
                         .expect("date32 array");
-                    view.i64s = a.values().iter().map(|&v| i64::from(v)).collect();
+                    let v = a.values();
+                    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
                 }
                 DT::Utf8 => {
                     view.kind = BatchKind::Text;
@@ -4679,27 +4551,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::StringArray>()
                         .expect("utf8");
-                    view.rendered.reserve_exact(nrows);
-                    for r in 0..nrows {
-                        let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
-                        if s.contains('\0') {
-                            let error = StorageError::Decode(format!(
-                                "column {:?} value contains an interior NUL byte and \
-                                     cannot be returned as text",
-                                names.get(c).map_or("", String::as_str)
-                            ));
-                            return Err(error);
-                        }
-                        view.rendered.push(s.to_string());
-                    }
-                    view.spans = view
-                        .rendered
-                        .iter()
-                        .map(|s| BatchSpan {
-                            ptr: s.as_ptr(),
-                            len: s.len() as u64,
-                        })
-                        .collect();
+                    view.spans = text_spans(a, live, names.get(c))?;
                 }
                 DT::LargeUtf8 => {
                     view.kind = BatchKind::Text;
@@ -4707,27 +4559,7 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::LargeStringArray>()
                         .expect("large utf8");
-                    view.rendered.reserve_exact(nrows);
-                    for r in 0..nrows {
-                        let s = if view.nulls[r] != 0 { "" } else { a.value(r) };
-                        if s.contains('\0') {
-                            let error = StorageError::Decode(format!(
-                                "column {:?} value contains an interior NUL byte and \
-                                     cannot be returned as text",
-                                names.get(c).map_or("", String::as_str)
-                            ));
-                            return Err(error);
-                        }
-                        view.rendered.push(s.to_string());
-                    }
-                    view.spans = view
-                        .rendered
-                        .iter()
-                        .map(|s| BatchSpan {
-                            ptr: s.as_ptr(),
-                            len: s.len() as u64,
-                        })
-                        .collect();
+                    view.spans = text_spans(a, live, names.get(c))?;
                 }
                 DT::Binary => {
                     view.kind = BatchKind::Bytes;
@@ -4735,15 +4567,12 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::BinaryArray>()
                         .expect("binary");
-                    view.spans = (0..nrows)
-                        .map(|r| {
-                            let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
-                            BatchSpan {
-                                ptr: b.as_ptr(),
-                                len: b.len() as u64,
-                            }
-                        })
-                        .collect();
+                    view.spans = vec![BatchSpan::of(&[]); nrows];
+                    for r in live.iter().map(|&r| r as usize) {
+                        if view.nulls[r] == 0 {
+                            view.spans[r] = BatchSpan::of(a.value(r));
+                        }
+                    }
                 }
                 DT::LargeBinary => {
                     view.kind = BatchKind::Bytes;
@@ -4751,22 +4580,20 @@ impl ParquetRows {
                         .as_any()
                         .downcast_ref::<arrow::array::LargeBinaryArray>()
                         .expect("large binary");
-                    view.spans = (0..nrows)
-                        .map(|r| {
-                            let b: &[u8] = if view.nulls[r] != 0 { &[] } else { a.value(r) };
-                            BatchSpan {
-                                ptr: b.as_ptr(),
-                                len: b.len() as u64,
-                            }
-                        })
-                        .collect();
+                    view.spans = vec![BatchSpan::of(&[]); nrows];
+                    for r in live.iter().map(|&r| r as usize) {
+                        if view.nulls[r] == 0 {
+                            view.spans[r] = BatchSpan::of(a.value(r));
+                        }
+                    }
                 }
                 // date/time/decimal/uuid/fixed-binary: the same
                 // cell_from_arrow rendering as the per-row path, once
                 // per batch instead of once per row
                 _ => {
                     view.kind = BatchKind::Rendered;
-                    for r in 0..nrows {
+                    view.rendered = vec![String::new(); nrows];
+                    for r in live.iter().map(|&r| r as usize) {
                         let s = match cell_from_arrow(col, r) {
                             CellValue::Str(s) => s,
                             CellValue::Null => String::new(),
@@ -4779,16 +4606,9 @@ impl ParquetRows {
                                 return Err(error);
                             }
                         };
-                        view.rendered.push(s);
+                        view.rendered[r] = s;
                     }
-                    view.spans = view
-                        .rendered
-                        .iter()
-                        .map(|s| BatchSpan {
-                            ptr: s.as_ptr(),
-                            len: s.len() as u64,
-                        })
-                        .collect();
+                    view.spans = rendered_spans(&view.rendered);
                 }
             }
             cols.push(view);
@@ -4808,7 +4628,7 @@ impl ParquetRows {
             return Ok(None);
         };
         // The temporary views include deleted rows. Fund them before
-        // conversion and release them after filtering, before projection.
+        // conversion and release them after the check, before projection.
         let credit = column_budget::worker(
             self.current.as_ref().expect("current batch"),
             &self.column_indices[..self.projection_len],
@@ -5252,7 +5072,7 @@ mod tests {
                 ))
             }));
             rows.deletes.positions.extend([2, 3, 4]);
-            rows.row_filter = Some(RowFilterSet::compile(
+            rows.row_filter = Some(RowFilter::compile(
                 &ScanPredicate::Ge {
                     field: "s".into(),
                     value: 2.into(),
@@ -5544,10 +5364,183 @@ mod tests {
     }
 
     #[test]
+    fn only_rows_that_survive_filter_and_deletes_are_converted() {
+        use arrow::array::{BinaryArray, Int32Array, StringArray};
+        let n = 40;
+        let ids = Int32Array::from_iter_values(0..n);
+        // Bad text everywhere but in the two rows that survive.
+        let text = |row| if row == 7 || row == 9 { "ok" } else { "a\0b" };
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(ids) as ArrayRef),
+            (
+                "t",
+                Arc::new(StringArray::from_iter_values((0..n).map(text))) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|r| [r as u8 + 1]))) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+        rows.projection_len = 3;
+        rows.column_indices = vec![0, 1, 2];
+        rows.column_names = ["id", "t", "b"].map(String::from).to_vec();
+        rows.deletes.positions.insert(8);
+        let between = ScanPredicate::And(vec![
+            ScanPredicate::Ge {
+                field: "id".into(),
+                value: 7.into(),
+            },
+            ScanPredicate::Lt {
+                field: "id".into(),
+                value: 10.into(),
+            },
+        ]);
+        rows.row_filter = Some(RowFilter::compile(&between, &["id", "t", "b"]));
+        let view = rows.next_batch().unwrap().unwrap();
+        // Positions stay those of the file.
+        assert_eq!((view.rows, view.start_abs), (40, 0));
+        assert_eq!(view.live_idx, [7, 9]);
+        assert_eq!((view.cols[0].i64s[7], view.cols[0].i64s[9]), (7, 9));
+        assert_eq!(
+            (view.cols[1].spans[9].len, view.cols[2].spans[9].len),
+            (2, 1)
+        );
+        // Nothing of the other rows was read or converted.
+        assert_eq!(view.cols[0].i64s[8], 0);
+        assert_eq!(
+            (view.cols[1].spans[8].len, view.cols[2].spans[8].len),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn a_filtered_batch_without_rows_still_returns_to_the_host() {
+        use arrow::array::Int32Array;
+        // The condition keeps one row of each batch, and a delete covers it.
+        let batches = (0..5).map(|_| {
+            let ids = Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef;
+            Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+        });
+        let mut rows = ParquetRows::from_test_batches(batches);
+        rows.projection_len = 1;
+        rows.column_indices = vec![0];
+        rows.column_names = vec!["id".into()];
+        rows.deletes
+            .positions
+            .extend((0..5).map(|batch| batch * 4 + 1));
+        let second = ScanPredicate::Eq {
+            field: "id".into(),
+            value: 2.into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&second, &["id"]));
+        for _ in 0..5 {
+            assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, [0_u32; 0]);
+        }
+        assert!(rows.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_large_batch_applies_every_condition_and_delete_at_its_own_row() {
+        use arrow::array::{Int32Array, StringArray};
+        const ROWS: i32 = 3_000;
+        let wanted = |id: i32| id % 3 == 0;
+        let words = (0..ROWS).map(|id| if wanted(id) { "yes" } else { "no" });
+        let batch = |first: i32| {
+            RecordBatch::try_from_iter([
+                (
+                    "k",
+                    Arc::new(StringArray::from_iter_values(words.clone())) as ArrayRef,
+                ),
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(first..first + ROWS)) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        // The second batch has file positions of its own.
+        let batches = [Ok(batch(0)), Ok(batch(ROWS))];
+        let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+        rows.projection_len = 2;
+        rows.column_indices = vec![0, 1];
+        rows.column_names = ["k", "id"].map(String::from).to_vec();
+        let by_position = [0, 1_026, 2_997, 3_003];
+        let by_vector = [3, 1_500, 2_100, 5_997];
+        rows.deletes.positions.extend(by_position);
+        rows.deletes.deletion_vector = Some(Arc::new(by_vector.into_iter().collect()));
+        let yes = ScanPredicate::Eq {
+            field: "k".into(),
+            value: "yes".into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&yes, &["k", "id"]));
+        let mut got = Vec::new();
+        while let Some(view) = rows.next_batch().unwrap() {
+            for row in view.live_idx.iter().map(|&row| row as usize) {
+                assert_eq!(view.cols[0].spans[row].len, 3);
+                got.push(view.cols[1].i64s[row]);
+            }
+        }
+        let want: Vec<i64> = (0..i64::from(2 * ROWS))
+            .filter(|id| id % 3 == 0)
+            .filter(|&id| {
+                let at = u64::try_from(id).unwrap();
+                !by_position.contains(&at) && !by_vector.contains(&at)
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_batch_that_deletes_cover_whole_stays_hidden_under_a_filter() {
+        use arrow::array::Int32Array;
+        // The condition holds for a deleted row, and then for no row at all.
+        for wanted in [2, 99] {
+            let batches = [[1, 2], [3, 4]].map(|ids| {
+                let ids = Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef;
+                Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+            });
+            let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+            rows.projection_len = 1;
+            rows.column_indices = vec![0];
+            rows.column_names = vec!["id".into()];
+            rows.deletes.positions.extend([0, 1]);
+            let wanted = ScanPredicate::Eq {
+                field: "id".into(),
+                value: wanted.into(),
+            };
+            rows.row_filter = Some(RowFilter::compile(&wanted, &["id"]));
+            let only = rows.next_batch().unwrap().unwrap();
+            assert_eq!((only.start_abs, only.live_idx.len()), (2, 0));
+            assert!(rows.next_batch().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_wide_decimal_in_an_excluded_row_leaves_the_fast_form() {
+        let wide = i128::from(i64::MAX) + 1;
+        let prices = arrow::array::Decimal128Array::from(vec![Some(125), Some(wide), None])
+            .with_precision_and_scale(38, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([("p", Arc::new(prices) as ArrayRef)]).unwrap();
+        let convert = |live: &[u32]| {
+            let views = ParquetRows::batch_columns(&batch, 0..1, &[], live).unwrap();
+            views.into_iter().next().unwrap()
+        };
+        let fast = convert(&[0, 2]);
+        assert_eq!((fast.kind, fast.i64s[0]), (BatchKind::Decimal64, 125));
+        assert_eq!(fast.nulls, [0, 0, 1]);
+        let rendered = convert(&[0, 1]);
+        assert_eq!(rendered.kind, BatchKind::Rendered);
+        assert_eq!(rendered.rendered[1], "92233720368547758.08");
+    }
+
+    #[test]
     fn visible_batches_refuse_a_pushed_predicate_before_decoding() {
         let mut rows =
             ParquetRows::from_test_batches(std::iter::from_fn(|| panic!("unexpected pull")));
-        rows.row_filter = Some(RowFilterSet::compile(
+        rows.row_filter = Some(RowFilter::compile(
             &ScanPredicate::Eq {
                 field: "s".into(),
                 value: "a".into(),
@@ -8140,7 +8133,7 @@ mod tests {
             field: "id".into(),
             value: serde_json::json!(9_007_199_254_740_992.0),
         };
-        assert!(RowFilterSet::compile(&predicate, &["id"]).is_empty());
+        assert!(RowFilter::compile(&predicate, &["id"]).is_empty());
     }
 
     /// 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.

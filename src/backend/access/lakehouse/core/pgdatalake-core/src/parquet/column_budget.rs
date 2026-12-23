@@ -3,7 +3,7 @@
 use super::{decimal128_len, BatchColumnView, BatchSpan};
 use crate::memory::front::{self, ExecutionPermit};
 use crate::storage::StorageError;
-use arrow::array::{Decimal128Array, LargeStringArray, StringArray};
+use arrow::array::Decimal128Array;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use std::alloc::Layout;
@@ -43,20 +43,8 @@ pub(crate) fn required(
                 bytes.add::<i64>(rows)?;
             }
             DataType::Float32 => bytes.add::<f64>(rows)?,
-            DataType::Binary | DataType::LargeBinary => bytes.add::<BatchSpan>(rows)?,
-            DataType::Utf8 => {
-                bytes.strings(rows)?;
-                let values = col.as_any().downcast_ref::<StringArray>()?;
-                for value in values.iter().flatten() {
-                    bytes.add::<u8>(value.len())?;
-                }
-            }
-            DataType::LargeUtf8 => {
-                bytes.strings(rows)?;
-                let values = col.as_any().downcast_ref::<LargeStringArray>()?;
-                for value in values.iter().flatten() {
-                    bytes.add::<u8>(value.len())?;
-                }
+            DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8 => {
+                bytes.add::<BatchSpan>(rows)?;
             }
             DataType::Decimal128(_, scale) if *scale >= 0 => {
                 let values = col.as_any().downcast_ref::<Decimal128Array>()?;

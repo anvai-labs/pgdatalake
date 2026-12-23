@@ -37,12 +37,14 @@ Pins:
      a column in ICU, and a constant that names one of those.
   4. Equality reaches the reader under a deterministic collation and stays
      local under a non-deterministic one, a column's or a constant's.
-  5. Every answer equals the heap table's, also where text is declared over a
-     decimal or binary field: there the rendered values are compared, and the
+  5. Every answer equals the heap table's, from one file per range of k and
+     from one file with every row, where the reader drops rows one by one. So
+     it does where text is declared over a decimal or binary field: there the rendered values are compared, and the
      statistics of the stored bytes decide nothing. (A writer that does not
      mark its statistics exact cannot show the error this guards against; the
      core's test statistics_speak_only_for_values_the_host_compares does.)
-  6. A comparison whose collation PostgreSQL cannot determine raises its error.
+  6. An xid column stays local against an integer constant.
+  7. A comparison whose collation PostgreSQL cannot determine raises its error.
 
 With --require-icu a build without ICU fails instead of skipping its cases.
 """
@@ -77,6 +79,7 @@ FILES = [
     ("null", [(None, 9)]),
 ]
 # Helpers are off unless a session asks for them, so a serial plan is one without a Gather.
+XID_MAX = 4294967295
 OTHER = [("2.50", b"\x42"), ("10.00", b"\x01"), ("300.00", b"\xff"), ("4.75", b"B2")]
 SERIAL = "SET parallel_setup_cost = 1e12; "
 # kind, CREATE DATABASE options, whether PostgreSQL compares the default
@@ -115,15 +118,20 @@ def build_table(root: Path, namespace: str):
             bounds = ({1: min(words).encode()}, {1: max(words).encode()})
         files.append((f"{name}.parquet", arrays, bounds))
     other_fields = [pruning.fid("d", pa.decimal128(30, 2), 1), pruning.fid("b", pa.binary(), 2),
-                    pruning.fid("i", pa.int32(), 3)]
+                    pruning.fid("i", pa.int32(), 3), pruning.fid("x", pa.int64(), 4)]
     other_ice = [{"id": 1, "name": "d", "required": False, "type": "decimal(30, 2)"},
                  {"id": 2, "name": "b", "required": False, "type": "binary"},
-                 {"id": 3, "name": "i", "required": False, "type": "int"}]
+                 {"id": 3, "name": "i", "required": False, "type": "int"},
+                 {"id": 4, "name": "x", "required": False, "type": "long"}]
     other_files = [(f"o{i}.parquet", [pa.array([Decimal(d)], type=pa.decimal128(30, 2)),
-                                      pa.array([b], type=pa.binary()), pa.array([i], type=pa.int32())], None)
+                                      pa.array([b], type=pa.binary()), pa.array([i], type=pa.int32()),
+                                      pa.array([XID_MAX - i], type=pa.int64())], None)
                    for i, (d, b) in enumerate(OTHER)]
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
-    for table, parts in (("txt", (fields, ice, files)), ("other", (other_fields, other_ice, other_files))):
+    everything = [row for _, table_rows in FILES for row in table_rows]
+    one_file = [("one.parquet", [pa.array([k for k, _ in everything], type=pa.string()),
+                                 pa.array([i for _, i in everything], type=pa.int32())], None)]
+    for table, parts in (("txt", (fields, ice, files)), ("one", (fields, ice, one_file)), ("other", (other_fields, other_ice, other_files))):
         directory = root / table
         directory.mkdir()
         location = f"s3://warehouse/{namespace}/{table}"
@@ -203,6 +211,8 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
     for variant, collation, _, _ in variants:
         sql(db, f"CREATE FOREIGN TABLE f_{variant} (k text {collation}, i int) "
                 f"SERVER catalog OPTIONS (table '{namespace}.txt'); "
+                f"CREATE FOREIGN TABLE o_{variant} (k text {collation}, i int) "
+                f"SERVER catalog OPTIONS (table '{namespace}.one'); "
                 f"CREATE TABLE h_{variant} (k text {collation}, i int); "
                 f"INSERT INTO h_{variant} VALUES {values};")
 
@@ -216,6 +226,7 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         ("column in C, constant on the left", "c", "'b' > k", True, None),
         ("column in C, constant on the left, the other way", "c", "'bz' < k", True, None),
         ("column in C, constant on the left, or equal", "c", "'c' <= k", True, None),
+        ("column in C, constant on the left, or equal, the other way", "c", "'apple' >= k", True, None),
         ("a name constant orders in C", "def", "k < 'b'::name", True, None),
         ("column in C, constant names another libc locale, ordering", "c", "k < 'b' COLLATE {other}", False, "other"),
         ("column in C, constant names a case-folded collation, equality", "c", "k = 'apple' COLLATE {nd_ci}",
@@ -239,6 +250,9 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         want = rows(db, f"h_{variant}", predicate)
         got = rows(db, f"f_{variant}", predicate)
         assert got == want, (label, "the lakehouse table answered", got, "the heap table", want)
+        # In one file no row is skipped with its file: the row filter decides alone.
+        got = rows(db, f"o_{variant}", predicate)
+        assert got == want, (label, "the table of one file answered", got, "the heap table", want)
         examined, pruned = files(db, f"f_{variant}", predicate)
         assert (pruned > 0) == pushed, (label, "reaches the reader" if pushed else "stays local", examined, pruned)
         results.append(dict(case=label, pushed=pushed, files_examined=examined, files_pruned=pruned, rows=got))
@@ -250,17 +264,21 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         sql(db, f"SELECT count(*) FROM {table}_c t, (SELECT 'A' COLLATE \"POSIX\" AS c) s WHERE t.k = s.c", error="42P22")
 
     # The rendered value decides where text is declared over another type.
-    sql(db, f"CREATE FOREIGN TABLE f_typed (d text COLLATE \"C\", b text COLLATE \"C\", i int) "
+    sql(db, f"CREATE FOREIGN TABLE f_typed (d text COLLATE \"C\", b text COLLATE \"C\", i int, x xid) "
             f"SERVER catalog OPTIONS (table '{namespace}.other'); "
-            f"CREATE TABLE h_typed (d text COLLATE \"C\", b text COLLATE \"C\", i int); "
+            f"CREATE TABLE h_typed (d text COLLATE \"C\", b text COLLATE \"C\", i int, x xid); "
             f"INSERT INTO h_typed VALUES " + ", ".join(
-                f"('{d}', '\\x{b.hex()}', {i})" for i, (d, b) in enumerate(OTHER)) + ";")
+                f"('{d}', '\\x{b.hex()}', {i}, '{XID_MAX - i}')" for i, (d, b) in enumerate(OTHER)) + ";")
     for column, literals in (("d", ("2", "2.50", "30.00")), ("b", ("\\x4", "\\x42", "B"))):
         for op in ("=", "<", "<=", ">", ">="):
             for literal in literals:
                 predicate = f"{column} {op} {sql_literal(literal)}"
                 want, got = rows(db, "h_typed", predicate), rows(db, "f_typed", predicate)
                 assert got == want, (predicate, "the lakehouse table answered", got, "the heap table", want)
+
+    # xid = int4 compares unsigned, the reader signed: -1 is the largest xid.
+    assert rows(db, "h_typed", "x = -1") == "0"
+    assert rows(db, "f_typed", "x = -1") == "0", "an xid column was compared as a signed integer"
 
     # The witnesses of pin 1: under each of these comparisons the heap table
     # holds a row that the byte comparison leaves out.

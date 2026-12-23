@@ -2148,6 +2148,15 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
     }
 }
 
+/// The text PostgreSQL would read. The arrays behind `col` must be alive.
+#[cfg(test)]
+pub(crate) fn text_at(col: &crate::parquet::BatchColumnView, row: usize) -> &str {
+    let span = &col.spans[row];
+    // SAFETY: the caller keeps the arrays the span leads into.
+    let bytes = unsafe { std::slice::from_raw_parts(span.ptr, span.len as usize) };
+    std::str::from_utf8(bytes).unwrap()
+}
+
 /// Render the text accepted by the backend's type input functions.
 ///
 /// # Safety
@@ -8868,7 +8877,7 @@ mod scan_advance_tests {
         if matches!(failure, AdvanceFailure::BatchPanic) {
             assert_eq!(h.advance_batch().unwrap().unwrap().live_count, 1);
             assert_eq!(
-                h.current_batch.as_ref().unwrap().cols[0].rendered[0],
+                text_at(&h.current_batch.as_ref().unwrap().cols[0], 0),
                 "readable prefix"
             );
         } else {

@@ -111,7 +111,7 @@ fn one_file_preserves_serial_positions_filters_and_projected_values() {
             let col = &reference.cols[0];
             assert_eq!(
                 labels.iter().nth(i).unwrap(),
-                (col.nulls[i] == 0).then(|| col.rendered[i].as_str())
+                (col.nulls[i] == 0).then(|| crate::ffi::text_at(col, i))
             );
         }
         for c in [1, 2] {

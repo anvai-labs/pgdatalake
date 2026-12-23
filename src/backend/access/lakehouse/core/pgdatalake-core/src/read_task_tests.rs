@@ -1529,7 +1529,8 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
             if name == "label" {
                 assert_eq!(column.kind, BatchKind::Text);
                 assert_eq!(column.nulls[1..], [1, 0]);
-                assert_eq!(column.rendered[1..], ["", "keep"]);
+                assert_eq!([1, 2].map(|r| crate::ffi::text_at(column, r)), ["", "keep"]);
+                assert!(column.rendered.is_empty(), "text needs no copy");
             } else {
                 assert_eq!(column.kind, BatchKind::Int64);
                 assert_eq!(column.nulls[1..], [0, 0]);

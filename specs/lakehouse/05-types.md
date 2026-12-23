@@ -13,7 +13,7 @@ rejected at DDL with a suggestion.
 | `long` | `bigint` | `bigint` | |
 | `float` | `real` | `real` | IEEE754 both sides; NaN payloads not preserved |
 | `double` | `double precision` | `double precision` | |
-| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S). On read, an Arrow `Decimal128` column with `scale >= 0` whose non-null values all fit in `int64` is delivered as `BatchKind::Decimal64` (unscaled `int64` plus the scale). It becomes a `numeric` through `int64_div_fast_to_numeric` when the column is an unconstrained `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the column's scale and every value of the batch below `10^P` in absolute value. A value outside `int64`, a declared precision above 18, another scale, or a value the precision excludes goes through `numeric_in` instead, which keeps rounding and the `22003` error identical to the text path |
+| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S). On read, an Arrow `Decimal128` column with `scale >= 0` whose non-null values in the batch's live rows (those the reader's row filter and the deletes leave) all fit in `int64` is delivered as `BatchKind::Decimal64` (unscaled `int64` plus the scale). It becomes a `numeric` through `int64_div_fast_to_numeric` when the column is an unconstrained `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the column's scale and every value in the live rows below `10^P` in absolute value. *(Superseded 2026-12-23: every row of the batch counted, live or not.)* A value outside `int64`, a declared precision above 18, another scale, or a value the precision excludes goes through `numeric_in` instead, which keeps rounding and the `22003` error identical to the text path |
 | `date` | `date` | `date` | days-from-epoch both sides |
 | `time` | `time without time zone` | `time` | micros-from-midnight |
 | `timestamp` | `timestamp without time zone` | `timestamp` | |
@@ -277,8 +277,15 @@ naming the column and the problem. Cell-level rules:
   slice.
 - `LargeUtf8`/`LargeBinary` have their OWN arrow array types — the
   shared small-offset downcast silently NULLed them; both decode now.
-- An interior NUL byte in a text value is an ERROR (it used to become an
-  EMPTY string).
+- An interior NUL byte in a text value is an ERROR in every row the scan
+  converts (it used to become an EMPTY string), and so is any value the
+  declared type cannot take: a string too long for its `varchar(n)`, a number
+  out of range. The reader spares a row its conversion only when a delete
+  covers it or when its own row filter evaluates a pushed comparison on the
+  row and finds it false. It converts every other row it keeps, and such a
+  row can raise even if PostgreSQL's own conditions then reject it.
+  *(Superseded 2026-12-23: the scan converted whole batches and applied its
+  row filter to the converted rows.)*
 - Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.
   *(2026-12-22: so do opening a write session, creating the remote table,
   discarding staged rows, and the four publication checks that load the

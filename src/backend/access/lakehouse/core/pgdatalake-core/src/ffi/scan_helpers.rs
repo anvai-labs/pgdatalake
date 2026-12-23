@@ -165,9 +165,13 @@ impl Scan {
             super::column_budget::admit(arrays, limit)?;
             self.columns = Vec::with_capacity(arrays.num_columns());
         }
-        self.view =
-            ParquetRows::batch_columns(arrays, 0..arrays.num_columns(), self.pool.projection())
-                .map_err(|e| e.to_string())?;
+        self.view = ParquetRows::batch_columns(
+            arrays,
+            0..arrays.num_columns(),
+            self.pool.projection(),
+            &output.live_idx,
+        )
+        .map_err(|e| e.to_string())?;
         Ok((
             output.file,
             batch_parts_for_c(
@@ -699,21 +703,22 @@ fn caller_conversion_names_the_original_escaped_field_after_input_release() {
     // column directly to exercise the caller's own conversion error.
     let mut scan = registry(|scans| Ok(scans.remove(&id).unwrap())).unwrap();
     scan.pool.stop();
-    let data = RecordBatch::try_from_iter([
-        ("a", Arc::new(StringArray::from(vec!["ok"])) as ArrayRef),
-        (
-            "b",
-            Arc::new(StringArray::from(vec!["bad\0text"])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
-    let batch = OutputBatch {
+    let batch = |live: Vec<u32>| OutputBatch {
         file: 0,
         start_abs: 0,
-        live_idx: vec![0].into(),
-        data,
+        live_idx: live.into(),
+        data: RecordBatch::try_from_iter([
+            ("a", Arc::new(StringArray::from(vec!["ok"; 2])) as ArrayRef),
+            (
+                "b",
+                Arc::new(StringArray::from(vec!["good", "bad\0text"])) as ArrayRef,
+            ),
+        ])
+        .unwrap(),
     };
-    let Err(message) = scan.present(batch) else {
+    // Bad text in a row the scan excluded raises nothing here either.
+    assert!(scan.present(batch(vec![0])).is_ok());
+    let Err(message) = scan.present(batch(vec![0, 1])) else {
         panic!("accepted invalid text")
     };
     assert_eq!(

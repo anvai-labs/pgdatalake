@@ -1186,6 +1186,14 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	{
 		Oid			typid = exprType((Node *) con);
 
+		/*
+		 * The reader compares signed integers. xid also has operators against
+		 * an integer constant, and those compare unsigned.
+		 */
+		if ((typid == INT2OID || typid == INT4OID || typid == INT8OID) &&
+			var->vartype != INT2OID && var->vartype != INT4OID && var->vartype != INT8OID)
+			return NULL;
+
 		switch (typid)
 		{
 			case INT2OID:
