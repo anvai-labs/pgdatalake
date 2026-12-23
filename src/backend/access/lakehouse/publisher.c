@@ -176,9 +176,8 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * earliest age deadline among the tables this one left, and no later than
  * publish_max_delay or publish_max_lag after this one started: the time a
  * cycle takes comes off the sleep, so a segment committed during a slow
- * cycle is not left a whole delay more. A table that becomes due between
- * two cycles (at the commit of a long transaction, or by size) is found by
- * the next one.
+ * cycle is not left a whole delay more. A segment no cycle has seen, and
+ * a table that becomes due by size, are found by the next one.
  * The worker reloads its configuration on SIGHUP: publish_max_lag follows a
  * reload without a restart. A lag of zero sleeps the floor below, never a
  * zero timeout that would spin the loop.
@@ -431,9 +430,11 @@ sleep_cycle:
 
 			/*
 			 * All three bounds count from cycle_at. Publishing the due tables
-			 * took time since: sleep only what is left. A segment committed
-			 * meanwhile is in none of them, and its deadline is no earlier
-			 * than cycle_at plus the delay, so this wake is in time for it.
+			 * took time since: sleep only what is left. A segment this scan
+			 * did not see committed after cycle_at, so the next cycle starts
+			 * within the delay of its commit. That can be past its age
+			 * deadline by as long as its transaction was open before this
+			 * scan: the age counts from the transaction's start.
 			 */
 			sleep_ms -= Max(spent_ms, 0);
 			sleep_ms = Max(sleep_ms, (int64) PUBLISHER_MIN_SLEEP_S * 1000);

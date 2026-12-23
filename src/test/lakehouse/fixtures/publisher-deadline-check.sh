@@ -16,11 +16,13 @@
 #      along and must not make the worker poll;
 #   A3. a row the worker has seen young is slept on to its deadline: the
 #      worker does not scan again every second meanwhile;
-#   D. a slow cycle: while the worker waits for a table whose publish lock
-#      another session holds, a row is committed to a second table and passes
-#      its deadline. When the lock is released the worker takes the second
-#      table at its next cycle, one sleep floor later, not one whole delay
-#      later;
+#   D. slow cycles: another session holds a table's publish lock, so the
+#      worker's cycle for it lasts as long as the fixture wants.
+#      D1: a row committed to a second table during that cycle passes its
+#      deadline; when the hold ends the worker takes it at its next cycle, one
+#      sleep floor later, not one whole delay later.
+#      D2: a table the slow cycle left young is still published at its own
+#      deadline, because the cycle's time comes off the sleep to it;
 #   B. size rule, and leaving the others to coalesce: with the delay at 60 s
 #      and the scan at 2 s, a table whose unpublished payload passes
 #      publish_target_bytes only as the sum of two segments is published
@@ -134,7 +136,12 @@ reset_conf() {
     done
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
-trap reset_conf EXIT
+HOLDER=
+cleanup() {
+    [ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null || true
+    reset_conf
+}
+trap cleanup EXIT
 unpublished() {
     psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments
         WHERE relid = '$1'::regclass AND NOT published"
@@ -278,47 +285,118 @@ CYCLES=$(failed_lines "$MARK" "$BROKEN_RELID")
     || { echo "FAIL: the worker ran $CYCLES cycles between seeing a new row and its 10s deadline"; exit 1; }
 echo "sleep to the deadline: a row the worker saw young was published after ${WAITED}s, in $CYCLES cycles OK"
 
-# --- D. a segment committed during a slow cycle ---------------------------------
-set_conf lakehouse.publish_max_delay 5
-reload_conf
-[ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "5s" ] \
-    || { echo "FAIL: the reload did not set publish_max_delay back to 5s"; exit 1; }
-sleep 2
-# another session holds the trickle table's publish lock for HOLD seconds
-HOLD=14
-psql_run -q -c "SELECT pg_advisory_lock('pub_dl_trickle'::regclass::oid::bigint)" -c "SELECT pg_sleep($HOLD)" >/dev/null &
-HOLDER=$!
-deadline=$(( $(date +%s) + 10 ))
-while [ "$(psql_val "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted
-        AND objid = 'pub_dl_trickle'::regclass::oid")" = "0" ]; do
-    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the lock holder did not start"; exit 1; }
-    sleep 1
-done
+# --- D. slow cycles ----------------------------------------------------------------
+# Another session holds a table's publish lock, so the worker's cycle for that
+# table lasts until this fixture ends the hold. Every step waits for an event,
+# and the waits are measured on the server's clock.
+# usage: hold_lock <table>: returns once the lock is held
+hold_lock() {
+    psql_run -q -c "SELECT pg_advisory_lock('$1'::regclass::oid::bigint)" -c "SELECT pg_sleep(300)" >/dev/null 2>&1 &
+    HOLDER=$!
+    deadline=$(( $(date +%s) + 30 ))
+    while [ "$(psql_val "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted
+            AND objid = '$1'::regclass::oid")" = "0" ]; do
+        [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the lock holder did not start"; exit 1; }
+        sleep 1
+    done
+}
+# usage: release_lock <table>: ends the holder's session
+release_lock() {
+    psql_val "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted
+        AND objid = '$1'::regclass::oid" >/dev/null
+    wait "$HOLDER" 2>/dev/null || true
+    HOLDER=
+}
+worker_waits_on_lock() {
+    deadline=$(( $(date +%s) + 40 ))
+    while [ "$(psql_val "SELECT count(*) FROM pg_stat_activity
+            WHERE backend_type = 'lakehouse publisher' AND wait_event_type = 'Lock'")" = "0" ]; do
+        [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the worker did not reach the held publish lock"; exit 1; }
+        sleep 1
+    done
+}
+# usage: age_reaches <table> <seconds>: the oldest unpublished segment is that old
+age_reaches() {
+    deadline=$(( $(date +%s) + 40 ))
+    while [ "$(psql_val "SELECT coalesce(bool_or(clock_timestamp() - staged_at >= interval '$2 seconds'), false)
+            FROM lakehouse.lakehouse_delta_segments WHERE relid = '$1'::regclass AND NOT published")" != "t" ]; do
+        [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: $1 has no unpublished segment $2 s old"; exit 1; }
+        sleep 1
+    done
+}
+now_epoch() {
+    psql_val "SELECT extract(epoch FROM clock_timestamp())"
+}
+# usage: within <epoch> <seconds>: the server's clock is within that of the epoch
+within() {
+    psql_val "SELECT extract(epoch FROM clock_timestamp()) - $1 <= $2"
+}
+elapsed() {
+    psql_val "SELECT round((extract(epoch FROM clock_timestamp()) - $1)::numeric, 1)"
+}
+
+# D1. a segment committed during the cycle is past its deadline when the cycle
+# ends: the next cycle starts one sleep floor later, not one delay later.
+# The delay stays at 10 s, so a worker that slept the delay again is 10 s
+# late and a loaded machine has room.
+hold_lock pub_dl_trickle
 psql_run -q -c "INSERT INTO pub_dl_trickle VALUES (2000, 'behind-the-lock')"
-# the worker takes the trickle table at its 5 s deadline and waits on the lock
-sleep 8
+worker_waits_on_lock
 psql_run -q -c "INSERT INTO pub_dl_late VALUES (1, 'committed-during-the-cycle')"
-sleep 4
+age_reaches pub_dl_late 11
 [ "$(psql_val "SELECT count(*) FROM pg_stat_activity
         WHERE backend_type = 'lakehouse publisher' AND wait_event_type = 'Lock'")" = "1" ] \
-    || { echo "FAIL: the worker is not waiting on the held publish lock"; exit 1; }
-[ "$(unpublished pub_dl_late)" = "1" ] \
-    || { echo "FAIL: the late table was published while the worker waited on the lock"; exit 1; }
-wait "$HOLDER"
-RELEASED=$(date +%s)
-deadline=$((RELEASED + 20))
+    && [ "$(unpublished pub_dl_late)" = "1" ] \
+    || { echo "FAIL: the late table was taken while the worker waited on the lock"; exit 1; }
+RELEASED=$(now_epoch)
+release_lock pub_dl_trickle
+deadline=$(( $(date +%s) + 20 ))
 while [ "$(unpublished pub_dl_late)" != "0" ]; do
     [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the late table was not published within 20s of the release"; exit 1; }
-    sleep 0.25
+    sleep 1
 done
-AFTER=$(( $(date +%s) - RELEASED ))
-# one sleep floor and two publishes; a worker that slept the delay again
-# needs 5 s and more
-[ "$AFTER" -le 3 ] \
-    || { echo "FAIL: the table that passed its deadline during a slow cycle waited ${AFTER}s after it"; exit 1; }
+# one sleep floor, two publishes and one poll; a worker that slept the delay
+# again needs 10 s and more
+[ "$(within "$RELEASED" 6)" = "t" ] \
+    || { echo "FAIL: the table that passed its deadline during a slow cycle waited $(elapsed "$RELEASED")s after it"; exit 1; }
+AFTER=$(elapsed "$RELEASED")
 [ "$(unpublished pub_dl_trickle)" = "0" ] \
     || { echo "FAIL: the row behind the lock was not published"; exit 1; }
-echo "slow cycle: a table that passed its deadline during a ${HOLD}s cycle was published ${AFTER}s after it OK"
+echo "slow cycle: a table that passed its deadline during the cycle was published within ${AFTER}s of its end OK"
+
+# D2. a table the slow cycle LEFT keeps its deadline: the cycle's time comes
+# off the sleep to it. The young table is staged 10 s after the locked one,
+# so the scan that takes the locked one leaves it with about 10 s to go; the
+# hold ends about 9 s into the cycle. A worker that slept on without the
+# cycle's time would be about 9 s late.
+set_conf lakehouse.publish_max_delay 20
+reload_conf
+[ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "20s" ] \
+    || { echo "FAIL: the reload did not set publish_max_delay to 20s"; exit 1; }
+sleep 2
+hold_lock pub_dl_trickle
+psql_run -q -c "INSERT INTO pub_dl_trickle VALUES (3000, 'behind-the-lock-again')"
+age_reaches pub_dl_trickle 10
+psql_run -q -c "INSERT INTO pub_dl_late VALUES (2, 'left-young-by-the-slow-cycle')"
+YOUNG=$(psql_val "SELECT extract(epoch FROM max(staged_at)) FROM lakehouse.lakehouse_delta_segments
+    WHERE relid = 'pub_dl_late'::regclass AND NOT published")
+worker_waits_on_lock
+[ "$(within "$YOUNG" 13)" = "t" ] \
+    || { echo "FAIL: the worker reached the lock too late for this case ($(elapsed "$YOUNG")s after the young row)"; exit 1; }
+age_reaches pub_dl_late 19
+[ "$(unpublished pub_dl_late)" = "1" ] \
+    || { echo "FAIL: the young table was published before its deadline"; exit 1; }
+release_lock pub_dl_trickle
+deadline=$(( $(date +%s) + 25 ))
+while [ "$(unpublished pub_dl_late)" != "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the young table was not published within 25s of the release"; exit 1; }
+    sleep 1
+done
+# its deadline is 20 s; a worker that slept on without the cycle's time needs
+# about 29 s
+[ "$(within "$YOUNG" 24)" = "t" ] \
+    || { echo "FAIL: a table the slow cycle left was published $(elapsed "$YOUNG")s after staging at a 20s delay"; exit 1; }
+echo "slow cycle: a table it left was published $(elapsed "$YOUNG")s after staging at a 20s delay OK"
 
 # --- B. size rule; the small table is left to coalesce -------------------------
 set_conf lakehouse.publish_max_delay 60

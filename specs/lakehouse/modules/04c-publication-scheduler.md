@@ -62,11 +62,13 @@ transaction, never late. The promise is therefore one-sided.
 > With a healthy catalog and store, a committed segment's table is due
 > within `publish_max_delay` of its commit. A table that a cycle left is
 > taken by a cycle that starts within one second of its deadline, once the
-> cycle then running is over. A table that becomes due between two cycles,
-> at the commit of a transaction longer than the delay or by size, is taken
-> by the next cycle, which starts at most
+> cycle then running is over. A segment that no cycle has seen, or a table
+> that becomes due by size, is taken by the next cycle, which starts at most
 > `min(publish_max_lag, publish_max_delay)` after the one before started,
-> or one second after that one ends if it took longer.
+> or one second after that one ends if it took longer. That is within
+> `publish_max_delay` of the segment's commit. It can be past the segment's
+> age deadline by as long as its transaction was open before the last scan,
+> because the age counts from the transaction's start.
 
 One worker publishes one table at a time. The time it spends uploading and
 committing the tables ahead of a given one, and that table's own publish,
