@@ -113,22 +113,30 @@ mod tests {
                 )
             };
         }
-        let second = |value: u8| format!("1970-01-01 00:00:{value:02}.000000+00");
-        let word = |value: u8| format!("v{value}");
-        let hex = |value: u8| format!("\\x{value:02x}0001");
-        let day = |value: u8| match value {
-            0..=30 => format!("1970-01-{:02}", value + 1),
-            _ => format!("1970-02-{:02}", value - 30),
+        // Numbers on both sides of zero, texts longer than a length byte holds.
+        let signed = |value: u8| i32::from(value) - 20;
+        let number = |value: u8| signed(value).to_string();
+        let second = |value: u8| match value {
+            0..=19 => format!("1969-12-31 23:59:{:02}.000000+00", value + 40),
+            _ => format!("1970-01-01 00:00:{:02}.000000+00", value - 20),
         };
+        let day = |value: u8| match value {
+            0..=19 => format!("1969-12-{:02}", value + 12),
+            _ => format!("1970-01-{:02}", value - 19),
+        };
+        let word = |value: u8| format!("v{value}").repeat(200);
+        let bytes = |value: u8| [&[value, 0, 1][..], &[255; 300]].concat();
+        let hex = |value: u8| format!("\\x{value:02x}0001{}", "ff".repeat(300));
         // One value too wide for the fast form, or none.
         let decimal = |wide: Option<u8>| {
             let unscaled = move |value: u8| {
-                i128::from(value) + wide.map_or(0, |w| i128::from(w == value) << 64)
+                i128::from(signed(value)) - wide.map_or(0, |w| i128::from(w == value) << 64)
             };
             let (array, text) = column!(Decimal128Array, unscaled, move |value| {
-                let digits = format!("{:03}", unscaled(value));
+                let sign = if unscaled(value) < 0 { "-" } else { "" };
+                let digits = format!("{:03}", unscaled(value).unsigned_abs());
                 let (whole, rest) = digits.split_at(digits.len() - 2);
-                format!("{whole}.{rest}")
+                format!("{sign}{whole}.{rest}")
             });
             let array = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
             let array = array.clone().with_precision_and_scale(38, 2).unwrap();
@@ -140,29 +148,30 @@ mod tests {
             let two = format!("{value:02x}{value:02x}");
             format!("{two}{two}-{two}-{two}-{two}-{two}{two}{two}")
         };
+        let long = |value: u8| i64::from(signed(value));
         let columns = [
             column!(BooleanArray, |value| value & 1 == 0, |value: u8| {
                 ["t", "f"][usize::from(value & 1)].into()
             }),
-            column!(Int32Array, i32::from, |value: u8| value.to_string()),
-            column!(Int64Array, i64::from, |value: u8| value.to_string()),
-            column!(Float32Array, f32::from, |value: u8| value.to_string()),
-            column!(Float64Array, f64::from, |value: u8| value.to_string()),
-            column!(Date32Array, i32::from, day),
-            column!(TimestampSecondArray, i64::from, second),
+            column!(Int32Array, signed, number),
+            column!(Int64Array, long, number),
+            column!(Float32Array, |value| f32::from(value) - 20.0, number),
+            column!(Float64Array, |value| f64::from(value) - 20.0, number),
+            column!(Date32Array, signed, day),
+            column!(TimestampSecondArray, long, second),
             column!(
                 TimestampMillisecondArray,
-                |value| i64::from(value) * 1_000,
+                |value| long(value) * 1_000,
                 second
             ),
             column!(
                 TimestampMicrosecondArray,
-                |value| i64::from(value) * 1_000_000,
+                |value| long(value) * 1_000_000,
                 second
             ),
             column!(
                 TimestampNanosecondArray,
-                |value| i64::from(value) * 1_000_000_000,
+                |value| long(value) * 1_000_000_000,
                 second
             ),
             column!(
@@ -172,8 +181,8 @@ mod tests {
             ),
             column!(StringArray, word, word),
             column!(LargeStringArray, word, word),
-            column!(BinaryArray, |value| [value, 0, 1], hex),
-            column!(LargeBinaryArray, |value| [value, 0, 1], hex),
+            column!(BinaryArray, bytes, hex),
+            column!(LargeBinaryArray, bytes, hex),
             (Arc::new(uuids) as ArrayRef, Box::new(uuid)),
             decimal(None),
             decimal(Some(35)),
@@ -198,6 +207,10 @@ mod tests {
                         .then(|| unsafe { super::super::render_batch_cell(&views[0], row) });
                     let got = got.map(|text| text.into_string().unwrap());
                     assert_eq!(got, some(value).then(|| text(value)), "{kind} row {row}");
+                    // Its text form wraps to 32 bits. PostgreSQL reads the number.
+                    if kind == DataType::Date32 && some(value) {
+                        assert_eq!(views[0].i64s[row], i64::from(signed(value)));
+                    }
                 }
             }
         }
