@@ -742,15 +742,24 @@ two F5 tests are missing: the bound on double charging for a sort over
 many batches, and one that shows directly that retained output never
 reaches the 21a ledger.
 
+Five of the code moves listed under [module order](#module-order) are still
+to be made: the catalog request meter, planning a retained observation, the
+memory report, `cache::clear` and the file batch of the scan helpers. Two
+value types also have to move down, and nothing above names them:
+`ReadInterrupt`, which `memory` takes from `storage`, and
+`JoinPruningStats`, which the read binding takes from the published reader.
+
 **Links that still point back.** By a text scan of the code without tests,
 with `host-integration` on, 12 links that start in a Reader module break the
 module order or name a host module, in 35 places. Without the feature 8 of
-them remain, in 19 places. Links among host modules are left out: those
-modules stay in `pgdatalake-core`, so they do not block the split.
+them remain, in 19 places. A place is one name, counted for the module that
+defines it and not for one that re-exports it. Links among host modules are
+left out: those modules stay in `pgdatalake-core`, so they do not block the
+split.
 
 Such a scan misses links made through method calls, doc links and test code.
-The Reader's tests also name `session`, `managed_delete`, `snapshot_write`
-and `ffi`. Compile the split on a throwaway branch before planning the move.
+The Reader's tests also name `scan_helpers`, `session`, `managed_delete`,
+`snapshot_write` and `ffi`. Compile the split on a throwaway branch before planning the move.
 
 | From | To, with the number of places |
 | --- | --- |
