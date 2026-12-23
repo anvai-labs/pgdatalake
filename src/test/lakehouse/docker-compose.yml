@@ -134,6 +134,21 @@ services:
     ports:
       - "18081:8080"
 
+# An explicit subnet. Left to itself Docker takes the next free range of its
+# address pools, and once the 172.x ones are in use that is a 192.168.x range:
+# the host then loses its route to machines on a LAN in that range for as
+# long as the stack is up. Set LAKEHOUSE_FIXTURE_SUBNET if 10.213.80.0/24 is
+# in use, and keep the same value for every command on the stack.
+#
+# A stack started before this block has another network. The next `up`
+# with this file replaces that network under its running containers: take
+# the stack down first (`docker compose -p pgdatalake down`, volumes kept).
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${LAKEHOUSE_FIXTURE_SUBNET:-10.213.80.0/24}
+
 volumes:
   s3-data:
   lakekeeper-db-data:

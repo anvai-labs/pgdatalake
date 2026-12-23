@@ -10,6 +10,12 @@ Entry points (from the repo root, via the root `Makefile` forward):
 | `make lakehouse-down` | tear down containers + volumes |
 | `make perf-lakehouse` | perf gates (doc 10 §5) — M4+ |
 
+The stack's network is `10.213.80.0/24`. If that range is in use, export
+`LAKEHOUSE_FIXTURE_SUBNET` with another one and keep it for every command on
+the stack. A stack started before the subnet was fixed (2026-12-23) has
+another network: take it down before the next `up`, because `up` with a
+changed subnet replaces the network under the running containers.
+
 ## Endpoints after `lakehouse-up` (fixture-local fake creds — never use real ones)
 
 | Service | Endpoint | Credentials |
