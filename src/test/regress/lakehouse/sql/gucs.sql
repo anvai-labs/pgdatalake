@@ -77,6 +77,10 @@ RESET lakehouse.publish_max_lag;
 SET lakehouse.publish_max_lag = 2147483;
 SET lakehouse.publish_max_lag = 2147484;
 RESET lakehouse.publish_max_lag;
+-- the scheduler's two settings as module 04c states them
+SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
+    WHERE name IN ('lakehouse.publish_max_delay', 'lakehouse.publish_target_bytes')
+    ORDER BY name;
 
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;

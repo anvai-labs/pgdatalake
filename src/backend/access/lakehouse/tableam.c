@@ -7092,6 +7092,8 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 
 int			lakehouse_publish_max_lag = 30; /* s */
+int			lakehouse_publish_max_delay = 60;	/* s */
+int			lakehouse_publish_target_kb = 128 * 1024;	/* kB */
 bool		lakehouse_publisher_enabled = true;
 char	   *lakehouse_publish_database = NULL;	/* default: "postgres" */
 
@@ -7121,10 +7123,28 @@ _PG_init(void)
 
 	lakehouse_writer_guc_init();
 
+	DefineCustomIntVariable("lakehouse.publish_max_delay",
+							"Longest a committed staged segment waits before the publisher takes its table.",
+							"A table is due when its oldest unpublished segment reaches this age (module 04c).",
+							&lakehouse_publish_max_delay,
+							60, 5, 300,
+							PGC_SIGHUP,
+							GUC_UNIT_S,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("lakehouse.publish_target_bytes",
+							"Unpublished payload size at which the publisher takes a table before its age deadline.",
+							"Measured on the staged representation, not on encoded Parquet (module 04c).",
+							&lakehouse_publish_target_kb,
+							128 * 1024, 1024, 4 * 1024 * 1024,
+							PGC_SIGHUP,
+							GUC_UNIT_KB,
+							NULL, NULL, NULL);
+
 	/* the worker waits the lag in milliseconds, in an int: hence the maximum */
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
-							"Sleep between staged-delta publisher cycles; no age deadline is enforced (spec 17 §4).",
-							"The publisher waits this long between cycles, and at least one second. A configuration reload ends the wait and applies the new value.",
+							"Fallback scan interval of the staged-delta publisher.",
+							"A cycle starts at most this long after the one before, and at least one second after it ends. It starts earlier for a table's age deadline, and never later than publish_max_delay, so a larger value has no effect. A configuration reload ends the wait and applies the new value.",
 							&lakehouse_publish_max_lag,
 							30, 0, PG_INT32_MAX / 1000,
 							PGC_SUSET,

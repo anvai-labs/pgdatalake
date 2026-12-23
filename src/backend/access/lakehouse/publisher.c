@@ -31,6 +31,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 
 #include "lakehouse_tableam.h"
 #include "pg_datalake_core.h"
@@ -157,15 +158,26 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 
 /*
  * publisher_main (P4c, spec 15 §4/§G5): the hands-off publisher loop.
- * One cycle per publish_max_lag: find every table with unpublished
- * delta segments and run lakehouse.publish_staged() for it (the
+ * Each cycle finds the tables with unpublished delta segments and runs
+ * lakehouse.publish_staged() for those that are due (the
  * emission core + ledger flip of slices P4.1/2). Each table publishes
  * in its OWN transaction so one bad table never wedges the loop; a
  * failing table (e.g. unreachable catalog) is logged with its cause and
  * retried next cycle — never fatal to the worker.
  *
- * Tables are taken oldest unpublished segment first (spec 17 §4: "Prefer
- * the oldest eligible segment across tables"), so a slow or failing table delays the newer ones only.
+ * A table is taken only when it is DUE (module 04c): its oldest unpublished
+ * segment is at least publish_max_delay old, or its unpublished payload
+ * reaches publish_target_bytes. The others are left to coalesce. staged_at is
+ * the staging transaction's start, never later than its commit, so the age
+ * here is never less than the time since commit: a table can be due early,
+ * never late. Due tables are taken oldest unpublished segment first (spec 17
+ * §4: "Prefer the oldest eligible segment across tables"), so a slow or
+ * failing table delays the newer ones only. The next cycle starts at the
+ * earliest age deadline among the tables this one left, and no later than
+ * publish_max_delay or publish_max_lag after this one started: the time a
+ * cycle takes comes off the sleep, so a segment committed during a slow
+ * cycle is not left a whole delay more. A segment no cycle has seen, and
+ * a table that becomes due by size, are found by the next one.
  * The worker reloads its configuration on SIGHUP: publish_max_lag follows a
  * reload without a restart. A lag of zero sleeps the floor below, never a
  * zero timeout that would spin the loop.
@@ -204,6 +216,16 @@ lakehouse_publisher_main(Datum main_arg)
 		int			nrels = 0;
 
 		/*
+		 * Milliseconds until the earliest age deadline among the scoped
+		 * tables this cycle left to coalesce. volatile: assigned in the TRY,
+		 * read after it.
+		 */
+		volatile int64 next_due_ms = PG_INT64_MAX;
+
+		/* when this cycle read the clock for the ages above */
+		volatile TimestampTz cycle_at = GetCurrentTimestamp();
+
+		/*
 		 * relids lives in TopMemoryContext so it survives the discovery
 		 * transaction's commit; it is pfree'd at the end of every cycle (and
 		 * on the discovery failure path) — before the scope filter, nothing
@@ -227,8 +249,9 @@ lakehouse_publisher_main(Datum main_arg)
 		SPI_connect();
 		PG_TRY();
 		{
-			ret = SPI_execute(psprintf("SELECT relid FROM"
-									   " lakehouse.lakehouse_delta_segments"
+			ret = SPI_execute(psprintf("SELECT relid, pg_catalog.min(staged_at),"
+									   " pg_catalog.sum(pg_catalog.octet_length(payload))"
+									   " FROM lakehouse.lakehouse_delta_segments"
 									   " WHERE NOT published%s"
 									   " GROUP BY relid"
 									   " ORDER BY pg_catalog.min(staged_at), relid",
@@ -243,19 +266,36 @@ lakehouse_publisher_main(Datum main_arg)
 				 * context-lifetime class as the M2 entry bug)
 				 */
 				MemoryContext sc = MemoryContextSwitchTo(TopMemoryContext);
+				TimestampTz *oldest;
+				int64	   *pending;
 
 				relids = (Oid *) palloc(sizeof(Oid) * SPI_processed);
+				MemoryContextSwitchTo(sc);
+				/* read inside this transaction only */
+				oldest = (TimestampTz *) palloc(sizeof(TimestampTz) * SPI_processed);
+				pending = (int64 *) palloc(sizeof(int64) * SPI_processed);
 				for (int i = 0; i < SPI_processed; i++)
 				{
 					bool		isnull;
+					bool		agenull;
+					bool		sizenull;
+					Datum		age;
+					Datum		size;
 
 					relids[nrels] = DatumGetObjectId(SPI_getbinval(
 																   SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1,
 																   &isnull));
-					if (!isnull)
-						nrels++;
+					age = SPI_getbinval(SPI_tuptable->vals[i],
+										SPI_tuptable->tupdesc, 2, &agenull);
+					size = SPI_getbinval(SPI_tuptable->vals[i],
+										 SPI_tuptable->tupdesc, 3, &sizenull);
+					if (isnull)
+						continue;
+					/* a group has a row, so neither aggregate is NULL */
+					oldest[nrels] = agenull ? 0 : DatumGetTimestampTz(age);
+					pending[nrels] = sizenull ? 0 : DatumGetInt64(size);
+					nrels++;
 				}
-				MemoryContextSwitchTo(sc);
 
 				/*
 				 * Scope (spec 15 §4.1): only a table that opted in with WITH
@@ -271,10 +311,30 @@ lakehouse_publisher_main(Datum main_arg)
 				 */
 				{
 					int			k = 0;
+					TimestampTz now = GetCurrentTimestamp();
+					int64		delay_us = (int64) lakehouse_publish_max_delay * USECS_PER_SEC;
+					int64		target = (int64) lakehouse_publish_target_kb * 1024;
+
+					cycle_at = now;
 
 					for (int i = 0; i < nrels; i++)
-						if (lakehouse_publisher_scoped(relids[i]))
+					{
+						int64		age_us;
+
+						if (!lakehouse_publisher_scoped(relids[i]))
+							continue;
+						age_us = now - oldest[i];
+						if (age_us >= delay_us || pending[i] >= target)
 							relids[k++] = relids[i];
+						else
+
+							/*
+							 * rounded up: a wake just short of it costs the
+							 * floor
+							 */
+							next_due_ms = Min(next_due_ms,
+											  (delay_us - age_us + 999) / 1000);
+					}
 					nrels = k;
 				}
 			}
@@ -359,10 +419,31 @@ lakehouse_publisher_main(Datum main_arg)
 		}
 
 sleep_cycle:
-		rc = WaitLatch(MyLatch,
-					   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
-					   (long) Max(lakehouse_publish_max_lag, PUBLISHER_MIN_SLEEP_S) * 1000,
-					   PG_WAIT_EXTENSION);
+		{
+			int64		sleep_ms = Min((int64) lakehouse_publish_max_lag,
+									   (int64) lakehouse_publish_max_delay) * 1000;
+
+			int64		spent_ms = (GetCurrentTimestamp() - cycle_at) / 1000;
+
+			if (next_due_ms != PG_INT64_MAX)
+				sleep_ms = Min(sleep_ms, next_due_ms);
+
+			/*
+			 * All three bounds count from cycle_at. Publishing the due tables
+			 * took time since: sleep only what is left. A segment this scan
+			 * did not see committed after cycle_at, so the next cycle starts
+			 * within the delay of its commit, unless this cycle itself lasts
+			 * longer: then it starts one floor after it. That can be past its
+			 * age deadline by as long as its transaction was open before this
+			 * scan: the age counts from the transaction's start.
+			 */
+			sleep_ms -= Max(spent_ms, 0);
+			sleep_ms = Max(sleep_ms, (int64) PUBLISHER_MIN_SLEEP_S * 1000);
+			rc = WaitLatch(MyLatch,
+						   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
+						   (long) sleep_ms,
+						   PG_WAIT_EXTENSION);
+		}
 		ResetLatch(MyLatch);
 		if (rc & WL_POSTMASTER_DEATH || got_sigterm)
 			break;
