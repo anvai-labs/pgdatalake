@@ -43,6 +43,10 @@ typedef struct LakehouseOptions
 	Oid			mapping_server;
 	Oid			mapping_oid;
 	char	   *predicate_json; /* translated quals (slice 15) */
+	const char *projection_json;	/* names of the columns the scan reads, a
+									 * JSON array; NULL when not known. A kept
+									 * table answer that lacks one is asked
+									 * for again (spec 23 section 4) */
 	int			write_mode;		/* 0 = unset (GUC wins), 1 = cow, 2 = staged
 								 * (R2: CREATE/WITH-time sticky mode) */
 

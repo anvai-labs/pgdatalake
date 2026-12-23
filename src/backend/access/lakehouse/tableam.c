@@ -2552,6 +2552,7 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 	scan->projection_csv = proj.data;
 	scan->source.projection = proj.data;
+	scan->opts.projection_json = proj.data;
 }
 
 static void

@@ -314,6 +314,59 @@ mod tests {
         assert_eq!(walks, [catalog(0, 0); 3]);
     }
 
+    /// A commit sent while a batch is out ends its answers: they are kept
+    /// under the count read before the batch was sent.
+    #[test]
+    fn a_commit_during_the_batch_ends_its_answers() {
+        use crate::reuse::table_answers;
+        let origin = origin();
+        scope::set_mode(ReuseScope::Statement);
+        crate::reuse::config_cache::set_enabled(true);
+        table_answers::clear();
+        table_answers::set_max_age(table_answers::DEFAULT_AGE);
+        let kept = |held: bool| {
+            let (send, holds) = mpsc::channel();
+            let epoch = table_answers::shared_epoch();
+            let committer = held.then(|| {
+                origin.script(
+                    &route(TABLES[0]),
+                    Answer::HoldFor(Duration::from_secs(10), send),
+                );
+                std::thread::spawn(move || {
+                    let release = holds.recv().unwrap();
+                    epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    release.send(()).unwrap();
+                })
+            });
+            scope::enter_plan();
+            assert_eq!(
+                load_all(&lookups(&origin), 8, None).unwrap().answered,
+                3,
+                "held {held}"
+            );
+            if let Some(committer) = committer {
+                committer.join().unwrap();
+            }
+            for table in TABLES {
+                origin.stats_named("", "secret-a", table).unwrap();
+            }
+            scope::leave_plan();
+            scope::drop_plan_loads();
+            let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+            TABLES.map(|table| {
+                let key = client.observation_key(&["analytics"], table).unwrap();
+                table_answers::holds(&key)
+            })
+        };
+        let during = kept(true);
+        let after = kept(false);
+        table_answers::set_max_age(Duration::ZERO);
+        table_answers::clear();
+        crate::reuse::config_cache::set_enabled(false);
+        assert_eq!(during, [false; 3]);
+        assert_eq!(after, [true; 3]);
+    }
+
     /// Every lookup is in flight before the first is answered.
     #[test]
     fn the_lookups_are_in_flight_together() {

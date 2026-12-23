@@ -24,8 +24,18 @@
 //! - **What is never kept.** An answer whose table configuration, or whose
 //!   catalog configuration, carries storage credentials (the catalog ends
 //!   their life, and the client cannot see when); an answer for a client
-//!   that shares nothing (a token provider). A metadata pointer that cannot
-//!   be read any more drops the answer, and the walk asks again at once.
+//!   that shares nothing (a token provider).
+//!
+//! A kept answer may delay when a read sees another engine's commit, and do
+//! nothing else:
+//!
+//! - **It fails no read.** When what the kept pointer names cannot serve the
+//!   scan (its metadata or manifests are gone, it lacks the snapshot or a
+//!   column the scan names), the answer is dropped and the walk asks the
+//!   catalog once more (`CatalogClient::observe_and_plan`).
+//! - **It decides no write.** A statement that writes uses none, for its
+//!   target or any other table it reads (`scope::must_ask`); the answers it
+//!   receives are kept for the reads that follow.
 //!
 //! An answer is kept and used only while the statement shares (`lakehouse.
 //! reuse_scope`), and only while the catalog's configuration may be kept
@@ -138,7 +148,7 @@ fn local_epoch<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
 }
 
 #[cfg(test)]
-fn shared_epoch() -> std::sync::Arc<AtomicU64> {
+pub(crate) fn shared_epoch() -> std::sync::Arc<AtomicU64> {
     TEST_EPOCH.with(std::sync::Arc::clone)
 }
 
@@ -332,7 +342,7 @@ pub(crate) fn answer(key: &[u8; 32]) -> Option<(String, S3Options)> {
 }
 
 fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
-    if !open() {
+    if !open() || crate::reuse::scope::must_ask() {
         return None;
     }
     let age = usable_age();
@@ -401,7 +411,7 @@ mod tests {
     use crate::reuse::scope::{self, ReuseScope};
     use crate::reuse::test_origin::{
         object_path, table_objects, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE,
-        METADATA, METADATA_V2,
+        LIST, METADATA, METADATA_V2,
     };
 
     fn catalog(config: u64, load_table: u64) -> RequestCounters {
@@ -829,6 +839,219 @@ mod tests {
             (42, catalog(0, 1)),
             "older than the age, counted from the request"
         );
+    }
+
+    fn snapshot_of(
+        origin: &Origin,
+    ) -> (Result<i64, crate::storage::StorageError>, RequestCounters) {
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+        crate::reuse::meter::begin_capture();
+        let read = client
+            .scan_table(&["analytics"], "events", None, None)
+            .map(|(plan, _, _)| plan.snapshot_id);
+        (read, crate::reuse::meter::end_capture())
+    }
+
+    /// Manifests the kept pointer names that another engine has expired: the
+    /// scan asks the catalog once and reads the new version, although the
+    /// kept metadata itself can still be read.
+    #[test]
+    fn manifests_gone_from_the_kept_pointer_are_asked_for() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        origin.remove(&object_path(LIST));
+        assert_eq!(backend.scan(), (43, catalog(0, 1)));
+        assert_eq!(backend.scan(), (43, catalog(0, 0)));
+    }
+
+    /// The same failure at a pointer the catalog has just given is final.
+    #[test]
+    fn manifests_gone_from_a_fresh_pointer_are_not_asked_again() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        origin.remove(&object_path(LIST));
+        let (read, counters) = snapshot_of(&origin);
+        assert!(read.is_err());
+        assert_eq!(counters, catalog(1, 1));
+    }
+
+    /// A column the kept pointer's schema lacks sends the scan to the
+    /// catalog once; one it has does not. A name the catalog's own answer
+    /// lacks too is the scan's to report: it is not asked for twice.
+    #[test]
+    fn a_column_the_kept_pointer_lacks_is_asked_for() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+        let plan = |column: &str| {
+            let _scope = scope::implicit();
+            crate::reuse::meter::begin_capture();
+            let (observed, plan) = client
+                .observe_and_plan(&["analytics"], "events", false, &[column.into()], |read| {
+                    read.plan(None, None)
+                })
+                .unwrap();
+            let counters = crate::reuse::meter::end_capture();
+            (plan.snapshot_id, observed.kept(), counters)
+        };
+        assert_eq!(plan("id"), (42, true, catalog(0, 0)));
+        assert_eq!(plan("added"), (43, false, catalog(0, 1)));
+    }
+
+    /// A later scan of one statement never reads another snapshot than an
+    /// earlier one did: it keeps the statement's observation, and the next
+    /// statement asks. One that names its snapshot itself may ask at once.
+    #[test]
+    fn a_statement_does_not_move_between_snapshots() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        for pinned in [false, true] {
+            origin.point(DEFAULT_ROUTE, METADATA);
+            moved();
+            assert_eq!(backend.scan().0, 42);
+            origin.point(DEFAULT_ROUTE, METADATA_V2);
+            let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+            scope::enter(70);
+            assert_eq!(snapshot_of(&origin).0.unwrap(), 42);
+            crate::reuse::meter::begin_capture();
+            let (_, second) = client
+                .observe_and_plan(
+                    &["analytics"],
+                    "events",
+                    pinned,
+                    &["added".into()],
+                    |read| read.plan(None, None),
+                )
+                .unwrap();
+            let counters = crate::reuse::meter::end_capture();
+            // the statement's own observation stays for its other scans
+            assert_eq!(snapshot_of(&origin).0.unwrap(), 42);
+            scope::leave(70);
+            let (snapshot, loads) = if pinned { (43, 1) } else { (42, 0) };
+            assert_eq!(
+                (second.snapshot_id, counters),
+                (snapshot, catalog(0, loads))
+            );
+            assert_eq!(backend.scan(), (43, catalog(0, 1 - loads)));
+        }
+    }
+
+    /// A read the host cancelled says nothing about the answer: it is not
+    /// asked for again, and stays.
+    #[test]
+    fn a_cancelled_read_keeps_the_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+        let _scope = scope::implicit();
+        let calls = Cell::new(0);
+        let read = client.observe_and_plan(&["analytics"], "events", false, &[], |_| {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(crate::storage::StorageError::ReadInterrupted)
+        });
+        assert!(matches!(
+            read,
+            Err(crate::storage::StorageError::ReadInterrupted)
+        ));
+        assert_eq!(calls.get(), 1);
+        let key = client.observation_key(&["analytics"], "events").unwrap();
+        assert!(holds(&key));
+    }
+
+    /// A statement that writes uses no kept answer, nor does one that runs
+    /// inside it; what they received serves the reads that follow.
+    #[test]
+    fn a_writing_statement_asks() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        scope::enter_as(80, true);
+        // a function the statement calls, before its own scan
+        scope::enter_as(81, false);
+        let inner = snapshot_of(&origin);
+        scope::leave(81);
+        let outer = snapshot_of(&origin);
+        scope::leave(80);
+        assert_eq!((inner.0.unwrap(), inner.1), (43, catalog(0, 1)));
+        assert_eq!((outer.0.unwrap(), outer.1), (43, catalog(0, 1)));
+        assert_eq!(backend.scan(), (43, catalog(0, 0)));
+    }
+
+    /// The plan of a writing statement asks as well, and hands its answer to
+    /// the statement. A writing statement takes over no answer that was kept
+    /// before its plan, whoever made the plan.
+    #[test]
+    fn a_writing_statements_plan_asks() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        for (plan_writes, planned, run) in [
+            // planned as a read: the kept answer, which the write leaves
+            (false, catalog(0, 0), catalog(0, 1)),
+            (true, catalog(0, 1), catalog(0, 0)),
+        ] {
+            scope::enter_plan_as(plan_writes);
+            let asked = origin.stats_named("", "secret-a", "events").unwrap();
+            assert_eq!(asked, planned, "{plan_writes}");
+            scope::leave_plan();
+            scope::enter_as(90, true);
+            scope::adopt_plan_loads();
+            let (read, counters) = snapshot_of(&origin);
+            scope::leave(90);
+            assert_eq!((read.unwrap(), counters), (43, run), "{plan_writes}");
+        }
+    }
+
+    /// Storage keys in the catalog's defaults, in its overrides or in the
+    /// table's own configuration: each alone keeps the answer out.
+    #[test]
+    fn storage_keys_anywhere_keep_an_answer_out() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        let none = r#"{"defaults": {}, "overrides": {}}"#;
+        for key in CREDENTIAL_KEYS {
+            for place in ["nowhere", "defaults", "overrides", "table"] {
+                let config = match place {
+                    "defaults" => none.replacen("{}", &format!(r#"{{"{key}": "v"}}"#), 1),
+                    "overrides" => {
+                        format!(r#"{{"defaults": {{}}, "overrides": {{"{key}": "v"}}}}"#)
+                    }
+                    _ => none.to_string(),
+                };
+                let config: CatalogConfig = serde_json::from_str(&config).unwrap();
+                let mut answer = as_load(METADATA.to_string());
+                if place == "table" {
+                    answer.config.insert(key.to_string(), "v".to_string());
+                }
+                clear();
+                let s3 = origin
+                    .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                    .merged_storage(&config);
+                remember([1; 32], [2; 32], &answer, &config, &s3, asking(None));
+                assert_eq!(holds(&[1; 32]), place == "nowhere", "{key} in {place}");
+            }
+        }
+    }
+
+    /// Creating a table moves the epoch, whatever the catalog answers.
+    #[test]
+    fn a_table_creation_ends_every_kept_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        let schema = serde_json::from_str(r#"{"type": "struct", "schema-id": 0, "fields": []}"#);
+        let _ = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .catalog()
+            .create_table(&["analytics"], "made", &schema.unwrap());
+        assert_eq!(backend.scan().1, catalog(0, 1));
     }
 
     /// Changing the age drops what was kept.

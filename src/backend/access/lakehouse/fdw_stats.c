@@ -1827,9 +1827,11 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		 * load-table answers of those walks, and ends with the cycle, before
 		 * any executor starts; it is left when the planner threw too. Only
 		 * the answers outlive it, pending for the executor that runs this
-		 * plan (lakehouse_plan_is_fresh).
+		 * plan (lakehouse_plan_is_fresh). A statement that writes is planned,
+		 * as it is run, without the answers earlier statements kept.
 		 */
-		pg_datalake_core_plan_scope_enter();
+		pg_datalake_core_plan_scope_enter(parse->commandType != CMD_SELECT ||
+										  parse->hasModifyingCTE);
 	}
 
 	PG_TRY();
