@@ -263,12 +263,14 @@ mod tests {
             &[true, false],
             |b| json!(b),
         );
-        // A blank at the end and a difference in the last of many characters
-        // both decide.
-        let long_a = "ab".repeat(19) + "a";
-        let long_b = "ab".repeat(19) + "b";
+        // A blank at either end, the case, and a difference in the last of many
+        // characters all decide.
+        let long_a = "ab".repeat(40_000) + "a";
+        let long_b = "ab".repeat(40_000) + "b";
         let words = [
             Some("ab "),
+            Some(" ab"),
+            Some("AB"),
             Some(&long_a),
             Some(&long_b),
             Some(""),
@@ -281,7 +283,7 @@ mod tests {
             Some("\u{10ffff}"),
         ];
         let owned: Vec<_> = words.iter().map(|w| w.map(str::to_owned)).collect();
-        let literals = ["", "a", "é", "zz", "ab ", &long_b]
+        let literals = ["", "a", "é", "zz", "ab", "ab ", " ab", "AB", &long_b]
             .map(std::borrow::ToOwned::to_owned)
             .to_vec();
         check(
@@ -316,7 +318,12 @@ mod tests {
         ] {
             assert!(RowFilter::compile(&leaf(Op::Eq, "c", literal), &["c"]).is_empty());
         }
-        assert!(RowFilter::compile(&leaf(Op::Eq, "other", json!(1)), &["c"]).is_empty());
+        // A field is its whole name, in its own case.
+        for other in ["other", "", "C", "c1", " c"] {
+            assert!(RowFilter::compile(&leaf(Op::Eq, other, json!(1)), &["c"]).is_empty());
+        }
+        let filter = RowFilter::compile(&leaf(Op::Eq, "ab", json!(1)), &["abc", "a", "ab"]);
+        assert_eq!(filter.conditions[0].column, 2);
         let hint = ScanPredicate::PruningOnly(Box::new(leaf(Op::Eq, "c", json!(1))));
         assert!(RowFilter::compile(&hint, &["c"]).is_empty());
     }

@@ -113,7 +113,8 @@ mod tests {
                 )
             };
         }
-        // Numbers on both sides of zero, texts longer than a length byte holds.
+        // Numbers on both sides of zero, texts longer than a length byte holds,
+        // with blanks at both ends, both cases, control and wide characters.
         let signed = |value: u8| i32::from(value) - 20;
         let number = |value: u8| signed(value).to_string();
         let second = |value: u8| match value {
@@ -124,7 +125,7 @@ mod tests {
             0..=19 => format!("1969-12-{:02}", value + 12),
             _ => format!("1970-01-{:02}", value - 19),
         };
-        let word = |value: u8| format!("v{value}").repeat(200);
+        let word = |value: u8| format!(" \t{} \r\n ", format!("vÉV\u{1}{value}").repeat(200));
         let bytes = |value: u8| [&[value, 0, 1][..], &[255; 300]].concat();
         let hex = |value: u8| format!("\\x{value:02x}0001{}", "ff".repeat(300));
         // One value too wide for the fast form, or none.
