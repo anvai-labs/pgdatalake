@@ -38,6 +38,15 @@ pub enum ScanPredicate {
     },
 }
 
+/// The days since 1970-01-01 of a date constant, written `{"date": N}`. The
+/// unit is part of the value: a plain number never stands for a date, and
+/// whoever does not know the form cannot take it for a number.
+#[must_use]
+pub fn date_literal(value: &serde_json::Value) -> Option<i32> {
+    let object = value.as_object().filter(|object| object.len() == 1)?;
+    i32::try_from(object.get("date")?.as_i64()?).ok()
+}
+
 impl ScanPredicate {
     /// True when this predicate restricts physical file/row-group coverage only
     /// and compiles to no row-level filter inside the Parquet decoder.

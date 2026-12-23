@@ -38,6 +38,7 @@
 #include "utils/typcache.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -1087,8 +1088,9 @@ translate_integer_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bou
  * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
- * not pruning). Integer constants retain their numeric values.
- * Temporal and floating-point comparisons stay local. Text types push
+ * not pruning). Integer constants retain their numeric values. A date
+ * column pushes against a finite date constant, as days since 1970.
+ * Timestamp and floating-point comparisons stay local. Text types push
  * only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility
@@ -1209,6 +1211,21 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 									 (long long) DatumGetInt64(con->constvalue));
 				break;
 			case DATEOID:
+
+				/*
+				 * A date column against a finite date, in days since 1970 and
+				 * marked as a date, so that the reader cannot take it for a
+				 * plain number. PostgreSQL orders dates as their day numbers.
+				 */
+				{
+					DateADT		date = DatumGetDateADT(con->constvalue);
+
+					if (var->vartype != DATEOID || DATE_NOT_FINITE(date))
+						return NULL;
+					value_buf = psprintf("{\"date\":%d}",
+										 date + (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE));
+					break;
+				}
 			case TIMESTAMPOID:
 			case TIMESTAMPTZOID:
 			case FLOAT4OID:

@@ -75,6 +75,7 @@ mod column_views;
 mod membership;
 mod row_filter;
 mod row_positions;
+use anvai_io_contracts::predicate::date_literal;
 #[cfg(feature = "host-integration")]
 pub(crate) use column_views::ColumnViews;
 #[cfg(test)]
@@ -2270,6 +2271,22 @@ fn rg_bounds(
     })
 }
 
+fn rg_column_is_date(
+    field: &str,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> bool {
+    use parquet::basic::{ConvertedType, LogicalType};
+    let index = names.iter().position(|name| *name == field);
+    let column = index.and_then(|index| rg.columns().get(index));
+    column
+        .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)
+        .is_some_and(|column| {
+            matches!(column.logical_type_ref(), Some(LogicalType::Date))
+                || column.converted_type() == ConvertedType::DATE
+        })
+}
+
 /// Leaf conjunct vs one row group's statistics (three-valued).
 fn rg_leaf_truth(
     field: &str,
@@ -2278,9 +2295,15 @@ fn rg_leaf_truth(
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
 ) -> RgTruth {
-    let (Some(v), Some((min, max))) = (rg_json_val(value), rg_bounds(field, rg, names)) else {
+    let date = date_literal(value);
+    let value = date.map_or_else(|| rg_json_val(value), |day| Some(RgVal::I(day.into())));
+    let (Some(v), Some((min, max))) = (value, rg_bounds(field, rg, names)) else {
         return RgTruth::Unknown;
     };
+    // A date constant says nothing about a column of plain numbers.
+    if date.is_some() && !rg_column_is_date(field, rg, names) {
+        return RgTruth::Unknown;
+    }
     match rg_interval_satisfies(op, &v, &min, &max) {
         Some(true) => RgTruth::Match,
         Some(false) => RgTruth::NoMatch,
@@ -8200,6 +8223,18 @@ mod tests {
             ("long", decimal(15)),
             ("short", decimal(9)),
             ("number", Arc::new(Int64Array::from(vec![250, 1000]))),
+            (
+                "plain",
+                Arc::new(arrow::array::Int32Array::from(vec![250, 1000])),
+            ),
+            (
+                "clock",
+                Arc::new(arrow::array::Time32MillisecondArray::from(vec![250, 1000])),
+            ),
+            (
+                "day",
+                Arc::new(arrow::array::Date32Array::from(vec![250, 1000])),
+            ),
         ])
         .unwrap();
         let mut file = Vec::new();
@@ -8222,6 +8257,14 @@ mod tests {
                     assert_eq!(truth(field, op, value), RgTruth::Unknown, "{field} {op}");
                 }
             }
+        }
+        // A date constant speaks to a date column only.
+        let day = |days: i32| serde_json::json!({ "date": days });
+        assert_eq!(truth("day", "lt", day(250)), RgTruth::NoMatch);
+        assert_eq!(truth("day", "le", day(250)), RgTruth::Match);
+        assert_eq!(truth("day", "gt", day(1000)), RgTruth::NoMatch);
+        for field in ["number", "plain", "clock", "text"] {
+            assert_eq!(truth(field, "eq", day(5)), RgTruth::Unknown, "{field}");
         }
         // The types they do speak for still exclude the group.
         assert_eq!(

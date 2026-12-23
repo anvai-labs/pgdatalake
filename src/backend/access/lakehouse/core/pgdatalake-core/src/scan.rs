@@ -20,8 +20,8 @@ pub use crate::read_root::open_for;
 use crate::read_root::{check_read_object, ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
 use crate::storage::{S3Options, StorageError, StorageIo};
-use anvai_io_contracts::predicate::IntegerSet;
 pub use anvai_io_contracts::predicate::ScanPredicate;
+use anvai_io_contracts::predicate::{date_literal, IntegerSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
@@ -394,6 +394,20 @@ fn partition_matches(
     let Some(member) = partition.get(&pf.name) else {
         return true;
     };
+    if sf.r#type == IcebergType::Date {
+        let (Some(day), Some(wanted)) = (member.as_i64(), date_literal_of(pred)) else {
+            return true;
+        };
+        let wanted = i64::from(wanted);
+        return match pred {
+            Eq { .. } => day == wanted,
+            Lt { .. } => day < wanted,
+            Le { .. } => day <= wanted,
+            Gt { .. } => day > wanted,
+            Ge { .. } => day >= wanted,
+            IntegerIn { .. } | And(_) | PruningOnly(_) => true,
+        };
+    }
     if !matches!(sf.r#type, IcebergType::Int | IcebergType::Long) {
         // Other encodings lack an admitted partition comparison contract.
         return match (&sf.r#type, pred) {
@@ -422,6 +436,19 @@ fn partition_matches(
         Gt { value, .. } => value.as_i64().is_none_or(|v| n > v),
         Ge { value, .. } => value.as_i64().is_none_or(|v| n >= v),
         And(_) | PruningOnly(_) => true,
+    }
+}
+
+/// The date constant of one comparison.
+fn date_literal_of(pred: &ScanPredicate) -> Option<i32> {
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, Le, Lt, PruningOnly};
+    match pred {
+        Eq { value, .. }
+        | Lt { value, .. }
+        | Le { value, .. }
+        | Gt { value, .. }
+        | Ge { value, .. } => date_literal(value),
+        And(_) | IntegerIn { .. } | PruningOnly(_) => None,
     }
 }
 
@@ -466,6 +493,7 @@ fn coerce_value(
         (IT::Date, serde_json::Value::Number(n)) => {
             BoundVal::Int(i64::from(i32::try_from(n.as_i64()?).ok()?))
         }
+        (IT::Date, value) => BoundVal::Int(i64::from(date_literal(value)?)),
         _ => return None,
     })
 }
@@ -644,7 +672,7 @@ pub(crate) fn join_domain_narrowed(
 
 /// The JSON contract for translated C-side quals (slice 15):
 /// `{"op":"eq|lt|le|gt|ge|in","field":name,"value":any}` and
-/// `{"and":[...]}`. Anything else is a hard error so the C side keeps the
+/// `{"and":[...]}`. A date constant is the value `{"date": days since 1970}`. Anything else is a hard error so the C side keeps the
 /// qual local instead of silently not pruning.
 pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, String> {
     if let Some(items) = v.get("and") {
@@ -2593,6 +2621,8 @@ mod scoped_v3_delete_tests {
 
     #[test]
     fn position_rows_apply_only_to_the_target_partition() {
+        use crate::manifest::normalize_partition;
+        use apache_avro::types::Value as AvroValue;
         use arrow::array::{Int64Array, RecordBatch, StringArray};
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
         use std::sync::Arc;
@@ -2667,6 +2697,29 @@ mod scoped_v3_delete_tests {
                 );
             }
         }
+
+        // Days as the manifests hold them. Some writers store a day as an int.
+        let filed = |value| {
+            let tuple = AvroValue::Record(vec![("day".into(), value)]);
+            normalize_partition(Some(&tuple), &[("day".into(), "day")], true).unwrap()
+        };
+        plan.delete_tasks[0].partition_spec_id = 1;
+        for (delete, applies) in [
+            (AvroValue::Date(10_957), true),
+            (AvroValue::Int(10_957), true),
+            (AvroValue::Date(10_958), false),
+        ] {
+            plan.tasks[0].entry.data_file.partition = filed(AvroValue::Date(10_957));
+            plan.delete_tasks[0].entry.data_file.partition = filed(delete);
+            let loaded =
+                load_row_deletes_from_files(&plan, &table, None, |p| open_for(p, None), false)
+                    .unwrap();
+            let deleted = loaded.for_task(DATA, 2, true).unwrap().positions;
+            assert_eq!(deleted.contains(&1), applies);
+        }
+        plan.tasks[0].entry.data_file.partition = Some(serde_json::json!({"region":"west"}));
+        plan.delete_tasks[0].entry.data_file.partition =
+            plan.tasks[0].entry.data_file.partition.clone();
 
         // A single-file manifest declaration constrains every position
         // in the file, including rows the current filter would prune.
@@ -5163,6 +5216,82 @@ mod prune_i64_tests {
             value: serde_json::json!(10),
         };
         assert!(!bounds_keep(&df, md.current_schema().unwrap(), &pred));
+    }
+
+    /// A date constant decides for a date field by partition and by bounds. It
+    /// says nothing about a number, and a number nothing about a partition day.
+    #[test]
+    fn date_constants_decide_only_for_date_fields() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "day", "required": false, "type": "date"},
+                {"id": 2, "name": "number", "required": false, "type": "int"},
+                {"id": 3, "name": "at", "required": false, "type": "timestamp"}]
+        }))
+        .unwrap();
+        let spec: PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id": 0, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "p_day", "transform": "identity"},
+                {"source-id": 2, "field-id": 1001, "name": "p_number", "transform": "identity"},
+                {"source-id": 3, "field-id": 1002, "name": "p_at", "transform": "identity"}]
+        }))
+        .unwrap();
+        let date = |days: i32| serde_json::json!({ "date": days });
+        let leaf = |op: &str, field: &str, value: &serde_json::Value| {
+            let json = serde_json::json!({"op": op, "field": field, "value": value});
+            predicate_from_json(&json).unwrap()
+        };
+        let holds = |op: &str, a: i32, b: i32| match op {
+            "eq" => a == b,
+            "lt" => a < b,
+            "le" => a <= b,
+            "gt" => a > b,
+            _ => a >= b,
+        };
+        let days = [i32::MIN, -1, 0, 10_957, i32::MAX];
+        for op in ["eq", "lt", "le", "gt", "ge"] {
+            for day in days {
+                let tuple = serde_json::json!({"p_day": day, "p_number": day, "p_at": day});
+                let mut file = data_file(0, 0);
+                for (id, bound) in [
+                    (1, day.to_le_bytes().to_vec()),
+                    (2, day.to_le_bytes().to_vec()),
+                    (3, i64::from(day).to_le_bytes().to_vec()),
+                ] {
+                    file.lower_bounds.insert(id, bound.clone());
+                    file.upper_bounds.insert(id, bound);
+                }
+                for wanted in days {
+                    let want = holds(op, day, wanted);
+                    let by_day = leaf(op, "day", &date(wanted));
+                    assert_eq!(partition_matches(&spec, &schema, &tuple, &by_day), want);
+                    assert_eq!(bounds_keep(&file, &schema, &by_day), want, "{op} {day}");
+                    for field in ["number", "at"] {
+                        let other = leaf(op, field, &date(wanted));
+                        assert!(partition_matches(&spec, &schema, &tuple, &other));
+                        assert!(bounds_keep(&file, &schema, &other), "{field}");
+                    }
+                    let number = leaf(op, "day", &wanted.into());
+                    assert!(partition_matches(&spec, &schema, &tuple, &number));
+                }
+            }
+            // An unknown partition value keeps the file.
+            for tuple in [serde_json::json!({}), serde_json::json!({"p_day": null})] {
+                assert!(partition_matches(
+                    &spec,
+                    &schema,
+                    &tuple,
+                    &leaf(op, "day", &date(0))
+                ));
+            }
+        }
+        for value in [
+            serde_json::json!({"date": 1.5}),
+            serde_json::json!({"date": 1_i64 << 40}),
+            serde_json::json!({"date": 1, "zone": "x"}),
+        ] {
+            assert_eq!(date_literal(&value), None);
+        }
     }
 
     #[test]
