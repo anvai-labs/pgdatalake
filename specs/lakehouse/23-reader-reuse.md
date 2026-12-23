@@ -277,7 +277,7 @@ I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
 (§9; spec 21's Superseded section has the entry), and so did
 `lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
-there); I4 binds every later setting.
+there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). I4 binds every later setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -810,27 +810,46 @@ again; any other, one of a tag or a time included, would read another
 snapshot than the earlier scan did, so its error stands. What only the rows
 show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
-planned. An error does not repeat for the age, though: a statement or a
-subtransaction that fails drops every answer the backend keeps, so the next
-one asks the catalog.
+planned. An error does not repeat for the age, though: a statement whose
+run fails, or is cancelled, drops every answer the backend keeps, so the
+next one asks the catalog. A transaction that ends with `ROLLBACK`, or a
+`ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.
 
-**A kept answer decides no write.** A statement that writes, by its own
-command (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) or in a CTE, uses no kept
-answer: not for its target, not for another table it reads, not in its
-planning, and not in the statements of a function it calls. Neither does
-what runs in a trigger, whenever it fires (for `COPY`, or deferred to the
-commit), nor what runs in a utility command, unless that command only runs
-a query or a routine: `COPY … FROM`, `ALTER TABLE` and `ANALYZE` ask, and
-so does autovacuum. Each table such a statement
-reads costs the requests it cost before answers were kept. Otherwise a
-`DELETE` could miss a row another engine had committed and report success,
-and an `INSERT … WHERE NOT EXISTS` could store that row twice. The answers
-such a statement receives are kept for the reads that follow, and its write
-session asks the catalog as before (§4). `CREATE TABLE AS`, `COPY … TO`
-and `REFRESH MATERIALIZED VIEW` run a query that only reads, and read as it
-would. The rule is one statement's: a value an earlier `SELECT` of the
-transaction or the routine read, and a later statement writes, is as old as
-that read was.
+**A kept answer serves a plain `SELECT` only.** Everything else asks the
+catalog as it did before answers were kept, for every table it reads:
+
+- a statement that changes data, by its own command (`INSERT`, `UPDATE`,
+  `DELETE`, `MERGE`) or in a CTE: its plan, its target, any other table it
+  reads, and what runs inside it or in a trigger it fires, whenever that is
+  (for `COPY`, or deferred to the commit);
+- a statement of another command than the user typed, whatever a rule made
+  of it: an `INSERT` a rule rewrote to a `SELECT`, or gave a `SELECT` to run
+  as well. The command's tag is the statement's as typed;
+- the parameters `EXECUTE` evaluates, before its statement starts, unless
+  the prepared statement only reads;
+- every other command: `COPY`, `CREATE TABLE AS`,
+  `REFRESH MATERIALIZED VIEW`, `ANALYZE`, `ALTER TABLE`, `DO`, `CALL`,
+  `COMMIT` and each one not named here, with what an event trigger it fires
+  reads. Autovacuum asks too.
+
+`EXPLAIN` of a statement that only reads, a cursor's `DECLARE`, `FETCH` and
+`CLOSE`, and `EXECUTE` of a prepared statement that only reads, read as a
+`SELECT` does; a prepared statement is planned when it is first run. Each
+table a command that asks reads costs the
+requests it cost before answers were kept. Otherwise a `DELETE` could miss
+a row another engine had committed and report success, an `INSERT … WHERE
+NOT EXISTS` could store that row twice, and a trigger or a rule could write
+from a row it no longer held. The answers such a command receives are kept
+for the reads that follow, and a write session asks the catalog as before
+(§4).
+
+**Where the rule stops.** It is one command's. A value one `SELECT` read,
+in a transaction or a routine, and a later statement writes, is as old as
+that read was. A function a `SELECT` calls may store what it reads
+(`SELECT setval(…, (SELECT max(k) FROM t))`): the statement is a plain
+`SELECT` all the same. Two spellings of one table in one statement, as two
+servers whose storage endpoints are written differently, are two keys with
+an answer each, and can read two snapshots; at an age of zero they cannot.
 
 **What is never kept.** An answer whose catalog sends storage credentials
 with the configuration or the table. A lookup with no observation key also
@@ -881,11 +900,18 @@ sends nothing, a Trino commit is unseen within the age and seen at zero,
 an FDW insert from another backend or from the backend itself is read by
 the next statement. `table-answers-other-engine-check.py` runs the two rules
 above with Trino as the other engine: a new snapshot, a new column and
-expired files are read at once, a replaced column fails one statement, and
-two scans of a tag or a time read one snapshot; a `DELETE`, an `UPDATE`, an
-anti-join `INSERT`, a prepared statement, a CTE, read or not, a function, a
-trigger and `ANALYZE` all see the other engine's row. The stock package runs
-the cases it has.
+expired files are read at once, a replaced column fails one statement and
+not its retry after a `ROLLBACK TO SAVEPOINT`, and two scans of a tag or a
+time read one snapshot; a `DELETE`, an `UPDATE`, an anti-join `INSERT`, a
+prepared statement, a CTE read or not, a function, a trigger, `ANALYZE`,
+`CREATE TABLE AS`, a `DO` block, a procedure, a deferred trigger, an event
+trigger and a rule's
+action all see the other engine's row; the parameters of `EXECUTE` do, for
+an `INSERT`, for the same in a CTE, and under `EXPLAIN ANALYZE`; a function
+folded while a write is planned stores the current value; a `ROLLBACK` keeps
+what was read; and `EXECUTE` of a prepared `SELECT`, with its planning, a
+cursor's plan and rows, and `EXPLAIN ANALYZE` of a plain `SELECT` are
+served. The stock package runs the cases it has.
 `table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the
@@ -1186,7 +1212,9 @@ The mode cuts bytes and parse time, not request count. Each stored object
 still costs one request per handle that reads it, a one-byte probe where it
 was a whole GET; the catalog walk is unchanged, and the catalog pointer is
 re-read by every statement (R3), so another engine's commit is a plain walk
-of the objects it names.
+of the objects it names. *(Amended 2026-12-22: unless the backend keeps the
+table's answer within `lakehouse.table_max_age`; with that setting at zero
+it is re-read by every statement.)*
 
 **The store** (`reuse/store.rs`). A bounded per-backend map of an object's
 bytes and the ETag they were served with, keyed by the storage authority a
@@ -2345,7 +2373,9 @@ statement over T tables thus makes T load-table requests” and, of a cached
 plan run again, “its executor loads afresh and sees a commit made since”;
 and §6's “A fresh executor handle still visits the catalog”, “A plan run
 again visits the catalog as before” and “For a current-head scan, the next
-statement resolves the catalog pointer even one second after the last scan”.
+statement resolves the catalog pointer even one second after the last scan”,
+and its “the catalog pointer is re-read by every statement (R3), so another
+engine's commit is a plain walk of the objects it names”.
 
 ## Superseded · 2026-12-18
 

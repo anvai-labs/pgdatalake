@@ -40,9 +40,11 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "commands/prepare.h"
 #include "commands/trigger.h"
 #include "executor/executor.h"
 #include "nodes/nodeFuncs.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
@@ -185,8 +187,6 @@ reader_scope_xact_callback(XactEvent event, void *arg)
 			 * observes afresh.)
 			 */
 			pg_datalake_core_read_scope_clear();
-			if (event == XACT_EVENT_ABORT)
-				pg_datalake_core_table_answers_drop();
 			(void) lakehouse_plan_is_fresh(NULL);
 			n_tracked_scopes = 0;
 			lakehouse_origin_stats_flush();
@@ -219,7 +219,6 @@ reader_scope_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 	 */
 	(void) lakehouse_plan_is_fresh(NULL);
 	pg_datalake_core_plan_loads_drop();
-	pg_datalake_core_table_answers_drop();
 	while (n_tracked_scopes > 0 &&
 		   tracked_scopes[n_tracked_scopes - 1].subxact >= mySubid)
 		leave_scope(tracked_scopes[n_tracked_scopes - 1].id);
@@ -279,9 +278,9 @@ limit_scan_gather(PlanState *node, void *context)
 /*
  * Whether what a statement reads can decide what is written: it changes data
  * in its own command or in a CTE, or it runs in a trigger. It then takes no
- * table answer kept from an earlier statement (spec 23 section 4). The
- * trigger depth covers what no scope does: a trigger COPY FROM fires, and a
- * deferred one, which fires when the transaction commits.
+ * table answer kept from an earlier statement (spec 23 section 4). A
+ * deferred trigger fires at the commit, when no command and no outer
+ * statement is running to say so: only the trigger depth tells.
  */
 bool
 lakehouse_statement_writes(CmdType command, bool modifying_cte)
@@ -291,30 +290,79 @@ lakehouse_statement_writes(CmdType command, bool modifying_cte)
 }
 
 /*
- * Whether a utility command only runs a query or a routine, whose own
- * statements then decide. Every other command may store what a function or
- * a scan in it reads (COPY FROM, ALTER TABLE, ANALYZE), so an unknown one
- * counts among those.
+ * Whether the statement starting belongs to a command that only reads. The
+ * tag of a portal is that of the statement as typed, whatever a rule made of
+ * it: an INSERT a rule rewrote to a SELECT is still an INSERT. A query a
+ * function runs has no portal of its own, so the tag is the command's it
+ * runs in; one a function opens as a cursor, as a FOR loop does, has one
+ * tagged SELECT, and what must ask there is told by the outer statement's
+ * scope or by the command (reader_scope_utility). With no portal the
+ * statement asks.
  */
 static bool
-utility_only_reads(Node *command)
+command_reads(void)
+{
+	return ActivePortal != NULL &&
+		(ActivePortal->commandTag == CMDTAG_SELECT ||
+		 ActivePortal->commandTag == CMDTAG_EXPLAIN);
+}
+
+static bool
+query_reads(const Query *query)
+{
+	return query->commandType == CMD_SELECT && !query->hasModifyingCTE;
+}
+
+/*
+ * Whether the prepared statement `name` only reads: as typed, for a rule may
+ * have made a SELECT of an INSERT, and by the queries it was rewritten to.
+ * One that cannot be found makes the command ask; the command reports it.
+ */
+static bool
+prepared_reads(const char *name)
+{
+	PreparedStatement *prepared = FetchPreparedStatement(name, false);
+
+	if (prepared == NULL || prepared->plansource->commandTag != CMDTAG_SELECT)
+		return false;
+	foreach_node(Query, query, prepared->plansource->query_list)
+	{
+		if (!query_reads(query))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Whether a utility command only reads: it declares, fetches or closes a
+ * cursor, or explains or executes a statement that only reads. Every other
+ * command asks: it may store what a function or a scan in it reads (COPY,
+ * ANALYZE, ALTER TABLE, a routine, an event trigger it fires), and so may
+ * one this file has not heard of.
+ */
+static bool
+utility_reads(Node *command)
 {
 	switch (nodeTag(command))
 	{
-		case T_CopyStmt:
-			return !((CopyStmt *) command)->is_from;
-		case T_CallStmt:
 		case T_ClosePortalStmt:
-		case T_CreateTableAsStmt:
 		case T_DeclareCursorStmt:
-		case T_DoStmt:
-		case T_ExecuteStmt:
-		case T_ExplainStmt:
 		case T_FetchStmt:
-		case T_PrepareStmt:
-		case T_RefreshMatViewStmt:
-		case T_TransactionStmt:
 			return true;
+
+		case T_ExplainStmt:
+			{
+				/* analyzed, and not yet rewritten: the statement as typed */
+				Query	   *query = castNode(Query, ((ExplainStmt *) command)->query);
+
+				return query->commandType == CMD_UTILITY
+					? utility_reads(query->utilityStmt)
+					: query_reads(query);
+			}
+
+		case T_ExecuteStmt:
+			return prepared_reads(((ExecuteStmt *) command)->name);
+
 		default:
 			return false;
 	}
@@ -329,20 +377,18 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 	ProcessUtility_hook_type run = prev_scope_utility_hook
 		? prev_scope_utility_hook
 		: standard_ProcessUtility;
+	bool		reads = utility_reads(pstmt->utilityStmt);
 
-	if (utility_only_reads(pstmt->utilityStmt))
-	{
-		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-		return;
-	}
-	pg_datalake_core_table_answers_ask(true);
+	if (!reads)
+		pg_datalake_core_table_answers_ask(true);
 	PG_TRY();
 	{
 		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	}
 	PG_FINALLY();
 	{
-		pg_datalake_core_table_answers_ask(false);
+		if (!reads)
+			pg_datalake_core_table_answers_ask(false);
 	}
 	PG_END_TRY();
 }
@@ -363,7 +409,8 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 		statement = ++next_statement_id;
 		pg_datalake_core_read_scope_enter(statement,
 										  lakehouse_statement_writes(queryDesc->plannedstmt->commandType,
-																	 queryDesc->plannedstmt->hasModifyingCTE));
+																	 queryDesc->plannedstmt->hasModifyingCTE)
+										  || !command_reads());
 		track_scope(queryDesc, statement);
 	}
 
@@ -414,6 +461,7 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 		: standard_ExecutorRun;
 	uint64		statement = 0;
 	int			i = query_scope(queryDesc);
+	volatile bool ran = false;
 
 	/* The scans the statement opens while it runs are its own. */
 	if (i >= 0)
@@ -424,9 +472,19 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 	PG_TRY();
 	{
 		run(queryDesc, direction, count);
+		ran = true;
 	}
 	PG_FINALLY();
 	{
+		/*
+		 * What a kept answer lacks can show only once rows are read (a column
+		 * another engine replaced under its old name). A statement that
+		 * fails, or is cancelled, drops every answer this backend keeps, so
+		 * the next one asks (spec 23 section 4). A plain ROLLBACK fails
+		 * nothing.
+		 */
+		if (!ran)
+			pg_datalake_core_table_answers_drop();
 		/* Also after a failure, which skips the end hook. */
 		if (statement != 0)
 			set_scope_running(statement, false);

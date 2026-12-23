@@ -33,11 +33,12 @@
 //!   scan (its metadata or manifests are gone, it lacks the snapshot or a
 //!   column the scan names), the answer is dropped and the walk asks the
 //!   catalog once more (`CatalogClient::observe_and_plan`). What only the
-//!   rows show fails one statement: an error drops every kept answer.
-//! - **It decides no write.** A statement that writes uses none, for its
-//!   target or any other table it reads, nor does what runs inside it or in
-//!   a trigger, nor a command that is not a query (`scope::must_ask`); the
-//!   answers received are kept for the reads that follow.
+//!   rows show fails one statement: a statement whose run fails drops every
+//!   kept answer.
+//! - **It decides no write.** A kept answer serves a plain `SELECT` only
+//!   (`scope::must_ask`): a statement that writes, its plan, what runs
+//!   inside it, in a trigger or in a rule's action, and any other command
+//!   ask; the answers received are kept for the reads that follow.
 //!
 //! An answer is kept and used only while the statement shares (`lakehouse.
 //! reuse_scope`), and only while the catalog's configuration may be kept

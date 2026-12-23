@@ -8,8 +8,10 @@ A kept answer may delay when a read sees another engine's commit. It may not:
 - fail a read the catalog's answer would serve. A snapshot, a column or the
   files the kept pointer lacks drop the answer, and the table is loaded once
   more in the same statement;
-- decide a write. A statement that writes uses no kept answer, for its target
-  or for any other table it reads, in a subquery or in a function it calls.
+- decide a write. A kept answer serves a plain SELECT only, and nothing that
+  runs inside another command: not its plan, its target, a table it reads, a
+  parameter EXECUTE evaluates, a trigger, a rule's action or an event
+  trigger. Each of those asks the catalog as it did before.
 
 Each case first proves that the kept answer is in play: a plain read after
 Trino's commit still shows the old count. `--stock` runs the cases the stock
@@ -86,6 +88,17 @@ class Case:
     def catalog_rows(self):
         out = trino(f"SELECT k FROM {self.remote} ORDER BY k")
         return [int(v) for v in out.split()]
+
+
+def loop_top(t, table=None, volatility="STABLE"):
+    """A function that reads max(k) in a FOR loop. The loop's query has a
+    portal of its own, tagged SELECT: the command it runs in is not seen from
+    there, as it is from a query the function assigns."""
+    name = f"{t.name}_top"
+    t.run(f"CREATE FUNCTION {name}() RETURNS bigint LANGUAGE plpgsql {volatility} AS $$ "
+          f"DECLARE r record; v bigint; BEGIN FOR r IN SELECT max(k) AS m FROM {table or t.name} LOOP "
+          "v := r.m; END LOOP; RETURN v; END $$")
+    return name
 
 
 def new_snapshot(t):
@@ -226,8 +239,9 @@ def triggers(t):
     t.foreign()
     top = f"(SELECT max(k) FROM {t.name})"
     t.run(f"CREATE TEMP TABLE {t.name}_seen (fired text, top bigint)")
-    t.run(f"CREATE FUNCTION {t.name}_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-          f"INSERT INTO {t.name}_seen SELECT TG_ARGV[0], x FROM {top} m(x); RETURN NEW; END $$")
+    t.run(f"CREATE FUNCTION {t.name}_note() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; BEGIN "
+          # a statement that only reads, then one that writes what it read
+          f"v := {top}; INSERT INTO {t.name}_seen VALUES (TG_ARGV[0], v); RETURN NEW; END $$")
     t.run(f"CREATE FUNCTION {t.name}_read() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; BEGIN "
           f"v := {top}; NEW.top := v; RETURN NEW; END $$")
     value = 4
@@ -278,28 +292,263 @@ def replaced_column(t):
     t.commit("(5, 50)")
     t.run(f"ALTER FOREIGN TABLE {t.name} ALTER COLUMN v TYPE bigint")
     query = f"SELECT k, v FROM {t.name} WHERE k > 3 ORDER BY k"
+    # the failed statement is undone by a ROLLBACK TO, and its retry works
+    t.run("BEGIN")
+    t.run("SAVEPOINT s")
     t.run(query, "22P02")
+    t.run("ROLLBACK TO SAVEPOINT s")
     assert t.run(query) == ["4|", "5|50"], "the statement after the failed one"
+    t.run("COMMIT")
+    assert t.run(query) == ["4|", "5|50"]
+
+
+def rollback_keeps(t):
+    """A transaction that ends with ROLLBACK failed no statement: what it
+    read is still kept."""
+    t.foreign().keep()
+    t.commit("20")
+    t.run("BEGIN")
+    assert t.run(f"SELECT count(k) FROM {t.name}") == ["3"]
+    t.run("ROLLBACK")
+    t.served(f"SELECT count(k) FROM {t.name}", ["3"])
+    t.run("BEGIN")
+    t.run("SAVEPOINT s")
+    t.run(f"SELECT count(k) FROM {t.name}")
+    t.run("ROLLBACK TO SAVEPOINT s")
+    t.run("COMMIT")
+    t.served(f"SELECT count(k) FROM {t.name}", ["3"])
+
+
+def execute_select_keeps(t):
+    """EXECUTE of a prepared SELECT is a plain read: planning it and running
+    it are both served (a prepared statement is planned at EXECUTE)."""
+    t.foreign().keep()
+    t.run(f"PREPARE {t.name}_sel AS SELECT sum(k) FROM {t.name}")
+    t.commit("20")
+    t.served(f"EXECUTE {t.name}_sel", ["6"])
+
+
+def explain_keeps(t):
+    """EXPLAIN ANALYZE of a plain SELECT is served."""
+    t.foreign().keep()
+    _, loads, used = t.loads(f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(k) FROM {t.name}")
+    assert loads == 0 and used > 0, ("EXPLAIN", loads, used)
+
+
+def execute_params(t, cte=False, explain=False):
+    """EXECUTE evaluates its parameters before the prepared statement
+    starts: for an INSERT, for the same in a CTE, and under EXPLAIN ANALYZE."""
+    t.foreign().keep()
+    top = loop_top(t)
+    write = f"INSERT INTO {t.name} VALUES ($1 + 1)"
+    t.run(f"PREPARE {t.name}_ins(bigint) AS "
+          + (f"WITH d AS ({write}) SELECT 1" if cte else write))
+    t.commit("20")
+    t.run(("EXPLAIN (ANALYZE) " if explain else "") + f"EXECUTE {t.name}_ins({top}())")
+    assert t.catalog_rows() == [1, 2, 3, 20, 21], ("a parameter of EXECUTE", t.catalog_rows())
+
+
+def execute_params_cte(t):
+    """The prepared statement's command is a SELECT: its CTE writes."""
+    execute_params(t, cte=True)
+
+
+def explain_execute_params(t):
+    """EXPLAIN ANALYZE of the same."""
+    execute_params(t, explain=True)
+
+
+def cursor_keeps(t):
+    """A cursor only reads: what DECLARE opens and what FETCH evaluates are
+    served."""
+    t.foreign().keep()
+    top = loop_top(t)
+    t.commit("20")
+    t.run("BEGIN")
+    t.run(f"DECLARE {t.name}_c CURSOR FOR SELECT count(k), {top}() FROM {t.name}")
+    assert t.run(f"FETCH ALL IN {t.name}_c") == ["3|3"], "a cursor"
+    t.run(f"CLOSE {t.name}_c")
+    t.run("COMMIT")
+
+
+def cancel_drops(t):
+    """A statement that is cancelled drops what is kept, as one that fails
+    does: the run ended without saying it succeeded."""
+    t.foreign().keep()
+    t.run("SET statement_timeout = 300")
+    t.run(f"SELECT count(k) FROM {t.name}, pg_sleep(2)", "57014")
+    t.run("RESET statement_timeout")
+    rows, loads, used = t.loads(f"SELECT count(k) FROM {t.name}")
+    assert rows == ["3"] and loads == 1 and used == 0, ("after a cancel", loads, used)
+
+
+def routine_asks(t):
+    """A routine reads in one statement and writes in the next."""
+    t.foreign().keep()
+    copy = (f"DECLARE r record; BEGIN FOR r IN SELECT max(k) AS m FROM {t.name} LOOP "
+            f"INSERT INTO {t.name} VALUES (r.m + 1); END LOOP; END")
+    t.commit("20")
+    t.run(f"DO $$ {copy} $$")
+    assert t.catalog_rows()[-2:] == [20, 21], ("a DO block", t.catalog_rows())
+    t.keep()
+    t.commit("30")
+    t.run(f"CREATE PROCEDURE {t.name}_p() LANGUAGE plpgsql AS $$ {copy} $$")
+    t.keep()
+    t.commit("40")
+    t.run(f"CALL {t.name}_p()")
+    assert t.catalog_rows()[-2:] == [40, 41], ("a procedure", t.catalog_rows())
+
+
+def deferred_trigger_loop(t):
+    """A deferred trigger fires at the commit, when no command is running."""
+    t.foreign()
+    top = loop_top(t)
+    t.run(f"CREATE TABLE {t.name}_log (k bigint)")
+    t.run(f"CREATE TABLE {t.name}_seen (v bigint)")
+    t.run(f"CREATE FUNCTION {t.name}_note() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; "
+          f"BEGIN v := {top}(); INSERT INTO {t.name}_seen VALUES (v); RETURN NULL; END $$")
+    t.run(f"CREATE CONSTRAINT TRIGGER g AFTER INSERT ON {t.name}_log INITIALLY DEFERRED "
+          f"FOR EACH ROW EXECUTE FUNCTION {t.name}_note()")
+    for value, block in ((20, False), (30, True)):
+        t.keep()
+        t.commit(str(value))
+        if block:
+            t.run("BEGIN")
+        t.run(f"INSERT INTO {t.name}_log VALUES (0)")
+        if block:
+            t.run("COMMIT")
+        got = t.run(f"SELECT max(v) FROM {t.name}_seen")
+        assert got == [str(value)], ("a deferred trigger", block, got)
+
+
+def rule_through_utility(t):
+    """A rule makes a SELECT of an INSERT that EXPLAIN or EXECUTE runs."""
+    t.foreign().keep()
+    top = loop_top(t)
+    t.run(f"CREATE TABLE {t.name}_seen (v bigint)")
+    t.run(f"CREATE FUNCTION {t.name}_note(p bigint) RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE v bigint; "
+          f"BEGIN v := {top}(); INSERT INTO {t.name}_seen VALUES (least(v, p)); RETURN v; END $$")
+    t.run(f"CREATE VIEW {t.name}_v AS SELECT 1::bigint AS k")
+    t.run(f"CREATE RULE r AS ON INSERT TO {t.name}_v DO INSTEAD SELECT {t.name}_note(NEW.k)")
+    t.commit("20")
+    t.run(f"EXPLAIN (ANALYZE) INSERT INTO {t.name}_v VALUES (1000)")
+    got = t.run(f"SELECT max(v) FROM {t.name}_seen")
+    assert got == ["20"], ("EXPLAIN ANALYZE of a rewritten INSERT", got)
+    t.run(f"PREPARE {t.name}_ins(bigint) AS INSERT INTO {t.name}_v VALUES ($1)")
+    t.keep()
+    t.commit("30")
+    t.run(f"EXECUTE {t.name}_ins({top}())")
+    got = t.run(f"SELECT max(v) FROM {t.name}_seen")
+    assert got == ["30"], ("a parameter of a rewritten INSERT", got)
+
+
+def execute_delete(t):
+    """The same with a prepared DELETE of a managed table: the parameter
+    reads the table's foreign twin."""
+    twin = foreign_twin(t.managed())
+    t.run(f"CREATE FUNCTION {t.name}_top() RETURNS bigint LANGUAGE plpgsql STABLE AS "
+          f"$$ BEGIN RETURN (SELECT max(k) FROM {twin}); END $$")
+    t.keep()
+    t.run(f"PREPARE {t.name}_del(bigint) AS DELETE FROM {t.name} WHERE k = $1 RETURNING k")
+    t.run(f"EXECUTE {t.name}_del(100)")
+    t.keep()
+    t.commit("20")
+    rows = t.run(f"EXECUTE {t.name}_del({t.name}_top())")
+    assert rows[:1] == ["20"], ("DELETE by EXECUTE", rows)
+    assert t.catalog_rows() == [1, 2, 3]
+
+
+def event_trigger(t):
+    """An event trigger fires at the end of CREATE TABLE AS and of REFRESH
+    MATERIALIZED VIEW, after the query's own statement has ended. The queries
+    read no lake table: one that did would leave a fresh answer behind."""
+    t.foreign()
+    fn = f"{t.name}_ddl"
+    top = loop_top(t)
+    t.run(f"CREATE FUNCTION {fn}() RETURNS event_trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; BEGIN "
+          f"v := {top}(); INSERT INTO {t.name} VALUES (v + 1); END $$")
+    t.run(f"CREATE EVENT TRIGGER {fn} ON ddl_command_end EXECUTE FUNCTION {fn}()")
+    # creating the view fires the trigger as well, so the rows are not counted here
+    t.run(f"CREATE MATERIALIZED VIEW {t.name}_mv AS SELECT 1 AS k")
+    t.keep()
+    t.commit("20")
+    t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT 1 AS k")
+    assert t.catalog_rows()[-2:] == [20, 21], ("an event trigger of CREATE TABLE AS", t.catalog_rows())
+    t.keep()
+    t.commit("30")
+    t.run(f"REFRESH MATERIALIZED VIEW {t.name}_mv")
+    assert t.catalog_rows()[-2:] == [30, 31], ("an event trigger of REFRESH", t.catalog_rows())
+
+
+def rule_actions(t):
+    """The user typed an INSERT: a rule made of it a SELECT, or added one."""
+    t.foreign().keep()
+    fn = f"{t.name}_next"
+    t.run(f"CREATE FUNCTION {fn}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE v bigint; BEGIN "
+          f"v := (SELECT max(k) FROM {t.name}); INSERT INTO {t.name} VALUES (v + 1); RETURN v; END $$")
+    view = f"{t.name}_v"
+    t.run(f"CREATE VIEW {view} AS SELECT k FROM {t.name}")
+    t.run(f"CREATE RULE {t.name}_instead AS ON INSERT TO {view} DO INSTEAD SELECT {fn}()")
+    t.keep()
+    t.commit("20")
+    t.run(f"INSERT INTO {view} VALUES (0)")
+    assert t.catalog_rows()[-2:] == [20, 21], ("a rule's INSTEAD action", t.catalog_rows())
+    log = f"{t.name}_log"
+    t.run(f"CREATE TABLE {log} (k bigint)")
+    t.run(f"CREATE RULE {t.name}_also AS ON INSERT TO {log} DO ALSO SELECT {fn}()")
+    t.keep()
+    t.commit("30")
+    t.run(f"INSERT INTO {log} VALUES (0)")
+    assert t.catalog_rows()[-2:] == [30, 31], ("a rule's ALSO action", t.catalog_rows())
+
+
+def planned_function(t):
+    """A function the planner folds (an IMMUTABLE one) while planning a
+    statement that writes, whatever the statistics source."""
+    t.foreign().keep()
+    fn = loop_top(t, volatility="IMMUTABLE")
+    t.run(f"CREATE TABLE {t.name}_log (v bigint)")
+    t.run("SET lakehouse.stats_source = recorded")
+    t.keep()
+    t.commit("20")
+    t.run(f"INSERT INTO {t.name}_log VALUES ({fn}())")
+    t.run("RESET lakehouse.stats_source")
+    assert t.run(f"SELECT v FROM {t.name}_log") == ["20"], "a function folded while planning"
+
+
+def create_as_asks(t):
+    """CREATE TABLE AS reads, and asks: its command is not a SELECT."""
+    t.foreign().keep()
+    t.commit("20")
+    t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT * FROM {t.name}")
+    assert t.run(f"SELECT count(*) FROM {t.name}_copy") == ["4"], ("CREATE TABLE AS",)
 
 
 def one_statement_one_snapshot(t):
-    """A tag and a time name another snapshot once the table has moved: a
-    second scan of one statement does not follow."""
-    t.foreign().keep()
-    trino(f"ALTER TABLE {t.remote} ADD COLUMN extra bigint")
-    t.commit("(4, 40)")
-    t.run(f"ALTER FOREIGN TABLE {t.name} ADD COLUMN extra bigint")
-    for selector in ("FOR VERSION AS OF 'main'", f"FOR TIMESTAMP AS OF '{trino('SELECT current_timestamp(6)')}'"):
-        # each round starts from the kept answer of the first commit
-        t.run("SET lakehouse.stats_source = recorded")
-        query = (f"SELECT count(*) FROM (SELECT k FROM {t.name} {selector}) a "
-                 f"FULL JOIN (SELECT k, extra FROM {t.name} {selector}) b USING (k) "
-                 "WHERE a.k IS NULL OR b.k IS NULL")
+    """A tag and a time name another snapshot once the table has moved. The
+    second scan of a statement needs a column the first one's snapshot lacks:
+    it does not follow, so the statement fails, and works when run again."""
+    t.foreign()
+    t.run("SET lakehouse.stats_source = recorded")
+    for n, kind in enumerate(("tag", "time")):
+        extra = f"extra{n}"
+        t.keep()
+        trino(f"ALTER TABLE {t.remote} ADD COLUMN {extra} bigint")
+        trino(f"INSERT INTO {t.remote} (k, {extra}) VALUES ({n + 4}, 40)")
+        t.run(f"ALTER FOREIGN TABLE {t.name} ADD COLUMN {extra} bigint")
+        now = trino("SELECT to_iso8601(current_timestamp(6))")
+        selector = "FOR TAG AS OF 'main'" if kind == "tag" else f"FOR TIMESTAMP AS OF '{now}'"
+        query = (f"SELECT count(*) FILTER (WHERE a.k IS NULL OR b.k IS NULL), max(b.{extra}) "
+                 f"FROM (SELECT k FROM {t.name} {selector}) a "
+                 f"FULL JOIN (SELECT k, {extra} FROM {t.name} {selector}) b USING (k)")
         try:
             got = t.run(query)
-        except AssertionError:
-            continue  # refused: the statement can be run again
-        assert got == ["0"], (selector, got)
+        except AssertionError as error:
+            assert "not in parquet schema" in str(error) or "XX000" in str(error), (kind, error)
+        else:
+            assert got == ["0|40"], ("one statement, one snapshot", kind, got)
+        got = t.run(query)
+        assert got == ["0|40"], ("the statement run again", kind, got)
     t.run("RESET lakehouse.stats_source")
 
 
@@ -326,10 +575,13 @@ def reads_still_keep(t):
     assert t.loads(f"SELECT count(k) FROM {t.name}")[1:] == (0, 1), "the next read uses the kept answer"
 
 
-STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column]
-FORK = [reads_still_keep, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
+STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
+         rollback_keeps, execute_select_keeps, execute_params, execute_params_cte,
+         explain_execute_params, cursor_keeps, routine_asks, deferred_trigger_loop, rule_through_utility,
+         event_trigger, rule_actions, planned_function, create_as_asks]
+FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
-        one_statement_one_snapshot, managed_new_column]
+        execute_delete, one_statement_one_snapshot, managed_new_column]
 
 
 def main():
@@ -341,6 +593,9 @@ def main():
     ns = "taoe_" + uuid4().hex[:12]
     name = "taoe_" + uuid4().hex[:8]
     cases = STOCK if stock else STOCK + FORK
+    # a run that breaks one rule may name the cases that pin it (CASES=a,b)
+    picked = [case for case in cases if case.__name__ in os.getenv("CASES", "").split(",")]
+    cases = picked or cases
     failed = {}
     trino(f"CREATE SCHEMA iceberg.{ns}")
     try:

@@ -1811,10 +1811,21 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	PlannedStmt *result = NULL;
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
 	bool		outermost = lakehouse_stats_depth == 0;
+	bool		writes = lakehouse_statement_writes(parse->commandType,
+													parse->hasModifyingCTE);
 
 	/* whatever plan was made before, this cycle's is the one made last */
 	if (outermost)
 		lakehouse_planned_forget();
+
+	/*
+	 * Planning a statement that writes may run a function (an IMMUTABLE one
+	 * is folded into the plan), and what the function reads decides what the
+	 * statement stores: the planning asks, whatever the statistics source
+	 * (spec 23 §4).
+	 */
+	if (writes)
+		pg_datalake_core_table_answers_ask(true);
 
 	if (active)
 	{
@@ -1830,8 +1841,7 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		 * plan (lakehouse_plan_is_fresh). A statement that writes is planned,
 		 * as it is run, without the answers earlier statements kept.
 		 */
-		pg_datalake_core_plan_scope_enter(lakehouse_statement_writes(parse->commandType,
-																	 parse->hasModifyingCTE));
+		pg_datalake_core_plan_scope_enter(writes);
 	}
 
 	PG_TRY();
@@ -1845,6 +1855,8 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	}
 	PG_FINALLY();
 	{
+		if (writes)
+			pg_datalake_core_table_answers_ask(false);
 		if (active)
 		{
 			pg_datalake_core_plan_scope_leave();
