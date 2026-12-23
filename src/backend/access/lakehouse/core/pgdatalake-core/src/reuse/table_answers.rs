@@ -16,12 +16,22 @@
 //!   PostgreSQL instance sends to a catalog moves an instance-wide epoch (the
 //!   host keeps it in shared memory); an answer kept under an older epoch is
 //!   not used. A backend, its publisher and every other backend of the
-//!   instance therefore read their own writes at once.
+//!   instance therefore read their own writes at once. A commit whose outcome
+//!   is unknown may still land later: until [`MAX_AGE`] has passed since it
+//!   was sent, no backend of the instance keeps or uses any answer. A fresh
+//!   answer that names another pointer than one kept for the same table moves
+//!   the epoch too.
 //! - **What is never kept.** An answer whose table configuration, or whose
 //!   catalog configuration, carries storage credentials (the catalog ends
 //!   their life, and the client cannot see when); an answer for a client
 //!   that shares nothing (a token provider). A metadata pointer that cannot
 //!   be read any more drops the answer, and the walk asks again at once.
+//!
+//! An answer is kept and used only while the statement shares (`lakehouse.
+//! reuse_scope`), and only while the catalog's configuration may be kept
+//! (`lakehouse.cache_catalog_config`, `lakehouse.catalog_config_ttl`), for
+//! the shorter of the two ages: the answer carries the storage options that
+//! configuration merged.
 //!
 //! The memory belongs to the thread that asks the catalog, which under
 //! PostgreSQL is the backend's: a parallel worker starts with none, and
@@ -57,6 +67,9 @@ const CREDENTIAL_KEYS: [&str; 3] = [
 ];
 
 struct Kept {
+    /// The table without the storage credentials: the catalog, its token,
+    /// the namespace and the name.
+    table: [u8; 32],
     pointer: String,
     s3: S3Options,
     born: Instant,
@@ -76,7 +89,8 @@ thread_local! {
 /// and a reader without a host, where this process is the only writer).
 struct EpochHooks {
     read: extern "C" fn() -> u64,
-    bump: extern "C" fn(),
+    /// `true`: the change's outcome is unknown, and it may land later.
+    bump: extern "C" fn(bool),
 }
 
 static HOOKS: OnceLock<EpochHooks> = OnceLock::new();
@@ -102,9 +116,42 @@ fn shared_epoch() -> std::sync::Arc<AtomicU64> {
     TEST_EPOCH.with(std::sync::Arc::clone)
 }
 
+thread_local! {
+    /// Without host hooks (tests): until when a change of unknown outcome
+    /// holds kept answers off.
+    static LOCAL_HOLD: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Whether answers may be kept and used at all now.
+fn open() -> bool {
+    if AGE.with(Cell::get).is_zero() || !crate::reuse::config_cache::enabled() {
+        return false;
+    }
+    if !crate::reuse::scope::sharing_now() {
+        return false;
+    }
+    match HOOKS.get() {
+        // the host's read returns a value no answer matches while held
+        Some(_) => true,
+        // a host that has not registered the instance's epoch keeps nothing:
+        // it could miss another process's commit
+        None if !cfg!(test) => false,
+        None => LOCAL_HOLD
+            .with(Cell::get)
+            .is_none_or(|until| Instant::now() >= until),
+    }
+}
+
+/// The age an answer may be used for: the setting's, and no longer than the
+/// configuration it was merged from may be kept.
+fn usable_age() -> Duration {
+    AGE.with(Cell::get)
+        .min(crate::reuse::config_cache::max_age())
+}
+
 /// Register the host's epoch: `read` returns it, `bump` moves it. Called
 /// once, when the library loads; a second registration is ignored.
-pub(crate) fn set_epoch_hooks(read: extern "C" fn() -> u64, bump: extern "C" fn()) {
+pub(crate) fn set_epoch_hooks(read: extern "C" fn() -> u64, bump: extern "C" fn(bool)) {
     let _ = HOOKS.set(EpochHooks { read, bump });
 }
 
@@ -122,11 +169,43 @@ pub(crate) fn epoch() -> u64 {
 /// a table creation): no backend of the instance uses an answer kept before.
 pub(crate) fn moved() {
     match HOOKS.get() {
-        Some(hooks) => (hooks.bump)(),
+        Some(hooks) => (hooks.bump)(false),
         None => {
             local_epoch(|epoch| epoch.fetch_add(1, Ordering::AcqRel));
         }
     }
+}
+
+/// A change this process sent has an unknown outcome (no reply, a timeout, a
+/// 5xx): the catalog may still apply it later. No backend of the instance
+/// keeps or uses an answer until [`MAX_AGE`] has passed.
+pub(crate) fn unsettled() {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.bump)(true);
+    } else {
+        local_epoch(|epoch| epoch.fetch_add(1, Ordering::AcqRel));
+        LOCAL_HOLD.with(|hold| hold.set(Some(Instant::now() + MAX_AGE)));
+    }
+}
+
+/// A fresh answer for `table` (see [`Kept::table`]) names `pointer`: an
+/// answer kept for the same table under another pointer shows the table has
+/// moved, so the instance's epoch moves and none kept before is used.
+pub(crate) fn seen(table: &[u8; 32], pointer: &str) {
+    let moved_on = KEPT.with(|map| {
+        map.borrow()
+            .values()
+            .any(|kept| &kept.table == table && kept.pointer != pointer)
+    });
+    if moved_on {
+        moved();
+    }
+}
+
+/// Drop every kept answer: the configuration they were merged from may not
+/// be kept any more, or was replaced.
+pub(crate) fn clear_all() {
+    KEPT.with(|map| map.borrow_mut().clear());
 }
 
 /// How long an answer is kept (the host's setting, at most [`MAX_AGE`]).
@@ -150,12 +229,14 @@ fn credential(map: &BTreeMap<String, String>) -> bool {
 /// its request was sent.
 pub(crate) fn remember(
     key: [u8; 32],
+    table: [u8; 32],
     answer: &LoadTableResult,
     config: &CatalogConfig,
     s3: &S3Options,
     asked_at: u64,
 ) {
-    if AGE.with(Cell::get).is_zero()
+    seen(&table, &answer.metadata_location);
+    if !open()
         || credential(&answer.config)
         || credential(&config.defaults)
         || credential(&config.overrides)
@@ -163,6 +244,7 @@ pub(crate) fn remember(
         return;
     }
     let kept = Kept {
+        table,
         pointer: answer.metadata_location.clone(),
         s3: s3.clone(),
         born: Instant::now(),
@@ -207,10 +289,10 @@ pub(crate) fn answer(key: &[u8; 32]) -> Option<(String, S3Options)> {
 }
 
 fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
-    let age = AGE.with(Cell::get);
-    if age.is_zero() {
+    if !open() {
         return None;
     }
+    let age = usable_age();
     let now = epoch();
     KEPT.with(|map| {
         let mut map = map.borrow_mut();
@@ -254,6 +336,15 @@ pub(crate) fn as_load(pointer: String) -> LoadTableResult {
 #[cfg(test)]
 pub(crate) fn clear() {
     KEPT.with(|map| map.borrow_mut().clear());
+    LOCAL_HOLD.with(|hold| hold.set(None));
+}
+
+/// Whether a change of unknown outcome holds kept answers off (tests).
+#[cfg(test)]
+pub(crate) fn held() -> bool {
+    LOCAL_HOLD
+        .with(Cell::get)
+        .is_some_and(|until| Instant::now() < until)
 }
 
 // The setting's limits as the host sees them are these.
@@ -290,7 +381,8 @@ mod tests {
     impl<'a> Backend<'a> {
         fn new(origin: &'a Origin, age: Duration) -> Self {
             scope::set_mode(ReuseScope::Statement);
-            crate::reuse::config_cache::set_enabled(false);
+            // answers are kept only while the configuration may be
+            crate::reuse::config_cache::set_enabled(true);
             clear();
             set_max_age(age);
             Self {
@@ -348,7 +440,7 @@ mod tests {
         let origin = Origin::start(table_objects(), METADATA);
         let mut backend = Backend::new(&origin, Duration::ZERO);
         assert_eq!(backend.scan(), (42, catalog(1, 1)));
-        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+        assert_eq!(backend.scan(), (42, catalog(0, 1)));
     }
 
     /// Past the age the next statement asks again, and sees what another
@@ -371,7 +463,7 @@ mod tests {
         });
         assert_eq!(
             backend.scan(),
-            (43, catalog(1, 1)),
+            (43, catalog(0, 1)),
             "past the age: asked again"
         );
     }
@@ -385,7 +477,7 @@ mod tests {
         assert_eq!(backend.scan().0, 42);
         origin.point(DEFAULT_ROUTE, METADATA_V2);
         moved();
-        assert_eq!(backend.scan(), (43, catalog(1, 1)));
+        assert_eq!(backend.scan(), (43, catalog(0, 1)));
         assert_eq!(backend.scan(), (43, catalog(0, 0)));
     }
 
@@ -411,7 +503,7 @@ mod tests {
         committer.join().unwrap();
         assert_eq!(
             backend.scan(),
-            (42, catalog(1, 1)),
+            (42, catalog(0, 1)),
             "kept under the count before the commit"
         );
         assert_eq!(backend.scan(), (42, catalog(0, 0)));
@@ -424,7 +516,7 @@ mod tests {
         let origin = Origin::start(table_objects(), METADATA);
         let mut backend = Backend::new(&origin, DEFAULT_AGE);
         assert_eq!(backend.scan_as("secret-a").1, catalog(1, 1));
-        assert_eq!(backend.scan_as("secret-b").1, catalog(1, 1));
+        assert_eq!(backend.scan_as("secret-b").1, catalog(0, 1));
         assert_eq!(backend.scan_as("secret-a").1, catalog(0, 0));
     }
 
@@ -451,7 +543,7 @@ mod tests {
         origin.remove(&object_path(METADATA));
         // the kept answer cost nothing; asking again costs the walk's own
         // configuration and load-table requests
-        assert_eq!(backend.scan(), (43, catalog(1, 1)));
+        assert_eq!(backend.scan(), (43, catalog(0, 1)));
         assert_eq!(backend.scan(), (43, catalog(0, 0)));
     }
 
@@ -477,8 +569,130 @@ mod tests {
             };
             let counters = crate::reuse::meter::end_capture();
             assert!(failed, "{walk}");
-            assert_eq!(counters, catalog(1, 1), "{walk}");
+            // the configuration is the backend's after the first walk
+            let config = u64::from(walk == "scan");
+            assert_eq!(counters, catalog(config, 1), "{walk}");
         }
+    }
+
+    /// A commit of unknown outcome may still land: nothing is kept or used
+    /// until it must have, though the epoch has moved since.
+    #[test]
+    fn a_commit_of_unknown_outcome_holds_every_answer_off() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan(), (42, catalog(1, 1)));
+        unsettled();
+        assert!(held());
+        assert_eq!(backend.scan(), (42, catalog(0, 1)));
+        assert_eq!(
+            backend.scan(),
+            (42, catalog(0, 1)),
+            "nothing kept while held"
+        );
+        LOCAL_HOLD.with(|hold| hold.set(Some(Instant::now())));
+        assert_eq!(backend.scan(), (42, catalog(0, 1)));
+        assert_eq!(
+            backend.scan(),
+            (42, catalog(0, 0)),
+            "kept again once it must have landed"
+        );
+    }
+
+    /// A fresh answer that names another pointer than one kept for the same
+    /// table under other credentials: the table has moved, and the kept one
+    /// is not used.
+    #[test]
+    fn a_fresh_answer_past_a_kept_one_ends_it() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan_as("secret-a").0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        assert_eq!(backend.scan_as("secret-b"), (43, catalog(0, 1)));
+        assert_eq!(
+            backend.scan_as("secret-a"),
+            (43, catalog(0, 1)),
+            "the kept answer was ended"
+        );
+    }
+
+    /// A write session's fresh answer past a kept one ends it: a copy-on-write
+    /// statement retried after its conflict scans the write's base.
+    #[test]
+    fn a_write_past_a_kept_answer_ends_it() {
+        use crate::catalog::metadata::IcebergType;
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        assert_eq!(
+            backend.scan(),
+            (42, catalog(0, 0)),
+            "kept: another engine's commit unseen"
+        );
+        origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .write_table_open(
+                &["analytics"],
+                "events",
+                &[("id".to_string(), IcebergType::Long)],
+            )
+            .unwrap();
+        assert_eq!(
+            backend.scan(),
+            (43, catalog(0, 1)),
+            "the scan reads the write's base"
+        );
+    }
+
+    /// Without the configuration kept, or in a statement that shares nothing,
+    /// no table answer is kept either.
+    #[test]
+    fn no_answer_is_kept_without_the_configuration_or_the_scope() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        crate::reuse::config_cache::set_enabled(false);
+        assert_eq!(backend.scan().1, catalog(1, 1), "configuration not kept");
+        assert_eq!(backend.scan().1, catalog(1, 1), "configuration not kept");
+        crate::reuse::config_cache::set_enabled(true);
+        scope::set_mode(ReuseScope::Off);
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        assert_eq!(
+            backend.scan().1,
+            catalog(0, 1),
+            "a statement that shares nothing"
+        );
+        scope::set_mode(ReuseScope::Statement);
+        assert_eq!(backend.scan().1, catalog(0, 1));
+        assert_eq!(backend.scan().1, catalog(0, 0));
+        crate::reuse::config_cache::set_max_age(Duration::from_secs(60));
+        assert_eq!(
+            backend.scan().1,
+            catalog(1, 1),
+            "a new configuration age drops them"
+        );
+    }
+
+    /// An answer is used no longer than the configuration it was merged from
+    /// may be kept.
+    #[test]
+    fn the_configurations_shorter_age_bounds_an_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        crate::reuse::config_cache::set_max_age(Duration::from_secs(60));
+        assert_eq!(backend.scan().1, catalog(1, 1));
+        assert_eq!(backend.scan().1, catalog(0, 0));
+        KEPT.with(|map| {
+            for kept in map.borrow_mut().values_mut() {
+                kept.born -= Duration::from_secs(61);
+            }
+        });
+        assert_eq!(
+            backend.scan().1,
+            catalog(0, 1),
+            "older than the configuration's age"
+        );
     }
 
     /// Changing the age drops what was kept.
@@ -488,7 +702,7 @@ mod tests {
         let mut backend = Backend::new(&origin, DEFAULT_AGE);
         assert_eq!(backend.scan().1, catalog(1, 1));
         set_max_age(Duration::from_secs(120));
-        assert_eq!(backend.scan().1, catalog(1, 1));
+        assert_eq!(backend.scan().1, catalog(0, 1));
         set_max_age(Duration::from_secs(120));
         assert_eq!(backend.scan().1, catalog(0, 0));
     }

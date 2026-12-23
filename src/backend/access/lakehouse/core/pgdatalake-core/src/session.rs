@@ -202,6 +202,13 @@ impl CatalogClient {
             .rest
             .load_table(namespace, table)
             .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+        // A write's fresh answer that moved past a kept one (another engine
+        // committed): no scan of this instance plans from the kept one again,
+        // so a copy-on-write statement retried after its conflict reads the
+        // write's base (spec 23 §4).
+        if let Some(identity) = self.table_identity(namespace, table) {
+            table_answers::seen(&identity, &lt.metadata_location);
+        }
         let s3 = self.s3_client.merged(&cfg);
         let (io, key) = crate::scan::open_for(&lt.metadata_location, Some(&s3))?;
         let md = crate::storage::fetch_metadata(&io, &key)?;
@@ -964,7 +971,9 @@ impl CatalogClient {
             Ok(lt) => {
                 let s3 = self.s3_client.merged(&config);
                 if let Some(observed) = observed {
-                    table_answers::remember(observed, &lt, &config, &s3, asked_at);
+                    if let Some(identity) = self.table_identity(namespace, table) {
+                        table_answers::remember(observed, identity, &lt, &config, &s3, asked_at);
+                    }
                 }
                 Ok((lt, s3))
             }
@@ -1164,6 +1173,18 @@ impl CatalogClient {
     /// The key an observation of `namespace.table` is kept under: one
     /// catalog and token, one set of storage credentials, and one table.
     /// None for a client that shares nothing (a token provider).
+    /// The table under its catalog and token, without the storage
+    /// credentials: the same for every set of credentials that reads it.
+    pub(crate) fn table_identity(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
+        self.statement_key.map(|catalog| {
+            let mut hex = String::with_capacity(2 * catalog.len());
+            for byte in catalog {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            scope::fingerprint(&[&hex, &namespace.join("\x1f"), table])
+        })
+    }
+
     pub(crate) fn observation_key(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
         let s3 = &self.s3_client;
         self.statement_key.map(|catalog| {
@@ -1221,13 +1242,16 @@ impl CatalogClient {
             Some(batched) => match batched.answer {
                 Ok(lt) => {
                     if let Some(observed) = self.observation_key(namespace, table) {
-                        table_answers::remember(
-                            observed,
-                            &lt,
-                            &batched.config,
-                            &batched.s3,
-                            batched.asked_at,
-                        );
+                        if let Some(identity) = self.table_identity(namespace, table) {
+                            table_answers::remember(
+                                observed,
+                                identity,
+                                &lt,
+                                &batched.config,
+                                &batched.s3,
+                                batched.asked_at,
+                            );
+                        }
                     }
                     (lt, batched.s3)
                 }

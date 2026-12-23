@@ -753,9 +753,18 @@ batched lookup gets it from the catalog. The metadata, manifest list and
 manifests are read at the kept pointer as at an answered one, through the
 same handles and the same validation (§6).
 
+**When answers are kept at all.** Only in a statement that shares
+(`lakehouse.reuse_scope = statement`; with `off` every scan asks, as before)
+and only while the backend keeps the catalog's configuration
+(`lakehouse.cache_catalog_config` on and `lakehouse.catalog_config_ttl`
+above zero). An answer carries the storage options merged from that
+configuration, so it is used for the shorter of the two ages, and any change
+of either configuration setting drops every kept answer.
+
 **What ends a kept answer.**
 
-- Age: an answer older than the setting is not used, and is dropped.
+- Age: an answer older than the setting (or than the configuration's age) is
+  not used, and is dropped.
 - A commit of this instance: each commit request or table creation this
   instance sends to a catalog, whatever its outcome, moves an
   instance-wide count (`catalog_epoch.c`). An answer kept under an older
@@ -764,9 +773,23 @@ same handles and the same validation (§6).
   otherwise, attached when the library loads. So a backend reads a write
   of its own, of another backend or of the publisher in its next
   statement.
-- A failure: a refusal or a 404 for the table drops its answer, as does a
-  kept pointer whose metadata cannot be read. The table is then loaded
-  again in the same lookup, and the new answer is kept.
+- A commit of unknown outcome (no reply, a timeout, a 5xx): the catalog may
+  still apply it after the count moved. Until the setting's ceiling (600 s)
+  has passed since it was sent, no backend of the instance keeps or uses
+  any answer. A commit the catalog applies later still than that can go
+  unseen for up to the age.
+- A fresh answer that names another pointer than one kept for the same
+  table, under any storage credentials of the same catalog and token, moves
+  the count: another engine's commit seen by one lookup, or by a write
+  session, ends every kept answer. A copy-on-write `DELETE`, `UPDATE` or
+  `TRUNCATE` whose scan took a kept answer from before another engine's
+  commit fails with 40001 once, as a real race does, and its retry scans the
+  write's base.
+- A failure: a refusal or a 404 for the table drops its answer and fails
+  the walk, as without kept answers. A kept pointer whose metadata cannot
+  be read drops the answer, and the table is loaded again in the same
+  lookup; a pointer the catalog has just given that cannot be read fails
+  the walk and is not kept.
 - A change of the setting, including `RESET`, a rollback and the end of a
   `SET LOCAL`, drops every answer the backend kept.
 
@@ -774,7 +797,8 @@ same handles and the same validation (§6).
 with the configuration or the table, or one whose credentials come from
 the server's options, the same rule as the configuration's (§4). A lookup
 with no observation key also keeps nothing (a token provider, a bound or
-scoped read). Writes never use a kept answer: a write session asks the
+scoped read). The core keeps nothing until the host has registered the
+instance's count. Writes never use a kept answer: a write session asks the
 catalog afresh (§4) and its commit then moves the count.
 
 **The trade-off.** A commit by another engine (Trino, Spark, another
@@ -785,17 +809,26 @@ that writes a table while reading it (`INSERT INTO t SELECT … FROM t`)
 reads through the kept answer and writes on the catalog's current head,
 which an external commit may have moved. The setting grants nothing:
 everything read at a kept pointer is still read under the session's own
-credentials and validated as in §6, and a revoked catalog grant is seen
-within the age. The ceiling is the configuration's.
+credentials and validated as in §6, and a catalog grant revoked meanwhile
+is seen once the age has passed, at the latest. The ceiling is the
+configuration's.
 
 **Trace.** `lakehouse.request_stats()` counts the kept answers used,
 `table_answers_used`: each one is a load-table request not sent.
 
-**Tests.** The core's tests (`reuse/table_answers.rs`) pin a kept answer
-to no catalog request, an age of zero to the old shape, age expiry, a
-commit to no answer kept before it, other credentials to another key, a
-vending catalog to nothing kept, a pointer that cannot be read any more to
-one more load-table request, and a new setting to an empty memory.
+**Tests.** The core's tests (`reuse/table_answers.rs`) pin:
+- a kept answer to no catalog request, and an age of zero to the old shape;
+- age expiry, and a commit to no answer kept before it, including a commit
+  sent while the request was out;
+- a commit of unknown outcome to nothing kept or used while it may land;
+- a fresh answer past a kept one, from another lookup or a write session,
+  to the kept one's end;
+- other credentials to another key, and a vending catalog to nothing kept;
+- a statement that shares nothing, or a configuration not kept, to nothing
+  kept;
+- a dead kept pointer to one more load-table request, and a fresh unreadable
+  one to none;
+- a new setting to an empty memory.
 `table-answers-check.py` pins it against the live catalog: a kept answer
 sends nothing, a Trino commit is unseen within the age and seen at zero,
 and an FDW insert from another backend or from the backend itself is read

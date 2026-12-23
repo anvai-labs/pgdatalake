@@ -270,11 +270,11 @@ def exercise(db, directory):
         one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         assert len(one_load) == 1, ("one leader loadTable for two scans of one table"
                                     " under the defaults", one_load)
-        # With the scope off each scan asks for its table, unless the
-        # backend keeps table answers (spec 23 §4): then the second scan takes
-        # the answer the first one got.
+        # With the scope off each scan asks for its table, whatever
+        # lakehouse.table_max_age says: a statement that shares nothing keeps
+        # no table answer either (spec 23 §4).
         scope_off = PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; "
-        for age, loads in (("0", 2), ("'5min'", 1)):
+        for age, loads in (("0", 2), ("'5min'", 2)):
             n_before = len(calls)
             assert sql(db, scope_off + f"SET lakehouse.table_max_age = {age}; " + two) == str(total)
             got = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]

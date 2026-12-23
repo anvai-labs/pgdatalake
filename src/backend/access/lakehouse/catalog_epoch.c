@@ -21,6 +21,11 @@
  * DSM registry's lock.) A process without it (the postmaster, a standalone
  * backend) keeps no answer and moves only its own count.
  *
+ * A change whose outcome is unknown (no reply, a timeout, a 5xx) may still
+ * be applied later: until the ceiling of lakehouse.table_max_age has passed,
+ * reading returns a value no kept answer matches, so no backend keeps or
+ * uses one.
+ *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -31,6 +36,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "utils/timestamp.h"
 
 #include "lakehouse_fdw.h"
 
@@ -39,6 +45,8 @@
 typedef struct CatalogEpoch
 {
 	pg_atomic_uint64 epoch;
+	/* until when (TimestampTz) a change of unknown outcome may still land */
+	pg_atomic_uint64 unsettled_until;
 } CatalogEpoch;
 
 static CatalogEpoch *catalog_epoch = NULL;
@@ -53,6 +61,7 @@ static void
 init_catalog_epoch(void *ptr, void *arg)
 {
 	pg_atomic_init_u64(&((CatalogEpoch *) ptr)->epoch, 0);
+	pg_atomic_init_u64(&((CatalogEpoch *) ptr)->unsettled_until, 0);
 }
 
 static void
@@ -82,19 +91,39 @@ catalog_epoch_shmem_startup(void)
 static uint64
 catalog_epoch_read(void)
 {
-	if (catalog_epoch != NULL)
+	if (catalog_epoch != NULL &&
+		(int64) pg_atomic_read_u64(&catalog_epoch->unsettled_until) <= (int64) GetCurrentTimestamp())
 		return pg_atomic_read_u64(&catalog_epoch->epoch);
-	/* no shared epoch: an answer kept under this value never matches again */
+
+	/*
+	 * No shared epoch, or a change of unknown outcome may still land: an
+	 * answer kept under this value never matches again.
+	 */
 	return ++detached_epoch | (UINT64CONST(1) << 63);
 }
 
 static void
-catalog_epoch_bump(void)
+catalog_epoch_bump(bool unknown_outcome)
 {
-	if (catalog_epoch != NULL)
-		(void) pg_atomic_fetch_add_u64(&catalog_epoch->epoch, 1);
-	else
+	if (catalog_epoch == NULL)
+	{
 		detached_epoch++;
+		return;
+	}
+	(void) pg_atomic_fetch_add_u64(&catalog_epoch->epoch, 1);
+	if (unknown_outcome)
+	{
+		/* the ceiling of lakehouse.table_max_age, from now */
+		TimestampTz until = TimestampTzPlusSeconds(GetCurrentTimestamp(),
+												   PG_DATALAKE_TABLE_MAX_AGE_MAX);
+		uint64		seen = pg_atomic_read_u64(&catalog_epoch->unsettled_until);
+
+		/* only ever later */
+		while ((int64) seen < (int64) until &&
+			   !pg_atomic_compare_exchange_u64(&catalog_epoch->unsettled_until,
+											   &seen, (uint64) until))
+			;
+	}
 }
 
 /*
@@ -108,7 +137,6 @@ lakehouse_catalog_epoch_init(void)
 
 	if (done)
 		return;
-	done = true;
 	if (process_shared_preload_libraries_in_progress)
 	{
 		prev_shmem_request_hook = shmem_request_hook;
@@ -124,4 +152,5 @@ lakehouse_catalog_epoch_init(void)
 										   init_catalog_epoch, &found, NULL);
 	}
 	pg_datalake_table_answers_epoch_hooks(catalog_epoch_read, catalog_epoch_bump);
+	done = true;
 }
