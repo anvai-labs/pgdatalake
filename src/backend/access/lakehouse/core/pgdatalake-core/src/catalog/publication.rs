@@ -1,17 +1,26 @@
 //! Read-only reconciliation of a durably authorized staged append.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::commit::{RefKind, TableRequirement, TableUpdate};
 pub(crate) use super::digest::{hex_digest, sha256, REWRITE_KEY, REWRITE_LIST};
 use super::metadata::{Snapshot, TableMetadata};
 use super::rest::{RestCatalog, RestError};
+use super::segment_note::{self, SegmentGroup};
 
 pub(crate) const OPERATION_ID_KEY: &str = "pgdatalake.operation-id";
 pub(crate) const INPUT_DIGEST_KEY: &str = "pgdatalake.input-sha256";
 pub(super) const MANIFEST_LIST_DIGEST_KEY: &str = "pgdatalake.manifest-list-sha256";
 
 pub(crate) const REWRITE_OUTPUTS: &str = "pgdatalake.rewrite-outputs-sha256";
+
+/// Summary key naming the LEDGER the publish came from (new in §4.3.1).
+/// Segment ids are ledger-local (every database's identity sequence starts
+/// at 1), so a remote table shared by two ledgers carries carriers with
+/// overlapping ids. The ledger identity makes reconciliation ledger-scoped:
+/// a carrier from another ledger is never ours, whatever ids it lists.
+/// Which segments it lists is the note's (`segment_note.rs`).
+pub(crate) const LEDGER_ID_KEY: &str = "pgdatalake.ledger-id";
 
 // lakehouse.authorize_publication_send persists the exact request.
 pub(super) const MAX_STAGED_REQUEST_BYTES: usize = 64 * 1024;
@@ -307,24 +316,6 @@ where
 // digest and the exact segment set, and every later publisher of the same
 // rows recognizes that carrier before emitting again.
 
-/// Summary key listing the segment ids a legacy publish committed (new in
-/// §4.3.1; the bound transport stamps only the two digest keys).
-pub(crate) const SEGMENT_IDS_KEY: &str = "pgdatalake.segment-ids";
-/// Summary key naming the LEDGER the publish came from (new in §4.3.1).
-/// Segment ids are ledger-local (every database's identity sequence starts
-/// at 1), so a remote table shared by two ledgers carries carriers with
-/// overlapping ids. The ledger identity makes reconciliation ledger-scoped:
-/// a carrier from another ledger is never ours, whatever ids it lists.
-pub(crate) const LEDGER_ID_KEY: &str = "pgdatalake.ledger-id";
-/// Summary key with one content digest per listed segment, in
-/// `pgdatalake.segment-ids` order (module 03, "A ledger rewound under its
-/// identity"): the first 8 bytes, as 16 hex digits, of SHA-256 over the
-/// segment's `(seg_id, payload length, sha256(payload))` triple. Rule 1
-/// reconciles each segment whose rows match its own digest, so a carrier
-/// that lists a segment recovery kept beside one it lost still owns the
-/// kept one. Eight bytes keep a 256-segment batch near 4 KiB of summary.
-pub(crate) const SEGMENT_DIGESTS_KEY: &str = "pgdatalake.segment-digests";
-
 /// Summary keys the BOUND transport stamps per member (04b, "A lost tail on
 /// a bound table", stage 2): the ledger's identity, the member segment ids
 /// in ascending order and one 16-hex-digit digest per member. The names
@@ -484,8 +475,8 @@ pub struct LegacyMarker {
     /// identity across restarts, `pg_upgrade` and dump/restore (a
     /// configuration sequence is dumped as `setval`).
     pub ledger_id: String,
-    /// One content digest per segment, in `segment_ids` order (16 hex
-    /// digits each; see [`SEGMENT_DIGESTS_KEY`]).
+    /// The content digests of the segments, in `segment_ids` order: one per
+    /// [`segment_note::group_size`] segments, 16 hex digits each.
     pub segment_digests: Vec<String>,
     /// `(snapshot, segment id)` pairs rule 1 found NOT ours by content
     /// (module 03, "A ledger rewound under its identity"): a carrier
@@ -518,25 +509,6 @@ impl LegacyMarker {
         }
     }
 
-    #[must_use]
-    pub fn segment_ids_text(&self) -> String {
-        self.segment_ids
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    /// Parse a `segment-ids` summary value; anything that is not a plain
-    /// integer list yields an empty set (the carrier is then treated as
-    /// carrying nothing, which can only make a publisher emit — never adopt).
-    #[must_use]
-    pub fn parse_segment_ids(text: &str) -> Vec<i64> {
-        text.split(',')
-            .filter_map(|part| part.trim().parse::<i64>().ok())
-            .collect()
-    }
-
     /// Stamp the marker onto the snapshot about to be committed.
     pub(crate) fn stamp(&self, snapshot: &mut crate::catalog::metadata::Snapshot) {
         snapshot
@@ -547,50 +519,25 @@ impl LegacyMarker {
             .insert(INPUT_DIGEST_KEY.into(), hex_digest(self.input_digest));
         snapshot
             .summary
-            .insert(SEGMENT_IDS_KEY.into(), self.segment_ids_text());
-        snapshot
-            .summary
             .insert(LEDGER_ID_KEY.into(), self.ledger_id.clone());
-        if !self.segment_digests.is_empty() {
-            snapshot
-                .summary
-                .insert(SEGMENT_DIGESTS_KEY.into(), self.segment_digests.join(","));
-        }
+        segment_note::write(
+            &mut snapshot.summary,
+            &self.segment_ids,
+            &self.segment_digests,
+        );
     }
 
-    /// Attach one digest per segment id, `ids[i]` with `digests[i]` in the
-    /// caller's order: the pairs are sorted together, so the stamp lists the
-    /// digests in `segment_ids` order whatever order the caller used. False,
-    /// and nothing attached, unless the pairs name exactly this marker's ids
-    /// once each.
+    /// Attach the digests of the segments `ids`, which must name exactly this
+    /// marker's ids once each and in ascending order. False, and nothing
+    /// attached, otherwise or for a wrong number of digests.
     #[must_use]
     pub fn attach_segment_digests(&mut self, ids: &[i64], digests: Vec<String>) -> bool {
-        if ids.len() != digests.len() {
+        let groups = ids.len().div_ceil(segment_note::group_size(ids.len()));
+        if ids != self.segment_ids || digests.len() != groups {
             return false;
         }
-        let mut pairs: Vec<(i64, String)> = ids.iter().copied().zip(digests).collect();
-        pairs.sort_unstable_by_key(|(id, _)| *id);
-        if pairs
-            .iter()
-            .map(|(id, _)| *id)
-            .ne(self.segment_ids.iter().copied())
-        {
-            return false; /* a missing, extra or repeated id */
-        }
-        self.segment_digests = pairs.into_iter().map(|(_, digest)| digest).collect();
+        self.segment_digests = digests;
         true
-    }
-
-    /// Parse a `segment-digests` summary value against its carrier's
-    /// `segments`: one 16-hex-digit digest per listed segment, else None (the
-    /// carrier is then judged by its whole-list input digest).
-    #[must_use]
-    pub fn parse_segment_digests(text: &str, segments: usize) -> Option<Vec<String>> {
-        let digests: Vec<String> = text.split(',').map(|d| d.trim().to_owned()).collect();
-        let well_formed = digests
-            .iter()
-            .all(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_hexdigit()));
-        (well_formed && digests.len() == segments).then_some(digests)
     }
 }
 
@@ -601,7 +548,6 @@ impl LegacyMarker {
 pub(crate) fn main_ancestry(
     md: &crate::catalog::metadata::TableMetadata,
 ) -> Vec<&crate::catalog::metadata::Snapshot> {
-    use std::collections::HashMap;
     let head = match main_head(md) {
         0 => None,
         id => Some(id),
@@ -609,7 +555,7 @@ pub(crate) fn main_ancestry(
     let by_id: HashMap<i64, &crate::catalog::metadata::Snapshot> =
         md.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut cursor = head;
     while let Some(id) = cursor {
         // a corrupt metadata whose parents form a loop must not spin forever
@@ -639,6 +585,7 @@ pub(crate) fn check_marker_on_base(
     use crate::catalog::rest::RestError;
     let op = marker.operation_id.to_string();
     let digest = hex_digest(marker.input_digest);
+    let foreign: HashSet<(i64, i64)> = marker.foreign_segments.iter().copied().collect();
     for snapshot in main_ancestry(md) {
         if !carrier_of(snapshot, &marker.ledger_id) {
             continue; /* another ledger's carrier: never ours */
@@ -653,14 +600,12 @@ pub(crate) fn check_marker_on_base(
                 )))
             };
         }
-        if let Some(ids) = snapshot.summary.get(SEGMENT_IDS_KEY) {
-            /* a lost stretch's id now holding other rows is no overlap */
-            let snap = snapshot.snapshot_id;
-            if LegacyMarker::parse_segment_ids(ids).iter().any(|id| {
-                marker.segment_ids.contains(id) && !marker.foreign_segments.contains(&(snap, *id))
-            }) {
-                return Err(RestError::SegmentOverlap(snapshot.snapshot_id));
-            }
+        /* a lost stretch's id now holding other rows is no overlap */
+        let snap = snapshot.snapshot_id;
+        if segment_note::listed(&snapshot.summary).iter().any(|id| {
+            marker.segment_ids.binary_search(id).is_ok() && !foreign.contains(&(snap, *id))
+        }) {
+            return Err(RestError::SegmentOverlap(snapshot.snapshot_id));
         }
     }
     Ok(())
@@ -711,11 +656,9 @@ pub fn carriers_ahead(
         .into_iter()
         .filter(|snapshot| {
             carrier_of(snapshot, ledger_id)
-                && snapshot.summary.get(SEGMENT_IDS_KEY).is_some_and(|ids| {
-                    LegacyMarker::parse_segment_ids(ids)
-                        .iter()
-                        .any(|id| *id > max_segment)
-                })
+                && segment_note::listed(&snapshot.summary)
+                    .iter()
+                    .any(|id| *id > max_segment)
         })
         .count()
 }
@@ -755,26 +698,19 @@ pub(crate) fn certified_transport_carrier(md: &crate::catalog::metadata::TableMe
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LedgerCarrier {
     pub snapshot: i64,
-    /// `pgdatalake.input-sha256`: SHA-256 over the `(seg_id, payload length,
-    /// sha256(payload))` triples of every segment the carrier lists.
-    pub digest: Option<String>,
-    /// `pgdatalake.segment-ids`: the carrier's full segment list.
-    pub segments: Vec<i64>,
-    /// `pgdatalake.segment-digests`, one per entry of `segments`; None for a
-    /// carrier stamped before the key existed or with a malformed list.
-    pub segment_digests: Option<Vec<String>>,
+    /// What the carrier's note lists, as groups of segments judged whole.
+    pub groups: Vec<SegmentGroup>,
 }
 
 /// Spec 15 §4.3.1 rule 1: the carriers of `ledger_id` in `main`'s ancestry
-/// that list any of `seg_ids`, OLDEST first, each with its input digest, its
-/// full segment list and its per-segment digests. A segment id alone does
+/// that list any of `seg_ids`, OLDEST first, each with its full segment list
+/// in groups and their digests. A segment id alone does
 /// not make a carrier ours: a ledger whose history was rewound (an archive
 /// restore or a promotion that lost the tail of the WAL) issues again ids
 /// that a carrier of the lost stretch already lists, for other rows. The
 /// caller reconciles a segment only against a carrier whose digest of that
-/// segment its own row reproduces -- or, for a carrier without per-segment
-/// digests, whose whole-list digest its rows reproduce (module 03, "A
-/// ledger rewound under its identity"). Carriers of other ledgers are never
+/// segment's group its own rows reproduce (module 03, "A ledger rewound
+/// under its identity"). Carriers of other ledgers are never
 /// returned: segment ids are ledger-local.
 #[must_use]
 pub fn ledger_carriers(
@@ -782,25 +718,21 @@ pub fn ledger_carriers(
     seg_ids: &[i64],
     ledger_id: &str,
 ) -> Vec<LedgerCarrier> {
+    let wanted: HashSet<i64> = seg_ids.iter().copied().collect();
     let mut found = Vec::new();
     for snapshot in main_ancestry(md).into_iter().rev() {
         if !carrier_of(snapshot, ledger_id) {
             continue;
         }
-        let Some(ids) = snapshot.summary.get(SEGMENT_IDS_KEY) else {
-            continue;
-        };
-        let segments = LegacyMarker::parse_segment_ids(ids);
-        if segments.iter().any(|id| seg_ids.contains(id)) {
-            let segment_digests = snapshot
-                .summary
-                .get(SEGMENT_DIGESTS_KEY)
-                .and_then(|d| LegacyMarker::parse_segment_digests(d, segments.len()));
+        let groups =
+            segment_note::groups(&snapshot.summary, snapshot.summary.get(INPUT_DIGEST_KEY));
+        if groups
+            .iter()
+            .any(|group| group.segments.iter().any(|id| wanted.contains(id)))
+        {
             found.push(LedgerCarrier {
                 snapshot: snapshot.snapshot_id,
-                digest: snapshot.summary.get(INPUT_DIGEST_KEY).cloned(),
-                segments,
-                segment_digests,
+                groups,
             });
         }
     }
@@ -847,9 +779,10 @@ pub(crate) fn verify_marker(
 mod legacy_marker_tests {
     use super::{
         carriers_ahead, check_marker_on_base, ledger_carriers, main_head, newest_snapshot,
-        verify_marker, LegacyMarker, SEGMENT_DIGESTS_KEY, SEGMENT_IDS_KEY,
+        verify_marker, LegacyMarker,
     };
     use crate::catalog::metadata::TableMetadata;
+    use crate::catalog::segment_note::{SegmentGroup, SEGMENT_DIGESTS_KEY, SEGMENT_IDS_KEY};
 
     /// 42 carries segments 1,2; 43 (child of 42) carries 2,3; main -> 43.
     fn metadata() -> TableMetadata {
@@ -886,17 +819,23 @@ mod legacy_marker_tests {
     #[test]
     fn ledger_carriers_list_this_ledgers_carriers_oldest_first() {
         let mut md = metadata();
+        let whole = "42".repeat(32);
         md.snapshots[0]
             .summary
-            .insert(super::INPUT_DIGEST_KEY.into(), "d42".into());
-        let found = ledger_carriers(&md, &[1, 2, 3, 4, 5, 6], "L");
-        let found: Vec<(i64, Option<&str>, &[i64])> = found
-            .iter()
-            .map(|c| (c.snapshot, c.digest.as_deref(), c.segments.as_slice()))
-            .collect();
+            .insert(super::INPUT_DIGEST_KEY.into(), whole.clone());
+        let carrier = |snapshot, segments: &[i64], digest| super::LedgerCarrier {
+            snapshot,
+            groups: vec![SegmentGroup {
+                segments: segments.to_vec(),
+                digest,
+            }],
+        };
         assert_eq!(
-            found,
-            vec![(42, Some("d42"), &[1, 2][..]), (43, None, &[2, 3][..])]
+            ledger_carriers(&md, &[1, 2, 3, 4, 5, 6], "L"),
+            vec![
+                carrier(42, &[1, 2], Some(whole)),
+                carrier(43, &[2, 3], None)
+            ]
         );
         // only 43 lists 3; neither lists 4
         let three = ledger_carriers(&md, &[3, 4], "L");
@@ -908,15 +847,11 @@ mod legacy_marker_tests {
         );
         // ledger X sees only its own carrier, with its whole list
         let theirs = ledger_carriers(&md, &[1, 2, 5, 6], "X");
-        assert_eq!(theirs.len(), 1);
-        assert_eq!(
-            (theirs[0].snapshot, theirs[0].segments.clone()),
-            (44, vec![1, 5, 6])
-        );
+        assert_eq!(theirs, vec![carrier(44, &[1, 5, 6], None)]);
         // the FFI hands the list to C as JSON in exactly this shape
         assert_eq!(
             serde_json::to_string(&ledger_carriers(&md, &[3], "L")).unwrap(),
-            r#"[{"snapshot":43,"digest":null,"segments":[2,3],"segment_digests":null}]"#
+            r#"[{"snapshot":43,"groups":[{"segments":[2,3],"digest":null}]}]"#
         );
     }
 
@@ -1026,56 +961,83 @@ mod legacy_marker_tests {
         assert!(BoundMemberStamps::from_members("9223372036854775807", &[member(11)]).is_some());
     }
 
-    /// A marker stamps one 16-hex-digit digest per segment, in id order;
-    /// a carrier's list is read back only when it is well formed and as long
-    /// as the carrier's segment list.
+    /// A marker takes the digests of exactly its own segments, one per
+    /// segment here, and writes them beside the ids.
     #[test]
-    fn segment_digests_stamp_and_parse() {
-        let mut marker = LegacyMarker::from_digest([9; 32], vec![5, 4], "L".into());
-        // armed in the caller's order: 5 then 4; stamped in id order
-        assert!(marker.attach_segment_digests(
-            &[5, 4],
-            vec!["ffeeddccbbaa9988".into(), "00112233445566aa".into()]
-        ));
-        let empty = || -> crate::catalog::metadata::Snapshot {
-            serde_json::from_value(serde_json::json!({
-                "snapshot-id": 7, "timestamp-ms": 1, "manifest-list": "s3://w/t/m.avro"}))
-            .unwrap()
+    fn segment_digests_belong_to_the_markers_segments() {
+        let digests = || vec!["00112233445566aa".to_owned(), "ffeeddccbbaa9988".to_owned()];
+        let marker = || LegacyMarker::from_digest([9; 32], vec![5, 4], "L".into());
+        let stamped = |marker: &LegacyMarker| {
+            let mut snapshot: crate::catalog::metadata::Snapshot =
+                serde_json::from_value(serde_json::json!({
+                    "snapshot-id": 7, "timestamp-ms": 1, "manifest-list": "s3://w/t/m.avro"}))
+                .unwrap();
+            marker.stamp(&mut snapshot);
+            snapshot.summary
         };
-        let mut snapshot = empty();
-        marker.stamp(&mut snapshot);
-        assert_eq!(snapshot.summary[SEGMENT_IDS_KEY], "4,5");
+        let mut own = marker();
+        assert!(own.attach_segment_digests(&[4, 5], digests()));
+        let summary = stamped(&own);
+        assert_eq!(summary[SEGMENT_IDS_KEY], "4,5");
         assert_eq!(
-            snapshot.summary[SEGMENT_DIGESTS_KEY],
+            summary[SEGMENT_DIGESTS_KEY],
             "00112233445566aa,ffeeddccbbaa9988"
         );
-        // a missing, extra or repeated id attaches nothing
-        let mut other = LegacyMarker::from_digest([9; 32], vec![4, 5], "L".into());
-        assert!(!other.attach_segment_digests(&[4], vec!["00112233445566aa".into()]));
-        assert!(!other.attach_segment_digests(
-            &[4, 4],
-            vec!["00112233445566aa".into(), "00112233445566aa".into()]
-        ));
-        assert!(!other.attach_segment_digests(
-            &[4, 6],
-            vec!["00112233445566aa".into(), "ffeeddccbbaa9988".into()]
-        ));
-        assert_eq!(other.segment_digests, Vec::<String>::new());
-        let parse = LegacyMarker::parse_segment_digests;
-        assert_eq!(
-            parse("00112233445566aa,ffeeddccbbaa9988", 2),
-            Some(vec![
-                "00112233445566aa".to_owned(),
-                "ffeeddccbbaa9988".to_owned()
-            ])
-        );
-        assert_eq!(parse("00112233445566aa", 2), None);
-        assert_eq!(parse("00112233445566aa,xx112233445566aa", 2), None);
-        assert_eq!(parse("0011223344556", 1), None);
+        // a missing, repeated, other or misplaced id, or a digest too few
+        for ids in [&[4][..], &[4, 4], &[4, 6], &[5, 4]] {
+            assert!(!marker().attach_segment_digests(ids, digests()), "{ids:?}");
+        }
+        assert!(!marker().attach_segment_digests(&[4, 5], digests()[..1].to_vec()));
         // no digests armed: no key, the carrier is judged by its whole list
-        let mut bare = empty();
-        LegacyMarker::from_digest([9; 32], vec![4], "L".into()).stamp(&mut bare);
-        assert!(!bare.summary.contains_key(SEGMENT_DIGESTS_KEY));
+        assert!(!stamped(&marker()).contains_key(SEGMENT_DIGESTS_KEY));
+        // above 256 segments, one digest per 16
+        let ids: Vec<i64> = (1..=257).collect();
+        let mut large = LegacyMarker::from_digest([9; 32], ids.clone(), "L".into());
+        assert!(!large.attach_segment_digests(&ids, vec![digests()[0].clone(); 257]));
+        assert!(large.attach_segment_digests(&ids, vec![digests()[0].clone(); 17]));
+    }
+
+    /// A compact carrier, one of more than 256 segments, is a carrier like any
+    /// other to rule 3: one of the marker's ids on it is an overlap, unless
+    /// rule 1 found that id foreign by content.
+    #[test]
+    fn rule_three_reads_a_compact_carrier() {
+        let mut md = metadata();
+        // the head, a carrier of this ledger now, with a compact note over 1..=300
+        let ids: Vec<i64> = (1..=300).collect();
+        let mut summary = std::collections::BTreeMap::new();
+        summary.insert(super::LEDGER_ID_KEY.into(), "L".into());
+        crate::catalog::segment_note::write(&mut summary, &ids, &[]);
+        md.snapshots[2].summary = summary;
+
+        let mut marker = LegacyMarker::from_digest([9; 32], vec![5, 500], "L".into());
+        assert!(matches!(
+            check_marker_on_base(&md, &marker),
+            Err(crate::catalog::rest::RestError::SegmentOverlap(44))
+        ));
+        marker.foreign_segments = vec![(44, 5)];
+        assert!(check_marker_on_base(&md, &marker).is_ok());
+        // an id of the marker that the compact note does not list is no overlap
+        let beside = LegacyMarker::from_digest([9; 32], vec![301], "L".into());
+        assert!(check_marker_on_base(&md, &beside).is_ok());
+    }
+
+    /// `carriers_ahead` reads a compact carrier too: the guard that keeps a
+    /// restored ledger from adopting past its history does not depend on the
+    /// form of the note.
+    #[test]
+    fn carriers_ahead_reads_a_compact_carrier() {
+        let mut md = metadata();
+        let ids: Vec<i64> = (1..=300).collect();
+        let mut summary = std::collections::BTreeMap::new();
+        summary.insert(super::LEDGER_ID_KEY.into(), "L".into());
+        crate::catalog::segment_note::write(&mut summary, &ids, &[]);
+        md.snapshots[2].summary = summary;
+
+        // the two plain carriers list nothing above 3
+        assert_eq!(carriers_ahead(&md, "L", 250), 1);
+        assert_eq!(carriers_ahead(&md, "L", 300), 0);
+        assert_eq!(carriers_ahead(&md, "X", 0), 0);
     }
 
     /// Module 03, "adopt the published base": the head is `main`'s, else
@@ -1244,12 +1206,10 @@ mod legacy_marker_tests {
     fn marker_derives_its_id_from_the_digest() {
         let marker = LegacyMarker::from_digest([0xab; 32], vec![3, 1, 3, 2], "L".into());
         assert_eq!(marker.segment_ids, vec![1, 2, 3]);
-        assert_eq!(marker.segment_ids_text(), "1,2,3");
         assert_eq!(marker.ledger_id, "L");
         assert_eq!(
             marker.operation_id.to_string(),
             uuid::Uuid::from_bytes([0xab; 16]).to_string()
         );
-        assert_eq!(LegacyMarker::parse_segment_ids("1, 2,3,x"), vec![1, 2, 3]);
     }
 }

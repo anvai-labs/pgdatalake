@@ -112,10 +112,14 @@ subsequent chunks and restarts of the same session.
 ## Publication and resources
 
 Keep [15 §4.3.1](../15-staged-writes-and-caching.md) unchanged. One marker
-covers at most 256 whole legacy segments. Carry rows across members and split
+covers as many whole legacy segments as its note has room for (256 until
+2026-12-23). Carry rows across members and split
 a large member only across files of that same marker. For 1,000 tiny segments
-that fit, expect four snapshots and four files. Budget 256 data files per
-marker and 4,096 attempted data files per relation per invocation. Refuse
+that fit, expect one snapshot and one file. Budget 256 data files per
+marker and 4,096 attempted data files per relation per invocation. A batch
+sized by its note alone can need more than those 256 files: it is refused
+before its own commit, and batches of the same publish before it stay
+committed (2026-12-23; [15 §4.3.1](../15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)). Refuse
 overflow before committing a partial marker. Reconcile prior successes on
 retry. Limit new captures and implement safe resegmentation before admitting
 larger legacy workloads. Never reuse the certified transport's identity or

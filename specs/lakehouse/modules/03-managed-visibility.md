@@ -542,8 +542,8 @@ new segment whose id a lost carrier lists was flipped published against
 that carrier and its rows were never sent.
 
 A carrier is this ledger's for a segment only when this ledger's row
-reproduces the carrier's digest **of that segment**. Every carrier stamps
-`pgdatalake.segment-digests`: one digest per entry of
+reproduces the carrier's digest **of that segment**. A carrier of at most 256
+segments stamps `pgdatalake.segment-digests`: one digest per entry of
 `pgdatalake.segment-ids`, in the same order, each the first 8 bytes (16 hex
 digits) of SHA-256 over the segment's `(seg_id, payload length,
 sha256(payload))` triple. The emission computes them over the rows it
@@ -554,6 +554,12 @@ loses the tail keeps the batch's older inserts and loses its newer ones and
 the flip. The kept segment holds exactly the rows the carrier published,
 so it reconciles to that carrier. The lost one's id, once issued again to
 other rows, does not match, and its new rows are sent.
+
+A batch of more than 256 segments stamps a compact note instead, with one
+digest per 16 segments in id order
+([15 §4.3.1](../15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)).
+A segment is then this ledger's when its rows reproduce the digest of the
+segment's group, which needs every segment of the group.
 
 Rule 1 maps each claimed segment to the oldest carrier that matches it;
 two carriers can match one segment only if the same rows were committed
@@ -585,9 +591,10 @@ Bounds:
 - Eight bytes of digest per segment: a reissued segment whose different
   rows collide with the lost segment's digest would be reconciled without
   being sent. The chance is 2^-64 per reissued segment.
-- A carrier judged by its whole list (stamped before the per-segment
-  digests) is foreign for a segment recovery kept when the batch also lost
-  one. That kept segment is then sent again and its rows read twice.
+- Segments under one digest are foreign together when one of them was lost.
+  The kept ones are then sent again and their rows read twice: up to 15
+  segments for a compact note, and the whole list for a carrier stamped before
+  the digests existed.
 - The check is the legacy path's. A bound-transport attempt (04b) whose
   claim was lost with the tail has its own rule: its carrier is judged
   before the operation's first attempt, so a claim of exactly the
@@ -619,7 +626,9 @@ kept segment reconciles to that carrier, the id reissued after it
 publishes as a new snapshot, and every row reads once. K4 runs a lost flip,
 a reissued id and the kept-beside-lost case against carriers stamped
 without per-segment digests (a gateway strips the key), pinning the
-whole-list judgement and its duplicate bound.
+whole-list judgement and its duplicate bound. G2 to G5 run a lost flip, both
+kinds of note in one table, a group that lost a segment and a lost reply
+against the compact note of a large batch.
 
 ### Rescanning staged rows
 

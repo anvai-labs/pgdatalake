@@ -707,8 +707,8 @@ sleep_cycle:
  * publisher reconciles against it before emitting:
  *
  *   rule 1  reconcile before emitting: a selected segment that a snapshot
- *           in main's ancestry carries WITH ITS ROWS (the snapshot's digest
- *           of that segment matches the ledger row) is flipped to that
+ *           in main's ancestry carries WITH ITS ROWS (the digest its note
+ *           gives for the segment's group matches the ledger) is flipped to that
  *           snapshot and never re-emitted (heals a crash between the catalog
  *           commit and the flip, an unknown outcome, and a concurrent
  *           publisher); a carrier listing the id for other rows is foreign
@@ -716,8 +716,8 @@ sleep_cycle:
  *           identity, module 03);
  *   rule 2  the rest is committed under a marker derived from the set's
  *           content (operation id = digest prefix, the input digest, the
- *           segment ids, one digest per segment, the ledger id; at most
- *           LAKEHOUSE_PUBLISH_BATCH_MAX per snapshot);
+ *           segments and digests of them, the ledger id; as many segments
+ *           per snapshot as the note has room for, segment_note.rs);
  *   rule 3  the commit inspects EVERY freshly loaded base before proposing:
  *           the same marker there means an earlier attempt of this set
  *           landed (finalize against it, never commit again); an
@@ -738,7 +738,6 @@ sleep_cycle:
  * anything was, the snapshot the last batch landed in. Same failures as
  * before, unchanged.
  */
-#define LAKEHOUSE_PUBLISH_BATCH_MAX 256
 #define LAKEHOUSE_PUBLISH_RESTARTS_MAX 3
 
 /*
@@ -1085,12 +1084,10 @@ restart:
 			 * the catalog: the ledger issues their ids again, to other rows.
 			 * Matching by id would flip those rows published without ever
 			 * sending them. So a segment is ours by a carrier only when this
-			 * ledger's row reproduces the carrier's digest of that segment
-			 * (pgdatalake.segment-digests, stamped by the emission below over
-			 * the same triples), or, for a carrier stamped before those, when
-			 * the ledger's rows reproduce its input digest over its whole
-			 * list. A segment that does not match is emitted, and rule 3 is
-			 * told not to read that id of that carrier as an overlap.
+			 * ledger's rows reproduce the carrier's digest of the segment's
+			 * group, stamped by the emission below over the same triples. A
+			 * segment that does not match is emitted, and rule 3 is told not
+			 * to read that id of that carrier as an overlap.
 			 */
 			{
 				char	   *found_json;
@@ -1113,45 +1110,47 @@ restart:
 
 				/*
 				 * One row (seg, carrier, ours) for each claimed segment each
-				 * carrier lists, the carriers oldest first. A segment is ours
-				 * by a carrier when this ledger's row reproduces the
-				 * carrier's digest of that segment; a carrier stamped without
-				 * per-segment digests is judged by its whole-list digest,
-				 * which then needs every listed segment back with its rows,
-				 * and a carrier with no digest at all is never ours (it is no
-				 * stamp of this protocol). Each ledger row is hashed once and
-				 * each whole-list digest computed once per carrier: the
-				 * statement is linear in the segments the carriers list.
+				 * carrier lists, the carriers oldest first. A carrier's note
+				 * lists its segments in groups with one digest each
+				 * (core/.../catalog/segment_note.rs): one segment, a few of
+				 * them, or for the oldest carriers the whole list. A segment
+				 * is ours by a carrier when this ledger's rows reproduce the
+				 * digest of its group, which needs every segment of the group
+				 * back with its rows. A group without a digest is never ours.
+				 * Each ledger row is hashed once: the statement is linear in
+				 * the segments the carriers list.
 				 */
-				ret = SPI_execute(psprintf("WITH c AS ("
-										   "SELECT t.ord, (t.e->>'snapshot')::bigint AS snap,"
-										   " t.e->>'digest' AS digest,"
-										   " t.e->'segment_digests' AS sd, t.e->'segments' AS segs"
+				ret = SPI_execute(psprintf("WITH g AS ("
+										   "SELECT c.ord, (c.e->>'snapshot')::bigint AS snap,"
+										   " t.gord, t.e->>'digest' AS digest,"
+										   " t.e->'segments' AS segs"
 										   " FROM jsonb_array_elements(%s::jsonb)"
-										   " WITH ORDINALITY AS t(e, ord)),"
+										   " WITH ORDINALITY AS c(e, ord)"
+										   " CROSS JOIN LATERAL jsonb_array_elements(c.e->'groups')"
+										   " WITH ORDINALITY AS t(e, gord)),"
 										   " l AS ("
-										   "SELECT c.ord, x.seg::bigint AS seg, x.i"
-										   " FROM c CROSS JOIN LATERAL jsonb_array_elements_text(c.segs)"
-										   " WITH ORDINALITY AS x(seg, i)),"
-										   " r AS ("
+										   "SELECT g.ord, g.gord, x.seg::bigint AS seg"
+										   " FROM g CROSS JOIN LATERAL"
+										   " jsonb_array_elements_text(g.segs) AS x(seg)),"
+										   " r AS MATERIALIZED ("
 										   "SELECT d.seg_id, int8send(d.seg_id)"
 										   " || int8send(octet_length(d.payload)::bigint)"
 										   " || sha256(d.payload) AS triple"
 										   " FROM lakehouse.lakehouse_delta_segments d"
 										   " WHERE d.relid = %u AND d.seg_id IN (SELECT seg FROM l)),"
 										   " w AS ("
-										   "SELECT l.ord, encode(sha256(string_agg(r.triple, ''::bytea"
-										   " ORDER BY r.seg_id)), 'hex') AS d"
-										   " FROM l JOIN r ON r.seg_id = l.seg GROUP BY l.ord),"
+										   "SELECT l.ord, l.gord, count(r.seg_id) AS n,"
+										   " encode(sha256(string_agg(r.triple, ''::bytea"
+										   " ORDER BY l.seg)), 'hex') AS d"
+										   " FROM l LEFT JOIN r ON r.seg_id = l.seg"
+										   " GROUP BY l.ord, l.gord),"
 										   " j AS ("
-										   "SELECT l.ord, c.snap, l.seg,"
-										   " CASE WHEN jsonb_typeof(c.sd) = 'array' THEN"
-										   " encode(substr(sha256(r.triple), 1, 8), 'hex')"
-										   " IS NOT DISTINCT FROM c.sd->>(l.i::int - 1)"
-										   " ELSE coalesce(w.d = c.digest, false) END AS ours"
-										   " FROM l JOIN c ON c.ord = l.ord"
-										   " LEFT JOIN r ON r.seg_id = l.seg"
-										   " LEFT JOIN w ON w.ord = l.ord"
+										   "SELECT g.ord, g.snap, l.seg,"
+										   " coalesce(w.n = jsonb_array_length(g.segs)"
+										   " AND left(w.d, length(g.digest)) = g.digest,"
+										   " false) AS ours"
+										   " FROM g JOIN l ON l.ord = g.ord AND l.gord = g.gord"
+										   " JOIN w ON w.ord = g.ord AND w.gord = g.gord"
 										   " WHERE l.seg = ANY('{%s}'::bigint[]))"
 										   " SELECT seg, snap, ours FROM ("
 										   "SELECT DISTINCT ON (seg) seg, snap, ours, ord FROM j"
@@ -1208,9 +1207,9 @@ restart:
 											   " identity). Its rows stay in the remote table,"
 											   " and this ledger's segments it lists are"
 											   " published as new rows: other rows under its"
-											   " ids, or, for a snapshot stamped before"
-											   " per-segment digests, the same rows again"
-											   " when one of its segments was lost."),
+											   " ids, or, where the snapshot has one digest"
+											   " for several segments, the same rows again"
+											   " when one of those segments was lost."),
 									 errhint("A database restored from a logical dump that"
 											 " should publish as a new ledger runs"
 											 " lakehouse.ledger_identity_rotate() before"
@@ -1320,34 +1319,42 @@ restart:
 			 * The caller frees the entire private emission session on error.
 			 */
 			{
-				for (int start = 0; start < n_remaining; start += LAKEHOUSE_PUBLISH_BATCH_MAX)
+				int64	   *emit_ids = (int64 *) palloc(sizeof(int64) * n_remaining);
+				size_t		n_batch;
+				size_t		group_size;
+
+				for (int i = 0; i < n_remaining; i++)
+					emit_ids[i] = claimed[remaining[i]];
+				for (int start = 0; start < n_remaining; start += n_batch)
 				{
 					char	   *chunk;
-					int64	   *chunk_ids;
-					int			n_chunk = Min(LAKEHOUSE_PUBLISH_BATCH_MAX,
-											  n_remaining - start);
+					int64	   *chunk_ids = emit_ids + start;
+					int			n_chunk;
 					char	   *digest;
 					char	   *segment_digests;
 
-					chunk_ids = (int64 *) palloc(sizeof(int64) * n_chunk);
-					for (int k = 0; k < n_chunk; k++)
-						chunk_ids[k] = claimed[remaining[start + k]];
+					n_batch = pg_datalake_publish_batch(chunk_ids, n_remaining - start,
+														&group_size);
+					n_chunk = (int) n_batch;
 					chunk = seg_csv(chunk_ids, n_chunk);
 
 					/*
 					 * the content-derived input digest, computed where the
 					 * rows are
 					 */
-					ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg(t,"
-											   " ''::bytea ORDER BY seg_id)), 'hex'), count(*),"
-											   " string_agg(encode(substr(sha256(t), 1, 8), 'hex'),"
-											   " ',' ORDER BY seg_id)"
+					ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg(t, ''::bytea ORDER BY g)), 'hex'),"
+											   " sum(n)::bigint,"
+											   " string_agg(encode(substr(sha256(t), 1, 8), 'hex'), ',' ORDER BY g)"
+											   " FROM (SELECT g, count(*) AS n,"
+											   " string_agg(t, ''::bytea ORDER BY seg_id) AS t"
 											   " FROM (SELECT seg_id, int8send(seg_id)"
 											   " || int8send(octet_length(payload)::bigint)"
-											   " || sha256(payload) AS t"
+											   " || sha256(payload) AS t,"
+											   " (row_number() OVER (ORDER BY seg_id) - 1) / %d AS g"
 											   " FROM lakehouse.lakehouse_delta_segments"
-											   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s",
-											   (unsigned) relid, chunk),
+											   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s"
+											   " GROUP BY g) b",
+											   (int) group_size, (unsigned) relid, chunk),
 									  true, 0);
 					if (ret != SPI_OK_SELECT || SPI_processed != 1)
 						ereport(ERROR,

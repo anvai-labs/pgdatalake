@@ -493,14 +493,14 @@ line named the fix (Superseded, below).
 
 1. **Reconcile before emitting.** After selecting the set, the publisher loads
    the table once and collects every snapshot reachable from `main` whose
-   summary carries `pgdatalake.segment-ids` and this ledger's
+   summary has a segment note (below) and this ledger's
    `pgdatalake.ledger-id`. A selected segment listed there **with its rows**
    was published by an attempt whose local flip never landed (crash after
    `commitTable`, or an unknown outcome, or a concurrent publisher): it is
    flipped to that snapshot — in the same transaction, with the
    exact-cardinality check — and dropped from the emission set. If the set
    empties, the publish is a flip only. "With its rows": the snapshot's
-   digest of that segment (`pgdatalake.segment-digests`) matches the ledger
+   digest of that segment, or of its group, matches the ledger
    row; for a snapshot stamped before those digests, the ledger's rows
    reproduce its input digest over its whole list. A snapshot that lists
    the id for other rows — a ledger rewound under its identity, below — is
@@ -523,9 +523,30 @@ line named the fix (Superseded, below).
    `pgdatalake.segment-digests` (one 16-hex-digit digest per listed
    segment: the first 8 bytes of SHA-256 over its triple). The first two
    are the bound transport's keys (`catalog/commit.rs`); the others are
-   new. A batch carries at most 256 segments, which keeps the marker under
-   ~10 KB in every later `metadata.json`; a larger selection is published
-   in consecutive sets.
+   new. `pgdatalake.segment-ids` and `pgdatalake.segment-digests` are the
+   snapshot's **segment note**. It stays in every later `metadata.json`, so its size limits a batch: a batch takes as
+   many segments as its note has room for, and a larger selection is published
+   in consecutive sets. Up to 256 segments the note is the plain one just
+   described, under 10 KB. Above that it is compact (2026-12-23):
+   `pgdatalake.segment-steps` holds the first id and the steps between ids,
+   equal steps in a row written once (`1001+1*3599+5`), and
+   `pgdatalake.segment-group-digests` one digest per 16 segments, the first 8
+   bytes of SHA-256 over their triples in id order. A compact note has a
+   budget of 32 KB, which holds more than 18,000 segments with adjacent ids,
+   and never more than 65,536. So an hour of one small commit a second is one
+   snapshot. `segment_note.rs` writes and reads both, and gives rule 1 one
+   model for all notes: groups of segments, each judged whole.
+
+   The writer holds at most 256 data files to one snapshot, whatever the
+   batch's size. A batch that encodes to more files is refused before its
+   commit, and the publish fails there. Batches before it in the same publish
+   are in the catalog already; the next publish reconciles them by rule 1. The
+   error names what helps: a larger `target_file_size`, or larger row groups
+   (`parquet_row_group_rows`, `parquet_row_group_size`) for a wide table whose
+   files close at the writer's bound of 32,768 column chunks, whatever their
+   target. Until 2026-12-23 a batch held at most 256 segments, so the same rows
+   could go out as several snapshots of fewer files each. A batch now reaches
+   the limit at about 32 GiB with the default file size.
 3. **Every attempt checks its own base.** The legacy commit reloads the
    table on every attempt and derives its `main` assertion from that fresh
    base, so the check must run on every attempt — the first one included, not
@@ -558,7 +579,7 @@ in `main`'s ancestry, and only then runs the flip (rule 4 of the contract:
 completion after remote verification). The flip groups by target snapshot —
 segments reconciled by rule 1 take the snapshot that already holds them, the
 emitted remainder takes the new one — and keeps today's exact-cardinality
-check per group. Two constants: a batch carries at most 256 segments, and a
+check per group. A
 publish restarts at rule 1 at most 3 times on `Overlap` (a publisher that
 keeps losing the race is an error, not a loop). The manual paths and the
 worker share the core, so `publish_staged`, `publish_table` and the
@@ -579,9 +600,11 @@ What this guarantees: no segment's rows are committed into `main`'s ancestry
 twice. A segment a reachable snapshot of this ledger carries with its rows
 is never re-emitted; a commit whose base already carries the marker, or any
 of its segment ids for the same rows, is never made; a carrier of another
-ledger is never mistaken for this ledger's. One bound: a snapshot stamped
-before per-segment digests is judged by its whole list, so a segment
-recovery kept beside a lost one of the same snapshot is emitted again
+ledger is never mistaken for this ledger's. One bound: segments under one digest
+are judged together, so a segment that recovery kept beside a lost one of its
+group is emitted again. That is up to 15 segments for a compact note, the
+whole list for a snapshot stamped before the digests existed, and none for a
+plain note
 ([module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
 That holds across a crash between `commitTable`
 and the flip, an ambiguous commit outcome, two publishers of the same table,
@@ -616,12 +639,12 @@ A segment id alone does not make a carrier ours (2026-12-17). A ledger
 whose history was rewound under its identity (an archive restore, or a
 promotion that lost the tail of the WAL) issues the lost stretch's segment ids again, to other rows, while
 the lost stretch's carriers stay in the catalog. Rule 1 therefore maps a
-segment only to a carrier whose digest of that segment
-(`pgdatalake.segment-digests`) this ledger's row reproduces; a carrier
-stamped without them is judged by its input digest over its whole list. A
+segment only to a carrier whose digest of that segment's group this ledger's
+rows reproduce; a carrier stamped without such digests is judged by its input
+digest over its whole list. A
 segment that does not match is emitted, and rule 3 skips that id of that
 carrier, never its other ids. A segment recovery kept beside one it lost
-from the same carrier still reconciles to it
+from the same carrier still reconciles to it unless they share a digest
 ([module 03, "A ledger rewound under its identity"](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17);
 scenario K). Until 2026-12-17 rule 1 matched by ledger and segment id
 alone, and such a segment was flipped published without being sent.
@@ -636,7 +659,7 @@ may be deleted. Crash windows:
 |---|---|---|
 | before PUTs complete | segment unpublished, nothing remote | replay delta; publish later |
 | after PUTs, before commitTable | orphan objects, no snapshot | publisher retries commitTable with fresh plan; orphan PUTs are unreferenced (doc 08's orphan rule: provable-unreachability or age-based GC, never eager) |
-| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's `pgdatalake.segment-ids` marker with its rows (its `pgdatalake.segment-digests` entry matches), flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
+| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's segment note (§4.3.1) with its rows, by the digest of its segment or of its group, flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
 
 #### 4.3.2 Legacy segments beside bound relations: the two remaining gaps (#201)
 
@@ -778,9 +801,8 @@ transport is) and, per attempt, by a unit test on the commit's base.
 
 Publish of a segment must be **idempotent-or-additive**, never
 duplicating rows. Mechanism (§4.3.1): a publish batch stamps the
-snapshot summary with the segment ids it carries
-(`pgdatalake.segment-ids`) and one content digest per segment
-(`pgdatalake.segment-digests`) under a content-derived operation id; before
+snapshot summary with a note of the segment ids it carries and digests of
+their content, under a content-derived operation id; before
 emitting, the publisher checks the snapshot summaries reachable from
 `main` for the selected segments. Found with its rows: flip the ledger row
 to that snapshot, emit nothing. Not found, or found for other rows: emit. The marker belongs to the
@@ -1224,6 +1246,14 @@ keeps the publisher off until they are reconciled
 ([06i](modules/06i-lake-compute-topology.md), "Recovery that can lose an S2
 tail"; 04a's cutover rule: "Database restore and failover require a ledger
 with all send intents and single-writer fencing").
+
+2026-12-23 · A publish batch carried at most 256 segments. A segment is one
+commit, so a table with one small commit a second got about 15 snapshots and
+files an hour however long it was left to coalesce. The limit only kept the
+snapshot's note small; the note is now compact above 256 segments and its size
+limits the batch. A library older than this change reads a compact note as
+none: after going back to one, a publish whose local flip was lost would be
+sent again. Publish and let the flip commit before going back.
 
 2026-12-17 · §4.3.1 rule 1 reconciled a selected segment to any snapshot of
 this ledger that listed its id, rule 3 read any listed id as an overlap,

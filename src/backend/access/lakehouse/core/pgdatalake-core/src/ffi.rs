@@ -3155,15 +3155,40 @@ pub unsafe extern "C" fn pg_datalake_write_certified_target(
     )
 }
 
+/// Spec 15 §4.3.1 rule 2: how many of the `count` segments `ids`, ascending,
+/// the next batch takes: as many as the note of its snapshot has room for.
+/// Zero for no segments. `group_size` receives how many segments share one
+/// content digest in that batch.
+///
+/// # Safety
+/// `ids` must point to `count` readable values, or `count` be 0; `group_size`
+/// must be a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_publish_batch(
+    ids: *const i64,
+    count: usize,
+    group_size: *mut usize,
+) -> usize {
+    let ids = if ids.is_null() || count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ids, count) }
+    };
+    let taken = crate::catalog::segment_note::batch_len(ids);
+    unsafe { *group_size = crate::catalog::segment_note::group_size(taken) };
+    taken
+}
+
 /// Spec 15 §4.3.1 rule 2: arm the session with the operation marker its next
 /// append commit stamps and checks. `input_digest_hex` is the 64-character
 /// hex SHA-256 over the set's `(seg_id, payload length, sha256(payload))`
 /// triples; the operation id is derived from it (first 16 bytes, UUID form),
 /// so the caller never forms it separately. `segment_ids_csv` is the
-/// comma-separated segment ids; `segment_digests_csv` one 16-hex-digit
-/// content digest per segment, the i-th digest for the i-th id (module 03,
-/// "A ledger rewound under its identity"). Ids and digests are sorted
-/// together; a repeated id is refused. The marker carries the ledger set with
+/// comma-separated segment ids, ascending and once each;
+/// `segment_digests_csv` one 16-hex-digit content digest per group of
+/// segments, in order, the group size being the batch's
+/// ([`pg_datalake_publish_batch`]; module 03, "A ledger rewound under its
+/// identity"). The marker carries the ledger set with
 /// `pg_datalake_write_set_ledger` (required first). Replaces any previous
 /// marker.
 ///
@@ -3211,11 +3236,12 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
             return fail("write set marker: no ledger id armed");
         };
         let digests_text = unsafe { read_c_str(segment_digests_csv) }.unwrap_or_default();
-        let Some(digests) = crate::catalog::publication::LegacyMarker::parse_segment_digests(
-            &digests_text,
-            ids.len(),
-        ) else {
-            return fail("write set marker: not one 16-hex-digit digest per segment id");
+        let groups = ids
+            .len()
+            .div_ceil(crate::catalog::segment_note::group_size(ids.len()));
+        let Some(digests) = crate::catalog::segment_note::parse_digests(&digests_text, groups)
+        else {
+            return fail("write set marker: not one 16-hex-digit digest per segment group");
         };
         let mut marker = crate::catalog::publication::LegacyMarker::from_digest(
             input_digest,
@@ -3223,7 +3249,7 @@ pub unsafe extern "C" fn pg_datalake_write_set_marker(
             ledger_id,
         );
         if !marker.attach_segment_digests(&ids, digests) {
-            return fail("write set marker: segment ids repeat, so their digests cannot be paired");
+            return fail("write set marker: segment ids are not in ascending order, once each");
         }
         marker.foreign_segments.clone_from(&ws.foreign_segments);
         ws.marker = Some(marker);
@@ -3272,8 +3298,8 @@ pub unsafe extern "C" fn pg_datalake_write_clear_marker(ws: *mut WriteSession) {
 
 /// Spec 15 §4.3.1 rule 1: the carriers of this session's ledger in
 /// `main`'s ancestry that list any of `segment_ids_csv`, oldest first.
-/// Returns a JSON array `[{"snapshot": <id>, "digest": "<hex>" | null,
-/// "segments": [<seg_id>, ...], "segment_digests": ["<16 hex>", ...] | null},
+/// Returns a JSON array `[{"snapshot": <id>, "groups": [{"segments":
+/// [<seg_id>, ...], "digest": "<16 or 64 hex>" | null}, ...]},
 /// ...]` (caller frees with
 /// `pg_datalake_write_commit_result_free`), NULL on error. The caller
 /// reconciles a segment only against a carrier whose digest its own rows
@@ -4550,11 +4576,25 @@ fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
     result
 }
 
+/// The data files one published snapshot may hold.
+const BATCH_FILES: usize = 256;
+
+/// What an operator reads when a batch needs more. The target closes most
+/// files; in a wide table with small row groups the writer's bound on column
+/// chunks does, and there only larger row groups help. The advice comes before
+/// the fact because the row stream's position is appended to the text.
+const BATCH_FILES_EXCEEDED: &str = "publication file limit exceeded before marker commit (raise \
+     the table's target_file_size, or parquet_row_group_rows and parquet_row_group_size where \
+     small row groups keep its files small): the batch needs more than 256 data files";
+
 fn store_encoded(
     ws: &mut WriteSession,
     encoded: crate::writer::emission::Encoded,
 ) -> Result<(), String> {
-    if ws.publishing && (ws.flushed.len() >= 256 || ws.file_seq >= 4096) {
+    if ws.publishing && ws.flushed.len() >= BATCH_FILES {
+        return Err(BATCH_FILES_EXCEEDED.into());
+    }
+    if ws.publishing && ws.file_seq >= 4096 {
         return Err("publication file limit exceeded before marker commit".into());
     }
     let data_dir = if ws.key_prefix.is_empty() {
@@ -5466,6 +5506,20 @@ pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused batch names each setting that can help, and the limit it
+    /// states is the one that is applied.
+    #[test]
+    fn the_file_limit_names_the_settings_that_help() {
+        for setting in [
+            "target_file_size",
+            "parquet_row_group_rows",
+            "parquet_row_group_size",
+        ] {
+            assert!(BATCH_FILES_EXCEEDED.contains(setting), "{setting}");
+        }
+        assert!(BATCH_FILES_EXCEEDED.ends_with(&format!("more than {BATCH_FILES} data files")));
+    }
 
     /// A host probe that never asks to stop.
     pub(super) extern "C" fn keep_reading() -> bool {
