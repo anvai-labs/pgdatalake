@@ -1827,9 +1827,11 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		 * load-table answers of those walks, and ends with the cycle, before
 		 * any executor starts; it is left when the planner threw too. Only
 		 * the answers outlive it, pending for the executor that runs this
-		 * plan (lakehouse_plan_is_fresh).
+		 * plan (lakehouse_plan_is_fresh). A statement that writes is planned,
+		 * as it is run, without the answers earlier statements kept.
 		 */
-		pg_datalake_core_plan_scope_enter();
+		pg_datalake_core_plan_scope_enter(parse->commandType != CMD_SELECT ||
+										  parse->hasModifyingCTE);
 	}
 
 	PG_TRY();
@@ -2143,7 +2145,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomEnumVariable("lakehouse.stats_source",
 							 "Planner statistics of lakehouse foreign and managed tables.",
-							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table and the catalog's configuration once per plan or, kept by the backend, at most once per ten minutes, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
+							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table (none for a table whose answer the backend kept, lakehouse.table_max_age) and the catalog's configuration once per plan or, kept by the backend, at most once per ten minutes, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
 							 &lakehouse_stats_source,
 							 LAKEHOUSE_STATS_DYNAMIC,
 							 stats_source_options,
@@ -2152,7 +2154,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomIntVariable("lakehouse.stats_memo_tables",
 							"Tables whose planner statistics this backend keeps.",
-							"A \"dynamic\" plan costs its catalog requests (one load-table request per table, and the configuration when neither the plan nor the backend has it), and no metadata read, while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
+							"A \"dynamic\" plan costs its catalog requests (one load-table request per table, none for one whose answer the backend kept, and the configuration when neither the plan nor the backend has it), and no metadata read, while the catalog answers the pointer the statistics were composed at; a commit moves the pointer and they are read again. Zero keeps nothing.",
 							&lakehouse_stats_memo_tables,
 							STATS_MEMO_DEFAULT_TABLES, 0, 65536,
 							PGC_USERSET, 0,

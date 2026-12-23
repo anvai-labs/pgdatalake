@@ -938,24 +938,10 @@ impl CatalogClient {
     > {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
-        let key = self.observation_key(namespace, table);
-        let kept = key.as_ref().is_some_and(table_answers::holds);
-        let observation = self.observe(namespace, table)?;
-        let (observation, plan) = match observation.plan(selector, predicate) {
-            Ok(plan) => (observation, plan),
-            // a kept answer whose metadata does not have the snapshot the
-            // selector names (another engine committed it since): drop it
-            // and plan from the catalog's answer
-            Err(_) if kept && selector.is_some() => {
-                if let Some(key) = key.as_ref() {
-                    table_answers::forget(key);
-                }
-                let (_, _, observation) = self.load_observed(namespace, table, key)?;
-                let plan = observation.plan(selector, predicate)?;
-                (observation, plan)
-            }
-            Err(error) => return Err(error),
-        };
+        let (observation, plan) =
+            self.observe_and_plan(namespace, table, selector.is_some(), &[], |observation| {
+                observation.plan(selector, predicate)
+            })?;
         let schema = observation.schema()?;
         Ok((
             plan,
@@ -963,6 +949,58 @@ impl CatalogClient {
             schema,
             observation.authority().clone(),
         ))
+    }
+
+    /// Observe the table and `plan` a scan of it: where every scan begins.
+    ///
+    /// A plan from an answer the backend had kept can fail where one from
+    /// the catalog's answer would not: another engine has expired the
+    /// manifests it names, or committed the snapshot or the column the scan
+    /// asks for. Then, and when the observed schema has no column of one of
+    /// the names in `columns`, the kept answer is dropped and the table is
+    /// loaded and planned once more. A plan from the catalog's own answer is
+    /// final.
+    ///
+    /// When an earlier scan of the statement already took the observation,
+    /// only a scan with a selector (`pinned`) is planned again, and the
+    /// statement's observation stays: the selector names its own snapshot.
+    /// Any other scan would read another snapshot than the earlier one did,
+    /// so its error stands; the answer is dropped all the same, and the
+    /// statement succeeds when it is run again.
+    pub(crate) fn observe_and_plan<P>(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        pinned: bool,
+        columns: &[String],
+        plan: impl Fn(&scope::TableObservation) -> Result<P, crate::storage::StorageError>,
+    ) -> Result<(Arc<scope::TableObservation>, P), crate::storage::StorageError> {
+        let key = self.observation_key(namespace, table);
+        let shared = key.as_ref().and_then(scope::observation).is_some();
+        let observation = self.observe(namespace, table)?;
+        let first = plan(&observation);
+        if !observation.kept() {
+            return first.map(|plan| (observation, plan));
+        }
+        let outdated = match &first {
+            Ok(_) => !observation.has_columns(columns),
+            // the host cancelled the read: nothing about the answer
+            Err(crate::storage::StorageError::ReadInterrupted) => false,
+            Err(_) => true,
+        };
+        if !outdated {
+            return first.map(|plan| (observation, plan));
+        }
+        if let Some(key) = key.as_ref() {
+            table_answers::forget(key);
+        }
+        if shared && !pinned {
+            return first.map(|plan| (observation, plan));
+        }
+        let keep = key.filter(|_| !shared);
+        let (_, _, observation) = self.load_observed(namespace, table, keep)?;
+        let plan = plan(&observation)?;
+        Ok((observation, plan))
     }
 
     /// The table's load-table answer with the storage options its config
@@ -1022,7 +1060,7 @@ impl CatalogClient {
         let observed = self.observation_key(namespace, table);
         let kept = observed.as_ref().is_some_and(table_answers::holds);
         let (lt, s3) = self.load(namespace, table)?;
-        match Self::observe_loaded(&lt.metadata_location, &s3, keep) {
+        match Self::observe_loaded(&lt.metadata_location, &s3, keep, kept) {
             Ok(observation) => Ok((lt, s3, observation)),
             Err(error) => {
                 // a pointer that cannot be read is never kept; one that was
@@ -1034,7 +1072,7 @@ impl CatalogClient {
                     return Err(error);
                 }
                 let (lt, s3) = self.load(namespace, table)?;
-                let observation = Self::observe_loaded(&lt.metadata_location, &s3, keep)?;
+                let observation = Self::observe_loaded(&lt.metadata_location, &s3, keep, false)?;
                 Ok((lt, s3, observation))
             }
         }
@@ -1147,6 +1185,7 @@ impl CatalogClient {
         metadata_location: &str,
         s3: &S3Options,
         key: Option<[u8; 32]>,
+        kept: bool,
     ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
         let (io, location, authority) = scope::storage_handle(metadata_location, s3)?;
         // metadata.json, the pointer's target (spec 23 §6): with the setting
@@ -1155,7 +1194,8 @@ impl CatalogClient {
         // one byte, before bytes an earlier statement stored are served.
         let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
         let md = crate::storage::parse_metadata(bytes)?;
-        let observation = Arc::new(scope::TableObservation::new(md, s3.clone(), authority));
+        let observation =
+            Arc::new(scope::TableObservation::new(md, s3.clone(), authority).with_kept(kept));
         if let Some(key) = key {
             scope::remember_observation(key, Arc::clone(&observation));
         }
@@ -1178,8 +1218,15 @@ impl CatalogClient {
         // (spec 23 §4); the metadata is read here all the same. A pointer
         // that cannot be read any more is asked for afresh.
         if let Some(planned) = key.as_ref().and_then(scope::take_plan_load) {
-            if let Ok(observation) = Self::observe_loaded(&planned.pointer, &planned.s3, key) {
-                return Ok(observation);
+            match Self::observe_loaded(&planned.pointer, &planned.s3, key, planned.kept) {
+                Ok(observation) => return Ok(observation),
+                // the backend's own copy may still name the same pointer
+                Err(_) if planned.kept => {
+                    if let Some(key) = key.as_ref() {
+                        table_answers::forget(key);
+                    }
+                }
+                Err(_) => {}
             }
         }
         self.load_observed(namespace, table, key)
@@ -1299,7 +1346,7 @@ impl CatalogClient {
         // pointer and the storage options. It reads the metadata itself, so
         // the answer's copy of the metadata is not kept.
         if let Some(observed) = self.observation_key(namespace, table) {
-            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone());
+            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone(), was_kept);
         }
         // A catalog that carries the metadata in its answer names the table
         // here; one that does not leaves the pointer to decide.
@@ -1311,11 +1358,12 @@ impl CatalogClient {
         // metadata does not have the snapshot the selector names: drop it
         // and walk the table afresh. A pointer the catalog has just given
         // that cannot be read fails the walk, and is not kept either.
-        let first =
-            Self::observe_loaded(&lt.metadata_location, &s3, None).and_then(|observation| {
+        let first = Self::observe_loaded(&lt.metadata_location, &s3, None, was_kept).and_then(
+            |observation| {
                 let plan = observation.plan(selector, None)?;
                 Ok((observation, plan))
-            });
+            },
+        );
         let (lt, observation, plan) = match first {
             Ok((observation, plan)) => (lt, observation, plan),
             Err(error) => {
@@ -1327,7 +1375,7 @@ impl CatalogClient {
                 }
                 let (lt, s3, observation) = self.load_observed(namespace, table, None)?;
                 if let Some(observed) = self.observation_key(namespace, table) {
-                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3);
+                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3, false);
                 }
                 let plan = observation.plan(selector, None)?;
                 (lt, observation, plan)

@@ -268,6 +268,17 @@ limit_scan_gather(PlanState *node, void *context)
 	return planstate_tree_walker(node, limit_scan_gather, parent);
 }
 
+/*
+ * Whether running this plan changes data, in its own command or in a CTE.
+ * What such a statement reads can decide what it writes, so it takes no
+ * table answer kept from an earlier statement (spec 23 section 4).
+ */
+static bool
+plan_writes(const PlannedStmt *plan)
+{
+	return plan->commandType != CMD_SELECT || plan->hasModifyingCTE;
+}
+
 static void
 reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 {
@@ -282,7 +293,7 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	{
 		lakehouse_origin_stats_prepare();
 		statement = ++next_statement_id;
-		pg_datalake_core_read_scope_enter(statement);
+		pg_datalake_core_read_scope_enter(statement, plan_writes(queryDesc->plannedstmt));
 		track_scope(queryDesc, statement);
 	}
 
