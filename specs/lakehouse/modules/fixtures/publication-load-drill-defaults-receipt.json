@@ -8,7 +8,7 @@
     "s3=chrislusf/seaweedfs:latest@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
   ],
   "extension_version": "0.6",
-  "started_utc": "2026-12-23T20:42:55Z",
+  "started_utc": "2026-12-23T21:21:18Z",
   "settings": {
     "publish_max_delay_s": 60,
     "publish_max_lag_s": 30,
@@ -22,45 +22,45 @@
     "rows_inserted": 3000,
     "inserts_failed": 0,
     "achieved_rate_per_s": 5.0,
-    "longest_gap_between_inserts_s": 1.14,
-    "insert_seconds": 599.8,
-    "drain_seconds": 7.1
+    "longest_gap_between_inserts_s": 1.34,
+    "insert_seconds": 600.0,
+    "drain_seconds": 5.9
   },
   "sampled_oldest_age": {
-    "count": 607,
-    "p50_s": 30.21,
+    "count": 606,
+    "p50_s": 30.22,
     "p95_s": 57.83,
     "p99_s": 60.03,
     "max_s": 61.04
   },
   "sampled_method": "one-second samples of lakehouse.publication_status.oldest_age during the inserts and the drain. They run in step with the inserts and miss what happens between them",
-  "longest_gap_between_samples_s": 1.02,
-  "worst_sample_at_utc": "2026-12-23T20:48:59Z",
+  "longest_gap_between_samples_s": 1.03,
+  "worst_sample_at_utc": "2026-12-23T21:25:21Z",
   "samples_failed": 0,
   "ledger_lag": {
     "count": 3000,
-    "p50_s": 30.79,
-    "p95_s": 57.81,
-    "p99_s": 60.21,
-    "max_s": 61.26
+    "p50_s": 30.77,
+    "p95_s": 57.77,
+    "p99_s": 60.19,
+    "max_s": 61.24
   },
-  "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of its ledger row (the commit that marked it published) minus its staged_at (the start of the inserting transaction). Other sessions see the commit a few milliseconds after its timestamp",
-  "worst_lag_staged_at_utc": "2026-12-23T20:52:00Z",
+  "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of its ledger row (the commit that marked it published) minus its staged_at (the start of the inserting transaction). Other sessions see the commit some milliseconds after its timestamp; nothing bounds that",
+  "worst_lag_staged_at_utc": "2026-12-23T21:28:23Z",
   "publishes": 10,
   "staged_to_first_snapshot_stamp": {
     "count": 10,
-    "p50_s": 60.82,
-    "max_s": 61.1
+    "p50_s": 60.15,
+    "max_s": 61.14
   },
   "first_snapshot_stamp_to_ledger_commit": {
     "count": 10,
-    "p50_s": 0.1,
+    "p50_s": 0.11,
     "max_s": 0.16
   },
-  "stamp_method": "per publish (one ledger commit): the stamp is the smallest timestamp-ms of its snapshots, taken by the writer after the claim and the data file upload and before the manifest uploads and the catalog commit. The first interval starts at the publish's oldest staged_at and holds the wait for the worker, the claim and the data upload; the second holds the rest of the publish. Neither separates a late worker from a slow data upload",
+  "stamp_method": "per publish (one ledger commit): the stamp is the smallest timestamp-ms of its snapshots. The first interval starts at the publish's oldest staged_at. Before the stamp lie the wait for the worker, the claim, the publish's catalog reads and the first data file's upload; after it the manifest uploads, the catalog commit, further snapshots and the ledger commit. The intervals do not tell a late worker from a slow catalog or a slow store",
   "host_load_1min": {
-    "min": 2.54,
-    "max": 8.36
+    "min": 4.46,
+    "max": 25.72
   },
   "worst_consecutive_publish_failures": 0,
   "unpublished_segments_at_end": 0,

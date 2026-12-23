@@ -5,8 +5,8 @@
 [Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
 status view below are what the worker and extension 0.6 do. The
 [load drill](#the-load-drill) held the gate's bound at the default settings;
-at the tightest settings it held it in one recorded run and failed in another
-under heavier machine load.
+at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
+run and went over it in two, under heavier machine load.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
 stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
@@ -187,7 +187,7 @@ and says nothing of pending work.
 | 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
 | 3 | **Landed.** `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in extension 0.6. | The same fixture: a failing table is retried 2, 4 and 8 seconds apart while a healthy one beside it publishes at its deadline; the view shows pending work, the last failure and the retry time, by `SELECT` privilege; a manual publish ends a backoff. |
 | 4 | **Landed** (#597). The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, and its worker guard is corrected. | The `fork-tests` CI job: it proves the guard refuses beside a worker, then runs the fixture. |
-| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. | [The load drill](#the-load-drill) and its three receipts, one of them a failure. |
+| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. | [The load drill](#the-load-drill) and its four receipts, two of them failures. |
 
 Each slice updates this table when it lands.
 
@@ -220,64 +220,81 @@ The drill judges two measures against the bound:
   server runs with `track_commit_timestamp = on`) minus its `staged_at`.
   `staged_at` is the start of the inserting transaction, which overstates the
   lag a little. Other sessions stop seeing the segment as unpublished a few
-  milliseconds after the commit's timestamp (up to 5 ms in a probe), which
-  understates it by that much.
+  milliseconds after the commit's timestamp, which is taken before the
+  commit's log flush; that understates the lag by as much. Probes on a
+  loaded machine saw 3 to 12 ms, and nothing bounds it.
 
-The drill also fails if the declared rate was not achieved, if an insert, a
-sample or a publish failed, or if the table does not return exactly the
-inserted rows with their values. It reads the rows back through the
-extension's own reader; it makes no independent read of the remote table.
+The drill also fails if the achieved rate is under 95% of the declared one,
+if an insert, a sample or a publish failed, or if the table does not return
+exactly the inserted rows with their values. It reads the rows back through
+the extension's own reader; it makes no independent read of the remote table.
+It does not look for other tables with pending work in the database.
 
 The receipts are local-runtime evidence against the emulator fixture stack
 ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
 of `34a4369d5be`, at 5 rows a second for 600 seconds (3,000 rows). The catalog
 and the object store ran as containers on the same workstation, which other
-work shared; each receipt records the one-minute load it saw.
+work shared; each receipt records the one-minute load it saw. Two delays were
+run: the default, and the shortest the setting allows (5 s), each with one
+sleep. Sleeps of 2 to 4 seconds, which leave a publish less time, have no
+ten-minute run.
 
 | Run | Bound | Sampled age, p99 / max | Ledger lag, p99 / max | Load | Verdict |
 |---|---|---|---|---|---|
-| Defaults, delay 60 s and sleep 30 s ([receipt](fixtures/publication-load-drill-defaults-receipt.json)) | 90 s | 60.0 s / 61.0 s | 60.2 s / 61.3 s | 2.5 to 8.4 | Pass |
-| Tightest, delay 5 s and sleep 5 s ([receipt](fixtures/publication-load-drill-tight-receipt.json)) | 10 s | 6.0 s / 6.2 s | 6.1 s / 6.9 s | 5.2 to 19.2 | Pass |
-| Tightest, an earlier run under heavier load ([receipt](fixtures/publication-load-drill-tight-failed-receipt.json)) | 10 s | 8.2 s / 10.8 s | at least 10.0 s | 8.9 to 31.9 | **Fail** |
+| Delay 60 s, sleep 30 s, the defaults ([receipt](fixtures/publication-load-drill-defaults-receipt.json)) | 90 s | 60.0 s / 61.0 s | 60.2 s / 61.2 s | 4.5 to 25.7 | Pass |
+| Delay 5 s, sleep 5 s ([receipt](fixtures/publication-load-drill-tight-receipt.json)) | 10 s | 6.0 s / 9.2 s | 6.1 s / 10.1 s | 9.0 to 27.0 | **Fail** |
+| Delay 5 s, sleep 5 s, an earlier run ([receipt](fixtures/publication-load-drill-tight-earlier-pass-receipt.json)) | 10 s | 6.0 s / 6.2 s | 6.1 s / 6.9 s | 5.2 to 19.2 | Pass |
+| Delay 5 s, sleep 5 s, the first version of the drill ([receipt](fixtures/publication-load-drill-tight-failed-receipt.json)) | 10 s | 8.2 s / 10.8 s | at least 10.0 s | 8.9 to 31.9 | **Fail** |
 
 What they support, and what they do not:
 
 - **At the default settings the age stayed within the bound** in the recorded
   run.
-- **At the tightest settings it stayed within the bound at a load of up to
-  about 19 and went over it at a load of up to about 32.** The run that went
-  over is kept as the record of a failure. It was written by the first
-  version of the drill, and holds two exceedances: one sampled age of 10.8 s
-  at 19:12:34Z (how many other samples were over 10 s is not recorded; the
-  99th percentile is 8.2 s), and a segment staged at 19:07:40Z whose
+- **At a delay of 5 s with a sleep of 5 s it stayed within the bound in one
+  recorded run and went over it in two.** The pass saw a load of up to about
+  19, the failures up to about 27 and 32.
+- **The failure of the current drill** is one segment marked published 10.10 s
+  after its staging, 12 s into the run; no sampled age passed 10 s (the
+  largest is 9.2 s, 21 s into the run). In
+  that run the time from a publish's oldest staging to its first snapshot's
+  stamp reached 10.05 s, and from the stamp to the ledger commit 0.07 s. The
+  inserter's longest gap was 4.3 s. The drill does not record how long each
+  inserting transaction was open, and the lag counts from its start, so an
+  overstated lag cannot be excluded for that segment.
+- **The first version's failure** holds two exceedances: one sampled age of
+  10.8 s at 19:12:34Z (how many other samples were over 10 s is not recorded;
+  the 99th percentile is 8.2 s), and a segment staged at 19:07:40Z whose
   snapshot's stamp is 10.02 s later. The stamp precedes the ledger commit, so
-  that segment's lag was at least 10.02 s. The two fields that receipt calls
-  `wait_before_claim` and `claim_to_commit` rest on an assumption that does
-  not hold and support nothing.
-- Three other runs of the first version at the tightest settings were made
-  the same day and are not kept: by their output at the time one stayed
-  within the bound and two went over. No claim rests on them.
-- **Why the loaded run went over was not measured.** A late worker and a slow
-  publish (the store and the catalog were on the same loaded machine) are
-  both possible, and the receipts cannot tell them apart. The current drill
-  reports two intervals per publish around the stamp the writer puts on its
-  first snapshot. The writer takes that stamp after its claim and its data
-  file upload, and before the manifest uploads and the catalog commit. So the
-  first interval, from the oldest segment's staging to the stamp, holds the
-  wait for the worker, the claim and the data upload together; the second,
-  from the stamp to the ledger commit, holds the rest of the publish. In the
-  passing tight run they were at most 6.4 s and 0.5 s.
+  that segment's lag was at least 10.02 s. That receipt names no fixture
+  images, and the two fields it calls `wait_before_claim` and
+  `claim_to_commit` rest on an assumption that does not hold and support
+  nothing.
+- The earlier pass was written by the drill one revision before the final
+  one. Its ages, lags and intervals are computed the same way; its achieved
+  rate is taken over one insert period too few, and its two method texts on
+  the stamp and on the milliseconds are superseded by this section.
+- Three other runs of the first version at these settings were made the same
+  day and are not kept: by their output at the time one stayed within the
+  bound and two went over. No claim rests on them.
+- **Why the runs went over was not measured.** Before the stamp of a
+  publish's first snapshot lie the wait for the worker, the claim, the
+  publish's catalog reads (four table loads) and the first data file's
+  upload; after it the manifest uploads, the catalog commit, its
+  verification, any further snapshots and the ledger commit. The two
+  intervals the drill reports around that stamp do not tell a late worker
+  from a slow catalog or a slow store, and they are wrong for a publish that
+  adopts the snapshot of an earlier, interrupted attempt.
 - One publish takes every pending segment and writes it as snapshots of at
   most 256 segments each, in one transaction. At 5 commits a second and a
   delay of 60 s, 300 segments wait at each deadline: the default run made 10
   publishes and 20 snapshots.
-- The inserter starts one `psql` per row and stalled for up to 1.7 s (tight
-  run) and 1.1 s (default run); the achieved rate was 5.0 rows a second in
-  both. The longest gap between two samples was 1.0 s in both.
+- The achieved rate was 5.0 rows a second, and the longest gap between two
+  samples 1.0 s, in the default run and in the failing run of the current
+  drill.
 
-Not recorded: a run of the current drill that goes over the bound, a run on a
-quiet machine, on a release build, against a store on another machine, and on
-a managed table under bound capture.
+Not recorded: the cause of a failure, a run on a quiet machine, on a release
+build, against a store on another machine, at a sleep under 5 s, and on a
+managed table under bound capture.
 
 ## Acceptance cases
 

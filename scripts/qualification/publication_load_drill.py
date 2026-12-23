@@ -26,25 +26,32 @@ Two measures are judged against the bound.
    is `pg_xact_commit_timestamp` of the ledger row, so the server needs
    `track_commit_timestamp = on`; the drill refuses to run without it.
    `staged_at` is the start of the inserting transaction, a little before
-   its commit, which overstates the lag. The commit timestamp is taken a few
-   milliseconds before other sessions stop seeing the segment as unpublished
-   (up to 5 ms in a probe), which understates it by that much.
+   its commit, which overstates the lag. The commit timestamp is taken
+   before the commit's log flush, so other sessions stop seeing the segment
+   as unpublished some milliseconds later, which understates the lag by that
+   much. Probes on a loaded machine saw 3 to 12 ms; nothing bounds it.
 
-The drill passes when both measures stay within the bound, the declared rate
-was achieved, no insert, no sample and no publish failed, every inserted row
+The drill passes when both measures stay within the bound, the achieved rate
+is at least 95% of the declared one, no insert, no sample and no publish failed, every inserted row
 is published at the end, and the table returns exactly the inserted rows with
 their values. The rows are read back through the extension's own reader: the
 drill makes no independent read of the remote table.
 
 The receipt also reports, per publish (one ledger commit), two intervals
 around the stamp the writer puts on the publish's first snapshot
-(`timestamp-ms`). The writer takes that stamp after it has claimed the
-segments and uploaded the data file, and before it uploads the manifests and
-commits to the catalog. So "staged to stamp" holds the wait for the worker,
-the claim and the data upload, and "stamp to ledger commit" holds the rest of
-the publish. Neither separates a late worker from a slow data upload. They
-are reported, not judged, and they are wrong for a publish that adopts the
-snapshot of an earlier, interrupted attempt.
+(`timestamp-ms`). Before that stamp lie the wait for the worker, the claim,
+the catalog reads of the publish (its session, the target check, the base
+table) and the first data file's upload. After it lie the manifest uploads,
+the catalog commit, its verification, any further snapshots of the same
+publish and the ledger commit. The intervals are reported, not judged. They
+do not tell a late worker from a slow catalog or a slow store, and they are
+wrong for a publish that adopts the snapshot of an earlier, interrupted
+attempt.
+
+The drill reads the two settings from its own session and removes PGOPTIONS
+from psql's environment so that they are the server's. It does not look for
+other tables with pending work in the database; one worker serves them all,
+so run it in a database where it is alone.
 
 It needs a PostgreSQL server with the lakehouse library preloaded, the
 publisher worker running for the target database, and the fixture stack's
@@ -240,14 +247,16 @@ class Psql:
 
     def __init__(self, psql, dbname):
         self.base = [psql, "-X", "-v", "ON_ERROR_STOP=1", "-d", dbname]
+        # a session setting from the environment would hide the server's
+        self.env = {k: v for k, v in os.environ.items() if k != "PGOPTIONS"}
 
     def run(self, sql):
         subprocess.run(self.base + ["-q", "-1", "-f", "-"], input=sql, text=True,
-                       check=True, stdout=subprocess.DEVNULL)
+                       check=True, stdout=subprocess.DEVNULL, env=self.env)
 
     def value(self, sql):
         out = subprocess.run(self.base + ["-tAq", "-f", "-"], input=sql, text=True,
-                             check=True, capture_output=True).stdout
+                             check=True, capture_output=True, env=self.env).stdout
         return out.strip()
 
 
@@ -452,7 +461,8 @@ def main(argv=None):
             worst_insert_gap = max(worst_insert_gap, done - last_done)
             last_done = done
             n += 1
-        insert_seconds = time.monotonic() - t0
+        # never shorter than the planned time: the last row's period counts
+        insert_seconds = max(time.monotonic() - t0, planned * period)
 
         # the last rows are published within the bound; allow one publish more
         pending_sql = ("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
@@ -534,20 +544,20 @@ def main(argv=None):
             "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of"
                                  " its ledger row (the commit that marked it published)"
                                  " minus its staged_at (the start of the inserting"
-                                 " transaction). Other sessions see the commit a few"
-                                 " milliseconds after its timestamp",
+                                 " transaction). Other sessions see the commit some"
+                                 " milliseconds after its timestamp; nothing bounds that",
             "worst_lag_staged_at_utc": utc(worst_row[1] / 1000.0) if worst_row else None,
             "publishes": len({r[3] for r in ledger}),
             "staged_to_first_snapshot_stamp": summarize(staged_to_stamp),
             "first_snapshot_stamp_to_ledger_commit": summarize(stamp_to_commit),
             "stamp_method": "per publish (one ledger commit): the stamp is the smallest"
-                            " timestamp-ms of its snapshots, taken by the writer after the"
-                            " claim and the data file upload and before the manifest"
-                            " uploads and the catalog commit. The first interval starts at"
-                            " the publish's oldest staged_at and holds the wait for the"
-                            " worker, the claim and the data upload; the second holds the"
-                            " rest of the publish. Neither separates a late worker from a"
-                            " slow data upload",
+                            " timestamp-ms of its snapshots. The first interval starts at"
+                            " the publish's oldest staged_at. Before the stamp lie the wait"
+                            " for the worker, the claim, the publish's catalog reads and the"
+                            " first data file's upload; after it the manifest uploads, the"
+                            " catalog commit, further snapshots and the ledger commit. The"
+                            " intervals do not tell a late worker from a slow catalog or a"
+                            " slow store",
             "host_load_1min": ({"min": min(loads), "max": max(loads)} if loads
                                else "not available on this platform"),
             "worst_consecutive_publish_failures": worst_failures[0],

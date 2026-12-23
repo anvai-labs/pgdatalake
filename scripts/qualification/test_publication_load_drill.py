@@ -38,6 +38,7 @@ class PercentileTests(unittest.TestCase):
                                               "p99_s": 99.0, "max_s": 100.0})
         self.assertNotIn("p99_s", summarize(hundred[:99]))
         self.assertEqual(summarize([1.004, 1.006])["max_s"], 1.01)
+        self.assertEqual(summarize([9.0, 1.0, 2.0])["max_s"], 9.0)
 
 
 class BoundTests(unittest.TestCase):
@@ -85,6 +86,7 @@ class LedgerTests(unittest.TestCase):
     def test_literal(self):
         self.assertEqual(literal("a'b"), "'a''b'")
         self.assertEqual(literal("x"), "'x'")
+        self.assertEqual(literal("a'b'c"), "'a''b''c'")
 
 
 class JudgeTests(unittest.TestCase):
@@ -102,10 +104,14 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(self.verdict(ages=[10.0] * 114), [])
         self.assertEqual(self.verdict(achieved_rate=4.75), [])
         self.assertEqual(self.verdict(achieved_rate=1.9, declared_rate=2.0), [])
+        self.assertEqual(self.verdict(ages=[1.0] * 38, expected_samples=40), [])
 
     def test_each_failure_is_named(self):
         cases = {
             "was sampled at 10.01s": dict(ages=[1.0] * 119 + [10.01]),
+            "was sampled at 10.02s": dict(ages=[10.02] + [1.0] * 119),
+            "only 37 of about 40 samples": dict(ages=[1.0] * 37, expected_samples=40),
+            "marked published 10.03s after": dict(lags=[1.0, 2.0, 10.03, 3.0]),
             "no age was sampled": dict(ages=[]),
             "never showed pending work": dict(ages=[0.0] * 120),
             "only 113 of about 120 samples": dict(ages=[1.0] * 113),
