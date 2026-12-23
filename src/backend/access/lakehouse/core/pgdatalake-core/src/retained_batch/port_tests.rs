@@ -835,6 +835,26 @@ fn a_copy_made_before_binding_admits_nothing() {
     envelope.assert_settled();
 }
 
+/// Binding changes who pays, not who is asked to give back.
+#[test]
+fn consumers_stay_known_across_binding() {
+    let envelope = Envelope::new(20);
+    let plain = ReaderAdmission::new(0, 0, 0);
+    let early = Cache::with(&plain, &[]);
+    let host = envelope.clone();
+    let bound = plain
+        .clone()
+        .with_credit_funding(move |_, bytes| host.take(bytes, true));
+    let late = Cache::with(&bound, &[7]);
+    assert_eq!(plain.evict(9), 7);
+    assert_eq!((early.asked(), late.asked()), (vec![9], vec![9]));
+    assert_eq!(bound.evict(3), 0);
+    assert_eq!((early.asked(), late.asked()), (vec![9, 3], vec![9, 3]));
+    drop((early, late));
+    assert_idle(&bound);
+    envelope.assert_settled();
+}
+
 #[test]
 fn the_peak_outlives_the_charge_that_set_it() {
     let owner = ReaderAdmission::new(0, 1, 10);

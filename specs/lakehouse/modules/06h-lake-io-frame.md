@@ -696,6 +696,8 @@ cached bytes.
   waits for it. Eviction names no class and reserves nothing, and a
   reservation never starts one by itself. A host may evict before it
   answers a reservation, through a weak handle to the admission it funds.
+  It keeps the owner of that handle while any clone is in use. Otherwise
+  it can still answer, but no longer evict.
   A consumer must not wait and must not evict again. It must not reserve
   either if the host evicts, and nobody reserves while holding a lock that
   a consumer takes.
@@ -717,6 +719,77 @@ spends credit that the backend thread reserved before it started.
    admission port.
 4. The files move to `anvai-io-reader`. `pgdatalake_core` keeps the old
    paths as re-exports. SQL and the C header do not change.
+
+### Where the work stopped (2026-12-22)
+
+The owner stopped this work after its first wave, so that the
+[release trains](../12-roadmap.md#frozen-tracks) come first. Nothing below
+starts until the owner names it. This section is the place to resume.
+
+**Done from step 1.** Storage has its own identities and value imports
+(#571), the run records are in the contracts crate (#572) and the read root
+is a module (#574). Admission of a published plan, `open_for` and the
+inventory have moved as described above. The ScanUnit record (#578), the
+admission port (#582) and tests of finite work over tiles (#585) landed too.
+So did direct imports of shared types, with the claim records in their own
+module `publication_claim` (#581). No host mints or executes a unit, and the
+Reader reserves only `Output`.
+
+**Left from step 1.** Only the ScanUnit record has a fixture file. The F1
+vector has nothing to run against until a C Stream port exists. The rest of
+the F2 vector needs an executor. The F5 and F6 vectors are Rust tests, and
+two F5 tests are missing: the bound on double charging for a sort over
+many batches, and one that shows directly that retained output never
+reaches the 21a ledger.
+
+Five of the code moves listed under [module order](#module-order) are still
+to be made: the catalog request meter, planning a retained observation, the
+memory report, `cache::clear` and the file batch of the scan helpers. Two
+value types also have to move down, and nothing above names them:
+`ReadInterrupt`, which `memory` takes from `storage`, and
+`JoinPruningStats`, which the read binding takes from the published reader.
+
+**Links that still point back.** By a text scan of the code without tests,
+with `host-integration` on, 12 links that start in a Reader module break the
+module order or name a host module, in 35 places. Without the feature 8 of
+them remain, in 19 places. A place is one name, counted for the module that
+defines it and not for one that re-exports it. Links among host modules are
+left out: those modules stay in `pgdatalake-core`, so they do not block the
+split.
+
+Such a scan misses links made through method calls, doc links and test code.
+The Reader's tests also name `scan_helpers`, `session`, `managed_delete`,
+`snapshot_write` and `ffi`. Compile the split on a throwaway branch before planning the move.
+
+| From | To, with the number of places |
+| --- | --- |
+| memory | `reuse` 9, `cache` 1, `storage` 1, `ffi` 1 |
+| storage | `cache` 3, `reuse` 1 |
+| cache | `reuse` 3 |
+| catalog | `reuse` 7 |
+| reuse | `scan` 3, `ffi` 1 |
+| parquet | `scan_helpers` 3 |
+| read binding | published reader 2 |
+
+With them 11 Reader modules form one loop, or 6 without
+`host-integration`. The published reader and the read binding form another.
+
+**To respect when resuming.**
+
+* `scoped_data_authority` puts the bucket into the identity of the range
+  cache, and no core test fails if it is the wrong one. Add that test before
+  `RangeLease` changes the file.
+* `PreparedReadPlan::prepare` loads delete files before it applies tile
+  coverage. A ScanUnit executor must make its six checks before that load,
+  so planning needs a split there.
+* An executor derives the tile boundaries from the limits in the unit. It
+  also has to bind projection and evidence to the schema, which the record
+  cannot do.
+* How a host announces the ScanUnit versions it executes is undecided.
+* Two older gaps belong to the Authority port: only an SQL fixture covers
+  the table location that `from_catalog_pointer` compares, and no Rust test
+  pins the format version that a published stream reports. The embedded
+  reader fixture checks that version through the example program.
 
 ## Group 4 scoped S3 request accounting (2026-12-21)
 

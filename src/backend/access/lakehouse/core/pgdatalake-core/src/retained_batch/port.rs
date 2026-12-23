@@ -184,8 +184,10 @@ impl ReaderAdmission {
     /// The rules of [`ReaderAdmission::funded`] apply to `try_reserve`. It
     /// may call [`ReaderAdmission::evict`] before it answers, through a weak
     /// handle such as [`Arc::new_cyclic`] gives: the admission owns
-    /// `try_reserve`, so a strong one would keep both alive for good. Bind
-    /// before cloning the owner. An earlier clone stays without funds.
+    /// `try_reserve`, so a strong one would keep both alive for good. Keep
+    /// the `Arc` while any clone is in use, or the host can no longer evict.
+    /// Bind before cloning the owner. An earlier clone keeps the funding it
+    /// has, which is none unless it was bound before.
     #[must_use]
     pub fn with_credit_funding<G: HostGrant>(
         mut self,
@@ -225,7 +227,8 @@ impl ReaderAdmission {
             .map_err(|_| CreditUnavailable { class, bytes })
     }
 
-    /// The bytes that live credits of `class` hold now.
+    /// The bytes that live credits of `class` hold now, granted through this
+    /// owner or a clone with the same funding.
     #[must_use]
     pub fn reserved_bytes(&self, class: CreditClass) -> usize {
         self.limit(class).stats().retained_bytes

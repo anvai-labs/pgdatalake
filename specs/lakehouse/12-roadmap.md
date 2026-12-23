@@ -248,7 +248,8 @@ Frozen above, or on these tracks:
 Pull requests open on these tracks on 2026-12-22 land under their own gates,
 and measurements already owed are taken. So do the remaining pull
 requests of the first wave of the Reader crate plan the owner approved that
-day, whether they were open yet or not. What remains of that wave is a closed list: the
+day, whether they were open yet or not. What remained of that wave was a
+closed list, and all of it has landed: the
 ScanUnit v1 record and its checks (#578), memory admission (the
 [admission port](modules/06h-lake-io-frame.md#admission-port), without a
 Reader that uses it), a tidying of the Parquet, publication and managed
