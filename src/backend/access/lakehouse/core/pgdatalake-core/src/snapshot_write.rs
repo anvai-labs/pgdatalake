@@ -71,9 +71,10 @@ fn manifest_counts(
 /// by entry status (existing, added, deleted). It uses each entry's
 /// `status` and `data_file.record_count` only, and applies none of the scan
 /// readers' rules about partition specs, format versions or inherited
-/// fields. The Avro library still decodes every field of an entry, so a
-/// manifest it cannot decode is refused: one with a `uuid` logical type on
-/// a fixed partition field, or a block codec this build lacks.
+/// fields. The Avro library still decodes every field of an entry. A
+/// manifest whose schema has a `uuid` logical type is refused before any
+/// entry is read, because the library misreads such a value; so is one
+/// with a block codec this build lacks.
 fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     use apache_avro::types::Value as V;
     fn plain(v: &V) -> &V {
@@ -91,9 +92,30 @@ fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
             _ => None,
         }
     }
+    fn names_uuid(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.get("logicalType").and_then(serde_json::Value::as_str) == Some("uuid")
+                    || map.values().any(names_uuid)
+            }
+            serde_json::Value::Array(items) => items.iter().any(names_uuid),
+            _ => false,
+        }
+    }
     let invalid = |what: &str| StorageError::Decode(format!("manifest entry: {what}"));
     let reader = apache_avro::Reader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
+    // The Avro library reads a length before a value of its UUID type,
+    // which the fixed[16] of an Iceberg UUID does not have: the entry
+    // then fails to decode or, for some values, decodes with a wrong
+    // record count. Refuse by the schema, before any entry is read.
+    let schema = serde_json::to_value(reader.writer_schema())
+        .map_err(|e| StorageError::Decode(format!("manifest schema: {e}")))?;
+    if names_uuid(&schema) {
+        return Err(StorageError::Decode(
+            "manifest schema has a uuid logical type, which this build cannot decode".into(),
+        ));
+    }
     let mut counts = [(0_i64, 0_i64); 3];
     for value in reader {
         let value = value.map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -1796,8 +1818,15 @@ mod uncountable_manifest_tests {
         out
     }
 
+    /// Each value is refused by the schema. The library fails on the
+    /// first; the second it would decode with a record count of 15.
     #[test]
     fn a_carried_manifest_with_a_uuid_partition_field_is_not_counted() {
+        uuid_case(7, 10);
+        uuid_case(0x20, 1935);
+    }
+
+    fn uuid_case(first: u8, rows: i64) {
         let dir = tempfile::tempdir().unwrap();
         crate::storage::test_allow_local_stores();
         let location = format!("file://{}", dir.path().display());
@@ -1835,9 +1864,16 @@ mod uncountable_manifest_tests {
                     ("file_format".into(), V::String("PARQUET".into())),
                     (
                         "partition".into(),
-                        V::Record(vec![("u".into(), V::Fixed(16, vec![7; 16]))]),
+                        V::Record(vec![(
+                            "u".into(),
+                            V::Fixed(16, {
+                                let mut u = vec![7; 16];
+                                u[0] = first;
+                                u
+                            }),
+                        )]),
                     ),
-                    ("record_count".into(), V::Long(10)),
+                    ("record_count".into(), V::Long(rows)),
                     ("file_size_in_bytes".into(), V::Long(100)),
                 ]),
             ),
@@ -1868,7 +1904,7 @@ mod uncountable_manifest_tests {
             added_files_count: count,
             existing_files_count: count.map(|_| 0),
             deleted_files_count: count.map(|_| 0),
-            added_rows_count: Some(10),
+            added_rows_count: Some(rows),
             existing_rows_count: Some(0),
             deleted_rows_count: Some(0),
             sequence_number: Some(1),
@@ -1906,7 +1942,7 @@ mod uncountable_manifest_tests {
             .to_string();
         assert!(
             error.contains("cannot count carried manifest")
-                && error.contains("metadata/uuid-spec.avro: storage decode error: manifest avro:"),
+                && error.contains("metadata/uuid-spec.avro: storage decode error: manifest schema has a uuid logical type"),
             "{error}"
         );
     }
