@@ -21,7 +21,7 @@ use crate::read_root::{check_read_object, ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
 use crate::storage::{S3Options, StorageError, StorageIo};
 pub use anvai_io_contracts::predicate::ScanPredicate;
-use anvai_io_contracts::predicate::{date_literal, IntegerSet};
+use anvai_io_contracts::predicate::{date_literal, timestamp_literal, IntegerSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
@@ -125,9 +125,16 @@ fn partition_conflict(spec: i32, tuple: Option<&serde_json::Value>, delete: &Sca
     ) {
         (Some(a), Some(b)) => a
             .iter()
-            .any(|(key, v)| b.get(key).is_some_and(|other| other != v)),
+            .any(|(key, v)| b.get(key).is_some_and(|other| values_conflict(v, other))),
         _ => false,
     }
+}
+
+/// Whether two partition values of one field differ. A moment is an object
+/// that names its unit. Beside a plain number, such as a day filed while the
+/// field was a date, it is no evidence either way.
+fn values_conflict(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    a != b && (a.is_null() || b.is_null() || a.is_object() == b.is_object())
 }
 
 pub(crate) struct DeletionVectorDescriptor<'a> {
@@ -394,17 +401,27 @@ fn partition_matches(
     let Some(member) = partition.get(&pf.name) else {
         return true;
     };
-    if sf.r#type == IcebergType::Date {
-        let (Some(day), Some(wanted)) = (member.as_i64(), date_literal_of(pred)) else {
+    // A day is a plain number and a moment names its unit. A field that was a
+    // date once can still have files filed by day: they decide nothing.
+    let (stored, typed) = match sf.r#type {
+        IcebergType::Timestamp | IcebergType::Timestamptz => {
+            (timestamp_literal(member), timestamp_literal_of(pred))
+        }
+        _ => (member.as_i64(), date_literal_of(pred).map(i64::from)),
+    };
+    if matches!(
+        sf.r#type,
+        IcebergType::Date | IcebergType::Timestamp | IcebergType::Timestamptz
+    ) {
+        let (Some(stored), Some(wanted)) = (stored, typed) else {
             return true;
         };
-        let wanted = i64::from(wanted);
         return match pred {
-            Eq { .. } => day == wanted,
-            Lt { .. } => day < wanted,
-            Le { .. } => day <= wanted,
-            Gt { .. } => day > wanted,
-            Ge { .. } => day >= wanted,
+            Eq { .. } => stored == wanted,
+            Lt { .. } => stored < wanted,
+            Le { .. } => stored <= wanted,
+            Gt { .. } => stored > wanted,
+            Ge { .. } => stored >= wanted,
             IntegerIn { .. } | And(_) | PruningOnly(_) => true,
         };
     }
@@ -452,6 +469,19 @@ fn date_literal_of(pred: &ScanPredicate) -> Option<i32> {
     }
 }
 
+/// The timestamp constant of one comparison, in microseconds.
+fn timestamp_literal_of(pred: &ScanPredicate) -> Option<i64> {
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, Le, Lt, PruningOnly};
+    match pred {
+        Eq { value, .. }
+        | Lt { value, .. }
+        | Le { value, .. }
+        | Gt { value, .. }
+        | Ge { value, .. } => timestamp_literal(value),
+        And(_) | IntegerIn { .. } | PruningOnly(_) => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum BoundVal {
     /// Exact i64 for Int/Long/Timestamp/Timestamptz — f64 collapses
@@ -494,6 +524,7 @@ fn coerce_value(
             BoundVal::Int(i64::from(i32::try_from(n.as_i64()?).ok()?))
         }
         (IT::Date, value) => BoundVal::Int(i64::from(date_literal(value)?)),
+        (IT::Timestamp | IT::Timestamptz, value) => BoundVal::Int(timestamp_literal(value)?),
         _ => return None,
     })
 }
@@ -672,8 +703,10 @@ pub(crate) fn join_domain_narrowed(
 
 /// The JSON contract for translated C-side quals (slice 15):
 /// `{"op":"eq|lt|le|gt|ge|in","field":name,"value":any}` and
-/// `{"and":[...]}`. A date constant is the value `{"date": days since 1970}`. Anything else is a hard error so the C side keeps the
-/// qual local instead of silently not pruning.
+/// `{"and":[...]}`. A date constant is the value `{"date": days since 1970}`
+/// and a timestamp constant `{"timestamp": microseconds since 1970}`. Anything
+/// else is a hard error so the C side keeps the qual local instead of silently
+/// not pruning.
 pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, String> {
     if let Some(items) = v.get("and") {
         let arr = items
@@ -1893,6 +1926,25 @@ mod scoped_v3_delete_tests {
         predicate: Option<&ScanPredicate>,
         scoped: bool,
     ) -> Result<ScanPlan, StorageError> {
+        plan_manifest_with_field(
+            format_version,
+            manifest,
+            partition_fields,
+            predicate,
+            scoped,
+            "decimal(9,2)",
+        )
+    }
+
+    /// `plan_manifest_with_scope` with the type of field 8, the partition's source.
+    fn plan_manifest_with_field(
+        format_version: FormatVersion,
+        manifest: Vec<u8>,
+        partition_fields: &serde_json::Value,
+        predicate: Option<&ScanPredicate>,
+        scoped: bool,
+        ty: &str,
+    ) -> Result<ScanPlan, StorageError> {
         use std::time::Duration;
         use tiny_http::{Header, Response, Server};
 
@@ -1945,7 +1997,8 @@ mod scoped_v3_delete_tests {
         let mut schema_fields =
             vec![serde_json::json!({"name": "score", "id": 7, "type": "long", "required": false})];
         if format_version == FormatVersion::V2 || !scoped {
-            schema_fields.push(serde_json::json!({"name": "price", "id": 8, "type": "decimal(9,2)", "required": false}));
+            schema_fields
+                .push(serde_json::json!({"name": "price", "id": 8, "type": ty, "required": false}));
         }
         let md: TableMetadata = serde_json::from_value(serde_json::json!({
             "format-version": format_version,
@@ -2417,6 +2470,133 @@ mod scoped_v3_delete_tests {
         }
     }
 
+    /// A manifest that holds a partition moment in microseconds, as Iceberg
+    /// writes it, is pruned by a timestamp constant. One that holds it in
+    /// milliseconds, as older manifests do, keeps every file: no layer here
+    /// changes the unit, so none compares it.
+    #[test]
+    fn timestamp_partitions_prune_in_microseconds_and_in_no_other_unit() {
+        use apache_avro::{types::Value, Schema as AvroSchema, Writer};
+        use serde_json::json;
+
+        let manifest = |physical: &str, logical: &str| {
+            let schema = AvroSchema::parse(&json!({
+                "type":"record", "name":"manifest_entry", "fields":[
+                    {"name":"status","type":"int"},
+                    {"name":"snapshot_id","type":"long"},
+                    {"name":"sequence_number","type":"long"},
+                    {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                        {"name":"file_path","type":"string"},
+                        {"name":"file_format","type":"string"},
+                        {"name":"record_count","type":"long"},
+                        {"name":"file_size_in_bytes","type":"long"},
+                        {"name":"partition","type":{"type":"record","name":"r102","fields":[
+                            {"name":"moment_part","field-id":1000,"type":{"type":physical,"logicalType":logical}}
+                        ]}}
+                    ]}}
+                ]
+            }))
+            .unwrap();
+            let mut writer = Writer::new(&schema, Vec::new());
+            writer
+                .add_user_metadata("format-version".into(), b"2")
+                .unwrap();
+            for (name, moment) in [("early", -1), ("late", 1)] {
+                writer
+                    .append(Value::Record(vec![
+                        ("status".into(), Value::Int(1)),
+                        ("snapshot_id".into(), Value::Long(11)),
+                        ("sequence_number".into(), Value::Long(2)),
+                        (
+                            "data_file".into(),
+                            Value::Record(vec![
+                                (
+                                    "file_path".into(),
+                                    Value::String(format!("{ROOT}/{name}.parquet")),
+                                ),
+                                ("file_format".into(), Value::String("PARQUET".into())),
+                                ("record_count".into(), Value::Long(1)),
+                                ("file_size_in_bytes".into(), Value::Long(1)),
+                                (
+                                    "partition".into(),
+                                    Value::Record(vec![(
+                                        "moment_part".into(),
+                                        match logical {
+                                            "timestamp-micros" => Value::TimestampMicros(moment),
+                                            "timestamp-millis" => Value::TimestampMillis(moment),
+                                            _ => Value::Date(moment as i32),
+                                        },
+                                    )]),
+                                ),
+                            ]),
+                        ),
+                    ]))
+                    .unwrap();
+            }
+            writer.into_inner().unwrap()
+        };
+        let spec =
+            json!([{"source-id":8,"field-id":1000,"name":"moment_part","transform":"identity"}]);
+        let at = |micros: i64| ScanPredicate::Eq {
+            field: "price".into(),
+            value: json!({ "timestamp": micros }),
+        };
+        let paths = |plan: &ScanPlan| {
+            let mut paths: Vec<_> = plan
+                .tasks
+                .iter()
+                .map(|t| {
+                    t.entry
+                        .data_file
+                        .file_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            paths.sort();
+            paths
+        };
+        for (version, scoped) in [(FormatVersion::V2, true), (FormatVersion::V3, false)] {
+            // Three manifests: one counts microseconds, one milliseconds, and
+            // one days, written while the field was a date.
+            for (bytes, unit) in [
+                (manifest("long", "timestamp-micros"), 1),
+                (manifest("long", "timestamp-millis"), 1_000),
+                (manifest("int", "date"), 86_400_000_000),
+            ] {
+                for (wanted, kept) in [
+                    (-1, vec!["early.parquet"]),
+                    (1, vec!["late.parquet"]),
+                    (0, vec![]),
+                ] {
+                    let plan = plan_manifest_with_field(
+                        version,
+                        bytes.clone(),
+                        &spec,
+                        Some(&at(wanted * unit)),
+                        scoped,
+                        "timestamp",
+                    )
+                    .unwrap();
+                    // In another unit nothing is compared, so every file stays.
+                    let kept = if unit == 1 {
+                        kept
+                    } else {
+                        vec!["early.parquet", "late.parquet"]
+                    };
+                    assert_eq!(paths(&plan), kept, "unit {unit} at {}", wanted * unit);
+                    assert_eq!(plan.total_rows, i64::try_from(kept.len()).unwrap());
+                }
+                let all =
+                    plan_manifest_with_field(version, bytes, &spec, None, scoped, "timestamp")
+                        .unwrap();
+                assert_eq!(paths(&all), ["early.parquet", "late.parquet"]);
+            }
+        }
+    }
+
     fn vector() -> ScanTask {
         ScanTask {
             sequence_number: 2,
@@ -2721,6 +2901,36 @@ mod scoped_v3_delete_tests {
         plan.delete_tasks[0].entry.data_file.partition =
             plan.tasks[0].entry.data_file.partition.clone();
 
+        // Moments as Iceberg stores them, in microseconds. One a manifest
+        // holds in milliseconds is left out of the tuple, so it conflicts
+        // with nothing and the row stays deleted, as before any layer
+        // compared moments.
+        let moment = |value| {
+            let tuple = AvroValue::Record(vec![("moment".into(), value)]);
+            normalize_partition(Some(&tuple), &[("moment".into(), "moment")], true).unwrap()
+        };
+        for (delete, applies) in [
+            (AvroValue::TimestampMicros(946_684_800_000_000), true),
+            (AvroValue::TimestampMicros(946_684_800_000_001), false),
+            (AvroValue::TimestampMillis(946_684_800_000), true),
+            // The data file was filed by moment, the delete by day, while the
+            // field was a date: no evidence that the two differ.
+            (AvroValue::Date(10_957), true),
+            (AvroValue::Null, false),
+        ] {
+            plan.tasks[0].entry.data_file.partition =
+                moment(AvroValue::TimestampMicros(946_684_800_000_000));
+            plan.delete_tasks[0].entry.data_file.partition = moment(delete);
+            let loaded =
+                load_row_deletes_from_files(&plan, &table, None, |p| open_for(p, None), false)
+                    .unwrap();
+            let deleted = loaded.for_task(DATA, 2, true).unwrap().positions;
+            assert_eq!(deleted.contains(&1), applies);
+        }
+        plan.tasks[0].entry.data_file.partition = Some(serde_json::json!({"region":"west"}));
+        plan.delete_tasks[0].entry.data_file.partition =
+            plan.tasks[0].entry.data_file.partition.clone();
+
         // A single-file manifest declaration constrains every position
         // in the file, including rows the current filter would prune.
         for mode in [None, Some(ScopedFieldMode::Stable)] {
@@ -2914,6 +3124,21 @@ mod scoped_v3_delete_tests {
         // Missing evidence cannot prove the tuples contradictory.
         conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
         assert_eq!(read(&conflict).unwrap().deletion_vectors.len(), 1);
+        // A vector filed by moment for a file filed by day is accepted, and one
+        // filed under another moment is refused.
+        for (filed, accepted) in [
+            (serde_json::json!(10_957), true),
+            (serde_json::json!({"timestamp": 5}), true),
+            (serde_json::json!({"timestamp": 6}), false),
+        ] {
+            conflict.tasks[0].entry.data_file.partition = Some(serde_json::json!({"at": filed}));
+            conflict.delete_tasks[0].entry.data_file.partition =
+                Some(serde_json::json!({"at": {"timestamp": 5}}));
+            assert_eq!(read(&conflict).is_ok(), accepted, "{filed}");
+        }
+        conflict.tasks[0].entry.data_file.partition =
+            plan.tasks[0].entry.data_file.partition.clone();
+        conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
         conflict.delete_tasks[0].partition_spec_id += 1;
         assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
         let mut legacy = plan.clone();
@@ -5291,6 +5516,112 @@ mod prune_i64_tests {
             serde_json::json!({"date": 1, "zone": "x"}),
         ] {
             assert_eq!(date_literal(&value), None);
+        }
+    }
+
+    /// A timestamp constant decides for a timestamp field of either kind, by
+    /// partition and by bounds, in microseconds. It says nothing about a date,
+    /// a number or a nanosecond timestamp. A plain number counts the same
+    /// microseconds in bounds.
+    #[test]
+    fn timestamp_constants_decide_only_for_timestamp_fields() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "at", "required": false, "type": "timestamp"},
+                {"id": 2, "name": "moment", "required": false, "type": "timestamptz"},
+                {"id": 3, "name": "day", "required": false, "type": "date"},
+                {"id": 4, "name": "number", "required": false, "type": "long"},
+                {"id": 5, "name": "fine", "required": false, "type": "timestamp_ns"}]
+        }))
+        .unwrap();
+        let spec: PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id": 0, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "p_at", "transform": "identity"},
+                {"source-id": 2, "field-id": 1001, "name": "p_moment", "transform": "identity"},
+                {"source-id": 3, "field-id": 1002, "name": "p_day", "transform": "identity"},
+                {"source-id": 4, "field-id": 1003, "name": "p_number", "transform": "identity"},
+                {"source-id": 5, "field-id": 1004, "name": "p_fine", "transform": "identity"}]
+        }))
+        .unwrap();
+        let leaf = |op: &str, field: &str, value: &serde_json::Value| {
+            predicate_from_json(&serde_json::json!({"op": op, "field": field, "value": value}))
+                .unwrap()
+        };
+        let holds = |op: &str, a: i64, b: i64| match op {
+            "eq" => a == b,
+            "lt" => a < b,
+            "le" => a <= b,
+            "gt" => a > b,
+            _ => a >= b,
+        };
+        let moments = [
+            i64::MIN,
+            -946_684_800_000_001,
+            -1,
+            0,
+            1,
+            1_709_164_496_789_012,
+            i64::MAX,
+        ];
+        for op in ["eq", "lt", "le", "gt", "ge"] {
+            for stored in moments {
+                let tuple = serde_json::json!({
+                    "p_at": {"timestamp": stored}, "p_moment": {"timestamp": stored}, "p_day": 1,
+                    "p_number": stored, "p_fine": stored,
+                });
+                let mut file = data_file(0, 0);
+                for id in [1, 2, 4] {
+                    let bound = stored.to_le_bytes().to_vec();
+                    file.lower_bounds.insert(id, bound.clone());
+                    file.upper_bounds.insert(id, bound);
+                }
+                for wanted in moments {
+                    let want = holds(op, stored, wanted);
+                    let stamp = serde_json::json!({ "timestamp": wanted });
+                    for field in ["at", "moment"] {
+                        let by_moment = leaf(op, field, &stamp);
+                        assert_eq!(partition_matches(&spec, &schema, &tuple, &by_moment), want);
+                        assert_eq!(
+                            bounds_keep(&file, &schema, &by_moment),
+                            want,
+                            "{op} {field} {stored}"
+                        );
+                        let plain = leaf(op, field, &wanted.into());
+                        assert_eq!(bounds_keep(&file, &schema, &plain), want);
+                    }
+                    for field in ["day", "number", "fine"] {
+                        let foreign = leaf(op, field, &stamp);
+                        assert!(
+                            partition_matches(&spec, &schema, &tuple, &foreign),
+                            "{field}"
+                        );
+                        assert!(bounds_keep(&file, &schema, &foreign), "{field}");
+                    }
+                }
+                for field in ["at", "moment"] {
+                    // A date says nothing about a moment.
+                    let day = leaf(op, field, &serde_json::json!({ "date": 1 }));
+                    assert!(partition_matches(&spec, &schema, &tuple, &day));
+                    assert!(bounds_keep(&file, &schema, &day));
+                }
+            }
+            // Bounds written while the field was a date have four bytes and
+            // decide nothing.
+            let mut file = data_file(0, 0);
+            file.lower_bounds.insert(1, 0_i32.to_le_bytes().to_vec());
+            file.upper_bounds.insert(1, 0_i32.to_le_bytes().to_vec());
+            let stamp = leaf(op, "at", &serde_json::json!({ "timestamp": 5 }));
+            assert!(bounds_keep(&file, &schema, &stamp));
+            // A partition value that is missing or is not a moment keeps the file.
+            for tuple in [
+                serde_json::json!({}),
+                serde_json::json!({ "p_at": null }),
+                serde_json::json!({ "p_at": "x" }),
+                // A day, filed while the field was a date.
+                serde_json::json!({ "p_at": 10_957 }),
+            ] {
+                assert!(partition_matches(&spec, &schema, &tuple, &stamp));
+            }
         }
     }
 

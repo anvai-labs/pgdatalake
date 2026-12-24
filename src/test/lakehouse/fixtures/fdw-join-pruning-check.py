@@ -126,8 +126,12 @@ def delayed_origins(objects, delays):
 
 
 def write_iceberg_table(directory: Path, location: str, table_uuid,
-                        arrow_fields, ice_fields, files_spec):
-    """Write an Iceberg v2 table from (file name, arrays, bounds-or-None) triples."""
+                        arrow_fields, ice_fields, files_spec, row_group_size=None):
+    """Write an Iceberg v2 table from (file name, arrays, bounds-or-None) triples.
+
+    `row_group_size` caps the rows a row group of a file holds, so that a file
+    of few rows still has statistics of its own for each part of it.
+    """
     schema = pa.schema(arrow_fields)
     ice_schema = {"type": "struct", "schema-id": 0, "fields": ice_fields}
     entries = []
@@ -135,7 +139,7 @@ def write_iceberg_table(directory: Path, location: str, table_uuid,
     for fname, arrays, bounds in files_spec:
         table = pa.Table.from_arrays(arrays, schema=schema)
         path = directory / fname
-        pq.write_table(table, path)
+        pq.write_table(table, path, row_group_size=row_group_size)
         rows = table.num_rows
         total_rows += rows
         data_file = {

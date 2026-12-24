@@ -22,6 +22,8 @@ use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
+
+use parquet::basic::TimeUnit;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as StdRead};
 use std::ops::Range;
@@ -2166,6 +2168,8 @@ enum RgTruth {
 #[derive(Debug, Clone)]
 enum RgVal {
     I(i64),
+    /// A value changed of unit, in a width no stored value can overflow.
+    W(i128),
     S(Vec<u8>),
     B(bool),
 }
@@ -2176,6 +2180,7 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
     let ord = |a: &RgVal, b: &RgVal| -> Option<std::cmp::Ordering> {
         match (a, b) {
             (RgVal::I(x), RgVal::I(y)) => Some(x.cmp(y)),
+            (RgVal::W(x), RgVal::W(y)) => Some(x.cmp(y)),
             (RgVal::S(x), RgVal::S(y)) => Some(x.cmp(y)),
             (RgVal::B(x), RgVal::B(y)) => Some(x.cmp(y)),
             _ => None,
@@ -2287,6 +2292,33 @@ fn rg_column_is_date(
         })
 }
 
+/// The unit in which the file counts a column it stores as a timestamp, and
+/// `None` for any other column.
+fn rg_timestamp_unit(
+    field: &str,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> Option<TimeUnit> {
+    use parquet::basic::{ConvertedType, LogicalType};
+    let column = names
+        .iter()
+        .position(|name| *name == field)
+        .and_then(|index| rg.columns().get(index))
+        .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)?;
+    match column.logical_type_ref() {
+        Some(LogicalType::Timestamp(parquet::basic::TimeType { unit, .. })) => Some(match unit {
+            TimeUnit::MILLIS => TimeUnit::MILLIS,
+            TimeUnit::MICROS => TimeUnit::MICROS,
+            TimeUnit::NANOS => TimeUnit::NANOS,
+        }),
+        _ => match column.converted_type() {
+            ConvertedType::TIMESTAMP_MILLIS => Some(TimeUnit::MILLIS),
+            ConvertedType::TIMESTAMP_MICROS => Some(TimeUnit::MICROS),
+            _ => None,
+        },
+    }
+}
+
 /// Leaf conjunct vs one row group's statistics (three-valued).
 fn rg_leaf_truth(
     field: &str,
@@ -2295,6 +2327,31 @@ fn rg_leaf_truth(
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
 ) -> RgTruth {
+    let unit = rg_timestamp_unit(field, rg, names);
+    // A plain number counts microseconds for such a column, as it does for the
+    // bounds of a file.
+    let micros = anvai_io_contracts::predicate::timestamp_literal(value)
+        .or_else(|| value.as_i64().filter(|_| unit.is_some()));
+    if let Some(micros) = micros {
+        // The host gives a stored value to PostgreSQL in microseconds, and cuts
+        // a nanosecond value toward zero. That keeps the smaller values first,
+        // so the least and the most it can give lie at the two bounds.
+        let (Some(unit), Some((RgVal::I(lo), RgVal::I(hi)))) = (unit, rg_bounds(field, rg, names))
+        else {
+            return RgTruth::Unknown;
+        };
+        let host = |stored: i64| match unit {
+            TimeUnit::MILLIS => i128::from(stored) * 1_000,
+            TimeUnit::MICROS => i128::from(stored),
+            TimeUnit::NANOS => i128::from(stored / 1_000),
+        };
+        return truth_of(rg_interval_satisfies(
+            op,
+            &RgVal::W(i128::from(micros)),
+            &RgVal::W(host(lo)),
+            &RgVal::W(host(hi)),
+        ));
+    }
     let date = date_literal(value);
     let value = date.map_or_else(|| rg_json_val(value), |day| Some(RgVal::I(day.into())));
     let (Some(v), Some((min, max))) = (value, rg_bounds(field, rg, names)) else {
@@ -2304,7 +2361,11 @@ fn rg_leaf_truth(
     if date.is_some() && !rg_column_is_date(field, rg, names) {
         return RgTruth::Unknown;
     }
-    match rg_interval_satisfies(op, &v, &min, &max) {
+    truth_of(rg_interval_satisfies(op, &v, &min, &max))
+}
+
+fn truth_of(holds: Option<bool>) -> RgTruth {
+    match holds {
         Some(true) => RgTruth::Match,
         Some(false) => RgTruth::NoMatch,
         None => RgTruth::Unknown,
@@ -8235,6 +8296,31 @@ mod tests {
                 "day",
                 Arc::new(arrow::array::Date32Array::from(vec![250, 1000])),
             ),
+            (
+                "milli",
+                Arc::new(arrow::array::TimestampMillisecondArray::from(vec![
+                    250, 1000,
+                ])) as ArrayRef,
+            ),
+            (
+                "micro",
+                Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                    250, 1000,
+                ])) as ArrayRef,
+            ),
+            (
+                "nano",
+                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![
+                    250, 1000,
+                ])) as ArrayRef,
+            ),
+            // What the host makes of these lies below zero.
+            (
+                "cold",
+                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![
+                    -1999, -999,
+                ])) as ArrayRef,
+            ),
         ])
         .unwrap();
         let mut file = Vec::new();
@@ -8256,6 +8342,8 @@ mod tests {
                 for value in [serde_json::json!(5), serde_json::json!(5000)] {
                     assert_eq!(truth(field, op, value), RgTruth::Unknown, "{field} {op}");
                 }
+                let moment = serde_json::json!({ "timestamp": 5 });
+                assert_eq!(truth(field, op, moment), RgTruth::Unknown, "{field} {op}");
             }
         }
         // A date constant speaks to a date column only.
@@ -8266,6 +8354,39 @@ mod tests {
         for field in ["number", "plain", "clock", "text"] {
             assert_eq!(truth(field, "eq", day(5)), RgTruth::Unknown, "{field}");
         }
+        // A timestamp constant speaks, in microseconds, to a column the file
+        // stores as a timestamp, in whichever unit it counts.
+        let stamp = |micros: i64| serde_json::json!({ "timestamp": micros });
+        let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
+        assert_eq!(truth("milli", "lt", stamp(250_000)), no);
+        assert_eq!(truth("milli", "eq", stamp(1_000_000)), yes);
+        assert_eq!(truth("milli", "gt", stamp(1_000_000)), no);
+        assert_eq!(truth("micro", "eq", stamp(250)), yes);
+        assert_eq!(truth("micro", "lt", stamp(1000)), yes);
+        assert_eq!(truth("micro", "ge", stamp(1001)), no);
+        // The host cuts nanoseconds toward zero, so `nano` holds 0 and 1.
+        assert_eq!(truth("nano", "eq", stamp(0)), yes);
+        assert_eq!(truth("nano", "eq", stamp(1)), yes);
+        assert_eq!(truth("nano", "lt", stamp(0)), no);
+        assert_eq!(truth("nano", "gt", stamp(1)), no);
+        // and `cold` holds -1 and 0.
+        assert_eq!(truth("cold", "eq", stamp(-1)), yes);
+        assert_eq!(truth("cold", "eq", stamp(0)), yes);
+        assert_eq!(truth("cold", "lt", stamp(-1)), no);
+        assert_eq!(truth("cold", "le", stamp(-1)), yes);
+        assert_eq!(truth("cold", "gt", stamp(0)), no);
+        assert_eq!(truth("cold", "ge", stamp(0)), yes);
+        assert_eq!(truth("cold", "ge", stamp(1)), no);
+        for field in ["number", "plain", "clock", "day", "text"] {
+            assert_eq!(truth(field, "eq", stamp(5)), RgTruth::Unknown, "{field}");
+        }
+        for field in ["milli", "micro", "nano", "cold"] {
+            assert_eq!(truth(field, "eq", day(5)), RgTruth::Unknown, "{field}");
+        }
+        // A plain number counts microseconds for such a column, as it does for
+        // the bounds of a file.
+        assert_eq!(truth("milli", "eq", serde_json::json!(250_000)), yes);
+        assert_eq!(truth("milli", "eq", serde_json::json!(250)), no);
         // The types they do speak for still exclude the group.
         assert_eq!(
             truth("text", "lt", serde_json::json!("b")),
@@ -8276,6 +8397,60 @@ mod tests {
             truth("number", "lt", serde_json::json!(5)),
             RgTruth::NoMatch
         );
+    }
+
+    #[test]
+    fn row_groups_of_older_files_state_their_timestamp_unit() {
+        use parquet::basic::{ConvertedType, Type as Physical};
+        use parquet::data_type::Int64Type;
+        use parquet::file::reader::FileReader;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::types::Type;
+
+        // Older writers state the unit in the converted type alone.
+        let names = ["milli", "micro"];
+        let units = [
+            ConvertedType::TIMESTAMP_MILLIS,
+            ConvertedType::TIMESTAMP_MICROS,
+        ];
+        let fields = names.iter().zip(units).map(|(name, unit)| {
+            let column = Type::primitive_type_builder(name, Physical::INT64);
+            Arc::new(column.with_converted_type(unit).build().unwrap())
+        });
+        let schema = Type::group_type_builder("schema")
+            .with_fields(fields.collect())
+            .build()
+            .unwrap();
+        let mut file = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut file, Arc::new(schema), Arc::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut column) = group.next_column().unwrap() {
+            let values = column.typed::<Int64Type>();
+            values
+                .write_batch(&[250, 1000], Some(&[1, 1]), None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let reader =
+            parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(file)).unwrap();
+        let group = reader.metadata().row_group(0);
+        for column in group.columns() {
+            assert!(column.column_descr().logical_type_ref().is_none());
+        }
+        let truth = |field: &str, op, micros: i64| {
+            let moment = serde_json::json!({ "timestamp": micros });
+            rg_leaf_truth(field, op, &moment, group, &names)
+        };
+        let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
+        assert_eq!(truth("milli", "ge", 1_000_000), yes);
+        assert_eq!(truth("milli", "gt", 1_000_000), no);
+        assert_eq!(truth("milli", "lt", 250_000), no);
+        assert_eq!(truth("micro", "ge", 1000), yes);
+        assert_eq!(truth("micro", "gt", 1000), no);
+        assert_eq!(truth("micro", "lt", 250), no);
     }
 
     #[test]

@@ -41,6 +41,7 @@
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/timestamp.h"
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
 #include "utils/memutils.h"
@@ -1097,8 +1098,9 @@ translate_integer_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bou
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
  * not pruning). Integer constants retain their numeric values. A date
- * column pushes against a finite date constant, as days since 1970.
- * Timestamp and floating-point comparisons stay local. Text types push
+ * column pushes against a finite date constant, as days since 1970, and a
+ * timestamp column of either kind against a finite constant of its own
+ * kind, as microseconds. Floating-point comparisons stay local. Text types push
  * only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility
@@ -1236,14 +1238,45 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 				}
 			case TIMESTAMPOID:
 			case TIMESTAMPTZOID:
+
+				/*
+				 * A timestamp column against a finite constant of its own
+				 * kind, in microseconds since 1970 and marked as a timestamp,
+				 * so that the reader cannot take it for a plain number or for
+				 * a date. PostgreSQL keeps both kinds as microseconds since
+				 * 2000 and compares them as integers, whatever the session's
+				 * time zone and DateStyle. A comparison of one kind with the
+				 * other goes through the session's time zone and stays local.
+				 * So does a constant too near the end of the range to count
+				 * from 1970. A column declared with fewer than six digits
+				 * behind the point keeps its comparisons here as well:
+				 * PostgreSQL rounds each of its values to that many digits
+				 * before it compares, so the stored microseconds decide
+				 * nothing.
+				 */
+				{
+					Timestamp	ts = DatumGetTimestamp(con->constvalue);
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, var->varattno - 1);
+					int64		micros;
+
+					if (var->vartype != typid ||
+						TIMESTAMP_NOT_FINITE(ts) ||
+						(attr->atttypmod >= 0 && attr->atttypmod < 6) ||
+						pg_add_s64_overflow(ts,
+											((int64) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE)) * USECS_PER_DAY,
+											&micros))
+						return NULL;
+					value_buf = psprintf("{\"timestamp\":" INT64_FORMAT "}",
+										 micros);
+					break;
+				}
 			case FLOAT4OID:
 			case FLOAT8OID:
 
 				/*
-				 * A bare JSON number cannot prove temporal units, time zone
-				 * or typmod rounding. Float pruning also needs the SQL
-				 * precision and PostgreSQL's ordering of NaNs. Keep these
-				 * comparisons local until the contract carries them.
+				 * Float pruning needs the SQL precision and PostgreSQL's
+				 * ordering of NaNs. Keep these comparisons local until the
+				 * contract carries them.
 				 */
 				return NULL;
 			case TEXTOID:
