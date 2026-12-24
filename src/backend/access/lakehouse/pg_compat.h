@@ -42,6 +42,20 @@
 #define LAKEHOUSE_PG_HAS_PATH_STRATEGY (PG_VERSION_NUM >= 190000)
 
 /*
+ * A place in a finished plan for an extension's own mark
+ * (PlannedStmt.extension_state): table answers kept across statements need
+ * it.
+ */
+#define LAKEHOUSE_PG_HAS_PLAN_MARK (PG_VERSION_NUM >= 190000)
+
+/* For the description of a setting: words that hold only where it is so. */
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+#define LAKEHOUSE_IF_ANSWERS_KEPT(words) words
+#else
+#define LAKEHOUSE_IF_ANSWERS_KEPT(words) ""
+#endif
+
+/*
  * The grouping range table entry (RTE_GROUP): the CTE pivot, the CTE
  * predicate pushdown and grouped membership read or build queries in that
  * shape.  The distinct refresh stores what it counts with

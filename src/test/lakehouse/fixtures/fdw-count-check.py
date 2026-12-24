@@ -1048,8 +1048,11 @@ def main():
             for interrupt in ("statement-timeout", "terminate", "transaction-timeout"):
                 check_inflight_object_cancel(db, parent, "HEAD", "on", interrupt=interrupt)
             # Keep the PG session and generic plan alive across a real external commit.
+            # Another engine's commit is seen at once only with no table
+            # answers kept (spec 23 §4); within lakehouse.table_max_age it is not.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""
+                SET lakehouse.table_max_age = 0;
                 SET plan_cache_mode = force_generic_plan;
                 PREPARE live AS SELECT array_agg(id ORDER BY id) FROM live_rows;
                 PREPARE live_count AS SELECT count(*) FROM live_rows;

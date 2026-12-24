@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Table answers across statements (spec 23 §4): what lakehouse.table_max_age
+keeps, and the three rules that bound it.
+
+One fixture database and one table, written by Trino and through the foreign
+table by PostgreSQL. A long-lived backend plans and reads with the setting
+on; a second backend writes. Requests are read from the backend's own request
+ledger (lakehouse.request_stats()).
+
+- Within the age a statement makes no catalog request for a table it read.
+- Another engine's commit is not seen within the age, and is at once with the
+  age at zero (the trade-off the default makes, stated in spec 23).
+- A commit this instance sends (an INSERT through the foreign table, from
+  another backend or from the backend itself) ends every kept answer at once:
+  the long-lived backend reads it in its next statement.
+- Changing the setting drops what was kept.
+
+The CI clusters run at the default age. A fixture that pins per-statement
+request shapes, or reads another engine's commit in one backend, sets
+lakehouse.table_max_age = 0 for itself; most fixtures run each statement in a
+backend of its own and never see a kept answer. This fixture sets the age
+itself.
+"""
+
+import importlib
+import json
+import os
+import sys
+from uuid import uuid4
+
+sys.path.insert(0, os.path.dirname(__file__))
+from publication_fixture import sql  # noqa: E402
+
+trino = importlib.import_module("bound-publication-restart").trino
+provider = importlib.import_module("scoped-read-check")
+
+CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
+S3 = os.getenv("LH_S3", "http://localhost:9000")
+S3_AK = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
+S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
+STATS = ("SELECT (s->>'catalog_config_gets')::int, (s->>'catalog_load_table_gets')::int, "
+         "(s->>'table_answers_used')::int FROM lakehouse.request_stats() s")
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("the table answers fixture requires Python assertions")
+    ns = "tans_" + uuid4().hex[:12]
+    name = "tans_" + uuid4().hex[:8]
+    events = f"iceberg.{ns}.events"
+    trino(f"CREATE SCHEMA iceberg.{ns}")
+    try:
+        trino(f"CREATE TABLE {events} (k bigint) WITH (format_version = 2)")
+        trino(f"INSERT INTO {events} SELECT x FROM UNNEST(sequence(1, 100)) u(x)")
+        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE); "
+                        f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+        try:
+            sql(name, f"""
+                CREATE EXTENSION lakehouse;
+                CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
+                CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
+                    (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
+                    (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
+                CREATE FOREIGN TABLE events (k bigint) SERVER s OPTIONS (table '{ns}.events', writable 'true');
+            """)
+            receipt = {"case": "table-answers"}
+            with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
+                run("SET lakehouse.table_max_age = '5min'")
+
+                def statement(query):
+                    """One statement's rows and its (config, load-table) requests."""
+                    run("SELECT lakehouse.request_stats_reset()")
+                    rows = run(query)
+                    config, loads, used = (int(v) for v in run(STATS)[0].split("|"))
+                    # a kept answer used is a load-table request not sent
+                    assert (used > 0) == (loads == 0), (query, config, loads, used)
+                    return rows, (config, loads)
+
+                count = "SELECT count(k) FROM events"
+                first = statement(count)
+                assert first[0] == ["100"] and first[1][1] == 1, first
+                kept = statement(count)
+                assert kept == (["100"], (0, 0)), ("a kept answer: no catalog request", kept)
+
+                # Another engine's commit: unseen within the age, seen at
+                # once with the age at zero.
+                trino(f"INSERT INTO {events} SELECT x + 100 FROM UNNEST(sequence(1, 10)) u(x)")
+                stale = statement(count)
+                assert stale == (["100"], (0, 0)), ("another engine's commit within the age", stale)
+                run("SET lakehouse.table_max_age = 0")
+                fresh = statement(count)
+                assert fresh[0] == ["110"] and fresh[1][1] == 1, ("age zero asks again", fresh)
+                again = statement(count)
+                assert again[0] == ["110"] and again[1][1] == 1, ("age zero keeps nothing", again)
+
+                # Changing the age drops what was kept; a kept answer then
+                # serves again.
+                run("SET lakehouse.table_max_age = '5min'")
+                assert statement(count)[1][1] == 1
+                assert statement(count) == (["110"], (0, 0))
+
+                # A commit this instance sends, from another backend: the
+                # instance's epoch moves and the long-lived backend reads the
+                # table again in its next statement, and sees the write.
+                assert statement(count) == (["110"], (0, 0))
+                sql(name, "INSERT INTO events SELECT x FROM generate_series(201, 205) x")
+                after = statement(count)
+                assert after[0] == ["115"] and after[1][1] == 1, (
+                    "another backend's commit ends the kept answers", after)
+                assert statement(count) == (["115"], (0, 0))
+
+                # The backend's own commit.
+                run("INSERT INTO events SELECT x FROM generate_series(206, 210) x")
+                own = statement(count)
+                assert own[0] == ["120"] and own[1][1] == 1, (
+                    "the backend's own commit ends its kept answers", own)
+                receipt["ledgers"] = {"first": first[1], "kept": kept[1], "stale": stale[1],
+                                      "fresh": fresh[1], "after_other_backend": after[1],
+                                      "after_own_commit": own[1]}
+            print(json.dumps(receipt), flush=True)
+        finally:
+            sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+    finally:
+        trino(f"DROP TABLE IF EXISTS {events}")
+        trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
+
+
+if __name__ == "__main__":
+    main()

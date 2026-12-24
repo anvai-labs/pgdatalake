@@ -51,6 +51,7 @@
 #include "utils/json.h"
 
 #include "lakehouse_fdw.h"
+#include "pg_compat.h"
 #include "scan_report.h"
 #include "batch_fill.h"
 #include "cte_pred_pushdown.h"
@@ -295,6 +296,15 @@ static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 static bool lakehouse_cache_catalog_config;
 static int	lakehouse_catalog_config_ttl;
 int			lakehouse_catalog_concurrency = PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT;
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+static int	lakehouse_table_max_age = PG_DATALAKE_TABLE_MAX_AGE_DEFAULT;
+
+static void
+assign_table_max_age(int seconds, void *extra)
+{
+	pg_datalake_table_answers_max_age_set(seconds);
+}
+#endif
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
 bool		lakehouse_parallel_small_ranges = PG_DATALAKE_PARALLEL_RANGES_DEFAULT;
 int			lakehouse_range_prefetch_concurrency = PG_DATALAKE_RANGE_PREFETCH_DEFAULT;
@@ -586,8 +596,8 @@ lakehouse_fdw_plan_guc_init(void)
 	DefineCustomBoolVariable("lakehouse.cache_catalog_config",
 							 "Whether a backend keeps each catalog's configuration response from one statement to the next.",
 							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
-							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: the first scan of a "
-							 "statement still loads its table afresh. A configuration that carries storage keys is never kept; a load-table request "
+							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: it does not decide "
+							 "whether a statement loads its table" LAKEHOUSE_IF_ANSWERS_KEPT(" (lakehouse.table_max_age does)") ". A configuration that carries storage keys is never kept; a load-table request "
 							 "that fails drops what was kept; when it failed under a kept or lent configuration with 404, the walk asks again at once "
 							 "and loads once more. A change of the catalog's storage settings "
 							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
@@ -601,6 +611,16 @@ lakehouse_fdw_plan_guc_init(void)
 							&lakehouse_catalog_config_ttl,
 							pg_datalake_core_catalog_config_max_ms(), 0, pg_datalake_core_catalog_config_max_ms(),
 							PGC_USERSET, GUC_UNIT_MS, NULL, assign_catalog_config_ttl, NULL);
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+	DefineCustomIntVariable("lakehouse.table_max_age",
+							"Maximum time a backend uses a table's catalog answer across statements.",
+							"Within it a statement makes no load-table request for a table it read recently. Any commit or table creation "
+							"this instance sends to a catalog ends every kept answer at once; a commit by another engine can go unseen "
+							"by a read for this long. Only a SELECT the client sent, with built-in functions and types alone and nothing volatile, that reads no system catalog and no table through another extension's code, uses a kept answer. Zero asks the catalog on every statement. Changes drop the backend's answers.",
+							&lakehouse_table_max_age,
+							PG_DATALAKE_TABLE_MAX_AGE_DEFAULT, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
+							PGC_USERSET, GUC_UNIT_S, NULL, assign_table_max_age, NULL);
+#endif
 	DefineCustomIntVariable("lakehouse.catalog_concurrency",
 							"Maximum table lookups one statement has in flight at once.",
 							"When a query level over several lakehouse tables is planned, their catalog lookups are sent together, this many at a time; "

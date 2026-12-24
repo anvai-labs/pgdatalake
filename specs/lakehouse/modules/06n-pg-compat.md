@@ -61,13 +61,14 @@ Version tests in shared sources, without a shim:
 
 ## Features PostgreSQL 18 omits
 
-Both need planner interfaces that PostgreSQL 19 added
-(`LAKEHOUSE_PG_HAS_PATH_STRATEGY`).
+Each needs a planner interface that PostgreSQL 19 added: the first two
+`LAKEHOUSE_PG_HAS_PATH_STRATEGY`, the third `LAKEHOUSE_PG_HAS_PLAN_MARK`.
 
 | Feature | What it needs | On PostgreSQL 18 |
 |---|---|---|
 | Nested-loop guard (`lakehouse.nestloop_guard`) | Path generation strategies and `join_path_setup_hook`. | Not built. The setting is not defined. |
 | Join-count estimates (`lakehouse.join_count_estimates`, `join_count_capture`, `join_count_session`) | Planner extension state, `joinrel_setup_hook` and `planner_shutdown_hook`. | The planner half is not built. The capture half is compiled and can never run, because none of the three settings is defined. |
+| Table answers kept across statements (`lakehouse.table_max_age`, [spec 23](../23-reader-reuse.md#table-answers-across-statements--2026-12-22)) | A place in a finished plan for the planner's verdict (`PlannedStmt.extension_state`), which the executor reads, perhaps much later. | Not built, and the setting is not defined. The core gets no write epoch, so it keeps no answer, and each statement asks the catalog for each of its tables. |
 
 The package does not reserve the `lakehouse.` prefix. On 18, PostgreSQL
 therefore accepts an omitted name as a placeholder that nothing reads,
@@ -96,7 +97,7 @@ The first run on 17 crashed in the text predicate pushdown: the code read
 `deterministic` through the null locale pointer. It compiled without a
 warning; the collation shim above is the fix.
 
-PostgreSQL 17 omits the two features that 18 omits, and four more
+PostgreSQL 17 omits the three features that 18 omits, and four more
 (`LAKEHOUSE_PG_HAS_GROUP_RTE`). The first three read or build queries
 with the grouping range table entry that PostgreSQL 18 added.
 
@@ -157,6 +158,11 @@ Two of these fixtures do less on 18. The nested-loop guard fixture checks
 that the setting is not defined and stops; none of its plan and result
 comparisons runs. The join-count part of the distinct fixture creates its
 tables, checks that the three settings are not defined and stops.
+
+Table answers were switched off on 17 and 18 later the same day. One
+workstation run on 17.12 and one on 18.7 passed the 19 fixtures again, and the
+other-engine fixture, which there checks only that no answer is kept and that
+the setting is not defined. Both jobs run it too.
 
 Not run on PostgreSQL 18: the other steps of CI's stock job (the
 embedded-reader fixtures, the embedded wheel check, the Glue emulator

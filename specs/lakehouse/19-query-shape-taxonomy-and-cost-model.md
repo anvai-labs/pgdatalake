@@ -1856,7 +1856,7 @@ relsize slice grounds the cost model in Iceberg metadata:
   one load-table request per table, except for a foreign count the count
   path serves (module 06d, 2026-12-18), and at most one configuration request
   per plan, none while the backend keeps the catalog's configuration
-  (2026-12-17; before, two requests per table). For an
+  (2026-12-17; before, two requests per table), and none for a table whose answer the backend kept, within `lakehouse.table_max_age` and with no commit of this instance since, for a plain `SELECT` (2026-12-22, spec 23 §4). For an
   isolated profile, a superuser can opt into `metadata` for an unbound
   base foreign relation checked as the same role. This resolves the
   requested snapshot and sums checked manifest row counts per plan. A
@@ -2004,6 +2004,11 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-22 · §6.5 said that under `dynamic` a plan makes one load-table
+request per table. A backend now keeps a table's answer within
+`lakehouse.table_max_age` (default 300 s), ended by any commit of this
+instance: within that age a plan makes none for that table (spec 23 §4).
 
 2026-12-22 · §6.5 collected counts only through explicit refresh.
 A full serial scan can supply the same live keys without repeating

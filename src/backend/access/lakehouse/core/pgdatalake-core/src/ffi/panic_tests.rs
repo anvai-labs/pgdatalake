@@ -119,7 +119,7 @@ fn exports_with_an_error_buffer_name_the_panic() {
 #[test]
 fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("read scope enter", &(), || {
-        pg_datalake_core_read_scope_enter(41);
+        pg_datalake_core_read_scope_enter(41, false);
     });
     refuses("read scope running", &(), || {
         pg_datalake_core_read_scope_set_running(41, false);
@@ -130,8 +130,14 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("read scope clear", &(), || {
         pg_datalake_core_read_scope_clear();
     });
+    refuses("table answers ask", &(), || {
+        pg_datalake_core_table_answers_ask(false);
+    });
+    refuses("table answers drop", &(), || {
+        pg_datalake_core_table_answers_drop();
+    });
     refuses("plan scope enter", &(), || {
-        pg_datalake_core_plan_scope_enter();
+        pg_datalake_core_plan_scope_enter(false);
     });
     refuses("plan scope leave", &(), || {
         pg_datalake_core_plan_scope_leave();

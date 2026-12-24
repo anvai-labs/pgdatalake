@@ -141,6 +141,7 @@ typedef struct LakehouseExecState
 	int64		count_value;
 	char	   *count_selector; /* descriptor from the plan (no count) */
 	Oid			count_ftid;
+	Oid			count_user;		/* whose mapping it reads by, from Begin */
 } LakehouseExecState;
 
 /* False when the scan has nothing to report: a count, or no open session. */
@@ -188,6 +189,11 @@ extern bool lakehouse_parallel_small_ranges;
 extern int	lakehouse_range_prefetch_concurrency;
 extern int	lakehouse_catalog_concurrency;
 extern void lakehouse_stats_batch_level(PlannerInfo *root, bool built);
+extern void lakehouse_catalog_epoch_init(void);
+extern bool lakehouse_query_reads_alone(Query *query, const char *source);
+extern void lakehouse_mark_plan(PlannedStmt *plan);
+extern bool lakehouse_statement_asks(CmdType command, bool sets_tag,
+									 bool reads_alone);
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,

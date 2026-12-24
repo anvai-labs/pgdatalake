@@ -500,13 +500,16 @@ python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out rec
   it is paid. They are reset again before the samples; catalog and object
   requests are reported separately.
 - Each query proves its arm. Under `dynamic` planning must load at least one
-  foreign table (tables whose columns enter no restriction, join, or group-by
+  foreign table, or use an answer its backend kept from an earlier query
+  (`table_answers_used`; add `|lakehouse.table_max_age=0` to an arm to have
+  every query ask, as before 2026-12-24) (tables whose columns enter no restriction, join, or group-by
   — such as unrestricted `UNION ALL` legs — do not invoke
   `get_relation_stats_hook`) and must not ask for the configuration twice: a
   planning cycle shares one configuration response, and a backend that keeps
   the catalog's configuration asks for none (spec 23 §4; only an arm whose
   session sets `lakehouse.reuse_scope = off` may ask once per load); under
-  `recorded` planning must make no catalog request of any kind. A query that disproves its arm is `ARM_INVALID`,
+  `recorded` planning must make no catalog request of any kind and use no
+  kept answer. A query that disproves its arm is `ARM_INVALID`,
   and the exit status is nonzero: a backend that has not loaded the library
   plans on `recorded` under either setting (module 06d, Limitation).
 - One timed execution, then one unrecorded warm-up and samples to

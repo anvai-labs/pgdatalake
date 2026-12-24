@@ -422,6 +422,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new(
         snapshot_selector_json,
         std::ptr::null(),
         std::ptr::null(),
+        std::ptr::null(),
         None,
         std::ptr::null_mut(),
         err_buf,
@@ -664,6 +665,11 @@ fn scan_predicate_from_json(json: &str) -> Result<Option<crate::scan::ScanPredic
 /// tasks from the observed snapshot. A binding enrolls an S3 read. The probe
 /// can interrupt the scoped REST LOAD.
 ///
+/// `projection_json` is the JSON array of the column names the scan will
+/// read, or NULL. It decides one thing: a table answer kept from an earlier
+/// statement whose schema lacks one of them is dropped, and the table loaded
+/// again (spec 23 §4).
+///
 /// # Safety
 /// String and error-buffer arguments follow [`pg_datalake_scan_new`]. If
 /// non-null, `binding` must point to a valid descriptor for this call and
@@ -683,6 +689,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
     s3_secret_key: *const c_char,
     predicate_json: *const c_char,
     snapshot_selector_json: *const c_char,
+    projection_json: *const c_char,
     binding: *const PgDatalakeReadBinding,
     guard: *const PgDatalakeScanPredicateGuard,
     read_interrupt: Option<extern "C" fn() -> bool>,
@@ -763,12 +770,13 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                 && s3.access_key_id.is_some()
                 && s3.secret_access_key.is_some();
             let _scope = crate::reuse::scope::implicit();
-            let observation = client.observe(&ns_levels, &table)?;
-            let schema = observation.schema()?;
-            let fallback_used = guard.is_some_and(|guard| {
-                let proof = unsafe { borrow_string(guard.exact_fields) };
-                !exact_fields_hold(&schema, &proof)
-            });
+            let projection = unsafe { borrow_string(projection_json) };
+            let columns: Vec<String> = if projection.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&projection)
+                    .map_err(|e| ReadError::unsupported(format!("projection JSON: {e}")))?
+            };
             // An exact SQL conversion does not prove that an old file's
             // projected names still match, for example after an Iceberg
             // rename. Open the same files the producer would have opened.
@@ -778,11 +786,24 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             } else {
                 predicate.as_ref()
             };
-            let plan = observation.plan_interruptible(
-                selector.as_ref(),
-                file_predicate,
-                read_interrupt,
+            let (observation, plan) = client.observe_and_plan(
+                &ns_levels,
+                &table,
+                crate::session::names_snapshot(selector.as_ref()),
+                &columns,
+                |observation| {
+                    observation.plan_interruptible(
+                        selector.as_ref(),
+                        file_predicate,
+                        read_interrupt,
+                    )
+                },
             )?;
+            let schema = observation.schema()?;
+            let fallback_used = guard.is_some_and(|guard| {
+                let proof = unsafe { borrow_string(guard.exact_fields) };
+                !exact_fields_hold(&schema, &proof)
+            });
             let (ordinary, shared) = if guard.is_some() {
                 (own_predicate, if fallback_used { None } else { predicate })
             } else {
@@ -4054,6 +4075,9 @@ pub struct PgDatalakeRequestStats {
     pub invalidated_discards: u64,
     /// Probes answered 401 or 403.
     pub auth_failures: u64,
+    /// Table answers kept across statements that a lookup used instead of
+    /// a load-table request (spec 23 §4, `lakehouse.table_max_age`).
+    pub table_answers_used: u64,
 }
 
 impl PgDatalakeRequestStats {
@@ -4072,6 +4096,8 @@ impl PgDatalakeRequestStats {
             validated_reuses: reuse.validated_reuses,
             invalidated_discards: reuse.invalidated_discards,
             auth_failures: reuse.auth_failures,
+            // The export fills this in too.
+            table_answers_used: 0,
         }
     }
 }
@@ -4088,6 +4114,10 @@ pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequ
             crate::reuse::store::snapshot(),
             crate::reuse::scope::paused() as u64,
         );
+        #[cfg(feature = "host-integration")]
+        {
+            out.table_answers_used = crate::reuse::table_answers::used();
+        }
     }
 }
 
@@ -4099,6 +4129,8 @@ pub unsafe extern "C" fn pg_datalake_core_request_stats(out: *mut PgDatalakeRequ
 pub unsafe extern "C" fn pg_datalake_core_request_stats_reset() {
     crate::reuse::meter::reset();
     crate::reuse::store::reset();
+    #[cfg(feature = "host-integration")]
+    crate::reuse::table_answers::reset_used();
 }
 
 /// Statement reuse policy codes (spec 23 §4).
@@ -4121,14 +4153,16 @@ pub extern "C" fn pg_datalake_core_reuse_scope_set_mode(code: i32) {
 
 /// Enter the scope of the statement identified by `statement`, running.
 /// Always entered, whatever the setting: a live statement then always has
-/// a scope of its own.
+/// a scope of its own. `writes` says the statement asks the catalog, as
+/// every one does but a plain `SELECT`: it then takes no table answer kept
+/// from an earlier statement (spec 23 §4).
 ///
 /// # Safety
 /// No pointers; always safe.
 #[no_mangle]
-pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64) {
+pub extern "C" fn pg_datalake_core_read_scope_enter(statement: u64, writes: bool) {
     contained("read scope enter", (), || {
-        crate::reuse::scope::enter(statement);
+        crate::reuse::scope::enter_as(statement, writes);
     });
 }
 
@@ -4291,6 +4325,57 @@ pub extern "C" fn pg_datalake_catalog_batch_open() -> bool {
     contained("catalog batch open", false, crate::catalog_batch::open)
 }
 
+/// The default of `lakehouse.table_max_age`, in seconds.
+pub const PG_DATALAKE_TABLE_MAX_AGE_DEFAULT: i32 = 300;
+
+/// The ceiling of `lakehouse.table_max_age`, in seconds.
+pub const PG_DATALAKE_TABLE_MAX_AGE_MAX: i32 = 600;
+
+/// The most lake tables a statement served from kept answers may read: it
+/// remembers what it observed of no more, so another scan of one past them
+/// could ask the catalog for a table it had read from a kept answer.
+pub const PG_DATALAKE_STATEMENT_TABLES_MAX: i32 = 256;
+
+/// How long this backend keeps each table's load-table answer across its
+/// statements (spec 23 §4, "Table answers across statements";
+/// `lakehouse.table_max_age`). Zero keeps nothing. Any change drops what
+/// was kept.
+///
+/// # Safety
+/// No pointers; always safe.
+#[cfg(feature = "host-integration")]
+#[no_mangle]
+pub extern "C" fn pg_datalake_table_answers_max_age_set(seconds: i32) {
+    contained("table answer age", (), || {
+        crate::reuse::table_answers::set_max_age(std::time::Duration::from_secs(
+            u64::try_from(seconds).unwrap_or(0),
+        ));
+    });
+}
+
+/// Register the instance-wide catalog write epoch: `read` returns it, `bump`
+/// moves it after every commit or table creation this process sends, with
+/// `true` when the change's outcome is unknown (the host then makes `read`
+/// return a value no kept answer matches for the ceiling of
+/// `lakehouse.table_max_age`). Both are called on the calling thread from
+/// inside the core and must never throw. Called once when the library loads;
+/// until it is, the core keeps no table answer.
+///
+/// # Safety
+/// The function pointers must be NULL or valid for the process's lifetime.
+#[cfg(feature = "host-integration")]
+#[no_mangle]
+pub extern "C" fn pg_datalake_table_answers_epoch_hooks(
+    read: Option<extern "C" fn() -> u64>,
+    bump: Option<extern "C" fn(bool)>,
+) {
+    contained("table answer epoch", (), || {
+        if let (Some(read), Some(bump)) = (read, bump) {
+            crate::reuse::table_answers::set_epoch_hooks(read, bump);
+        }
+    });
+}
+
 /// The ceiling of `lakehouse.catalog_concurrency`: the most table lookups one
 /// batch has in flight.
 pub const PG_DATALAKE_CATALOG_CONCURRENCY_MAX: i32 = 32;
@@ -4298,20 +4383,47 @@ pub const PG_DATALAKE_CATALOG_CONCURRENCY_MAX: i32 = 32;
 /// The default of `lakehouse.catalog_concurrency`.
 pub const PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT: i32 = 8;
 
+/// Begin (`true`) or end a command that is no executor statement and may
+/// store what is read in it, or the write state a transaction has of managed
+/// tables: until it ends no table answer kept from an earlier statement is
+/// used (spec 23 §4). Calls nest and must balance.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_table_answers_ask(begin: bool) {
+    contained("table answers ask", (), || {
+        crate::reuse::scope::set_asking(begin);
+    });
+}
+
+/// A statement failed: drop every table answer this backend keeps, so that
+/// the next one cannot fail for what a kept answer lacks (spec 23 §4).
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_table_answers_drop() {
+    contained("table answers drop", (), || {
+        crate::reuse::table_answers::clear_all();
+    });
+}
+
 /// Enter the scope of the planning cycle the host begins (spec 23 §4):
 /// until `pg_datalake_core_plan_scope_leave` the table walks the planner
 /// makes, with no statement running, take the configuration response the
 /// first of them fetched. The scope holds configurations and the walks'
 /// load-table answers, and it ends with the cycle, before any executor
 /// starts; the answers stay pending for the executor that runs the plan
-/// (`pg_datalake_core_plan_loads_adopt`).
+/// (`pg_datalake_core_plan_loads_adopt`). `writes` is as for
+/// `pg_datalake_core_read_scope_enter`.
 ///
 /// # Safety
 /// No pointers; always safe.
 #[no_mangle]
-pub extern "C" fn pg_datalake_core_plan_scope_enter() {
+pub extern "C" fn pg_datalake_core_plan_scope_enter(writes: bool) {
     contained("plan scope enter", (), || {
-        crate::reuse::scope::enter_plan();
+        crate::reuse::scope::enter_plan_as(writes);
     });
 }
 
@@ -9140,31 +9252,50 @@ unsafe fn inventory_plan(
     } else {
         let _scope = crate::reuse::scope::implicit();
         let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
-        let read = client.observe(&levels, &table)?;
-        let md = read.metadata();
         let selector = (input.snapshot_id != 0).then_some(SnapshotSelector::Id {
             value: input.snapshot_id,
         });
         // A history with no resolved head cannot justify reporting zero
         // physical files. An explicit pin is independent of the default.
-        let valid = if input.snapshot_id == 0 {
-            md.write_head().is_ok()
-        } else {
-            input.snapshot_id > 0
-                && md
-                    .snapshots
-                    .iter()
-                    .filter(|s| s.snapshot_id == input.snapshot_id)
-                    .count()
-                    == 1
+        let valid = |md: &crate::catalog::metadata::TableMetadata| {
+            if input.snapshot_id == 0 {
+                md.write_head().is_ok()
+            } else {
+                input.snapshot_id > 0
+                    && md
+                        .snapshots
+                        .iter()
+                        .filter(|s| s.snapshot_id == input.snapshot_id)
+                        .count()
+                        == 1
+            }
         };
-        if !valid {
-            return Err(ReadError(
-                PgDatalakeReadStatus::ReadPinUnavailable,
-                "inventory pin is absent or ambiguous".into(),
-            ));
-        }
-        let plan = read.plan(selector.as_ref(), None)?;
+        let unavailable = std::cell::Cell::new(false);
+        let walked = client.observe_and_plan(
+            &levels,
+            &table,
+            crate::session::names_snapshot(selector.as_ref()),
+            &[],
+            |read| {
+                unavailable.set(!valid(read.metadata()));
+                if unavailable.get() {
+                    return Err(crate::storage::StorageError::Config(
+                        "inventory pin is absent or ambiguous".into(),
+                    ));
+                }
+                read.plan(selector.as_ref(), None)
+            },
+        );
+        let (read, plan) = match walked {
+            Err(_) if unavailable.get() => {
+                return Err(ReadError(
+                    PgDatalakeReadStatus::ReadPinUnavailable,
+                    "inventory pin is absent or ambiguous".into(),
+                ))
+            }
+            walked => walked?,
+        };
+        let md = read.metadata();
         let root = crate::read_binding::ScopedReadRoot::parse_s3(
             md.location.trim_end_matches('/').to_owned(),
         )?;

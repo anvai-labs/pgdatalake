@@ -131,10 +131,13 @@ def main():
                   flush=True)
 
             # The profile's head_ns phase needs a HEAD: the manifest-length
-            # open is set off for it, as above.
+            # open is set off for it, as above. Its catalog_ns phase needs a
+            # catalog request in each statement: no table answers kept
+            # (spec 23 §4).
             profiled = sql(name, """
                 SET lakehouse.cache_enabled = off;
                 SET lakehouse.skip_file_head = off;
+                SET lakehouse.table_max_age = 0;
                 SELECT lakehouse.read_profile(true);
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;
