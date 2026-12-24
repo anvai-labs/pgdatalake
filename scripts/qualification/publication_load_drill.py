@@ -25,7 +25,7 @@ earlier sleep, the drill therefore waits one such sleep and two seconds more
 between creating its table and the first insert. It does not observe the
 scan. The time a cycle takes comes off the worker's sleep, so the wait is
 enough unless a cycle that was running when the table was created is still
-running at its end; the first rows then exceed the bound.
+running at its end; the first rows can then exceed the bound.
 
 A worker that finds a segment just short of its deadline wakes again one
 floor second later, so a segment can wait publish_max_delay + 1 second for
