@@ -79,7 +79,7 @@ lakehouse_read_interrupted(void)
 }
 
 static void
-init_admission(void *ptr, void *arg)
+init_admission(LAKEHOUSE_SEGMENT_INIT_ARGS)
 {
 	FileOpenAdmission *a = ptr;
 
@@ -113,7 +113,7 @@ release_admission(void)
 }
 
 static void
-init_server_origin(void *ptr, void *arg)
+init_server_origin(LAKEHOUSE_SEGMENT_INIT_ARGS)
 {
 	ServerOriginStats *s = ptr;
 
@@ -137,8 +137,8 @@ attach_server_origin(void)
 
 	if (server_origin || shmem_exit_inprogress || proc_exit_inprogress)
 		return;
-	s = GetNamedDSMSegment("lakehouse origin stats v2", sizeof(*s),
-						   init_server_origin, &found, NULL);
+	s = lakehouse_named_segment("lakehouse origin stats v2", sizeof(*s),
+								init_server_origin, &found);
 	before_shmem_exit(server_origin_exit, (Datum) 0);
 	server_origin = s;
 }
@@ -264,8 +264,8 @@ attach_admission(void)
 	if (admission)
 		return;
 	wait_event = WaitEventExtensionNew("LakehouseFileOpen");
-	a = GetNamedDSMSegment("lakehouse file opens v1", sizeof(*a),
-						   init_admission, &found, NULL);
+	a = lakehouse_named_segment("lakehouse file opens v1", sizeof(*a),
+								init_admission, &found);
 	before_shmem_exit(admission_exit, (Datum) 0);
 	admission = a;
 }

@@ -84,7 +84,7 @@ memory_reserve_bytes(void)
 
 /* A new DSM segment is zero: an empty table. */
 static void
-init_memory_table(void *ptr, void *arg)
+init_memory_table(LAKEHOUSE_SEGMENT_INIT_ARGS)
 {
 }
 
@@ -279,7 +279,7 @@ static char owner_path[CACHE_PATH_SIZE];
 PGDLLEXPORT void lakehouse_instance_cache_main(Datum arg);
 
 static void
-init_cache(void *ptr, void *arg)
+init_cache(LAKEHOUSE_SEGMENT_INIT_ARGS)
 {
 	InstanceCache *s = ptr;
 
@@ -294,8 +294,8 @@ attach_cache(void)
 	bool		found;
 
 	if (cache == NULL)
-		cache = GetNamedDSMSegment("lakehouse instance cache v2", sizeof(*cache),
-								   init_cache, &found, NULL);
+		cache = lakehouse_named_segment("lakehouse instance cache v2", sizeof(*cache),
+										init_cache, &found);
 }
 
 /*
@@ -385,9 +385,9 @@ lakehouse_instance_cache_main(Datum arg)
 	{
 		bool		found;
 
-		memory_table = GetNamedDSMSegment("lakehouse memory admission v1",
-										  pg_datalake_core_memory_table_bytes(MEMORY_SLOTS),
-										  init_memory_table, &found, NULL);
+		memory_table = lakehouse_named_segment("lakehouse memory admission v1",
+											   pg_datalake_core_memory_table_bytes(MEMORY_SLOTS),
+											   init_memory_table, &found);
 	}
 	if (!pg_datalake_instance_start(path, instance_memory_kb, instance_cache_dirs,
 									GetSystemIdentifier(), DataDir,

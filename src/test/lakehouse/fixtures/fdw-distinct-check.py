@@ -128,6 +128,17 @@ def check_join_counts(sql, calls):
            ANALYZE sale_keys; ANALYZE calendar_keys;
            GRANT SELECT ON sale_keys, calendar_keys TO reader;
            GRANT USAGE ON FOREIGN SERVER edge_srv TO reader""")
+    if int(sql("SHOW server_version_num")) < 190000:
+        # PostgreSQL 18 has no planner extension state: the estimates and
+        # their capture are not built, and none of their settings exists.
+        for name in ("join_count_estimates", "join_count_capture", "join_count_session"):
+            try:
+                sql(f"SHOW lakehouse.{name}")
+            except RuntimeError as error:
+                assert f'unrecognized configuration parameter "lakehouse.{name}"' in str(error), error
+            else:
+                raise AssertionError(f"lakehouse.{name} exists on PostgreSQL 18")
+        return
     assert sql("SHOW lakehouse.join_count_estimates") == "off"
     setup = """BEGIN;
         SET LOCAL max_parallel_workers_per_gather=0;

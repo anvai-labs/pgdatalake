@@ -130,6 +130,17 @@ def exercise(db, directory):
         load = "LOAD 'anvai_lake_fdw'; " if stock else ""
         serial = load + "SET max_parallel_workers_per_gather = 0; SET lakehouse.cache_enabled = off; "
 
+        if int(sql(db, "SHOW server_version_num")) < 190000:
+            # PostgreSQL 18 has no path generation strategies: the guard is
+            # not built and its setting does not exist.
+            try:
+                sql(db, load + "SHOW lakehouse.nestloop_guard")
+            except RuntimeError as error:
+                assert 'unrecognized configuration parameter "lakehouse.nestloop_guard"' in str(error), error
+            else:
+                raise AssertionError("lakehouse.nestloop_guard exists on PostgreSQL 18")
+            print("fdw-nestloop-guard-check: ok (PostgreSQL 18: no guard, no setting)")
+            return
         assert sql(db, load + "SHOW lakehouse.nestloop_guard") == "on"
 
         # 1. Correlated 3-key equijoin underestimated to 1 row -> Hash Join with

@@ -1,0 +1,121 @@
+/*
+ * pg_compat.h
+ *	  One place for the differences between the PostgreSQL majors the stock
+ *	  package builds on (module 06n).  The fork builds on the newest major and
+ *	  takes the first branch of every block here.
+ *
+ * Rule: a shared source names a shim from this header; it does not test
+ * PG_VERSION_NUM for an interface that has a shim here.  A feature that an
+ * older major cannot carry is switched off by one of the LAKEHOUSE_PG_HAS_*
+ * macros below, and module 06n names each such feature.
+ */
+#ifndef LAKEHOUSE_PG_COMPAT_H
+#define LAKEHOUSE_PG_COMPAT_H
+
+#include "postgres.h"
+
+#include "commands/explain.h"
+#include "commands/explain_state.h"
+#include "nodes/memnodes.h"
+#include "nodes/params.h"
+#include "nodes/plannodes.h"
+#include "optimizer/planner.h"
+#include "storage/dsm_registry.h"
+#include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+
+/*
+ * Path generation strategies (pgs_mask, join_path_setup_hook) and planner
+ * extension state: the nested-loop guard and the join-count estimates need
+ * them.
+ */
+#define LAKEHOUSE_PG_HAS_PATH_STRATEGY (PG_VERSION_NUM >= 190000)
+
+#if PG_VERSION_NUM >= 190000
+
+/* The planner hook carries the EXPLAIN state. */
+#define lakehouse_call_planner(fn, parse, query_string, cursor_options, params, es) \
+	(fn) ((parse), (query_string), (cursor_options), (params), (es))
+#define LAKEHOUSE_DEFINE_PLANNER_HOOK(wrapper, fn)
+#define LAKEHOUSE_PLANNER_HOOK(wrapper, fn) fn
+
+/* A named segment's initializer takes a caller argument. */
+#define LAKEHOUSE_SEGMENT_INIT_ARGS void *ptr, void *arg
+#define lakehouse_named_segment(name, size, init, found) \
+	GetNamedDSMSegment((name), (size), (init), (found), NULL)
+
+#else							/* PostgreSQL 18 */
+
+#define lakehouse_call_planner(fn, parse, query_string, cursor_options, params, es) \
+	((void) (es), (fn) ((parse), (query_string), (cursor_options), (params)))
+#define LAKEHOUSE_DEFINE_PLANNER_HOOK(wrapper, fn) \
+	static PlannedStmt * \
+	wrapper(Query *parse, const char *query_string, \
+			int cursor_options, ParamListInfo params) \
+	{ \
+		return fn(parse, query_string, cursor_options, params, NULL); \
+	}
+#define LAKEHOUSE_PLANNER_HOOK(wrapper, fn) wrapper
+
+#define LAKEHOUSE_SEGMENT_INIT_ARGS void *ptr
+#define lakehouse_named_segment(name, size, init, found) \
+	GetNamedDSMSegment((name), (size), (init), (found))
+
+/* The same list walk as the newer major's function of this name. */
+static inline void
+MemoryContextUnregisterResetCallback(MemoryContext context,
+									 MemoryContextCallback *cb)
+{
+	MemoryContextCallback *prev = NULL;
+
+	for (MemoryContextCallback *cur = context->reset_cbs; cur != NULL;
+		 prev = cur, cur = cur->next)
+	{
+		if (cur != cb)
+			continue;
+		if (prev != NULL)
+			prev->next = cur->next;
+		else
+			context->reset_cbs = cur->next;
+		return;
+	}
+	Assert(false);
+}
+
+/*
+ * The rules of the newer major's function of this name: no statistics for a
+ * dropped column, a virtual generated column, or a column whose statistics
+ * target is zero.
+ */
+static inline bool
+attribute_is_analyzable(Relation onerel, int attnum, Form_pg_attribute attr,
+						int *p_attstattarget)
+{
+	int			attstattarget;
+	HeapTuple	atttuple;
+	Datum		dat;
+	bool		isnull;
+
+	if (attr->attisdropped)
+		return false;
+	if (attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+		return false;
+	atttuple = SearchSysCache2(ATTNUM, ObjectIdGetDatum(RelationGetRelid(onerel)),
+							   Int16GetDatum(attnum));
+	if (!HeapTupleIsValid(atttuple))
+		elog(ERROR, "cache lookup failed for attribute %d of relation %u",
+			 attnum, RelationGetRelid(onerel));
+	dat = SysCacheGetAttr(ATTNUM, atttuple, Anum_pg_attribute_attstattarget, &isnull);
+	attstattarget = isnull ? -1 : DatumGetInt16(dat);
+	ReleaseSysCache(atttuple);
+	if (attstattarget == 0)
+		return false;
+	if (p_attstattarget)
+		*p_attstattarget = attstattarget;
+	return true;
+}
+
+#endif
+
+#endif							/* LAKEHOUSE_PG_COMPAT_H */

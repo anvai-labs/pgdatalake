@@ -643,6 +643,7 @@ role_allows_pruning(PlannedStmt *stmt)
 {
 	if (!stmt->dependsOnRole)
 		return true;
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
 	foreach_node(DefElem, item, stmt->extension_state)
 	{
 		if (strcmp(item->defname, LAKEHOUSE_JOIN_COUNTS) == 0 &&
@@ -651,6 +652,7 @@ role_allows_pruning(PlannedStmt *stmt)
 			linitial_oid((List *) item->arg) == GetUserId() && superuser())
 			return true;
 	}
+#endif
 	return false;
 }
 

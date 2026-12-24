@@ -994,7 +994,7 @@ def main():
     table = f"iceberg.{db}.events"
     server_version = int(sql("postgres", "SHOW server_version_num"))
     fork = os.environ.get("COUNT_FORK_SMOKE") == "1"
-    assert server_version // 10000 == (20 if fork else 19)
+    assert server_version // 10000 in ((20,) if fork else (18, 19))
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
@@ -1157,7 +1157,7 @@ def main():
                                            cwd=Path(__file__).resolve().parent).strip()
         receipt = {
             "contract_major": 1, "contract_minor": 0,
-            "profile": "stock-pg19-lakekeeper-seaweedfs-trino-v2",
+            "profile": f"stock-pg{server_version // 10000}-lakekeeper-seaweedfs-trino-v2",
             "core_sha": core_sha, "module_sha256": digest,
             "platform": f"{platform.system().lower()}-{platform.machine()}",
             "server_version_num": server_version, "extension_version": extension_version,

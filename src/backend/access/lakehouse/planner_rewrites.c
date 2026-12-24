@@ -61,7 +61,16 @@ cte_work_cost(const LakehouseCteWork *work, int width, int readers)
 			return INFINITY;
 		cost += sort.total_cost;
 	}
+
+	/*
+	 * no shim: the read-planning check allows no macro that names a core
+	 * coster
+	 */
+#if PG_VERSION_NUM >= 190000
 	cost_material(&spool, true, 0, 0, cost, work->output_rows, width);
+#else
+	cost_material(&spool, 0, 0, cost, work->output_rows, width);
+#endif
 	return spool.total_cost + readers * cpu_tuple_cost * work->output_rows;
 }
 
@@ -174,11 +183,13 @@ lakehouse_fdw_planner(Query *parse, const char *query_string,
 									 query_string, cursor_options, params, es);
 }
 
+LAKEHOUSE_DEFINE_PLANNER_HOOK(lakehouse_fdw_planner_pg18, lakehouse_fdw_planner)
+
 void
 lakehouse_fdw_install_planner_hook(void)
 {
 	previous_planner_hook = planner_hook;
-	planner_hook = lakehouse_fdw_planner;
+	planner_hook = LAKEHOUSE_PLANNER_HOOK(lakehouse_fdw_planner_pg18, lakehouse_fdw_planner);
 }
 #endif
 
@@ -263,9 +274,10 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 		lakehouse_cte_pred_pushdown_apply(parse))
 		elog(DEBUG1, "lakehouse count_exec: cte-pred-pushdown applied");
 
-	if (!previous)
-		previous = standard_planner;
-	result = previous(parse, query_string, cursor_options, params, es);
+	if (previous)
+		result = lakehouse_call_planner(previous, parse, query_string, cursor_options, params, es);
+	else
+		result = lakehouse_call_planner(standard_planner, parse, query_string, cursor_options, params, es);
 
 	/*
 	 * Core normally skips pinned built-ins in plan dependencies. Invalidate

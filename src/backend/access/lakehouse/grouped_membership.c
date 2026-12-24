@@ -429,7 +429,9 @@ self_hash_input_cost(double rows, int width)
 	target.width = width;
 	input.rows = rows;
 	input.pathtarget = &target;
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
 	extra.pgs_mask = PGS_HASHJOIN | PGS_CONSIDER_NONPARTIAL;
+#endif
 	clauses = list_make1(&equality);
 	initial_cost_hashjoin(NULL, &workspace, JOIN_INNER, clauses,
 						  &input, &input, &extra, false);

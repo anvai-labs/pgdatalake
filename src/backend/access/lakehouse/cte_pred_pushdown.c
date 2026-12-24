@@ -1867,7 +1867,10 @@ cte_pred_body_unsafe_walker(Node *node, void *context)
 				 * execution time on window functions that do not support null
 				 * treatment (nodeWindowAgg.c:3669).
 				 */
-				if (wfunc->ignore_nulls != NO_NULLTREATMENT ||
+				if (
+#if PG_VERSION_NUM >= 190000
+					wfunc->ignore_nulls != NO_NULLTREATMENT ||
+#endif
 					!cte_pred_is_safe_window_func(wfunc->winfnoid, wfunc->args) ||
 					!cte_pred_has_valid_collation(wfunc->args, wfunc->inputcollid))
 					return true;

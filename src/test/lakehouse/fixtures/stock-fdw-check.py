@@ -1,4 +1,4 @@
-"""Exercise the read-only package on a disposable stock PostgreSQL 19 cluster."""
+"""Exercise the read-only package on a disposable stock PostgreSQL 18 or 19 cluster."""
 
 import argparse
 import hashlib
@@ -172,7 +172,7 @@ def main():
     restored = db + "_restore"
     table = f"iceberg.{db}.events"
     server_version = int(sql("postgres", "SHOW server_version_num"))
-    assert server_version // 10000 == 19
+    assert server_version // 10000 in (18, 19)
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
@@ -257,7 +257,7 @@ def main():
                                            cwd=Path(__file__).resolve().parent).strip()
         receipt = {
             "contract_major": 1, "contract_minor": 0,
-            "profile": "stock-pg19-lakekeeper-seaweedfs-trino-v2",
+            "profile": f"stock-pg{server_version // 10000}-lakekeeper-seaweedfs-trino-v2",
             "core_sha": core_sha, "module_sha256": digest,
             "platform": f"{platform.system().lower()}-{platform.machine()}",
             "server_version_num": server_version, "extension_version": extension_version,
@@ -269,8 +269,11 @@ def main():
         example_path = (Path(__file__).resolve().parents[4]
                         / "specs/lakehouse/modules/fixtures/stock-reader-v1.json")
         example = json.loads(example_path.read_text())["receipt"]
-        for key in ("contract_major", "profile", "extension_version"):
+        for key in ("contract_major", "extension_version"):
             assert receipt[key] == example[key], key
+        # the example is the PostgreSQL 19 receipt; the profile names the major
+        assert example["profile"] == "stock-pg19-lakekeeper-seaweedfs-trino-v2"
+        assert receipt["profile"] == example["profile"].replace("pg19", f"pg{server_version // 10000}")
         assert set(example) <= receipt.keys()
         assert set(example["passed"]) <= set(receipt["passed"])
         for pin in ("parent", "child"):

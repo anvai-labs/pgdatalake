@@ -14,6 +14,8 @@
 
 #include "postgres.h"
 
+#include "pg_compat.h"
+
 #include "pg_datalake_core.h"
 
 /*

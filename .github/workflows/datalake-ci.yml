@@ -782,21 +782,116 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The stock package on the previous major (module 06n): the same shared
+  # sources through pg_compat.h, and the stock fixtures that need no helper
+  # binary. The PostgreSQL 19 job above stays the release qualification.
+  stock-pg18-tests:
+    permissions:
+      contents: read
+      packages: read
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/lakehouse-setup
+        with:
+          fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
+          fixture-ghcr-token: ${{ github.token }}
+
+      - name: Fetch unmodified PostgreSQL 18 (REL_18_STABLE, reports 18.7)
+        uses: actions/checkout@v4
+        with:
+          repository: postgres/postgres
+          ref: efa2572579c48c302821a0fc3e6bb91def38264b
+          path: build/stock-pg18-src
+          persist-credentials: false
+
+      - name: Build and install the stock PG18 FDW with upstream PGXS
+        run: |
+          prefix="$RUNNER_TEMP/stock-pg18"
+          (
+            set -e
+            cd build/stock-pg18-src
+            ./configure --prefix="$prefix" --without-icu --without-readline --with-ssl=openssl
+            make -s -j4
+            make -s install
+            make -s -C contrib/file_fdw install
+          )
+          stock=src/backend/access/lakehouse/stock
+          make -j4 -C "$stock" PG_CONFIG="$prefix/bin/pg_config"
+          make -C "$stock" PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
+          docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake \
+            up --no-deps --wait --wait-timeout 240 trino
+
+      - name: Stock fixtures on PostgreSQL 18
+        run: |
+          export PATH="$RUNNER_TEMP/stock-pg18/bin:$PATH"
+          export PGHOST="$RUNNER_TEMP/stock-pg18-smoke" PGPORT=52618 PGUSER=postgres PGDATABASE=postgres
+          mkdir -m 700 "$PGHOST"
+          initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses=''" -w start
+          trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
+          test "$(psql -XAtc 'SHOW server_version_num' | cut -c1-2)" = 18
+          module="$(pg_config --pkglibdir)/anvai_lake_fdw.so"
+          fixtures=src/test/lakehouse/fixtures
+          python3 $fixtures/fdw-file-open-admission-check.py --bindir "$RUNNER_TEMP/stock-pg18/bin" --module "$module" --server-limit 2
+          python3 $fixtures/fdw-distinct-check.py --bindir "$RUNNER_TEMP/stock-pg18/bin" --module "$module"
+          python3 $fixtures/fdw-sampling-check.py --bindir "$RUNNER_TEMP/stock-pg18/bin" --module "$module"
+          python3 $fixtures/grouped-membership-check.py --bindir "$RUNNER_TEMP/stock-pg18/bin" --module "$module"
+          python3 $fixtures/fdw-analyze-visible-check.py
+          python3 $fixtures/writer-options-check.py
+          python3 $fixtures/file-inventory-check.py
+          python3 $fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-pg18-reader.json"
+          python3 $fixtures/stock-pivot-check.py
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
+            python3 $fixtures/cte-pred-pushdown-check.py
+          PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' AGG_PULLUP_OTHER_FDW=required \
+            python3 $fixtures/agg-pullup-check.py
+          python3 $fixtures/fdw-count-check.py
+          python3 $fixtures/fdw-parallel-check.py
+          # on this major: only that the guard's setting does not exist
+          python3 $fixtures/fdw-nestloop-guard-check.py
+          python3 $fixtures/fdw-direct-write-check.py --stock
+          python3 $fixtures/fdw-decimal-virtual-slot-check.py
+          python3 $fixtures/fdw-join-pruning-check.py
+          python3 $fixtures/text-order-pushdown-check.py
+          python3 $fixtures/date-pushdown-check.py
+
+      - name: Retain the PostgreSQL 18 reader receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-pg18-reader-receipt
+          path: ${{ runner.temp }}/stock-pg18-reader.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload PostgreSQL 18 logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-pg18-testlogs
+          path: ${{ runner.temp }}/stock-pg18-smoke/server.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Preserve the protected check name. A dependency failure must never
   # become an implicit successful skip of the required check.
   build-and-test:
-    needs: [changes, aws-storage-contract, fork-tests, stock-tests]
+    needs: [changes, aws-storage-contract, fork-tests, stock-tests, stock-pg18-tests]
     if: always() && (needs.changes.result != 'success' || needs.changes.outputs.integration != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the storage contract and both integration suites
+      - name: Require the storage contract and the integration suites
         env:
           PLAN: ${{ needs.changes.result }}
           AWS: ${{ needs.aws-storage-contract.result }}
           FORK: ${{ needs.fork-tests.result }}
           STOCK: ${{ needs.stock-tests.result }}
+          STOCK18: ${{ needs.stock-pg18-tests.result }}
         run: |
-          echo "classification=$PLAN aws=$AWS fork=$FORK stock=$STOCK"
+          echo "classification=$PLAN aws=$AWS fork=$FORK stock=$STOCK stock18=$STOCK18"
           test "$PLAN" = success && test "$AWS" = success &&
-            test "$FORK" = success && test "$STOCK" = success
+            test "$FORK" = success && test "$STOCK" = success && test "$STOCK18" = success
