@@ -38,7 +38,7 @@ impl From<RetainedBatchError> for UnitError {
 }
 
 impl FileBatch {
-    pub(crate) fn reserve_index(rows: usize) -> Result<Option<IndexCredit>, StorageError> {
+    pub(super) fn reserve_index(rows: usize) -> Result<Option<IndexCredit>, StorageError> {
         if !front::on_helper() || !front::enabled() {
             return Ok(None);
         }

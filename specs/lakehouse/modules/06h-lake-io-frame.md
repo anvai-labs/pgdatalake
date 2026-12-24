@@ -745,9 +745,9 @@ two F5 tests are missing: the bound on double charging for a sort over
 many batches, and one that shows directly that retained output never
 reaches the 21a ledger.
 
-Five of the code moves listed under [module order](#module-order) are still
+Four of the code moves listed under [module order](#module-order) are still
 to be made: the catalog request meter, planning a retained observation, the
-memory report, `cache::clear` and the file batch of the scan helpers. Two
+memory report and `cache::clear`. Two
 value types also have to move down, and nothing above names them:
 `ReadInterrupt`, which `memory` takes from `storage`, and
 `JoinPruningStats`, which the read binding takes from the published reader.
@@ -797,8 +797,20 @@ of its links gone, both to `ffi` and one place each. Both existed only with
 `host-integration`: the store call carries that gate, and `reuse::instance`
 is compiled only with the feature. So 10 remain, in 33 places, and without
 the feature the scan finds the same links as before, 8 in 19 places. No
-Reader module names `ffi` outside its tests. The link from `parquet` to `scan_helpers` remains, and
-everything else stays frozen.
+Reader module names `ffi` outside its tests.
+
+**File batch, 2026-12-23.** The owner lifted the freeze for one more link,
+the one from `parquet` to `scan_helpers`. `ParquetRows::next_batch_parts`
+returns the parts of a batch and calls the reservation step it is given. The
+scan helpers build their `FileBatch` from them, as
+[module order](#module-order) asks. The scan now finds 9 links in 30 places,
+and without the feature still 8 in 19. No Reader module names a host module
+outside its tests. Everything else stays frozen.
+
+**One more thing the split has to solve.** `ffi` declares
+`parquet::ColumnViews` to be `Send`, because only `ffi` may contain unsafe
+code. Rust refuses that for a type of another crate. The trial ran before
+that type existed, so it did not show this.
 
 **To respect when resuming.**
 

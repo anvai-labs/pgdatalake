@@ -702,7 +702,7 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
             )])
             .unwrap();
             let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(data)));
-            let batch = rows.next_file_batch(0).unwrap().unwrap();
+            let batch = FileBatch::next(&mut rows, 0).unwrap().unwrap();
             assert_eq!(credit.free(), 1024);
             batch
         };

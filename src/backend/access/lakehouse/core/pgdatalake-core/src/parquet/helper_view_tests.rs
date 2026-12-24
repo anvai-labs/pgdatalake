@@ -3,6 +3,14 @@ use crate::memory::{front, read::ReadBudget};
 use arrow::array::{ArrayRef, Int32Array, UInt32Array};
 use std::sync::Arc;
 
+/// What a scan helper passes in: one index slot per row from its own credit.
+fn index_credit(rows: usize) -> Result<Option<front::ExecutionPermit>, StorageError> {
+    if !front::enabled() {
+        return Ok(None);
+    }
+    front::ExecutionPermit::take((rows * size_of::<u32>()) as u64).map(Some)
+}
+
 fn duplicate() -> ParquetRows {
     let batch = RecordBatch::try_from_iter([
         (
@@ -40,13 +48,39 @@ fn release_batch_without_invalidating_held_projection() {
         }),
     ));
     rows.column_indices.push(1);
-    let held = rows.next_file_batch(0).unwrap().unwrap();
-    assert!(rows.next_file_batch(0).unwrap().is_none());
+    let held = rows.next_batch_parts(index_credit).unwrap().unwrap();
+    assert!(rows.next_batch_parts(index_credit).unwrap().is_none());
     drop(rows);
     assert_eq!(held.data.num_columns(), 1);
     assert_eq!(projected.upgrade().unwrap().value(0), 11);
     drop(held);
     assert!(projected.upgrade().is_none());
+}
+
+#[test]
+fn the_callers_reservation_covers_every_row_and_travels_with_the_index() {
+    let mut rows = duplicate();
+    rows.deletes.positions.insert(0);
+    // Asked for the physical rows, not only for the one that is left.
+    let parts = rows
+        .next_batch_parts(|n| Ok(("credit", n)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(parts.index_credit, ("credit", 2));
+    assert_eq!((parts.start_abs, parts.live_idx), (0, vec![1]));
+
+    // A refusal is the caller's own error, and the cursor does not go on.
+    let mut refused = duplicate();
+    let steps: [fn(usize) -> Result<(), StorageError>; 2] = [
+        |_| Err(StorageError::MemoryBudgetExhausted("no slots".into())),
+        |_| Ok(()),
+    ];
+    for reserve in steps {
+        assert!(matches!(
+            refused.next_batch_parts(reserve),
+            Err(StorageError::MemoryBudgetExhausted(message)) if message == "no slots"
+        ));
+    }
 }
 
 #[test]
@@ -58,7 +92,7 @@ fn helper_views_need_credit_for_each_occurrence_before_conversion() {
             let credit = ReadBudget::for_test(available);
             front::install_helper(Some(credit.clone()));
             let mut rows = duplicate();
-            let result = rows.next_file_batch(8);
+            let result = rows.next_batch_parts(index_credit);
             if exact {
                 let out = result.unwrap().unwrap();
                 assert_eq!(out.data.num_columns(), 2);
@@ -69,7 +103,7 @@ fn helper_views_need_credit_for_each_occurrence_before_conversion() {
                     "worker returned a batch without funding both column views"
                 );
                 assert!(matches!(
-                    rows.next_file_batch(8),
+                    rows.next_batch_parts(index_credit),
                     Err(StorageError::MemoryBudgetExhausted(_))
                 ));
             }
@@ -103,20 +137,20 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
         let competing = front::ExecutionPermit::take(1).unwrap();
         let mut short = cursor();
         assert!(matches!(
-            short.next_file_batch(0),
+            short.next_batch_parts(index_credit),
             Err(StorageError::MemoryBudgetExhausted(_))
         ));
         drop(competing);
         assert_eq!(credit.free(), bytes as u64);
         assert!(matches!(
-            short.next_file_batch(0),
+            short.next_batch_parts(index_credit),
             Err(StorageError::MemoryBudgetExhausted(_))
         ));
 
         // The bad text sits in the deleted row, which nobody reads.
         let view = cursor().next_batch().unwrap().unwrap();
         assert_eq!(view.live_idx, [0]);
-        assert!(cursor().next_file_batch(0).unwrap().is_some());
+        assert!(cursor().next_batch_parts(index_credit).unwrap().is_some());
 
         // In a live row it is an error, the same for both readers.
         let cursor = || {
@@ -126,7 +160,7 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
         };
         let serial = cursor().next_batch().unwrap_err();
         let mut funded = cursor();
-        let Err(StorageError::Decode(message)) = funded.next_file_batch(0) else {
+        let Err(StorageError::Decode(message)) = funded.next_batch_parts(index_credit) else {
             panic!("expected the same conversion failure as serial");
         };
         assert!(message.contains("interior NUL"));
@@ -137,7 +171,7 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
         let all = front::ExecutionPermit::take(bytes as u64 - 8).unwrap();
         let mut deleted = cursor();
         deleted.deletes.positions.extend([0, 1]);
-        assert!(deleted.next_file_batch(0).unwrap().is_none());
+        assert!(deleted.next_batch_parts(index_credit).unwrap().is_none());
         drop(all);
     })
     .join()
@@ -156,7 +190,7 @@ fn helper_views_skip_private_keys_and_filter_with_no_extra_credit() {
             &ScanPredicate::Eq { field: "id".into(), value: 9.into() },
             &["id", "id"],
         ));
-        let out = rows.next_file_batch(0).unwrap().unwrap();
+        let out = rows.next_batch_parts(index_credit).unwrap().unwrap();
         // 4 fails the predicate. The null is left for the SQL recheck.
         assert_eq!(out.live_idx, [1]);
         assert_eq!(credit.free(), bytes as u64 - 8);
@@ -166,14 +200,14 @@ fn helper_views_skip_private_keys_and_filter_with_no_extra_credit() {
         let _held = front::ExecutionPermit::take(bytes as u64 - 8).unwrap();
         let mut count = duplicate();
         count.projection_len = 0;
-        let batch = count.next_file_batch(0).unwrap().unwrap();
+        let batch = count.next_batch_parts(index_credit).unwrap().unwrap();
         assert_eq!(batch.data.num_columns(), 0);
         assert_eq!(batch.live_idx, [0, 1]);
         assert_eq!(credit.free(), 0);
         drop(batch);
         let mut unknown = duplicate();
         unknown.column_indices[0] = 0;
-        assert!(matches!(unknown.next_file_batch(0), Err(StorageError::MemoryBudgetExhausted(message)) if message.contains("unknown")));
+        assert!(matches!(unknown.next_batch_parts(index_credit), Err(StorageError::MemoryBudgetExhausted(message)) if message.contains("unknown")));
     }).join().unwrap();
 }
 
@@ -186,7 +220,7 @@ fn helper_live_index_requires_credit_before_zero_column_output() {
             let mut rows = duplicate();
             rows.projection_len = 0;
             rows.deletes.positions.insert(0);
-            let result = rows.next_file_batch(0);
+            let result = rows.next_batch_parts(index_credit);
             if bytes < 8 {
                 assert!(
                     matches!(result, Err(StorageError::MemoryBudgetExhausted(_))),
@@ -346,7 +380,10 @@ fn helper_numeric_default_outlives_the_worker() {
     let local = credit.clone();
     let slice = std::thread::spawn(move || {
         front::install_helper(Some(local.clone()));
-        let batch = numeric_defaults(false).next_file_batch(0).unwrap().unwrap();
+        let batch = numeric_defaults(false)
+            .next_batch_parts(index_credit)
+            .unwrap()
+            .unwrap();
         assert_eq!(local.free(), total - 24);
         assert!(Arc::ptr_eq(batch.data.column(0), batch.data.column(1)));
         batch.data.column(1).slice(1, 1)
@@ -479,7 +516,7 @@ fn helper_literal_duplicates_hold_one_default_through_a_worker_slice() {
         let slice = std::thread::spawn(move || {
             front::install_helper(Some(local.clone()));
             let batch = projected_default(default, false)
-                .next_file_batch(0)
+                .next_batch_parts(index_credit)
                 .unwrap()
                 .unwrap();
             assert_eq!(local.free(), total - storage - 8);
@@ -580,7 +617,7 @@ fn helper_typed_null_survives_duplicate_projection_and_worker_exit() {
     let slice = std::thread::spawn(move || {
         front::install_helper(Some(local.clone()));
         let batch = projected_default(Absence::Null(DataType::Int64), false)
-            .next_file_batch(0)
+            .next_batch_parts(index_credit)
             .unwrap()
             .unwrap();
         assert_eq!(local.free(), total - 25);
