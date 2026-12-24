@@ -302,6 +302,50 @@ fn write_snapshot_impl(
         }
         carried = rewritten;
     }
+    if deleted_files.is_empty() {
+        // The overwrite above counts every manifest it keeps. An append
+        // must do it for the ones that need it.
+        // A v2 manifest list requires the six counts. One carried from a
+        // list that lacks them (v1, or a writer that omits them) is read
+        // here: written as zeros they would say the manifest holds no
+        // files, and a reader that trusts the list would skip it.
+        let loc_prefix = format!("{loc}/");
+        for mle in &mut carried {
+            let known = [
+                mle.added_files_count,
+                mle.existing_files_count,
+                mle.deleted_files_count,
+                mle.added_rows_count,
+                mle.existing_rows_count,
+                mle.deleted_rows_count,
+            ];
+            if known.iter().all(Option::is_some) {
+                continue;
+            }
+            let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
+                StorageError::Config(format!(
+                    "append commit: carried manifest {} lacks its counts and is outside the table location",
+                    mle.manifest_path
+                ))
+            })?;
+            let bytes = io.get_bytes(&keyed(rel.to_string()))?;
+            let (entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
+                &bytes,
+                mle,
+                &PartitionSpec {
+                    spec_id: mle.partition_spec_id,
+                    fields: Vec::new(),
+                },
+            )?;
+            let [existing, added, deleted] = manifest_counts(&entries)?;
+            mle.existing_files_count = Some(existing.0);
+            mle.existing_rows_count = Some(existing.1);
+            mle.added_files_count = Some(added.0);
+            mle.added_rows_count = Some(added.1);
+            mle.deleted_files_count = Some(deleted.0);
+            mle.deleted_rows_count = Some(deleted.1);
+        }
+    }
 
     // manifest avro (the ADDED entries of this snapshot; deletions ride
     // in the rewritten carried manifests). A deletion-only commit (every
@@ -348,6 +392,30 @@ fn write_snapshot_impl(
             "write path: snapshot would reference no manifests (empty commit)".into(),
         ));
     }
+    // Totals of the table after this snapshot, from the data manifests'
+    // live entries. Every count is known here: new and rewritten entries
+    // set theirs, and the carried ones were filled above.
+    let mut total_files = 0_i64;
+    let mut total_records = 0_i64;
+    for e in list_entries.iter().filter(|e| e.content.unwrap_or(0) == 0) {
+        for (files, rows) in [
+            (e.added_files_count, e.added_rows_count),
+            (e.existing_files_count, e.existing_rows_count),
+        ] {
+            let (Some(files), Some(rows)) = (files, rows) else {
+                return Err(StorageError::Config(format!(
+                    "manifest {} has no counts for the snapshot totals",
+                    e.manifest_path
+                )));
+            };
+            total_files = total_files
+                .checked_add(files)
+                .ok_or_else(|| StorageError::Config("snapshot total-data-files overflow".into()))?;
+            total_records = total_records
+                .checked_add(rows)
+                .ok_or_else(|| StorageError::Config("snapshot total-records overflow".into()))?;
+        }
+    }
     let list_bytes = build_manifest_list_bytes(&list_entries)?;
     if manifest_list_max_bytes.is_some_and(|limit| list_bytes.len() as u64 > limit) {
         return Err(StorageError::Config(
@@ -380,6 +448,8 @@ fn write_snapshot_impl(
         ("carried-manifests".to_string(), carried_len.to_string()),
         ("added-records".to_string(), total_rows.to_string()),
         ("added-files-size".to_string(), total_bytes.to_string()),
+        ("total-data-files".to_string(), total_files.to_string()),
+        ("total-records".to_string(), total_records.to_string()),
     ]);
     if !deleted_files.is_empty() {
         summary.insert(
@@ -933,6 +1003,76 @@ mod carry_tests {
                 assert_eq!(entry.file_sequence_number, Some(0));
             }
         }
+    }
+
+    /// A manifest list that lacks the counts (v1, or a writer that omits
+    /// them) parses to None. Carrying such a manifest into a v2 list must
+    /// write its real counts: zeros say the manifest holds no files, and
+    /// a reader that trusts them skips it.
+    #[test]
+    fn append_fills_the_counts_a_carried_manifest_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let io = StorageIo::open(&parse_location(&location).unwrap(), None).unwrap();
+        let file = |name: &str, rows: i64| NewDataFile {
+            file_path: format!("{location}/data/{name}.parquet"),
+            record_count: rows,
+            file_size_in_bytes: 100,
+            ..Default::default()
+        };
+        let params = |id: i64, carried: Vec<crate::manifest::ManifestListEntry>| SnapshotParams {
+            snapshot_id: id,
+            timestamp_ms: id,
+            parent_snapshot_id: (id > 100).then_some(id - 1),
+            last_sequence_number: Some(id - 100),
+            schema_id: Some(0),
+            partition_spec_id: 0,
+            carried_manifests: carried,
+            deleted_files: Vec::new(),
+        };
+        let read_list = |written: &WrittenSnapshot| {
+            let key = written
+                .snapshot
+                .manifest_list
+                .trim_start_matches(&format!("{location}/"))
+                .to_string();
+            crate::manifest::parse_manifest_list(&io.get_bytes(&key).unwrap()).unwrap()
+        };
+
+        let a = write_snapshot(
+            &io,
+            &location,
+            &[file("a1", 7), file("a2", 5)],
+            params(100, Vec::new()),
+        )
+        .unwrap();
+        let mut carried = read_list(&a);
+        assert_eq!(carried.len(), 1);
+        let known = carried[0].clone();
+        assert_eq!(
+            (known.added_files_count, known.added_rows_count),
+            (Some(2), Some(12))
+        );
+        carried[0].added_files_count = None;
+        carried[0].existing_files_count = None;
+        carried[0].deleted_files_count = None;
+        carried[0].added_rows_count = None;
+        carried[0].existing_rows_count = None;
+        carried[0].deleted_rows_count = None;
+
+        let b = write_snapshot(&io, &location, &[file("b1", 3)], params(101, carried)).unwrap();
+        let list = read_list(&b);
+        assert_eq!(list.len(), 2);
+        let again = list
+            .iter()
+            .find(|e| e.manifest_path == known.manifest_path)
+            .unwrap();
+        assert_eq!(again, &known, "the carried manifest keeps its real counts");
+        assert_eq!(b.snapshot.summary["total-data-files"], "3");
+        assert_eq!(b.snapshot.summary["total-records"], "15");
+        assert_eq!(a.snapshot.summary["total-data-files"], "2");
+        assert_eq!(a.snapshot.summary["total-records"], "12");
     }
 
     #[test]
