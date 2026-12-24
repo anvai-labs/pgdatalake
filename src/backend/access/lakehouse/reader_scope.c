@@ -40,10 +40,15 @@
 #include "postgres.h"
 
 #include "access/parallel.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_proc.h"
 #include "executor/executor.h"
+#include "foreign/fdwapi.h"
+#include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -52,8 +57,12 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 
 #include "lakehouse_fdw.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "lakehouse_tableam.h"
+#endif
 #include "read_planning.h"
 
 typedef struct ReaderScope
@@ -300,13 +309,18 @@ is_clients_own(const char *source)
  * A function that could read a table by a query of its own, or change
  * something: any that is not built in, any VOLATILE one, and the built-in
  * ones the server calls STABLE that run a query (the XML mappings of a
- * table) or the input function of a type they are given by name.
+ * table) or the input function of a type they are given by name or by OID.
  */
 static bool
 may_read_or_write(Oid funcid, void *context)
 {
 	switch (funcid)
 	{
+		case F_ARRAY_IN:
+		case F_DOMAIN_IN:
+		case F_RECORD_IN:
+		case F_RANGE_IN:
+		case F_MULTIRANGE_IN:
 		case F_PG_INPUT_IS_VALID:
 		case F_PG_INPUT_ERROR_INFO:
 		case F_TABLE_TO_XML:
@@ -372,6 +386,11 @@ runs_more(Node *node, void *context)
 		case T_TableSampleClause:
 			type = ((TableSampleClause *) node)->tsmhandler;
 			break;
+		case T_SetOperationStmt:
+			/* the tree walker passes over these */
+			if (runs_more((Node *) ((SetOperationStmt *) node)->groupClauses, context))
+				return true;
+			break;
 		case T_SortGroupClause:
 			type = Max(((SortGroupClause *) node)->eqop,
 					   ((SortGroupClause *) node)->sortop);
@@ -428,12 +447,100 @@ lakehouse_query_reads_alone(Query *query)
 	return !runs_more((Node *) query, NULL);
 }
 
-/* Say so on its plan, for the executor, which may run it much later. */
+/*
+ * Whether a foreign table has a column whose type is not built in. A scan
+ * may convert every column, one the query does not name too.
+ */
+static bool
+converts_more(Oid relid)
+{
+	Relation	rel = table_open(relid, NoLock);	/* the planner's lock */
+	TupleDesc	desc = RelationGetDescr(rel);
+	bool		found = false;
+
+	for (int i = 0; i < desc->natts && !found; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+		found = !attr->attisdropped && attr->atttypid >= FirstUnpinnedObjectId;
+	}
+	table_close(rel, NoLock);
+	return found;
+}
+
+/*
+ * Whether a plan reads its lake tables in one way: through one server and
+ * as one user. The backend keeps an answer for each way (catalog, token and
+ * storage credentials), so a table read in two could be served in one and
+ * asked for in the other: a table and a view of it whose owner has another
+ * user mapping. Managed tables count as one server among themselves, and as
+ * another than any foreign table's.
+ */
+static bool
+reads_one_way(const PlannedStmt *plan)
+{
+	List	   *lake = NIL;
+	Oid			server = InvalidOid;
+	Oid			reader = InvalidOid;
+	int			reads = 0;
+
+	foreach_node(RangeTblEntry, rte, plan->rtable)
+	{
+		Oid			through = InvalidOid;
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (rte->relkind == RELKIND_FOREIGN_TABLE)
+		{
+			if (converts_more(rte->relid))
+				return false;
+			if (GetFdwRoutineByRelId(rte->relid)->GetForeignRelSize !=
+				lakehouse_GetForeignRelSize)
+				continue;
+			through = GetForeignTable(rte->relid)->serverid;
+		}
+#ifndef LAKEHOUSE_STOCK_FDW
+		else if (rte->relkind != RELKIND_RELATION ||
+				 !lakehouse_rel_is_managed(rte->relid))
+			continue;
+#else
+		else
+			continue;
+#endif
+		if (reads++ > 0 && through != server)
+			return false;
+		server = through;
+		lake = list_append_unique_oid(lake, rte->relid);
+	}
+	if (reads < 2)
+		return true;
+
+	/* A child is read as its parent is: the parent alone has an entry. */
+	foreach_node(RTEPermissionInfo, info, plan->permInfos)
+	{
+		Oid			as = OidIsValid(info->checkAsUser) ? info->checkAsUser : GetUserId();
+
+		if (!list_member_oid(lake, info->relid) && !has_subclass(info->relid))
+			continue;
+		if (OidIsValid(reader) && as != reader)
+			return false;
+		reader = as;
+	}
+	return true;
+}
+
+/*
+ * Mark the plan of a query that reads alone, for the executor, which may run
+ * it much later. The mark names the user it was made for: what it says of
+ * the plan's readers holds for no other.
+ */
 void
 lakehouse_mark_plan(PlannedStmt *plan)
 {
-	plan->extension_state = lappend(plan->extension_state,
-									makeDefElem(READS_ALONE, NULL, -1));
+	if (reads_one_way(plan))
+		plan->extension_state = lappend(plan->extension_state,
+										makeDefElem(READS_ALONE,
+													(Node *) list_make1_oid(GetUserId()), -1));
 }
 
 static bool
@@ -442,7 +549,7 @@ plan_reads_alone(const PlannedStmt *plan)
 	foreach_node(DefElem, mark, plan->extension_state)
 	{
 		if (strcmp(mark->defname, READS_ALONE) == 0)
-			return true;
+			return linitial_oid((List *) mark->arg) == GetUserId();
 	}
 	return false;
 }
@@ -547,6 +654,7 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	}
 	PG_CATCH();
 	{
+		pg_datalake_core_table_answers_drop();	/* see the run hook */
 		if (statement != 0)
 			leave_scope(statement);
 		PG_RE_THROW();

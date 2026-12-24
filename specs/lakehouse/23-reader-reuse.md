@@ -811,8 +811,9 @@ snapshot than the earlier scan did, so its error stands. What only the rows
 show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
 planned. An error does not repeat for the age, though: a statement that
-fails or is cancelled while it is planned or run, and a command that fails,
-drops every answer the backend keeps, so the next one asks the catalog. A transaction that ends with `ROLLBACK`, or a
+fails or is cancelled while it is planned, started or run drops every answer
+the backend keeps, so the next one asks the catalog. A utility command that
+fails drops nothing of its own: it used no kept answer. A transaction that ends with `ROLLBACK`, or a
 `ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.
 
 **A kept answer serves a plain `SELECT` only.** A plain `SELECT` is one
@@ -820,15 +821,25 @@ statement the client sent that can run no other inside it:
 
 - its text is the client's, and it changes no data, in a CTE neither;
 - each function and operator in it is built in and not `VOLATILE`, and none
-  is one of the few built-in ones that run a query or a type's input function
-  given by name (`table_to_xml` and its kind, `pg_input_is_valid`,
-  `pg_input_error_info`);
-- each type in it is built in: another's input or output function, or a
-  domain's `CHECK`, may read a table.
+  is one of the few built-in ones that run a query or the input function of a
+  type they are given (`table_to_xml` and its kind, `pg_input_is_valid`,
+  `pg_input_error_info`, `array_in`, `domain_in`, `record_in`, `range_in`,
+  `multirange_in`);
+- each type in it is built in, and so is each column's of the foreign tables
+  it reads, for a scan may convert a column the query does not name:
+  another's input or output function, or a domain's `CHECK`, may read a
+  table;
+- it reads its lake tables in one way, through one server and as one user.
+  An answer is kept for each way, so a table and a view of it whose owner has
+  another user mapping could be read from two snapshots. A foreign and a
+  managed table in one statement count as two ways.
 
 It is judged as the server has rewritten it, so what a view or a row security
-policy adds counts. The planner judges it once and marks the plan, and the
-executor reads the mark (`PlannedStmt.extension_state`).
+policy adds counts. The planner judges it once and marks the plan with the
+user it was made for, and the executor reads the mark
+(`PlannedStmt.extension_state`); run for another user, the plan asks. Which
+servers, users and foreign tables a statement reads shows only in its plan, so
+the planner may size such a statement from a kept answer; its run asks.
 
 Everything else asks the catalog as it did before answers were kept, for
 every table it reads, and so does whatever runs inside it:
@@ -837,7 +848,7 @@ every table it reads, and so does whatever runs inside it:
   one of them in a CTE), and the action of a rule on it;
 - a `SELECT` with a function of a user or an extension, with a volatile
   function (`random`, `setval`), or with a type that is not built in, a whole
-  row of a table included;
+  row of a table included, or that reads lake tables in two ways;
 - a statement a function, a trigger or a domain's `CHECK` runs, also while
   a literal is parsed, a parameter is bound or a transaction commits; and one
   in a process with no client, as an apply worker;
@@ -869,11 +880,11 @@ those statements the requests they always made, and nothing more.
 in a transaction, and a later statement writes, is as old as that read was.
 The judgement trusts the catalogs: a function an index, a partition key or a
 statistics object uses is `IMMUTABLE` by its declaration, and is not looked
-at. A foreign table of another wrapper that leads back to a lake table reads
-through a session of its own. Two spellings of one table in one statement, as
-two servers whose storage endpoints are written differently, are two keys
-with an answer each, and can read two snapshots; at an age of zero they
-cannot.
+at; nor is an operator class a superuser made the default of a built-in type
+that has none, where whole arrays or rows are compared by it. A foreign table
+of another wrapper that leads back to a lake table reads through a session of
+its own. Two managed tables attached to one remote table through two servers
+are two ways the rule does not tell apart.
 
 **What is never kept.** An answer whose catalog sends storage credentials
 with the configuration or the table. A lookup with no observation key also

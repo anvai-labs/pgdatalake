@@ -81,13 +81,14 @@ class Case:
         assert got == rows and loads == 0 and used > 0, ("a kept answer", query, got, loads, used)
 
     def asks(self, query, rows):
-        """`query` returns `rows`, what the catalog's answer gives, whatever is kept."""
+        """`query` returns `rows`, what the catalog's answer gives, whatever is
+        kept. (The planner may have sized it from a kept answer.)"""
         if self.stock:
             got = self.run(query)
             assert got == rows, ("asks", query, got)
             return
         got, loads, used = self.loads(query)
-        assert got == rows and loads > 0 and used == 0, ("asks", query, got, loads, used)
+        assert got == rows and loads > 0, ("asks", query, got, loads, used)
 
     def commit(self, values):
         """Another engine's commit, which a kept answer does not show."""
@@ -753,6 +754,76 @@ def one_answer_a_statement(t):
             assert got == [f"1|{value}"], ("one snapshot", before, source, got)
 
 
+def two_readers(t):
+    """A table and a view of it whose owner has another user mapping are read
+    under two keys, and one of them may have no kept answer. A partitioned
+    table reads its partitions as itself, and one user's views are served."""
+    t.foreign()
+    name, role = t.name, f"{t.ns}_{t.name}"
+    reader = "OPTIONS (s3_access_key 'lakehouse-reader', s3_secret_key 'lakehouse-reader-password')"
+    t.run(f"CREATE ROLE {role}")
+    try:
+        t.run(f"GRANT CREATE ON SCHEMA public TO {role}")
+        t.run(f"CREATE USER MAPPING FOR {role} SERVER s {reader}")
+        t.run(f"CREATE TABLE {name}_parts (k bigint) PARTITION BY RANGE (k)")
+        t.run(f"CREATE FOREIGN TABLE {name}_part PARTITION OF {name}_parts FOR VALUES FROM (0) TO (1000) "
+              f"SERVER s OPTIONS (table '{t.ns}.{name}')")
+        for source in (name, f"{name}_parts"):
+            t.run(f"GRANT SELECT ON {source} TO {role}")
+            t.run(f"CREATE VIEW {source}_v AS SELECT k FROM {source}")
+            t.run(f"ALTER VIEW {source}_v OWNER TO {role}")
+            t.run(f"CREATE VIEW {source}_own AS SELECT k FROM {source}")
+        value = 3
+        for left, right in ((name, f"{name}_v"), (f"{name}_v", name), (name, f"{name}_parts_v"),
+                            (f"{name}_parts", f"{name}_v")):
+            for source in ("dynamic", "recorded"):
+                t.run(f"SET lakehouse.stats_source = {source}")
+                # only `left` has a kept answer: a new setting drops the others
+                t.run("SET lakehouse.table_max_age = 0")
+                t.run("SET lakehouse.table_max_age = '5min'")
+                kept = t.run(f"SELECT max(k) FROM {left}")
+                value += 1
+                trino(f"INSERT INTO {t.remote} VALUES {value}")
+                assert t.run(f"SELECT max(k) FROM {left}") == kept, "the kept answer is in play"
+                got = t.run(f"SELECT (SELECT max(k) FROM {left}), (SELECT max(k) FROM {right})")
+                assert got == [f"{value}|{value}"], ("one snapshot", left, right, source, got)
+        t.keep()
+        t.commit(str(value + 1))
+        t.served(f"SELECT max(a.k) FROM {name} a JOIN {name}_own b USING (k) JOIN {name}_parts_own c USING (k)",
+                 [str(value)])
+    finally:
+        t.run(f"DROP OWNED BY {role} CASCADE")
+        t.run(f"DROP USER MAPPING IF EXISTS FOR {role} SERVER s")
+        t.run(f"DROP ROLE {role}")
+
+
+def another_user_runs_the_plan(t):
+    """A plan made for one user and run for another: its readers were one
+    user's when it was made, and are two."""
+    t.foreign()
+    name, role = t.name, f"{t.ns}_{t.name}"
+    t.run(f"CREATE ROLE {role}")
+    try:
+        t.run(f"CREATE USER MAPPING FOR {role} SERVER s OPTIONS "
+              "(s3_access_key 'lakehouse-reader', s3_secret_key 'lakehouse-reader-password')")
+        t.run(f"CREATE VIEW {name}_own AS SELECT k FROM {name}")
+        t.run(f"GRANT SELECT ON {name}, {name}_own TO {role}")
+        t.run("SET plan_cache_mode = force_generic_plan")
+        query = f"SELECT (SELECT max(k) FROM {name}_own), (SELECT max(k) FROM {name})"
+        t.run(f"{query} \\parse two\n")
+        run = "\\bind_named two \\g\n"
+        assert t.run(run) == ["3|3"]
+        trino(f"INSERT INTO {t.remote} VALUES 4")
+        assert t.run(run) == ["3|3"], "the plan is served"
+        t.run(f"SET ROLE {role}")
+        assert t.run(run) == ["4|4"], "the plan run for another user"
+    finally:
+        t.run("RESET ROLE")
+        t.run(f"DROP OWNED BY {role} CASCADE")
+        t.run(f"DROP USER MAPPING IF EXISTS FOR {role} SERVER s")
+        t.run(f"DROP ROLE {role}")
+
+
 def runs_nothing_inside(t):
     """What may be served, and what may not, by the parts of the SELECT."""
     t.foreign()
@@ -801,6 +872,28 @@ def runs_nothing_inside(t):
         f"SELECT max(k) FROM {name} WHERE xpath_exists('//v', query_to_xml('SELECT 1 AS v', false, false, ''))",
         f"SELECT max(k) FROM {name} WHERE table_to_xml('{name}_local'::regclass, false, false, '') IS NOT NULL",
     ]
+    t.run(f"CREATE FUNCTION {name}_cmp(a json, b json) RETURNS int LANGUAGE sql IMMUTABLE AS "
+          "'SELECT bttextcmp(a::text, b::text)'")
+    for n, op in enumerate(("<", "<=", "=", ">=", ">")):
+        t.run(f"CREATE FUNCTION {name}_j{n}(a json, b json) RETURNS boolean LANGUAGE sql IMMUTABLE AS "
+              f"'SELECT a::text {op} b::text'")
+        t.run(f"CREATE OPERATOR {'<<|,<=|,==|,>=|,>>|'.split(',')[n]} (LEFTARG = json, RIGHTARG = json, FUNCTION = {name}_j{n})")
+    t.run(f"CREATE OPERATOR CLASS {name}_jops DEFAULT FOR TYPE json USING btree AS OPERATOR 1 <<|, "
+          f"OPERATOR 2 <=|, OPERATOR 3 ==|, OPERATOR 4 >=|, OPERATOR 5 >>|, FUNCTION 1 {name}_cmp(json, json)")
+    # a column the query does not name is converted all the same
+    t.run(f"CREATE FOREIGN TABLE {name}_typed (k {name}_dom) SERVER s OPTIONS (table '{t.ns}.{name}')")
+    t.run("CREATE SERVER other FOREIGN DATA WRAPPER "
+          f"{'lakehouse_fdw' if t.stock else 'lh'} OPTIONS (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}/')")
+    t.run(f"CREATE USER MAPPING FOR CURRENT_USER SERVER other OPTIONS (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}')")
+    t.run(f"CREATE FOREIGN TABLE {name}_other (k bigint) SERVER other OPTIONS (table '{t.ns}.{name}')")
+    asks += [
+        f"SELECT max(k::text::bigint) FROM (SELECT to_json(k) AS k FROM {name} UNION SELECT '1'::json) x",
+        f"SELECT {sees} FROM {name}_typed, generate_series(1, 1) LIMIT 1",
+        f"SELECT max(a.k) FROM {name} a FULL JOIN {name}_other b ON a.k = b.k WHERE b.k IS NOT NULL",
+    ] + [f"SELECT max(k) FROM {name} WHERE {call} IS NOT NULL" for call in (
+        f"array_in('{{4}}', '{name}_dom'::regtype, -1)", f"domain_in('4', '{name}_dom'::regtype, -1)",
+        f"record_in('(4)', '{name}_row'::regtype, -1)", "range_in('[1,4)', 'int8range'::regtype, -1)",
+        "multirange_in('{[1,4)}', 'int8multirange'::regtype, -1)")]
     try:
         t.run("SELECT '<v/>'::xml")
     except AssertionError:  # a server built without libxml
@@ -829,7 +922,7 @@ STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, repl
          explain_execute_params, cursor_asks, routine_asks, deferred_trigger_loop, rule_through_utility,
          event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
          parallel_functions, domain_check, no_error_of_its_own, create_as_asks,
-         one_answer_a_statement, runs_nothing_inside]
+         one_answer_a_statement, runs_nothing_inside, two_readers, another_user_runs_the_plan]
 FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column]

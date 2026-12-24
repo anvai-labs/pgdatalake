@@ -4120,9 +4120,9 @@ pub extern "C" fn pg_datalake_core_reuse_scope_set_mode(code: i32) {
 
 /// Enter the scope of the statement identified by `statement`, running.
 /// Always entered, whatever the setting: a live statement then always has
-/// a scope of its own. `writes` says the statement changes data (INSERT,
-/// UPDATE, DELETE, MERGE, or a CTE that does): it then takes no table answer
-/// kept from an earlier statement (spec 23 §4).
+/// a scope of its own. `writes` says the statement asks the catalog, as
+/// every one does but a plain `SELECT`: it then takes no table answer kept
+/// from an earlier statement (spec 23 §4).
 ///
 /// # Safety
 /// No pointers; always safe.
