@@ -1682,7 +1682,6 @@ pub unsafe extern "C" fn pg_datalake_scan_task_rows(session: *mut ScanSession, i
 pub struct RowsHandle {
     rows: crate::parquet::ParquetRows,
     completed_visible_file: Option<Arc<AtomicBool>>,
-    emitted_row: bool,
     current_row: Vec<CString>,
     current_null: Vec<bool>,
     /// Terminal diagnostic returned by all subsequent advance calls.
@@ -1700,7 +1699,7 @@ impl RowsHandle {
         if let Some(flag) = self
             .completed_visible_file
             .as_ref()
-            .filter(|_| self.emitted_row)
+            .filter(|_| self.rows.read_rows)
         {
             flag.store(true, Ordering::Relaxed);
         }
@@ -1743,7 +1742,6 @@ impl RowsHandle {
                 let (values, nulls) = render_row(&mut h.rows)?;
                 h.current_row = values;
                 h.current_null = nulls;
-                h.emitted_row = true;
                 Ok(true)
             },
             |panic| {
@@ -1767,7 +1765,6 @@ impl RowsHandle {
                 };
                 let batch = batch_for_c(&view, &mut h.batch_cols);
                 h.current_batch = Some(view);
-                h.emitted_row |= batch.live_count != 0;
                 Ok(Some(batch))
             },
             panic_message,
@@ -2065,7 +2062,6 @@ unsafe fn rows_open_impl(
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: Some(s.completed_visible_file.clone()),
-                emitted_row: false,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
@@ -5014,7 +5010,6 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: None,
-                emitted_row: false,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
@@ -6892,7 +6887,6 @@ mod tests {
         let h = Box::into_raw(Box::new(RowsHandle {
             rows,
             completed_visible_file: None,
-            emitted_row: false,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -6949,7 +6943,6 @@ mod tests {
         let h = Box::into_raw(Box::new(RowsHandle {
             rows,
             completed_visible_file: None,
-            emitted_row: false,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -9040,7 +9033,6 @@ mod scan_advance_tests {
         let mut h = RowsHandle {
             rows: crate::parquet::ParquetRows::from_test_batches(batches),
             completed_visible_file: None,
-            emitted_row: false,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -9120,7 +9112,6 @@ mod scan_advance_tests {
         let make = |batch: Option<RecordBatch>| RowsHandle {
             rows: crate::parquet::ParquetRows::from_test_batches(batch.into_iter().map(Ok)),
             completed_visible_file: Some(completed.clone()),
-            emitted_row: false,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,

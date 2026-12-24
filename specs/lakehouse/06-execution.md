@@ -91,13 +91,15 @@ types, and collations whose semantics the byte-order pruner can model:
   file, a row group or a row only when each part of it excludes it, so one
   part the reader cannot decide for a file or a column keeps it. `IN` and
   `= ANY` against a constant list are the `OR` of their equalities, by the
-  rules of the element type; a NULL in the list is left out, as it can never
-  make the condition true. A list of integers also goes as a membership, by
+  rules of the element type, but a list of booleans is not sent; a NULL in the
+  list is left out, as it can never make the condition true. A list of integers also goes as a membership, by
   which Bloom filters decide. An `OR` or a list of more than 64 parts is not
-  sent. `IS NULL` and `IS NOT NULL` of a column are admitted as
+  sent, and neither is a condition with more than 16 levels of `OR` and `AND`,
+  which the JSON parsers of the reader and of a worker would refuse. `IS NULL` and `IS NOT NULL` of a column are admitted as
   `{"op":"is_null"}` and `{"op":"not_null"}` for a column of any type. A file
   is skipped by the counts of its manifest entry: no NULL, or nothing but
-  NULL. A row group is skipped by its own NULL count in the same way. A
+  NULL. Its value count has to equal its record count, or the counts do not
+  speak of every row. A row group is skipped by its own NULL count in the same way. A
   missing count, a nested column and a column the file lacks decide nothing,
   and neither do partition values. The row filter reads what the column gives
   each row, the initial default included. A `boolean` column alone or below

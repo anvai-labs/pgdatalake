@@ -575,12 +575,12 @@ fn nulls_keep(
     let Some(&nulls) = data_file.null_value_counts.get(&f.id) else {
         return true;
     };
-    if want_null {
-        nulls != 0
-    } else {
-        // Every count has to agree that the file holds nothing but NULL.
-        nulls != data_file.record_count || data_file.value_counts.get(&f.id) != Some(&nulls)
+    // The counts have to speak of every row. They do not for a column that
+    // its writer lists with none.
+    if data_file.value_counts.get(&f.id) != Some(&data_file.record_count) {
+        return true;
     }
+    nulls != if want_null { 0 } else { data_file.record_count }
 }
 
 /// Can this predicate still match, given the file's column bounds?
@@ -5127,6 +5127,9 @@ mod tests {
             (None, Some(10), true, true),
             (Some(12), Some(10), true, true),
             (Some(12), Some(12), true, true),
+            (Some(0), Some(0), true, true),
+            (Some(2), Some(0), true, true),
+            (None, Some(0), true, true),
             (Some(10), None, true, true),
             (Some(10), Some(-1), true, true),
         ] {

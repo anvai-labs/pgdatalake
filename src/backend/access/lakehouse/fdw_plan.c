@@ -1151,6 +1151,12 @@ static char *TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid);
 #define MAX_ALTERNATIVES 64
 
 /*
+ * The most levels of OR and AND. The reader's JSON parser stops at 128
+ * levels. Each of these takes two, and the plan a worker imports adds some.
+ */
+#define MAX_CONDITION_DEPTH 16
+
+/*
  * The JSON name of a plain column, or NULL for anything else.
  */
 static char *
@@ -1234,6 +1240,28 @@ translate_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bound_relid
 	if (integers != NULL)
 		return psprintf("{\"and\":[%s,%s]}", integers, out.data);
 	return out.data;
+}
+
+/*
+ * How many levels of OR and AND a condition has.
+ */
+static int
+condition_depth(Node *node)
+{
+	int			depth = 0;
+	ListCell   *lc;
+
+	check_stack_depth();
+	if (!is_orclause(node) && !is_andclause(node))
+		return 0;
+	foreach(lc, ((BoolExpr *) node)->args)
+	{
+		/* Max() evaluates its arguments twice. */
+		int			below = condition_depth(lfirst(lc));
+
+		depth = Max(depth, below);
+	}
+	return depth + 1;
 }
 
 /*
@@ -1672,8 +1700,10 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
 	foreach(lc, scan_clauses)
 	{
 		Expr	   *expr = (Expr *) lfirst(lc);
-		char	   *clause = TranslateQual(expr, tupdesc, bound_relid);
+		char	   *clause = NULL;
 
+		if (condition_depth((Node *) expr) <= MAX_CONDITION_DEPTH)
+			clause = TranslateQual(expr, tupdesc, bound_relid);
 		if (clause != NULL)
 		{
 			if (!first_pred)

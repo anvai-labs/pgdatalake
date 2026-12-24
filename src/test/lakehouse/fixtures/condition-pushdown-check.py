@@ -11,6 +11,8 @@ PostgreSQL 17 to 19). A heap table with the same rows gives each answer.
   one      the rows in one file of row groups of four, without either: the
            statistics of a row group and the row filter decide
   bare     a file from before every column but `i` was added: they read NULL
+  wide     three files of 20,000 rows, for the requests a scan sends
+  pairs    texts that a column of a composite type reads
 
 Pins:
   1. Every answer equals the heap table's for random conditions nested up to
@@ -19,6 +21,10 @@ Pins:
   2. Each form reaches the reader: the files and row groups it skips, and the
      rows PostgreSQL still removes, are counted.
   3. An OR with one part the reader cannot know skips nothing at all.
+  4. A condition nested deeper than the reader takes stays with PostgreSQL.
+  5. A scan whose rows the reader drops sends no more requests than one whose
+     rows PostgreSQL drops.
+  6. A composite value of NULLs, which IS NULL holds for, is not lost.
 """
 import importlib.util
 import json
@@ -128,6 +134,11 @@ def build(root, namespace, rows):
         files.append((f"p{first:02d}.parquet", arrays(part, first), (low, high, values, nulls)))
     write(root, namespace, objects, "spread", COLUMNS, files)
     write(root, namespace, objects, "one", COLUMNS, [("one.parquet", arrays(rows, 0), None)], groups=GROUP)
+    wide = [[pa.array([(n * 7919 + file) % 60000 * 2 for n in range(20000)], type=pa.int64()),
+             pa.array(range(file * 20000, (file + 1) * 20000), type=pa.int32())] for file in range(3)]
+    write(root, namespace, objects, "wide", ["b"], [(f"part-{n}.parquet", part, None) for n, part in enumerate(wide)])
+    pairs = [pa.array(["(1,2)", "(,)", None, "(,3)"]), pa.array(range(4), type=pa.int32())]
+    write(root, namespace, objects, "pairs", ["t"], [("pairs.parquet", pairs, None)])
     write(root, namespace, objects, "bare", [], [("bare.parquet", [pa.array(range(ROWS), type=pa.int32())], None)])
     return objects
 
@@ -235,6 +246,19 @@ def reaches(db, rows):
     assert scan(db, "bare", "a IS NOT NULL OR t IS NOT NULL")[2] == 0
 
 
+def nested(levels):
+    text = "a = 3"
+    for n in range(levels):
+        text = f"({text}) {'AND' if n % 2 else 'OR'} a {'<>' if n % 2 else '='} {n % 9 + 3}"
+    return text
+
+
+def requests(db, calls, condition, plan):
+    calls.clear()
+    assert sql(db, plan + f"SELECT count(*) FROM wide WHERE {condition}").split()[-1] == "0", condition
+    return pruning.count_data_gets(calls, db, "wide")
+
+
 if __name__ == "__main__":
     name = f"conditions_{os.getpid()}"
     rows = data()
@@ -242,7 +266,7 @@ if __name__ == "__main__":
     try:
         with TemporaryDirectory() as directory:
             objects = build(Path(directory), name, rows)
-            with pruning.delayed_origins(objects, {}) as (endpoint, _calls):
+            with pruning.delayed_origins(objects, {}) as (endpoint, calls):
                 columns = ", ".join(f"{c} {COLUMNS[c][2]}" for c in COLUMNS) + ", i int"
                 value = lambda r, c: "NULL" if r[c] is None else literal(c, r[c])
                 heap = ", ".join(f"({', '.join(value(r, c) for c in COLUMNS)}, {n})" for n, r in enumerate(rows))
@@ -255,16 +279,29 @@ if __name__ == "__main__":
                     CREATE TABLE heap ({columns}); INSERT INTO heap VALUES {heap};
                     CREATE TABLE heap_bare ({columns}); INSERT INTO heap_bare (i) SELECT generate_series(0, {ROWS - 1});
                 """)
-                for table in ("spread", "one", "bare"):
+                for table in ("spread", "one", "bare", "wide"):
                     sql(name, f"CREATE FOREIGN TABLE {table} ({columns}) SERVER catalog OPTIONS (table '{name}.{table}')")
                 reaches(name, rows)
                 helpers = sql(name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'").strip() == "1"
                 rng = random.Random(11)
                 conditions = [condition(rng, 3) for _ in range(CONDITIONS)]
                 checked = 0
+                sql(name, f"CREATE TYPE pair AS (x int, y int); "
+                          f"CREATE FOREIGN TABLE pairs (t pair, i int) SERVER catalog OPTIONS (table '{name}.pairs')")
+                assert answers(name, "pairs", ["t IS NULL", "t IS NOT NULL"], SERIAL) == ["1,2", "0"]
                 plans = [(SERIAL, conditions), (PARALLEL, conditions[:60])]
                 if helpers:
                     plans.append((SERIAL + "SET lakehouse.scan_helpers = 4; ", conditions[:60]))
+                deep = [nested(n) for n in (5, 16, 17, 40, 63, 64, 200)]
+                deep_want = answers(name, "heap", deep, SERIAL)
+                for plan, _ in plans:
+                    # Nothing but the reader drops rows of the first, nothing but PostgreSQL those of the last.
+                    sent = [requests(name, calls, c, plan) for c in ("b IN (7, 9)", "b < 0 OR b = 11", "b + 0 = 7")]
+                    assert max(sent[:2]) <= sent[2], (plan, sent)
+                    for table in ("spread", "one"):
+                        assert answers(name, table, deep, plan) == deep_want, (table, plan)
+                        checked += len(deep)
+                assert scan(name, "one", nested(5))[1] > 0 and scan(name, "one", nested(40))[1] == 0
                 for twin, tables in (("heap", ("spread", "one")), ("heap_bare", ("bare",))):
                     want = answers(name, twin, conditions, SERIAL)
                     # Conditions that admit every row, or none, prove little.

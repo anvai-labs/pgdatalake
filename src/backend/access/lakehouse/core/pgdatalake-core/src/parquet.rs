@@ -3214,6 +3214,8 @@ pub struct ParquetRows {
     pub(crate) row_groups_total: usize,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
+    /// The file gave a row, whether or not a condition or a delete drops it.
+    pub(crate) read_rows: bool,
     num_rows_in_current: usize,
     /// Absolute position of the current row within the FILE (position
     /// deletes are file-scoped, doc 07).
@@ -3314,6 +3316,7 @@ impl ParquetRows {
             row_groups_total: 0,
             row_filter: None,
             num_rows_in_current: 0,
+            read_rows: false,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
             eq_col_indices: Vec::new(),
@@ -3819,15 +3822,15 @@ impl ParquetRows {
                 .count();
             WindowBudget::for_projection(io.read_window_growth, leaf_count, io.range_ceiling()).map(
                 |mut budget| {
-                    // In an unfiltered (or pruning-only) single row group, each
-                    // selected chunk is consumed in order. Once continuation is
+                    // In a single row group each selected chunk is consumed in
+                    // order. Conditions run on decoded batches and do not change
+                    // that. Once continuation is
                     // observed (batch 1+ of file 1, or at open on a later file),
                     // fill an existing slot in one request instead of repeating
                     // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
                     // (1..=4 leaves) and wide (5..=64 leaves) projections.
                     budget.fill_on_continued_miss = budget.slots >= 1
                         && builder.metadata().num_row_groups() == 1
-                        && predicate.is_none_or(ScanPredicate::is_pruning_only)
                         && deletes.positions.is_empty()
                         && deletes.equality.is_empty()
                         && deletes.deletion_vector.is_none();
@@ -4183,6 +4186,7 @@ impl ParquetRows {
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(Self {
             num_rows_in_current: 0,
+            read_rows: false,
             batches: match selected_rows {
                 Some(rows) => BatchSource::Pruned(batches, rows),
                 None => BatchSource::Reading(batches),
@@ -4260,6 +4264,7 @@ impl ParquetRows {
         let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
         Ok(Self {
             num_rows_in_current: 0,
+            read_rows: false,
             batches: BatchSource::Reading(batches),
             current: None,
             row: 0,
@@ -4332,6 +4337,7 @@ impl ParquetRows {
         };
         self.batch_start_abs = start;
         self.num_rows_in_current = batch.num_rows();
+        self.read_rows |= batch.num_rows() != 0;
         self.current = Some(batch);
         self.row = 0;
         Ok(true)
@@ -13273,12 +13279,20 @@ mod pos_delete_applicability_tests {
         );
 
         // File 2 (io.continued_file = true): 1 suffix footer GET + 3 column GETs = 4 total,
-        // both without predicate and with a PruningOnly join hint.
+        // without predicate, with a PruningOnly join hint and with a condition.
         let join_hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
             field: "c0".into(),
             value: serde_json::json!(0),
         }));
-        for pred in [None, Some(&join_hint)] {
+        // Conditions of the scan itself change nothing about it either.
+        let own = ScanPredicate::Or(vec![
+            ScanPredicate::IsNull { field: "c1".into() },
+            ScanPredicate::Ge {
+                field: "c0".into(),
+                value: serde_json::json!(0),
+            },
+        ]);
+        for pred in [None, Some(&join_hint), Some(&own)] {
             let cont_fix = RangeFixture::new(data.clone());
             let cont_cache = Box::leak(Box::new(BlockCache::new(0)));
             let mut cont_io = cont_fix

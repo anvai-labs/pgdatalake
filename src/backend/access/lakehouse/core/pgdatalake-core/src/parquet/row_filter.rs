@@ -61,6 +61,11 @@ enum Rule {
         column: usize,
         wanted: bool,
     },
+    /// The column equals one of these integers, in ascending order.
+    Integers {
+        column: usize,
+        keys: Vec<i64>,
+    },
     /// The column equals one of these texts. Each value is looked up once,
     /// however long the list is.
     Texts {
@@ -80,7 +85,7 @@ pub(super) struct RowFilter {
 impl RowFilter {
     /// Conditions on fields outside the projection stay with the host.
     pub(super) fn compile(predicate: &ScanPredicate, projection: &[&str]) -> Self {
-        let rules = match Rule::compile(predicate, projection, false) {
+        let rules = match Rule::compile(predicate, projection) {
             Some(Rule::All(rules)) => rules,
             rule => rule.into_iter().collect(),
         };
@@ -100,47 +105,49 @@ impl RowFilter {
 
 /// A rule that does not apply excludes nothing beside others.
 fn all_keep(rules: &[Rule], batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
-    rules
-        .iter()
-        .filter_map(|rule| rule.keeps(batch, columns))
-        .reduce(|a, b| &a & &b)
+    let mut kept: Option<BooleanBuffer> = None;
+    for rule in rules {
+        let Some(more) = rule.keeps(batch, columns) else {
+            continue;
+        };
+        let now = kept.map_or(more.clone(), |kept| &kept & &more);
+        // No further rule can drop a row.
+        if now.count_set_bits() == 0 {
+            return Some(now);
+        }
+        kept = Some(now);
+    }
+    kept
 }
 
 impl Rule {
-    /// `None` for a condition the filter cannot decide. `alternative` is set
-    /// below an OR, where a list of integers is a condition of the host's own:
-    /// what a join adds for coverage stands beside the host's conditions.
-    fn compile(predicate: &ScanPredicate, projection: &[&str], alternative: bool) -> Option<Self> {
+    /// `None` for a condition the filter cannot decide. A list of integers is
+    /// evidence for files and row groups: the host sends the equalities it
+    /// stands for beside it.
+    fn compile(predicate: &ScanPredicate, projection: &[&str]) -> Option<Self> {
         use ScanPredicate as P;
         let place = |field: &String| projection.iter().position(|name| name == field);
         let (field, op, value) = match predicate {
-            P::PruningOnly(_) => return None,
-            P::IntegerIn { field, keys } => {
-                let column = place(field).filter(|_| alternative)?;
-                let equal = |key: &i64| {
-                    Self::Compare(Condition {
-                        column,
-                        op: Op::Eq,
-                        literal: Literal::Integer(*key),
-                    })
-                };
-                return Some(Self::Any(keys.values().iter().map(equal).collect()));
-            }
+            P::PruningOnly(_) | P::IntegerIn { .. } => return None,
             P::And(parts) => {
                 let mut rules = Vec::with_capacity(parts.len());
                 for part in parts {
-                    match Self::compile(part, projection, alternative) {
+                    match Self::compile(part, projection) {
                         Some(Self::All(more)) => rules.extend(more),
                         rule => rules.extend(rule),
                     }
                 }
-                return (!rules.is_empty()).then_some(Self::All(rules));
+                return if rules.len() > 1 {
+                    Some(Self::All(rules))
+                } else {
+                    rules.pop()
+                };
             }
             P::Or(parts) => {
                 // One part that cannot be decided keeps every row.
                 let rules: Vec<_> = parts
                     .iter()
-                    .map(|part| Self::compile(part, projection, true))
+                    .map(|part| Self::compile(part, projection))
                     .collect::<Option<_>>()?;
                 return (!rules.is_empty()).then(|| Self::any(rules));
             }
@@ -172,9 +179,13 @@ impl Rule {
         }))
     }
 
-    /// An OR of `rules`, with the texts one column may equal in one lookup.
+    /// An OR of `rules`, with the texts one column may equal in one lookup,
+    /// and its integers too where they are many.
     fn any(rules: Vec<Self>) -> Self {
+        // A few vector comparisons take less time than a search per row.
+        const FEW: usize = 8;
         let mut parts: Vec<Self> = Vec::with_capacity(rules.len());
+        let mut integers: Vec<(usize, Vec<i64>)> = Vec::new();
         for rule in rules {
             match rule {
                 Self::Compare(Condition {
@@ -193,7 +204,31 @@ impl Rule {
                         parts.push(Self::Texts { column, texts });
                     }
                 }
+                Self::Compare(Condition {
+                    column,
+                    op: Op::Eq,
+                    literal: Literal::Integer(key),
+                }) => match integers.iter_mut().find(|(c, _)| *c == column) {
+                    Some((_, keys)) => keys.push(key),
+                    None => integers.push((column, vec![key])),
+                },
+                Self::Any(more) => parts.extend(more),
                 rule => parts.push(rule),
+            }
+        }
+        for (column, mut keys) in integers {
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.len() > FEW {
+                parts.push(Self::Integers { column, keys });
+            } else {
+                parts.extend(keys.into_iter().map(|key| {
+                    Self::Compare(Condition {
+                        column,
+                        op: Op::Eq,
+                        literal: Literal::Integer(key),
+                    })
+                }));
             }
         }
         Self::Any(parts)
@@ -201,6 +236,20 @@ impl Rule {
 
     fn keeps(&self, batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
         match self {
+            Self::Integers { column, keys } => {
+                let column = batch.column(columns[*column]).as_any();
+                // A row that is NULL stays, as for a comparison.
+                if let Some(a) = column.downcast_ref::<Int32Array>() {
+                    Some(BooleanBuffer::collect_bool(a.len(), |row| {
+                        a.is_null(row) || keys.binary_search(&a.value(row).into()).is_ok()
+                    }))
+                } else {
+                    let a = column.downcast_ref::<Int64Array>()?;
+                    Some(BooleanBuffer::collect_bool(a.len(), |row| {
+                        a.is_null(row) || keys.binary_search(&a.value(row)).is_ok()
+                    }))
+                }
+            }
             Self::Texts { column, texts } => {
                 let column = batch.column(columns[*column]).as_any();
                 // A row that is NULL stays, as for a comparison.
@@ -229,7 +278,12 @@ impl Rule {
                 let mut kept: Option<BooleanBuffer> = None;
                 for rule in rules {
                     let more = rule.keeps(batch, columns)?;
-                    kept = Some(kept.map_or(more.clone(), |kept| &kept | &more));
+                    let now = kept.map_or(more.clone(), |kept| &kept | &more);
+                    // No further part can bring back a row.
+                    if now.count_set_bits() == now.len() {
+                        return Some(now);
+                    }
+                    kept = Some(now);
                 }
                 kept
             }
@@ -834,9 +888,31 @@ mod tests {
             ),
             // A text says nothing about another type, alone or in a list.
             (any(vec![eq("a", json!("1")), eq("a", json!("2"))]), None),
-            // Below an OR a list is a condition; alone it is coverage.
-            (any(vec![list(vec![2, 3]), null("b")]), Some(".111 .11")),
+            // A list is evidence for files and row groups. Its equalities
+            // stand beside it.
+            (any(vec![list(vec![2, 3]), null("b")]), None),
             (list(vec![2, 3]), None),
+            (
+                any(vec![
+                    all(vec![
+                        list(vec![2, 3]),
+                        any(vec![eq("a", json!(2)), eq("a", json!(3))]),
+                    ]),
+                    null("b"),
+                ]),
+                Some(".111 .11"),
+            ),
+            // Many integers are searched, few compared.
+            (
+                any((3..20).rev().map(|n| eq("a", json!(n))).collect()),
+                Some("..11 .11"),
+            ),
+            (
+                any(std::iter::once(null("b"))
+                    .chain((3..20).map(|n| eq("a", json!(n))))
+                    .collect()),
+                Some(".111 .11"),
+            ),
             // What cannot be decided keeps the rows of an OR, and says
             // nothing beside an AND.
             (any(vec![eq("a", json!(1)), unknown()]), None),
@@ -867,6 +943,24 @@ mod tests {
         let mask = RowFilter::compile(&either, &["b"]).keeps(&batch, &[0]);
         let mask: Vec<bool> = mask.unwrap().iter().collect();
         assert_eq!(mask, [false, true, false, true, true, true, true]);
+        // Many integers on a wide column, and on one that has none.
+        let wide: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(1 << 40),
+            None,
+            Some(5),
+            Some(2),
+        ]));
+        let texts: ArrayRef = Arc::new(StringArray::from(vec!["5"; 4]));
+        let batch = RecordBatch::try_from_iter([("a", wide), ("b", texts)]).unwrap();
+        let many = |field: &str| {
+            let keys = (5..20).chain([1 << 40]);
+            any(keys.map(|n: i64| eq(field, json!(n))).collect())
+        };
+        let mask = RowFilter::compile(&many("a"), &["a", "b"]).keeps(&batch, &[0, 1]);
+        let mask: Vec<bool> = mask.unwrap().iter().collect();
+        assert_eq!(mask, [true, true, true, false]);
+        let mask = RowFilter::compile(&many("b"), &["a", "b"]).keeps(&batch, &[0, 1]);
+        assert!(mask.is_none());
         // Two columns of texts each keep a list of their own.
         let (one, two) = (["x", "y", "x", "z"], ["y", "x", "x", "y"]);
         let batch = RecordBatch::try_from_iter([

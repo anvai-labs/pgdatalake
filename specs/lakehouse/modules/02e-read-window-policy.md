@@ -173,8 +173,7 @@ PG session / worker         Rust visible stream        recorded run (local, S3)
   extra bytes and precedes knowledge of the row groups. Validate object length
   and fetch only missing metadata. Unknown lengths retain the HEAD path.
 * Admit immediate data filling and touching runs on the first bulk file only
-  under the existing single-group, unfiltered or pruning-only, delete-free
-  rules. Preserve the page-index, geometry, coalescing switch and total
+  under the existing single-group, delete-free rules. Preserve the page-index, geometry, coalescing switch and total
   retention checks. Otherwise follow budgeted demand. The existing explicit
   on mode has narrow windows and no first-file touching run. Bulk also covers
   5–64 projected leaves. Wider or ambiguous projections retain the decoder
@@ -221,13 +220,13 @@ leaves or ambiguous chunk extents and caps retained growth-window payloads
 at 4 MiB per open file. Projected chunks bound every grown read.
 Legacy header buffers, exact page reads, temporary decode buffers, retained
 output batches and simultaneous readers have separate resource requirements.
-In a single-group scan without row-level reader predicates (`PruningOnly`
-coverage bounds stay eligible) or deletes, both narrow (`1..=4` leaves, 1 MiB
+In a single-group scan without deletes, with or without reader predicates,
+both narrow (`1..=4` leaves, 1 MiB
 slots, `auto` and `budgeted`) and wide (`5..=64` leaves, `budgeted`) paths fill
 an existing slot in one request on a header or boundary miss once continuation
 is observed — after the second physical pull on file 1, and immediately at open
-on later demanded files (`continued_file`, after an earlier file supplied live
-rows to EOF). On later files with declared length `>= 128 KiB`, `read_footer`
+on later demanded files (`continued_file`, after an earlier file gave rows up
+to its EOF, whether or not a condition dropped them). On later files with declared length `>= 128 KiB`, `read_footer`
 fetches a 16 KiB suffix tail so ordinary footers complete in one range GET
 (fetching only the missing non-overlapping prefix if metadata exceeds 16 KiB). The request
 stays inside its own projected chunk. The header stream sees only its ordinary
@@ -235,8 +234,8 @@ small prefix, and an obsolete window is released before a refill. File 1's first
 pull and byte validation follow the ordinary path. The adapter records the
 requested mode for qualification. A later requested file can also merge
 contiguous runs of two or more validated touching projected chunks into one
-retained read. PostgreSQL admits this only after a file that supplied live rows
-to the PostgreSQL adapter reaches EOF. Each run is at most 2 MiB and shares the
+retained read. PostgreSQL admits this only after a file that gave rows
+reaches EOF. Each run is at most 2 MiB and shares the
 existing 4 MiB per-file budget with ordinary windows.
 [Later-file merge](02c-parquet-range-delivery.md#touching-columns-in-a-later-file) [Wide projection
 and cost evidence](08e-iceberg-join-tiles.md#qualification-of-budgeted-read-windows)
