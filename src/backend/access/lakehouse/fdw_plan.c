@@ -1094,14 +1094,47 @@ translate_integer_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bou
 }
 
 /*
+ * The text PostgreSQL prints a finite numeric in: an optional minus, digits,
+ * and at most one point that digits follow. At most 38 digits, which is what
+ * the reader can count, beside the zero PostgreSQL prints before a point.
+ */
+static bool
+plain_decimal(const char *text)
+{
+	const char *p = text;
+	int			digits = 0;
+	bool		point = false;
+
+	if (*p == '-')
+		p++;
+	if (p[0] == '0' && p[1] == '.')
+		p++;
+	for (; *p; p++)
+	{
+		if (*p == '.')
+		{
+			if (point)
+				return false;
+			point = true;
+		}
+		else if (*p >= '0' && *p <= '9')
+			digits++;
+		else
+			return false;
+	}
+	return digits > 0 && digits <= 38 && p[-1] != '.';
+}
+
+/*
  * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
  * not pruning). Integer constants retain their numeric values. A date
  * column pushes against a finite date constant, as days since 1970, and a
  * timestamp column of either kind against a finite constant of its own
- * kind, as microseconds. Floating-point comparisons stay local. Text types push
- * only under the collation rules above; ALL other types (whose
+ * kind, as microseconds. A numeric column pushes against a finite numeric
+ * constant, as decimal text. Floating-point comparisons stay local. Text
+ * types push only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility
  * must not call user-defined output functions.
@@ -1279,6 +1312,47 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 				 * contract carries them.
 				 */
 				return NULL;
+			case NUMERICOID:
+
+				/*
+				 * A numeric column against a finite numeric constant, in the
+				 * text PostgreSQL prints it with and marked as a decimal: its
+				 * digits count 10^scale to a unit, which no layer can tell
+				 * from a plain number. PostgreSQL compares numerics by their
+				 * values, whatever scale each was written with. NaN and the
+				 * infinities print as words, and stay local. A column
+				 * declared with a scale has it sent along: PostgreSQL rounds
+				 * every value to that scale before it compares, so the reader
+				 * decides only where the file counts that same scale.
+				 */
+				{
+					Oid			outfn;
+					bool		isvarlen;
+					const char *raw;
+					int32		typmod = TupleDescAttr(tupdesc, var->varattno - 1)->atttypmod;
+					int			scale;
+
+					getTypeOutputInfo(NUMERICOID, &outfn, &isvarlen);
+					raw = OidOutputFunctionCall(outfn, con->constvalue);
+					if (!plain_decimal(raw))
+						return NULL;
+					if (typmod < (int32) VARHDRSZ)
+					{
+						value_buf = psprintf("{\"decimal\":\"%s\"}", raw);
+						break;
+					}
+
+					/*
+					 * The low eleven bits, signed; no file has a negative
+					 * scale.
+					 */
+					scale = (((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024;
+					if (scale < 0)
+						return NULL;
+					value_buf = psprintf("{\"decimal\":\"%s\",\"column_scale\":%d}",
+										 raw, scale);
+					break;
+				}
 			case TEXTOID:
 			case VARCHAROID:
 			case NAMEOID:

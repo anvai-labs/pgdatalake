@@ -5,11 +5,13 @@
 //! without a rule here and a column outside the projection keep the row, and
 //! the host checks its own condition again.
 use crate::scan::ScanPredicate;
-use anvai_io_contracts::predicate::{date_literal, timestamp_literal};
+use anvai_io_contracts::predicate::{
+    date_literal, decimal_literal, timestamp_literal, DecimalLiteral,
+};
 use arrow::array::{
-    Array, BooleanArray, Date32Array, Datum, Int32Array, Int64Array, LargeStringArray, Scalar,
-    StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
+    Array, BooleanArray, Date32Array, Datum, Decimal128Array, Int32Array, Int64Array,
+    LargeStringArray, Scalar, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
@@ -33,6 +35,8 @@ enum Literal {
     Date(i32),
     /// Microseconds since 1970-01-01.
     Timestamp(i64),
+    /// Its digits, the scale they count, and the scale the host declared.
+    Decimal(DecimalLiteral),
     /// Compared by its UTF-8 bytes. The host sends one only under a collation
     /// that agrees with them.
     Text(String),
@@ -86,7 +90,8 @@ impl RowFilter {
             serde_json::Value::String(s) => Some(Literal::Text(s.clone())),
             value => date_literal(value)
                 .map(Literal::Date)
-                .or_else(|| timestamp_literal(value).map(Literal::Timestamp)),
+                .or_else(|| timestamp_literal(value).map(Literal::Timestamp))
+                .or_else(|| decimal_literal(value).map(Literal::Decimal)),
         };
         let column = projection.iter().position(|name| name == field);
         if let (Some(column), Some(literal)) = (column, literal) {
@@ -158,6 +163,13 @@ impl Condition {
                 };
                 self.compare(&as_micros, &Int64Array::new_scalar(*micros))
             }
+            (DataType::Decimal128(precision, scale), Literal::Decimal(decimal)) => {
+                let unscaled = decimal.on_scale(u32::try_from(*scale).ok()?)?;
+                let one = Decimal128Array::from(vec![unscaled])
+                    .with_precision_and_scale(*precision, *scale)
+                    .ok()?;
+                self.compare(&column, &Scalar::new(one))
+            }
             (DataType::Boolean, Literal::Boolean(b)) => {
                 self.compare(&column, &BooleanArray::new_scalar(*b))
             }
@@ -216,6 +228,10 @@ mod tests {
 
     /// A column, the values it stores, and what the host makes of each.
     type MomentColumn = (ArrayRef, Vec<Option<i64>>, fn(i64) -> i64);
+
+    /// A decimal value as its unscaled digits on the scale of its column.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Unscaled(i128);
 
     fn holds<T: Ord>(op: Op, a: &T, b: &T) -> bool {
         match op {
@@ -433,6 +449,51 @@ mod tests {
             &[true, false],
             |b| json!(b),
         );
+        // A decimal column counts hundredths. `Unscaled` is a value as unscaled
+        // digits on that scale, and each constant is written on it.
+        let stored = [
+            Some(-9_999),
+            None,
+            Some(-100),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(99),
+            Some(9_999),
+        ];
+        let column = Arc::new(
+            Decimal128Array::from(stored.to_vec())
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+        ) as ArrayRef;
+        let cents: Vec<Option<Unscaled>> = stored.iter().map(|v| v.map(Unscaled)).collect();
+        let literals = [-10_000i128, -9_999, -100, -1, 0, 1, 99, 100, 9_999, 10_000];
+        for declared in [None, Some(2)] {
+            check(
+                &column,
+                &cents,
+                &literals.map(Unscaled),
+                |Unscaled(v): &Unscaled| {
+                    let text = format!(
+                        "{}{}.{:02}",
+                        if *v < 0 { "-" } else { "" },
+                        (v / 100).abs(),
+                        (v % 100).abs()
+                    );
+                    match declared {
+                        None => json!({ "decimal": text }),
+                        Some(scale) => json!({ "decimal": text, "column_scale": scale }),
+                    }
+                },
+            );
+        }
+        // A column its host declared another scale keeps every row.
+        let filter = RowFilter::compile(
+            &leaf(Op::Eq, "c", json!({ "decimal": "1.00", "column_scale": 4 })),
+            &["c"],
+        );
+        let batch = RecordBatch::try_from_iter([("c", column.clone())]).unwrap();
+        assert_eq!(filter.keeps(&batch, &[0]), None);
         // A blank at either end, the case, and a difference in the last of many
         // characters all decide.
         let long_a = "ab".repeat(40_000) + "a";
@@ -500,8 +561,26 @@ mod tests {
             json!({ "timestamp": u64::MAX }),
             json!({ "timestamp": null }),
             json!({ "timestamp": 1, "zone": "x" }),
+            json!({ "decimal": "1e2" }),
+            json!({ "decimal": "NaN" }),
+            json!({ "decimal": "1", "zone": 2 }),
+            json!({ "decimal": 1 }),
         ] {
             assert!(RowFilter::compile(&leaf(Op::Eq, "c", literal), &["c"]).is_empty());
+        }
+        // A decimal against a column of another kind, and the other way round.
+        let cents = Arc::new(
+            Decimal128Array::from(vec![1, 2])
+                .with_precision_and_scale(9, 2)
+                .unwrap(),
+        ) as ArrayRef;
+        for literal in [json!(1), json!({ "date": 1 }), json!({ "timestamp": 1 })] {
+            assert_eq!(kept(cents.clone(), Op::Eq, literal), None);
+        }
+        let days = Arc::new(Date32Array::from(vec![1, 2])) as ArrayRef;
+        let numbers = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+        for column in [days, numbers, stamps.clone()] {
+            assert_eq!(kept(column, Op::Eq, json!({ "decimal": "1" })), None);
         }
         let numbers = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
         for literal in [json!("1"), json!(true)] {

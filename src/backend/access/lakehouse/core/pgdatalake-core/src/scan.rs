@@ -21,7 +21,7 @@ use crate::read_root::{check_read_object, ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
 use crate::storage::{S3Options, StorageError, StorageIo};
 pub use anvai_io_contracts::predicate::ScanPredicate;
-use anvai_io_contracts::predicate::{date_literal, timestamp_literal, IntegerSet};
+use anvai_io_contracts::predicate::{date_literal, decimal_literal, timestamp_literal, IntegerSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
@@ -488,6 +488,8 @@ enum BoundVal {
     /// adjacent integers above 2^53 into equal values, which pruned
     /// matching files (13-review blocker #4, reproduced wrong result).
     Int(i64),
+    /// An unscaled decimal, as wide as any precision Iceberg admits.
+    Dec(i128),
     Str(String),
 }
 
@@ -498,6 +500,7 @@ fn decode_bound(bytes: &[u8], ty: &crate::catalog::metadata::IcebergType) -> Opt
     Some(match ty {
         IT::Int | IT::Long => BoundVal::Int(crate::stat_bounds::decode_integer_bound(bytes, ty)?),
         IT::Date => BoundVal::Int(i64::from(i32::from_le_bytes(bytes.try_into().ok()?))),
+        IT::Decimal { .. } => BoundVal::Dec(crate::stat_bounds::be_signed(bytes)?),
         IT::Timestamp | IT::Timestamptz => {
             BoundVal::Int(i64::from_le_bytes(bytes.try_into().ok()?))
         }
@@ -525,6 +528,9 @@ fn coerce_value(
         }
         (IT::Date, value) => BoundVal::Int(i64::from(date_literal(value)?)),
         (IT::Timestamp | IT::Timestamptz, value) => BoundVal::Int(timestamp_literal(value)?),
+        (IT::Decimal { scale, .. }, value) => {
+            BoundVal::Dec(decimal_literal(value)?.on_scale(*scale)?)
+        }
         _ => return None,
     })
 }
@@ -533,6 +539,7 @@ fn cmp_bound(bound: Option<&BoundVal>, other: &BoundVal) -> Option<std::cmp::Ord
     match (bound?, other) {
         (BoundVal::Str(a), BoundVal::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
         (BoundVal::Int(a), BoundVal::Int(b)) => Some(a.cmp(b)),
+        (BoundVal::Dec(a), BoundVal::Dec(b)) => Some(a.cmp(b)),
         _ => None,
     }
 }
@@ -564,7 +571,13 @@ fn bounds_keep(
     // Finite float bounds omit NaNs and cannot prove that a host's predicate fails.
     if !matches!(
         f.r#type,
-        IT::Int | IT::Long | IT::Date | IT::String | IT::Timestamp | IT::Timestamptz
+        IT::Int
+            | IT::Long
+            | IT::Date
+            | IT::String
+            | IT::Timestamp
+            | IT::Timestamptz
+            | IT::Decimal { .. }
     ) {
         return true;
     }
@@ -704,9 +717,10 @@ pub(crate) fn join_domain_narrowed(
 /// The JSON contract for translated C-side quals (slice 15):
 /// `{"op":"eq|lt|le|gt|ge|in","field":name,"value":any}` and
 /// `{"and":[...]}`. A date constant is the value `{"date": days since 1970}`
-/// and a timestamp constant `{"timestamp": microseconds since 1970}`. Anything
-/// else is a hard error so the C side keeps the qual local instead of silently
-/// not pruning.
+/// and a timestamp constant `{"timestamp": microseconds since 1970}`. A decimal
+/// constant is `{"decimal": "digits"}`, with `"column_scale"` where the host
+/// declares one. Anything else is a hard error so the C side keeps the qual
+/// local instead of silently not pruning.
 pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, String> {
     if let Some(items) = v.get("and") {
         let arr = items
@@ -5622,6 +5636,142 @@ mod prune_i64_tests {
             ] {
                 assert!(partition_matches(&spec, &schema, &tuple, &stamp));
             }
+        }
+    }
+
+    /// A decimal constant decides for a decimal field by its bounds, counted
+    /// on the field's scale. It says nothing about a number or a date, neither
+    /// does a number or a date about it, and nothing when its scale is finer
+    /// than the field's or than the scale its host declared for the column.
+    #[test]
+    fn decimal_constants_decide_only_for_decimal_fields() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "amount", "required": false, "type": "decimal(9,2)"},
+                {"id": 2, "name": "price", "required": false, "type": "decimal(20,6)"},
+                {"id": 3, "name": "number", "required": false, "type": "long"},
+                {"id": 4, "name": "day", "required": false, "type": "date"}]
+        }))
+        .unwrap();
+        let leaf = |op: &str, field: &str, value: &serde_json::Value| {
+            predicate_from_json(&serde_json::json!({"op": op, "field": field, "value": value}))
+                .unwrap()
+        };
+        let holds = |op: &str, a: i128, b: i128| match op {
+            "eq" => a == b,
+            "lt" => a < b,
+            "le" => a <= b,
+            "gt" => a > b,
+            _ => a >= b,
+        };
+        // A count of hundredths as PostgreSQL prints it.
+        let hundredths = |cents: i128| {
+            format!(
+                "{}{}.{:02}",
+                if cents < 0 { "-" } else { "" },
+                (cents / 100).abs(),
+                (cents % 100).abs()
+            )
+        };
+        // Iceberg writes a bound in as few bytes as the value needs. The other
+        // field holds eight, which are more than most values need.
+        let bound = |unscaled: i128, field: i32| -> Vec<u8> {
+            match field {
+                1 => {
+                    let bytes = unscaled.to_be_bytes();
+                    let spare = |pair: &&[u8]| {
+                        (pair[0] == 0 && pair[1] < 0x80) || (pair[0] == 0xff && pair[1] >= 0x80)
+                    };
+                    bytes[bytes.windows(2).take_while(spare).count()..].to_vec()
+                }
+                _ => (i64::try_from(unscaled).unwrap()).to_be_bytes().to_vec(),
+            }
+        };
+        for op in ["eq", "lt", "le", "gt", "ge"] {
+            for stored in [-99_999_i128, -1, 0, 1, 1234, 99_999] {
+                let mut file = data_file(0, 0);
+                file.lower_bounds.insert(1, bound(stored, 1));
+                file.upper_bounds.insert(1, bound(stored, 1));
+                // The same value counted on six digits: 12.34 is 1234 at two.
+                let fine = stored * 10_000;
+                file.lower_bounds.insert(2, bound(fine, 2));
+                file.upper_bounds.insert(2, bound(fine, 2));
+                file.lower_bounds.insert(3, stored.to_le_bytes().to_vec());
+                file.upper_bounds.insert(3, stored.to_le_bytes().to_vec());
+                for cents in [-100_000i128, -1, 0, 1, 1235, 100_000] {
+                    // The constant with its hundredths, and as a whole number.
+                    for (text, value) in [
+                        (hundredths(cents), cents),
+                        (hundredths(cents / 100 * 100), cents / 100 * 100),
+                    ] {
+                        let want = holds(op, stored, value);
+                        let at_two = leaf(
+                            op,
+                            "amount",
+                            &serde_json::json!({ "decimal": text.as_str() }),
+                        );
+                        assert_eq!(
+                            bounds_keep(&file, &schema, &at_two),
+                            want,
+                            "{op} {stored} {text}"
+                        );
+                        let six = holds(op, fine, value * 10_000);
+                        let at_six = leaf(
+                            op,
+                            "price",
+                            &serde_json::json!({ "decimal": text.as_str() }),
+                        );
+                        assert_eq!(bounds_keep(&file, &schema, &at_six), six, "{op} {text}");
+                        // Declared at the stored scale it decides as before; declared at
+                        // another, it decides nothing.
+                        let same = leaf(
+                            op,
+                            "amount",
+                            &serde_json::json!({ "decimal": text.as_str(), "column_scale": 2 }),
+                        );
+                        assert_eq!(bounds_keep(&file, &schema, &same), want, "{op} {text}");
+                        let other = leaf(
+                            op,
+                            "amount",
+                            &serde_json::json!({ "decimal": text.as_str(), "column_scale": 1 }),
+                        );
+                        assert!(bounds_keep(&file, &schema, &other), "{op} {text}");
+                    }
+                }
+                // Three digits are finer than the field counts: nothing is decided.
+                for text in ["0.001", "-0.001", "12.345"] {
+                    let finer = leaf(op, "amount", &serde_json::json!({ "decimal": text }));
+                    assert!(bounds_keep(&file, &schema, &finer), "{text}");
+                }
+                for (field, other) in [
+                    ("number", serde_json::json!({ "decimal": "1" })),
+                    ("day", serde_json::json!({ "decimal": "1" })),
+                    ("amount", serde_json::json!(1)),
+                    ("amount", serde_json::json!({ "date": 1 })),
+                    ("price", serde_json::json!({ "timestamp": 1 })),
+                    // Forty digits: wider than 128 bits can count.
+                    (
+                        "amount",
+                        serde_json::json!({ "decimal": "1000000000000000000000000000000000000000" }),
+                    ),
+                ] {
+                    assert!(
+                        bounds_keep(&file, &schema, &leaf(op, field, &other)),
+                        "{field}"
+                    );
+                }
+            }
+            // Bounds wider than any precision, or absent, decide nothing.
+            let mut file = data_file(0, 0);
+            file.lower_bounds.insert(1, [0_u8; 17].to_vec());
+            file.upper_bounds.insert(1, [0_u8; 17].to_vec());
+            let at_two = leaf(op, "amount", &serde_json::json!({ "decimal": "1" }));
+            assert!(bounds_keep(&file, &schema, &at_two));
+            // No bound at all decides nothing either.
+            let mut unbounded = data_file(0, 0);
+            unbounded.lower_bounds.clear();
+            unbounded.upper_bounds.clear();
+            assert!(bounds_keep(&unbounded, &schema, &at_two));
         }
     }
 

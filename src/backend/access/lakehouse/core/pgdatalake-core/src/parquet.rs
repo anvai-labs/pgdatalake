@@ -23,6 +23,7 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 
+use crate::stat_bounds::be_signed;
 use parquet::basic::TimeUnit;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as StdRead};
@@ -2225,14 +2226,10 @@ fn rg_bounds(
     }
     let st = rg.column(idx).statistics()?;
     // The host may read the column as another type: a decimal, binary or uuid
-    // value as text, say. Bytes order text only in a text column, and a
-    // decimal's statistics are unscaled.
+    // value as text, say. Bytes order text only in a text column.
     let column = rg.column(idx).column_descr();
     let (logical, converted) = (column.logical_type_ref(), column.converted_type());
     let is_text = matches!(logical, Some(LogicalType::String)) || converted == ConvertedType::UTF8;
-    if matches!(logical, Some(LogicalType::Decimal { .. })) || converted == ConvertedType::DECIMAL {
-        return None;
-    }
     // parquet 60: min/max are Option (absent stats = Unknown); pruning
     // only on EXACT bounds (writer-emitted, not stale/truncated)
     macro_rules! exact_bounds {
@@ -2247,6 +2244,34 @@ fn rg_bounds(
                 _ => return None,
             }
         };
+    }
+    // A decimal's statistics are its unscaled value, as an INT32, an INT64 or
+    // big-endian bytes. The leaf that compares them asks for the scale the
+    // column names.
+    if matches!(logical, Some(LogicalType::Decimal(_))) || converted == ConvertedType::DECIMAL {
+        let (a, b) = match st {
+            Statistics::Int32(t) => {
+                let (a, b) = exact_bounds!(t);
+                (i128::from(*a), i128::from(*b))
+            }
+            Statistics::Int64(t) => {
+                let (a, b) = exact_bounds!(t);
+                (i128::from(*a), i128::from(*b))
+            }
+            Statistics::ByteArray(t) => {
+                let (a, b) = exact_bounds!(t);
+                (be_signed(a.data())?, be_signed(b.data())?)
+            }
+            // The full length of a bound proves nothing: parquet-cpp before
+            // Arrow 4 compared decimals byte by byte with the wrong sign, and
+            // wrote the result to the newer fields too.
+            Statistics::FixedLenByteArray(t) => {
+                let (a, b) = exact_bounds!(t);
+                (be_signed(a.data())?, be_signed(b.data())?)
+            }
+            _ => return None,
+        };
+        return Some((RgVal::W(a), RgVal::W(b)));
     }
     Some(match st {
         Statistics::Boolean(t) => {
@@ -2319,6 +2344,27 @@ fn rg_timestamp_unit(
     }
 }
 
+/// The scale in which the file counts a column it stores as a decimal, and
+/// `None` for any other column.
+fn rg_decimal_scale(
+    field: &str,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> Option<u32> {
+    use parquet::basic::{ConvertedType, LogicalType};
+    let column = names
+        .iter()
+        .position(|name| *name == field)
+        .and_then(|index| rg.columns().get(index))?;
+    let declared = column.column_descr();
+    let scale = match declared.logical_type_ref() {
+        Some(LogicalType::Decimal(parquet::basic::DecimalType { scale, .. })) => *scale,
+        _ if declared.converted_type() == ConvertedType::DECIMAL => declared.type_scale(),
+        _ => return None,
+    };
+    u32::try_from(scale).ok()
+}
+
 /// Leaf conjunct vs one row group's statistics (three-valued).
 fn rg_leaf_truth(
     field: &str,
@@ -2327,6 +2373,25 @@ fn rg_leaf_truth(
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
 ) -> RgTruth {
+    if let Some(decimal) = anvai_io_contracts::predicate::decimal_literal(value) {
+        // The constant counts on the scale the column names, or the leaf says
+        // nothing.
+        let (Some(scale), Some((RgVal::W(lo), RgVal::W(hi)))) = (
+            rg_decimal_scale(field, rg, names),
+            rg_bounds(field, rg, names),
+        ) else {
+            return RgTruth::Unknown;
+        };
+        let Some(wanted) = decimal.on_scale(scale) else {
+            return RgTruth::Unknown;
+        };
+        return truth_of(rg_interval_satisfies(
+            op,
+            &RgVal::W(wanted),
+            &RgVal::W(lo),
+            &RgVal::W(hi),
+        ));
+    }
     let unit = rg_timestamp_unit(field, rg, names);
     // A plain number counts microseconds for such a column, as it does for the
     // bounds of a file.
@@ -8251,8 +8316,8 @@ mod tests {
 
     /// A host may declare another type than the file's: `text` over a decimal,
     /// binary or uuid field reads the rendered value, whose order is not the
-    /// order of the stored bytes. Only text statistics speak for text, and
-    /// unscaled decimal statistics speak for nothing.
+    /// order of the stored bytes. Only text statistics speak for text, and a
+    /// decimal's only for a decimal constant.
     #[test]
     fn statistics_speak_only_for_values_the_host_compares() {
         use arrow::array::{
@@ -8387,6 +8452,37 @@ mod tests {
         // the bounds of a file.
         assert_eq!(truth("milli", "eq", serde_json::json!(250_000)), yes);
         assert_eq!(truth("milli", "eq", serde_json::json!(250)), no);
+        // A decimal constant speaks to a decimal column in any of the three
+        // shapes it is stored in, counted on the column's scale. The group
+        // holds 2.50 and 10.00.
+        let decimal = |text: &str| serde_json::json!({ "decimal": text });
+        for field in ["short", "long", "wide"] {
+            assert_eq!(truth(field, "eq", decimal("2.50")), yes, "{field}");
+            assert_eq!(truth(field, "eq", decimal("2.5")), yes, "{field}");
+            assert_eq!(truth(field, "eq", decimal("2.5000")), yes, "{field}");
+            assert_eq!(truth(field, "lt", decimal("2.5")), no, "{field}");
+            assert_eq!(truth(field, "le", decimal("2.5")), yes, "{field}");
+            assert_eq!(truth(field, "gt", decimal("9.99")), yes, "{field}");
+            assert_eq!(truth(field, "ge", decimal("10.01")), no, "{field}");
+            assert_eq!(truth(field, "eq", decimal("-1")), no, "{field}");
+            // Finer than the column counts, or declared at another scale.
+            assert_eq!(
+                truth(field, "eq", decimal("2.501")),
+                RgTruth::Unknown,
+                "{field}"
+            );
+            let declared = serde_json::json!({ "decimal": "2.50", "column_scale": 2 });
+            assert_eq!(truth(field, "eq", declared), yes, "{field}");
+            let elsewhere = serde_json::json!({ "decimal": "2.50", "column_scale": 4 });
+            assert_eq!(truth(field, "eq", elsewhere), RgTruth::Unknown, "{field}");
+        }
+        for field in ["number", "plain", "clock", "day", "text", "milli", "micro"] {
+            assert_eq!(
+                truth(field, "eq", decimal("5")),
+                RgTruth::Unknown,
+                "{field}"
+            );
+        }
         // The types they do speak for still exclude the group.
         assert_eq!(
             truth("text", "lt", serde_json::json!("b")),
@@ -8397,6 +8493,86 @@ mod tests {
             truth("number", "lt", serde_json::json!(5)),
             RgTruth::NoMatch
         );
+    }
+
+    /// A decimal's bounds in bytes count when the writer calls both exact. Some
+    /// were cut short, and older writers ordered them wrongly.
+    #[test]
+    fn decimal_bounds_in_bytes_count_when_marked_exact() {
+        use parquet::basic::{ConvertedType, Type as Physical};
+        use parquet::data_type::{ByteArray, FixedLenByteArray};
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::{Statistics, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let schema = |physical| {
+            let column = Type::primitive_type_builder("amount", physical)
+                .with_length(if physical == Physical::BYTE_ARRAY {
+                    -1
+                } else {
+                    4
+                })
+                .with_converted_type(ConvertedType::DECIMAL)
+                .with_precision(9)
+                .with_scale(2)
+                .build()
+                .unwrap();
+            let group = Type::group_type_builder("schema").with_fields(vec![Arc::new(column)]);
+            Arc::new(SchemaDescriptor::new(Arc::new(group.build().unwrap())))
+        };
+        let truth = |schema: &Arc<SchemaDescriptor>, bounds: Statistics, op: &str, text: &str| {
+            let chunk = ColumnChunkMetaData::builder(schema.column(0))
+                .set_statistics(bounds)
+                .build()
+                .unwrap();
+            let group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(vec![chunk])
+                .build()
+                .unwrap();
+            let value = serde_json::json!({ "decimal": text });
+            rg_leaf_truth("amount", op, &value, &group, &["amount"])
+        };
+        let bytes = |data: &[u8]| Some(ByteArray::from(data.to_vec()));
+        // -1.00 to 5.00
+        let (low, high) = ((-100_i32).to_be_bytes(), 500_i32.to_be_bytes());
+        let decided = [
+            ("lt", "-1", RgTruth::NoMatch),
+            ("le", "-1", RgTruth::Match),
+            ("gt", "5", RgTruth::NoMatch),
+            ("ge", "5", RgTruth::Match),
+            ("eq", "5", RgTruth::Match),
+        ];
+
+        // Four fixed bytes, and as few as each value needs.
+        let fixed = schema(Physical::FIXED_LEN_BYTE_ARRAY);
+        let free = schema(Physical::BYTE_ARRAY);
+        for (min_exact, max_exact) in [(true, true), (true, false), (false, true), (false, false)] {
+            for (op, text, want) in decided {
+                let want = if min_exact && max_exact {
+                    want
+                } else {
+                    RgTruth::Unknown
+                };
+                let (min, max) = (bytes(&low), bytes(&high));
+                let bounds = ValueStatistics::new(
+                    min.map(FixedLenByteArray::from),
+                    max.map(FixedLenByteArray::from),
+                    None,
+                    Some(0),
+                    false,
+                )
+                .with_min_is_exact(min_exact)
+                .with_max_is_exact(max_exact);
+                let got = truth(&fixed, Statistics::FixedLenByteArray(bounds), op, text);
+                assert_eq!(got, want, "{op} {text}");
+                let bounds =
+                    ValueStatistics::new(bytes(&low[3..]), bytes(&high[2..]), None, Some(0), false)
+                        .with_min_is_exact(min_exact)
+                        .with_max_is_exact(max_exact);
+                let got = truth(&free, Statistics::ByteArray(bounds), op, text);
+                assert_eq!(got, want, "{op} {text}");
+            }
+        }
     }
 
     #[test]

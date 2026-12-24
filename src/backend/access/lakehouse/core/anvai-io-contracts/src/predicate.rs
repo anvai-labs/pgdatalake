@@ -55,6 +55,71 @@ pub fn timestamp_literal(value: &serde_json::Value) -> Option<i64> {
     object.get("timestamp")?.as_i64()
 }
 
+/// A decimal constant, written `{"decimal": "D"}` with the constant in plain
+/// decimal text, and with `"column_scale": S` when its host declared the
+/// column that scale. The scale is part of the value: a plain number never
+/// stands for a decimal, whose stored digits count another unit per field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecimalLiteral {
+    /// The constant without its point: `10^scale` of these are one unit.
+    pub unscaled: i128,
+    pub scale: u32,
+    /// The scale of the column as the host declared it, if it did.
+    pub column_scale: Option<u32>,
+}
+
+impl DecimalLiteral {
+    /// The constant counted on the scale a file stores its values in. `None`
+    /// when that is not exact: the stored scale is below the constant's, or
+    /// the host declared the column another scale, which makes it round every
+    /// value before it compares.
+    #[must_use]
+    pub fn on_scale(&self, stored: u32) -> Option<i128> {
+        if self.scale > stored || self.column_scale.is_some_and(|declared| declared != stored) {
+            return None;
+        }
+        self.unscaled
+            .checked_mul(10_i128.checked_pow(stored - self.scale)?)
+    }
+}
+
+/// `{"decimal": "D"}`, or that with `"column_scale": S`.
+#[must_use]
+pub fn decimal_literal(value: &serde_json::Value) -> Option<DecimalLiteral> {
+    let object = value.as_object()?;
+    let column_scale = match object.get("column_scale") {
+        None => None,
+        Some(value) => Some(u32::try_from(value.as_u64()?).ok()?),
+    };
+    if object.len() != usize::from(column_scale.is_some()) + 1 {
+        return None;
+    }
+    let text = object.get("decimal")?.as_str()?;
+    let (negative, unsigned) = text
+        .strip_prefix('-')
+        .map_or((false, text), |rest| (true, rest));
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty()
+        || unsigned.ends_with('.')
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    // Zeros at the end of the constant change no value.
+    let kept = fraction.trim_end_matches('0').len();
+    let unscaled: i128 = format!("{whole}{}", &fraction[..kept]).parse().ok()?;
+    Some(DecimalLiteral {
+        unscaled: if negative {
+            unscaled.checked_neg()?
+        } else {
+            unscaled
+        },
+        scale: u32::try_from(kept).ok()?,
+        column_scale,
+    })
+}
+
 impl ScanPredicate {
     /// True when this predicate restricts physical file/row-group coverage only
     /// and compiles to no row-level filter inside the Parquet decoder.
@@ -277,8 +342,83 @@ pub fn bind(schema: &Schema, terms: &[IntegerPredicate]) -> Option<ScanPredicate
 
 #[cfg(test)]
 mod tests {
-    use super::{timestamp_literal, IntegerBuildDomain, INTEGER_SET_MAX};
+    use super::{
+        decimal_literal, timestamp_literal, DecimalLiteral, IntegerBuildDomain, INTEGER_SET_MAX,
+    };
     use serde_json::json;
+
+    /// The constant is its digits and the scale they count; zeros at the end
+    /// change nothing. It counts on a wider scale, never on a narrower one,
+    /// and not at all where its host declared the column another scale.
+    #[test]
+    fn a_decimal_constant_names_its_scale() {
+        let decimal = decimal_literal(&json!({ "decimal": "12.34" })).unwrap();
+        assert_eq!(
+            decimal,
+            DecimalLiteral {
+                unscaled: 1234,
+                scale: 2,
+                column_scale: None,
+            }
+        );
+        for (text, unscaled, scale) in [
+            ("-0.5", -5, 1),
+            ("100", 100, 0),
+            ("12.3400", 1234, 2),
+            ("0.000", 0, 0),
+            ("-0", 0, 0),
+            ("00012.30", 123, 1),
+            (
+                "99999999999999999999999999999999999999",
+                10_i128.pow(38) - 1,
+                0,
+            ),
+        ] {
+            let got = decimal_literal(&json!({ "decimal": text })).unwrap();
+            assert_eq!((got.unscaled, got.scale), (unscaled, scale), "{text}");
+        }
+        let declared = decimal_literal(&json!({ "decimal": "12.34", "column_scale": 2 })).unwrap();
+        assert_eq!(declared.column_scale, Some(2));
+
+        let plain = decimal_literal(&json!({ "decimal": "12.34" })).unwrap();
+        assert_eq!(plain.on_scale(2), Some(1234));
+        assert_eq!(plain.on_scale(6), Some(12_340_000));
+        assert_eq!(plain.on_scale(1), None);
+        assert_eq!(declared.on_scale(2), Some(1234));
+        assert_eq!(declared.on_scale(6), None);
+        // 38 digits have room for one more digit behind the point, and not for two.
+        let wide = decimal_literal(&json!({ "decimal": "10000000000000000000000000000000000000" }))
+            .unwrap();
+        assert_eq!(wide.on_scale(0), Some(10_i128.pow(37)));
+        assert_eq!(wide.on_scale(1), Some(10_i128.pow(38)));
+        assert_eq!(wide.on_scale(2), None);
+
+        for other in [
+            json!({ "decimal": "1e5" }),
+            json!({ "decimal": ".5" }),
+            json!({ "decimal": "1." }),
+            json!({ "decimal": "+1" }),
+            json!({ "decimal": "NaN" }),
+            json!({ "decimal": "Infinity" }),
+            json!({ "decimal": "-Infinity" }),
+            json!({ "decimal": "" }),
+            json!({ "decimal": "-" }),
+            json!({ "decimal": "1.2.3" }),
+            json!({ "decimal": " 1" }),
+            json!({ "decimal": "１" }),
+            // Forty digits: more than 128 bits can hold.
+            json!({ "decimal": "1000000000000000000000000000000000000000" }),
+            json!({ "decimal": 12 }),
+            json!({ "decimal": "1", "zone": 2 }),
+            json!({ "decimal": "1", "column_scale": -1 }),
+            json!({ "decimal": "1", "column_scale": 1.5 }),
+            json!({ "column_scale": 2 }),
+            json!({}),
+            json!(12),
+        ] {
+            assert_eq!(decimal_literal(&other), None, "{other}");
+        }
+    }
 
     /// The unit is part of the value: nothing else is a moment.
     #[test]
