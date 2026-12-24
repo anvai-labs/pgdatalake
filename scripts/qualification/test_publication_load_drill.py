@@ -2,10 +2,10 @@
 
 import unittest
 
-from publication_load_drill import (around_stamp, bound_seconds, expected_policy, judge,
-                                    ledger_lags, literal, parse_ledger, percentile,
-                                    server_wide, setting_seconds, sleep_seconds, summarize)
-
+from publication_load_drill import (around_stamp, bound_seconds, delay_option,
+                                    expected_policy, judge, ledger_lags, literal,
+                                    parse_ledger, percentile, server_wide, setting_seconds,
+                                    settle_seconds, sleep_seconds, summarize)
 
 class FakeDb:
     """Answers the three questions setting_seconds asks, in order."""
@@ -82,6 +82,26 @@ class BoundTests(unittest.TestCase):
         self.assertEqual(expected_policy(None, 3600), (3600, "instance"))
         with self.assertRaises(SystemExit):
             expected_policy(None, None)
+
+
+    def test_a_delay_under_the_earlier_sleep_waits_for_one_scan(self):
+        # the worker slept by lag and instance delay before the table existed
+        self.assertEqual(settle_seconds(5, 30, 3600), 32)
+        self.assertEqual(settle_seconds(5, 30, 20), 22)
+        self.assertEqual(settle_seconds(5, 30, None), 32)
+        self.assertEqual(settle_seconds(5, 0, 3600), 0)
+        self.assertEqual(settle_seconds(5, 5, 3600), 0)
+        self.assertEqual(settle_seconds(60, 30, 3600), 0)
+        self.assertEqual(settle_seconds(5, 30, 5), 0)
+        self.assertEqual(settle_seconds(5, 6, None), 8)
+
+    def test_the_table_option_and_its_range(self):
+        self.assertEqual(delay_option(None), "")
+        self.assertEqual(delay_option(5), ", publish_max_delay = '5s'")
+        self.assertEqual(delay_option(2592000), ", publish_max_delay = '2592000s'")
+        for bad in (4, 0, -1, 2592001):
+            with self.assertRaises(SystemExit):
+                delay_option(bad)
 
 
 class SettingReadTests(unittest.TestCase):

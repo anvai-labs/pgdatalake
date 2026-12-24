@@ -17,6 +17,15 @@ sleep is never under one second, so
 Another opted-in table with a shorter delay shortens the sleep further; the
 bound does not count on that.
 
+The worker learns a table's delay at a scan that sees the table. Until then
+it sleeps by publish_max_lag and the instance's delay alone, so the first
+rows of a new table with a shorter delay can wait that long. The bound above
+describes the worker after that scan. When --delay is shorter than that
+earlier sleep, the drill therefore waits one such sleep and two seconds more
+between creating its table and the first insert. It assumes the worker scans
+within that time; a cycle that takes longer than two seconds can break that,
+and the first rows then exceed the bound.
+
 A worker that finds a segment just short of its deadline wakes again one
 floor second later, so a segment can wait publish_max_delay + 1 second for
 the claim on a healthy worker. What the bound leaves for the publish itself
@@ -67,8 +76,9 @@ may not have that value. It also refuses to run as another role than the
 worker's (the worker connects as the bootstrap superuser): it has only been
 run as that role. A delay set on the table is in the catalog, where the
 worker reads it too; the drill checks after creating the table that
-`lakehouse.publish_policy` reports the delay and the source it expects. It cannot see a worker that still runs with a role
-or database setting since removed; restart the worker after such a change. It does not look for
+`lakehouse.publish_policy` reports the delay and the source it expects. It
+cannot see a worker that still runs with a role or database setting since
+removed; restart the worker after such a change. It does not look for
 other tables with pending work in the database; one worker serves them all,
 so run it in a database where it is alone.
 
@@ -142,6 +152,29 @@ def sleep_seconds(delay_s, lag_s, instance_delay_s=None):
 def bound_seconds(delay_s, lag_s, instance_delay_s=None):
     """The gate's bound: the table's delay plus one worker sleep."""
     return delay_s + sleep_seconds(delay_s, lag_s, instance_delay_s)
+
+
+MAX_DELAY_S = 30 * 24 * 3600    # the longest publish_max_delay the server takes
+SETTLE_MARGIN_S = 2
+
+
+def settle_seconds(delay_s, lag_s, instance_delay_s=None):
+    """How long to wait after creating the table before the first insert, so
+    that the worker has scanned once with the table present. Zero when the
+    table's delay is no shorter than the sleep the worker was already in."""
+    earlier = lag_s if instance_delay_s is None else min(lag_s, instance_delay_s)
+    earlier = max(1, earlier)
+    return earlier + SETTLE_MARGIN_S if delay_s < earlier else 0
+
+
+def delay_option(delay_s):
+    """The table option for --delay, or nothing when the table follows the
+    instance."""
+    if delay_s is None:
+        return ""
+    if not 5 <= delay_s <= MAX_DELAY_S:
+        raise SystemExit(f"--delay must be from 5 to {MAX_DELAY_S} seconds")
+    return f", publish_max_delay = '{delay_s}s'"
 
 
 def server_wide(source):
@@ -389,8 +422,8 @@ def main(argv=None):
     ap.add_argument("--duration", type=int, default=600,
                     help="seconds of inserting (default 600)")
     ap.add_argument("--delay", type=int,
-                    help="publish_max_delay of the drill's table in seconds, 5 or more"
-                         " (default: none, the table follows the instance)")
+                    help="publish_max_delay of the drill's table in seconds, from 5 to"
+                         " 2592000 (default: none, the table follows the instance)")
     ap.add_argument("--dbname", default=os.environ.get("PGDATABASE", "postgres"))
     ap.add_argument("--psql", default=os.environ.get("PSQL", "psql"))
     ap.add_argument("--catalog", default="http://localhost:8181/catalog")
@@ -411,8 +444,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.rate <= 0 or args.duration <= 0:
         ap.error("--rate and --duration must be positive")
-    if args.delay is not None and args.delay < 5:
-        ap.error("--delay must be 5 or more")
+    table_delay = delay_option(args.delay)
 
     db = Psql(args.psql, args.dbname)
     if db.value("SELECT count(*) FROM pg_stat_activity"
@@ -446,7 +478,6 @@ def main(argv=None):
     created_namespace = create_remote(args.catalog, prefix)
     created_sql = False
     try:
-        table_delay = "" if args.delay is None else f", publish_max_delay = '{args.delay}s'"
         db.run(f"""
             CREATE FOREIGN DATA WRAPPER {WRAPPER}
                 HANDLER lakehouse.lakehouse_fdw_handler;
@@ -470,6 +501,8 @@ def main(argv=None):
         if policy[:2] != [str(delay_s), delay_source]:
             raise SystemExit(f"the drill's table has the delay {policy[0] or 'off'}"
                              f" from '{policy[1]}', not {delay_s} from '{delay_source}'")
+        settle_s = settle_seconds(delay_s, lag_s, instance_delay_s)
+        time.sleep(settle_s)
 
         # appended to and read by one thread each; read here after the join
         ages, loads = [], []
@@ -597,6 +630,7 @@ def main(argv=None):
             },
             "bound_s": bound_s,
             "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay if on))",
+            "waited_before_first_insert_s": settle_s,
             "load": {
                 "declared_rate_per_s": args.rate,
                 "declared_duration_s": args.duration,
