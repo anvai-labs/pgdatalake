@@ -1145,8 +1145,8 @@ adds C descriptors. Its reserved caller share remains separate.
   On x86-64 Linux with glibc, pass the unoptimized Rust unit test
   executable with debug symbols to the optional
   [GDB probe](../../../src/test/lakehouse/fixtures/scan-helper-index-order.py).
-  It follows the allocation across moves and checks six free and
-  refund pairs. Use the same source revision for the probe and binary.
+  It follows the allocation across moves and checks seven free
+  and refund pairs. Use the same source revision for the probe and binary.
 * A funded worker debits its pool before constructing any column.
   Charge each projected occurrence and all physical rows, including
   deleted rows when a batch has survivors. Skip private equality keys.
