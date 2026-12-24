@@ -97,7 +97,7 @@ class Qualification(unittest.TestCase):
                 self.assertIn("--example " + helper, commands)
 
     def test_fixture_pulls_use_read_only_ghcr_access_before_build_setup(self):
-        for name in ("fork-tests", "stock-tests"):
+        for name in ("fork-tests", "stock-tests", "stock-pg18-tests"):
             job = JOBS[name]
             self.assertEqual(job["permissions"], {"contents": "read", "packages": "read"})
             setup = next(step for step in job["steps"]

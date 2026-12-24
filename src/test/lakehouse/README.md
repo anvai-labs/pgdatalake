@@ -48,7 +48,7 @@ milestone gates and specs/lakehouse/RULES.md §9 for the smoke-test ceremony.
 
 ## Fixture registry
 
-Both integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).
+The integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).
 Maintainers can preview a replacement with the `LAKEHOUSE_FIXTURE_IMAGES`
 repository variable. A fork pull request can run without repository
 variables, so update the checked-in manifest to roll out new digests to
@@ -73,7 +73,7 @@ python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake
 
 In the [GHCR fixture package settings](https://github.com/orgs/anvai-labs/packages/container/pgdatalake-fixtures/settings),
 grant `anvai-labs/pgdatalake` at least **Read** under **Manage Actions access**.
-The package can stay private. Both integration jobs use their read-only
+The package can stay private. The integration jobs use their read-only
 `GITHUB_TOKEN` to authenticate to GHCR, including on fork pull requests.
 Publish only upstream public fixture images to this package because fork
 workflows can pull its contents. Verify each manifest reference from an

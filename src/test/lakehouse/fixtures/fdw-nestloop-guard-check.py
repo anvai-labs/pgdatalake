@@ -23,6 +23,8 @@ Verifies that `lakehouse.nestloop_guard` (PGC_USERSET, default on):
      copy.
 
 Runs on both fork and stock PG19 clusters using an in-process HTTP origin.
+On stock PG18 the guard is not built: the check is only that its setting is
+not defined.
 """
 import json
 import os

@@ -14,12 +14,12 @@ and 18 and the features each omits", decided in
 1. A shared source names a shim from `pg_compat.h`. It does not test
    `PG_VERSION_NUM` for an interface that has a shim there. The version
    tests that remain in shared sources are listed below the table.
-2. A shim keeps the newest major's call shape. The fork and PostgreSQL 19
-   take the first branch of every block.
+2. A shim keeps the newest major's call shape. In `pg_compat.h` the fork
+   and PostgreSQL 19 take the first branch of every block.
 3. A feature that a major cannot carry is switched off as a whole by a
    `LAKEHOUSE_PG_HAS_*` macro, and this module names it. Its settings are
-   not defined on that major, and a fixture checks there that `SHOW` of
-   each setting fails.
+   not defined on that major, and a fixture checks on a new cluster
+   there that `SHOW` of each setting fails.
 4. The stock [`Makefile`](../../../src/backend/access/lakehouse/stock/Makefile)
    accepts a `pg_config` whose version starts with `18.` or `19.` and
    refuses any other, including pre-releases.
@@ -55,9 +55,11 @@ Both need planner interfaces that PostgreSQL 19 added
 | Join-count estimates (`lakehouse.join_count_estimates`, `join_count_capture`, `join_count_session`) | Planner extension state, `joinrel_setup_hook` and `planner_shutdown_hook`. | The planner half is not built. The capture half is compiled and can never run, because none of the three settings is defined. |
 
 The package does not reserve the `lakehouse.` prefix. On 18, PostgreSQL
-therefore accepts `SET` and `ALTER SYSTEM SET` of an omitted setting as a
-placeholder that nothing reads; `SHOW` in a session that has not set it
-fails.
+therefore accepts an omitted name as a placeholder that nothing reads,
+from `SET`, `ALTER SYSTEM SET`, a role or database setting or the
+connection options, and `SHOW` then returns that value. `SHOW` fails only
+where nothing has set the name, which is what the fixtures check on a
+new cluster.
 
 The grouped-membership cost estimate sets a path strategy mask on
 PostgreSQL 19 and leaves the join data zeroed on 18.
@@ -78,9 +80,11 @@ that the setting is not defined and stops; none of its plan and result
 comparisons runs. The join-count part of the distinct fixture creates its
 tables, checks that the three settings are not defined and stops.
 
-Not run on PostgreSQL 18: the embedded-reader fixtures, the performance
-probes, the scoped TLS fixture, dump and restore across majors, and any
-benchmark. No plan was compared between the two majors. The
+Not run on PostgreSQL 18: the other steps of CI's stock job (the
+embedded-reader fixtures, the embedded wheel check, the Glue emulator
+check, the Airflow demo, the local-run Arrow and catalog-run replay
+checks, the performance probes and the scoped TLS fixture), dump and
+restore across majors, and any benchmark. No plan was compared between the two majors. The
 [stock reader receipt](10-downstream-handoff.md) names the PostgreSQL 19
 profile alone: both fixtures that write a receipt refuse `--receipt` on
 18, and no receipt exists for 18.

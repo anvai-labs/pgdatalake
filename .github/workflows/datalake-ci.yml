@@ -1,5 +1,5 @@
 # PR compatibility gate. Push smoke runs in docs-sentinel.yml.
-# Manual dispatch forces both suites. See specs/lakehouse/10-testing.md §1a.
+# Manual dispatch forces every suite. See specs/lakehouse/10-testing.md §1a.
 name: datalake-ci
 
 on:
