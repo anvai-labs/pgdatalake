@@ -1,8 +1,8 @@
 # Stock package on more than one PostgreSQL major
 
 **2026-12-24 · PostgreSQL 18 and 17 implemented.**
-The stock package builds against PostgreSQL 17, 18 and 19 from the same shared
-sources. Most differences between the majors are in one header,
+The stock package builds against PostgreSQL 17 (17.6 or later), 18 (18.4 or
+later) and 19 from the same shared sources. Most differences between the majors are in one header,
 [`pg_compat.h`](../../../src/backend/access/lakehouse/pg_compat.h). This is
 the first step of the
 [R1 train](../12-roadmap.md#release-trains) item "builds for PostgreSQL 17
@@ -29,9 +29,12 @@ and 18 and the features each omits", decided in
    or an `#ifdef` test; the fork build has its tests only.
 4. The stock [`Makefile`](../../../src/backend/access/lakehouse/stock/Makefile)
    accepts a `pg_config` whose version starts with `17.`, `18.` or `19.`
-   and refuses any other, including pre-releases. On 17 it refuses 17.0
-   to 17.5: `fdw_stats.c` calls `all_rows_selectable`, which the server
-   headers declare from 17.6 on.
+   and refuses any other, including pre-releases. It also refuses a
+   minor below 17.6 or, on 18, below 18.4, by the server's version
+   number: `fdw_stats.c` calls `all_rows_selectable`, which the server
+   headers declare from 17.6 on, and `cte_pred_pushdown.c` calls
+   `collations_agree_on_equality`, which they declare from 18.4 on (17
+   does not build that file).
 
 ## Shims
 
@@ -100,7 +103,7 @@ with the grouping range table entry that PostgreSQL 18 added.
 |---|---|
 | CTE pivot (`lakehouse.cte_pivot`) | Not built. The setting is not defined. |
 | CTE predicate pushdown (`lakehouse.cte_predicate_pushdown`) | Not built. The setting is not defined. |
-| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | `grouped_membership.c` is not built and the settings are not defined. The group estimate and pair statistics functions in `fdw_distinct.c` are compiled and cannot be reached. |
+| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | `grouped_membership.c` is not built and the settings are not defined. The group estimate function in `fdw_distinct.c` and the pair statistics functions in `fdw_pair_stats.c` are compiled and have no caller. |
 | Distinct refresh (`lakehouse.refresh_distinct`) | The function exists and raises `0A000`: it stores its result with `pg_restore_attribute_stats`, which PostgreSQL 18 added. |
 
 The aggregate pull-up stays on.
@@ -117,7 +120,9 @@ fixture checks that the refresh raises its error and that
 stops. The sampling fixture checks that `lakehouse.grouped_membership` is
 not defined, runs its three ANALYZE passes with their statistics
 assertions, and skips every plan decision and the role and scope steps
-that exist only for those decisions. The nested-loop guard fixture is as
+that exist only for those decisions. One assertion in the skipped part
+does not depend on grouped membership: the dynamic-statistics message
+for a malformed count. The nested-loop guard fixture is as
 on 18. The same run built the package on PostgreSQL 18.7 and 19.0,
 installed it into private copies of those installs and passed the same
 19 fixtures on each.
