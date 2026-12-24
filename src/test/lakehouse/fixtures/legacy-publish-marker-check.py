@@ -34,8 +34,9 @@ table after each recovery:
                           the install script minted (a configuration sequence
                           is dumped as setval). C2. the no-Conflict window with
                           a grown set -> Overlap -> restart, only the new
-                          segment emitted. G. 260 segments -> two marked
-                          batches. H. a publish failing with its marker armed
+                          segment emitted. G. 3600 segments -> one snapshot
+                          with one file, and the recoveries of A, B and K
+                          against its compact note. H. a publish failing with its marker armed
                           (caught in a subtransaction) leaves no marker behind
                           for the transaction's own commit.
                           J. a table carrying a snapshot
@@ -557,38 +558,92 @@ def main():
         drop_remote_table(prefix, ns)
 
     # ------------------------------------------------------------ G
-    # more than LAKEHOUSE_PUBLISH_BATCH_MAX (256) segments: consecutive
-    # marked batches, one snapshot each, every segment flipped to its own
+    # Many small commits become one snapshot with one file: a batch takes as
+    # many segments as its note has room for (segment_note.rs). Above 256
+    # segments the note stores the ids as steps and one digest per 16.
+    def commit_rows(namespace, first, last):
+        """One transaction, and so one segment, per row."""
+        psql("SET lakehouse.write_mode = 'staged'; SET synchronous_commit = off;\n"
+             + "\n".join(f"INSERT INTO {namespace}_t VALUES ({i}, 'v{i}');" for i in range(first, last + 1)))
+
+    def rows_seen(namespace):
+        """Rows, and distinct rows: a segment sent twice makes them differ."""
+        return psql(f"SELECT count(*) || '/' || count(DISTINCT id) FROM {namespace}_t;").stdout.strip()
+
+    def snapshots_of(namespace):
+        found = remote_table(prefix, namespace, "events")["metadata"].get("snapshots", [])
+        return sorted(found, key=lambda s: s["sequence-number"])
+
+    def lose_flips(namespace, base, where="true"):
+        """The ledger as a crash after the catalog commit leaves it."""
+        psql(f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+             f" WHERE relid = '{namespace}_t'::regclass AND {where};"
+             f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base}"
+             f" WHERE relid = '{namespace}_t'::regclass;")
+
     ns = "lpmg_" + uuid.uuid4().hex[:10]
-    table = f"{ns}.events"
     create_remote_table(prefix, ns)
     try:
-        setup(ns, CATALOG[1], table)
-        inserts = "\n".join(f"INSERT INTO {ns}_t VALUES ({i}, 'v{i}');" for i in range(1, 261))
-        psql("SET lakehouse.write_mode = 'staged';\n" + inserts)
-        before = ledger(ns)
-        assert len(before) == 260 and all(l.endswith(":false:-") for l in before), len(before)
+        setup(ns, CATALOG[1], f"{ns}.events")
+        commit_rows(ns, 1, 3600)
+        assert len(ledger(ns)) == 3600
         published, snap_g, outcome = publish_table_receipt(f"{ns}_t")
-        assert (published, outcome) == ("260", "published"), (published, snap_g, outcome)
-        by_snap = {}
-        for l in ledger(ns):
-            seg_id, flag, snap = l.split(":")
-            assert flag == "true", l
-            by_snap.setdefault(snap, []).append(int(seg_id))
-        assert snap_g in by_snap, (snap_g, list(by_snap))
-        sizes = sorted(len(v) for v in by_snap.values())
-        assert sizes == [4, 256], sizes
-        snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
-        assert sorted(snaps) == sorted(int(k) for k in by_snap), (sorted(snaps), list(by_snap))
-        for snap, seg_ids in by_snap.items():
-            assert int(snaps[int(snap)]["summary"]["added-data-files"]) == 1, snaps[int(snap)]
-            stamped = snaps[int(snap)]["summary"]["pgdatalake.segment-ids"]
-            assert [int(x) for x in stamped.split(",")] == sorted(seg_ids), (snap, stamped)
-        assert snaps[max(snaps)]["parent-snapshot-id"] == min(snaps)
-        rows = psql(f"SELECT count(*) FROM {ns}_t;").stdout.strip()
-        assert rows == "260", rows
-        results.append("G: 260 segments -> two marked batches (256 + 4), one snapshot each, all 260 flipped and readable")
+        assert (published, outcome) == ("3600", "published"), (published, snap_g, outcome)
+        (only,) = snapshots_of(ns)
+        assert str(only["snapshot-id"]) == snap_g and int(only["summary"]["added-data-files"]) == 1, only["summary"]
+        assert "pgdatalake.segment-ids" not in only["summary"], sorted(only["summary"])
+        note = sum(len(only["summary"][k]) for k in ("pgdatalake.segment-steps", "pgdatalake.segment-group-digests"))
+        assert note < 8192, note
+        assert {l.split(":", 1)[1] for l in ledger(ns)} == {f"true:{snap_g}"}
+        assert rows_seen(ns) == "3600/3600", rows_seen(ns)
+        # G2: every flip lost, and the set grown since: the note says what
+        # landed, and only the new rows are sent
+        lose_flips(ns, "NULL")
+        commit_rows(ns, 3601, 3602)
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert "do not match" not in run.stderr, run.stderr
+        snaps = snapshots_of(ns)
+        assert [s["summary"]["added-records"] for s in snaps] == ["3600", "2"], [s["summary"] for s in snaps]
+        assert rows_seen(ns) == "3602/3602", rows_seen(ns)
+        # G3: a plain and a compact note in one table, the flips of both lost
+        lose_flips(ns, "NULL")
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert "do not match" not in run.stderr and len(snapshots_of(ns)) == 2, run.stderr
+        assert rows_seen(ns) == "3602/3602", rows_seen(ns)
+        # G4: the catalog's tail lost with some segments of the last group:
+        # segments 3585 to 3600 are the 225th group of 16. The seven kept of
+        # it are sent again, the documented bound; every other group is ours
+        ids = [l.split(":")[0] for l in ledger(ns)]
+        base = snapshots_of(ns)[0]["snapshot-id"]
+        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass"
+             f" AND seg_id > {ids[3590]};")
+        lose_flips(ns, "NULL")
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert f"snapshot {base} of this database's ledger lists segments" in run.stderr, run.stderr
+        assert snapshots_of(ns)[-1]["summary"]["added-records"] == "7", snapshots_of(ns)[-1]["summary"]
+        assert rows_seen(ns) == "3609/3602", rows_seen(ns)
+        results.append(f"G: 3600 commits -> one snapshot, one file, a note of {note} bytes; lost flips reconcile by it "
+                       "(grown set, both kinds of note), and a group that lost a segment is sent again")
     finally:
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # G5: the unknown outcome of A for a large batch: the reply is lost, the
+    # next publish finds the note and commits nothing
+    ns = "lpmg_" + uuid.uuid4().hex[:10]
+    create_remote_table(prefix, ns)
+    gateway, state = run_gateway("lose_first", f"/namespaces/{ns}/tables/events")
+    try:
+        setup(ns, gateway.server_port, f"{ns}.events")
+        commit_rows(ns, 1, 300)
+        publish_expecting_unknown(f"{ns}_t")
+        assert len(snapshots_of(ns)) == 1 and all(":false:" in l for l in ledger(ns))
+        published, snap_g, outcome = publish_table_receipt(f"{ns}_t")
+        assert published == "300" and state["posts"] == 1, (published, outcome, state["posts"])
+        assert len(snapshots_of(ns)) == 1 and rows_seen(ns) == "300/300", rows_seen(ns)
+        results.append("G5: a large batch whose reply is lost -> reconciled by its note, nothing committed twice")
+    finally:
+        gateway.shutdown()
         drop_local(ns)
         drop_remote_table(prefix, ns)
 

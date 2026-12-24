@@ -93,6 +93,7 @@ values can make the estimate inaccurate.
 | `ffi/managed_read.rs` | `pg_datalake_managed_read_*`: observe (one bounded catalog observation, certifies main ancestry), pin accessors, `select_cut` (compatible-pin overlay selection), `plan_exact` (consumes the observation into a scan session), `prove_pending` (#88 head-only verifier) |
 | `ffi/native_send.rs` | Publication append proposal/submission FFI |
 | `managed_visibility/` | `ancestry.rs` (certified pin chain), `pending.rs` (`prove_pending_head`: verifies an authorized publication against fresh metadata; cumulative segment IDs **only** when the attempt equals the certified head) |
+| `catalog/segment_note.rs` | The note a published snapshot carries about its ledger segments: its two forms, its size and the batch that follows from it |
 | `scan.rs` / `session.rs` | Pin-scoped scan planning, delete resolution, catalog/storage session client |
 | `writer.rs` / `snapshot_write.rs` | Staged append payload assembly (sealed segments) and prepared snapshot proposals |
 | `publication_claim.rs` / `publication_transport.rs` / `publication_worker.rs` | Claim records and their catalog trait, single-attempt HTTP transport, and the worker loop behind the reply-loss barrier |
