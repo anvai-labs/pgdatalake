@@ -2153,7 +2153,7 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_next(
 // owns. Both are heap buffers that stay in place when their owner moves, and
 // nothing writes to them. `FileBatch` and `OutputBatch` carry those arrays
 // beside it, and the caller keeps both until its next pull.
-unsafe impl Send for crate::parquet::ColumnViews {}
+unsafe impl Send for crate::scan_helpers::ColumnViews {}
 
 /// The text PostgreSQL would read. The arrays behind `col` must be alive.
 #[cfg(test)]

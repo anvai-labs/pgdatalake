@@ -807,10 +807,12 @@ scan helpers build their `FileBatch` from them, as
 and without the feature still 8 in 19. No Reader module names a host module
 outside its tests. Everything else stays frozen.
 
-**One more thing the split has to solve.** `ffi` declares
-`parquet::ColumnViews` to be `Send`, because only `ffi` may contain unsafe
-code. Rust refuses that for a type of another crate. The trial ran before
-that type existed, so it did not show this.
+**Converted columns, 2026-12-24.** The owner lifted the freeze for one more
+step. `ffi` declared `parquet::ColumnViews` to be `Send`, because only `ffi`
+may contain unsafe code. Rust refuses that for a type of another crate. The
+type now belongs to the scan helpers, the only code that sends it to another
+thread. Parquet returns the plain columns in `BatchParts`. The link counts
+stay as they were.
 
 **To respect when resuming.**
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::scan_helpers::TIMEOUT;
+use crate::scan_helpers::{ColumnViews, TIMEOUT};
 use arrow::array::{ArrayRef, BinaryArray, Int64Array};
 use arrow::record_batch::RecordBatch;
 use std::cell::Cell;
@@ -61,7 +61,7 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
             &["n".into()],
             &(0..b.data.num_rows() as u32).collect::<Vec<_>>(),
         );
-        Some(crate::parquet::ColumnViews::new(cols.unwrap()))
+        Some(ColumnViews::new(cols.unwrap()))
     };
     let mut b = batch(0, 0);
     let bare = b.charge().unwrap();
@@ -706,6 +706,7 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
         let pending = || {
             let batch = FileBatch::next(&mut cursor(), 0).unwrap().unwrap();
             assert_eq!(credit.free(), 1024);
+            assert!(batch.view.is_none(), "nothing funded converted columns");
             batch
         };
 
@@ -759,7 +760,12 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
         drop(last);
         assert_eq!(credit.free(), 1536);
 
-        let (output, _) = pending().transfer(1536).unwrap();
+        // The transfer copies the arrays, so columns that point into the old
+        // ones must not reach the caller.
+        let mut batch = pending();
+        batch.view = Some(ColumnViews::new(Vec::new()));
+        let (output, _) = batch.transfer(1536).unwrap();
+        assert!(output.view.is_none());
         let last = output.live_idx.slice(127, 1);
         drop(output);
         assert_eq!(credit.free(), 0);

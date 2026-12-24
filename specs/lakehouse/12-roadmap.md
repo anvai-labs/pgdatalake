@@ -264,10 +264,11 @@ is frozen, and in particular the lease and credit ports among its
 executes ScanUnits, hosts that use the admission port, and the move of the
 files to `anvai-io-reader`. This holds for
 [06e](modules/06e-lake-io-transition.md) too, whose step B Groups 3 to 5 of
-06h refine. The owner allowed two exceptions on 2026-12-23, neither of them a
+06h refine. The owner allowed three exceptions by 2026-12-24, none of them a
 restart of the track:
 [preparing changes](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22)
-that cut the Reader's links to the C interface and to the scan helpers.
+that cut the Reader's links to the C interface and to the scan helpers, and
+that moved the helpers' converted columns out of the Reader.
 A frozen track restarts only when
 the owner names it; the R2 gate passing is the occasion to ask.
 
