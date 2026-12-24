@@ -181,6 +181,14 @@ class JoinReuse(unittest.TestCase):
             self.assertGreater(batch["capture"]["cpu_ticks"], batch["plain"]["cpu_ticks"])
         note = (GAP / "join-profile.md").read_text()
         self.assertIn("than Counts in all three rounds, and longer than Native in all three.", note)
+        gaps = []
+        for start in range(0, len(order), 5):
+            batch = {r["mode"]: r for r in run["trials"][start:start + 5]}
+            gaps.append((round((batch["sorted"]["elapsed_ns"] - batch["native"]["elapsed_ns"]) / 1e6),
+                         (batch["sorted"]["cpu_ticks"] - batch["native"]["cpu_ticks"]) * 1000 // run["hz"]))
+        self.assertEqual(gaps, [(53, -150), (1133, 110), (765, 0)])
+        self.assertIn("took 53, 1,133 and 765 ms longer than Native while\n"
+                      "its backend CPU differed by -150, +110 and 0 ms.", note)
         for mode in ["plain", "capture"] + modes:
             trials = [r for r in run["trials"] if r["mode"] == mode]
             elapsed = span([r["elapsed_ns"] / 1e6 for r in trials])

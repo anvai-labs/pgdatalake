@@ -8,7 +8,7 @@ keeping exact join estimates removed most of that gap at the median.
 It did not improve elapsed time: the sorted plans took longer in
 every round. Keep the default off.
 
-[Local Linux SF10 plans, settings and samples](join-profile.zip)
+[Local Linux SF10 plans, common settings and samples](join-profile.zip)
 
 ## The work before LIMIT 100
 
@@ -61,9 +61,9 @@ other rows each cover five transactions without collection.
 Capture used more backend CPU than Plain in each round. Counts used
 more than both Native and Sorted in each round. Sorted took longer
 than Counts in all three rounds, and longer than Native in all three.
-Native and Sorted have the same plan shape and the same temporary
-blocks, so that difference is time outside backend CPU. Nothing
-recorded here explains it. All 45 grouped results matched the
+Per round Sorted took 53, 1,133 and 765 ms longer than Native while
+its backend CPU differed by -150, +110 and 0 ms. Nothing recorded
+here explains the rest. All 45 grouped results matched the
 date-range controls by digest. All six sets of sums agreed with the
 previous capture study. The workload is exploratory. Test other
 limits and group cardinalities before considering a costing change.
@@ -74,7 +74,7 @@ Use PostgreSQL 20devel at
 `746e5b5e1b166bb18ae62854f9118998bdf2b76c` with the
 [capture setup](join-capture.md#reproduction), one fresh cluster,
 the recorded pins and bigint projections, ANALYZE once per table and
-the recorded settings. Check pins and input summaries before and after.
+the recorded common settings. Check pins and input summaries before and after.
 The receipt identifies the server and loaded module by SHA-256.
 
 1. Use a fresh connection with session retention enabled. Run the

@@ -1810,8 +1810,8 @@ found fewer temporary writes but higher backend CPU on two workloads.
 The [aggregation profile][join-profile] separated collection from
 five queries using retained counts. The CPU gap persisted after
 collection. Holding exact estimates fixed, sorted aggregation used
-less backend CPU in all three rounds but wrote temporary blocks and
-took longer in all three. No fact row groups were
+less backend CPU in all three rounds but took longer in all three.
+The profile does not explain the extra time. No fact row groups were
 pruned. Check the work above the join and sensitivity to LIMIT before
 changing costs or defaults.
 
