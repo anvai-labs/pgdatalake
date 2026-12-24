@@ -11,8 +11,9 @@ A kept answer may delay when a read sees another engine's commit. It may not:
 - decide a write, or give one statement two snapshots. A kept answer serves
   a SELECT the client sent that can run nothing inside it. A statement that
   writes, any other command, a SELECT with a function or a type that is not
-  built in or with a volatile function, and whatever runs inside any of them,
-  ask the catalog as they did before.
+  built in or with a volatile function, one that reads a table through the
+  code of another extension, and whatever runs inside any of them, ask the
+  catalog as they did before.
 
 Each case first proves that the kept answer is in play: a plain read after
 Trino's commit still shows the old count. `--stock` runs the cases the stock
@@ -917,15 +918,69 @@ def runs_nothing_inside(t):
             t.run("SET lakehouse.table_max_age = '5min'")
 
 
+def managed_unread_column(t):
+    """A managed scan converts columns the query does not name too. The count
+    of a managed table alone is run by a statement of a function, and asks."""
+    t.managed()
+    t.run(f"CREATE DOMAIN {t.name}_dom AS bigint")
+    t.run(f"CREATE TABLE {t.name}_typed (k {t.name}_dom) USING lakehouse WITH (write_mode='cow')")
+    t.run(f"SELECT lakehouse.attach_table('{t.name}_typed'::regclass, '{t.ns}.{t.name}', 's')")
+    t.keep()
+    t.commit("4")
+    t.served(f"SELECT max(a.k) FROM {t.name} a, (SELECT 1 FROM {t.name} LIMIT 1) x", ["3"])
+    t.asks(f"SELECT max(a.k) FROM {t.name} a, (SELECT 1 FROM {t.name}_typed LIMIT 1) x", ["4"])
+    t.run("SET lakehouse.table_max_age = 0")
+    t.run("SET lakehouse.table_max_age = '5min'")
+    t.keep()
+    t.commit("5")
+    t.served(f"SELECT count(*), max(k) FROM {t.name}", ["4|4"])
+    t.asks(f"SELECT count(*) FROM {t.name}", ["5"])
+
+
+def other_code_reads(t):
+    """A table that code of another wrapper or access method reads may run a
+    query, so its statement asks. One the planner drops is not opened, and a
+    wrapper without a handler fails nothing."""
+    t.foreign()
+    name = t.name
+    library, = t.run("SELECT probin FROM pg_proc WHERE proname = 'lakehouse_fdw_handler'")
+    t.run(f"CREATE FUNCTION {name}_handler() RETURNS fdw_handler LANGUAGE c STRICT AS "
+          f"'{library}', 'lakehouse_fdw_handler'")
+    t.run(f"CREATE FOREIGN DATA WRAPPER {name}_wrapper HANDLER {name}_handler")
+    t.run(f"CREATE SERVER {name}_server FOREIGN DATA WRAPPER {name}_wrapper OPTIONS "
+          f"(endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}')")
+    t.run(f"CREATE USER MAPPING FOR CURRENT_USER SERVER {name}_server OPTIONS "
+          f"(s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}')")
+    t.run(f"CREATE FOREIGN TABLE {name}_theirs (k bigint) SERVER {name}_server OPTIONS (table '{t.ns}.{name}')")
+    t.run(f"CREATE ACCESS METHOD {name}_am TYPE TABLE HANDLER heap_tableam_handler")
+    t.run(f"CREATE TABLE {name}_method USING {name}_am AS SELECT 1 AS n")
+    t.run(f"CREATE TABLE {name}_heap AS SELECT 1 AS n")
+    t.run(f"CREATE FOREIGN DATA WRAPPER {name}_bare")
+    t.run(f"CREATE SERVER {name}_none FOREIGN DATA WRAPPER {name}_bare")
+    t.run(f"CREATE FOREIGN TABLE {name}_unread (k bigint) SERVER {name}_none")
+    assert t.run(f"SELECT * FROM (SELECT k FROM {name}_unread OFFSET 0) x WHERE false") == []
+    for value, query in ((4, f"SELECT max(k) FROM {name}, {name}_method"),
+                         (5, f"SELECT max(k) FROM {name}_theirs"),
+                         (6, f"SELECT max(k) FROM {name} WHERE k > 0 OR k IN (SELECT k FROM {name}_theirs)")):
+        t.keep()
+        t.commit(str(value))
+        t.served(f"SELECT max(k) FROM {name}, {name}_heap", [str(value - 1)])
+        t.asks(query, [str(value)])
+        t.run("SET lakehouse.table_max_age = 0")
+        t.run("SET lakehouse.table_max_age = '5min'")
+
+
 STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
          rollback_keeps, execute_select_asks, execute_params, execute_params_cte,
          explain_execute_params, cursor_asks, routine_asks, deferred_trigger_loop, rule_through_utility,
          event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
          parallel_functions, domain_check, no_error_of_its_own, create_as_asks,
-         one_answer_a_statement, runs_nothing_inside, two_readers, another_user_runs_the_plan]
+         one_answer_a_statement, runs_nothing_inside, two_readers, another_user_runs_the_plan,
+         other_code_reads]
 FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
-        execute_delete, one_statement_one_snapshot, managed_new_column]
+        execute_delete, one_statement_one_snapshot, managed_new_column,
+        managed_unread_column]
 
 
 def main():

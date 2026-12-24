@@ -825,10 +825,13 @@ statement the client sent that can run no other inside it:
   type they are given (`table_to_xml` and its kind, `pg_input_is_valid`,
   `pg_input_error_info`, `array_in`, `domain_in`, `record_in`, `range_in`,
   `multirange_in`);
-- each type in it is built in, and so is each column's of the foreign tables
-  it reads, for a scan may convert a column the query does not name:
-  another's input or output function, or a domain's `CHECK`, may read a
+- each type in it is built in, and so is each column's of the foreign and
+  managed tables it reads, for a scan may convert a column the query does not
+  name: another's input or output function, or a domain's `CHECK`, may read a
   table;
+- it names no table that the code of another extension reads: a foreign table
+  of another wrapper, or a table of an access method other than the server's
+  `heap` and this one;
 - it reads its lake tables in one way, through one server and as one user.
   An answer is kept for each way, so a table and a view of it whose owner has
   another user mapping could be read from two snapshots. A foreign and a
@@ -838,7 +841,7 @@ It is judged as the server has rewritten it, so what a view or a row security
 policy adds counts. The planner judges it once and marks the plan with the
 user it was made for, and the executor reads the mark
 (`PlannedStmt.extension_state`); run for another user, the plan asks. Which
-servers, users and foreign tables a statement reads shows only in its plan, so
+servers, users and tables a statement reads shows only in its plan, so
 the planner may size such a statement from a kept answer; its run asks.
 
 Everything else asks the catalog as it did before answers were kept, for
@@ -848,7 +851,12 @@ every table it reads, and so does whatever runs inside it:
   one of them in a CTE), and the action of a rule on it;
 - a `SELECT` with a function of a user or an extension, with a volatile
   function (`random`, `setval`), or with a type that is not built in, a whole
-  row of a table included, or that reads lake tables in two ways;
+  row of a table included, or that reads lake tables in two ways, or a table
+  through the code of another extension;
+- `SELECT count(*)` alone on a managed table: the planner puts a function in
+  its place that counts by a statement of its own, the only one that reads the
+  table. A foreign table's `count(*)`, or a managed one beside another
+  expression, is judged as any `SELECT`;
 - a statement a function, a trigger or a domain's `CHECK` runs, also while
   a literal is parsed, a parameter is bound or a transaction commits; and one
   in a process with no client, as an apply worker;
@@ -881,9 +889,7 @@ in a transaction, and a later statement writes, is as old as that read was.
 The judgement trusts the catalogs: a function an index, a partition key or a
 statistics object uses is `IMMUTABLE` by its declaration, and is not looked
 at; nor is an operator class a superuser made the default of a built-in type
-that has none, where whole arrays or rows are compared by it. A foreign table
-of another wrapper that leads back to a lake table reads through a session of
-its own. Two managed tables attached to one remote table through two servers
+that has none, where whole arrays or rows are compared by it. Two managed tables attached to one remote table through two servers
 are two ways the rule does not tell apart.
 
 **What is never kept.** An answer whose catalog sends storage credentials
@@ -947,7 +953,9 @@ catches an error, writes, or ends what is kept, and in a parallel plan. One
 case lists what is served and what asks, by the parts of the `SELECT`: a
 view, a window, a join, a bound statement and a parallel plan with built-in
 functions are served, `EXPLAIN ANALYZE` too, and a `ROLLBACK` keeps what was
-read. The stock package runs the cases it has.
+read. Two more pin what a plan's tables decide: a managed table with a domain
+column the query does not name, and a table of another wrapper or access
+method, ask, and a wrapper without a handler fails no query. The stock package runs the cases it has.
 `table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the

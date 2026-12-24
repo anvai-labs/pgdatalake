@@ -606,7 +606,7 @@ lakehouse_fdw_plan_guc_init(void)
 							"Maximum time a backend uses a table's catalog answer across statements.",
 							"Within it a statement makes no load-table request for a table it read recently. Any commit or table creation "
 							"this instance sends to a catalog ends every kept answer at once; a commit by another engine can go unseen "
-							"by a read for this long. Only a SELECT the client sent, with built-in functions and types alone and nothing volatile, uses a kept answer. Zero asks the catalog on every statement. Changes drop the backend's answers.",
+							"by a read for this long. Only a SELECT the client sent, with built-in functions and types alone and nothing volatile, that reads no table through another extension's code, uses a kept answer. Zero asks the catalog on every statement. Changes drop the backend's answers.",
 							&lakehouse_table_max_age,
 							PG_DATALAKE_TABLE_MAX_AGE_DEFAULT, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
 							PGC_USERSET, GUC_UNIT_S, NULL, assign_table_max_age, NULL);

@@ -44,8 +44,10 @@
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc.h"
+#include "commands/extension.h"
 #include "executor/executor.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
@@ -448,8 +450,8 @@ lakehouse_query_reads_alone(Query *query)
 }
 
 /*
- * Whether a foreign table has a column whose type is not built in. A scan
- * may convert every column, one the query does not name too.
+ * Whether a lake table has a column whose type is not built in. A scan of
+ * either face may convert every column, one the query does not name too.
  */
 static bool
 converts_more(Oid relid)
@@ -475,6 +477,10 @@ converts_more(Oid relid)
  * asked for in the other: a table and a view of it whose owner has another
  * user mapping. Managed tables count as one server among themselves, and as
  * another than any foreign table's.
+ *
+ * Nor is a plan served that reads a table through code of another wrapper or
+ * access method, which could run a query. None of that code is called here:
+ * the planner may have dropped the table, and its wrapper may have no handler.
  */
 static bool
 reads_one_way(const PlannedStmt *plan)
@@ -483,6 +489,7 @@ reads_one_way(const PlannedStmt *plan)
 	Oid			server = InvalidOid;
 	Oid			reader = InvalidOid;
 	int			reads = 0;
+	Oid			extension = get_extension_oid("lakehouse", true);
 
 	foreach_node(RangeTblEntry, rte, plan->rtable)
 	{
@@ -492,21 +499,22 @@ reads_one_way(const PlannedStmt *plan)
 			continue;
 		if (rte->relkind == RELKIND_FOREIGN_TABLE)
 		{
-			if (converts_more(rte->relid))
+			if (!lakehouse_is_fdw_relation(rte->relid, extension))
 				return false;
-			if (GetFdwRoutineByRelId(rte->relid)->GetForeignRelSize !=
-				lakehouse_GetForeignRelSize)
-				continue;
 			through = GetForeignTable(rte->relid)->serverid;
 		}
-#ifndef LAKEHOUSE_STOCK_FDW
-		else if (rte->relkind != RELKIND_RELATION ||
-				 !lakehouse_rel_is_managed(rte->relid))
+		else if ((rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_MATVIEW) ||
+				 get_rel_relam(rte->relid) == HEAP_TABLE_AM_OID)
 			continue;
+#ifndef LAKEHOUSE_STOCK_FDW
+		else if (!lakehouse_rel_is_managed(rte->relid))
+			return false;
 #else
 		else
-			continue;
+			return false;
 #endif
+		if (converts_more(rte->relid))
+			return false;
 		if (reads++ > 0 && through != server)
 			return false;
 		server = through;
