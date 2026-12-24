@@ -3,11 +3,19 @@
 
 Inserts one row per transaction into one staged table at a declared rate for
 a declared time. The roadmap's R2 gate asks that the age of the oldest
-unpublished commit stays within the table's delay plus one worker sleep. The
-worker's sleep is the smaller of publish_max_lag and publish_max_delay, and
-never under one second, so
+unpublished commit stays within the table's delay plus one worker sleep.
 
-    bound = publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))
+The table's delay is its own `publish_max_delay` when --delay sets one, and
+the instance's otherwise (the drill's server sets none). The default delay is
+one hour, so a short run names --delay. While the drill's table is opted in,
+a cycle starts no later after the one before than publish_max_lag, the
+instance's publish_max_delay if that is on, or the table's delay, and the
+sleep is never under one second, so
+
+    bound = delay + max(1, min(publish_max_lag, delay, instance delay if on))
+
+Another opted-in table with a shorter delay shortens the sleep further; the
+bound does not count on that.
 
 A worker that finds a segment just short of its deadline wakes again one
 floor second later, so a segment can wait publish_max_delay + 1 second for
@@ -51,11 +59,15 @@ do not tell a late worker from a slow catalog or a slow store, and they are
 wrong for a publish that adopts the snapshot of an earlier, interrupted
 attempt.
 
-The drill reads the two settings from its own session, and the worker took
-its own when it connected. So the drill removes PGOPTIONS from psql's
+The drill reads the instance's settings from its own session, and the worker
+took its own when it connected. So the drill removes PGOPTIONS from psql's
 environment and refuses to run when a setting comes from a role, a database
 or the connection string, or when `pg_db_role_setting` holds one: the worker
-may not have that value. It cannot see a worker that still runs with a role
+may not have that value. It also refuses to run as another role than the
+worker's (the worker connects as the bootstrap superuser): it has only been
+run as that role. A delay set on the table is in the catalog, where the
+worker reads it too; the drill checks after creating the table that
+`lakehouse.publish_policy` reports the delay and the source it expects. It cannot see a worker that still runs with a role
 or database setting since removed; restart the worker after such a change. It does not look for
 other tables with pending work in the database; one worker serves them all,
 so run it in a database where it is alone.
@@ -118,14 +130,18 @@ def summarize(values):
     return out
 
 
-def sleep_seconds(delay_s, lag_s):
-    """The worker's sleep between cycles: never under one second."""
-    return max(1, min(lag_s, delay_s))
+def sleep_seconds(delay_s, lag_s, instance_delay_s=None):
+    """The worker's longest sleep between cycles while a table with this delay
+    is opted in: never under one second. No instance delay means it is off."""
+    longest = min(lag_s, delay_s)
+    if instance_delay_s is not None:
+        longest = min(longest, instance_delay_s)
+    return max(1, longest)
 
 
-def bound_seconds(delay_s, lag_s):
-    """The gate's bound: the delay plus one worker sleep."""
-    return delay_s + sleep_seconds(delay_s, lag_s)
+def bound_seconds(delay_s, lag_s, instance_delay_s=None):
+    """The gate's bound: the table's delay plus one worker sleep."""
+    return delay_s + sleep_seconds(delay_s, lag_s, instance_delay_s)
 
 
 def server_wide(source):
@@ -346,12 +362,24 @@ def setting_seconds(db, name):
         raise SystemExit(f"{name} comes from the source '{source}';"
                          " the worker may not have that value")
     if db.value("SELECT count(*) FROM pg_db_role_setting, unnest(setconfig) AS c"
-                f" WHERE c LIKE {literal(name + '=%')}") != "0":
+                f" WHERE lower(split_part(c, '=', 1)) = {literal(name)}") != "0":
         raise SystemExit(f"a role or database setting of {name} exists;"
                          " the worker may not have that value")
-    return int(db.value(
+    seconds = int(db.value(
         "SELECT (setting::bigint * CASE unit WHEN 'ms' THEN 1 ELSE 1000 END) / 1000"
         f" FROM pg_settings WHERE name = {literal(name)}"))
+    return None if seconds < 0 else seconds     # -1 turns a rule off
+
+
+def expected_policy(table_delay_s, instance_delay_s):
+    """The delay and the source lakehouse.publish_policy must report for the
+    drill's table, whose server sets none."""
+    if table_delay_s is not None:
+        return table_delay_s, "table"
+    if instance_delay_s is None:
+        raise SystemExit("the instance's age rule is off (lakehouse.publish_max_delay"
+                         " = -1) and --delay sets none: there is no bound to judge")
+    return instance_delay_s, "instance"
 
 
 def main(argv=None):
@@ -360,6 +388,9 @@ def main(argv=None):
                     help="insert transactions per second, one row each (default 5)")
     ap.add_argument("--duration", type=int, default=600,
                     help="seconds of inserting (default 600)")
+    ap.add_argument("--delay", type=int,
+                    help="publish_max_delay of the drill's table in seconds, 5 or more"
+                         " (default: none, the table follows the instance)")
     ap.add_argument("--dbname", default=os.environ.get("PGDATABASE", "postgres"))
     ap.add_argument("--psql", default=os.environ.get("PSQL", "psql"))
     ap.add_argument("--catalog", default="http://localhost:8181/catalog")
@@ -380,6 +411,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.rate <= 0 or args.duration <= 0:
         ap.error("--rate and --duration must be positive")
+    if args.delay is not None and args.delay < 5:
+        ap.error("--delay must be 5 or more")
 
     db = Psql(args.psql, args.dbname)
     if db.value("SELECT count(*) FROM pg_stat_activity"
@@ -391,11 +424,20 @@ def main(argv=None):
     version = db.value("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
     if not version:
         raise SystemExit("the lakehouse extension is not installed in this database")
-    delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
+    if db.value("SELECT to_regprocedure('lakehouse.publish_policy(regclass)') IS NULL") == "t":
+        raise SystemExit("the drill needs lakehouse.publish_policy (extension 0.7 or later)")
+    if db.value("SELECT count(*) FROM pg_stat_activity"
+                " WHERE backend_type = 'lakehouse publisher'"
+                " AND datname = current_database()"
+                " AND usesysid IS DISTINCT FROM"
+                " (SELECT oid FROM pg_roles WHERE rolname = current_user)") != "0":
+        raise SystemExit("run the drill as the role the publisher worker runs as"
+                         " (the bootstrap superuser)")
+    instance_delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
     lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
-    target_bytes = db.value("SHOW lakehouse.publish_target_bytes")
-    bound_s = bound_seconds(delay_s, lag_s)
-    if sleep_seconds(delay_s, lag_s) < 2:
+    delay_s, delay_source = expected_policy(args.delay, instance_delay_s)
+    bound_s = bound_seconds(delay_s, lag_s, instance_delay_s)
+    if sleep_seconds(delay_s, lag_s, instance_delay_s) < 2:
         raise SystemExit(
             "at a worker sleep of one second the gate's bound leaves no time for a"
             " publish; set lakehouse.publish_max_lag to 2 or more")
@@ -404,6 +446,7 @@ def main(argv=None):
     created_namespace = create_remote(args.catalog, prefix)
     created_sql = False
     try:
+        table_delay = "" if args.delay is None else f", publish_max_delay = '{args.delay}s'"
         db.run(f"""
             CREATE FOREIGN DATA WRAPPER {WRAPPER}
                 HANDLER lakehouse.lakehouse_fdw_handler;
@@ -415,11 +458,18 @@ def main(argv=None):
                 OPTIONS (s3_access_key {literal(args.s3_access_key)},
                          s3_secret_key {literal(args.s3_secret_key)});
             CREATE TABLE {LOCAL_TABLE} (id bigint, val text) USING lakehouse
-                WITH (write_mode = 'staged', auto_publish = 'on');
+                WITH (write_mode = 'staged', auto_publish = 'on'{table_delay});
             SELECT lakehouse.attach_table('{LOCAL_TABLE}'::regclass,
                 '{NAMESPACE}.{REMOTE_TABLE}', '{SERVER}');
         """)
         created_sql = True
+        policy = db.value(
+            "SELECT extract(epoch FROM max_delay)::bigint, max_delay_source,"
+            " target_bytes, target_bytes_source"
+            f" FROM lakehouse.publish_policy('{LOCAL_TABLE}'::regclass)").split("|")
+        if policy[:2] != [str(delay_s), delay_source]:
+            raise SystemExit(f"the drill's table has the delay {policy[0] or 'off'}"
+                             f" from '{policy[1]}', not {delay_s} from '{delay_source}'")
 
         # appended to and read by one thread each; read here after the join
         ages, loads = [], []
@@ -539,11 +589,14 @@ def main(argv=None):
             "started_utc": utc(started),
             "settings": {
                 "publish_max_delay_s": delay_s,
+                "publish_max_delay_source": delay_source,
+                "instance_publish_max_delay_s": instance_delay_s,
                 "publish_max_lag_s": lag_s,
-                "publish_target_bytes": target_bytes,
+                "publish_target_bytes": None if policy[2] == "" else int(policy[2]),
+                "publish_target_bytes_source": policy[3],
             },
             "bound_s": bound_s,
-            "bound_rule": "publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))",
+            "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay if on))",
             "load": {
                 "declared_rate_per_s": args.rate,
                 "declared_duration_s": args.duration,

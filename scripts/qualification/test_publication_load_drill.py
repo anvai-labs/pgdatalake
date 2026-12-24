@@ -2,9 +2,21 @@
 
 import unittest
 
-from publication_load_drill import (around_stamp, bound_seconds, judge, ledger_lags,
-                                    literal, parse_ledger, percentile, server_wide,
-                                    sleep_seconds, summarize)
+from publication_load_drill import (around_stamp, bound_seconds, expected_policy, judge,
+                                    ledger_lags, literal, parse_ledger, percentile,
+                                    server_wide, setting_seconds, sleep_seconds, summarize)
+
+
+class FakeDb:
+    """Answers the three questions setting_seconds asks, in order."""
+
+    def __init__(self, source, role_settings, seconds):
+        self.answers = [source, str(role_settings), str(seconds)]
+        self.asked = []
+
+    def value(self, sql):
+        self.asked.append(sql)
+        return self.answers[len(self.asked) - 1]
 
 
 class PercentileTests(unittest.TestCase):
@@ -54,6 +66,51 @@ class BoundTests(unittest.TestCase):
         self.assertEqual(sleep_seconds(5, 0), 1)
         self.assertEqual(sleep_seconds(5, 2), 2)
         self.assertEqual(sleep_seconds(5, 30), 5)
+
+
+    def test_an_instance_delay_that_is_on_shortens_the_sleep(self):
+        self.assertEqual(sleep_seconds(600, 30, 3600), 30)
+        self.assertEqual(sleep_seconds(600, 300, 60), 60)
+        self.assertEqual(sleep_seconds(600, 300, None), 300)
+        self.assertEqual(bound_seconds(3600, 30, 5), 3605)
+        self.assertEqual(bound_seconds(5, 30, 3600), 10)
+        self.assertEqual(bound_seconds(60, 0, 3600), 61)
+
+    def test_the_table_delay_wins_and_an_instance_that_is_off_needs_one(self):
+        self.assertEqual(expected_policy(5, 3600), (5, "table"))
+        self.assertEqual(expected_policy(5, None), (5, "table"))
+        self.assertEqual(expected_policy(None, 3600), (3600, "instance"))
+        with self.assertRaises(SystemExit):
+            expected_policy(None, None)
+
+
+class SettingReadTests(unittest.TestCase):
+    NAME = "lakehouse.publish_max_delay"
+
+    def test_a_server_wide_value_is_read_and_minus_one_is_off(self):
+        self.assertEqual(setting_seconds(FakeDb("default", 0, 3600), self.NAME), 3600)
+        self.assertIsNone(setting_seconds(FakeDb("configuration file", 0, -1), self.NAME))
+
+    def test_a_session_source_is_refused_before_anything_else_is_asked(self):
+        db = FakeDb("session", 0, 5)
+        with self.assertRaises(SystemExit) as refusal:
+            setting_seconds(db, self.NAME)
+        self.assertIn("source 'session'", str(refusal.exception))
+        self.assertEqual(len(db.asked), 1)
+
+    def test_a_role_or_database_setting_is_refused(self):
+        db = FakeDb("default", 1, 5)
+        with self.assertRaises(SystemExit) as refusal:
+            setting_seconds(db, self.NAME)
+        self.assertIn("a role or database setting", str(refusal.exception))
+        self.assertEqual(len(db.asked), 2)
+
+    def test_the_role_setting_question_names_the_setting_exactly(self):
+        db = FakeDb("default", 0, 5)
+        setting_seconds(db, self.NAME)
+        self.assertIn("pg_db_role_setting", db.asked[1])
+        self.assertIn(f"lower(split_part(c, '=', 1)) = '{self.NAME}'", db.asked[1])
+        self.assertNotIn("LIKE", db.asked[1])
 
 
 class LedgerTests(unittest.TestCase):

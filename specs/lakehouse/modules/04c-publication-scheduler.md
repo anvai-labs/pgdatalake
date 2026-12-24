@@ -265,15 +265,23 @@ Each slice updates this table when it lands.
 [publication_load_drill.py](../../../scripts/qualification/publication_load_drill.py)
 inserts one row per transaction into one staged table at a declared rate. The
 roadmap's R2 gate asks that the age of the oldest unpublished commit stays
-within the table's delay plus one worker sleep. The worker's sleep is the
-smaller of `publish_max_lag` and `publish_max_delay` and never under one
-second, so the drill's bound is
-`publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))`.
-*(2026-12-23: the drill and its receipts are older than the values a table or
-its server can set and the one-hour default. It reads the instance's settings
-alone, so its bound is that of a table that sets no delay, on a server that
-sets none. "The defaults" in this section are a delay of 60 s and a sleep of
-30 s.)*
+within the table's delay plus one worker sleep. The table's delay is its own
+when the drill's `--delay` sets one, and the instance's otherwise; the drill's
+server sets none. While the drill's table is opted in, a cycle starts no later
+after the one before than `publish_max_lag`, the instance's delay if that is
+on, or the table's delay, and the sleep is never under one second, so the
+drill's bound is `delay + max(1, min(publish_max_lag, delay, instance delay if on))`.
+Another opted-in table with a shorter delay shortens the sleep further; the
+bound does not count on that. The drill refuses to run when the age rule is
+off for its table, and checks after creating the table that
+`lakehouse.publish_policy` reports the delay and the source it expects.
+*(2026-12-24: the drill follows the values a table can set since this date.
+The receipts below are older: they were taken when the instance's settings
+were the only ones, the default delay was 60 s and the bound was
+`publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))`, which
+is what the present rule gives for a table that follows an instance delay.
+"The defaults" in this section are a delay of 60 s and a sleep of 30 s. No
+run of the present drill is recorded.)*
 
 A worker that finds a segment just short of its deadline wakes again one floor
 second later, so on a healthy worker a segment can wait `publish_max_delay`
@@ -301,10 +309,15 @@ The drill judges two measures against the bound:
 The drill also fails if the achieved rate is under 95% of the declared one,
 if fewer than 95% of the expected samples were taken or none showed pending
 work, if a published segment has no commit time, if an insert, a sample or a
-publish failed, or if the table does not return
+publish failed, if an inserted row is still unpublished at the end, or if the
+table does not return
 exactly the inserted rows with their values. It reads the rows back through
 the extension's own reader; it makes no independent read of the remote table.
 It does not look for other tables with pending work in the database.
+It refuses to run when an instance setting it reads comes from a role, a
+database or the connection, or when it does not run as the worker's role (the
+worker connects as the bootstrap superuser); it has only been run as that
+role.
 
 The receipts are local-runtime evidence against the emulator fixture stack
 ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
