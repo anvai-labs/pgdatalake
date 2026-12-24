@@ -439,6 +439,7 @@ fn parse_manifest_impl(
         metadata.get("format-version").map(Vec::as_slice),
         table_version,
     )?;
+    refuse_misread_schema(reader.writer_schema())?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
     // A zero manifest sequence is not evidence of a v1 writer. Check the
     // header and writer schema before decoding erases absent vs null.
@@ -543,6 +544,37 @@ fn parse_manifest_impl(
         out.push(entry);
     }
     Ok((out, partition_fields.is_some()))
+}
+
+/// Refuse a manifest whose schema carries a logical type that the Avro
+/// library decodes with a layout Iceberg does not write. It reads a length
+/// before a `uuid` value, which the fixed[16] of an Iceberg UUID does not
+/// have, and twelve bytes for a `duration` whatever the fixed's size. The
+/// entry then fails to decode or, for some values, decodes without an
+/// error and with wrong values in the fields that follow, the record
+/// count among them. The check is by name: it also refuses the forms of
+/// these two types that the library would read correctly, which Iceberg
+/// does not write.
+pub(crate) fn refuse_misread_schema(schema: &AvroSchema) -> Result<(), StorageError> {
+    fn misread(v: &serde_json::Value) -> Option<&str> {
+        match v {
+            serde_json::Value::Object(map) => map
+                .get("logicalType")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| matches!(*name, "uuid" | "duration"))
+                .or_else(|| map.values().find_map(misread)),
+            serde_json::Value::Array(items) => items.iter().find_map(misread),
+            _ => None,
+        }
+    }
+    let json = serde_json::to_value(schema)
+        .map_err(|e| StorageError::Decode(format!("manifest schema: {e}")))?;
+    match misread(&json) {
+        Some(name) => Err(StorageError::Decode(format!(
+            "manifest schema has a {name} logical type, which this build cannot decode"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn validate_manifest_schema(
@@ -1015,6 +1047,56 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    /// The two logical types the library misreads are refused wherever
+    /// the parsed schema keeps them; the ones Iceberg writes for other
+    /// partition values pass.
+    #[test]
+    fn a_schema_with_a_misread_logical_type_is_refused() {
+        let wrap = |field: &str| {
+            AvroSchema::parse_str(&format!(
+                r#"{{"type":"record","name":"e","fields":[{{"name":"p","type":{field}}}]}}"#
+            ))
+            .unwrap()
+        };
+        for (field, name) in [
+            (
+                r#"{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}"#,
+                "uuid",
+            ),
+            (
+                r#"["null",{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}]"#,
+                "uuid",
+            ),
+            (
+                r#"{"type":"array","items":{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}}"#,
+                "uuid",
+            ),
+            (r#"{"type":"string","logicalType":"uuid"}"#, "uuid"),
+            (
+                r#"{"type":"fixed","name":"d","size":12,"logicalType":"duration"}"#,
+                "duration",
+            ),
+        ] {
+            let error = super::refuse_misread_schema(&wrap(field))
+                .err()
+                .unwrap_or_else(|| panic!("{field} passes"))
+                .to_string();
+            assert!(
+                error.contains(&format!("has a {name} logical type")),
+                "{error}"
+            );
+        }
+        for field in [
+            r#"{"type":"int","logicalType":"date"}"#,
+            r#"{"type":"long","logicalType":"timestamp-micros","adjust-to-utc":true}"#,
+            r#"{"type":"fixed","name":"decimal_9_2","size":4,"logicalType":"decimal","precision":9,"scale":2}"#,
+            r#"{"type":"fixed","name":"f","size":16}"#,
+            r#""string""#,
+        ] {
+            super::refuse_misread_schema(&wrap(field)).unwrap();
+        }
+    }
+
     use super::*;
 
     /// What a comparison can use of a partition tuple. The rest is left out,

@@ -71,10 +71,9 @@ fn manifest_counts(
 /// by entry status (existing, added, deleted). It uses each entry's
 /// `status` and `data_file.record_count` only, and applies none of the scan
 /// readers' rules about partition specs, format versions or inherited
-/// fields. The Avro library still decodes every field of an entry. A
-/// manifest whose schema has a `uuid` logical type is refused before any
-/// entry is read, because the library misreads such a value; so is one
-/// with a block codec this build lacks.
+/// fields. The Avro library still decodes every field of an entry, so a
+/// manifest it cannot open or decode is refused, and so is one whose
+/// schema `refuse_misread_schema` names.
 fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     use apache_avro::types::Value as V;
     fn plain(v: &V) -> &V {
@@ -92,30 +91,10 @@ fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
             _ => None,
         }
     }
-    fn names_uuid(v: &serde_json::Value) -> bool {
-        match v {
-            serde_json::Value::Object(map) => {
-                map.get("logicalType").and_then(serde_json::Value::as_str) == Some("uuid")
-                    || map.values().any(names_uuid)
-            }
-            serde_json::Value::Array(items) => items.iter().any(names_uuid),
-            _ => false,
-        }
-    }
     let invalid = |what: &str| StorageError::Decode(format!("manifest entry: {what}"));
     let reader = apache_avro::Reader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
-    // The Avro library reads a length before a value of its UUID type,
-    // which the fixed[16] of an Iceberg UUID does not have: the entry
-    // then fails to decode or, for some values, decodes with a wrong
-    // record count. Refuse by the schema, before any entry is read.
-    let schema = serde_json::to_value(reader.writer_schema())
-        .map_err(|e| StorageError::Decode(format!("manifest schema: {e}")))?;
-    if names_uuid(&schema) {
-        return Err(StorageError::Decode(
-            "manifest schema has a uuid logical type, which this build cannot decode".into(),
-        ));
-    }
+    crate::manifest::refuse_misread_schema(reader.writer_schema())?;
     let mut counts = [(0_i64, 0_i64); 3];
     for value in reader {
         let value = value.map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -1895,6 +1874,14 @@ mod uncountable_manifest_tests {
 
         io.put_bytes_new("metadata/uuid-spec.avro", manifest.clone())
             .unwrap();
+        // A scan refuses the same bytes for the same reason.
+        let scan = crate::manifest::parse_manifest(&manifest)
+            .expect_err("a scan refuses it")
+            .to_string();
+        assert!(
+            scan.contains("manifest schema has a uuid logical type"),
+            "{scan}"
+        );
         let entry = |count: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/uuid-spec.avro"),
             manifest_length: manifest.len() as i64,
