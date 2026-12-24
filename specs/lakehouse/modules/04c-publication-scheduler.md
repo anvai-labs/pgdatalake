@@ -276,7 +276,9 @@ bound does not count on that. The worker learns a table's delay at a scan
 that sees the table ([what the age measures](#what-the-age-measures)), so when
 `--delay` is shorter than the sleep the worker was in before the table
 existed, the drill waits one such sleep and two seconds more before its first
-insert; the bound describes the worker after that scan. A first review of
+insert; the bound describes the worker after that scan. The drill does not
+observe the scan: it assumes a cycle that was running when the table was
+created ends within that time. A first review of
 this change showed the need: at the default lag of 30 s, `--delay 5` without
 the wait failed a healthy publisher with a first lag of 29.8 s. The drill
 refuses to run when the age rule is
@@ -395,8 +397,8 @@ What they support, and what they do not:
   delay of 60 s, 300 segments wait at each deadline: the default run made 10
   publishes and 20 snapshots.
 - The achieved rate was 5.0 rows a second, and the longest gap between two
-  samples 1.0 s, in the default run and in the failing run of the current
-  drill.
+  samples 1.0 s, in the default run and in the failing run of the second
+  version.
 
 Not recorded: the cause of a failure, a run on a quiet machine, on a release
 build, against a store on another machine, at a sleep under 5 s, and on a

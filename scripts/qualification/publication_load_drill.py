@@ -22,9 +22,10 @@ it sleeps by publish_max_lag and the instance's delay alone, so the first
 rows of a new table with a shorter delay can wait that long. The bound above
 describes the worker after that scan. When --delay is shorter than that
 earlier sleep, the drill therefore waits one such sleep and two seconds more
-between creating its table and the first insert. It assumes the worker scans
-within that time; a cycle that takes longer than two seconds can break that,
-and the first rows then exceed the bound.
+between creating its table and the first insert. It does not observe the
+scan. The time a cycle takes comes off the worker's sleep, so the wait is
+enough unless a cycle that was running when the table was created is still
+running at its end; the first rows then exceed the bound.
 
 A worker that finds a segment just short of its deadline wakes again one
 floor second later, so a segment can wait publish_max_delay + 1 second for
@@ -502,6 +503,9 @@ def main(argv=None):
             raise SystemExit(f"the drill's table has the delay {policy[0] or 'off'}"
                              f" from '{policy[1]}', not {delay_s} from '{delay_source}'")
         settle_s = settle_seconds(delay_s, lag_s, instance_delay_s)
+        if settle_s:
+            print(f"waiting {settle_s}s for the worker's next scan before the first insert",
+                  file=sys.stderr, flush=True)
         time.sleep(settle_s)
 
         # appended to and read by one thread each; read here after the join

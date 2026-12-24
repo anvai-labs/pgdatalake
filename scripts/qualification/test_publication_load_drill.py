@@ -7,6 +7,7 @@ from publication_load_drill import (around_stamp, bound_seconds, delay_option,
                                     parse_ledger, percentile, server_wide, setting_seconds,
                                     settle_seconds, sleep_seconds, summarize)
 
+
 class FakeDb:
     """Answers the three questions setting_seconds asks, in order."""
 
@@ -67,7 +68,6 @@ class BoundTests(unittest.TestCase):
         self.assertEqual(sleep_seconds(5, 2), 2)
         self.assertEqual(sleep_seconds(5, 30), 5)
 
-
     def test_an_instance_delay_that_is_on_shortens_the_sleep(self):
         self.assertEqual(sleep_seconds(600, 30, 3600), 30)
         self.assertEqual(sleep_seconds(600, 300, 60), 60)
@@ -82,7 +82,6 @@ class BoundTests(unittest.TestCase):
         self.assertEqual(expected_policy(None, 3600), (3600, "instance"))
         with self.assertRaises(SystemExit):
             expected_policy(None, None)
-
 
     def test_a_delay_under_the_earlier_sleep_waits_for_one_scan(self):
         # the worker slept by lag and instance delay before the table existed
@@ -110,6 +109,7 @@ class SettingReadTests(unittest.TestCase):
     def test_a_server_wide_value_is_read_and_minus_one_is_off(self):
         self.assertEqual(setting_seconds(FakeDb("default", 0, 3600), self.NAME), 3600)
         self.assertIsNone(setting_seconds(FakeDb("configuration file", 0, -1), self.NAME))
+        self.assertEqual(setting_seconds(FakeDb("default", 0, 0), "lakehouse.publish_max_lag"), 0)
 
     def test_a_session_source_is_refused_before_anything_else_is_asked(self):
         db = FakeDb("session", 0, 5)
