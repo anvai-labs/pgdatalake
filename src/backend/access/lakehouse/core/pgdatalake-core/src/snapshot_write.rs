@@ -319,7 +319,15 @@ fn write_snapshot_impl(
                 mle.existing_rows_count,
                 mle.deleted_rows_count,
             ];
-            if known.iter().all(Option::is_some) {
+            // Three file counts of zero are what this writer stored for
+            // unknown counts before 2026-12-24; a manifest that holds
+            // entries cannot have them, so such an entry is recounted too.
+            let files = [
+                mle.added_files_count,
+                mle.existing_files_count,
+                mle.deleted_files_count,
+            ];
+            if known.iter().all(Option::is_some) && files != [Some(0); 3] {
                 continue;
             }
             let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
@@ -1073,6 +1081,28 @@ mod carry_tests {
         assert_eq!(b.snapshot.summary["total-records"], "15");
         assert_eq!(a.snapshot.summary["total-data-files"], "2");
         assert_eq!(a.snapshot.summary["total-records"], "12");
+
+        // The zeros an earlier version of this writer stored are recounted.
+        let mut zeroed = list;
+        for e in &mut zeroed {
+            e.added_files_count = Some(0);
+            e.existing_files_count = Some(0);
+            e.deleted_files_count = Some(0);
+            e.added_rows_count = Some(0);
+            e.existing_rows_count = Some(0);
+            e.deleted_rows_count = Some(0);
+        }
+        let c = write_snapshot(&io, &location, &[file("c1", 1)], params(102, zeroed)).unwrap();
+        let list = read_list(&c);
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            list.iter()
+                .find(|e| e.manifest_path == known.manifest_path)
+                .unwrap(),
+            &known
+        );
+        assert_eq!(c.snapshot.summary["total-data-files"], "4");
+        assert_eq!(c.snapshot.summary["total-records"], "16");
     }
 
     #[test]
