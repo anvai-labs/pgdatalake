@@ -706,6 +706,7 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
         let pending = || {
             let batch = FileBatch::next(&mut cursor(), 0).unwrap().unwrap();
             assert_eq!(credit.free(), 1024);
+            assert!(batch.view.is_none(), "nothing funded converted columns");
             batch
         };
 
@@ -759,7 +760,12 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
         drop(last);
         assert_eq!(credit.free(), 1536);
 
-        let (output, _) = pending().transfer(1536).unwrap();
+        // The transfer copies the arrays, so columns that point into the old
+        // ones must not reach the caller.
+        let mut batch = pending();
+        batch.view = Some(ColumnViews::new(Vec::new()));
+        let (output, _) = batch.transfer(1536).unwrap();
+        assert!(output.view.is_none());
         let last = output.live_idx.slice(127, 1);
         drop(output);
         assert_eq!(credit.free(), 0);
