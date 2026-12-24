@@ -1936,3 +1936,98 @@ mod uncountable_manifest_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod older_list_names_tests {
+    use super::*;
+    use crate::storage::parse_location;
+    use apache_avro::types::Value as V;
+
+    /// A v2 manifest list as Iceberg Java 1.2.1 names its fields: the three
+    /// file counts are `added_data_files_count` and so on (field ids 504-506).
+    const LEGACY_LIST: &str = r#"{"type":"record","name":"manifest_file","fields":[
+        {"name":"manifest_path","type":"string","field-id":500},
+        {"name":"manifest_length","type":"long","field-id":501},
+        {"name":"partition_spec_id","type":"int","field-id":502},
+        {"name":"content","type":"int","field-id":517},
+        {"name":"sequence_number","type":"long","field-id":515},
+        {"name":"min_sequence_number","type":"long","field-id":516},
+        {"name":"added_snapshot_id","type":"long","field-id":503},
+        {"name":"added_data_files_count","type":"int","field-id":504},
+        {"name":"existing_data_files_count","type":"int","field-id":505},
+        {"name":"deleted_data_files_count","type":"int","field-id":506},
+        {"name":"added_rows_count","type":"long","field-id":512},
+        {"name":"existing_rows_count","type":"long","field-id":513},
+        {"name":"deleted_rows_count","type":"long","field-id":514}
+    ]}"#;
+
+    #[test]
+    fn file_counts_under_their_older_names_are_read_and_the_manifest_is_not_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let io = StorageIo::open(&parse_location(&location).unwrap(), None).unwrap();
+        let file = |name: &str, rows: i64| NewDataFile {
+            file_path: format!("{location}/data/{name}.parquet"),
+            record_count: rows,
+            file_size_in_bytes: 100,
+            ..Default::default()
+        };
+        let manifest = build_manifest_bytes(&[file("a1", 7), file("a2", 5)], &[], 100, 1).unwrap();
+        io.put_bytes_new("metadata/java.avro", manifest.clone())
+            .unwrap();
+        let schema = apache_avro::Schema::parse_str(LEGACY_LIST).unwrap();
+        let mut w = apache_avro::Writer::new(&schema, Vec::new());
+        w.add_user_metadata("format-version".to_string(), "2")
+            .unwrap();
+        w.append(V::Record(vec![
+            (
+                "manifest_path".into(),
+                V::String(format!("{location}/metadata/java.avro")),
+            ),
+            ("manifest_length".into(), V::Long(manifest.len() as i64)),
+            ("partition_spec_id".into(), V::Int(0)),
+            ("content".into(), V::Int(0)),
+            ("sequence_number".into(), V::Long(1)),
+            ("min_sequence_number".into(), V::Long(1)),
+            ("added_snapshot_id".into(), V::Long(100)),
+            ("added_data_files_count".into(), V::Int(2)),
+            ("existing_data_files_count".into(), V::Int(0)),
+            ("deleted_data_files_count".into(), V::Int(0)),
+            ("added_rows_count".into(), V::Long(12)),
+            ("existing_rows_count".into(), V::Long(0)),
+            ("deleted_rows_count".into(), V::Long(0)),
+        ]))
+        .unwrap();
+        let list = crate::manifest::parse_manifest_list(&w.into_inner().unwrap()).unwrap();
+        assert_eq!(
+            [
+                list[0].added_files_count,
+                list[0].existing_files_count,
+                list[0].deleted_files_count
+            ],
+            [Some(2), Some(0), Some(0)],
+            "the counts the list holds under their older names are read"
+        );
+        assert_eq!(list[0].added_rows_count, Some(12));
+        let params = |id: i64, carried| SnapshotParams {
+            snapshot_id: id,
+            timestamp_ms: id,
+            parent_snapshot_id: Some(id - 1),
+            last_sequence_number: Some(id - 100),
+            schema_id: Some(0),
+            partition_spec_id: 0,
+            carried_manifests: carried,
+            deleted_files: Vec::new(),
+        };
+        let b =
+            write_snapshot(&io, &location, &[file("b1", 3)], params(101, list.clone())).unwrap();
+        assert_eq!(b.snapshot.summary["total-data-files"], "3");
+        assert_eq!(b.snapshot.summary["total-records"], "15");
+        // Nothing needs a count, so the manifest is not fetched: the
+        // append succeeds without its object.
+        std::fs::remove_file(dir.path().join("metadata/java.avro")).unwrap();
+        let c = write_snapshot(&io, &location, &[file("b2", 3)], params(101, list)).unwrap();
+        assert_eq!(c.snapshot.summary["total-data-files"], "3");
+    }
+}
