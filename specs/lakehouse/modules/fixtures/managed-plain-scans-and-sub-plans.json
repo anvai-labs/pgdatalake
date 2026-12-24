@@ -172,13 +172,19 @@
  "field_definitions": {
   "accuracy_pass_workers_launched": "The same sum of launched workers in the accuracy pass.",
   "aws_cost": "The driver's receipt of each pass, without its blocks. cost prices the whole interval once; do not add them.",
+  "cost": "billed_seconds: the whole interval. logical_gets: logical reads of the accuracy and timed passes, one GET each. The _usd members are US dollars at the rates in aws_cost; subtotal_usd is compute, requests and root volume.",
   "digest": "The result digest: one value per query across both faces, both passes and the previous receipt.",
   "first_face": "The face whose executions of the query ran first in the timed pass.",
+  "geometric_mean_ratio, _first_samples, _second_samples": "Geometric mean over the 30 queries of managed over foreign: the medians, the first samples, the second samples.",
   "loadavg": "The host's one-minute load average, read after the arm's timed executions and before its EXPLAIN ANALYZE.",
   "median_s": "Median of samples_s, here their mean.",
   "other_cpus": "CPUs busy on the host outside the measured server, sampled every 15 s during the timed pass.",
+  "queries_ok, driver_errors": "The driver's counts for the timed pass.",
   "ratio": "Managed median_s over foreign median_s.",
+  "rows": "Rows the query returned.",
   "samples_s": "Wall-clock seconds of the two timed executions, in order: a first execution and the one after an unrecorded warm-up.",
+  "sum_of_medians_s": "Per face, the sum of the 30 median_s.",
+  "warmups": "Unrecorded executions between the two timed ones.",
   "workers_planned, workers_launched": "Sums over every Gather of the timed pass's captured EXPLAIN ANALYZE."
  },
  "other_cpus": {
@@ -1173,7 +1179,7 @@
   ],
   [
    "2026-12-24T12:27:57Z",
-   "first timed pass started; stopped 12:44:25Z beside a job using about 17 CPUs, no timing kept"
+   "first timed pass started; stopped 12:44:25Z beside another job; only q1 had completed, its times are not used"
   ],
   [
    "2026-12-24T12:44:27Z",
