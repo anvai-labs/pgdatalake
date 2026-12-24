@@ -273,6 +273,8 @@ if [ "$OLD_SQL" = "1" ]; then
     done
     echo "extension 0.5 under this library: publishes, retries each cycle, no record; record starts after the update OK"
 else
+    # a run that failed inside this case left the extension at 0.5
+    psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
     echo "extension 0.5 under this library: SKIPPED (the extension existed before this run)"
 fi
 
@@ -696,7 +698,18 @@ echo "held state row: the worker went on without the record and published a heal
 # A publish that finds nothing clears a failure count, and writes no row for
 # a table that has none.
 psql_run -q -c "DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $HELD_RELID"
-[ "$(psql_val "SELECT consecutive_failures > 0 FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")" = "t" ] \
+# A cycle that found the table before the DELETE may publish nothing itself
+# and clear the count. Let the worker go back to sleep, with nothing pending
+# for this table, and then set the count the manual publish must clear.
+deadline=$(( $(date +%s) + 30 ))
+while [ "$(psql_val "SELECT count(*) FROM pg_stat_activity
+        WHERE backend_type = 'lakehouse publisher' AND wait_event = 'Extension'")" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the worker did not go back to sleep within 30s"; exit 1; }
+    sleep 1
+done
+psql_run -q -c "UPDATE lakehouse.publisher_state SET consecutive_failures = 3,
+    last_error_sqlstate = 'XX000', last_error = 'set by the fixture' WHERE relid = $HELD_RELID"
+[ "$(psql_val "SELECT consecutive_failures FROM lakehouse.publisher_state WHERE relid = $HELD_RELID")" = "3" ] \
     || { echo "FAIL: the held table has no failure count before the empty publish"; exit 1; }
 [ "$(psql_val "SELECT lakehouse.publish_staged('pub_dl_held'::regclass)")" = "0" ] \
     || { echo "FAIL: a publish of nothing did not report 0"; exit 1; }

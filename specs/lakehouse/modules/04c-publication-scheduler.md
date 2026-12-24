@@ -1,9 +1,12 @@
 # Publication scheduler: when the worker publishes a table
 
 **Status · 2026-12-23.** A design for the R2 train of the
-[roadmap](../12-roadmap.md#release-trains). Slices 1 to 3 of
+[roadmap](../12-roadmap.md#release-trains). All five slices of
 [Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
-status view below are what the worker and extension 0.6 do.
+status view below are what the worker and extension 0.6 do. The
+[load drill](#the-load-drill) held the gate's bound at the default settings;
+at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
+run and went over it in two, for a cause not measured.
 
 **Read** [the staged publisher](04-staged-publisher.md) for the persistent
 stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
@@ -73,8 +76,9 @@ transaction, never late. The promise is therefore one-sided.
 
 One worker publishes one table at a time. The time it spends uploading and
 committing the tables ahead of a given one, and that table's own publish,
-come after that and are reported, not bounded. The R2 gate's load drill
-measures the whole wait.
+come after that and are reported, not bounded. The R2 gate's
+[load drill](#the-load-drill) measures the whole of it, from a segment's
+staging to the commit that marks it published.
 
 A short `publish_max_lag` alone no longer publishes fast: the shortest wait
 for a small table is `publish_max_delay`, whose minimum is 5 s.
@@ -183,9 +187,125 @@ and says nothing of pending work.
 | 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
 | 3 | **Landed.** `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in extension 0.6. | The same fixture: a failing table is retried 2, 4 and 8 seconds apart while a healthy one beside it publishes at its deadline; the view shows pending work, the last failure and the retry time, by `SELECT` privilege; a manual publish ends a backoff. |
 | 4 | **Landed** (#597). The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, and its worker guard is corrected. | The `fork-tests` CI job: it proves the guard refuses beside a worker, then runs the fixture. |
-| 5 | The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second. | A receipt under [RULES §10](../RULES.md#10-cloud-and-runtime-evidence). |
+| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. | [The load drill](#the-load-drill) and its four receipts, two of them failures. |
 
 Each slice updates this table when it lands.
+
+## The load drill
+
+[publication_load_drill.py](../../../scripts/qualification/publication_load_drill.py)
+inserts one row per transaction into one staged table at a declared rate. The
+roadmap's R2 gate asks that the age of the oldest unpublished commit stays
+within the table's delay plus one worker sleep. The worker's sleep is the
+smaller of `publish_max_lag` and `publish_max_delay` and never under one
+second, so the drill's bound is
+`publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))`.
+
+A worker that finds a segment just short of its deadline wakes again one floor
+second later, so on a healthy worker a segment can wait `publish_max_delay`
+plus one second for the claim. What the bound leaves for the publish itself is
+the sleep minus that second. **The bound has no term of its own for the time a
+publish takes.** At a sleep of one second (`publish_max_lag` of 0 or 1) it
+leaves nothing, and the drill refuses to run instead of failing a healthy
+publisher. At a delay of 5 s and a sleep of 5 s it leaves about 4 s.
+
+The drill judges two measures against the bound:
+
+- **Sampled age.** `oldest_age` from the status view, about once a second.
+  The samples run in step with the inserts and miss what happens between
+  them; each receipt of the current drill records its longest gap between two
+  samples.
+- **Ledger lag**, for every segment: the commit time of the transaction that
+  marked it published (`pg_xact_commit_timestamp` of its ledger row, so the
+  server runs with `track_commit_timestamp = on`) minus its `staged_at`.
+  `staged_at` is the start of the inserting transaction, which overstates the
+  lag a little. Other sessions stop seeing the segment as unpublished a few
+  milliseconds after the commit's timestamp, which is taken before the
+  commit's log flush; that understates the lag by as much. Probes on a
+  loaded machine saw 3 to 12 ms, and nothing bounds it.
+
+The drill also fails if the achieved rate is under 95% of the declared one,
+if fewer than 95% of the expected samples were taken or none showed pending
+work, if a published segment has no commit time, if an insert, a sample or a
+publish failed, or if the table does not return
+exactly the inserted rows with their values. It reads the rows back through
+the extension's own reader; it makes no independent read of the remote table.
+It does not look for other tables with pending work in the database.
+
+The receipts are local-runtime evidence against the emulator fixture stack
+([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
+of `34a4369d5be`, at 5 rows a second for 600 seconds (3,000 rows). The catalog
+and the object store ran as containers on the same workstation, which other
+work shared; each receipt records the one-minute load it saw. Two delays were
+run: the default, and the shortest the setting allows (5 s), each with one
+sleep. Sleeps of 2 to 4 seconds, which leave a publish less time, have no
+ten-minute run.
+
+| Run | Bound | Sampled age, p99 / max | Ledger lag, p99 / max | Load | Verdict |
+|---|---|---|---|---|---|
+| Delay 60 s, sleep 30 s, the defaults ([receipt](fixtures/publication-load-drill-defaults-receipt.json)) | 90 s | 60.0 s / 61.0 s | 60.2 s / 61.2 s | 4.5 to 25.7 | Pass |
+| Delay 5 s, sleep 5 s ([receipt](fixtures/publication-load-drill-tight-receipt.json)) | 10 s | 6.0 s / 9.2 s | 6.1 s / 10.1 s | 9.0 to 27.0 | **Fail** |
+| Delay 5 s, sleep 5 s, an earlier run ([receipt](fixtures/publication-load-drill-tight-earlier-pass-receipt.json)) | 10 s | 6.0 s / 6.2 s | 6.1 s / 6.9 s | 5.2 to 19.2 | Pass |
+| Delay 5 s, sleep 5 s, the first version of the drill ([receipt](fixtures/publication-load-drill-tight-failed-receipt.json)) | 10 s | 8.2 s / 10.8 s | at least 10.0 s | 8.9 to 31.9 | **Fail** |
+
+What they support, and what they do not:
+
+- **At the default settings the age stayed within the bound** in the recorded
+  run.
+- **At a delay of 5 s with a sleep of 5 s it stayed within the bound in one
+  recorded run and went over it in two.** Over its whole run the pass saw a
+  load of up to about 19 and the failures up to about 27 and 32. The load at
+  the moment of a failure is not recorded, so these ranges neither show nor
+  exclude it as the cause.
+- **In the failure of the current drill** the largest ledger lag is 10.10 s,
+  of a segment staged 12 s into the run; no sampled age passed 10 s (the
+  largest is 9.2 s, 21 s into the run). Only one of the 102 publishes can
+  hold a lag over 10 s; how many of its segments were over is not recorded,
+  and neither is the machine's load at that moment. In
+  that run the time from a publish's oldest staging to its first snapshot's
+  stamp reached 10.05 s, and from the stamp to the ledger commit 0.07 s. The
+  inserter's longest gap was 4.3 s. The drill does not record how long each
+  inserting transaction was open, and the lag counts from its start, so an
+  overstated lag cannot be excluded for that segment.
+- **The first version's failure** holds two exceedances: one sampled age of
+  10.8 s at 19:12:34Z (how many other samples were over 10 s is not recorded;
+  the 99th percentile is 8.2 s), and a segment staged at 19:07:40Z whose
+  snapshot's stamp is 10.02 s later. The stamp precedes the ledger commit, so
+  that segment's lag was at least 10.02 s. That receipt names no fixture
+  images, and the two fields it calls `wait_before_claim` and
+  `claim_to_commit` rest on an assumption that does not hold and support
+  nothing.
+- The default run and the failing run of the current drill were written by
+  the drill as it is here, before it gained its refusal of a setting that the
+  worker may not have (one from a role, a database or the connection
+  string); that check changes no figure. The drill cannot see a worker that
+  still runs with a role or database setting since removed. The earlier pass was written by the revision before that. Its ages, lags and intervals are computed the same way; its achieved
+  rate is taken over one insert period too few, and its two method texts on
+  the stamp and on the milliseconds are superseded by this section.
+- Three other runs of the first version at these settings were made the same
+  day and are not kept: by their output at the time one stayed within the
+  bound and two went over. Four more runs passed and were replaced by reruns
+  as the drill changed: one at these settings and three at the defaults. No
+  claim rests on any of them.
+- **Why the runs went over was not measured.** Before the stamp of a
+  publish's first snapshot lie the wait for the worker, the claim, the
+  publish's catalog reads (four table loads) and the first data file's
+  upload; after it the manifest uploads, the catalog commit, its
+  verification, any further snapshots and the ledger commit. The two
+  intervals the drill reports around that stamp do not tell a late worker
+  from a slow catalog or a slow store, and they are wrong for a publish that
+  adopts the snapshot of an earlier, interrupted attempt.
+- One publish takes every pending segment and writes it as snapshots of at
+  most 256 segments each, in one transaction. At 5 commits a second and a
+  delay of 60 s, 300 segments wait at each deadline: the default run made 10
+  publishes and 20 snapshots.
+- The achieved rate was 5.0 rows a second, and the longest gap between two
+  samples 1.0 s, in the default run and in the failing run of the current
+  drill.
+
+Not recorded: the cause of a failure, a run on a quiet machine, on a release
+build, against a store on another machine, at a sleep under 5 s, and on a
+managed table under bound capture.
 
 ## Acceptance cases
 

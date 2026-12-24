@@ -1,0 +1,79 @@
+{
+  "drill": "publication load drill (module 04c, R2 gate)",
+  "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
+  "commit": "34a4369d5be1ce1664856e8de66795c5d9c24e14",
+  "build": "cassert",
+  "fixtures": [
+    "lakekeeper=quay.io/lakekeeper/catalog:latest-main@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991",
+    "s3=chrislusf/seaweedfs:latest@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
+  ],
+  "extension_version": "0.6",
+  "started_utc": "2026-12-23T20:32:46Z",
+  "settings": {
+    "publish_max_delay_s": 5,
+    "publish_max_lag_s": 5,
+    "publish_target_bytes": "128MB"
+  },
+  "bound_s": 10,
+  "bound_rule": "publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))",
+  "load": {
+    "declared_rate_per_s": 5.0,
+    "declared_duration_s": 600,
+    "rows_inserted": 3000,
+    "inserts_failed": 0,
+    "achieved_rate_per_s": 5.0,
+    "longest_gap_between_inserts_s": 1.66,
+    "insert_seconds": 599.8,
+    "drain_seconds": 5.0
+  },
+  "sampled_oldest_age": {
+    "count": 605,
+    "p50_s": 3.0,
+    "p95_s": 5.8,
+    "p99_s": 6.01,
+    "max_s": 6.22
+  },
+  "sampled_method": "one-second samples of lakehouse.publication_status.oldest_age during the inserts and the drain. They run in step with the inserts and miss what happens between them",
+  "longest_gap_between_samples_s": 1.03,
+  "worst_sample_at_utc": "2026-12-23T20:33:22Z",
+  "samples_failed": 0,
+  "ledger_lag": {
+    "count": 3000,
+    "p50_s": 3.1,
+    "p95_s": 5.82,
+    "p99_s": 6.07,
+    "max_s": 6.91
+  },
+  "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of its ledger row (the commit that marked it published) minus its staged_at (the start of the inserting transaction). Other sessions see the commit a few milliseconds after its timestamp",
+  "worst_lag_staged_at_utc": "2026-12-23T20:35:31Z",
+  "publishes": 102,
+  "staged_to_first_snapshot_stamp": {
+    "count": 102,
+    "p50_s": 5.97,
+    "p95_s": 6.06,
+    "p99_s": 6.41,
+    "max_s": 6.43
+  },
+  "first_snapshot_stamp_to_ledger_commit": {
+    "count": 102,
+    "p50_s": 0.04,
+    "p95_s": 0.06,
+    "p99_s": 0.08,
+    "max_s": 0.48
+  },
+  "stamp_method": "per publish (one ledger commit): the stamp is the smallest timestamp-ms of its snapshots, taken by the writer after the claim and the data file upload and before the manifest uploads and the catalog commit. The first interval starts at the publish's oldest staged_at and holds the wait for the worker, the claim and the data upload; the second holds the rest of the publish. Neither separates a late worker from a slow data upload",
+  "host_load_1min": {
+    "min": 5.22,
+    "max": 19.16
+  },
+  "worst_consecutive_publish_failures": 0,
+  "unpublished_segments_at_end": 0,
+  "rows_in_published_segments": 3000,
+  "rows_read_back": 3000,
+  "distinct_ids_read_back": 3000,
+  "rows_with_a_wrong_value": 0,
+  "read_back_method": "through the extension's reader; no independent read of the remote table",
+  "remote_snapshots": 102,
+  "verdict": "PASS",
+  "reasons": []
+}
