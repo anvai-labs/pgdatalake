@@ -943,6 +943,32 @@ def managed_unread_column(t):
     t.asks(f"SELECT count(*) FROM public.{t.name}\\g\n", ["6"])
 
 
+def catalog_column_hides_a_type(t):
+    """A column of a system catalog may be an array of any type, and to_json
+    runs the cast function of the type it finds."""
+    t.foreign()
+    name = t.name
+    t.run(f"CREATE TYPE {name}_enum AS ENUM ('a')")
+    t.run(f"CREATE FUNCTION {name}_json({name}_enum) RETURNS json LANGUAGE plpgsql STABLE AS "
+          f"$$ BEGIN RETURN (SELECT to_json(max(k)) FROM {name}); END $$")
+    t.run(f"CREATE CAST ({name}_enum AS json) WITH FUNCTION {name}_json({name}_enum)")
+    t.run(f"CREATE TABLE {name}_rows AS SELECT 1 AS n")
+    t.run(f"ALTER TABLE {name}_rows ADD COLUMN c {name}_enum DEFAULT 'a'")
+    t.run(f"CREATE TABLE {name}_many AS SELECT 'a'::{name}_enum AS c FROM generate_series(1, 100)")
+    t.run(f"ANALYZE {name}_many")
+    sees = f"SELECT (SELECT max(k) FROM {name})"
+    missing = f"FROM pg_attribute a WHERE attrelid = '{name}_rows'::regclass AND attname = 'c'"
+    for value, query, theirs in (
+            (4, f"{sees}, to_json(attmissingval) {missing}", "[4]"),
+            (5, f"{sees}, to_json(a)->>'attmissingval' {missing}", "[5]"),
+            (6, f"{sees}, to_jsonb(most_common_vals) FROM pg_stats WHERE tablename = '{name}_many'", "[6]")):
+        t.keep()
+        t.commit(str(value))
+        t.asks(query, [f"{value}|{theirs}"])
+        t.run("SET lakehouse.table_max_age = 0")
+        t.run("SET lakehouse.table_max_age = '5min'")
+
+
 def many_tables(t):
     """A statement remembers what it observed of 256 tables: one over more
     asks, for a table it reads again might be asked for again. (The catalog
@@ -1009,7 +1035,7 @@ STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, repl
          event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
          parallel_functions, domain_check, no_error_of_its_own, create_as_asks,
          one_answer_a_statement, runs_nothing_inside, two_readers, another_user_runs_the_plan,
-         other_code_reads, many_tables]
+         other_code_reads, many_tables, catalog_column_hides_a_type]
 FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column,

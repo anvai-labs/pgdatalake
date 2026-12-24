@@ -44,6 +44,7 @@
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/catalog.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc.h"
@@ -472,15 +473,19 @@ converts_more(Oid relid)
 
 /*
  * Whether a plan reads lake tables, no more than a statement remembers, and
- * all of them in one way: through one server and as one user. The backend keeps an answer for each way (catalog, token and
- * storage credentials), so a table read in two could be served in one and
- * asked for in the other: a table and a view of it whose owner has another
- * user mapping. Managed tables count as one server among themselves, and as
- * another than any foreign table's.
+ * all of them in one way: through one server and as one user. The backend
+ * keeps an answer for each way (catalog, token and storage credentials), so a
+ * table read in two could be served in one and asked for in the other: a
+ * table and a view of it whose owner has another user mapping. Managed tables
+ * count as one server among themselves, and as another than any foreign
+ * table's.
  *
  * Nor is a plan served that reads a table through code of another wrapper or
  * access method, which could run a query. None of that code is called here:
  * the planner may have dropped the table, and its wrapper may have no handler.
+ *
+ * Nor one that reads a system catalog: its columns alone may be arrays of any
+ * type (anyarray), and to_json runs the cast function of the type it finds.
  *
  * A plan that names no lake table is not served either: what it reads, a
  * function the planner put in it reads (managed_count).
@@ -500,6 +505,8 @@ reads_one_way(const PlannedStmt *plan)
 
 		if (rte->rtekind != RTE_RELATION)
 			continue;
+		if (IsCatalogRelationOid(rte->relid))
+			return false;
 		if (rte->relkind == RELKIND_FOREIGN_TABLE)
 		{
 			if (!lakehouse_is_fdw_relation(rte->relid, extension))

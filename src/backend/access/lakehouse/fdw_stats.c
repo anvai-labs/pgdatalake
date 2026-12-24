@@ -1820,7 +1820,6 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	if (outermost)
 		lakehouse_planned_forget();
 
-
 	if (active)
 	{
 		lakehouse_stats_begin();
