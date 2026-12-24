@@ -145,7 +145,7 @@ struct StatisticsFile {
 /// container cut at a block boundary still parses, so a short body would
 /// otherwise read as a manifest with fewer files.
 ///
-/// More entries than declared are accepted: until 2026-12-24 this
+/// More entries than declared are accepted: before pull request 618 (2026-12-24) this
 /// repository's writer stored a count it did not know as zero when an
 /// append carried a manifest forward. Lists from before keep that zero,
 /// and a zero it made up cannot be told from a true one.
