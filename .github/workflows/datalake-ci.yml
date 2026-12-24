@@ -530,6 +530,7 @@ jobs:
           # date comparisons at every layer of the reader, against a heap table
           python3 src/test/lakehouse/fixtures/date-pushdown-check.py
           python3 src/test/lakehouse/fixtures/timestamp-pushdown-check.py
+          python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
           # the managed face takes the same runtime join filter: its twin of
           # the fixture above, and the two faces mixed
           python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py
@@ -740,6 +741,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py
           python3 src/test/lakehouse/fixtures/date-pushdown-check.py
           python3 src/test/lakehouse/fixtures/timestamp-pushdown-check.py
+          python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
           python3 scripts/perf/parallel_window_probe.py --validated
           python3 scripts/perf/instance_cache_probe.py --identity
           python3 scripts/perf/instance_cache_probe.py
@@ -862,6 +864,7 @@ jobs:
           python3 $fixtures/text-order-pushdown-check.py
           python3 $fixtures/date-pushdown-check.py
           python3 $fixtures/timestamp-pushdown-check.py
+          python3 $fixtures/decimal-pushdown-check.py
 
       - name: Upload PostgreSQL 18 logs on failure
         if: failure()
@@ -949,6 +952,7 @@ jobs:
           python3 $fixtures/text-order-pushdown-check.py
           python3 $fixtures/date-pushdown-check.py
           python3 $fixtures/timestamp-pushdown-check.py
+          python3 $fixtures/decimal-pushdown-check.py
 
       - name: Upload PostgreSQL 17 logs on failure
         if: failure()

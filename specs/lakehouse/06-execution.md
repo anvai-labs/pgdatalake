@@ -61,7 +61,22 @@ types, and collations whose semantics the byte-order pruner can model:
   its comparisons local too: PostgreSQL rounds each of its values to that
   many digits before it compares.
   *(Superseded 2026-12-23: timestamp comparisons stayed local until the contract conveyed
-  their units and rounding.)* A capture-bound
+  their units and rounding.)* A `numeric` column against a finite `numeric`
+  constant of at most 38 digits, a zero before the point not counted, is
+  admitted as `{"decimal": "D"}`, the text PostgreSQL prints. A column declared with a scale sends it along as
+  `"column_scale"`: PostgreSQL rounds each value to that scale before it
+  compares, so nothing decides where the file counts another scale. File
+  bounds decide by it for a `decimal` field, and the statistics of a row group
+  and the row filter where the file stores the column as a decimal. Each
+  compares unscaled integers, and only when the constant fits the scale of the
+  stored values without rounding. A row group's bounds in bytes count
+  only when the writer calls both exact: some older writers, pyarrow before
+  4.0 among them, ordered them wrongly and never call them so. File bounds are
+  trusted as the manifest gives them, as for every type: where a tool copied
+  such a footer into the manifest, as `add_files` of PyIceberg does, a pushed
+  comparison can skip a file with matching rows. Partition values of a `decimal` field decide
+  nothing. `NaN`, the infinities and a column of negative scale stay local.
+  *(Superseded 2026-12-24: decimal comparisons stayed local.)* A capture-bound
   managed table still admits integer comparisons alone.
   *(Superseded 2026-12-23: date comparisons stayed local too.)* Floating
   predicates remain with the host. Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
@@ -85,8 +100,8 @@ types, and collations whose semantics the byte-order pruner can model:
   locale `C.UTF-8`) and non-deterministic equality (case-folded) match rows
   byte comparisons reject.
 - **The file's own type.** Row-group statistics decide a text comparison
-  only for a column the file annotates as text, and no comparison for a
-  decimal column, whose statistics are unscaled. A `text` declaration over a
+  only for a column the file annotates as text, and for a decimal column,
+  whose statistics are unscaled, only a decimal comparison. A `text` declaration over a
   decimal, binary or uuid field compares rendered values, whose order is not
   the order of the stored bytes. *(Superseded 2026-12-23: any byte-array
   statistics decided a text comparison, so such a column could lose rows.)*

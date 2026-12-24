@@ -88,8 +88,9 @@ fn le_signed(bytes: &[u8], width: usize) -> Option<i128> {
 }
 
 /// Read a big-endian minimal-length two's-complement value (Iceberg
-/// decimal bounds, spec Appendix D).
-fn be_signed(bytes: &[u8]) -> Option<i128> {
+/// decimal bounds, spec Appendix D). Padded values, as in the fixed bytes of a
+/// Parquet file, read the same.
+pub(crate) fn be_signed(bytes: &[u8]) -> Option<i128> {
     if bytes.is_empty() || bytes.len() > 16 {
         return None;
     }
