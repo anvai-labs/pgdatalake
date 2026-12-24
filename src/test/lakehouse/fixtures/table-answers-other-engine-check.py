@@ -935,6 +935,39 @@ def managed_unread_column(t):
     t.commit("5")
     t.served(f"SELECT count(*), max(k) FROM {t.name}", ["4|4"])
     t.asks(f"SELECT count(*) FROM {t.name}", ["5"])
+    t.run("SET lakehouse.table_max_age = 0")
+    t.run("SET lakehouse.table_max_age = '5min'")
+    t.keep()
+    t.commit("6")
+    # the client's text is the very one the function's statement has
+    t.asks(f"SELECT count(*) FROM public.{t.name}\\g\n", ["6"])
+
+
+def many_tables(t):
+    """A statement remembers what it observed of 256 tables: one over more
+    asks, for a table it reads again might be asked for again. (The catalog
+    takes a name in any case: each spelling is another key.)"""
+    t.foreign()
+    other = f"iceberg.{t.ns}.otherwise"
+    trino(f"CREATE TABLE {other} (k bigint)")
+    try:
+        names = ["".join(c.upper() if n >> i & 1 else c for i, c in enumerate("otherwise")) for n in range(260)]
+        t.run("; ".join(f"CREATE FOREIGN TABLE {t.name}_{n} (k bigint) SERVER s OPTIONS (table '{t.ns}.{name}')"
+                        for n, name in enumerate(names)))
+        value = 3
+        for tables, serve in ((20, True), (260, False)):
+            t.keep()
+            value += 1
+            t.commit(str(value))
+            rest = " UNION ALL ".join(f"SELECT k FROM {t.name}_{n}" for n in range(tables))
+            query = (f"SELECT max(c), count(DISTINCT c) FROM (SELECT count(k) c FROM ({rest}) x UNION ALL "
+                     f"SELECT max(k) FROM {t.name} UNION ALL SELECT max(k) FROM {t.name}) z WHERE c > 0")
+            got = t.run(query)
+            assert got == [f"{value - 1 if serve else value}|1"], ("one snapshot", tables, got)
+            t.run("SET lakehouse.table_max_age = 0")
+            t.run("SET lakehouse.table_max_age = '5min'")
+    finally:
+        trino(f"DROP TABLE IF EXISTS {other}")
 
 
 def other_code_reads(t):
@@ -976,7 +1009,7 @@ STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, repl
          event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
          parallel_functions, domain_check, no_error_of_its_own, create_as_asks,
          one_answer_a_statement, runs_nothing_inside, two_readers, another_user_runs_the_plan,
-         other_code_reads]
+         other_code_reads, many_tables]
 FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column,

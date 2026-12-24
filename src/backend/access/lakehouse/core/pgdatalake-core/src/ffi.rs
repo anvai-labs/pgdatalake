@@ -4298,6 +4298,11 @@ pub const PG_DATALAKE_TABLE_MAX_AGE_DEFAULT: i32 = 300;
 /// The ceiling of `lakehouse.table_max_age`, in seconds.
 pub const PG_DATALAKE_TABLE_MAX_AGE_MAX: i32 = 600;
 
+/// The most lake tables a statement served from kept answers may read: it
+/// remembers what it observed of no more, so another scan of one past them
+/// could ask the catalog for a table it had read from a kept answer.
+pub const PG_DATALAKE_STATEMENT_TABLES_MAX: i32 = 256;
+
 /// How long this backend keeps each table's load-table answer across its
 /// statements (spec 23 §4, "Table answers across statements";
 /// `lakehouse.table_max_age`). Zero keeps nothing. Any change drops what

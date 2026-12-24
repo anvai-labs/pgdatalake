@@ -832,6 +832,9 @@ statement the client sent that can run no other inside it:
 - it names no table that the code of another extension reads: a foreign table
   of another wrapper, or a table of an access method other than the server's
   `heap` and this one;
+- it reads no more than 256 lake tables, each counted as often as the plan
+  names it: a statement remembers what it observed of no more, and would ask
+  again for one past them;
 - it reads its lake tables in one way, through one server and as one user.
   An answer is kept for each way, so a table and a view of it whose owner has
   another user mapping could be read from two snapshots. A foreign and a
@@ -851,8 +854,8 @@ every table it reads, and so does whatever runs inside it:
   one of them in a CTE), and the action of a rule on it;
 - a `SELECT` with a function of a user or an extension, with a volatile
   function (`random`, `setval`), or with a type that is not built in, a whole
-  row of a table included, or that reads lake tables in two ways, or a table
-  through the code of another extension;
+  row of a table included, or that reads lake tables in two ways or more than
+  256 of them, or a table through the code of another extension;
 - `SELECT count(*)` alone on a managed table: the planner puts a function in
   its place that counts by a statement of its own, the only one that reads the
   table. A foreign table's `count(*)`, or a managed one beside another
@@ -871,8 +874,9 @@ every table it reads, and so does whatever runs inside it:
 Two things follow. A kept answer decides no write: otherwise a `DELETE`
 could miss a row another engine had committed and report success, and an
 `INSERT … WHERE NOT EXISTS` could store that row twice. And one statement
-never mixes a kept answer with a fresh one of the same table: nothing inside
-a served statement could ask, and nothing inside one that asks is served. It
+never mixes a kept answer with a fresh one of the same table under one name:
+nothing inside a served statement asks, but for the limits below, and nothing
+inside one that asks is served. It
 also holds in a parallel plan, whose workers start with no answers: a served
 one has no function that could read in a worker, and its workers read by the
 leader's plan. The answers a statement that asks receives are kept for the
@@ -884,13 +888,18 @@ function caught, a commit, or the age could end the kept answer between two
 reads of one statement, which then compared two snapshots. Narrower costs
 those statements the requests they always made, and nothing more.
 
-**Where the rule stops.** It is one statement's. A value one `SELECT` read,
-in a transaction, and a later statement writes, is as old as that read was.
-The judgement trusts the catalogs: a function an index, a partition key or a
-statistics object uses is `IMMUTABLE` by its declaration, and is not looked
-at; nor is an operator class a superuser made the default of a built-in type
-that has none, where whole arrays or rows are compared by it. Two managed tables attached to one remote table through two servers
-are two ways the rule does not tell apart.
+**Where the rule stops.** It is one statement's. A value one `SELECT` read, in
+a transaction, and a later statement writes, is as old as that read was. The
+judgement trusts the catalogs: a function that an index, a partition key, a
+statistics object or a `CHECK` constraint the planner folds uses is
+`IMMUTABLE` by its declaration, and is not looked at, though planning may run
+it; nor is an operator class a superuser made the default of a built-in type
+that has none, where whole arrays or rows are compared by it. An answer is
+kept under the name the statement's tables have for the remote one, so one
+remote table under two names is two tables to the rule, and one statement may
+read them from two snapshots: two managed tables attached to it through two
+servers, or two tables, foreign or managed, that spell its name or its
+namespace in different case where the catalog takes either.
 
 **What is never kept.** An answer whose catalog sends storage credentials
 with the configuration or the table. A lookup with no observation key also
@@ -953,9 +962,10 @@ catches an error, writes, or ends what is kept, and in a parallel plan. One
 case lists what is served and what asks, by the parts of the `SELECT`: a
 view, a window, a join, a bound statement and a parallel plan with built-in
 functions are served, `EXPLAIN ANALYZE` too, and a `ROLLBACK` keeps what was
-read. Two more pin what a plan's tables decide: a managed table with a domain
-column the query does not name, and a table of another wrapper or access
-method, ask, and a wrapper without a handler fails no query. The stock package runs the cases it has.
+read. Three more pin what a plan's tables decide: a managed table with a domain
+column the query does not name, a lone `count(*)` of one, a table of another
+wrapper or access method, and more than 256 tables ask, and a wrapper without
+a handler fails no query. The stock package runs the cases it has.
 `table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the

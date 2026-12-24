@@ -471,8 +471,8 @@ converts_more(Oid relid)
 }
 
 /*
- * Whether a plan reads its lake tables in one way: through one server and
- * as one user. The backend keeps an answer for each way (catalog, token and
+ * Whether a plan reads lake tables, no more than a statement remembers, and
+ * all of them in one way: through one server and as one user. The backend keeps an answer for each way (catalog, token and
  * storage credentials), so a table read in two could be served in one and
  * asked for in the other: a table and a view of it whose owner has another
  * user mapping. Managed tables count as one server among themselves, and as
@@ -481,6 +481,9 @@ converts_more(Oid relid)
  * Nor is a plan served that reads a table through code of another wrapper or
  * access method, which could run a query. None of that code is called here:
  * the planner may have dropped the table, and its wrapper may have no handler.
+ *
+ * A plan that names no lake table is not served either: what it reads, a
+ * function the planner put in it reads (managed_count).
  */
 static bool
 reads_one_way(const PlannedStmt *plan)
@@ -521,7 +524,9 @@ reads_one_way(const PlannedStmt *plan)
 		lake = list_append_unique_oid(lake, rte->relid);
 	}
 	if (reads < 2)
-		return true;
+		return reads == 1;
+	if (reads > PG_DATALAKE_STATEMENT_TABLES_MAX)
+		return false;
 
 	/* A child is read as its parent is: the parent alone has an entry. */
 	foreach_node(RTEPermissionInfo, info, plan->permInfos)

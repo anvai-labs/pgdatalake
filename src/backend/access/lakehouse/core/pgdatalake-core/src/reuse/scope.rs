@@ -86,6 +86,7 @@ pub(crate) struct PlannedLoad {
 /// The most a statement keeps of each kind. Past it a scan still runs; it
 /// just shares nothing further.
 const CAPACITY: usize = 256;
+const _: () = assert!(CAPACITY == crate::ffi::PG_DATALAKE_STATEMENT_TABLES_MAX as usize);
 /// The id of the scope that covers one scan opened outside the executor.
 const IMPLICIT: u64 = u64::MAX;
 
