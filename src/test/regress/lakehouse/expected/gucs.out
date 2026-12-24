@@ -206,10 +206,17 @@ SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
     ORDER BY name;
               name              | boot_val | min_val | max_val | unit | context 
 --------------------------------+----------+---------+---------+------+---------
- lakehouse.publish_max_delay    | 60       | 5       | 300     | s    | sighup
- lakehouse.publish_target_bytes | 131072   | 1024    | 4194304 | kB   | sighup
+ lakehouse.publish_max_delay    | 3600     | -1      | 2592000 | s    | sighup
+ lakehouse.publish_target_bytes | 131072   | -1      | 4194304 | kB   | sighup
 (2 rows)
 
+-- -1 is off; nothing lies between it and the minimum
+ALTER SYSTEM SET lakehouse.publish_max_delay = 4;
+ERROR:  invalid value for parameter "lakehouse.publish_max_delay": 4
+DETAIL:  The range is 5 seconds to 30 days, or -1 for off.
+ALTER SYSTEM SET lakehouse.publish_target_bytes = '1000kB';
+ERROR:  invalid value for parameter "lakehouse.publish_target_bytes": 1000
+DETAIL:  The range is 1 MB to 4 GB, or -1 for off.
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;
  lakehouse.cache_max_bytes 

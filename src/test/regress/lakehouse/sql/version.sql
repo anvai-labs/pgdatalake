@@ -34,7 +34,7 @@ $$;
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
 -- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
 -- lakehouse--0.4--0.5.sql, 2026-12-19; 0.6 with lakehouse--0.5--0.6.sql,
--- 2026-12-23); bump it in the same commit that adds
+-- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -322,5 +322,12 @@ SELECT lakehouse.publication_due(NULL, NULL) AS due_null,
        lakehouse.publication_due(now(), 9223372036854775807) AS due_by_size;
 SELECT evtname, evtevent FROM pg_event_trigger
  WHERE evtname = 'lakehouse_publisher_state_drop_gc';
+
+-- 0.7's objects (module 04c): what applies to a table, and the due rule
+-- under it; publish_policy.sql pins what they answer
+SELECT p.oid::regprocedure AS function, p.provolatile, p.proisstrict
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname IN ('publish_policy', 'publication_due')
+ ORDER BY 1::text;
 
 DROP EXTENSION lakehouse;

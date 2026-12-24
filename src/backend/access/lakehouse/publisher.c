@@ -35,6 +35,7 @@
 #include "utils/timestamp.h"
 
 #include "lakehouse_tableam.h"
+#include "publish_policy.h"
 #include "pg_datalake_core.h"
 
 
@@ -88,38 +89,6 @@ publisher_state_present(void)
 
 	return OidIsValid(nsp) &&
 		OidIsValid(get_relname_relid("publisher_state", nsp));
-}
-
-/*
- * The worker's two rules (module 04c): the oldest unpublished segment is at
- * least publish_max_delay old, or the unpublished payloads sum to
- * publish_target_bytes. *age_us_out is the oldest segment's age.
- */
-static bool
-publish_due(TimestampTz now, TimestampTz oldest, int64 pending,
-			int64 *age_us_out)
-{
-	int64		delay_us = (int64) lakehouse_publish_max_delay * USECS_PER_SEC;
-	int64		target = (int64) lakehouse_publish_target_kb * 1024;
-	int64		age_us;
-
-	/* an infinite staged_at cannot come from the ledger; do not wrap on it */
-	if (pg_sub_s64_overflow(now, oldest, &age_us))
-		age_us = oldest < 0 ? PG_INT64_MAX : PG_INT64_MIN;
-	if (age_us_out != NULL)
-		*age_us_out = age_us;
-	return age_us >= delay_us || pending >= target;
-}
-
-PG_FUNCTION_INFO_V1(pg_lakehouse_publication_due);
-
-Datum
-pg_lakehouse_publication_due(PG_FUNCTION_ARGS)
-{
-	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
-		PG_RETURN_BOOL(false);
-	PG_RETURN_BOOL(publish_due(GetCurrentTimestamp(), PG_GETARG_TIMESTAMPTZ(0),
-							   PG_GETARG_INT64(1), NULL));
 }
 
 /*
@@ -331,25 +300,66 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
  * (at the next cycle while the extension's SQL predates that table) — never
  * fatal to the worker.
  *
- * A table is taken only when it is DUE (module 04c): its oldest unpublished
- * segment is at least publish_max_delay old, or its unpublished payload
- * reaches publish_target_bytes. The others are left to coalesce. staged_at is
+ * A table is taken only when it is DUE under its own policy, by the age of
+ * its oldest unpublished segment or by the size of its unpublished payload
+ * (publish_policy.c, module 04c). The others are left to coalesce. staged_at is
  * the staging transaction's start, never later than its commit, so the age
  * here is never less than the time since commit: a table can be due early,
  * never late. Due tables are taken oldest unpublished segment first (spec 17
  * §4: "Prefer the oldest eligible segment across tables"), so a slow or
  * failing table delays the newer ones only. The next cycle starts at the
  * earliest age deadline or backoff end among the tables this one left or
- * failed on, and no later than
- * publish_max_delay or publish_max_lag after this one started: the time a
- * cycle takes comes off the sleep, so a segment committed during a slow
- * cycle is not left a whole delay more. A segment no cycle has seen, and
- * a table that becomes due by size, are found by the next one.
+ * failed on, and no later than publish_max_lag, the instance's
+ * publish_max_delay or the shortest delay of any opted-in table after this
+ * one started: the time a cycle takes comes off the sleep, so a segment
+ * committed during a slow cycle is not left a whole delay more. A segment no
+ * cycle has seen, and a table that becomes due by size, are found by the
+ * next one. A delay set or shortened after a scan counts from the next scan.
  * The worker reloads its configuration on SIGHUP: publish_max_lag follows a
  * reload without a restart. A lag of zero sleeps the floor below, never a
  * zero timeout that would spin the loop.
  */
 #define PUBLISHER_MIN_SLEEP_S	1
+
+/*
+ * The shortest delay of the tables that opted in, in milliseconds, or
+ * PG_INT64_MAX: a cycle at least this often sees each table's new rows before
+ * they are due. Asks the tables without pending rows too, for theirs may be
+ * committed right after this scan. It asks them the way the status view does,
+ * from pg_class, so it never waits for a session that holds a table: a
+ * segment committed under such a hold is found as soon as any other.
+ * Needs a transaction with SPI connected.
+ */
+static int64
+shortest_table_delay_ms(void)
+{
+	int64		shortest = PG_INT64_MAX;
+	SPITupleTable *tables;
+	uint64		ntables;
+
+	if (SPI_execute(psprintf("SELECT c.oid FROM pg_catalog.pg_class c"
+							 " WHERE c.relam OPERATOR(pg_catalog.=) %u"
+							 " AND pg_catalog.array_to_string(c.reloptions, ' ')"
+							 " OPERATOR(pg_catalog.~~) '%%auto_publish=%%'",
+							 lakehouse_am_oid()), true, 0) != SPI_OK_SELECT)
+		return shortest;
+	tables = SPI_tuptable;
+	ntables = SPI_processed;
+	for (uint64 i = 0; i < ntables; i++)
+	{
+		bool		isnull;
+		Oid			relid = DatumGetObjectId(SPI_getbinval(tables->vals[i],
+														   tables->tupdesc, 1,
+														   &isnull));
+		bool		auto_publish;
+		LakehousePublishPolicy policy;
+
+		if (lakehouse_publisher_table(relid, &auto_publish, &policy) &&
+			auto_publish && policy.max_delay.value != LAKEHOUSE_PUBLISH_OFF)
+			shortest = Min(shortest, (int64) policy.max_delay.value * 1000);
+	}
+	return shortest;
+}
 
 static volatile sig_atomic_t got_sigterm = false;
 
@@ -381,6 +391,7 @@ lakehouse_publisher_main(Datum main_arg)
 		int			rc;
 		int			ret;
 		int			nrels = 0;
+		LakehousePublishPolicy instance;
 
 		/*
 		 * Milliseconds until the earliest age deadline or backoff end among
@@ -388,6 +399,9 @@ lakehouse_publisher_main(Datum main_arg)
 		 * in the TRY, read after it.
 		 */
 		volatile int64 next_due_ms = PG_INT64_MAX;
+
+		/* the longest a segment no cycle has seen waits to be seen */
+		volatile int64 scan_ms;
 
 		/* when this cycle read the clock for the ages above */
 		volatile TimestampTz cycle_at = GetCurrentTimestamp();
@@ -412,6 +426,15 @@ lakehouse_publisher_main(Datum main_arg)
 			ProcessConfigFile(PGC_SIGHUP);
 		}
 
+		/*
+		 * Read after the reload.  The instance's delay counts even if no
+		 * table follows it: a table created after this scan may.
+		 */
+		scan_ms = (int64) lakehouse_publish_max_lag * 1000;
+		lakehouse_publish_policy_instance(&instance);
+		if (instance.max_delay.value != LAKEHOUSE_PUBLISH_OFF)
+			scan_ms = Min(scan_ms, (int64) instance.max_delay.value * 1000);
+
 		/* one transaction per CYCLE: discover + publish + flip */
 		SetCurrentStatementStartTimestamp();
 		StartTransactionCommand();
@@ -419,7 +442,16 @@ lakehouse_publisher_main(Datum main_arg)
 		SPI_connect();
 		PG_TRY();
 		{
+			int64		shortest_ms;
+
 			have_state = publisher_state_present();
+
+			/*
+			 * Asked once, outside Min(): the macro would ask again for the
+			 * smaller value, and by then the table may have opted out.
+			 */
+			shortest_ms = shortest_table_delay_ms();
+			scan_ms = Min(scan_ms, shortest_ms);
 			ret = SPI_execute(psprintf("SELECT relid, pg_catalog.min(staged_at),"
 									   " pg_catalog.sum(pg_catalog.octet_length(payload)),"
 									   " %s"
@@ -491,25 +523,28 @@ lakehouse_publisher_main(Datum main_arg)
 				 * dump-restored fixture tables (27-column, 456k rows) on the
 				 * first cycle because every relid with unpublished legacy
 				 * segments qualified. Manual publish_staged(relid) is
-				 * explicit intent and never consults this. The check opens
-				 * relations and decodes options, so it runs back in the
-				 * TRANSACTION context (the array above is already in
-				 * TopMemoryContext) and compacts in place.
+				 * explicit intent and never consults this. The check copies
+				 * each table's options from the catalogs and parses them, so
+				 * it runs back in the TRANSACTION context (the array above is
+				 * already in TopMemoryContext) and compacts in place.
 				 */
 				{
 					int			k = 0;
 					TimestampTz now = GetCurrentTimestamp();
-					int64		delay_us = (int64) lakehouse_publish_max_delay * USECS_PER_SEC;
 
 					cycle_at = now;
 
 					for (int i = 0; i < nrels; i++)
 					{
-						int64		age_us;
+						bool		auto_publish;
+						LakehousePublishPolicy policy;
 
-						if (!lakehouse_publisher_scoped(relids[i]))
+						if (!lakehouse_publisher_table(relids[i], &auto_publish,
+													   &policy) ||
+							!auto_publish)
 							continue;
-						if (publish_due(now, oldest[i], pending[i], &age_us))
+						if (lakehouse_publish_policy_due(&policy, now, oldest[i],
+														 pending[i]))
 						{
 							/*
 							 * A due table that keeps failing waits out its
@@ -522,13 +557,9 @@ lakehouse_publisher_main(Datum main_arg)
 								relids[k++] = relids[i];
 						}
 						else
-
-							/*
-							 * rounded up: a wake just short of it costs the
-							 * floor
-							 */
 							next_due_ms = Min(next_due_ms,
-											  (delay_us - age_us + 999) / 1000);
+											  lakehouse_publish_policy_wait_ms(&policy, now,
+																			   oldest[i]));
 					}
 					nrels = k;
 				}
@@ -632,8 +663,7 @@ lakehouse_publisher_main(Datum main_arg)
 
 sleep_cycle:
 		{
-			int64		sleep_ms = Min((int64) lakehouse_publish_max_lag,
-									   (int64) lakehouse_publish_max_delay) * 1000;
+			int64		sleep_ms = scan_ms;
 
 			int64		spent_ms = (GetCurrentTimestamp() - cycle_at) / 1000;
 
@@ -641,9 +671,9 @@ sleep_cycle:
 				sleep_ms = Min(sleep_ms, next_due_ms);
 
 			/*
-			 * All three bounds count from cycle_at. Publishing the due tables
-			 * took time since: sleep only what is left. A segment this scan
-			 * did not see committed after cycle_at, so the next cycle starts
+			 * Both bounds count from cycle_at. Publishing the due tables took
+			 * time since: sleep only what is left. A segment this scan did
+			 * not see committed after cycle_at, so the next cycle starts
 			 * within the delay of its commit, unless this cycle itself lasts
 			 * longer: then it starts one floor after it. That can be past its
 			 * age deadline by as long as its transaction was open before this

@@ -34,6 +34,24 @@
 #      fixture creates the extension at 0.5 first. The worker then publishes a
 #      healthy table and retries a failing one at every cycle, with no record,
 #      and takes up the record after ALTER EXTENSION UPDATE without a restart;
+#   F. each table by its own policy, in one worker: with the instance at 60 s,
+#      a table whose option says 5 s and one whose server says 5 s are
+#      published at their deadline, a table that says 20 s waits for its own,
+#      and a table with the age off stays, older than all of them, until its
+#      rows reach its size. The scan interval is 30 s, so the worker finds the
+#      5 s tables only because it scans as often as the shortest delay asks;
+#   I. who drives the scan: a table with the age off and a table that opted
+#      out by its option, both at a short delay, do not make the worker scan
+#      more often;
+#   G. the instance's delay bounds the scan while no table follows it: a table
+#      created after a scan does, and its first row is published at its
+#      deadline, where a worker bound by the tables it knows is 15 s late;
+#   H. the worker and the status view ask a table for its policy without
+#      opening it: a session that holds a table against readers delays
+#      neither, and the worker keeps scanning at that table's delay meanwhile.
+#      The lookup of a table's server reads lakehouse.managed_tables: a timeout
+#      of a wait for that table ends the statement, and is not taken for
+#      options that cannot be read;
 #   E. the record of attempts, the backoff and the status view (0.6), the
 #      one-second wait for a held state row, and a publish of nothing that
 #      clears a failure count.
@@ -65,11 +83,16 @@ RUN_SECONDS=${RUN_SECONDS:-14}
 # one-second sleep floor
 AGE_SLACK=${AGE_SLACK:-4}
 
-NS=pubdeadline
+NS=${NS:-pubdeadline}
 REM_TRICKLE="$NS.trickle"
 REM_BIG="$NS.big"
 REM_SMALL="$NS.small"
 REM_LATE="$NS.late"
+REM_QUICK="$NS.quick"
+REM_SLOW="$NS.slow"
+REM_SIZED="$NS.sized"
+REM_VIASRV="$NS.via_server"
+REM_FRESH="$NS.fresh"
 # never created in the catalog: every publish of its table fails
 REM_BROKEN="$NS.never_created"
 # created late, in case E: its table fails until then
@@ -78,6 +101,8 @@ REM_FLAKY="$NS.flaky"
 REM_HELD="$NS.held_never_created"
 # application_name of the session that holds a state row in case E
 ROWHOLDER_APP=pub_dl_rowholder
+# application_name of the session that holds a table against readers in case H
+TABLEHOLDER_APP=pub_dl_tableholder
 
 # usage: rest create <ns.table> | drop <ns.table> | count <ns.table>
 # count prints the number of snapshots
@@ -151,7 +176,14 @@ reset_conf() {
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
 HOLDER=
+TABLEHOLDER=
 cleanup() {
+    # End the table lock holder's session in the server too (case H)
+    if [ -n "$TABLEHOLDER" ]; then
+        psql_val "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE application_name = '$TABLEHOLDER_APP'" >/dev/null 2>&1 || true
+        kill "$TABLEHOLDER" 2>/dev/null || true
+    fi
     # End the holder's session in the server too: killing its client leaves
     # the backend asleep with the lock, and a rerun would wait behind it.
     if [ -n "$HOLDER" ]; then
@@ -201,6 +233,8 @@ cycle_lines() {
 }
 
 psql_run -q <<EOF
+DROP TABLE IF EXISTS pub_dl_quick, pub_dl_slow, pub_dl_sized, pub_dl_viasrv,
+    pub_dl_fresh;
 DROP TABLE IF EXISTS pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late,
     pub_dl_broken, pub_dl_out, pub_dl_flaky, pub_dl_held CASCADE;
 DO \$\$ BEGIN
@@ -263,8 +297,8 @@ if [ "$OLD_SQL" = "1" ]; then
     [ "$(grep -c "retrying after its backoff\|could not record" "$SERVER_LOG" || true)" = "0" ] \
         || { echo "FAIL: at extension 0.5 the worker tried to keep a record"; exit 1; }
     psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
-    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.6" ] \
-        || { echo "FAIL: the extension did not update to 0.6"; exit 1; }
+    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.7" ] \
+        || { echo "FAIL: the extension did not update to 0.7"; exit 1; }
     deadline=$(( $(date +%s) + 20 ))
     while [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state
             WHERE relid = $BROKEN_RELID AND consecutive_failures > 0")" = "0" ]; do
@@ -724,8 +758,221 @@ psql_run -q -c "DELETE FROM lakehouse.publisher_state WHERE relid = $SMALL_RELID
 psql_run -q -c "DROP TABLE pub_dl_held"
 echo "a publish of nothing clears a failure count and writes no new row OK"
 
+# --- F. each table by its own policy ---------------------------------------------
+set_conf lakehouse.publish_max_delay 60
+set_conf lakehouse.publish_max_lag 30
+reload_conf
+for t in "$REM_QUICK" "$REM_SLOW" "$REM_SIZED" "$REM_VIASRV"; do
+    rest drop "$t" || true
+    rest create "$t"
+done
+psql_run -q <<EOF
+CREATE SERVER pubdeadline_srv2 FOREIGN DATA WRAPPER pubdeadline_wrapper
+    OPTIONS (endpoint '$CAT_URI', warehouse 'smoke', s3_endpoint '$S3_URI',
+             publish_max_delay '5s');
+CREATE USER MAPPING FOR CURRENT_USER SERVER pubdeadline_srv2
+    OPTIONS (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+CREATE TABLE pub_dl_quick (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on', publish_max_delay = '5s');
+CREATE TABLE pub_dl_slow (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on', publish_max_delay = '20s');
+CREATE TABLE pub_dl_viasrv (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+-- on the 5 s server too: the table's own option wins
+CREATE TABLE pub_dl_sized (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on',
+          publish_max_delay = 'off', publish_target_bytes = '1MB');
+SELECT lakehouse.attach_table('pub_dl_quick'::regclass, '$REM_QUICK', 'pubdeadline_srv');
+SELECT lakehouse.attach_table('pub_dl_slow'::regclass, '$REM_SLOW', 'pubdeadline_srv');
+SELECT lakehouse.attach_table('pub_dl_viasrv'::regclass, '$REM_VIASRV', 'pubdeadline_srv2');
+SELECT lakehouse.attach_table('pub_dl_sized'::regclass, '$REM_SIZED', 'pubdeadline_srv2');
+EOF
+# one scan after the tables exist: from then on the worker scans every 5 s
+psql_run -q -c "SELECT pg_reload_conf()" > /dev/null
+sleep 2
+psql_run -q -c "INSERT INTO pub_dl_sized VALUES (1, 'waits-for-size')"
+WAITS=$(psql_run -tAq <<'EOF'
+CREATE TEMP TABLE done (name text PRIMARY KEY, at timestamptz);
+INSERT INTO pub_dl_quick VALUES (1, 'x');
+INSERT INTO pub_dl_viasrv VALUES (1, 'x');
+INSERT INTO pub_dl_slow VALUES (1, 'x');
+DO $$
+BEGIN
+    FOR i IN 1..200 LOOP
+        INSERT INTO done SELECT t, clock_timestamp()
+          FROM unnest(ARRAY['pub_dl_quick', 'pub_dl_viasrv', 'pub_dl_slow', 'pub_dl_sized']) t
+         WHERE NOT EXISTS (SELECT 1 FROM lakehouse.lakehouse_delta_segments
+                            WHERE relid = t::regclass AND NOT published)
+        ON CONFLICT DO NOTHING;
+        EXIT WHEN (SELECT count(*) FROM done) >= 3;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+END $$;
+SELECT string_agg(coalesce(round(extract(epoch FROM d.at - (SELECT min(staged_at) FROM lakehouse.lakehouse_delta_segments
+                                                  WHERE relid = t::regclass)))::text, '-'), ' ' ORDER BY o)
+  FROM unnest(ARRAY['pub_dl_quick', 'pub_dl_viasrv', 'pub_dl_slow', 'pub_dl_sized']) WITH ORDINALITY u(t, o)
+  LEFT JOIN done d ON d.name = t;
+EOF
+)
+set -- $WAITS
+[ "$1" != "-" ] && [ "$1" -ge 5 ] && [ "$1" -le 12 ] \
+    || { echo "FAIL: a table at 5s was published after ${1}s (waits: $WAITS)"; exit 1; }
+[ "$2" != "-" ] && [ "$2" -ge 5 ] && [ "$2" -le 12 ] \
+    || { echo "FAIL: a table whose server says 5s was published after ${2}s (waits: $WAITS)"; exit 1; }
+[ "$3" != "-" ] && [ "$3" -ge 20 ] && [ "$3" -le 27 ] \
+    || { echo "FAIL: a table at 20s was published after ${3}s (waits: $WAITS)"; exit 1; }
+[ "$4" = "-" ] || { echo "FAIL: a table with the age off was published by age, after ${4}s"; exit 1; }
+[ "$(psql_val "SELECT concat_ws(' ', due, max_delay IS NULL, max_delay_source, target_bytes, oldest_age > '20 s')
+      FROM lakehouse.publication_status WHERE relation = 'pub_dl_sized'::regclass")" = "f t table 1048576 t" ] \
+    || { echo "FAIL: the status view does not show the waiting table and its policy"; exit 1; }
+psql_run -q -c "INSERT INTO pub_dl_sized SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 6000) g"
+deadline=$(( $(date +%s) + 14 ))
+while [ "$(unpublished pub_dl_sized)" != "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the table that waits for its size was not published within 14s of reaching it"; exit 1; }
+    sleep 1
+done
+[ "$(rest count "$REM_SIZED")" = "1" ] || { echo "FAIL: the sized table does not have exactly one snapshot"; exit 1; }
+psql_run -q -c "DROP TABLE pub_dl_quick, pub_dl_viasrv"
+for t in "$REM_QUICK" "$REM_VIASRV"; do
+    rest drop "$t"
+done
+echo "own policy: waits of 5s, server 5s and 20s tables were $1 $2 $3 s; a size-only table waited for its size OK"
+# --- I. who drives the scan -------------------------------------------------------
+# What opted in now says how long to wait: 20 s for one table, an hour for the
+# others. The instance's delay is 60 s and the scan interval 30 s, so the
+# worker scans every 20 s. A table with the age off waits for its size, and a
+# table that opted out by its option says 5 s: neither is the worker's to
+# publish, and neither may make it scan more often (every second, or every
+# 5 s). The option must be there: the worker asks only tables that carry it.
+psql_run -q <<EOF
+DROP TABLE pub_dl_broken;
+ALTER TABLE pub_dl_trickle SET (publish_max_delay = '1h');
+ALTER TABLE pub_dl_big SET (publish_max_delay = '1h');
+ALTER TABLE pub_dl_small SET (publish_max_delay = '1h');
+ALTER TABLE pub_dl_late SET (publish_max_delay = '1h');
+ALTER TABLE pub_dl_out SET (auto_publish = 'off', publish_max_delay = '5s');
+INSERT INTO pub_dl_sized VALUES (2, 'waits-on-for-its-size');
+EOF
+# one scan with these tables in place, then a quiet 12 s
+psql_run -q -c "SELECT pg_reload_conf()" >/dev/null
+sleep 1
+MARK=$(wc -l < "$SERVER_LOG")
+sleep 12
+CYCLES=$(cycle_lines "$MARK")
+[ "$CYCLES" -le 1 ] \
+    || { echo "FAIL: the worker ran $CYCLES cycles in 12s with nothing due sooner than 20s"; exit 1; }
+[ "$(unpublished pub_dl_sized)" = "1" ] || { echo "FAIL: the table with the age off was published"; exit 1; }
+[ "$(unpublished pub_dl_out)" = "1" ] || { echo "FAIL: the table that did not opt in was published"; exit 1; }
+echo "scan bounds: $CYCLES cycles in 12s while a table with the age off and one that opted out waited OK"
+# --- G. the instance's delay bounds the scan while no table follows it ----------
+# Every table that opted in says how long to wait, and the scan interval is
+# 30 s. A table created after a scan follows the instance, 5 s here, so the
+# worker must look again within its delay to see the table's first row in
+# time. A worker bound by the tables it knows alone sleeps 20 s, and publishes
+# that row about 15 s late.
+set_conf lakehouse.publish_max_delay 5
+reload_conf
+[ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "5s" ] \
+    || { echo "FAIL: the reload did not set publish_max_delay to 5s"; exit 1; }
+# the worker scanned at the reload; from then on it scans at least every 5 s
+sleep 2
+rest drop "$REM_FRESH" || true
+rest create "$REM_FRESH"
+psql_run -q <<EOF
+CREATE TABLE pub_dl_fresh (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged', auto_publish = 'on');
+SELECT lakehouse.attach_table('pub_dl_fresh'::regclass, '$REM_FRESH', 'pubdeadline_srv');
+INSERT INTO pub_dl_fresh VALUES (1, 'first-row-of-a-new-table');
+EOF
+FRESH=$(psql_val "SELECT extract(epoch FROM min(staged_at)) FROM lakehouse.lakehouse_delta_segments
+    WHERE relid = 'pub_dl_fresh'::regclass")
+deadline=$(( $(date +%s) + 20 ))
+while [ "$(unpublished pub_dl_fresh)" != "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the first row of a table created after a scan was not published within 20s"; exit 1; }
+    sleep 1
+done
+[ "$(within "$FRESH" 12)" = "t" ] \
+    || { echo "FAIL: the first row of a table created after a scan waited $(elapsed "$FRESH")s at the instance's 5s"; exit 1; }
+echo "instance delay: the first row of a table created after a scan was published $(elapsed "$FRESH")s after staging, at the instance's 5s OK"
+# --- H. a table locked against readers --------------------------------------------
+# The worker and the status view ask a table for its policy in the catalogs,
+# never by opening it. A session holds this table against readers for 7 s and
+# commits a row before it lets go: the view answers at once, the worker keeps
+# scanning at the table's 5 s meanwhile, and the row is published at the next
+# scan, not a whole scan interval later.
+set_conf lakehouse.publish_max_delay 60
+psql_run -q -c "ALTER TABLE pub_dl_fresh SET (publish_max_delay = '5s')"
+reload_conf
+[ "$(psql_val "SHOW lakehouse.publish_max_delay")" = "1min" ] \
+    || { echo "FAIL: the reload did not set publish_max_delay back to 60s"; exit 1; }
+# one scan with these settings: from now on the worker scans every 5 s
+sleep 2
+PGAPPNAME=$TABLEHOLDER_APP "$PSQL" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -q \
+    -c "BEGIN" \
+    -c "LOCK TABLE pub_dl_fresh IN ACCESS EXCLUSIVE MODE" \
+    -c "INSERT INTO pub_dl_fresh VALUES (2, 'committed-under-the-lock')" \
+    -c "SELECT pg_sleep(7)" -c "COMMIT" >/dev/null 2>&1 &
+TABLEHOLDER=$!
+deadline=$(( $(date +%s) + 30 ))
+while [ "$(psql_val "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' AND granted
+        AND relation = 'pub_dl_fresh'::regclass AND mode = 'AccessExclusiveLock'")" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the table lock holder did not start"; exit 1; }
+    sleep 0.2
+done
+MARK=$(wc -l < "$SERVER_LOG")
+# the view, from another session, does not wait for the lock
+VIEW=$(psql_run -tAq -c "SET lock_timeout = '5s'" -c "SELECT concat_ws(' ', due, max_delay, max_delay_source, pending_segments)
+    FROM lakehouse.publication_status WHERE relation = 'pub_dl_fresh'::regclass") \
+    || { echo "FAIL: the status view waited for a table that is locked against readers"; exit 1; }
+[ "$VIEW" = "f 00:00:05 table 0" ] \
+    || { echo "FAIL: the status view says '$VIEW' for the locked table (f 00:00:05 table 0 expected)"; exit 1; }
+wait "$TABLEHOLDER" 2>/dev/null || true
+TABLEHOLDER=
+COMMITTED=$(now_epoch)
+[ "$(cycle_lines "$MARK")" -ge 1 ] \
+    || { echo "FAIL: the worker ran no scan while a table was locked against readers"; exit 1; }
+deadline=$(( $(date +%s) + 20 ))
+while [ "$(unpublished pub_dl_fresh)" != "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the row committed under the lock was not published within 20s"; exit 1; }
+    sleep 1
+done
+[ "$(within "$COMMITTED" 12)" = "t" ] \
+    || { echo "FAIL: the row committed under the lock waited $(elapsed "$COMMITTED")s, at a 5s delay"; exit 1; }
+[ "$(psql_val "SELECT count(*) FROM pg_stat_activity
+        WHERE backend_type = 'lakehouse publisher' AND wait_event_type = 'Lock'")" = "0" ] \
+    || { echo "FAIL: the worker waits for a lock"; exit 1; }
+echo "locked table: the status view answered at once, the worker kept scanning, and the row committed under the lock was published $(elapsed "$COMMITTED")s after its commit OK"
+# pub_dl_fresh leaves its size to its server, so its policy needs managed_tables
+PGAPPNAME=$TABLEHOLDER_APP "$PSQL" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -q \
+    -c "BEGIN" -c "LOCK TABLE lakehouse.managed_tables IN ACCESS EXCLUSIVE MODE" \
+    -c "SELECT pg_sleep(5)" -c "COMMIT" >/dev/null 2>&1 &
+TABLEHOLDER=$!
+deadline=$(( $(date +%s) + 30 ))
+while [ "$(psql_val "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' AND granted
+        AND relation = 'lakehouse.managed_tables'::regclass AND mode = 'AccessExclusiveLock'")" = "0" ]; do
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the holder of managed_tables did not start"; exit 1; }
+    sleep 0.2
+done
+for setting in statement_timeout lock_timeout; do
+    if ANSWER=$(psql_run -tAq -c "SET $setting = '1s'" \
+            -c "SELECT concat_ws(' ', max_delay, target_bytes_source) FROM lakehouse.publish_policy('pub_dl_fresh')" 2>&1); then
+        echo "FAIL: $setting did not end a policy lookup that waited: it answered '$ANSWER'"; exit 1
+    fi
+    case "$ANSWER" in
+        *"due to statement timeout"*|*"due to lock timeout"*) ;;
+        *) echo "FAIL: a policy lookup that waited failed for another reason: $ANSWER"; exit 1 ;;
+    esac
+done
+wait "$TABLEHOLDER" 2>/dev/null || true
+TABLEHOLDER=
+echo "policy lookup: a statement timeout and a lock timeout each ended a wait for managed_tables OK"
+psql_run -q -c "DROP TABLE pub_dl_fresh, pub_dl_slow, pub_dl_sized" -c "DROP SERVER pubdeadline_srv2 CASCADE" 2>/dev/null
+for t in "$REM_FRESH" "$REM_SLOW" "$REM_SIZED"; do
+    rest drop "$t"
+done
+
 reset_conf
-psql_run -q -c "DROP TABLE pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late, pub_dl_broken, pub_dl_out CASCADE"
+psql_run -q -c "DROP TABLE pub_dl_trickle, pub_dl_big, pub_dl_small, pub_dl_late, pub_dl_out CASCADE"
 for t in "$REM_TRICKLE" "$REM_BIG" "$REM_SMALL" "$REM_LATE"; do
     rest drop "$t"
 done

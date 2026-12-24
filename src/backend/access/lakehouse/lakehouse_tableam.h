@@ -31,13 +31,17 @@ typedef struct LakehouseTombFile
 
 /* publisher worker knobs (GUCs defined + registered in tableam.c _PG_init) */
 extern int	lakehouse_publish_max_lag;
-extern int	lakehouse_publish_max_delay;
-extern int	lakehouse_publish_target_kb;
 extern bool lakehouse_publisher_enabled;
 extern char *lakehouse_publish_database;
 
 /* publisher scope: true only for a lakehouse relation WITH (auto_publish = on) */
 extern bool lakehouse_publisher_scoped(Oid relid);
+struct LakehousePublishPolicy;
+extern bool lakehouse_publisher_table(Oid relid, bool *auto_publish,
+									  struct LakehousePublishPolicy *policy);
+extern bool lakehouse_stored_reloptions(Oid relid, Datum *reloptions);
+extern const char *lakehouse_reloptions_option(Datum reloptions, const char *name);
+extern Oid	lakehouse_attached_server(Oid relid);
 
 /*
  * LakehouseWriteEntry — per-transaction per-relation write state.
