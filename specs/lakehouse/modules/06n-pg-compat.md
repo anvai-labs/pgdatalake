@@ -35,7 +35,7 @@ and 18 and the features each omits", decided in
    headers declare from 17.6 on, and `cte_pred_pushdown.c` calls
    `collations_agree_on_equality`, which they declare from 18.4 on (17
    builds neither of its callers; the other, in `fdw_join_guard.c`, is
-   built on 19 alone).
+   built on 19 and the fork alone).
 
 ## Shims
 
@@ -129,8 +129,9 @@ installed it into private copies of those installs and passed the same
 19 fixtures on each.
 
 The lowest minors, 17.6 and 18.4, rest on compiles of the 31 shared
-sources against the server headers of the neighbouring minors, done in
-the review of the change that added the gate. The package was not
+sources against the server headers of those two minors, which pass, and
+of 17.5 and 18.3, which fail, done in the review of the change that added
+the gate. The package was not
 built, loaded or run on an install of 17.6 or 18.4, and no CI step checks
 that the gate refuses an older minor.
 
