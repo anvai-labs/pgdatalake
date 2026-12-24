@@ -17,7 +17,6 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
-#include "optimizer/extendplan.h"
 #include "optimizer/planner.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -32,6 +31,10 @@
 #include "utils/syscache.h"
 
 #include "lakehouse_fdw.h"
+
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+#include "optimizer/extendplan.h"
+#endif
 
 /* Match the integer diagnostic limits, plus a cap before filtering. */
 #define MAX_FACT_GROUPS 10001
@@ -81,9 +84,11 @@ static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
 static uint64 collecting_generation;
 static uint64 generation;
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
 static joinrel_setup_hook_type previous_hook;
 static planner_shutdown_hook_type previous_shutdown;
 static int	counts_id;
+#endif
 
 /*
  * Both scans require a UUID and positive snapshot pin. refresh_distinct
@@ -469,6 +474,8 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, co
 	*slot = c;
 }
 
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+
 /*
  * Recheck the two pins under the new query's relation locks. The
  * invalidation counter also covers changed attributes and mappings.
@@ -678,9 +685,22 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	}
 }
 
+#endif
+
 void
 lakehouse_join_counts_init(void)
 {
+#if !LAKEHOUSE_PG_HAS_PATH_STRATEGY
+
+	/*
+	 * This major has no planner extension state to carry an estimate's cache
+	 * guard: the estimates and their capture stay off, with no setting.
+	 */
+	(void) check_session_counts;
+	(void) assign_session_counts;
+	(void) counts_xact;
+	(void) binding_changed;
+#else
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
 							 "Size eligible integer joins before grouping using complete frequencies.",
 							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
@@ -706,4 +726,5 @@ lakehouse_join_counts_init(void)
 	planner_shutdown_hook = finish_counts;
 	previous_hook = joinrel_setup_hook;
 	joinrel_setup_hook = size_join;
+#endif
 }

@@ -1033,7 +1033,7 @@ def main():
             check_lakehouse_scan_boundary(name)
             check_minmax_comparator(name, stock=True)
             check_group_boundaries(name, stock=True)
-            print("cte-pred-pushdown-check: ok (stock PG19 EXISTS scope: mixed-FDW decline + lakehouse-only push; exact lakehouse scans, cached-plan promotion)")
+            print("cte-pred-pushdown-check: ok (stock EXISTS scope: mixed-FDW decline + lakehouse-only push; exact lakehouse scans, cached-plan promotion)")
             return 0
         assert default_guc == "on", default_guc
 

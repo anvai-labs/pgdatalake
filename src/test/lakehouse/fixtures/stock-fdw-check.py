@@ -1,4 +1,4 @@
-"""Exercise the read-only package on a disposable stock PostgreSQL 19 cluster."""
+"""Exercise the read-only package on a disposable stock PostgreSQL 18 or 19 cluster."""
 
 import argparse
 import hashlib
@@ -172,7 +172,9 @@ def main():
     restored = db + "_restore"
     table = f"iceberg.{db}.events"
     server_version = int(sql("postgres", "SHOW server_version_num"))
-    assert server_version // 10000 == 19
+    assert server_version // 10000 in (18, 19)
+    # the receipt contract (v1) names the PostgreSQL 19 profile alone
+    assert output is None or server_version // 10000 == 19, "--receipt needs PostgreSQL 19"
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")

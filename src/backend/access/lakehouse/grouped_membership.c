@@ -411,8 +411,9 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
  * Estimate a serial self-join on one equality before paths exist. Both
  * sides carry the key and discriminator. Source costs are zero here since
  * the caller charges the extra scan and the residual test separately.
- * On both supported hosts initial_cost_hashjoin uses the clause count,
- * input rows, widths and strategy mask, without inspecting root or quals.
+ * On every supported host initial_cost_hashjoin uses the clause count,
+ * input rows and widths, and where it exists the strategy mask, without
+ * inspecting root or quals.
  */
 static Cost
 self_hash_input_cost(double rows, int width)
@@ -429,7 +430,9 @@ self_hash_input_cost(double rows, int width)
 	target.width = width;
 	input.rows = rows;
 	input.pathtarget = &target;
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
 	extra.pgs_mask = PGS_HASHJOIN | PGS_CONSIDER_NONPARTIAL;
+#endif
 	clauses = list_make1(&equality);
 	initial_cost_hashjoin(NULL, &workspace, JOIN_INNER, clauses,
 						  &input, &input, &extra, false);

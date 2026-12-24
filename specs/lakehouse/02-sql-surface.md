@@ -331,7 +331,7 @@ probe column has a proven lossless conversion. Larger builds,
 dates and parallel hash retain their existing range policy.
 [Selection and limits](modules/02d-embedded-published-reader.md#choosing-a-set-or-a-range-at-build-completion)
 
-`lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`) uses core's
+`lakehouse.nestloop_guard` (`PGC_USERSET`, default `on`; 2026-12-24: not defined on the PostgreSQL 18 stock package, [module 06n](modules/06n-pg-compat.md)) uses core's
 `join_path_setup_hook` to inspect bare lakehouse scans, `RTE_SUBQUERY`
 subroots, and flattened `UNION ALL` append parents (their members are reached
 through the current root's append child links; `RTE_CTE` is left to

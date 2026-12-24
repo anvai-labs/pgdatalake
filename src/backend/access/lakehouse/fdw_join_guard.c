@@ -96,6 +96,8 @@
 #include "lakehouse_tableam.h"
 #endif
 
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+
 /* Row threshold above which hashable equijoins prefer Hash/Merge over Materialize. */
 #define LAKEHOUSE_NL_MATERIALIZE_MAX_ROWS 100.0
 #define LAKEHOUSE_GUARD_MAX_DEPTH 16
@@ -1431,3 +1433,14 @@ lakehouse_join_guard_init(void)
 	prev_join_path_setup_hook = join_path_setup_hook;
 	join_path_setup_hook = lakehouse_join_path_setup;
 }
+
+#else
+
+/* This major has no path generation strategies: no guard, and no setting. */
+void
+lakehouse_join_guard_init(void)
+{
+	lakehouse_join_counts_init();
+}
+
+#endif

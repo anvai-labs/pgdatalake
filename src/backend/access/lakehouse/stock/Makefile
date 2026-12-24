@@ -8,8 +8,8 @@ shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
 
 PG_CONFIG ?= pg_config
-ifeq ($(filter 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
-$(error The stock lakehouse package requires a PostgreSQL 19 pg_config)
+ifeq ($(filter 18.% 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
+$(error The stock lakehouse package requires a PostgreSQL 18 or 19 pg_config)
 endif
 
 lake_dir := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
@@ -26,7 +26,7 @@ PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
 vpath %.c $(lake_dir)
-$(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h batch_source.h cte_pivot.h cte_pred_pushdown.h read_planning.h type_matrix.h join_filter.h reader_quals.h)
+$(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h pg_compat.h lakehouse_fdw.h batch_fill.h batch_source.h cte_pivot.h cte_pred_pushdown.h read_planning.h type_matrix.h join_filter.h reader_quals.h)
 $(shlib): $(archive)
 # A dependency of its own: the list above is one line that every new shared module edits.
 $(OBJS) $(OBJS:.o=.bc): $(lake_dir)/scan_report.h

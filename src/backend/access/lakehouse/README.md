@@ -282,7 +282,7 @@ Key drills: `managed-cut-sql-check.py` (the managed-cut drill: held-snapshot
 trio with exact pin/overlay evidence, rescan-retained-cut, mid-window
 revocation, nested SPI, rotated-scope 55000), `managed-capture-binding-check.py`
 (enrollment/rotation/WAL recovery; run with `--provider --restart-fixture "$PGHOST/data"`),
-`fdw-count-check.py` (stock-PG19 read-only package; needs a separate stock
+`fdw-count-check.py` (stock read-only package; needs a separate stock
 cluster), `publication-*-check.py` (send admission/claims/discovery/ledger),
 `catalog-reply-loss-check.py` (the lost-reply barrier).
 

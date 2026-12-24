@@ -1835,11 +1835,11 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	PG_TRY();
 	{
 		if (prev_stats_planner_hook != NULL)
-			result = prev_stats_planner_hook(parse, query_string,
-											 cursorOptions, boundParams, es);
+			result = lakehouse_call_planner(prev_stats_planner_hook, parse, query_string,
+											cursorOptions, boundParams, es);
 		else
-			result = standard_planner(parse, query_string, cursorOptions,
-									  boundParams, es);
+			result = lakehouse_call_planner(standard_planner, parse, query_string,
+											cursorOptions, boundParams, es);
 	}
 	PG_FINALLY();
 	{
@@ -1862,6 +1862,8 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	}
 	return result;
 }
+
+LAKEHOUSE_DEFINE_PLANNER_HOOK(lakehouse_stats_planner_pg18, lakehouse_stats_planner)
 
 /*
  * Whether the executor starting now may take the load-table answers the
@@ -2163,7 +2165,7 @@ lakehouse_stats_provider_init(void)
 	prev_stats_hook = get_relation_stats_hook;
 	get_relation_stats_hook = lakehouse_stats_hook;
 	prev_stats_planner_hook = planner_hook;
-	planner_hook = lakehouse_stats_planner;
+	planner_hook = LAKEHOUSE_PLANNER_HOOK(lakehouse_stats_planner_pg18, lakehouse_stats_planner);
 #ifndef LAKEHOUSE_STOCK_FDW
 	prev_stats_simple_rel_hook = build_simple_rel_hook;
 	build_simple_rel_hook = lakehouse_stats_simple_rel;

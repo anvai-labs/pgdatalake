@@ -81,7 +81,8 @@
 - **No fork backports.** The fork tracks master (PG20-dev) only; stable branches
   cut from tagged upstream releases later. *(Amended 2026-12-22: the stock
   package targets released PostgreSQL 17, 18 and 19. Today it builds against
-  19 only. A major may omit a planner feature that its hooks cannot carry,
+  19 only (2026-12-24: against 18 and 19, see
+  [module 06n](modules/06n-pg-compat.md)). A major may omit a planner feature that its hooks cannot carry,
   and the package is to document each omission.)*
 - **No write path to v1 tables.**
 

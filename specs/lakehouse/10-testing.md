@@ -63,6 +63,7 @@ PR to either tier   -> sentinel
                                -> aws-storage-contract -+
                                -> fork-tests -----------+-> build-and-test
                                -> stock-tests ----------+
+                               -> stock-pg18-tests -----+
 manual datalake-ci  -> all qualification jobs and their required checks
 PR touching lakehouse sources or the package
                     -> stock-package quickstart (not a required check)
@@ -124,6 +125,10 @@ keeps the stock package independent of the fork installation.
 Keep the four required check names. Only a successful classifier identifying
 an unaffected PR may skip integration. On a selected run, the required
 `build-and-test` checks the AWS storage contract and both integration results
+(2026-12-24: and the PostgreSQL 18 stock lane `stock-pg18-tests`,
+[module 06n](modules/06n-pg-compat.md), which builds PostgreSQL 18.7 and
+the package and runs 19 stock fixtures with the same setup and registry
+access as the stock job)
 even after a dependency fails. A skipped, cancelled or failed lane cannot pass. Rust remains separately
 required. Keep stock artifact names stable for downstream consumers.
 Compare elapsed time and summed runner time separately on full runs.
