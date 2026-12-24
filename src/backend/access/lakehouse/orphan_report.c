@@ -22,6 +22,12 @@
 
 PG_FUNCTION_INFO_V1(pg_lakehouse_orphan_candidates);
 
+/*
+ * The listing and the referenced set are held in memory that PostgreSQL does
+ * not account for, so the caller's limit has a ceiling.
+ */
+#define ORPHAN_MAX_OBJECTS 1000000
+
 /* Milliseconds from the Unix epoch to the PostgreSQL epoch. */
 #define ORPHAN_EPOCH_SHIFT_MS \
 	((int64) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY * 1000)
@@ -49,11 +55,11 @@ pg_lakehouse_orphan_candidates(PG_FUNCTION_ARGS)
 	if (age->month < 0 || age->day < 0 || age->time < 0 || INTERVAL_NOT_FINITE(age))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("the age of an orphan candidate must be finite and not negative")));
-	if (max_objects <= 0)
+				 errmsg("the age of an orphan candidate must be finite and have no negative field")));
+	if (max_objects <= 0 || max_objects > ORPHAN_MAX_OBJECTS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("the object limit must be positive")));
+				 errmsg("the object limit must be between 1 and %d", ORPHAN_MAX_OBJECTS)));
 	cutoff = DatumGetTimestampTz(DirectFunctionCall2(timestamptz_mi_interval,
 													 TimestampTzGetDatum(GetCurrentTimestamp()),
 													 IntervalPGetDatum(age)));

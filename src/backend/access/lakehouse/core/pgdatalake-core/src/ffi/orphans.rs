@@ -83,14 +83,13 @@ fn fetch(
         .get_bytes_bounded_with_errors(&key, max_bytes, deadline, BoundedReadErrors::Provider)
 }
 
-/// The table's current metadata file: where the catalog says it is, and its
-/// bytes. Always a catalog request, never a kept answer.
+/// Where the catalog says the table's current metadata file is. Always a
+/// catalog request, never a kept answer.
 fn current_metadata(
     client: &CatalogClient,
     levels: &[&str],
     table: &str,
-    interrupt: Option<ReadInterruptProbe>,
-) -> Result<(String, Vec<u8>, S3Options), ReadError> {
+) -> Result<(String, S3Options), ReadError> {
     let (config, asked) = client.lent_config()?;
     let (loaded, s3) = match client.catalog().load_table(levels, table) {
         Ok(loaded) => (loaded, client.merged_storage(&config)),
@@ -99,14 +98,24 @@ fn current_metadata(
             Err(_) => return Err(error.into()),
         },
     };
-    let bytes = fetch(
-        &loaded.metadata_location,
-        &s3,
+    Ok((loaded.metadata_location, s3))
+}
+
+/// A metadata file over the limit, or at an address this build does not
+/// read, refuses the table as a manifest in that state does.
+fn metadata_bytes(
+    uri: &str,
+    s3: &S3Options,
+    interrupt: Option<ReadInterruptProbe>,
+) -> Result<Vec<u8>, ReadError> {
+    fetch(
+        uri,
+        s3,
         SCOPED_METADATA_BYTES as u64,
         SCOPED_METADATA_DEADLINE,
         interrupt,
-    )?;
-    Ok((loaded.metadata_location, bytes, s3))
+    )
+    .map_err(refusal)
 }
 
 fn table_location(metadata: &[u8]) -> Result<String, ReadError> {
@@ -153,14 +162,17 @@ unsafe fn candidates(
     // after it, so a file committed while the listing ran is referenced by
     // the walk and is not reported. The location has to be known before
     // the listing, hence the first load.
-    let (first_location, first_bytes, s3) = current_metadata(&client, &levels, &table, interrupt)?;
-    let location = table_location(&first_bytes)?;
-    let listed = list_table_objects(&location, Some(&s3), limit).map_err(refusal)?;
-    let (metadata_location, metadata, s3) =
-        match current_metadata(&client, &levels, &table, interrupt)? {
-            (again, _, s3) if again == first_location => (first_location, first_bytes, s3),
-            moved => moved,
-        };
+    let (first_location, s3) = current_metadata(&client, &levels, &table)?;
+    let first = metadata_bytes(&first_location, &s3, interrupt)?;
+    let location = table_location(&first)?;
+    let listed = list_table_objects(&location, Some(&s3), limit, interrupt).map_err(refusal)?;
+    let (metadata_location, s3) = current_metadata(&client, &levels, &table)?;
+    // A metadata file is written once, so the same address is the same file.
+    let metadata = if metadata_location == first_location {
+        first
+    } else {
+        metadata_bytes(&metadata_location, &s3, interrupt)?
+    };
     let limits = WalkLimits {
         metadata_bytes: SCOPED_METADATA_BYTES,
         objects: limit,

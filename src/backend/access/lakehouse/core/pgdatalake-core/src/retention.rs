@@ -290,13 +290,15 @@ pub fn reachable_objects(
 /// Every object under `location`, through a handle this call opens for it,
 /// so the listing cannot come from another bucket or directory. Refuses a
 /// location that is a whole bucket or not plain, more than `limit` objects,
-/// and any key a manifest could spell differently.
+/// and any key a manifest could spell differently. `interrupt` ends the
+/// listing between and during its requests.
 pub fn list_table_objects(
     location: &str,
     s3: Option<&S3Options>,
     limit: usize,
+    interrupt: Option<crate::storage::ReadInterruptProbe>,
 ) -> Result<Vec<TableObject>, StorageError> {
-    let io = StorageIo::open(&parse_location(location)?, s3)?;
+    let io = StorageIo::open(&parse_location(location)?, s3)?.with_read_interrupt(interrupt);
     list_under(&io, location, limit)
 }
 

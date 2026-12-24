@@ -450,19 +450,24 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
   location the walk found refuses the table, so a table that moved in
   between to a location that does not hold the listed one is refused.
 - **What it returns.** Each listed object that the walk does not reference
-  and that was last modified more than `older_than` before the call, by
-  the object store's clock. `older_than` is the caller's margin for uploads
+  and that was last modified more than `older_than` before the call. The
+  time of the call is the database server's and the time of modification
+  is the object store's, so a difference between the two clocks moves the
+  margin by as much. `older_than` is the caller's margin for uploads
   in progress; with `'0'` an upload that has not committed is returned too.
 - **Refusals.** The rules of step 1, as one error and no rows: `0A000` for
   a table with more than `max_objects` listed or referenced objects, a
   metadata file over 8 MiB, a manifest or manifest list over 64 MiB, or a
   name, manifest or location the enumeration refuses; `58P01` when a
-  referenced manifest or manifest list is absent; `42P01` when the catalog
-  does not know the table; `42501` when the object store denies a read;
-  `08000` for any other failure to read, a catalog that refuses the caller's
-  token among them. A
-  negative or infinite `older_than`, a `max_objects` below one and a NULL
-  argument are refused with `22023` before any request.
+  metadata file, manifest list or manifest the table names is absent;
+  `42P01` when the catalog does not know the table; `42501` when the object
+  store denies the read of one of those files; `08000` for any other
+  failure to read, a catalog that refuses the caller's token and a listing
+  the store denies among them. An infinite `older_than` or one with a
+  negative field (`'1 day -1 hour'` too), a `max_objects` outside 1 to
+  1,000,000 and a NULL argument are refused with `22023` before any
+  request. The ceiling is there because the listing and the referenced set
+  are held in memory PostgreSQL does not account for.
 - **What it does not say.** A returned object is a candidate. Ownership is
   not proved: an object of another table whose location lies under this one
   is returned as well. Nothing is deleted, and no function of this version
@@ -470,7 +475,7 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
 - **Not yet.** A foreign table on a bound read server is refused with
   `0A000`: the bound observation keeps neither the metadata location nor a
   storage handle for the walk. The stock package does not carry the
-  function. A cancel is seen by the fetches and not by the listing, which is one call.
+  function. A cancel, a statement timeout or a termination ends the listing and the fetches; the catalog requests are not interrupted.
 
 ## Acceptance
 

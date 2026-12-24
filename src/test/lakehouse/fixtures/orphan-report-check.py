@@ -144,7 +144,11 @@ def check(url, requests, objects, catalog, metadata, inner, hooks):
     # Bad arguments are refused before any request.
     query(owner + "SELECT * FROM lakehouse.orphan_candidates('orph_fact', '-1 day')", "22023")
     query(owner + "SELECT * FROM lakehouse.orphan_candidates('orph_fact', '1 day', 0)", "22023")
-    query(owner + "SELECT * FROM lakehouse.orphan_candidates('orph_fact', NULL)", "22023")
+    for arguments in ("'orph_fact', NULL", "NULL", "'orph_fact', '1 day', NULL",
+                      "'orph_fact', 'infinity'", "'orph_fact', '-1 month'",
+                      "'orph_fact', '-1 second'", "'orph_fact', '1 day -1 hour'",
+                      "'orph_fact', '1 day', 1000001"):
+        query(owner + f"SELECT * FROM lakehouse.orphan_candidates({arguments})", "22023")
     assert not requests, requests
 
     # The two old objects nothing references. Not the tombstoned file, the
@@ -157,7 +161,9 @@ def check(url, requests, objects, catalog, metadata, inner, hooks):
     assert query(owner + report) == expected, query(owner + report)
     listings = [r for r in requests if r[2]]
     assert len(listings) == 1 and listings[0][2] == f"{PREFIX}/", listings
-    # the table is loaded before the listing and again after it
+    # the table is loaded before the listing and again after it, and its
+    # metadata file is fetched once
+    assert sum(r[1].endswith("/00001.metadata.json") for r in requests) == 1, requests
     loads = [i for i, r in enumerate(requests) if r[1].endswith("/tables/t")]
     at = requests.index(listings[0])
     assert len(loads) == 2 and loads[0] < at < loads[1], requests
@@ -229,17 +235,29 @@ def check(url, requests, objects, catalog, metadata, inner, hooks):
     query(owner + report, "08000")
     query("ALTER USER MAPPING FOR orph_owner SERVER orph OPTIONS (SET token 'owner')")
 
-    # A cancel that arrives during the listing ends the report before the
-    # walk fetches anything.
-    hooks["listed"] = lambda: time.sleep(2)
-    before = len(requests)
+    # A cancel that arrives during the listing ends the listing, and the
+    # walk fetches nothing.
+    hooks["listed"] = lambda: time.sleep(12)
+    before, started = len(requests), time.monotonic()
     query("SET statement_timeout = '500ms'; " + owner + report, "57014")
+    assert time.monotonic() - started < 6, time.monotonic() - started
     assert not any(r[1].endswith(".avro") for r in requests[before:]), requests[before:]
 
-    # The object store denies a read of a referenced manifest.
+    # The object store denies a read of a referenced manifest. A denied
+    # listing is not told apart from a listing that failed.
     hooks["denied"] = f"{PREFIX}/metadata/m.avro"
     query(owner + report, "42501")
+    hooks["denied"] = "the listing"
+    query(owner + report, "08000")
     del hooks["denied"]
+    # A metadata file over 8 MiB refuses the table.
+    objects[f"{PREFIX}/metadata/huge.metadata.json"] = (b" " * (9 << 20), OLD)
+    catalog[route] = json.dumps({"metadata-location": f"{ROOT}/metadata/huge.metadata.json",
+                                 "metadata": metadata}).encode()
+    query(owner + report, "0A000")
+    del objects[f"{PREFIX}/metadata/huge.metadata.json"]
+    catalog[route] = first
+    assert query(owner + report) == expected
 
     # A managed table attached to the same lake table, staged and
     # copy-on-write, answers as the foreign table does. Row security on the
@@ -309,6 +327,9 @@ def main():
                     self.send_error(404)
                 return
             if prefix is not None:
+                if hooks.get("denied") == "the listing":
+                    self.send_error(403)
+                    return
                 assert url.path == f"/{BUCKET}" and "continuation-token" not in params, self.path
                 found = "".join(
                     f"<Contents><Key>{escape(key)}</Key>"
@@ -344,7 +365,13 @@ def main():
             else:
                 self.send(200, data)
 
-        do_GET = do_HEAD = respond
+        def quietly(self):
+            try:
+                self.respond()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client gave up: the cancel case
+
+        do_GET = do_HEAD = quietly
 
         def refuse(self):
             requests.append((self.command, urlsplit(self.path).path, None))
