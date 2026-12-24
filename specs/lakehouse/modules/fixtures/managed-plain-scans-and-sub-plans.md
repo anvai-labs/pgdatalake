@@ -1,0 +1,122 @@
+# Workers beside plain scans and sub plans · managed and foreign faces · 2026-12-24
+
+[Spec 22, parity follow-up 9](../../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04)
+lets a statement keep its workers beside a plain scan of a managed table and
+a managed read in a sub plan. TPC-DS q10 has both. This receipt compares the
+two faces on 30 TPC-DS queries at SF10, on one release build that has the change.
+
+q10 takes 7.6 s on the managed face and 6.3 s on the foreign one, 1.19×,
+with 7 workers launched on each. In [the previous receipt](managed-reads-in-init-plans.md),
+without the change, it took 20.7 s against 7.3 s, 2.85×, with none on the managed face.
+
+Over the 30 queries the managed face takes 1.06× the foreign face's time
+(geometric mean of the per-query ratios); the sums of the medians are
+814 s and 764 s. Every result digest is equal on both faces, and equal to
+the previous receipt's.
+
+## Method
+
+- **Build.** `lakehouse-dev` at `4aafd1081638`, which contains #602
+  (`1f9199be58b3`). There is no arm without the change: the previous receipt
+  measured an older commit, on another day. Compare ratios between the two
+  receipts, not seconds, and do not read a ratio's change as the effect of
+  #602 alone.
+- **Tables.** One database holds the foreign tables and managed twins with
+  identical column types, neither analyzed. The arms differ only in
+  `search_path`.
+- **Accuracy pass.** Each query ran once per face at low CPU priority beside
+  other work. It checks results and workers; its times are not used.
+- **Timed pass.** Per query and face `tpcds_sweep.py` runs one EXPLAIN, a first
+  timed execution, one unrecorded warm-up, a second timed sample (RULES §10)
+  and one EXPLAIN ANALYZE. The face that goes first alternates by query. A
+  median is the mean of a first and a warm execution; the first is the larger
+  on 46 of 60 arms.
+- **Servers.** Both passes used one data directory and one disk cache
+  directory, each in a server process started for it. The accuracy pass ran
+  first, so the timed pass began with a used disk cache. The cache state is not
+  controlled.
+- **Host.** A private server with a 12 GB memory cap, on the 32-CPU host that
+  also serves the catalog and the object store. The network is loopback, so
+  these times say nothing about a remote object store.
+- **Disturbance.** The timed pass waited until 85% of the CPUs were idle. During
+  it the rest of the host, the object store included, used 1.5 CPUs on
+  average and at most 2.9.
+
+## Times
+
+Median seconds of the timed pass. Workers are those launched in its captured
+EXPLAIN ANALYZE, summed over the plan, foreign / managed. The last column is
+the ratio of the previous receipt's build with follow-up 8 alone.
+
+| Query | Foreign | Managed | Ratio | Workers | Previous ratio |
+|---|---:|---:|---:|---:|---:|
+| q1 | 3.6 | 2.5 | 0.71× | 3 / 3 | 0.62× |
+| q4 | 84.8 | 104.1 | 1.23× | 5 / 5 | 1.23× |
+| q6 | 4.2 | 4.2 | 1.02× | 3 / 3 | 1.05× |
+| q9 | 12.9 | 13.3 | 1.04× | 30 / 30 | 1.11× |
+| q10 | 6.3 | 7.6 | 1.19× | 7 / 7 | 2.85× |
+| q11 | 32.1 | 33.8 | 1.05× | 5 / 5 | 1.09× |
+| q14 | 36.1 | 38.4 | 1.06× | 16 / 17 | 1.12× |
+| q15 | 33.8 | 38.7 | 1.15× | 14 / 13 | 1.12× |
+| q22 | 2.0 | 1.9 | 0.97× | 3 / 3 | 0.94× |
+| q24 | 57.0 | 60.8 | 1.07× | 14 / 14 | 1.05× |
+| q25 | 60.9 | 62.6 | 1.03× | 12 / 12 | 1.12× |
+| q26 | 5.1 | 8.4 | 1.65× | 3 / 3 | 1.39× |
+| q27 | 5.2 | 5.9 | 1.12× | 3 / 3 | 1.15× |
+| q30 | 6.8 | 8.6 | 1.26× | 3 / 3 | 1.22× |
+| q33 | 2.5 | 2.3 | 0.89× | 3 / 3 | 0.84× |
+| q34 | 30.5 | 33.0 | 1.08× | 5 / 5 | 1.00× |
+| q42 | 57.1 | 55.8 | 0.98× | 3 / 3 | 1.00× |
+| q43 | 53.2 | 54.3 | 1.02× | 3 / 3 | 0.97× |
+| q48 | 7.4 | 6.7 | 0.90× | 10 / 10 | 0.97× |
+| q51 | 18.4 | 18.5 | 1.01× | 3 / 3 | 1.07× |
+| q58 | 29.1 | 24.5 | 0.84× | 5 / 4 | 1.01× |
+| q60 | 7.7 | 10.4 | 1.34× | 7 / 7 | 1.36× |
+| q61 | 7.8 | 7.5 | 0.96× | 3 / 3 | 0.91× |
+| q62 | 12.9 | 16.4 | 1.27× | 5 / 5 | 1.26× |
+| q63 | 23.4 | 22.0 | 0.94× | 3 / 3 | 1.02× |
+| q68 | 19.4 | 26.2 | 1.35× | 5 / 5 | 1.22× |
+| q78 | 21.0 | 20.6 | 0.98× | 5 / 5 | 1.09× |
+| q79 | 29.8 | 34.5 | 1.16× | 5 / 5 | 1.18× |
+| q85 | 2.8 | 2.6 | 0.92× | 3 / 3 | 0.91× |
+| q99 | 90.1 | 87.9 | 0.97× | 3 / 3 | 1.03× |
+
+20 of the 30 queries end within 15% of the foreign face's time (ratios rounded
+to two decimals), 8 are slower and 2 faster. q25, q26 and q58 return no rows,
+so their equal digests show little. Both faces plan the same number of workers
+on 29 queries; q58 plans 6 on the foreign face and 4 on the managed one. q14 and q15
+plan the same and launched one apart.
+All samples are in [the JSON record](managed-plain-scans-and-sub-plans.json),
+which defines its numeric fields and holds the timeline.
+
+## What remains
+
+- **Slower with workers.** q4 (1.23×), q10 (1.19×), q26 (1.65×), q30 (1.26×), q60 (1.34×), q62 (1.27×), q68 (1.35×), q79 (1.16×)
+  stay more than 15% behind. The causes are not established. With two samples
+  a face, single ratios are rough: q26's rests mostly on a first execution of
+  10.9 s, against 6.0 s for the second.
+- **q99 is slow on both faces**, for the reason the previous receipt gives.
+
+## Cost
+
+RULES §10.1. The work is priced as one start of the model's reference instance
+(`r8id.4xlarge`, us-east-1) from the creation of the run directory at 12:15:42
+UTC to the last server stop at 15:34:18 UTC. Inside are the build, a first
+timed pass that was stopped beside another job and gave no times, the accuracy
+pass, the timed pass and the waits between them.
+
+| Billed interval | Compute, Spot | Compute, On-Demand | Estimated S3 requests | Root volume | Subtotal, Spot | Subtotal, On-Demand |
+|---:|---:|---:|---:|---:|---:|---:|
+| 11,916 s | 1.5358 USD | 4.4042 USD | 0.0248 USD | 0.0118 USD | 1.5724 USD | 4.4407 USD |
+
+The requests are one GET per logical read, 61,944 in the accuracy and timed
+passes, at 0.0004 USD per thousand. The route is the model's: same-region S3
+Standard through a gateway endpoint, without a transfer charge.
+
+**Missing inputs.** Wire GET, HEAD and LIST attempts were not counted, so
+retries and metadata requests are not priced. The reads of the stopped pass and
+of the setup are not priced. The stored volume is unknown, so storage is not
+priced. Catalog, encryption, logs, control plane, extra IOPS, cross-AZ traffic
+and taxes are outside the model. The instance is a reference with half this
+host's CPUs, not a declared allocation. One charge covers all the work, so no
+cost claim is made for the change.

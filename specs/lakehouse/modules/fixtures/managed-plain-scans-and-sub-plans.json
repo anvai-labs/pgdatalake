@@ -1,0 +1,1191 @@
+{
+ "aws_cost": {
+  "accuracy": {
+   "billed_seconds": 3762,
+   "cache_volume_usd": 0.0,
+   "exclusions": [
+    "launch time outside the pass unless supplied",
+    "unmetered requests",
+    "catalog, encryption, logs, control plane, extra IOPS and throughput",
+    "cross-AZ traffic, client egress and taxes"
+   ],
+   "extra_seconds": 0,
+   "gateway_and_transfer_usd": 0,
+   "gp3_usd": 0.0037155555555555557,
+   "logical_operations": {
+    "get": 22462,
+    "head": 0,
+    "list": null
+   },
+   "logical_operations_usd": 0.0089848,
+   "measured_ns": 3761154472172,
+   "missing_request_counts": [
+    "get",
+    "head",
+    "list"
+   ],
+   "model": "aws-linux-single-start-v1",
+   "month_seconds": 2592000,
+   "observed_attempts": {
+    "get": null,
+    "head": null,
+    "list": null
+   },
+   "observed_attempts_usd": 0.0,
+   "on_demand": {
+    "compute_usd": 1.3904352,
+    "subtotal_usd": 1.4031355555555556,
+    "unallocated_usd": 0.00016878602891108274
+   },
+   "os_volume_usd": 0.0037155555555555557,
+   "profile": {
+    "cache_gib": 32,
+    "cache_medium": "instance_nvme",
+    "ec2_offer": "20261214215958",
+    "get_head_usd_per_1000": 0.0004,
+    "gp3_usd_gib_month": 0.08,
+    "instance": "r8id.4xlarge",
+    "instance_nvme_gb": 950,
+    "list_usd_per_1000": 0.005,
+    "memory_gib": 128,
+    "on_demand_usd_hour": 1.33056,
+    "os_gib": 32,
+    "region": "us-east-1",
+    "s3_offer": "20261214230727",
+    "spot_observed_utc": "2026-12-16T05:38:27Z",
+    "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+    "spot_usd_hour": 0.464,
+    "standard_usd_gib_month": 0.023,
+    "vcpu": 16
+   },
+   "route": "private EC2 to same-region S3 Standard via gateway endpoint",
+   "s3_requests_usd": 0.0089848,
+   "s3_storage_usd": null,
+   "scope": "modeled subtotal, one estimated request per logical operation",
+   "shape_basis": "reference_only",
+   "spot": {
+    "compute_usd": 0.48488,
+    "subtotal_usd": 0.4975803555555556,
+    "unallocated_usd": 5.9152931085249664e-05
+   },
+   "stored_gib": null,
+   "unallocated_ns": 455352712
+  },
+  "timed": {
+   "billed_seconds": 6301,
+   "cache_volume_usd": 0.0,
+   "exclusions": [
+    "launch time outside the pass unless supplied",
+    "unmetered requests",
+    "catalog, encryption, logs, control plane, extra IOPS and throughput",
+    "cross-AZ traffic, client egress and taxes"
+   ],
+   "extra_seconds": 0,
+   "gateway_and_transfer_usd": 0,
+   "gp3_usd": 0.00622320987654321,
+   "logical_operations": {
+    "get": 39482,
+    "head": 0,
+    "list": null
+   },
+   "logical_operations_usd": 0.0157928,
+   "measured_ns": 6300346634314,
+   "missing_request_counts": [
+    "get",
+    "head",
+    "list"
+   ],
+   "model": "aws-linux-single-start-v1",
+   "month_seconds": 2592000,
+   "observed_attempts": {
+    "get": null,
+    "head": null,
+    "list": null
+   },
+   "observed_attempts_usd": 0.0,
+   "on_demand": {
+    "compute_usd": 2.3288496,
+    "subtotal_usd": 2.3508656098765432,
+    "unallocated_usd": 0.00017554852749377618
+   },
+   "os_volume_usd": 0.00622320987654321,
+   "profile": {
+    "cache_gib": 32,
+    "cache_medium": "instance_nvme",
+    "ec2_offer": "20261214215958",
+    "get_head_usd_per_1000": 0.0004,
+    "gp3_usd_gib_month": 0.08,
+    "instance": "r8id.4xlarge",
+    "instance_nvme_gb": 950,
+    "list_usd_per_1000": 0.005,
+    "memory_gib": 128,
+    "on_demand_usd_hour": 1.33056,
+    "os_gib": 32,
+    "region": "us-east-1",
+    "s3_offer": "20261214230727",
+    "spot_observed_utc": "2026-12-16T05:38:27Z",
+    "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+    "spot_usd_hour": 0.464,
+    "standard_usd_gib_month": 0.023,
+    "vcpu": 16
+   },
+   "route": "private EC2 to same-region S3 Standard via gateway endpoint",
+   "s3_requests_usd": 0.0157928,
+   "s3_storage_usd": null,
+   "scope": "modeled subtotal, one estimated request per logical operation",
+   "shape_basis": "reference_only",
+   "spot": {
+    "compute_usd": 0.8121288888888889,
+    "subtotal_usd": 0.8341448987654321,
+    "unallocated_usd": 6.152292352601557e-05
+   },
+   "stored_gib": null,
+   "unallocated_ns": 473653999
+  }
+ },
+ "build": {
+  "package_sha256": "e588662051d7b44f63c6561bd3b1bf86926dea69d33a3edf24e934039937ed0a",
+  "source_sha": "4aafd10816384a36b3eff75f8527ea0013f22ba8"
+ },
+ "cost": {
+  "billed_seconds": 11916,
+  "compute_usd": {
+   "on_demand": 4.4042,
+   "spot": 1.5358
+  },
+  "logical_gets": 61944,
+  "missing": [
+   "wire GET, HEAD and LIST attempts",
+   "logical reads of the stopped first timed pass and of the setup",
+   "stored volume"
+  ],
+  "requests_usd": 0.0248,
+  "root_volume_usd": 0.0118,
+  "shape_basis": "reference_only",
+  "subtotal_usd": {
+   "on_demand": 4.4407,
+   "spot": 1.5724
+  }
+ },
+ "date": "2026-12-24",
+ "document": "specs/lakehouse/modules/fixtures/managed-plain-scans-and-sub-plans.md",
+ "field_definitions": {
+  "accuracy_pass_workers_launched": "The same sum of launched workers in the accuracy pass.",
+  "aws_cost": "The driver's receipt of each pass, without its blocks. cost prices the whole interval once; do not add them.",
+  "digest": "The result digest: one value per query across both faces, both passes and the previous receipt.",
+  "first_face": "The face whose executions of the query ran first in the timed pass.",
+  "loadavg": "The host's one-minute load average, read after the arm's timed executions and before its EXPLAIN ANALYZE.",
+  "median_s": "Median of samples_s, here their mean.",
+  "other_cpus": "CPUs busy on the host outside the measured server, sampled every 15 s during the timed pass.",
+  "ratio": "Managed median_s over foreign median_s.",
+  "samples_s": "Wall-clock seconds of the two timed executions, in order: a first execution and the one after an unrecorded warm-up.",
+  "workers_planned, workers_launched": "Sums over every Gather of the timed pass's captured EXPLAIN ANALYZE."
+ },
+ "other_cpus": {
+  "max": 2.9,
+  "mean": 1.46,
+  "samples": 418
+ },
+ "queries": [
+  {
+   "digest": "f4a9761a0f099dc742543bde25e2de13912777992d4801beadbd5cb718b80948",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "4.32",
+    "median_s": 3.556,
+    "rows": 100,
+    "samples_s": [
+     4.759,
+     2.353
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "4.28",
+    "median_s": 2.5255,
+    "rows": 100,
+    "samples_s": [
+     2.651,
+     2.4
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 1,
+   "ratio": 0.7102
+  },
+  {
+   "digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "4.97",
+    "median_s": 84.7745,
+    "rows": 100,
+    "samples_s": [
+     90.167,
+     79.382
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 7
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "4.55",
+    "median_s": 104.062,
+    "rows": 100,
+    "samples_s": [
+     107.7,
+     100.424
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 7
+   },
+   "query": 4,
+   "ratio": 1.2275
+  },
+  {
+   "digest": "decc36b35f32d56fda5b71bfb0a9c8e7dcad19fe6a3892f658742ec79bf861ec",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "6.68",
+    "median_s": 4.1525,
+    "rows": 51,
+    "samples_s": [
+     4.676,
+     3.629
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "7.17",
+    "median_s": 4.233,
+    "rows": 51,
+    "samples_s": [
+     4.183,
+     4.283
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 6,
+   "ratio": 1.0194
+  },
+  {
+   "digest": "8891038606534adc3d2832ffddeab09fea8decd1c1ba7aef5044237b9d27ef16",
+   "fdw": {
+    "accuracy_pass_workers_launched": 30,
+    "loadavg": "7.83",
+    "median_s": 12.8525,
+    "rows": 1,
+    "samples_s": [
+     12.927,
+     12.778
+    ],
+    "warmups": 1,
+    "workers_launched": 30,
+    "workers_planned": 45
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 30,
+    "loadavg": "12.48",
+    "median_s": 13.343,
+    "rows": 1,
+    "samples_s": [
+     13.749,
+     12.937
+    ],
+    "warmups": 1,
+    "workers_launched": 30,
+    "workers_planned": 45
+   },
+   "query": 9,
+   "ratio": 1.0382
+  },
+  {
+   "digest": "9c608422cd2fed21cf3acbcf6052878b220cedf5e74ccd34b8428552f3a86b78",
+   "fdw": {
+    "accuracy_pass_workers_launched": 7,
+    "loadavg": "6.37",
+    "median_s": 6.345,
+    "rows": 36,
+    "samples_s": [
+     6.472,
+     6.218
+    ],
+    "warmups": 1,
+    "workers_launched": 7,
+    "workers_planned": 10
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 8,
+    "loadavg": "5.13",
+    "median_s": 7.5785,
+    "rows": 36,
+    "samples_s": [
+     7.883,
+     7.274
+    ],
+    "warmups": 1,
+    "workers_launched": 7,
+    "workers_planned": 10
+   },
+   "query": 10,
+   "ratio": 1.1944
+  },
+  {
+   "digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "7.72",
+    "median_s": 32.0845,
+    "rows": 100,
+    "samples_s": [
+     32.188,
+     31.981
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 5
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "6.81",
+    "median_s": 33.777,
+    "rows": 100,
+    "samples_s": [
+     35.575,
+     31.979
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 5
+   },
+   "query": 11,
+   "ratio": 1.0528
+  },
+  {
+   "digest": "fb7b4f3e2e3d86a1f263fad94af1dced939a287a7ce2fbebf842eae90bd3375d",
+   "fdw": {
+    "accuracy_pass_workers_launched": 17,
+    "loadavg": "5.48",
+    "median_s": 36.124,
+    "rows": 100,
+    "samples_s": [
+     37.574,
+     34.674
+    ],
+    "warmups": 1,
+    "workers_launched": 16,
+    "workers_planned": 20
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 16,
+    "loadavg": "5.76",
+    "median_s": 38.358,
+    "rows": 100,
+    "samples_s": [
+     39.035,
+     37.681
+    ],
+    "warmups": 1,
+    "workers_launched": 17,
+    "workers_planned": 20
+   },
+   "query": 14,
+   "ratio": 1.0618
+  },
+  {
+   "digest": "725cb38322c0996b64bdef6feedcb6607cf771336fdb3fd5904ac8c8e441e09f",
+   "fdw": {
+    "accuracy_pass_workers_launched": 13,
+    "loadavg": "5.62",
+    "median_s": 33.7815,
+    "rows": 100,
+    "samples_s": [
+     34.917,
+     32.646
+    ],
+    "warmups": 1,
+    "workers_launched": 14,
+    "workers_planned": 17
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 13,
+    "loadavg": "5.47",
+    "median_s": 38.7365,
+    "rows": 100,
+    "samples_s": [
+     38.14,
+     39.333
+    ],
+    "warmups": 1,
+    "workers_launched": 13,
+    "workers_planned": 17
+   },
+   "query": 15,
+   "ratio": 1.1467
+  },
+  {
+   "digest": "fb9566c6910f9d1a22ff70f6ac0c0a01d118391e370aecf1d365ba87ebf30684",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "5.32",
+    "median_s": 1.9545,
+    "rows": 100,
+    "samples_s": [
+     2.221,
+     1.688
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "5.34",
+    "median_s": 1.9025,
+    "rows": 100,
+    "samples_s": [
+     1.965,
+     1.84
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 22,
+   "ratio": 0.9734
+  },
+  {
+   "digest": "161a1bfffa621be8ff92c3a770b613a877f77c8a2d865342c10988ae7f72aa6b",
+   "fdw": {
+    "accuracy_pass_workers_launched": 14,
+    "loadavg": "8.41",
+    "median_s": 56.976,
+    "rows": 1,
+    "samples_s": [
+     57.838,
+     56.114
+    ],
+    "warmups": 1,
+    "workers_launched": 14,
+    "workers_planned": 15
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 14,
+    "loadavg": "7.33",
+    "median_s": 60.7835,
+    "rows": 1,
+    "samples_s": [
+     64.599,
+     56.968
+    ],
+    "warmups": 1,
+    "workers_launched": 14,
+    "workers_planned": 15
+   },
+   "query": 24,
+   "ratio": 1.0668
+  },
+  {
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "fdw": {
+    "accuracy_pass_workers_launched": 12,
+    "loadavg": "8.89",
+    "median_s": 60.9135,
+    "rows": 0,
+    "samples_s": [
+     61.568,
+     60.259
+    ],
+    "warmups": 1,
+    "workers_launched": 12,
+    "workers_planned": 13
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 12,
+    "loadavg": "7.10",
+    "median_s": 62.557,
+    "rows": 0,
+    "samples_s": [
+     63.444,
+     61.67
+    ],
+    "warmups": 1,
+    "workers_launched": 12,
+    "workers_planned": 13
+   },
+   "query": 25,
+   "ratio": 1.027
+  },
+  {
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "7.00",
+    "median_s": 5.134,
+    "rows": 0,
+    "samples_s": [
+     5.143,
+     5.125
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "6.71",
+    "median_s": 8.4465,
+    "rows": 0,
+    "samples_s": [
+     10.92,
+     5.973
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 26,
+   "ratio": 1.6452
+  },
+  {
+   "digest": "1c84413b28e45d0c9fe8bfc797528b64ff08b0a8058aeb31d794d1276565432a",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "11.49",
+    "median_s": 5.2235,
+    "rows": 7,
+    "samples_s": [
+     5.354,
+     5.093
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "14.61",
+    "median_s": 5.8675,
+    "rows": 7,
+    "samples_s": [
+     5.82,
+     5.915
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 27,
+   "ratio": 1.1233
+  },
+  {
+   "digest": "4fe608e7607fe93f405d2b21102b7e07da31c30019eca5874186487a43c350d2",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "8.12",
+    "median_s": 6.785,
+    "rows": 100,
+    "samples_s": [
+     6.643,
+     6.927
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "9.86",
+    "median_s": 8.5755,
+    "rows": 100,
+    "samples_s": [
+     9.434,
+     7.717
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 30,
+   "ratio": 1.2639
+  },
+  {
+   "digest": "dc2cd9bdbc66503c977da56ede8e0da80e3eae7ca5eeecfe0ab8ec1b347e2dcd",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "6.97",
+    "median_s": 2.5445,
+    "rows": 100,
+    "samples_s": [
+     2.989,
+     2.1
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "6.28",
+    "median_s": 2.2595,
+    "rows": 100,
+    "samples_s": [
+     2.27,
+     2.249
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 33,
+   "ratio": 0.888
+  },
+  {
+   "digest": "42f9f8dd21b26c05258643ebde691f6cd93eefc2b255b02670d1d424bf2177c5",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "8.22",
+    "median_s": 30.5175,
+    "rows": 277,
+    "samples_s": [
+     30.505,
+     30.53
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 6
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "5.23",
+    "median_s": 32.9715,
+    "rows": 277,
+    "samples_s": [
+     38.656,
+     27.287
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 6
+   },
+   "query": 34,
+   "ratio": 1.0804
+  },
+  {
+   "digest": "a9b7ffebe7bb578cdad3c51775dae057f9cf8907c822e9f636fab64e7a11c4e3",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "6.14",
+    "median_s": 57.072,
+    "rows": 2533,
+    "samples_s": [
+     59.541,
+     54.603
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "8.86",
+    "median_s": 55.81,
+    "rows": 2533,
+    "samples_s": [
+     56.708,
+     54.912
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 42,
+   "ratio": 0.9779
+  },
+  {
+   "digest": "966da18d7cfc482c79083fa2b17b7f7dcc60b38d43615810b9c0820c8a7c0386",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "4.88",
+    "median_s": 53.1945,
+    "rows": 103,
+    "samples_s": [
+     54.839,
+     51.55
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "6.31",
+    "median_s": 54.3005,
+    "rows": 103,
+    "samples_s": [
+     51.073,
+     57.528
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 43,
+   "ratio": 1.0208
+  },
+  {
+   "digest": "0d64c31cbf64b070d9dda53c0f501928207e9a7a31446c2d12c6dd5fb6423f5b",
+   "fdw": {
+    "accuracy_pass_workers_launched": 10,
+    "loadavg": "4.81",
+    "median_s": 7.4255,
+    "rows": 10,
+    "samples_s": [
+     8.348,
+     6.503
+    ],
+    "warmups": 1,
+    "workers_launched": 10,
+    "workers_planned": 12
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 10,
+    "loadavg": "4.81",
+    "median_s": 6.6565,
+    "rows": 10,
+    "samples_s": [
+     6.642,
+     6.671
+    ],
+    "warmups": 1,
+    "workers_launched": 10,
+    "workers_planned": 12
+   },
+   "query": 48,
+   "ratio": 0.8964
+  },
+  {
+   "digest": "938869071ba743f50dea1baa4dc5cce72513eec2d7d11b5b9498c6f22a55a7a3",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "4.95",
+    "median_s": 18.391,
+    "rows": 100,
+    "samples_s": [
+     17.898,
+     18.884
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "5.10",
+    "median_s": 18.5315,
+    "rows": 100,
+    "samples_s": [
+     20.15,
+     16.913
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 51,
+   "ratio": 1.0076
+  },
+  {
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "4.74",
+    "median_s": 29.1025,
+    "rows": 0,
+    "samples_s": [
+     31.533,
+     26.672
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 6
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 4,
+    "loadavg": "3.79",
+    "median_s": 24.494,
+    "rows": 0,
+    "samples_s": [
+     23.641,
+     25.347
+    ],
+    "warmups": 1,
+    "workers_launched": 4,
+    "workers_planned": 4
+   },
+   "query": 58,
+   "ratio": 0.8416
+  },
+  {
+   "digest": "431e563dade30975ea8727b0b499301c6fbae24450e85311a2a4b50c7e136ba4",
+   "fdw": {
+    "accuracy_pass_workers_launched": 7,
+    "loadavg": "3.02",
+    "median_s": 7.707,
+    "rows": 100,
+    "samples_s": [
+     7.821,
+     7.593
+    ],
+    "warmups": 1,
+    "workers_launched": 7,
+    "workers_planned": 9
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 6,
+    "loadavg": "2.99",
+    "median_s": 10.3635,
+    "rows": 100,
+    "samples_s": [
+     11.11,
+     9.617
+    ],
+    "warmups": 1,
+    "workers_launched": 7,
+    "workers_planned": 9
+   },
+   "query": 60,
+   "ratio": 1.3447
+  },
+  {
+   "digest": "90eadaf4856f13b1213d6c53ae2242bec917b4f499f9dcaeaf05669b6e65107d",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "3.27",
+    "median_s": 7.7995,
+    "rows": 100,
+    "samples_s": [
+     7.867,
+     7.732
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "3.31",
+    "median_s": 7.466,
+    "rows": 100,
+    "samples_s": [
+     6.536,
+     8.396
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 61,
+   "ratio": 0.9572
+  },
+  {
+   "digest": "a90b45f4ba891b1d676b1b0181b1f38f6d9dc8a3092db6b5c58948a74439faba",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "2.52",
+    "median_s": 12.928,
+    "rows": 7,
+    "samples_s": [
+     13.176,
+     12.68
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 9
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "2.61",
+    "median_s": 16.3645,
+    "rows": 7,
+    "samples_s": [
+     17.867,
+     14.862
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 9
+   },
+   "query": 62,
+   "ratio": 1.2658
+  },
+  {
+   "digest": "c4e7103ad6b50a6b4429593f199ab16537df4ba501d3eee392045317ed675344",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "4.52",
+    "median_s": 23.351,
+    "rows": 100,
+    "samples_s": [
+     24.781,
+     21.921
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "5.55",
+    "median_s": 21.975,
+    "rows": 100,
+    "samples_s": [
+     22.444,
+     21.506
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 63,
+   "ratio": 0.9411
+  },
+  {
+   "digest": "1eaafc586ce9625f75ee9f60d4b03407a59c92ba4e1ce2b47783cd99f7e8029f",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "3.65",
+    "median_s": 19.4255,
+    "rows": 10,
+    "samples_s": [
+     18.787,
+     20.064
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 6
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "3.98",
+    "median_s": 26.2205,
+    "rows": 10,
+    "samples_s": [
+     30.408,
+     22.033
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 6
+   },
+   "query": 68,
+   "ratio": 1.3498
+  },
+  {
+   "digest": "5d1c2fc13ff9cc017076bf8522b5fcbd6f64449c66b66470c3d8261fc9071e2c",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "4.10",
+    "median_s": 20.973,
+    "rows": 100,
+    "samples_s": [
+     20.398,
+     21.548
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 5
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "4.15",
+    "median_s": 20.601,
+    "rows": 100,
+    "samples_s": [
+     20.89,
+     20.312
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 5
+   },
+   "query": 78,
+   "ratio": 0.9823
+  },
+  {
+   "digest": "de9fdf92609afe3083dd7388d67515cfc8aacf94d88bb27c1e12415240c46420",
+   "fdw": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "3.57",
+    "median_s": 29.751,
+    "rows": 100,
+    "samples_s": [
+     29.508,
+     29.994
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 8
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 5,
+    "loadavg": "3.25",
+    "median_s": 34.548,
+    "rows": 100,
+    "samples_s": [
+     40.024,
+     29.072
+    ],
+    "warmups": 1,
+    "workers_launched": 5,
+    "workers_planned": 8
+   },
+   "query": 79,
+   "ratio": 1.1612
+  },
+  {
+   "digest": "2314a30a63bab49bde89067417d8400821c122974024a82680cdcb5dd56291f9",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "3.35",
+    "median_s": 2.8195,
+    "rows": 100,
+    "samples_s": [
+     3.08,
+     2.559
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "fdw",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "2.89",
+    "median_s": 2.5895,
+    "rows": 100,
+    "samples_s": [
+     2.649,
+     2.53
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 85,
+   "ratio": 0.9184
+  },
+  {
+   "digest": "af8068cbbadf3163e3bee702803a62a6e3135e9774bd391d5f388fe57cb899ff",
+   "fdw": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "3.08",
+    "median_s": 90.1175,
+    "rows": 1,
+    "samples_s": [
+     87.722,
+     92.513
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "first_face": "managed",
+   "managed": {
+    "accuracy_pass_workers_launched": 3,
+    "loadavg": "1.94",
+    "median_s": 87.857,
+    "rows": 1,
+    "samples_s": [
+     89.503,
+     86.211
+    ],
+    "warmups": 1,
+    "workers_launched": 3,
+    "workers_planned": 3
+   },
+   "query": 99,
+   "ratio": 0.9749
+  }
+ ],
+ "receipt": "managed-plain-scans-and-sub-plans",
+ "result": {
+  "digests_equal": true,
+  "driver_errors": 0,
+  "geometric_mean_ratio": 1.0579,
+  "geometric_mean_ratio_first_samples": 1.0571,
+  "geometric_mean_ratio_second_samples": 1.0587,
+  "queries_ok": {
+   "fdw": 30,
+   "managed": 30
+  },
+  "sum_of_medians_s": {
+   "fdw": 763.8,
+   "managed": 813.8
+  }
+ },
+ "runner": "scripts/perf/tpcds_sweep.py",
+ "spec": "specs/lakehouse/22-managed-vs-fdw-shapes.md",
+ "timeline": [
+  [
+   "2026-12-24T12:15:42Z",
+   "run directory created, build follows"
+  ],
+  [
+   "2026-12-24T12:27:57Z",
+   "first timed pass started; stopped 12:44:25Z beside a job using about 17 CPUs, no timing kept"
+  ],
+  [
+   "2026-12-24T12:44:27Z",
+   "accuracy pass, to 13:47:11Z"
+  ],
+  [
+   "2026-12-24T13:48:14Z",
+   "timed pass, waits for a quiet host, sweep from 13:49:17Z"
+  ],
+  [
+   "2026-12-24T15:34:18Z",
+   "last server stop"
+  ]
+ ]
+}
