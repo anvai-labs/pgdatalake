@@ -141,7 +141,7 @@ def table(receipt):
 # ------------------------------------------------------------------ measuring
 
 SETTINGS = ("lakehouse.stats_source", "lakehouse.reuse_scope", "lakehouse.cache_catalog_config",
-            "max_parallel_workers_per_gather", "work_mem", "statement_timeout")
+            "lakehouse.table_max_age", "max_parallel_workers_per_gather", "work_mem", "statement_timeout")
 
 
 def measure_database(cur, label, database, queries, samples, digest):

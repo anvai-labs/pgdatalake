@@ -62,6 +62,9 @@ thread_local! {
     /// walks the planner makes with no statement running.
     static PLAN: RefCell<Option<Scope>> = const { RefCell::new(None) };
     static PLAN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// How many commands the host runs now, one inside another, that may
+    /// store what they read without being a statement of the executor.
+    static ASKING: Cell<u32> = const { Cell::new(0) };
     /// The load-table answers of the planning cycle that ended last, for the
     /// statement that runs its plan (spec 23 §4): the host hands them to
     /// that statement or drops them when the next executor starts.
@@ -75,11 +78,15 @@ thread_local! {
 pub(crate) struct PlannedLoad {
     pub(crate) pointer: String,
     pub(crate) s3: S3Options,
+    /// Whether the backend had kept it from an earlier statement, and the
+    /// catalog did not give it to this cycle.
+    pub(crate) kept: bool,
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
 /// just shares nothing further.
 const CAPACITY: usize = 256;
+const _: () = assert!(CAPACITY == crate::ffi::PG_DATALAKE_STATEMENT_TABLES_MAX as usize);
 /// The id of the scope that covers one scan opened outside the executor.
 const IMPLICIT: u64 = u64::MAX;
 
@@ -89,6 +96,10 @@ struct Scope {
     /// that started with it off never shares, whatever a function does to
     /// the setting meanwhile.
     enabled: bool,
+    /// The statement writes, or runs for one that does: what it reads may
+    /// decide what is written, so it takes no table answer kept from an
+    /// earlier statement (spec 23 §4).
+    writes: bool,
     configs: BTreeMap<[u8; 32], Arc<CatalogBootstrap>>,
     observations: BTreeMap<[u8; 32], Arc<TableObservation>>,
     handles: BTreeMap<[u8; 32], StorageIo>,
@@ -111,6 +122,10 @@ pub(crate) struct BatchedLoad {
     pub(crate) config: CatalogConfig,
     pub(crate) s3: S3Options,
     pub(crate) fresh_config: bool,
+    /// The instance's catalog change count before the batch was sent
+    /// (spec 23 §4, "Table answers across statements").
+    #[cfg(feature = "host-integration")]
+    pub(crate) asked: crate::reuse::table_answers::Asked,
 }
 
 /// What the first scan through a catalog learned from it.
@@ -126,6 +141,8 @@ pub(crate) struct TableObservation {
     metadata: Arc<TableMetadata>,
     s3: S3Options,
     authority: ReadAuthority,
+    /// Whether its pointer came from an answer the backend had kept.
+    kept: bool,
 }
 
 impl TableObservation {
@@ -134,7 +151,20 @@ impl TableObservation {
             metadata: Arc::new(metadata),
             s3,
             authority,
+            kept: false,
         }
+    }
+
+    /// Record that the pointer came from an answer the backend had kept.
+    pub(crate) fn with_kept(mut self, kept: bool) -> Self {
+        self.kept = kept;
+        self
+    }
+
+    /// Whether the catalog may name a newer pointer: this one came from an
+    /// answer the backend had kept.
+    pub(crate) fn kept(&self) -> bool {
+        self.kept
     }
 
     /// Plan a scan of the observed table. A selector resolves inside the
@@ -181,6 +211,16 @@ impl TableObservation {
             .ok_or_else(|| StorageError::Config("scan: table has no current schema".to_string()))
     }
 
+    /// Whether the current schema has a top-level column of each name.
+    pub(crate) fn has_columns(&self, names: &[String]) -> bool {
+        names.is_empty()
+            || self.metadata.current_schema().is_some_and(|schema| {
+                names
+                    .iter()
+                    .all(|name| schema.fields.iter().any(|field| &field.name == name))
+            })
+    }
+
     pub(crate) fn s3(&self) -> &S3Options {
         &self.s3
     }
@@ -203,10 +243,11 @@ impl Scope {
     /// A scope that shares if the setting is on now. Whether it does was
     /// decided when it started: a statement that started with it off never
     /// shares, whatever a function does to the setting meanwhile.
-    fn start(id: u64) -> Self {
+    fn start(id: u64, writes: bool) -> Self {
         Self {
             id,
             enabled: MODE.with(Cell::get) == ReuseScope::Statement,
+            writes,
             configs: BTreeMap::new(),
             observations: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -221,14 +262,78 @@ pub(crate) fn set_mode(mode: ReuseScope) {
     MODE.with(|cell| cell.set(mode));
 }
 
+/// Run `f` as statement `id`, which only reads.
+#[cfg(test)]
+pub(crate) fn as_statement<R>(id: u64, f: impl FnOnce() -> R) -> R {
+    enter(id);
+    let result = f();
+    leave(id);
+    result
+}
+
 /// Enter the scope of statement `id`, running: the host is starting the
 /// statement's executor, which is when its scans open. Every executor
 /// statement gets one with an id of its own, so a live statement always
 /// has a scope of its own and never joins a paused cursor's or a dead
 /// statement's; whether it shares was decided by the setting at start.
 pub(crate) fn enter(id: u64) {
-    STACK.with(|stack| stack.borrow_mut().push(Scope::start(id)));
+    enter_as(id, false);
+}
+
+/// [`enter`], for a statement that `writes` or not. One that runs inside a
+/// writing statement (a function it calls) counts as writing too.
+pub(crate) fn enter_as(id: u64, writes: bool) {
+    let writes = writes || surroundings_ask();
+    STACK.with(|stack| stack.borrow_mut().push(Scope::start(id, writes)));
     set_running(id, true);
+}
+
+/// The host begins (`true`) or ends a command that is no executor statement
+/// and may store what is read in it (COPY FROM, ANALYZE, DDL), or the write
+/// state a transaction has of managed tables. A transaction may end inside
+/// such a command, so [`clear`] leaves the count alone.
+pub(crate) fn set_asking(begin: bool) {
+    ASKING.with(|depth| {
+        depth.set(if begin {
+            depth.get() + 1
+        } else {
+            depth.get().saturating_sub(1)
+        });
+    });
+}
+
+/// Whether the host runs or plans a statement now. A scan opened at any
+/// other time (ANALYZE by autovacuum) serves no statement, and may be stored.
+fn in_a_statement_or_plan() -> bool {
+    in_a_statement() || PLAN.with(|slot| slot.borrow().is_some())
+}
+
+/// Whether any statement being run writes, and not only the one taken up
+/// last: a writing statement may fetch from a cursor opened before it.
+fn a_running_scope_writes() -> bool {
+    RUNNING.with(|running| {
+        let running = running.borrow();
+        STACK.with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .any(|scope| scope.writes && running.contains(&scope.id))
+        })
+    })
+}
+
+/// Whether table answers kept from an earlier statement may not be used now:
+/// a statement being run writes, the one being planned does, none is, or both run
+/// inside a command that may ([`set_asking`]).
+pub(crate) fn must_ask() -> bool {
+    surroundings_ask() || !in_a_statement_or_plan()
+}
+
+/// Whether what runs or is planned now asks, and so what starts inside it.
+pub(crate) fn surroundings_ask() -> bool {
+    ASKING.with(Cell::get) > 0
+        || a_running_scope_writes()
+        || PLAN.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.writes))
 }
 
 /// Whether the host is running statement `id` now. Between a cursor's
@@ -348,13 +453,21 @@ pub(crate) fn implicit() -> ImplicitScope {
 /// the walks of all the others until the outermost ends.
 /// Whether the scope shares was decided by the setting as the outermost
 /// cycle began, as it is for a scan opened outside the executor.
-pub(crate) fn enter_plan() {
+/// `writes` says whether the statement being planned does ([`must_ask`]);
+/// the outermost cycle decides that too.
+pub(crate) fn enter_plan_as(writes: bool) {
     if PLAN_DEPTH.with(|depth| depth.replace(depth.get() + 1)) > 0 {
         return;
     }
     // what an earlier cycle loaded serves no plan of this one
     drop_plan_loads();
-    PLAN.with(|slot| *slot.borrow_mut() = Some(Scope::start(0)));
+    PLAN.with(|slot| *slot.borrow_mut() = Some(Scope::start(0, writes)));
+}
+
+/// [`enter_plan_as`] for a statement that only reads.
+#[cfg(test)]
+pub(crate) fn enter_plan() {
+    enter_plan_as(false);
 }
 
 /// Leave the innermost planning cycle. The outermost ends with its scope,
@@ -378,11 +491,11 @@ pub(crate) fn leave_plan() {
 /// the table's observation key (spec 23 §4): only in a sharing planning
 /// cycle the host runs with no statement running, the one that plans the
 /// statement that starts next.
-pub(crate) fn remember_plan_load(key: [u8; 32], pointer: String, s3: S3Options) {
+pub(crate) fn remember_plan_load(key: [u8; 32], pointer: String, s3: S3Options, kept: bool) {
     if in_a_statement() || !plan_open() {
         return;
     }
-    let load = Arc::new(PlannedLoad { pointer, s3 });
+    let load = Arc::new(PlannedLoad { pointer, s3, kept });
     with_plan(|scope| {
         if scope.loads.len() < CAPACITY {
             scope.loads.insert(key, load);
@@ -435,7 +548,14 @@ pub(crate) fn adopt_plan_loads() {
     if loads.is_empty() || !in_a_statement() {
         return;
     }
-    with_scope(|scope| scope.loads = loads);
+    with_scope(|scope| {
+        scope.loads = loads;
+        if scope.writes {
+            // its plan was made as a writing one's, which keeps none; this
+            // does not depend on the host having said so twice
+            scope.loads.retain(|_, load| !load.kept);
+        }
+    });
 }
 
 /// Drop the loads of the planning cycle that ended last: the statement
@@ -445,12 +565,16 @@ pub(crate) fn drop_plan_loads() {
 }
 
 /// Take the load-table answer the statement's planning cycle received for
-/// the table under `key`, once: the statement's first scan of it.
+/// the table under `key`, once: the statement's first scan of it. One the
+/// cycle took from a kept answer is not used where that answer may not be:
+/// a portal's scan may open after its transaction has written.
 pub(crate) fn take_plan_load(key: &[u8; 32]) -> Option<Arc<PlannedLoad>> {
     if !in_a_statement() {
         return None;
     }
-    with_scope(|scope| scope.loads.remove(key)).flatten()
+    with_scope(|scope| scope.loads.remove(key))
+        .flatten()
+        .filter(|load| !(load.kept && must_ask()))
 }
 
 /// The sharing scope of the planning cycles the host is in, if it shares.

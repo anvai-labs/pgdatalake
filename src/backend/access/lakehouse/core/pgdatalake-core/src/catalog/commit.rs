@@ -570,6 +570,14 @@ trait PostCommit {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError>;
+
+    /// The request itself, without what an unknown outcome means for kept
+    /// table answers.
+    fn post_commit_payload_once(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError>;
 }
 
 impl PostCommit for RestCatalog {
@@ -592,18 +600,37 @@ impl PostCommit for RestCatalog {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError> {
+        let result = self.post_commit_payload_once(url, payload);
+        // The catalog may still apply a commit whose outcome is unknown: no
+        // backend of the instance keeps or uses a table answer until it
+        // must have landed (spec 23 §4, "Table answers across statements").
+        if matches!(result, Err(RestError::CommitStateUnknown(_))) {
+            crate::reuse::table_answers::unsettled();
+        }
+        result
+    }
+
+    fn post_commit_payload_once(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError> {
         let token = self
             .tokens
             .token()
             .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
-        let resp = self
+        let sent = self
             .commit_client()?
             .post(url)
             .bearer_auth(token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload)
-            .send()
-            .map_err(|e| RestError::CommitStateUnknown(e.without_url().to_string()))?;
+            .send();
+        // Sent, whatever the outcome (a lost reply may still have
+        // committed): no backend of the instance uses a table answer kept
+        // before (spec 23 §4, "Table answers across statements").
+        crate::reuse::table_answers::moved();
+        let resp = sent.map_err(|e| RestError::CommitStateUnknown(e.without_url().to_string()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::CONFLICT {
             if let Ok(ErrorWire {
@@ -902,8 +929,15 @@ mod tests {
             posts
         });
         let catalog = RestCatalog::new(&endpoint, Box::new(StaticToken(String::new()))).unwrap();
+        let before = crate::reuse::table_answers::epoch();
         let result =
             catalog.commit_with_retry(&["ns"], "t", |t| Ok(append_plan(t)), 3, Duration::ZERO);
+        // A commit sent moves the instance's catalog change count whatever
+        // comes back, a lost reply included (spec 23 §4).
+        // once for the send and once more for the unknown outcome
+        assert_eq!(crate::reuse::table_answers::epoch(), before + 2);
+        // and no table answer is kept or used while it may still land
+        assert!(crate::reuse::table_answers::held());
         let observed = catalog.load_table(&["ns"], "t").unwrap();
         server.unblock();
         assert_eq!(worker.join().unwrap(), 1);

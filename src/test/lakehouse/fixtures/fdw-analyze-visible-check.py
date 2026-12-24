@@ -140,6 +140,9 @@ def check_cursor_pin(db, parent):
             OPTIONS (table '{db}.small');
     """)
     with provider.login(db, os.environ.get("PGUSER", "postgres")) as run:
+        # the statement after COMMIT sees Trino's insert at once: no table
+        # answers kept (spec 23 §4)
+        run("SET lakehouse.table_max_age = 0")
         run("BEGIN")
         run("""
             DECLARE published NO SCROLL CURSOR FOR

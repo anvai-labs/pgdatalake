@@ -345,7 +345,14 @@ jobs:
           python3 src/test/lakehouse/fixtures/managed-capture-binding-check.py --provider --restart-fixture "$PGHOST/data"
           python3 src/test/lakehouse/fixtures/publication-admission-check.py
           sh src/test/lakehouse/fixtures/cow-delete-guard.sh
-          python3 src/test/lakehouse/fixtures/catalog-reply-loss-check.py
+          # its lost commit reply holds every table answer off for ten minutes
+          # (spec 23 §4): a cluster of its own, apart from the shared one
+          export REPLY_PGHOST="$RUNNER_TEMP/reply-smoke"
+          mkdir -m 700 "$REPLY_PGHOST"
+          initdb -D "$REPLY_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$REPLY_PGHOST/data" -l "$REPLY_PGHOST/server.log" -o "-k $REPLY_PGHOST -p 52598 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          PGHOST="$REPLY_PGHOST" PGPORT=52598 python3 src/test/lakehouse/fixtures/catalog-reply-loss-check.py
+          pg_ctl -D "$REPLY_PGHOST/data" -m fast -w stop
           # staged read = published base + unpublished delta (#149); needs the
           # publisher OFF (drives publish_staged by hand) — this server has it off
           sh src/test/lakehouse/fixtures/staged-read-check.sh
@@ -484,6 +491,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-analyze-spread-check.py
           # planner statistics from the snapshot's manifest metrics (spec 19 §6.5, module 06d)
           python3 src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py
+          python3 src/test/lakehouse/fixtures/table-answers-check.py
+          python3 src/test/lakehouse/fixtures/table-answers-other-engine-check.py
           python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$pg_bin" \
             --module "$("$pg_bin/pg_config" --pkglibdir)/lakehouse.so" --server-limit 6
           python3 src/test/lakehouse/fixtures/fdw-distinct-check.py --bindir "$pg_bin" \
@@ -564,6 +573,14 @@ jobs:
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
           PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/scan-helper-parity-check.py
           pg_ctl -D "$BUDGET_PGHOST/data" -m fast -w stop
+          # a commit of unknown outcome holds every table answer off for the
+          # setting's ceiling, ten minutes (spec 23 §4): a cluster of its own
+          HOLD_PGHOST="$RUNNER_TEMP/hold-smoke"
+          mkdir -m 700 "$HOLD_PGHOST"
+          initdb -D "$HOLD_PGHOST/data" -A trust -U "$PGUSER" --no-locale
+          pg_ctl -D "$HOLD_PGHOST/data" -l "$HOLD_PGHOST/server.log" -o "-k $HOLD_PGHOST -p 52599 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
+          PGHOST="$HOLD_PGHOST" PGPORT=52599 python3 src/test/lakehouse/fixtures/table-answers-hold-check.py
+          pg_ctl -D "$HOLD_PGHOST/data" -m fast -w stop
           python3 src/test/lakehouse/fixtures/cache-counters-check.py
           python3 src/test/lakehouse/fixtures/origin-stats-check.py
           python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
@@ -724,6 +741,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/writer-options-check.py
           python3 src/test/lakehouse/fixtures/file-inventory-check.py
+          python3 src/test/lakehouse/fixtures/table-answers-other-engine-check.py --stock
           python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
           python3 src/test/lakehouse/fixtures/stock-pivot-check.py
           PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
@@ -847,6 +865,8 @@ jobs:
           python3 $fixtures/fdw-analyze-visible-check.py
           python3 $fixtures/writer-options-check.py
           python3 $fixtures/file-inventory-check.py
+          # on this major: only that no table answer is kept and the setting does not exist
+          python3 $fixtures/table-answers-other-engine-check.py --stock
           # no receipt: the stock reader receipt contract names PostgreSQL 19
           python3 $fixtures/stock-fdw-check.py
           python3 $fixtures/stock-pivot-check.py
@@ -935,6 +955,8 @@ jobs:
           python3 $fixtures/fdw-analyze-visible-check.py
           python3 $fixtures/writer-options-check.py
           python3 $fixtures/file-inventory-check.py
+          # on this major: only that no table answer is kept and the setting does not exist
+          python3 $fixtures/table-answers-other-engine-check.py --stock
           # no receipt: the stock reader receipt contract names PostgreSQL 19
           python3 $fixtures/stock-fdw-check.py
           python3 $fixtures/stock-pivot-check.py

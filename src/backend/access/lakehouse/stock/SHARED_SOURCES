@@ -6,6 +6,7 @@ join_bound.c
 join_filter.c
 batch_source.c
 reader_admission.c
+catalog_epoch.c
 instance_cache.c
 batch_fill.c
 lakehouse_sql.c

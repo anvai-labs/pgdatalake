@@ -31,6 +31,16 @@ SET lakehouse.cache_catalog_config = off;
 SHOW lakehouse.cache_catalog_config;
 RESET lakehouse.cache_catalog_config;
 SHOW lakehouse.cache_catalog_config;
+-- how long a backend uses a table's catalog answer (spec 23 §4); 0 asks on
+-- every statement
+SHOW lakehouse.table_max_age;
+SET lakehouse.table_max_age = 0;
+SHOW lakehouse.table_max_age;
+SET lakehouse.table_max_age = '10min';
+SHOW lakehouse.table_max_age;
+SET lakehouse.table_max_age = '601s';
+RESET lakehouse.table_max_age;
+SHOW lakehouse.table_max_age;
 -- table lookups one statement has in flight at once (spec 23 §4); 1 asks one
 -- after another
 SHOW lakehouse.catalog_concurrency;

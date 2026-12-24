@@ -23,9 +23,9 @@ SELECT pg_typeof(lakehouse.request_stats());
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                                                                                                                                                                     request_stats                                                                                                                                                                                      
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- {"delivery_v1": {"version": 1, "disk_hits": 0, "disk_bytes": 0, "handle_hits": 0, "memory_hits": 0, "handle_bytes": 0, "memory_bytes": 0, "validated_objects": 0, "validation_probes": 0}, "read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
+                                                                                                                                                                                                  request_stats                                                                                                                                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"delivery_v1": {"version": 1, "disk_hits": 0, "disk_bytes": 0, "handle_hits": 0, "memory_hits": 0, "handle_bytes": 0, "memory_bytes": 0, "validated_objects": 0, "validation_probes": 0}, "read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "table_answers_used": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- Only a completed exchange counts. An unreachable catalog never answers, so
@@ -41,9 +41,9 @@ BEGIN
 END $$;
 NOTICE:  caught sqlstate=08000
 SELECT lakehouse.request_stats();
-                                                                                                                                                                                     request_stats                                                                                                                                                                                      
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- {"delivery_v1": {"version": 1, "disk_hits": 0, "disk_bytes": 0, "handle_hits": 0, "memory_hits": 0, "handle_bytes": 0, "memory_bytes": 0, "validated_objects": 0, "validation_probes": 0}, "read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
+                                                                                                                                                                                                  request_stats                                                                                                                                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"delivery_v1": {"version": 1, "disk_hits": 0, "disk_bytes": 0, "handle_hits": 0, "memory_hits": 0, "handle_bytes": 0, "memory_bytes": 0, "validated_objects": 0, "validation_probes": 0}, "read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "table_answers_used": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- The reset moves the baseline of a per-backend ledger.
@@ -54,9 +54,9 @@ SELECT lakehouse.request_stats_reset();
 (1 row)
 
 SELECT lakehouse.request_stats();
-                                                                                                                                                                                     request_stats                                                                                                                                                                                      
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- {"delivery_v1": {"version": 1, "disk_hits": 0, "disk_bytes": 0, "handle_hits": 0, "memory_hits": 0, "handle_bytes": 0, "memory_bytes": 0, "validated_objects": 0, "validation_probes": 0}, "read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
+                                                                                                                                                                                                  request_stats                                                                                                                                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"delivery_v1": {"version": 1, "disk_hits": 0, "disk_bytes": 0, "handle_hits": 0, "memory_hits": 0, "handle_bytes": 0, "memory_bytes": 0, "validated_objects": 0, "validation_probes": 0}, "read_scopes": 0, "auth_failures": 0, "validate_gets": 0, "validated_reuses": 0, "catalog_list_gets": 0, "table_answers_used": 0, "catalog_config_gets": 0, "invalidated_discards": 0, "catalog_load_table_gets": 0}
 (1 row)
 
 -- An operator diagnostic. The check asks about PUBLIC, the role every other

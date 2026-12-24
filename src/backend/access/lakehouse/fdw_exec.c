@@ -203,6 +203,14 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 			state->count_selector = pstrdup(sel);
 			state->count_ftid = (Oid) strtoul(strVal(lthird(fscan->fdw_private)),
 											  NULL, 10);
+
+			/*
+			 * The first demand may come after a SET ROLE in the portal's
+			 * transaction: the count reads as the statement's other scans do,
+			 * which take their user here.
+			 */
+			state->count_user = OidIsValid(fscan->checkAsUser) ?
+				fscan->checkAsUser : GetUserId();
 			return;
 		}
 	}
@@ -317,6 +325,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
 	if (state->predicate_json != NULL)
 		state->opts.predicate_json = state->predicate_json;
+	state->opts.projection_json = state->projection_csv;
 
 	/*
 	 * A PARALLEL-AWARE foreign scan makes no catalog request in a worker: its
@@ -503,12 +512,11 @@ lakehouse_count_pinned_scan_excluding(ScanSession *session, LakehouseFileOpen *f
 }
 
 static void
-lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
+lakehouse_count_exec_resolve(LakehouseExecState *state)
 {
-	ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
 	ScanSession *session;
 
-	ExtractOptions(state->count_ftid, fscan->checkAsUser, &state->opts);
+	ExtractOptions(state->count_ftid, state->count_user, &state->opts);
 	session = lakehouse_OpenSessionWithProbe(&state->opts,
 											 state->count_selector[0] != '\0'
 											 ? state->count_selector : NULL,
@@ -546,7 +554,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		}
 		if (!state->count_resolved)
 		{
-			lakehouse_count_exec_resolve(node, state);
+			lakehouse_count_exec_resolve(state);
 			state->count_resolved = true;
 		}
 		ExecClearTuple(slot);

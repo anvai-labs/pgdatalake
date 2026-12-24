@@ -10,7 +10,9 @@ records:
   window.
 - the arm's proof that it is in effect: the session's
   ``lakehouse.stats_source``, and that planning made at least one
-  load-table request and no second configuration request under ``dynamic``
+  load-table request, or used an answer the backend kept from an earlier
+  query in its place (``lakehouse.table_max_age``, spec 23 §4), and no second
+  configuration request under ``dynamic``
   (tables whose columns enter no restriction or join, such as unrestricted
   UNION ALL legs, do not invoke ``get_relation_stats_hook``; a planning
   cycle shares one configuration response and a backend that keeps the
@@ -66,7 +68,8 @@ from sweep99 import query_files
 ORIGIN_KEYS = ("head_gets", "whole_gets", "whole_bytes", "range_gets", "range_bytes",
                "stream_gets", "stream_bytes")
 CATALOG_KEYS = ("catalog_config_gets", "catalog_load_table_gets", "catalog_list_gets",
-                "validate_gets", "validated_reuses", "invalidated_discards", "auth_failures")
+                "validate_gets", "validated_reuses", "invalidated_discards", "auth_failures",
+                "table_answers_used")
 ORIGIN_SQL = ("SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, "
               "stream_gets, stream_bytes FROM lakehouse.{}origin_stats()")
 REQUEST_SQL = "SELECT lakehouse.request_stats()::text"
@@ -80,7 +83,8 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "lakehouse.disk_cache_max_bytes", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
             "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
-            "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.catalog_concurrency",
+            "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.table_max_age",
+            "lakehouse.catalog_concurrency",
             "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",
             "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",
@@ -155,7 +159,8 @@ def plan_shape(plan_lines):
 
 def arm_defect(source, plan_catalog, relations, scope_off=False):
     """Why the arm is not in effect for this query, or None. Under ``dynamic``
-    planning makes at least one load-table request (tables whose columns
+    planning makes at least one load-table request, or uses an answer the
+    backend kept (``table_answers_used``) in its place (tables whose columns
     enter no restriction, join or group-by — such as unrestricted UNION ALL
     legs — do not call ``get_relation_stats_hook``) and one configuration
     request at most: a planning cycle shares one configuration response, and
@@ -163,20 +168,23 @@ def arm_defect(source, plan_catalog, relations, scope_off=False):
     §4). Only when the session's ``lakehouse.reuse_scope`` is off
     (``scope_off``) may planning ask once per load: nothing is shared then,
     and a walk asks unless the backend kept the configuration. Under
-    ``recorded`` planning makes no catalog request of any kind."""
+    ``recorded`` planning makes no catalog request of any kind and uses no
+    kept answer."""
     if source is None or not relations:
         return None
     loads = plan_catalog["catalog_load_table_gets"]
+    kept = plan_catalog.get("table_answers_used", 0)
     configs = plan_catalog["catalog_config_gets"]
     if source == "dynamic":
-        if loads < 1 or configs > (loads if scope_off else 1):
+        if loads + kept < 1 or configs > (loads if scope_off else 1):
             return (f"{source}: planning made {configs} configuration and {loads} "
-                    f"load-table requests for {len(relations)} planned table(s)")
+                    f"load-table requests and used {kept} kept answers for "
+                    f"{len(relations)} planned table(s)")
     else:
         others = sum(plan_catalog.get(k, 0) for k in ("catalog_list_gets", "validate_gets"))
-        if loads or configs or others:
+        if loads or kept or configs or others:
             return (f"{source}: planning made {configs} configuration, {loads} load-table, "
-                    f"and {others} other catalog requests")
+                    f"and {others} other catalog requests, and used {kept} kept answers")
     return None
 
 

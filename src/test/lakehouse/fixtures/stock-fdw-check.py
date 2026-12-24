@@ -201,8 +201,13 @@ def main():
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
             # Keep the PG session and generic plan alive across a real external commit.
+            # Another engine's commit is seen at once only with no table
+            # answers kept (spec 23 §4); within lakehouse.table_max_age it is not.
+            # The module is loaded in this session first: it defines the setting.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""
+                LOAD 'anvai_lake_fdw';
+                SET lakehouse.table_max_age = 0;
                 SET plan_cache_mode = force_generic_plan;
                 PREPARE live AS SELECT array_agg(id ORDER BY id) FROM live_rows;
                 EXECUTE live;

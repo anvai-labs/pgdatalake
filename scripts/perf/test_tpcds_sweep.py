@@ -102,13 +102,22 @@ class ArmDefectTests(unittest.TestCase):
     def test_dynamic_without_a_table_load_is_not_in_effect(self):
         catalog = {"catalog_config_gets": 1, "catalog_load_table_gets": 0}
         defect = arm_defect("dynamic", catalog, self.relations)
-        self.assertIn("0 load-table requests for 3 planned table(s)", defect)
+        self.assertIn("0 load-table requests and used 0 kept answers for 3 planned table(s)", defect)
+
+    def test_a_kept_answer_proves_dynamic_planning(self):
+        # from its second query on a backend may have every table's answer
+        # (lakehouse.table_max_age, spec 23 §4): no request, still dynamic
+        kept = dict(NO_CATALOG, table_answers_used=2)
+        self.assertIsNone(arm_defect("dynamic", kept, self.relations))
+        self.assertIsNone(arm_defect("dynamic", kept, self.relations, scope_off=True))
+        self.assertIn("used 2 kept answers", arm_defect("recorded", kept, self.relations))
+        self.assertIn("table_answers_used", CATALOG_KEYS)
 
     def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
         # a planning cycle shares one configuration response (spec 23 §4)
         defect = arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 3},
                             self.relations)
-        self.assertIn("2 configuration and 3 load-table requests for 3 planned table(s)", defect)
+        self.assertIn("2 configuration and 3 load-table requests and used 0 kept answers for 3 planned table(s)", defect)
 
     def test_dynamic_with_the_scope_off_asks_once_per_walk(self):
         # lakehouse.reuse_scope = off: a planning cycle shares nothing, so

@@ -80,6 +80,37 @@ SHOW lakehouse.cache_catalog_config;
  on
 (1 row)
 
+-- how long a backend uses a table's catalog answer (spec 23 §4); 0 asks on
+-- every statement
+SHOW lakehouse.table_max_age;
+ lakehouse.table_max_age 
+-------------------------
+ 5min
+(1 row)
+
+SET lakehouse.table_max_age = 0;
+SHOW lakehouse.table_max_age;
+ lakehouse.table_max_age 
+-------------------------
+ 0
+(1 row)
+
+SET lakehouse.table_max_age = '10min';
+SHOW lakehouse.table_max_age;
+ lakehouse.table_max_age 
+-------------------------
+ 10min
+(1 row)
+
+SET lakehouse.table_max_age = '601s';
+ERROR:  601 s is outside the valid range for parameter "lakehouse.table_max_age" (0 s .. 600 s)
+RESET lakehouse.table_max_age;
+SHOW lakehouse.table_max_age;
+ lakehouse.table_max_age 
+-------------------------
+ 5min
+(1 row)
+
 -- table lookups one statement has in flight at once (spec 23 §4); 1 asks one
 -- after another
 SHOW lakehouse.catalog_concurrency;

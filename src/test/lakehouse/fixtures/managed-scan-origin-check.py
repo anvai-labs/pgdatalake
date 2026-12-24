@@ -85,6 +85,9 @@ def exercise(db, directory):
             END $$;
         """)
         with login(db, role) as run:
+            # each statement reads the pointer the catalog names now: no
+            # table answers kept (spec 23 §4)
+            run("SET lakehouse.table_max_age = 0")
             run("BEGIN")
             run("DECLARE old NO SCROLL CURSOR FOR SELECT ctid::text, score FROM events")
             assert run("FETCH 1 FROM old") == ["(0,1)|0"]

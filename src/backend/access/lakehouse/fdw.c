@@ -27,6 +27,7 @@
 #include "foreign/foreign.h"
 #include "optimizer/planmain.h"
 #include "lakehouse_fdw.h"
+#include "pg_compat.h"
 #ifndef LAKEHOUSE_STOCK_FDW
 #include "publish_policy.h"
 #endif
@@ -354,6 +355,15 @@ reject_misplaced_option(const char *defname, const char *object_kind,
 void
 _PG_init(void)
 {
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+
+	/*
+	 * First, for it may raise an error without preload (no shared memory to
+	 * be had): the server then runs this function again at the next use, and
+	 * a setting cannot be defined twice.
+	 */
+	lakehouse_catalog_epoch_init();
+#endif
 	lakehouse_writer_guc_init();
 	lakehouse_fdw_plan_guc_init();
 	lakehouse_cte_pivot_guc_init();
@@ -996,6 +1006,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 														 opts->s3_secret_key,
 														 opts->predicate_json ? opts->predicate_json : "",
 														 sel_json,
+														 opts->projection_json,
 														 binding,
 														 guard,
 														 read_interrupt,

@@ -1302,6 +1302,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 		}
 		hash_destroy(write_entries);
 		write_entries = NULL;
+		pg_datalake_core_table_answers_ask(false);
 	}
 }
 
@@ -2128,6 +2129,14 @@ get_write_entry(Relation rel)
 		ctl.entrysize = sizeof(LakehouseWriteEntry);
 		write_entries = hash_create("lakehouse managed write state", 8, &ctl,
 									HASH_ELEM | HASH_BLOBS);
+
+		/*
+		 * The tombstones name rows by their place in the files this write
+		 * reads. An answer kept under another token may name files rewritten
+		 * since, whose rows no tombstone hides: until the transaction ends,
+		 * every read asks the catalog (spec 23 section 4).
+		 */
+		pg_datalake_core_table_answers_ask(true);
 	}
 	check_capture_fence(relid, bound, &binding_id, true);
 	entry = (LakehouseWriteEntry *) hash_search(write_entries, &relid,
@@ -2730,6 +2739,7 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 	scan->projection_csv = proj.data;
 	scan->source.projection = proj.data;
+	scan->opts.projection_json = proj.data;
 }
 
 static void
@@ -7291,6 +7301,14 @@ static const struct config_enum_entry lakehouse_write_mode_options[] = {
 void
 _PG_init(void)
 {
+	/*
+	 * Every process that may commit moves the instance's catalog epoch.
+	 * First, for it may raise an error without preload (no shared memory to
+	 * be had): the server then runs this function again at the next use, and
+	 * a setting cannot be defined twice.
+	 */
+	lakehouse_catalog_epoch_init();
+
 	DefineCustomEnumVariable("lakehouse.write_mode",
 							 "Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15).",
 							 NULL,

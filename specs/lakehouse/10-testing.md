@@ -128,7 +128,7 @@ an unaffected PR may skip integration. On a selected run, the required
 `build-and-test` checks the AWS storage contract and both integration results
 (2026-12-24: and the stock lanes for the older majors, `stock-pg18-tests`
 and `stock-pg17-tests`, [module 06n](modules/06n-pg-compat.md); each builds
-that major at a release tag and the package, and runs 19 stock fixtures
+that major at a release tag and the package, and runs 22 stock fixtures
 with the same setup and registry access as the stock job)
 even after a dependency fails. A skipped, cancelled or failed lane cannot pass. Rust remains separately
 required. Keep stock artifact names stable for downstream consumers.
