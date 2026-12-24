@@ -319,33 +319,47 @@ fn write_snapshot_impl(
                 mle.existing_rows_count,
                 mle.deleted_rows_count,
             ];
-            // Three file counts of zero are what this writer stored for
-            // unknown counts before 2026-12-24; a manifest that holds
-            // entries cannot have them, so such an entry is recounted too.
+            // Until 2026-12-24 this writer stored zero for a count it
+            // did not know. A manifest that holds entries cannot have
+            // three file counts of zero, and files without rows are
+            // more likely that zero than the truth, so both are
+            // recounted as well.
             let files = [
                 mle.added_files_count,
                 mle.existing_files_count,
                 mle.deleted_files_count,
             ];
-            if known.iter().all(Option::is_some) && files != [Some(0); 3] {
+            let rows = [
+                mle.added_rows_count,
+                mle.existing_rows_count,
+                mle.deleted_rows_count,
+            ];
+            let rows_missing = files
+                .iter()
+                .zip(rows)
+                .any(|(f, r)| f.is_some_and(|f| f > 0) && r == Some(0));
+            if known.iter().all(Option::is_some) && files != [Some(0); 3] && !rows_missing {
                 continue;
             }
             let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
                 StorageError::Config(format!(
-                    "append commit: carried manifest {} lacks its counts and is outside the table location",
+                    "append commit: carried manifest {} needs a recount and is outside the table location",
                     mle.manifest_path
                 ))
             })?;
             let bytes = io.get_bytes(&keyed(rel.to_string()))?;
-            let (entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
-                &bytes,
-                mle,
-                &PartitionSpec {
-                    spec_id: mle.partition_spec_id,
-                    fields: Vec::new(),
-                },
-            )?;
-            let [existing, added, deleted] = manifest_counts(&entries)?;
+            // The counts need each entry's status and record count only,
+            // so the plain reader does: it binds no partition tuple and
+            // reads a manifest of any earlier spec or format.
+            let counted = crate::manifest::parse_manifest(&bytes)
+                .and_then(|entries| manifest_counts(&entries))
+                .map_err(|e| {
+                    StorageError::Config(format!(
+                        "append commit: cannot count carried manifest {}: {e}",
+                        mle.manifest_path
+                    ))
+                })?;
+            let [existing, added, deleted] = counted;
             mle.existing_files_count = Some(existing.0);
             mle.existing_rows_count = Some(existing.1);
             mle.added_files_count = Some(added.0);
@@ -1288,5 +1302,262 @@ mod carry_tests {
         assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(2));
         assert!(!rows.next().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod carried_count_tests {
+    use super::*;
+    use crate::manifest::ManifestListEntry;
+    use apache_avro::types::Value as V;
+
+    const PARTITIONED: &str = r#"{"type":"record","name":"manifest_entry","fields":[
+        {"name":"status","type":"int","field-id":0},
+        {"name":"snapshot_id","type":"long","field-id":1},
+        {"name":"sequence_number","type":["null","long"],"field-id":3},
+        {"name":"data_file","field-id":2,"type":{"type":"record","name":"r2","fields":[
+            {"name":"content","type":"int","field-id":134},
+            {"name":"file_path","type":"string","field-id":100},
+            {"name":"file_format","type":"string","field-id":101},
+            {"name":"partition","field-id":102,"type":{"type":"record","name":"r102","fields":[
+                {"name":"d","type":"int","field-id":1000}]}},
+            {"name":"record_count","type":"long","field-id":103},
+            {"name":"file_size_in_bytes","type":"long","field-id":104}]}}]}"#;
+
+    fn store() -> (tempfile::TempDir, String, StorageIo) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let io =
+            StorageIo::open(&crate::storage::parse_location(&location).unwrap(), None).unwrap();
+        (dir, location, io)
+    }
+    fn file(location: &str, name: &str, rows: i64) -> NewDataFile {
+        NewDataFile {
+            file_path: format!("{location}/data/{name}.parquet"),
+            record_count: rows,
+            file_size_in_bytes: 100,
+            ..Default::default()
+        }
+    }
+    fn params(id: i64, carried: Vec<ManifestListEntry>) -> SnapshotParams {
+        SnapshotParams {
+            snapshot_id: id,
+            timestamp_ms: id,
+            parent_snapshot_id: (id > 100).then_some(id - 1),
+            last_sequence_number: Some(id - 100),
+            schema_id: Some(0),
+            partition_spec_id: 0,
+            carried_manifests: carried,
+            deleted_files: Vec::new(),
+        }
+    }
+
+    /// The table's default spec is unpartitioned (id 0); one carried manifest
+    /// was written under an earlier spec (id 1) with one identity field.
+    #[test]
+    fn an_append_counts_a_carried_manifest_of_an_earlier_partitioned_spec() {
+        let (_dir, location, io) = store();
+        let schema = apache_avro::Schema::parse_str(PARTITIONED).unwrap();
+        let mut w = apache_avro::Writer::new(&schema, Vec::new());
+        for (key, value) in [
+            ("format-version", "2"),
+            ("content", "data"),
+            ("partition-spec-id", "1"),
+            (
+                "partition-spec",
+                r#"[{"name":"d","transform":"identity","source-id":1,"field-id":1000}]"#,
+            ),
+        ] {
+            w.add_user_metadata(key.to_string(), value).unwrap();
+        }
+        w.append(V::Record(vec![
+            ("status".into(), V::Int(1)),
+            ("snapshot_id".into(), V::Long(50)),
+            ("sequence_number".into(), V::Union(1, Box::new(V::Long(1)))),
+            (
+                "data_file".into(),
+                V::Record(vec![
+                    ("content".into(), V::Int(0)),
+                    (
+                        "file_path".into(),
+                        V::String(format!("{location}/data/p.parquet")),
+                    ),
+                    ("file_format".into(), V::String("PARQUET".into())),
+                    ("partition".into(), V::Record(vec![("d".into(), V::Int(7))])),
+                    ("record_count".into(), V::Long(10)),
+                    ("file_size_in_bytes".into(), V::Long(100)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        let bytes = w.into_inner().unwrap();
+        // The bytes are a readable manifest: the plain reader counts its entry.
+        assert_eq!(crate::manifest::parse_manifest(&bytes).unwrap().len(), 1);
+        io.put_bytes_new("metadata/earlier-spec.avro", bytes.clone())
+            .unwrap();
+        let entry = |count: Option<i64>, rows: Option<i64>| ManifestListEntry {
+            manifest_path: format!("{location}/metadata/earlier-spec.avro"),
+            manifest_length: bytes.len() as i64,
+            partition_spec_id: 1,
+            content: Some(0),
+            added_snapshot_id: 50,
+            added_files_count: count,
+            existing_files_count: count.map(|_| 0),
+            deleted_files_count: count.map(|_| 0),
+            added_rows_count: rows,
+            existing_rows_count: rows.map(|_| 0),
+            deleted_rows_count: rows.map(|_| 0),
+            sequence_number: Some(1),
+            min_sequence_number: Some(1),
+        };
+        // Counts known: carried as it is.
+        let known = entry(Some(1), Some(10));
+        write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "a", 3)],
+            params(101, vec![known.clone()]),
+        )
+        .unwrap();
+        // Counts unknown, or the zeros the earlier writer left: counted
+        // from the manifest, whatever its partition spec.
+        for carried in [entry(None, None), entry(Some(0), Some(0))] {
+            let b = write_snapshot(
+                &io,
+                &location,
+                &[file(&location, "b", 3)],
+                params(102, vec![carried]),
+            )
+            .unwrap();
+            let key = b
+                .snapshot
+                .manifest_list
+                .trim_start_matches(&format!("{location}/"))
+                .to_string();
+            let list = crate::manifest::parse_manifest_list(&io.get_bytes(&key).unwrap()).unwrap();
+            assert!(list.contains(&known), "{list:?}");
+            assert_eq!(b.snapshot.summary["total-data-files"], "2");
+            assert_eq!(b.snapshot.summary["total-records"], "13");
+        }
+        // One that cannot be read names itself.
+        let mut gone = entry(None, None);
+        gone.manifest_path = format!("{location}/metadata/absent.avro");
+        assert!(write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "c", 3)],
+            params(103, vec![gone])
+        )
+        .is_err());
+        let mut outside = entry(None, None);
+        outside.manifest_path = "file:///elsewhere/m.avro".into();
+        let error = write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "c", 3)],
+            params(103, vec![outside]),
+        )
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(
+            error.contains("file:///elsewhere/m.avro")
+                && error.contains("outside the table location"),
+            "{error}"
+        );
+    }
+
+    /// A list with file counts and no row counts: the earlier writer stored
+    /// the rows as zero beside the true file counts.
+    #[test]
+    fn zero_rows_beside_known_file_counts_are_recounted() {
+        let (_dir, location, io) = store();
+        let list = |written: &WrittenSnapshot| {
+            let key = written
+                .snapshot
+                .manifest_list
+                .trim_start_matches(&format!("{location}/"))
+                .to_string();
+            crate::manifest::parse_manifest_list(&io.get_bytes(&key).unwrap()).unwrap()
+        };
+        let a = write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "a1", 7), file(&location, "a2", 5)],
+            params(100, Vec::new()),
+        )
+        .unwrap();
+        let mut carried = list(&a);
+        carried[0].added_rows_count = Some(0);
+        // A list of format v1 has no content field: a data manifest.
+        carried[0].content = None;
+        let b = write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "b1", 3)],
+            params(101, carried),
+        )
+        .unwrap();
+        assert_eq!(list(&b)[0].added_rows_count, Some(12));
+        assert_eq!(b.snapshot.summary["total-data-files"], "3");
+        assert_eq!(b.snapshot.summary["total-records"], "15");
+    }
+
+    /// The totals count live entries of data manifests only: not the
+    /// tombstones an overwrite leaves, and not delete manifests.
+    #[test]
+    fn totals_leave_out_tombstones_and_delete_manifests() {
+        let (_dir, location, io) = store();
+        let list = |written: &WrittenSnapshot| {
+            let key = written
+                .snapshot
+                .manifest_list
+                .trim_start_matches(&format!("{location}/"))
+                .to_string();
+            crate::manifest::parse_manifest_list(&io.get_bytes(&key).unwrap()).unwrap()
+        };
+        let a = write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "a1", 7), file(&location, "a2", 5)],
+            params(100, Vec::new()),
+        )
+        .unwrap();
+        let mut overwrite = params(101, list(&a));
+        overwrite.deleted_files = vec![DeletedDataFile {
+            file_path: format!("{location}/data/a1.parquet"),
+            record_count: 7,
+            file_size_in_bytes: 100,
+        }];
+        let b = write_snapshot(&io, &location, &[file(&location, "b1", 3)], overwrite).unwrap();
+        assert_eq!(b.snapshot.summary["total-data-files"], "2");
+        assert_eq!(b.snapshot.summary["total-records"], "8");
+        // A delete manifest in the carried list adds nothing to them,
+        // and an unknown deleted count is filled like the others.
+        let mut carried = list(&b);
+        let mut deletes = carried[0].clone();
+        deletes.content = Some(1);
+        carried.push(deletes);
+        for e in &mut carried {
+            e.deleted_files_count = None;
+        }
+        let c = write_snapshot(
+            &io,
+            &location,
+            &[file(&location, "c1", 1)],
+            params(102, carried),
+        )
+        .unwrap();
+        assert_eq!(c.snapshot.summary["total-data-files"], "3");
+        assert_eq!(c.snapshot.summary["total-records"], "9");
+        let rewritten = list(&c)
+            .into_iter()
+            .find(|e| e.existing_files_count == Some(1) && e.content == Some(0))
+            .unwrap();
+        assert_eq!(
+            (rewritten.deleted_files_count, rewritten.deleted_rows_count),
+            (Some(1), Some(7))
+        );
     }
 }
