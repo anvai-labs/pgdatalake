@@ -34,7 +34,8 @@ and 18 and the features each omits", decided in
    number: `fdw_stats.c` calls `all_rows_selectable`, which the server
    headers declare from 17.6 on, and `cte_pred_pushdown.c` calls
    `collations_agree_on_equality`, which they declare from 18.4 on (17
-   does not build that file).
+   builds neither of its callers; the other, in `fdw_join_guard.c`, is
+   built on 19 alone).
 
 ## Shims
 
@@ -103,7 +104,7 @@ with the grouping range table entry that PostgreSQL 18 added.
 |---|---|
 | CTE pivot (`lakehouse.cte_pivot`) | Not built. The setting is not defined. |
 | CTE predicate pushdown (`lakehouse.cte_predicate_pushdown`) | Not built. The setting is not defined. |
-| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | `grouped_membership.c` is not built and the settings are not defined. The group estimate function in `fdw_distinct.c` and the pair statistics functions in `fdw_pair_stats.c` are compiled and have no caller. |
+| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | `grouped_membership.c` is not built and the settings are not defined. The group estimate function in `fdw_distinct.c` and the pair statistics functions in `fdw_pair_stats.c` are compiled and can never run: the first is called only from `grouped_membership.c`, the others only from code behind the `ereport` of the distinct refresh. |
 | Distinct refresh (`lakehouse.refresh_distinct`) | The function exists and raises `0A000`: it stores its result with `pg_restore_attribute_stats`, which PostgreSQL 18 added. |
 
 The aggregate pull-up stays on.
@@ -126,6 +127,12 @@ for a malformed count. The nested-loop guard fixture is as
 on 18. The same run built the package on PostgreSQL 18.7 and 19.0,
 installed it into private copies of those installs and passed the same
 19 fixtures on each.
+
+The lowest minors, 17.6 and 18.4, rest on compiles of the 31 shared
+sources against the server headers of the neighbouring minors, done in
+the review of the change that added the gate. The package was not
+built, loaded or run on an install of 17.6 or 18.4, and no CI step checks
+that the gate refuses an older minor.
 
 The 17 and 18 builds of that run have no ICU, and CI's lanes for 17 and
 18 are built without ICU and without assertions. The second review of
