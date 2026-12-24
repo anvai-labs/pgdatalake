@@ -68,9 +68,12 @@ fn manifest_counts(
 }
 
 /// The six list counts of a manifest, from its bytes alone: files and rows
-/// by entry status (existing, added, deleted). It reads each entry's
-/// `status` and `data_file.record_count` and nothing else, so no partition
-/// spec, format version or inherited field can refuse a manifest here.
+/// by entry status (existing, added, deleted). It uses each entry's
+/// `status` and `data_file.record_count` only, and applies none of the scan
+/// readers' rules about partition specs, format versions or inherited
+/// fields. The Avro library still decodes every field of an entry, so a
+/// manifest it cannot decode is refused: one with a `uuid` logical type on
+/// a fixed partition field, or a block codec this build lacks.
 fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     use apache_avro::types::Value as V;
     fn plain(v: &V) -> &V {
@@ -1466,7 +1469,7 @@ mod carried_count_tests {
         )
         .unwrap();
         // Counts unknown, or the zeros the earlier writer left: counted
-        // from the manifest, whatever its partition spec.
+        // from the manifest; the partition header is not compared.
         for carried in [entry(None, None), entry(Some(0), Some(0))] {
             let b = write_snapshot(
                 &io,
@@ -1753,6 +1756,158 @@ mod carried_count_tests {
         assert_eq!(
             (rewritten.deleted_files_count, rewritten.deleted_rows_count),
             (Some(1), Some(7))
+        );
+    }
+}
+
+#[cfg(test)]
+mod uncountable_manifest_tests {
+    use super::*;
+    use crate::manifest::ManifestListEntry;
+    use apache_avro::types::Value as V;
+
+    /// The entry schema Iceberg Java writes for a spec with one identity
+    /// field on a UUID column: `fixed[16]` with the `uuid` logical type
+    /// (`TypeToSchema.UUID_SCHEMA`). FIELD stands for the partition field.
+    const ENTRY: &str = r#"{"type":"record","name":"manifest_entry","fields":[
+        {"name":"status","type":"int","field-id":0},
+        {"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},
+        {"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},
+        {"name":"data_file","field-id":2,"type":{"type":"record","name":"r2","fields":[
+            {"name":"content","type":"int","field-id":134},
+            {"name":"file_path","type":"string","field-id":100},
+            {"name":"file_format","type":"string","field-id":101},
+            {"name":"partition","field-id":102,"type":{"type":"record","name":"r102","fields":[
+                {"name":"u","type":FIELD,"field-id":1000}]}},
+            {"name":"record_count","type":"long","field-id":103},
+            {"name":"file_size_in_bytes","type":"long","field-id":104}]}}]}"#;
+    const PLAIN: &str = r#"{"type":"fixed","name":"uuid_fixed","size":16}"#;
+    const UUID: &str = r#"{"type":"fixed","name":"uuid_fixed","size":16,"logicalType":"uuid"}"#;
+
+    /// Avro's long encoding, for the length prefix of the header's schema.
+    fn long(n: usize) -> Vec<u8> {
+        let mut z = (n as u64) << 1;
+        let mut out = Vec::new();
+        while z >= 0x80 {
+            out.push((z & 0x7f) as u8 | 0x80);
+            z >>= 7;
+        }
+        out.push(z as u8);
+        out
+    }
+
+    #[test]
+    fn a_carried_manifest_with_a_uuid_partition_field_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let io =
+            StorageIo::open(&crate::storage::parse_location(&location).unwrap(), None).unwrap();
+
+        // Encode the entry with the fixed field undecorated, then put the
+        // schema text another engine writes into the header: the entry
+        // bytes are the same for both.
+        let plain = apache_avro::Schema::parse_str(&ENTRY.replace("FIELD", PLAIN)).unwrap();
+        let mut w = apache_avro::Writer::new(&plain, Vec::new());
+        for (key, value) in [
+            ("format-version", "2"),
+            ("content", "data"),
+            ("partition-spec-id", "1"),
+            (
+                "partition-spec",
+                r#"[{"name":"u","transform":"identity","source-id":1,"field-id":1000}]"#,
+            ),
+        ] {
+            w.add_user_metadata(key.to_string(), value).unwrap();
+        }
+        w.append(V::Record(vec![
+            ("status".into(), V::Int(1)),
+            ("snapshot_id".into(), V::Union(1, Box::new(V::Long(50)))),
+            ("sequence_number".into(), V::Union(1, Box::new(V::Long(1)))),
+            (
+                "data_file".into(),
+                V::Record(vec![
+                    ("content".into(), V::Int(0)),
+                    (
+                        "file_path".into(),
+                        V::String(format!("{location}/data/p.parquet")),
+                    ),
+                    ("file_format".into(), V::String("PARQUET".into())),
+                    (
+                        "partition".into(),
+                        V::Record(vec![("u".into(), V::Fixed(16, vec![7; 16]))]),
+                    ),
+                    ("record_count".into(), V::Long(10)),
+                    ("file_size_in_bytes".into(), V::Long(100)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        let bytes = w.into_inner().unwrap();
+        let old = serde_json::to_string(&plain).unwrap();
+        let new = ENTRY.replace("FIELD", UUID);
+        let mut needle = long(old.len());
+        needle.extend_from_slice(old.as_bytes());
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .expect("the schema in the header");
+        let mut manifest = bytes[..at].to_vec();
+        manifest.extend(long(new.len()));
+        manifest.extend_from_slice(new.as_bytes());
+        manifest.extend_from_slice(&bytes[at + needle.len()..]);
+
+        io.put_bytes_new("metadata/uuid-spec.avro", manifest.clone())
+            .unwrap();
+        let entry = |count: Option<i64>| ManifestListEntry {
+            manifest_path: format!("{location}/metadata/uuid-spec.avro"),
+            manifest_length: manifest.len() as i64,
+            partition_spec_id: 1,
+            content: Some(0),
+            added_snapshot_id: 50,
+            added_files_count: count,
+            existing_files_count: count.map(|_| 0),
+            deleted_files_count: count.map(|_| 0),
+            added_rows_count: Some(10),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(1),
+            min_sequence_number: Some(1),
+        };
+        let append = |carried: Vec<ManifestListEntry>| {
+            write_snapshot(
+                &io,
+                &location,
+                &[NewDataFile {
+                    file_path: format!("{location}/data/b.parquet"),
+                    record_count: 3,
+                    file_size_in_bytes: 100,
+                    ..Default::default()
+                }],
+                SnapshotParams {
+                    snapshot_id: 102,
+                    timestamp_ms: 102,
+                    parent_snapshot_id: Some(101),
+                    last_sequence_number: Some(2),
+                    schema_id: Some(0),
+                    partition_spec_id: 0,
+                    carried_manifests: carried,
+                    deleted_files: Vec::new(),
+                },
+            )
+        };
+        // Counts known: carried unread.
+        append(vec![entry(Some(1))]).unwrap();
+        // File counts unknown (a list in the naming of Iceberg Java before
+        // 1.5.0): refused, where the writer before this count carried it.
+        let error = append(vec![entry(None)])
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            error.contains("cannot count carried manifest")
+                && error.contains("metadata/uuid-spec.avro: storage decode error: manifest avro:"),
+            "{error}"
         );
     }
 }
