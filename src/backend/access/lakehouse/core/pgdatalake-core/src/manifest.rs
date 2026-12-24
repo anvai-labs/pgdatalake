@@ -439,6 +439,7 @@ fn parse_manifest_impl(
         metadata.get("format-version").map(Vec::as_slice),
         table_version,
     )?;
+    let marker = misread_marker(reader.writer_schema())?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
     // A zero manifest sequence is not evidence of a v1 writer. Check the
     // header and writer schema before decoding erases absent vs null.
@@ -516,7 +517,7 @@ fn parse_manifest_impl(
         .map(|fields| (fields, allow_opaque));
     let mut out = Vec::new();
     for value in reader {
-        let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
+        let v = checked_entry(marker.as_deref(), value)?;
         let entry = manifest_entry_from_value(&v, added_snapshot, partition_mapping)?;
         // A redundant zero is harmless. A contradictory explicit sequence
         // would make a v1 target appear newer than a live delete.
@@ -543,6 +544,62 @@ fn parse_manifest_impl(
         out.push(entry);
     }
     Ok((out, partition_fields.is_some()))
+}
+
+/// The name of a logical type in `schema` that the Avro library decodes
+/// with a layout Iceberg does not write, if it has one. The library reads
+/// a length before a `uuid` value, which the fixed[16] of an Iceberg UUID
+/// does not have, and twelve bytes for a `duration` whatever the fixed's
+/// size. An entry that holds such a value then fails to decode or, for
+/// some values, decodes without an error and with wrong values in the
+/// fields that follow, the record count among them. An entry in which the
+/// field is null is read correctly. `checked_entry` applies the answer.
+pub(crate) fn misread_marker(schema: &AvroSchema) -> Result<Option<String>, StorageError> {
+    fn misread(v: &serde_json::Value) -> Option<&str> {
+        match v {
+            serde_json::Value::Object(map) => map
+                .get("logicalType")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| matches!(*name, "uuid" | "duration"))
+                .or_else(|| map.values().find_map(misread)),
+            serde_json::Value::Array(items) => items.iter().find_map(misread),
+            _ => None,
+        }
+    }
+    let json = serde_json::to_value(schema)
+        .map_err(|e| StorageError::Decode(format!("manifest schema: {e}")))?;
+    Ok(misread(&json).map(str::to_string))
+}
+
+/// One decoded manifest entry, or the refusal of it. Under a schema that
+/// `misread_marker` names, an entry that holds a value of that type is
+/// refused, because the bytes after it may have been read out of step,
+/// and so is one that fails to decode. Without a marker nothing is walked.
+pub(crate) fn checked_entry(
+    marker: Option<&str>,
+    value: Result<apache_avro::types::Value, apache_avro::Error>,
+) -> Result<apache_avro::types::Value, StorageError> {
+    use apache_avro::types::Value as V;
+    fn holds(v: &V) -> bool {
+        match v {
+            V::Uuid(_) | V::Duration(_) => true,
+            V::Union(_, inner) => holds(inner),
+            V::Record(fields) => fields.iter().any(|(_, v)| holds(v)),
+            V::Array(items) => items.iter().any(holds),
+            V::Map(map) => map.values().any(holds),
+            _ => false,
+        }
+    }
+    match (value, marker) {
+        (Ok(v), Some(name)) if holds(&v) => Err(StorageError::Decode(format!(
+            "manifest entry has a {name} value, which this build cannot decode"
+        ))),
+        (Ok(v), _) => Ok(v),
+        (Err(e), Some(name)) => Err(StorageError::Decode(format!(
+            "manifest entry under a {name} logical type, which this build cannot decode: {e}"
+        ))),
+        (Err(e), None) => Err(StorageError::Decode(format!("manifest entry: {e}"))),
+    }
 }
 
 fn validate_manifest_schema(
@@ -1016,6 +1073,173 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two logical types the library misreads are named wherever the
+    /// parsed schema keeps them; the ones Iceberg writes for other
+    /// partition values are not.
+    #[test]
+    fn a_schema_with_a_misread_logical_type_is_named() {
+        use apache_avro::types::Value as V;
+        let wrap = |field: &str| {
+            AvroSchema::parse_str(&format!(
+                r#"{{"type":"record","name":"e","fields":[{{"name":"p","type":{field}}}]}}"#
+            ))
+            .unwrap()
+        };
+        for (field, name) in [
+            (
+                r#"{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}"#,
+                "uuid",
+            ),
+            (
+                r#"["null",{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}]"#,
+                "uuid",
+            ),
+            (
+                r#"{"type":"array","items":{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}}"#,
+                "uuid",
+            ),
+            (r#"{"type":"string","logicalType":"uuid"}"#, "uuid"),
+            (
+                r#"{"type":"fixed","name":"d","size":12,"logicalType":"duration"}"#,
+                "duration",
+            ),
+        ] {
+            assert_eq!(
+                misread_marker(&wrap(field)).unwrap().as_deref(),
+                Some(name),
+                "{field}"
+            );
+        }
+        for field in [
+            r#"{"type":"int","logicalType":"date"}"#,
+            r#"{"type":"long","logicalType":"timestamp-micros","adjust-to-utc":true}"#,
+            r#"{"type":"fixed","name":"decimal_9_2","size":4,"logicalType":"decimal","precision":9,"scale":2}"#,
+            r#"{"type":"fixed","name":"f","size":16}"#,
+            r#""string""#,
+        ] {
+            assert_eq!(misread_marker(&wrap(field)).unwrap(), None, "{field}");
+        }
+        // A value of either type is refused under a marker, at any depth;
+        // without a marker nothing is looked at.
+        let uuid = V::Record(vec![(
+            "p".into(),
+            V::Union(1, Box::new(V::Array(vec![V::Uuid(uuid::Uuid::nil())]))),
+        )]);
+        let duration = V::Map(
+            [(
+                "d".to_string(),
+                V::Duration(apache_avro::Duration::new(
+                    apache_avro::Months::new(1),
+                    apache_avro::Days::new(1),
+                    apache_avro::Millis::new(1),
+                )),
+            )]
+            .into(),
+        );
+        for value in [uuid, duration] {
+            let error = checked_entry(Some("uuid"), Ok(value.clone()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("has a uuid value, which this build cannot decode"),
+                "{error}"
+            );
+            assert_eq!(checked_entry(None, Ok(value.clone())).unwrap(), value);
+        }
+        let plain = V::Record(vec![("p".into(), V::Union(0, Box::new(V::Null)))]);
+        assert_eq!(
+            checked_entry(Some("uuid"), Ok(plain.clone())).unwrap(),
+            plain
+        );
+    }
+
+    /// A partition field of type uuid whose value is null: what a void
+    /// transform on a uuid column leaves in every entry. The library reads
+    /// the null branch of the union correctly, so the entry is read.
+    #[test]
+    fn a_null_uuid_partition_field_is_read() {
+        use apache_avro::types::Value as V;
+        const ENTRY: &str = r#"{"type":"record","name":"manifest_entry","fields":[
+            {"name":"status","type":"int","field-id":0},
+            {"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},
+            {"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},
+            {"name":"data_file","field-id":2,"type":{"type":"record","name":"r2","fields":[
+                {"name":"content","type":"int","field-id":134},
+                {"name":"file_path","type":"string","field-id":100},
+                {"name":"file_format","type":"string","field-id":101},
+                {"name":"partition","field-id":102,"type":{"type":"record","name":"r102","fields":[
+                    {"name":"id_bucket","type":["null",FIXED],"default":null,"field-id":1000}]}},
+                {"name":"record_count","type":"long","field-id":103},
+                {"name":"file_size_in_bytes","type":"long","field-id":104}]}}]}"#;
+        const PLAIN: &str = r#"{"type":"fixed","name":"uuid_fixed","size":16}"#;
+        const UUID: &str = r#"{"type":"fixed","name":"uuid_fixed","size":16,"logicalType":"uuid"}"#;
+        fn long(n: usize) -> Vec<u8> {
+            let mut z = (n as u64) << 1;
+            let mut out = Vec::new();
+            while z >= 0x80 {
+                out.push((z & 0x7f) as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+            out
+        }
+        // Encode with the fixed undecorated, then put Iceberg's schema text in
+        // the header: a null value has the same bytes under both.
+        let plain = AvroSchema::parse_str(&ENTRY.replace("FIXED", PLAIN)).unwrap();
+        let mut w = apache_avro::Writer::new(&plain, Vec::new());
+        for (key, value) in [
+            ("format-version", "2"),
+            ("content", "data"),
+            ("partition-spec-id", "1"),
+            (
+                "partition-spec",
+                r#"[{"name":"id_bucket","transform":"void","source-id":1,"field-id":1000}]"#,
+            ),
+        ] {
+            w.add_user_metadata(key.to_string(), value).unwrap();
+        }
+        w.append(V::Record(vec![
+            ("status".into(), V::Int(1)),
+            ("snapshot_id".into(), V::Union(1, Box::new(V::Long(50)))),
+            ("sequence_number".into(), V::Union(1, Box::new(V::Long(1)))),
+            (
+                "data_file".into(),
+                V::Record(vec![
+                    ("content".into(), V::Int(0)),
+                    (
+                        "file_path".into(),
+                        V::String("file:///t/data/p.parquet".into()),
+                    ),
+                    ("file_format".into(), V::String("PARQUET".into())),
+                    (
+                        "partition".into(),
+                        V::Record(vec![("id_bucket".into(), V::Union(0, Box::new(V::Null)))]),
+                    ),
+                    ("record_count".into(), V::Long(1935)),
+                    ("file_size_in_bytes".into(), V::Long(48_211)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        let bytes = w.into_inner().unwrap();
+        let old = serde_json::to_string(&plain).unwrap();
+        let new = ENTRY.replace("FIXED", UUID);
+        let mut needle = long(old.len());
+        needle.extend_from_slice(old.as_bytes());
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .expect("the schema in the header");
+        let mut manifest = bytes[..at].to_vec();
+        manifest.extend(long(new.len()));
+        manifest.extend_from_slice(new.as_bytes());
+        manifest.extend_from_slice(&bytes[at + needle.len()..]);
+
+        let entries = parse_manifest(&manifest).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data_file.record_count, 1935);
+    }
 
     /// What a comparison can use of a partition tuple. The rest is left out,
     /// so it never decides.
