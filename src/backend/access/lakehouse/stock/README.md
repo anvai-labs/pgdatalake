@@ -1,6 +1,6 @@
 # Stock PostgreSQL FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19 or 18 installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard and the join-count estimates; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The release artifacts and the container quickstart below are PostgreSQL 19 only. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19 or 18 installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard, the join-count estimates and the table answers kept across statements; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The release artifacts and the container quickstart below are PostgreSQL 19 only. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
 ## Quickstart with containers
 

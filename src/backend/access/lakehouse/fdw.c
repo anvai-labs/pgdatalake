@@ -28,6 +28,7 @@
 #include "foreign/foreign.h"
 #include "optimizer/planmain.h"
 #include "lakehouse_fdw.h"
+#include "pg_compat.h"
 #include "optimizer/tlist.h"
 #include "nodes/makefuncs.h"
 #include "utils/fmgroids.h"
@@ -353,6 +354,9 @@ _PG_init(void)
 	lakehouse_analyze_guc_init();
 	lakehouse_fdw_install_planner_hook();
 	lakehouse_stats_provider_init();
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+	lakehouse_catalog_epoch_init();
+#endif
 	lakehouse_join_guard_init();
 }
 #endif
@@ -966,6 +970,7 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 														 opts->s3_secret_key,
 														 opts->predicate_json ? opts->predicate_json : "",
 														 sel_json,
+														 opts->projection_json,
 														 binding,
 														 guard,
 														 read_interrupt,

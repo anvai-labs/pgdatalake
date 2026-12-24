@@ -250,6 +250,8 @@ timeline
 - **I2 (planner neutrality)**: cache/reuse changes are execution-level
   only — they never alter plans, rows, or results. Exact result digests
   must be identical across configs.
+  *(2026-12-22)* One setting alters rows, by the owner's decision on that
+  date: `lakehouse.table_max_age` (I4 below, and the Superseded section).
 - **I3 (measurement honesty)**: every performance claim carries origin
   counters (slice A) and the rebaseline protocol (slice B). No claim
   from overlapping per-scan EXPLAIN deltas.
@@ -262,6 +264,12 @@ timeline
   *(2026-12-17)* A third, by the owner's decision on this date:
   `lakehouse.cache_catalog_config` is on by default ([spec 23](23-reader-reuse.md)
   §4 and §9). The invariant binds every later setting.
+  *(2026-12-22)* A fourth, by the owner's decision on this date:
+  `lakehouse.table_max_age` is 300 s by default ([spec 23](23-reader-reuse.md)
+  §4, "Table answers across statements"). This one alters rows, so it
+  departs from I2 as well, for that one setting and by the same decision: a
+  plain `SELECT` within the age does not see another engine's commit, and
+  nothing else is altered. The invariant binds every later setting.
 
 ## 3. Slice A (LANDED): provider-origin attribution
 
@@ -1732,6 +1740,25 @@ evidence ([spec 23](23-reader-reuse.md) §9): a statement under the default
 statistics source asked the catalog for its configuration T + 1 times over
 T tables, and asks none once its backend keeps it; it adds no request while a table's route is unchanged; a 404 under a kept configuration costs one more load-table request ([spec 23](23-reader-reuse.md) §4). A
 session sets it off. I4 binds every setting after it.
+
+**I4's default, for a fourth gate, and I2 for it (2026-12-22).** “I4 binds
+every setting after it”, and I2's “they never alter plans, rows, or
+results”, are superseded for one setting. `lakehouse.table_max_age`
+([spec 23](23-reader-reuse.md) §4, "Table answers across statements") is
+300 s by default since 2026-12-22, by the owner's decision: with the
+configuration kept and a level's lookups sent together, every statement
+still paid one load-table request per table, about 28 ms a table at the
+catalog on the qualification rig ([spec 23](23-reader-reuse.md) §4,
+"Concurrent table lookups"), for an answer that changes only when someone
+commits. The setting is a freshness policy and not a cache of a request's
+result: a plain `SELECT` within the age reads the table at the pointer kept
+before, plans from that snapshot and does not see another engine's commit,
+so its rows can differ from those of a statement at an age of zero. Nothing
+else is altered. Any commit of this instance ends every kept answer at
+once, a statement that is not a plain `SELECT` asks as before
+([spec 23](23-reader-reuse.md) §4, "A kept answer serves a plain `SELECT`
+only"), and a statement a kept answer cannot serve asks again within
+itself. A session sets it to zero. I2 and I4 bind every setting after it.
 
 
 ## 16. Growth-mode paired suite receipts (read_window_growth=auto vs off, 2026-12-03)

@@ -69,6 +69,9 @@ struct Ready {
     config: crate::catalog::types::CatalogConfig,
     s3: crate::storage::S3Options,
     fresh_config: bool,
+    /// Noted before the wave is sent (spec 23 §4, "Table answers across
+    /// statements").
+    asked: crate::reuse::table_answers::Asked,
     namespace: Vec<String>,
     table: String,
 }
@@ -141,6 +144,7 @@ pub(crate) fn load_all(
                 config: item.config.clone(),
                 s3: item.s3.clone(),
                 fresh_config: item.fresh_config,
+                asked: item.asked,
             },
         );
     }
@@ -172,7 +176,11 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         let Some(key) = client.observation_key(&namespace, &lookup.table) else {
             continue;
         };
-        if client.catalog().is_scoped() || !seen.insert(key) || scope::planned_or_batched(&key) {
+        if client.catalog().is_scoped()
+            || !seen.insert(key)
+            || scope::planned_or_batched(&key)
+            || crate::reuse::table_answers::holds(&key)
+        {
             continue;
         }
         chosen.push((lookup, key));
@@ -196,12 +204,14 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
             return Vec::new();
         };
         let s3 = client.merged_storage(&config);
+        let noted = client.asking();
         ready.push(Ready {
             client,
             key,
             config,
             s3,
             fresh_config: asked,
+            asked: noted,
             namespace: lookup.namespace.clone(),
             table: lookup.table.clone(),
         });
@@ -302,6 +312,59 @@ mod tests {
         assert_eq!((report.asked, report.answered), (3, 3));
         assert_eq!(batch, catalog(1, 3));
         assert_eq!(walks, [catalog(0, 0); 3]);
+    }
+
+    /// A commit sent while a batch is out ends its answers: they are kept
+    /// under the count read before the batch was sent.
+    #[test]
+    fn a_commit_during_the_batch_ends_its_answers() {
+        use crate::reuse::table_answers;
+        let origin = origin();
+        scope::set_mode(ReuseScope::Statement);
+        crate::reuse::config_cache::set_enabled(true);
+        table_answers::clear();
+        table_answers::set_max_age(table_answers::DEFAULT_AGE);
+        let kept = |held: bool| {
+            let (send, holds) = mpsc::channel();
+            let epoch = table_answers::shared_epoch();
+            let committer = held.then(|| {
+                origin.script(
+                    &route(TABLES[0]),
+                    Answer::HoldFor(Duration::from_secs(10), send),
+                );
+                std::thread::spawn(move || {
+                    let release = holds.recv().unwrap();
+                    epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    release.send(()).unwrap();
+                })
+            });
+            scope::enter_plan();
+            assert_eq!(
+                load_all(&lookups(&origin), 8, None).unwrap().answered,
+                3,
+                "held {held}"
+            );
+            if let Some(committer) = committer {
+                committer.join().unwrap();
+            }
+            for table in TABLES {
+                origin.stats_named("", "secret-a", table).unwrap();
+            }
+            scope::leave_plan();
+            scope::drop_plan_loads();
+            let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+            TABLES.map(|table| {
+                let key = client.observation_key(&["analytics"], table).unwrap();
+                scope::as_statement(9, || table_answers::holds(&key))
+            })
+        };
+        let during = kept(true);
+        let after = kept(false);
+        table_answers::set_max_age(Duration::ZERO);
+        table_answers::clear();
+        crate::reuse::config_cache::set_enabled(false);
+        assert_eq!(during, [false; 3]);
+        assert_eq!(after, [true; 3]);
     }
 
     /// Every lookup is in flight before the first is answered.

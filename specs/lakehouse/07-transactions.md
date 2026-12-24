@@ -14,6 +14,14 @@ capabilities require the tests in doc 18.
 
 ## Superseded
 
+**2026-12-22.** §1's table said that a statement sees the catalog ref
+snapshot pinned at statement start and that a transaction re-pins per
+statement by default. Within `lakehouse.table_max_age` (default 300 s) a
+backend now keeps a table's answer across statements, ended by any commit
+of this instance, so another engine's commit in between is seen at the
+next statement only when no kept answer is used: in any statement but a
+plain `SELECT`, with an age of zero, or once the age has passed (spec 23 §4).
+
 **2026-12-13.** The earlier §2 wording confused the adding snapshot
 with the deleting snapshot and implied mutation of a manifest. The
 replacement must record the new deletion while preserving prior pins.
@@ -41,8 +49,8 @@ replacement must record the new deletion while preserving prior pins.
 
 | Scope | Heap behavior | Iceberg behavior (managed & external) |
 |---|---|---|
-| Statement | sees a snapshot at statement start | sees the **catalog ref snapshot pinned at statement start** (or transaction start with `lakehouse.mvcc = transaction`) |
-| Transaction | consistent across statements | re-pins per statement by default; `SET lakehouse.mvcc = transaction` pins at `BEGIN` (snapshot-honest REPEATABLE READ-like) |
+| Statement | sees a snapshot at statement start | sees the **catalog ref snapshot pinned at statement start** (or transaction start with `lakehouse.mvcc = transaction`); since 2026-12-22, within `lakehouse.table_max_age`, the ref of an answer the backend kept at an earlier statement while no commit of this instance has ended it, for a plain `SELECT` (spec 23 §4) |
+| Transaction | consistent across statements | re-pins per statement by default; `SET lakehouse.mvcc = transaction` pins at `BEGIN` (snapshot-honest REPEATABLE READ-like); since 2026-12-22 a plain `SELECT` within `lakehouse.table_max_age` keeps the ref of an earlier one until a commit of this instance ends it, so another engine's commit in between is seen once the age has passed (spec 23 §4) |
 | Own uncommitted writes | visible via self-MVCC | visible via an **in-transaction overlay**: staged batches + a local delete-set are read back before commit |
 | Other backends' uncommitted writes | invisible | invisible (only committed snapshots are readable — same as heap) |
 | REPEATABLE READ / SERIALIZABLE | full PG semantics | pinned-at-BEGIN snapshot; SERIALIZABLE adds **conflict detection on commit** (§3) |

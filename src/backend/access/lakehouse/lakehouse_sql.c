@@ -310,6 +310,8 @@ pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 					 stats.invalidated_discards);
 	appendStringInfo(&json, ", \"auth_failures\": " UINT64_FORMAT,
 					 stats.auth_failures);
+	appendStringInfo(&json, ", \"table_answers_used\": " UINT64_FORMAT,
+					 stats.table_answers_used);
 	pg_datalake_core_delivery_lifetime(&delivery);
 	appendStringInfoString(&json, ", \"delivery_v1\": ");
 	append_delivery(&json, &delivery, &request_delivery_base);

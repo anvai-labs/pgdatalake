@@ -18,7 +18,7 @@ use crate::catalog::commit::CommitCatalog as _;
 use crate::catalog::publication::{REWRITE_KEY, REWRITE_LIST, REWRITE_OUTPUTS};
 use crate::catalog::types::CatalogConfig;
 use crate::reuse::authority::ReadAuthority;
-use crate::reuse::{config_cache, scope};
+use crate::reuse::{config_cache, scope, table_answers};
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::S3Options;
 
@@ -202,6 +202,13 @@ impl CatalogClient {
             .rest
             .load_table(namespace, table)
             .map_err(|e| crate::storage::StorageError::Config(e.to_string()))?;
+        // A write's fresh answer that moved past a kept one (another engine
+        // committed): no scan of this instance plans from the kept one again,
+        // so a copy-on-write statement retried after its conflict reads the
+        // write's base (spec 23 §4).
+        if let Some(identity) = self.table_identity(namespace, table) {
+            table_answers::seen(&identity, &lt.metadata_location);
+        }
         let s3 = self.s3_client.merged(&cfg);
         let (io, key) = crate::scan::open_for(&lt.metadata_location, Some(&s3))?;
         let md = crate::storage::fetch_metadata(&io, &key)?;
@@ -931,8 +938,13 @@ impl CatalogClient {
     > {
         // Outside the executor this scope ends with the call.
         let _scope = scope::implicit();
-        let observation = self.observe(namespace, table)?;
-        let plan = observation.plan(selector, predicate)?;
+        let (observation, plan) = self.observe_and_plan(
+            namespace,
+            table,
+            names_snapshot(selector),
+            &[],
+            |observation| observation.plan(selector, predicate),
+        )?;
         let schema = observation.schema()?;
         Ok((
             plan,
@@ -940,6 +952,58 @@ impl CatalogClient {
             schema,
             observation.authority().clone(),
         ))
+    }
+
+    /// Observe the table and `plan` a scan of it: where every scan begins.
+    ///
+    /// A plan from an answer the backend had kept can fail where one from
+    /// the catalog's answer would not: another engine has expired the
+    /// manifests it names, or committed the snapshot or the column the scan
+    /// asks for. Then, and when the observed schema has no column of one of
+    /// the names in `columns`, the kept answer is dropped and the table is
+    /// loaded and planned once more. A plan from the catalog's own answer is
+    /// final.
+    ///
+    /// When an earlier scan of the statement already took the observation,
+    /// only a scan of a snapshot named by its id (`pinned`,
+    /// [`names_snapshot`]) is planned again, and the statement's observation
+    /// stays. Any other scan, one of a tag or a time included, would read another snapshot than the earlier one did,
+    /// so its error stands; the answer is dropped all the same, and the
+    /// statement succeeds when it is run again.
+    pub(crate) fn observe_and_plan<P>(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        pinned: bool,
+        columns: &[String],
+        plan: impl Fn(&scope::TableObservation) -> Result<P, crate::storage::StorageError>,
+    ) -> Result<(Arc<scope::TableObservation>, P), crate::storage::StorageError> {
+        let key = self.observation_key(namespace, table);
+        let shared = key.as_ref().and_then(scope::observation).is_some();
+        let observation = self.observe(namespace, table)?;
+        let first = plan(&observation);
+        if !observation.kept() {
+            return first.map(|plan| (observation, plan));
+        }
+        let outdated = match &first {
+            Ok(_) => !observation.has_columns(columns),
+            // the host cancelled the read: nothing about the answer
+            Err(crate::storage::StorageError::ReadInterrupted) => false,
+            Err(_) => true,
+        };
+        if !outdated {
+            return first.map(|plan| (observation, plan));
+        }
+        if let Some(key) = key.as_ref() {
+            table_answers::forget(key);
+        }
+        if shared && !pinned {
+            return first.map(|plan| (observation, plan));
+        }
+        let keep = key.filter(|_| !shared);
+        let (_, _, observation) = self.load_observed(namespace, table, keep)?;
+        let plan = plan(&observation)?;
+        Ok((observation, plan))
     }
 
     /// The table's load-table answer with the storage options its config
@@ -951,10 +1015,69 @@ impl CatalogClient {
         table: &str,
     ) -> Result<(crate::catalog::types::LoadTableResult, S3Options), crate::storage::StorageError>
     {
+        // The backend's answer for this table, while it is young enough and
+        // no write of this instance has moved the epoch since (spec 23 §4,
+        // "Table answers across statements"): no request at all.
+        let observed = self.observation_key(namespace, table);
+        if let Some((pointer, s3)) = observed.as_ref().and_then(table_answers::answer) {
+            return Ok((table_answers::as_load(pointer), s3));
+        }
         let (config, asked) = self.lent_config()?;
+        let noted = self.asking();
         match self.rest.load_table(namespace, table) {
-            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
-            Err(error) => self.after_failed_load(namespace, table, &error, asked),
+            Ok(lt) => {
+                let s3 = self.s3_client.merged(&config);
+                if let Some(observed) = observed {
+                    if let Some(identity) = self.table_identity(namespace, table) {
+                        table_answers::remember(observed, identity, &lt, &config, &s3, noted);
+                    }
+                }
+                Ok((lt, s3))
+            }
+            Err(error) => {
+                if let Some(observed) = observed.as_ref() {
+                    table_answers::forget(observed);
+                }
+                self.after_failed_load(namespace, table, &error, asked)
+            }
+        }
+    }
+
+    /// `load`, and the metadata at its pointer read as `observe_loaded`
+    /// reads it, keeping the observation under `keep`. An answer the backend
+    /// kept whose pointer cannot be read any more (expired metadata, a
+    /// dropped table) is dropped, and the table is loaded again at once.
+    fn load_observed(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        keep: Option<[u8; 32]>,
+    ) -> Result<
+        (
+            crate::catalog::types::LoadTableResult,
+            S3Options,
+            Arc<scope::TableObservation>,
+        ),
+        crate::storage::StorageError,
+    > {
+        let observed = self.observation_key(namespace, table);
+        let kept = observed.as_ref().is_some_and(table_answers::holds);
+        let (lt, s3) = self.load(namespace, table)?;
+        match Self::observe_loaded(&lt.metadata_location, &s3, keep, kept) {
+            Ok(observation) => Ok((lt, s3, observation)),
+            Err(error) => {
+                // a pointer that cannot be read is never kept; one that was
+                // kept is asked for again, one the catalog just gave is not
+                if let Some(observed) = observed.as_ref() {
+                    table_answers::forget(observed);
+                }
+                if !kept {
+                    return Err(error);
+                }
+                let (lt, s3) = self.load(namespace, table)?;
+                let observation = Self::observe_loaded(&lt.metadata_location, &s3, keep, false)?;
+                Ok((lt, s3, observation))
+            }
         }
     }
 
@@ -1065,6 +1188,7 @@ impl CatalogClient {
         metadata_location: &str,
         s3: &S3Options,
         key: Option<[u8; 32]>,
+        kept: bool,
     ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
         let (io, location, authority) = scope::storage_handle(metadata_location, s3)?;
         // metadata.json, the pointer's target (spec 23 §6): with the setting
@@ -1073,7 +1197,8 @@ impl CatalogClient {
         // one byte, before bytes an earlier statement stored are served.
         let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
         let md = crate::storage::parse_metadata(bytes)?;
-        let observation = Arc::new(scope::TableObservation::new(md, s3.clone(), authority));
+        let observation =
+            Arc::new(scope::TableObservation::new(md, s3.clone(), authority).with_kept(kept));
         if let Some(key) = key {
             scope::remember_observation(key, Arc::clone(&observation));
         }
@@ -1096,12 +1221,38 @@ impl CatalogClient {
         // (spec 23 §4); the metadata is read here all the same. A pointer
         // that cannot be read any more is asked for afresh.
         if let Some(planned) = key.as_ref().and_then(scope::take_plan_load) {
-            if let Ok(observation) = Self::observe_loaded(&planned.pointer, &planned.s3, key) {
-                return Ok(observation);
+            match Self::observe_loaded(&planned.pointer, &planned.s3, key, planned.kept) {
+                Ok(observation) => return Ok(observation),
+                // the backend's own copy may still name the same pointer
+                Err(_) if planned.kept => {
+                    if let Some(key) = key.as_ref() {
+                        table_answers::forget(key);
+                    }
+                }
+                Err(_) => {}
             }
         }
-        let (lt, s3) = self.load(namespace, table)?;
-        Self::observe_loaded(&lt.metadata_location, &s3, key)
+        self.load_observed(namespace, table, key)
+            .map(|(_, _, observation)| observation)
+    }
+
+    /// What a lookup notes before its load-table request, for the answer it
+    /// may keep (spec 23 §4).
+    pub(crate) fn asking(&self) -> table_answers::Asked {
+        table_answers::asking(self.statement_key.as_ref())
+    }
+
+    /// The table under its catalog and token, without the storage
+    /// credentials: the same for every set of credentials that reads it.
+    /// None for a client that shares nothing (a token provider).
+    pub(crate) fn table_identity(&self, namespace: &[&str], table: &str) -> Option<[u8; 32]> {
+        self.statement_key.map(|catalog| {
+            let mut hex = String::with_capacity(2 * catalog.len());
+            for byte in catalog {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            scope::fingerprint(&[&hex, &namespace.join("\x1f"), table])
+        })
     }
 
     /// The key an observation of `namespace.table` is kept under: one
@@ -1154,9 +1305,29 @@ impl CatalogClient {
         let batched = self
             .observation_key(namespace, table)
             .and_then(|observed| scope::take_batched_load(&observed));
+        // whether the answer below is one the backend kept, not one the
+        // catalog gives now
+        let was_kept = batched.is_none()
+            && self
+                .observation_key(namespace, table)
+                .is_some_and(|observed| table_answers::holds(&observed));
         let (lt, s3) = match batched {
             Some(batched) => match batched.answer {
-                Ok(lt) => (lt, batched.s3),
+                Ok(lt) => {
+                    if let Some(observed) = self.observation_key(namespace, table) {
+                        if let Some(identity) = self.table_identity(namespace, table) {
+                            table_answers::remember(
+                                observed,
+                                identity,
+                                &lt,
+                                &batched.config,
+                                &batched.s3,
+                                batched.asked,
+                            );
+                        }
+                    }
+                    (lt, batched.s3)
+                }
                 // Another walk of this cycle has renewed the configuration
                 // since the batch asked (it followed a moved route): this
                 // walk loads under the new one, as it would have.
@@ -1178,7 +1349,7 @@ impl CatalogClient {
         // pointer and the storage options. It reads the metadata itself, so
         // the answer's copy of the metadata is not kept.
         if let Some(observed) = self.observation_key(namespace, table) {
-            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone());
+            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone(), was_kept);
         }
         // A catalog that carries the metadata in its answer names the table
         // here; one that does not leaves the pointer to decide.
@@ -1186,8 +1357,33 @@ impl CatalogClient {
         if let Some(stats) = crate::stats_head::lookup(&key, &lt.metadata_location, table_uuid) {
             return Ok((stats, true));
         }
-        let observation = Self::observe_loaded(&lt.metadata_location, &s3, None)?;
-        let plan = observation.plan(selector, None)?;
+        // A kept answer whose pointer cannot be read any more, or whose
+        // metadata does not have the snapshot the selector names: drop it
+        // and walk the table afresh. A pointer the catalog has just given
+        // that cannot be read fails the walk, and is not kept either.
+        let first = Self::observe_loaded(&lt.metadata_location, &s3, None, was_kept).and_then(
+            |observation| {
+                let plan = observation.plan(selector, None)?;
+                Ok((observation, plan))
+            },
+        );
+        let (lt, observation, plan) = match first {
+            Ok((observation, plan)) => (lt, observation, plan),
+            Err(error) => {
+                if let Some(observed) = self.observation_key(namespace, table) {
+                    table_answers::forget(&observed);
+                }
+                if !was_kept {
+                    return Err(error.into());
+                }
+                let (lt, s3, observation) = self.load_observed(namespace, table, None)?;
+                if let Some(observed) = self.observation_key(namespace, table) {
+                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3, false);
+                }
+                let plan = observation.plan(selector, None)?;
+                (lt, observation, plan)
+            }
+        };
         plan.validate_task_readers(false)?;
         let schema = observation.schema()?;
         let stats = crate::stats_head::compose(
@@ -1199,6 +1395,18 @@ impl CatalogClient {
         crate::stats_head::remember(&key, stats.clone());
         Ok((stats, false))
     }
+}
+
+/// Whether `selector` names one snapshot whatever metadata resolves it: by
+/// its id. A timestamp, a tag or a branch names another one once the table
+/// has moved.
+pub(crate) fn names_snapshot(
+    selector: Option<&crate::catalog::metadata::SnapshotSelector>,
+) -> bool {
+    matches!(
+        selector,
+        Some(crate::catalog::metadata::SnapshotSelector::Id { .. })
+    )
 }
 
 #[cfg(test)]

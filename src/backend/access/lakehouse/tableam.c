@@ -2579,6 +2579,7 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 	scan->projection_csv = proj.data;
 	scan->source.projection = proj.data;
+	scan->opts.projection_json = proj.data;
 }
 
 static void
@@ -7263,6 +7264,8 @@ _PG_init(void)
 		 */
 		install_lakehouse_count_exec();
 		lakehouse_stats_provider_init();
+		/* every process that may commit moves the instance's epoch */
+		lakehouse_catalog_epoch_init();
 		install_lakehouse_managed_scan();
 		install_lakehouse_managed_identity();
 		install_lakehouse_managed_ddl();

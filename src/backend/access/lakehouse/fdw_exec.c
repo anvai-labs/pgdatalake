@@ -319,6 +319,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
 	if (state->predicate_json != NULL)
 		state->opts.predicate_json = state->predicate_json;
+	state->opts.projection_json = state->projection_csv;
 
 	/*
 	 * A PARALLEL-AWARE foreign scan makes no catalog request in a worker: its
