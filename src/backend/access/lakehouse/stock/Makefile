@@ -25,6 +25,16 @@ EXTRA_CLEAN = .pgdatalake-build
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
+# The server headers declare all_rows_selectable() from 17.6 on and
+# collations_agree_on_equality() from 18.4 on.  VERSION_NUM is the server's
+# own number, so a suffix on the version text does not get past this.
+ifneq ($(shell [ $(VERSION_NUM) -lt 170006 ] && echo old),)
+$(error The stock lakehouse package requires PostgreSQL 17.6 or later on 17; found $(VERSION))
+endif
+ifneq ($(shell [ $(VERSION_NUM) -ge 180000 ] && [ $(VERSION_NUM) -lt 180004 ] && echo old),)
+$(error The stock lakehouse package requires PostgreSQL 18.4 or later on 18; found $(VERSION))
+endif
+
 vpath %.c $(lake_dir)
 $(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h pg_compat.h lakehouse_fdw.h batch_fill.h batch_source.h cte_pivot.h cte_pred_pushdown.h read_planning.h type_matrix.h join_filter.h reader_quals.h)
 $(shlib): $(archive)

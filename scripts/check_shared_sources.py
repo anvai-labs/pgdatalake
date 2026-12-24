@@ -1,6 +1,6 @@
 """Check the shared C source list and named fork dependencies in a stock PGXS build.
 
-Run with PG_CONFIG pointing to the installed PostgreSQL 19 pg_config. PGXS
+Run with PG_CONFIG pointing to an installed PostgreSQL 17, 18 or 19 pg_config. PGXS
 supplies the compiler, flags and generated ABI header for the build being
 checked. --check-list and --self-test also work before PostgreSQL is built.
 The stock compile, link, SQL install and live smoke qualify the resulting module.
