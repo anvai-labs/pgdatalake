@@ -790,7 +790,9 @@ never determine the number of futures in flight.
   serial on these paths. The explicitly enabled small first batch has
   its own bound.
 * **Narrow predicate plus a dense file.** Prove surviving groups first.
-  The current continued-group path declines a predicate or deletes.
+  The continued-group path then reads the groups that are left, the first of
+  them ordinarily. It declines deletes. *(Superseded 2026-12-24: it declined
+  a predicate too.)*
   Preserve the ordinary eligible reader. Quoting its hypothetical
   replacement cannot issue a GET. Digest-only standalone input still
   needs whole-object verification.

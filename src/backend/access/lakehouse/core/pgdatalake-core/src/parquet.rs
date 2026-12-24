@@ -3903,22 +3903,14 @@ impl ParquetRows {
         }
         let coalescing_projection = (!budgeted && (io.read_coalescing || io.parallel_small_ranges))
             .then(|| proj_mask.clone());
-        let continued = if !budgeted
+        let continued_projection = (!budgeted
             && io.group_read_policy.enabled(io.read_coalescing)
-            && predicate.is_none()
             && deletes.positions.is_empty()
             && deletes.equality.is_empty()
             && deletes.deletion_vector.is_none()
-            && builder.metadata().num_row_groups() > 1
-        {
-            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
-            metadata.ok().and_then(|metadata| {
-                group_ranges::continued_groups(&ranged, metadata, proj_mask.clone())
-            })
-        } else {
-            None
-        };
+            && builder.metadata().num_row_groups() > 1)
+            .then(|| proj_mask.clone());
+        let mut kept_groups = None;
         // parquet 60.1 builds a default list of all groups when we omit
         // with_row_groups. Reserve one full list before either allocation.
         // Budgeted reads use the ordinary reader and no Arrow row filters.
@@ -4014,6 +4006,9 @@ impl ParquetRows {
                 row_groups_pruned = md.num_row_groups() - keep.len();
                 if row_groups_pruned > 0 {
                     selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
+                    if continued_projection.is_some() {
+                        kept_groups = Some(keep.clone());
+                    }
                     builder.with_row_groups(keep)
                 } else {
                     builder
@@ -4024,6 +4019,13 @@ impl ParquetRows {
         } else {
             builder
         };
+
+        let continued = continued_projection.and_then(|mask| {
+            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
+            let kept = kept_groups.unwrap_or_else(|| (0..row_groups_total).collect());
+            group_ranges::continued_groups(&ranged, metadata.ok()?, mask, kept)
+        });
 
         // P0b3: the reader is stored LAZILY — row groups decode on demand
         // as the consumer walks rows (early termination skips the rest).
@@ -10666,6 +10668,148 @@ mod pos_delete_applicability_tests {
             .filter(|r| r.start < expected.end && r.end > expected.start)
             .collect();
         assert_eq!(group_ranges, vec![expected]);
+    }
+
+    /// The Bloom filters of one column say nothing about the other part of an
+    /// OR, and decide beside it below an AND.
+    #[test]
+    fn a_bloom_filter_does_not_decide_for_the_other_part_of_an_or() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        let a = Int64Array::from_iter_values((0..8192).map(|n| n % 64 * 20));
+        let b =
+            Int64Array::from_iter_values((0..8192).map(
+                |n| {
+                    if n == 5000 {
+                        777
+                    } else {
+                        n % 1000 * 2
+                    }
+                },
+            ));
+        let batch =
+            RecordBatch::try_from_iter([("a", Arc::new(a) as ArrayRef), ("b", Arc::new(b) as _)])
+                .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2048))
+            .set_dictionary_enabled(false)
+            .set_column_bloom_filter_enabled("a".into(), true)
+            .set_column_bloom_filter_max_ndv("a".into(), 128)
+            .set_column_bloom_filter_fpp("a".into(), 0.00001)
+            .set_bloom_filter_position(BloomFilterPosition::End)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let fixture = RangeFixture::new(writer.into_inner().unwrap());
+        let equal = |field: &str, value: i64| ScanPredicate::Eq {
+            field: field.into(),
+            value: value.into(),
+        };
+        // No row has `a` = 778, which lies within the bounds of every group.
+        let parts = vec![equal("a", 778), equal("b", 777)];
+        for (predicate, want) in [
+            (equal("a", 778), (4, 0)),
+            (ScanPredicate::And(parts.clone()), (4, 0)),
+            (ScanPredicate::Or(parts), (0, 1)),
+        ] {
+            let mut rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["a", "b"],
+                RowDeletes::default(),
+                Some(&predicate),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            assert_eq!((rows.row_groups_pruned, found), want, "{predicate:?}");
+        }
+    }
+
+    /// A condition reads the groups it keeps as a scan without one reads all:
+    /// each after the first in one range, a pruned one not at all, and every
+    /// row at its position in the file.
+    #[test]
+    fn conditions_keep_the_reads_of_continued_groups() {
+        let bytes = advance_failure_fixture(5 * 1024);
+        let meta =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
+        assert_eq!(meta.metadata().num_row_groups(), 5);
+        let span = |group: usize| {
+            let group = meta.metadata().row_group(group);
+            let (start, _) = group.column(0).byte_range();
+            let (end, size) = group.column(1).byte_range();
+            start as usize..(end + size) as usize
+        };
+        let fixture = RangeFixture::new(bytes);
+        let mut io = fixture.io.clone();
+        io.read_coalescing = true;
+        let compare = |lower: bool, value: i64| {
+            let (field, value) = ("id".to_owned(), serde_json::json!(value));
+            if lower {
+                ScanPredicate::Ge { field, value }
+            } else {
+                ScanPredicate::Lt { field, value }
+            }
+        };
+        // Every group; without the first; without the middle one.
+        let all = ScanPredicate::Or(vec![compare(true, 1000), compare(false, 1000)]);
+        let tail = compare(true, 1024);
+        let sides = ScanPredicate::Or(vec![compare(false, 2048), compare(true, 3072)]);
+        for (predicate, kept) in [
+            (None, vec![0, 1, 2, 3, 4]),
+            (Some(&all), vec![0, 1, 2, 3, 4]),
+            (Some(&tail), vec![1, 2, 3, 4]),
+            (Some(&sides), vec![0, 1, 3, 4]),
+        ] {
+            let before = fixture.ranges().len();
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["id", "score"],
+                RowDeletes::default(),
+                predicate,
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &row in &view.live_idx {
+                    let position = view.start_abs + u64::from(row);
+                    assert_eq!(view.cols[0].i64s[row as usize], position as i64);
+                    got.push(position);
+                }
+            }
+            let want: Vec<u64> = kept
+                .iter()
+                .flat_map(|&group| group as u64 * 1024..(group as u64 + 1) * 1024)
+                .collect();
+            assert_eq!(got, want, "{predicate:?}");
+            let ranges = fixture.ranges()[before..].to_vec();
+            for group in 0..5 {
+                let span = span(group);
+                let read: Vec<_> = ranges
+                    .iter()
+                    .filter(|r| r.start < span.end && r.end > span.start)
+                    .collect();
+                if !kept.contains(&group) {
+                    assert!(read.is_empty(), "{predicate:?} {group} {read:?}");
+                } else if group == kept[0] {
+                    // The caller may stop after the first batch.
+                    assert_ne!(read, [&span], "{predicate:?} {group}");
+                } else {
+                    assert_eq!(read, [&span], "{predicate:?} {group}");
+                }
+            }
+        }
     }
 
     #[test]

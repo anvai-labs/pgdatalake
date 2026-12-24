@@ -36,14 +36,13 @@ fn group_plan(
     footer_start: u64,
     policy: GroupReadPolicy,
     zero_gap: bool,
+    kept: &[usize],
 ) -> Option<Vec<Option<GroupRead>>> {
     // The ordinary reader can cross row groups to fill its first batch.
-    // Retain that first-pull behavior when it cannot fit in group zero.
-    let first_rows = usize::try_from(metadata.row_groups().first()?.num_rows()).ok()?;
-    if metadata.num_row_groups() < 2
-        || metadata.page_index().is_some()
-        || first_rows < DEFAULT_BATCH_SIZE
-    {
+    // Retain that first-pull behavior when it cannot fit in the first group.
+    let first = *kept.first()?;
+    let first_rows = usize::try_from(metadata.row_groups().get(first)?.num_rows()).ok()?;
+    if kept.len() < 2 || metadata.page_index().is_some() || first_rows < DEFAULT_BATCH_SIZE {
         return None;
     }
     let mut previous_end = 4;
@@ -78,7 +77,7 @@ fn group_plan(
             .into_iter()
             .filter_map(|(range, keep)| keep.then_some(range))
             .collect();
-        if index == 0 {
+        if index == first || kept.binary_search(&index).is_err() {
             plans.push(None);
             continue;
         }
@@ -95,59 +94,57 @@ fn group_plan(
     plans.iter().any(Option::is_some).then_some(plans)
 }
 
+/// `kept` lists the groups to read, in the order of the file.
 pub(super) fn continued_groups(
     reader: &RangedReader,
     metadata: ArrowReaderMetadata,
     projection: ProjectionMask,
+    kept: Vec<usize>,
 ) -> Option<BatchReader> {
     let policy = reader
         .io
         .group_read_policy
         .bounded_by(reader.io.range_ceiling());
     // Never split the first pull just to enter the continued-group path.
-    if usize::try_from(metadata.metadata().row_groups().first()?.num_rows()).ok()?
-        < reader.io.decode_batch_rows.get()
-    {
+    let first = metadata.metadata().row_groups().get(*kept.first()?)?;
+    if usize::try_from(first.num_rows()).ok()? < reader.io.decode_batch_rows.get() {
         return None;
     }
-    let plans = group_plan(
+    let mut plans = group_plan(
         metadata.metadata(),
         &projection,
         *reader.ahead.footer_start.get()?,
         policy,
         reader.io.read_coalescing,
+        &kept,
     )?;
     let reader = reader.clone();
-    Some(Box::new(plans.into_iter().enumerate().flat_map(
-        move |(index, plan)| {
-            if let Some(plan) = plan {
-                match start_group(&reader, metadata.clone(), projection.clone(), index, plan) {
-                    Ok(Some(batches)) => return batches,
-                    Ok(None) => {}
-                    Err(error) => return Box::new(std::iter::once(Err(error))) as BatchReader,
-                }
+    Some(Box::new(kept.into_iter().flat_map(move |index| {
+        if let Some(plan) = plans[index].take() {
+            match start_group(&reader, metadata.clone(), projection.clone(), index, plan) {
+                Ok(Some(batches)) => return batches,
+                Ok(None) => {}
+                Err(error) => return Box::new(std::iter::once(Err(error))) as BatchReader,
             }
-            let built = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                reader.clone(),
-                metadata.clone(),
-            )
-            .with_projection(projection.clone())
-            .with_batch_size(reader.io.decode_batch_rows.get())
-            .with_row_groups(vec![index])
-            .build();
-            match reader.finish_read(built, "Parquet group reader") {
-                Ok(mut ordinary) => {
-                    let reader = reader.clone();
-                    Box::new(std::iter::from_fn(move || {
-                        reader
-                            .finish_read(ordinary.next().transpose(), "Parquet group decode")
-                            .transpose()
-                    })) as BatchReader
-                }
-                Err(error) => Box::new(std::iter::once(Err(error))),
+        }
+        let built =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(reader.clone(), metadata.clone())
+                .with_projection(projection.clone())
+                .with_batch_size(reader.io.decode_batch_rows.get())
+                .with_row_groups(vec![index])
+                .build();
+        match reader.finish_read(built, "Parquet group reader") {
+            Ok(mut ordinary) => {
+                let reader = reader.clone();
+                Box::new(std::iter::from_fn(move || {
+                    reader
+                        .finish_read(ordinary.next().transpose(), "Parquet group decode")
+                        .transpose()
+                })) as BatchReader
             }
-        },
-    )))
+            Err(error) => Box::new(std::iter::once(Err(error))),
+        }
+    })))
 }
 
 fn start_group(
@@ -236,9 +233,9 @@ mod tests {
         let tail = data.last_chunk::<8>().unwrap();
         let footer =
             data.len() as u64 - 8 - u64::from(u32::from_le_bytes(tail[..4].try_into().unwrap()));
-        let candidate = group_plan(metadata, &projection, footer, policy, true).unwrap();
+        let candidate = group_plan(metadata, &projection, footer, policy, true, &[0, 1]).unwrap();
         let data_end = candidate[1].as_ref().unwrap().required.last().unwrap().end;
         assert!(data_end <= footer);
-        assert!(group_plan(metadata, &projection, data_end - 1, policy, true).is_none());
+        assert!(group_plan(metadata, &projection, data_end - 1, policy, true, &[0, 1]).is_none());
     }
 }

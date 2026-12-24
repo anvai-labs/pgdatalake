@@ -94,18 +94,24 @@ types, and collations whose semantics the byte-order pruner can model:
   rules of the element type, but a list of booleans is not sent; a NULL in the
   list is left out, as it can never make the condition true. A list of integers also goes as a membership, by
   which Bloom filters decide. An `OR` or a list of more than 64 parts is not
-  sent, and neither is a condition with more than 16 levels of `OR` and `AND`,
-  which the JSON parsers of the reader and of a worker would refuse. `IS NULL` and `IS NOT NULL` of a column are admitted as
+  sent, and neither is a condition with more than 16 levels of `OR` and `AND`. The
+  JSON parsers of the reader and of a worker stop at 128 levels, of which each
+  of these takes two and the plan around them some; 16 leaves a wide margin. `IS NULL` and `IS NOT NULL` of a column are admitted as
   `{"op":"is_null"}` and `{"op":"not_null"}` for a column of any type. A file
   is skipped by the counts of its manifest entry: no NULL, or nothing but
   NULL. Its value count has to equal its record count, or the counts do not
-  speak of every row. A row group is skipped by its own NULL count in the same way. A
+  speak of every row. Like the bounds, the counts are trusted as the manifest
+  gives them: a NULL count that is wrong beside a value count that is right can
+  lose rows. A row group is skipped by its own NULL count in the same way. A
   missing count, a nested column and a column the file lacks decide nothing,
   and neither do partition values. The row filter reads what the column gives
   each row, the initial default included. A `boolean` column alone or below
   `NOT`, which is how PostgreSQL writes a comparison with `true` or `false`,
-  goes as an equality. `NOT` of anything else, `<>` and `NOT IN` stay local.
-  *(Superseded 2026-12-24: only a comparison and a list of integers were
+  goes as an equality. The row filter stops at the part that settles every row
+  of a batch; an `OR` of many parts that leaves a few rows open tries each part
+  on the whole batch, and one that then drops next to nothing costs more
+  processor time than it saves. `NOT` of anything else, `<>` and `NOT IN` stay
+  local. *(Superseded 2026-12-24: only a comparison and a list of integers were
   admitted, and that list decided no rows.)* A capture-bound managed table
   admits none of these but the list of integers.
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
