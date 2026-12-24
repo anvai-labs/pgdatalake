@@ -162,6 +162,14 @@ fn entry_from_value(
                 }
             }
         };
+        // Iceberg Java before 1.5.0 wrote the three file counts (field ids
+        // 504 to 506) under `*_data_files_count`. The current name wins.
+        let file_count = |name: &str, older: &str| -> Result<Option<i64>, StorageError> {
+            Ok(match get_i64(name)? {
+                Some(n) => Some(n),
+                None => get_i64(older)?,
+            })
+        };
         let get_str = |k: &str| -> Result<String, StorageError> {
             match fields.iter().find(|(fk, _)| fk == k) {
                 Some((_, apache_avro::types::Value::String(s))) => Ok(s.clone()),
@@ -193,9 +201,9 @@ fn entry_from_value(
             content,
             added_snapshot_id: get_i64("added_snapshot_id")?
                 .ok_or_else(|| StorageError::Decode("added_snapshot_id: null".into()))?,
-            added_files_count: get_i64("added_files_count")?,
-            existing_files_count: get_i64("existing_files_count")?,
-            deleted_files_count: get_i64("deleted_files_count")?,
+            added_files_count: file_count("added_files_count", "added_data_files_count")?,
+            existing_files_count: file_count("existing_files_count", "existing_data_files_count")?,
+            deleted_files_count: file_count("deleted_files_count", "deleted_data_files_count")?,
             added_rows_count: get_i64("added_rows_count")?,
             existing_rows_count: get_i64("existing_rows_count")?,
             deleted_rows_count: get_i64("deleted_rows_count")?,
@@ -1073,6 +1081,55 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list that has a file count under both names: the current one is
+    /// used. Under the older name alone, that one; a null current name
+    /// falls back to the older.
+    #[test]
+    fn a_manifest_list_file_count_prefers_its_current_name() {
+        use apache_avro::types::Value as V;
+        let schema = AvroSchema::parse_str(
+            r#"{"type":"record","name":"manifest_file","fields":[
+            {"name":"manifest_path","type":"string"},
+            {"name":"manifest_length","type":"long"},
+            {"name":"partition_spec_id","type":"int"},
+            {"name":"added_snapshot_id","type":"long"},
+            {"name":"added_files_count","type":"int"},
+            {"name":"added_data_files_count","type":"int"},
+            {"name":"existing_files_count","type":["null","int"]},
+            {"name":"existing_data_files_count","type":"int"},
+            {"name":"deleted_data_files_count","type":"int"}]}"#,
+        )
+        .unwrap();
+        let mut w = apache_avro::Writer::new(&schema, Vec::new());
+        w.append(V::Record(vec![
+            (
+                "manifest_path".into(),
+                V::String("s3://b/t/metadata/m.avro".into()),
+            ),
+            ("manifest_length".into(), V::Long(10)),
+            ("partition_spec_id".into(), V::Int(0)),
+            ("added_snapshot_id".into(), V::Long(1)),
+            ("added_files_count".into(), V::Int(5)),
+            ("added_data_files_count".into(), V::Int(9)),
+            (
+                "existing_files_count".into(),
+                V::Union(0, Box::new(V::Null)),
+            ),
+            ("existing_data_files_count".into(), V::Int(7)),
+            ("deleted_data_files_count".into(), V::Int(3)),
+        ]))
+        .unwrap();
+        let list = parse_manifest_list(&w.into_inner().unwrap()).unwrap();
+        assert_eq!(
+            [
+                list[0].added_files_count,
+                list[0].existing_files_count,
+                list[0].deleted_files_count
+            ],
+            [Some(5), Some(7), Some(3)]
+        );
+    }
 
     /// The two logical types the library misreads are named wherever the
     /// parsed schema keeps them; the ones Iceberg writes for other
