@@ -98,10 +98,13 @@ defines its numeric fields and holds the timeline.
   `OR` are sub plans, and it reads `customer_demographics` with the access
   method's sequential scan. The measured rule keeps both out of a parallel run;
   [follow-up 9](../../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04)
-  changed it after this measurement.
+  changed it after this measurement, and
+  [its receipt](managed-plain-scans-and-sub-plans.md) has the new times.
 - **Slower with workers.** q4 (1.23×), q26 (1.39×), q30 (1.22×), q60 (1.36×), q62 (1.26×), q68 (1.22×) and q79 (1.18×)
   stay more than 15% behind. The causes are not established. With one or two
-  samples a face, single ratios are rough.
+  samples a face, single ratios are rough. They also carry the effect of which
+  face ran first, which [the next receipt](managed-plain-scans-and-sub-plans.md)
+  measures under *Order*.
 - **q99 is slow on both faces.** The grouped-membership rewrite of
   [spec 19](../../19-query-shape-taxonomy-and-cost-model.md) needs foreign
   tables pinned to a snapshot, and these are not pinned.
