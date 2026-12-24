@@ -1811,7 +1811,7 @@ The [aggregation profile][join-profile] separated collection from
 five queries using retained counts. The CPU gap persisted after
 collection. Holding exact estimates fixed, sorted aggregation used
 less backend CPU in all three rounds but wrote temporary blocks and
-did not consistently improve elapsed time. No fact row groups were
+took longer in all three. No fact row groups were
 pruned. Check the work above the join and sensitivity to LIMIT before
 changing costs or defaults.
 

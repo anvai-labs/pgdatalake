@@ -78,6 +78,8 @@ jobs:
           python3 -m unittest discover -s scripts/perf -p test_q35_emit.py -v
           python3 -B -m unittest discover -s scripts/perf -p test_catalog_request_budget.py -v
           python3 -B -m unittest discover -s scripts/perf -p test_sample_caps.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_join_reuse.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_join_holdout.py -v
           python3 scripts/perf/coalescing_geometry.py --replay \
             specs/lakehouse/modules/fixtures/sf1-q9-coalescing-geometry.json > /dev/null
       - name: Check governed-read SQL examples

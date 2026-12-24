@@ -5,7 +5,8 @@ time. Here we measured the initial reads separately and used the same
 retained counts for the five annual Groups queries. The CPU gap
 persisted after collection. Changing the aggregation strategy while
 keeping exact join estimates removed most of that gap at the median.
-It did not consistently improve elapsed time. Keep the default off.
+It did not improve elapsed time: the sorted plans took longer in
+every round. Keep the default off.
 
 [Local Linux SF10 plans, settings and samples](join-profile.zip)
 
@@ -59,7 +60,10 @@ other rows each cover five transactions without collection.
 
 Capture used more backend CPU than Plain in each round. Counts used
 more than both Native and Sorted in each round. Sorted took longer
-than Counts in two rounds. All 45 grouped results matched the
+than Counts in all three rounds, and longer than Native in all three.
+Native and Sorted have the same plan shape and the same temporary
+blocks, so that difference is time outside backend CPU. Nothing
+recorded here explains it. All 45 grouped results matched the
 date-range controls by digest. All six sets of sums agreed with the
 previous capture study. The workload is exploratory. Test other
 limits and group cardinalities before considering a costing change.
@@ -80,7 +84,10 @@ The receipt identifies the server and loaded module by SHA-256.
    JSON format. Use Native, Counts, Sorted and Unpruned in that order.
    Native disables sizing. Counts enables it. Sorted changes only
    `enable_hashagg` to off from Counts. Unpruned changes only
-   `lakehouse.join_key_pruning` to off from Counts.
+   `lakehouse.join_key_pruning` to off from Counts. The archive holds
+   one settings map for all modes. It does not record these switches
+   per case or per trial; the analyzed plans show their effect, the
+   timed series do not.
 2. For each timed round start a fresh connection with retention on.
    Run the two reads in one transaction with sizing on and capture
    off (Plain), then again with capture on (Capture). Reverse that
@@ -93,6 +100,8 @@ The receipt identifies the server and loaded module by SHA-256.
    and backend user plus system ticks at 10 ms resolution. Compute
    digests afterwards. Caches can carry over. One client and three
    rounds cannot establish a general elapsed advantage.
+
+No request accounting, provider comparison or cost receipt was taken.
 
 Replay from the repository root with
 `python3 -B scripts/perf/test_join_reuse.py`.

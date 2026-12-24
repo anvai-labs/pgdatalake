@@ -176,8 +176,11 @@ class JoinReuse(unittest.TestCase):
             batch = {r["mode"]: r for r in run["trials"][start:start + 5]}
             for other in ("native", "sorted"):
                 self.assertGreater(batch["counts"]["cpu_ticks"], batch[other]["cpu_ticks"])
+            for other in ("native", "counts"):
+                self.assertGreater(batch["sorted"]["elapsed_ns"], batch[other]["elapsed_ns"])
             self.assertGreater(batch["capture"]["cpu_ticks"], batch["plain"]["cpu_ticks"])
         note = (GAP / "join-profile.md").read_text()
+        self.assertIn("than Counts in all three rounds, and longer than Native in all three.", note)
         for mode in ["plain", "capture"] + modes:
             trials = [r for r in run["trials"] if r["mode"] == mode]
             elapsed = span([r["elapsed_ns"] / 1e6 for r in trials])
