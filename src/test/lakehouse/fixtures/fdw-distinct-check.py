@@ -129,7 +129,7 @@ def check_join_counts(sql, calls):
            GRANT SELECT ON sale_keys, calendar_keys TO reader;
            GRANT USAGE ON FOREIGN SERVER edge_srv TO reader""")
     if int(sql("SHOW server_version_num")) < 190000:
-        # PostgreSQL 18 has no planner extension state: the estimates and
+        # PostgreSQL 18 and older have no planner extension state: the estimates and
         # their capture are not built, and none of their settings exists.
         for name in ("join_count_estimates", "join_count_capture", "join_count_session"):
             try:
@@ -137,7 +137,7 @@ def check_join_counts(sql, calls):
             except RuntimeError as error:
                 assert f'unrecognized configuration parameter "lakehouse.{name}"' in str(error), error
             else:
-                raise AssertionError(f"lakehouse.{name} exists on PostgreSQL 18")
+                raise AssertionError(f"lakehouse.{name} exists before PostgreSQL 19")
         return
     assert sql("SHOW lakehouse.join_count_estimates") == "off"
     setup = """BEGIN;
@@ -602,6 +602,22 @@ def check(sql, endpoint, identity, calls, objects):
           SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
     """)
     call = "SELECT * FROM lakehouse.refresh_distinct('events', ARRAY['sensor','bucket'], 64)"
+    if int(sql("SHOW server_version_num")) < 180000:
+        # PostgreSQL 17 has no pg_restore_attribute_stats: the refresh refuses.
+        try:
+            sql(call)
+        except RuntimeError as error:
+            assert "0A000" in str(error) and "requires PostgreSQL 18 or later" in str(error), error
+        else:
+            raise AssertionError("refresh_distinct ran on PostgreSQL 17")
+        for name in ("group_estimates", "join_count_estimates", "join_count_capture", "join_count_session"):
+            try:
+                sql(f"SHOW lakehouse.{name}")
+            except RuntimeError as error:
+                assert f'unrecognized configuration parameter "lakehouse.{name}"' in str(error), error
+            else:
+                raise AssertionError(f"lakehouse.{name} is defined on PostgreSQL 17")
+        return False
     # A virtual expression can shadow a physical key of the same name.
     # Even imported statistics must not make it eligible for projection.
     sql("""CREATE FOREIGN TABLE generated_keys (
@@ -747,7 +763,9 @@ if __name__ == '__main__':
         sketch = str(uuid4())
         objects.update(sparse_objects(Path(tmp) / "sketch", sketch))
         with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
-            check(sql, endpoint, identity, calls, objects)
+            if check(sql, endpoint, identity, calls, objects) is False:
+                print("distinct refresh: refused on PostgreSQL 17")
+                raise SystemExit(0)
             check_edges(sql, endpoint, other)
             check_join_counts(sql, calls)
             check_groups(sql, calls, other, objects)

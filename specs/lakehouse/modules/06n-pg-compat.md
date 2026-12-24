@@ -1,7 +1,7 @@
 # Stock package on more than one PostgreSQL major
 
-**2026-12-24 · PostgreSQL 18 implemented; PostgreSQL 17 not started.**
-The stock package builds against PostgreSQL 18 and 19 from the same shared
+**2026-12-24 · PostgreSQL 18 and 17 implemented.**
+The stock package builds against PostgreSQL 17, 18 and 19 from the same shared
 sources. Most differences between the majors are in one header,
 [`pg_compat.h`](../../../src/backend/access/lakehouse/pg_compat.h). This is
 the first step of the
@@ -14,15 +14,20 @@ and 18 and the features each omits", decided in
 1. A shared source names a shim from `pg_compat.h`. It does not test
    `PG_VERSION_NUM` for an interface that has a shim there. The version
    tests that remain in shared sources are listed below the table.
-2. A shim keeps the newest major's call shape. In `pg_compat.h` the fork
-   and PostgreSQL 19 take the first branch of every block.
+2. A shim keeps the newest major's call shape where the newer interface
+   can be written on the older major, and has a name of its own where it
+   cannot (the collation properties, the `ExecutorRun` argument).
 3. A feature that a major cannot carry is switched off as a whole by a
    `LAKEHOUSE_PG_HAS_*` macro, and this module names it. Its settings are
    not defined on that major, and a fixture checks on a new cluster
-   there that `SHOW` of each setting fails.
+   there that `SHOW` of each setting fails. Every file that tests such a
+   macro includes `pg_compat.h` first, and `check-shared-sources` fails
+   when a shared source tests a `LAKEHOUSE_*` name that is not defined:
+   an undefined macro would read as 0 and drop the feature without a
+   message.
 4. The stock [`Makefile`](../../../src/backend/access/lakehouse/stock/Makefile)
-   accepts a `pg_config` whose version starts with `18.` or `19.` and
-   refuses any other, including pre-releases.
+   accepts a `pg_config` whose version starts with `17.`, `18.` or `19.`
+   and refuses any other, including pre-releases.
 
 ## Shims
 
@@ -43,6 +48,8 @@ Version tests in shared sources, without a shim:
   the `IGNORE NULLS` syntax do not exist on 18.
 - `batch_fill.c`: a text input difference between stock 19 and the fork.
   It predates this module and is the same on 18 and 19.
+- `fdw_plan.c`: the disabled-nodes argument of the three path constructor
+  calls, from PostgreSQL 18 on (see the 17 table below).
 
 ## Features PostgreSQL 18 omits
 
@@ -64,7 +71,59 @@ new cluster.
 The grouped-membership cost estimate sets a path strategy mask on
 PostgreSQL 19 and leaves the join data zeroed on 18.
 
+## PostgreSQL 17
+
+PostgreSQL 17 has every difference above and these more.
+
+| Interface | PostgreSQL 18 and later | PostgreSQL 17 |
+|---|---|---|
+| `create_foreignscan_path`, `create_foreign_upper_path` | Take the count of disabled nodes. | Do not. No shim: the read-planning check allows no macro that builds a path core prices, so the three calls in `fdw_plan.c` test the version around that one argument. |
+| Collation properties | Read from the locale struct. | The locale of a libc default collation is a null pointer. `lakehouse_collation_is_c` and `lakehouse_collation_is_deterministic` ask `lc_collate_is_c` and the catalog. |
+| `ExecutorRun` and its hook | Three arguments. | A fourth, `execute_once`; `LAKEHOUSE_EXECUTOR_RUN_ONCE_PARAM` and `_ARG` carry it. |
+| `get_op_index_interpretation` | In core. | Named `get_op_btree_interpretation`; the two callers, both in `agg_pullup.c`, ask only whether the list is empty. |
+| `pg_noreturn` | In core. | Defined as `_Noreturn`. |
+| Explain and wait-event headers | `commands/explain_format.h`, `commands/explain_state.h`, `storage/waiteventset.h`. | Absent; `pg_compat.h` includes them where they exist, and no shared source includes them itself. |
+
+The first run on 17 crashed in the text predicate pushdown: the code read
+`deterministic` through the null locale pointer. It compiled without a
+warning; the collation shim above is the fix.
+
+PostgreSQL 17 omits the two features that 18 omits, and four more
+(`LAKEHOUSE_PG_HAS_GROUP_RTE`). The first three read or build queries
+with the grouping range table entry that PostgreSQL 18 added.
+
+| Feature | On PostgreSQL 17 |
+|---|---|
+| CTE pivot (`lakehouse.cte_pivot`) | Not built. The setting is not defined. |
+| CTE predicate pushdown (`lakehouse.cte_predicate_pushdown`) | Not built. The setting is not defined. |
+| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | Not built. The settings are not defined. |
+| Distinct refresh (`lakehouse.refresh_distinct`) | The function exists and raises `0A000`: it stores its result with `pg_restore_attribute_stats`, which PostgreSQL 18 added. |
+
+The aggregate pull-up stays on.
+
 ## Evidence (2026-12-24)
+
+One workstation run on PostgreSQL 17.12 built from the `REL_17_12` tag
+(commit `702b3dc86d35`), with assertions enabled: the same 19 fixtures
+passed and the server log shows no crash. Five of them do less on 17
+than on 18. The CTE pivot, CTE predicate pushdown and grouped membership
+fixtures check that the setting is not defined and stop. The distinct
+fixture checks that the refresh raises its error and that
+`group_estimates` and the three join-count settings are not defined, and
+stops. The sampling fixture checks that `lakehouse.grouped_membership` is
+not defined, runs its three ANALYZE passes with their statistics
+assertions, and skips every plan decision and the role and scope steps
+that exist only for those decisions. The nested-loop guard fixture is as
+on 18. The same run built the package on PostgreSQL 18.7 and 19.0,
+installed it into private copies of those installs and passed the same
+19 fixtures on each.
+
+That run has no ICU, and CI's lanes for 17 and 18 are built without ICU
+and without assertions: the non-deterministic branch of the collation
+shim has not run on 17.
+
+The PostgreSQL 18 evidence follows.
+
 
 One workstation run, on PostgreSQL 18.7 built from the `REL_18_7` tag
 (commit `f5c41f6681c9`), of 19 fixtures from CI's stock job. All 19
@@ -84,19 +143,12 @@ Not run on PostgreSQL 18: the other steps of CI's stock job (the
 embedded-reader fixtures, the embedded wheel check, the Glue emulator
 check, the Airflow demo, the local-run Arrow and catalog-run replay
 checks, the performance probes and the scoped TLS fixture), dump and
-restore across majors, and any benchmark. No plan was compared between the two majors. The
+restore across majors, and any benchmark. The same holds for 17. No plan was compared between the two majors. The
 [stock reader receipt](10-downstream-handoff.md) names the PostgreSQL 19
 profile alone: both fixtures that write a receipt refuse `--receipt` on
-18, and no receipt exists for 18.
+17 and 18, and no receipt exists for either.
 
-The `stock-pg18-tests` job in
-[the workflow](../../../.github/workflows/datalake-ci.yml) repeats the
-build at the same tag and those fixtures whenever the integration suites
-are selected, and `build-and-test` requires it.
-
-## PostgreSQL 17
-
-No compile against PostgreSQL 17 has been tried. A text search of the
-shared sources found three more headers that it lacks:
-`commands/explain_format.h`, `commands/explain_state.h` and
-`storage/waiteventset.h`. Which features 17 omits is not decided.
+The `stock-pg18-tests` and `stock-pg17-tests` jobs in
+[the workflow](../../../.github/workflows/datalake-ci.yml) repeat the
+builds at the same tags and those fixtures whenever the integration suites
+are selected, and `build-and-test` requires both.

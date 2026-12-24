@@ -1,6 +1,6 @@
 # Stock PostgreSQL FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19 or 18 installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard and the join-count estimates; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The release artifacts and the container quickstart below are PostgreSQL 19 only. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19, 18 or 17 installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard and the join-count estimates; PostgreSQL 17 also omits the CTE pivot, the CTE predicate pushdown, grouped membership and the distinct refresh; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The release artifacts and the container quickstart below are PostgreSQL 19 only. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
 ## Quickstart with containers
 
@@ -106,7 +106,7 @@ restores PostgreSQL's plan.
 
 ## Opt-in CTE pivot
 
-Stock PG19 leaves `lakehouse.cte_pivot` off by default. To try the shared
+Stock PG19 and PG18 leave `lakehouse.cte_pivot` off by default; PG17 does not have it, and a `SET` there is accepted as a placeholder that nothing reads. To try the shared
 rewrite on eligible grouped CTE self-joins, load the module in the backend
 **before planning**. An administrator can use a session preload or run
 

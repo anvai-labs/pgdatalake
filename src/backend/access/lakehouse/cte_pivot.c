@@ -28,6 +28,9 @@
 #include "utils/typcache.h"
 
 #include "cte_pivot.h"
+#include "pg_compat.h"
+
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 
 /*---------------------------------------------------------------------------
  * CTE-pivot rewrite (spec 19 §5 entry 3, A2 phase 2 — supersedes the
@@ -2908,3 +2911,5 @@ lakehouse_cte_pivot_apply(Query *parse, LakehousePivotScope in_scope,
 	}
 	return true;
 }
+
+#endif							/* LAKEHOUSE_PG_HAS_GROUP_RTE */

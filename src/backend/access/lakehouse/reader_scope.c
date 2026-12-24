@@ -326,7 +326,7 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 }
 
 static void
-reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count LAKEHOUSE_EXECUTOR_RUN_ONCE_PARAM)
 {
 	ExecutorRun_hook_type run = prev_scope_run_hook
 		? prev_scope_run_hook
@@ -342,7 +342,7 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 	}
 	PG_TRY();
 	{
-		run(queryDesc, direction, count);
+		run(queryDesc, direction, count LAKEHOUSE_EXECUTOR_RUN_ONCE_ARG);
 	}
 	PG_FINALLY();
 	{

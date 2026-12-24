@@ -97,7 +97,7 @@ class Qualification(unittest.TestCase):
                 self.assertIn("--example " + helper, commands)
 
     def test_fixture_pulls_use_read_only_ghcr_access_before_build_setup(self):
-        for name in ("fork-tests", "stock-tests", "stock-pg18-tests"):
+        for name in ("fork-tests", "stock-tests", "stock-pg18-tests", "stock-pg17-tests"):
             job = JOBS[name]
             self.assertEqual(job["permissions"], {"contents": "read", "packages": "read"})
             setup = next(step for step in job["steps"]
@@ -155,7 +155,8 @@ class Qualification(unittest.TestCase):
                     self.assertEqual(environment.read_text(), "")
 
     def test_independent_lanes_and_required_check(self):
-        integration = ("aws-storage-contract", "fork-tests", "stock-tests", "stock-pg18-tests")
+        integration = ("aws-storage-contract", "fork-tests", "stock-tests", "stock-pg18-tests",
+                       "stock-pg17-tests")
         for name in integration:
             self.assertEqual(JOBS[name]["needs"], "changes")
             self.assertEqual(JOBS[name]["if"], "needs.changes.outputs.integration == 'true'")
@@ -164,7 +165,7 @@ class Qualification(unittest.TestCase):
         self.assertEqual(gate["if"], "always() && (needs.changes.result != 'success' || needs.changes.outputs.integration != 'false')")
         check, = gate["steps"]
         results = dict(PLAN="changes", AWS="aws-storage-contract", FORK="fork-tests", STOCK="stock-tests",
-                       STOCK18="stock-pg18-tests")
+                       STOCK18="stock-pg18-tests", STOCK17="stock-pg17-tests")
         for var, job in results.items():
             self.assertEqual(check["env"][var], "${{ needs." + job + ".result }}")
         states = ("success", "skipped", "cancelled", "failure")

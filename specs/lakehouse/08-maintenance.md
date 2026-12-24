@@ -194,6 +194,10 @@ planning, scans and the shipped capture settings are unchanged.
 Install the matching binary and upgrade scripts, restart backends using
 the old library and run `ALTER EXTENSION lakehouse UPDATE` in each database.
 An administrator can authorize the owning role with these grants.
+*(2026-12-24: on the PostgreSQL 17 stock package `lakehouse.refresh_distinct`
+raises `0A000`, and `lakehouse.grouped_membership` and
+`lakehouse.group_estimates` are not defined;
+[module 06n](modules/06n-pg-compat.md).)*
 
 ```sql
 GRANT USAGE ON SCHEMA lakehouse TO events_owner;

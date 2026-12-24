@@ -140,8 +140,8 @@ def exercise(db, directory):
             except RuntimeError as error:
                 assert 'unrecognized configuration parameter "lakehouse.nestloop_guard"' in str(error), error
             else:
-                raise AssertionError("lakehouse.nestloop_guard exists on PostgreSQL 18")
-            print("fdw-nestloop-guard-check: ok (PostgreSQL 18: no guard, no setting)")
+                raise AssertionError("lakehouse.nestloop_guard exists before PostgreSQL 19")
+            print("fdw-nestloop-guard-check: ok (before PostgreSQL 19: no guard, no setting)")
             return
         assert sql(db, load + "SHOW lakehouse.nestloop_guard") == "on"
 

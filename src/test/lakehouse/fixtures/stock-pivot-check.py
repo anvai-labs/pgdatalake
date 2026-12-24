@@ -194,6 +194,18 @@ if __name__ == "__main__":
     db = "stock_pivot_" + uuid4().hex[:12]
     sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
     try:
+        if int(sql(db, "SHOW server_version_num")) < 180000:
+            # PostgreSQL 17: the CTE pivot is not built; only that its
+            # setting is not defined.
+            sql(db, "CREATE EXTENSION lakehouse")
+            try:
+                sql(db, "LOAD 'anvai_lake_fdw'; SHOW lakehouse.cte_pivot")
+            except RuntimeError as error:
+                assert 'unrecognized configuration parameter "lakehouse.cte_pivot"' in str(error), error
+            else:
+                raise AssertionError("lakehouse.cte_pivot is defined on PostgreSQL 17")
+            print("stock pivot: not built on PostgreSQL 17, no setting")
+            raise SystemExit(0)
         pivot.check_registered_setting(db, stock=True)
         with TemporaryDirectory() as directory, duckdb.connect(":memory:") as oracle:
             exercise(db, oracle, Path(directory))

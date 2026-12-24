@@ -13,7 +13,6 @@
 #include "utils/array.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "catalog/pg_operator.h"
@@ -198,8 +197,10 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 	if (stage != UPPERREL_GROUP_AGG)
 		return;
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 	if (lakehouse_group_estimates && root->parse->havingQual)
 		lakehouse_estimate_group_paths(root, input_rel, output_rel);
+#endif
 	if (!fdw_count_wanted(root, input_rel, &rte))
 		return;
 
@@ -244,7 +245,10 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 	path = create_foreign_upper_path(root, output_rel,
 									 target,
 									 1 /* rows: exactly one answer */ ,
-									 0, 0.0 /* startup */ ,
+#if PG_VERSION_NUM >= 180000
+									 0, /* disabled nodes */
+#endif
+									 0.0 /* startup */ ,
 									 10.0 /* total: manifest sum, cached */ ,
 									 NIL, NULL,
 									 NIL /* fdw_restrictinfo */ ,
@@ -845,7 +849,10 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 													   baserel->lateral_relids);
 
 		path = create_foreignscan_path(root, baserel, NULL,
-									   ppi ? ppi->ppi_rows : baserel->rows, 0,
+									   ppi ? ppi->ppi_rows : baserel->rows,
+#if PG_VERSION_NUM >= 180000
+									   0,	/* disabled nodes */
+#endif
 									   cost.startup_cost, cost.total_cost,
 									   NIL, baserel->lateral_relids, NULL,
 									   NIL, NIL);
@@ -905,7 +912,10 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 		ForeignPath *partial;
 
 		partial = create_foreignscan_path(root, baserel, NULL,
-										  baserel->rows, 0,
+										  baserel->rows,
+#if PG_VERSION_NUM >= 180000
+										  0,	/* disabled nodes */
+#endif
 										  cost.startup_cost, cost.total_cost,
 										  NIL, NULL, NULL, NIL, NIL);
 		lakehouse_read_cost_partial(&partial->path, baserel, cost, &shape);
@@ -951,8 +961,7 @@ operator_is_builtin(Oid opno)
 static bool
 collation_is_deterministic(Oid collid)
 {
-	return OidIsValid(collid) &&
-		pg_newlocale_from_collation(collid)->deterministic;
+	return OidIsValid(collid) && lakehouse_collation_is_deterministic(collid);
 }
 
 /*
@@ -972,8 +981,7 @@ collation_is_deterministic(Oid collid)
 static bool
 collation_is_byte_ordered(Oid collid)
 {
-	return OidIsValid(collid) &&
-		pg_newlocale_from_collation(collid)->collate_is_c;
+	return OidIsValid(collid) && lakehouse_collation_is_c(collid);
 }
 
 /*

@@ -10,7 +10,6 @@
 
 #include "access/htup_details.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
 #include "utils/json.h"
 
 #include "scan_report.h"

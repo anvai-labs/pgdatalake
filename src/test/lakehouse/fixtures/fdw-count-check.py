@@ -994,9 +994,9 @@ def main():
     table = f"iceberg.{db}.events"
     server_version = int(sql("postgres", "SHOW server_version_num"))
     fork = os.environ.get("COUNT_FORK_SMOKE") == "1"
-    assert server_version // 10000 in ((20,) if fork else (18, 19))
+    assert server_version // 10000 in ((20,) if fork else (17, 18, 19))
     # the receipt names the PostgreSQL 19 profile alone
-    assert output is None or server_version // 10000 != 18, "--receipt is not for PostgreSQL 18"
+    assert output is None or server_version // 10000 >= 19, "--receipt is not for PostgreSQL 17 or 18"
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")

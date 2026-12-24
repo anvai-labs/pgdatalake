@@ -21,7 +21,6 @@
 #include "fmgr.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
 #include "access/table.h"
 #include "foreign/fdwapi.h"
 #include "nodes/primnodes.h"
