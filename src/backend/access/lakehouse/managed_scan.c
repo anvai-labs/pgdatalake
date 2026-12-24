@@ -697,8 +697,10 @@ lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
 }
 
 /*
- * Keep every managed path out of parallel sections except the CustomScan
- * twin the planner hook adds below (see there).  Core created a partial
+ * Make every managed path core has built so far unfit for a parallel section;
+ * the CustomScan twin the planner hook adds below is the one that is fit (see
+ * there).  A path core builds later is not covered: see
+ * lakehouse_managed_plan_needs_serial.  Core created a partial
  * SeqScan for this relation (a parallel-safe query makes every baserel
  * "consider parallel") whose execution would fail at start — the plain
  * TableAM scan refuses a parallel descriptor — and whose serial path, marked
@@ -1363,13 +1365,17 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  *    parallel-aware parent the leader is merely one participant: there is no
  *    "leader reads serially while workers idle".
  *  - A plain managed scan (the TableAM's sequential, sample, TID point or TID
- *    range scan) never does.  Core's own node carries no parallel plan of
- *    ours, and the walk does not judge which process would begin it.
+ *    range scan) above every Gather is decided by its table as a managed
+ *    CustomScan is: the leader begins it.  Below a Gather it keeps the run
+ *    serial, because a worker would begin it, and so would a serial
+ *    CustomScan.
  *  - An init plan above every Gather is judged like the main plan: the leader
  *    evaluates it.  Core does so before the workers start if the plan below
  *    the Gather uses its value, needed or not, and else on first demand.
- *  - A managed read in a sub plan never allows workers: a worker may evaluate
- *    the sub plan.
+ *  - A sub plan is judged by the node that owns it.  Above every Gather the
+ *    leader evaluates it, for every row or never, and its plan is judged
+ *    like the main plan's.  Below a Gather a worker may evaluate it, and a
+ *    worker cannot begin a managed read.
  *
  * A statement that may not use workers runs WITHOUT parallelism for this
  * execution: core executes the plan's local copy in the leader alone, exactly
@@ -1390,34 +1396,6 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  */
 
 /*
- * Does a sub plan's state tree hold a managed read: a managed CustomScan, or
- * a plain TableAM scan of a managed table?  The decision walk keeps the whole
- * statement out of parallel mode when one is there: a sub plan may be
- * evaluated by a worker, which cannot begin a managed scan.
- */
-static bool
-lakehouse_managed_subplan_has_read(PlanState *node, void *context)
-{
-	Relation	rel;
-
-	if (node == NULL)
-		return false;
-	if (lakehouse_is_managed_scan(node))
-		return true;
-	if (IsA(node, SeqScanState) || IsA(node, SampleScanState) ||
-		IsA(node, TidScanState) || IsA(node, TidRangeScanState))
-	{
-		Oid			amoid = lakehouse_am_oid_if_exists();
-
-		rel = ((ScanState *) node)->ss_currentRelation;
-		if (rel != NULL && OidIsValid(amoid) &&
-			RelationGetForm(rel)->relam == amoid)
-			return true;
-	}
-	return planstate_tree_walker(node, lakehouse_managed_subplan_has_read, context);
-}
-
-/*
  * Must this run stay out of parallel mode?  Only decides: it changes no scan.
  * The context is a bool, whether the node is below a Gather.
  */
@@ -1431,72 +1409,52 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 	if (node == NULL)
 		return false;
 
-	if (IsA(node, CustomScanState))
-	{
-		CustomScanState *css = (CustomScanState *) node;
-
-		if (lakehouse_is_managed_scan(node) &&
-			lakehouse_table_needs_serial_read(
-											  RelationGetRelid(css->ss.ss_currentRelation)))
-			return true;
-
-		/*
-		 * A managed node whose table may be read in parallel, or another
-		 * provider's node: nothing more to decide for the node itself.  Its
-		 * init plans and sub plans are checked below, as any node's are.
-		 */
-	}
-
 	/*
-	 * The plain TableAM scans this AM can serve: sequential, sample, TID
-	 * point and TID range (no indexes exist).  Their relation is opened at
-	 * node init.  The AM lookup must not throw: the library is preloaded
-	 * backend-wide, so this hook runs for every parallel statement of every
-	 * database, extension or not (lakehouse_am_oid() would ereport and break
-	 * unrelated queries — the same reason the planner hook uses the cached,
-	 * non-throwing variant).
+	 * A managed read is a managed CustomScan or a plain TableAM scan of a
+	 * managed table: sequential, sample, TID point or TID range (no indexes
+	 * exist).  Its relation is opened at node init.  The lookup must not
+	 * throw: the library is preloaded backend-wide, so this hook runs for
+	 * every parallel statement of every database, with the extension or not,
+	 * and beside another library's access method of the same name
+	 * (lakehouse_rel_is_managed).
+	 *
+	 * Above every Gather the leader begins the read, and its table decides.
+	 * Below a Gather a worker would begin any but the parallel-aware scan and
+	 * be refused, so the run stays serial.  Core can put one there:
+	 * lakehouse_managed_confine_parallel makes the paths of a managed table
+	 * parallel-unsafe, but for a parameterized Append core builds a member's
+	 * sequential path anew, parallel-safe (reparameterize_path).
 	 */
-	if (IsA(node, SeqScanState) || IsA(node, SampleScanState) ||
+	if (lakehouse_is_managed_scan(node) ||
+		IsA(node, SeqScanState) || IsA(node, SampleScanState) ||
 		IsA(node, TidScanState) || IsA(node, TidRangeScanState))
 	{
-		Oid			amoid = lakehouse_am_oid_if_exists();
-
 		rel = ((ScanState *) node)->ss_currentRelation;
-		if (rel != NULL && OidIsValid(amoid) &&
-			RelationGetForm(rel)->relam == amoid)
+		if (rel != NULL && lakehouse_rel_is_managed(RelationGetRelid(rel)) &&
+			((below_gather && !node->plan->parallel_aware) ||
+			 lakehouse_table_needs_serial_read(RelationGetRelid(rel))))
 			return true;
 	}
 
 	/*
-	 * A sub plan may be evaluated by a worker, or for every row, or never.  A
-	 * managed read in one keeps the statement out of parallel mode.
+	 * A node's init plans and sub plans are evaluated by the process that
+	 * runs the node, so they are judged where the node is.  A Gather itself
+	 * runs in the leader; only the plan under it is below it.
 	 */
-	foreach(lc, node->subPlan)
-		if (lakehouse_managed_subplan_has_read(((SubPlanState *) lfirst(lc))->planstate, NULL))
-		return true;
-
-	/*
-	 * An init plan above every Gather is the leader's to evaluate, those of
-	 * the Gather itself included, so its reads are judged like the main
-	 * plan's.  One below a Gather would be a worker's.  The planner does not
-	 * put a managed read there today; it would keep the statement serial.
-	 */
-	if (below_gather)
-	{
-		foreach(lc, node->initPlan)
-			if (lakehouse_managed_subplan_has_read(((SubPlanState *) lfirst(lc))->planstate, NULL))
-			return true;
-	}
-	else if (IsA(node, GatherState) || IsA(node, GatherMergeState))
+	if (IsA(node, GatherState) || IsA(node, GatherMergeState))
 	{
 		bool		below = true;
 
 		foreach(lc, node->initPlan)
 			if (lakehouse_managed_plan_needs_serial(((SubPlanState *) lfirst(lc))->planstate, context))
 			return true;
+		foreach(lc, node->subPlan)
+			if (lakehouse_managed_plan_needs_serial(((SubPlanState *) lfirst(lc))->planstate, context))
+			return true;
 		return lakehouse_managed_plan_needs_serial(outerPlanState(node), &below);
 	}
 
+	/* The walker visits the init plans and sub plans too. */
 	return planstate_tree_walker(node, lakehouse_managed_plan_needs_serial, context);
 }
 

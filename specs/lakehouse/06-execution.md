@@ -313,14 +313,15 @@ for exact hash-table sizing while keeping `total_cost` undivided so standalone
 scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
 forces a plan that was already executed or is asked to stop early to run
 without parallelism. On the managed face an `ExecutorRun` hook applies the
-same lever — a statement that holds a plain managed scan (the access
-method's sequential, sample or TID scan), or a managed table with state only
+same lever — a statement that holds a managed table with state only
 the leader can see (staged rows, tombstones, a truncate intent) or a
 non-base read shape at execution time (staged mode, a bound cut), runs
 without parallelism for that execution; inside a parallel-aware parent the
 leader is merely one participant, so no "workers idle, leader serial"
-fallback exists. A serial managed `CustomScan` outside every `Gather` is not
-a reason to run without workers, in the main plan or in an init plan. It opens
+fallback exists. A serial managed read outside every `Gather` is not a reason
+to run without workers, in the main plan, an init plan or a sub plan. It may be
+a `CustomScan` or a plain scan (the access method's sequential, sample or TID
+scan). It opens
 at its first fetch, inside the parallel section, and the leader alone reads it
 while the workers read the parallel part. One that execution never reaches is
 never opened. An init plan whose value the parallel part uses is evaluated
@@ -330,9 +331,12 @@ parallel mode. Inside a parallel section a capture-bound table is refused with
 `0A000`. So is any managed scan a worker begins without the leader's plan, for
 example in a function labelled `PARALLEL SAFE`. A statement nested in another
 one's parallel section follows the same rules. The walk that decides reaches every managed read
-of the plan, those under a managed node included. A managed read in a sub plan
-keeps the statement out of parallel mode: a worker may evaluate the sub plan. A
-parallel-aware managed `CustomScan` opens at executor start. See the
+of the plan, those under a managed node included, and keeps a statement
+serial that has a plain scan, or an init plan or sub plan with a managed read,
+below a `Gather`, where a worker would begin it. That is rare: the paths of a
+managed table but the parallel twin are parallel-unsafe, and core makes a
+parallel-safe one only for a member of a parameterized `Append`, for example in
+a view that unites an indexed heap table with a managed one. A parallel-aware managed `CustomScan` opens at executor start. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
 
 ### Lakehouse scan budget · 2026-12-13
@@ -398,6 +402,12 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
 
 ## Superseded
+
+On 2026-12-23 the rule that a plain managed scan, or a managed read in a sub
+plan, keeps its statement out of parallel mode was superseded. It guarded
+against a worker beginning such a read, which can only happen below a `Gather`.
+Above every `Gather` the leader begins it. The rule cost the workers of every
+statement with such a read.
 
 On 2026-12-23 the rule that a managed read in an init plan keeps its statement
 out of parallel mode was superseded, and with it the rule that the

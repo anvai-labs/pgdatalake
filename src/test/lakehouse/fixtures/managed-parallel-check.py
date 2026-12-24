@@ -22,9 +22,9 @@ immutable task list).  Observable contract:
     parallel-aware parent the leader is merely one participant; the result
     is exactly the serial one;
   * a plain managed scan (the access method's sequential, sample or TID
-    scan) keeps its whole statement out of parallel mode too: the hook does
-    not judge which process would begin it;
-  * a serial managed CustomScan beside a parallel one does not: the
+    scan) beside a parallel one does not: the leader alone begins it, inside
+    the parallel section, at its first fetch;
+  * nor does a serial managed CustomScan beside a parallel one: the
     statement launches workers, the leader alone reads that table, and its
     scan opens at its first fetch or not at all; a staged
     row still keeps it serial. A SQL cursor returns the same count (1c2a),
@@ -32,8 +32,8 @@ immutable task list).  Observable contract:
     reaches that scan (1c8);
     in the fixture the serial arm adds no catalog load above planning and
     signs its data requests as the role core checked. A managed read in an
-    init plan above the Gathers opens when the leader evaluates it, and one
-    in a sub plan keeps the statement serial. Separately, a volatile
+    init plan or a sub plan above the Gathers opens when the leader
+    evaluates it. Separately, a volatile
     function prevents the fixture's statement from planning workers, and
     core rejects the INSERT in its non-volatile function;
   * a statement nested in another one's parallel section reads a managed
@@ -524,19 +524,27 @@ def exercise(db, directory):
         assert non_aware_serial == str(total * 100), non_aware_serial
         non_aware_plan = sql(db, realistic + non_aware.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
         assert_mixed_plan(non_aware_plan)
-        #     First, what still keeps such a statement out of parallel mode: a
-        #     PLAIN managed scan beside the parallel one.  A full-width read of
-        #     the small table is the access method's own Seq Scan, which
-        #     begins at its first fetch.
+        #     A PLAIN managed scan beside the parallel one keeps the workers
+        #     (spec 22 follow-up 9).  A full-width read of the small table is
+        #     the access method's own Seq Scan, and the leader alone begins it.
         full_width = ("SELECT count(s.score + length(s.label)) FROM events a "
                       "JOIN eventssmall s ON a.label = s.label")
-        full_plan = sql(db, realistic + nested + "EXPLAIN (COSTS OFF) " + full_width)
-        assert "Gather" in full_plan and "Seq Scan on eventssmall" in full_plan, full_plan
-        full_analyzed = sql(db, realistic + nested +
-                            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + full_width)
-        assert "Workers Launched: 0" in full_analyzed, full_analyzed
-        assert sql(db, realistic + nested + full_width) == sql(db, SERIAL + nested + full_width)
-        receipt["plain_scan_beside_parallel_keeps_statement_serial"] = True
+        #     As the inner side of a left join whose outer side is the Gather,
+        #     it begins inside the parallel section and is scanned again for
+        #     every outer row.
+        rescanned = ("SELECT count(s.score + length(s.label)) FROM events a "
+                     "LEFT JOIN eventssmall s ON a.label = s.label WHERE a.score % 8000 = 0")
+        plain = r"(?<!Parallel )Seq Scan on eventssmall(?: s)? \(actual rows=[\d.]+ loops=(\d+)\)"
+        for query, settings, loops in ((full_width, realistic + nested, 1),
+                                       (rescanned, realistic + nested + "SET enable_material = off; ", total // 8000)):
+            analyzed_plain = sql(db, settings + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + query)
+            launched = re.search(r"Workers Launched: (\d+)", analyzed_plain)
+            assert launched and int(launched.group(1)) >= 1, analyzed_plain
+            seen = re.search(plain, analyzed_plain)
+            # a worker that began the scan too would add its loops
+            assert seen and int(seen.group(1)) == loops, (loops, analyzed_plain)
+            assert sql(db, settings + query) == sql(db, SERIAL + nested + query), query
+        receipt["plain_scan_beside_parallel_keeps_workers"] = True
 
         planned = planning_loads(realistic + nested, beside, (small_route,))
         before = small_loads()
@@ -710,12 +718,12 @@ def exercise(db, directory):
 
         # 1c4. A managed read in a plan under the managed node: the serial
         #      managed CustomScan's filter holds a SubPlan whose scan is the
-        #      access method's own Seq Scan of the small table.  The
-        #      statement stays out of parallel mode exactly as it does for a
-        #      plain managed scan beside a parallel one (above).  The
-        #      walk that decides must look under a managed node: a node is
-        #      not the whole of its subtree while its init plans and sub
-        #      plans go unwalked.
+        #      access method's own Seq Scan of the small table.  The leader
+        #      evaluates the sub plan for every row, inside the parallel
+        #      section, and the statement keeps its workers.  The walk that
+        #      decides must look under a managed node: a row only the leader
+        #      can see, in the table the sub plan reads, keeps the statement
+        #      serial (below).
         under_node = ("SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label "
                       "WHERE s.label = 'g0' AND s.score = (SELECT max(s2.score) FROM eventssmall s2 "
                       "WHERE s2.label = s.label)")
@@ -725,35 +733,70 @@ def exercise(db, directory):
         want_under = sql(db, SERIAL + nested + under_node)
         under_analyzed = sql(db, realistic + nested +
                              "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + under_node)
-        assert "Workers Launched: 0" in under_analyzed, under_analyzed[-900:]
+        assert "Workers Launched: 0" not in under_analyzed, under_analyzed[-900:]
         assert sql(db, realistic + nested + under_node) == want_under
-        #     A managed CustomScan in a sub plan keeps the
-        #     statement out of parallel mode as well: a sub plan may be
-        #     evaluated by a worker, for every row, or never.  Left serial,
-        #     the scan opens at its first fetch or not at all.  An init plan's
-        #     scan opens when the leader evaluates it, and the statement keeps
-        #     its workers.  Both plans here read one column of the small table,
-        #     so a CustomScan narrows the plain scan away.
+        #     The same with a managed CustomScan in the sub plan or in an init
+        #     plan: these plans read one column of the small table, so a
+        #     CustomScan narrows the plain scan away.  `either` has the shape
+        #     of TPC-DS q10, two EXISTS joined by OR.
         with_init = ("SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label "
                      "WHERE s.label = 'g0' AND s.score = (SELECT max(score) FROM eventssmall)")
         with_sub = ("SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label "
                     "WHERE s.label = 'g0' "
                     "AND s.score = (SELECT max(s2.score) FROM eventssmall s2 WHERE s2.score < s.score)")
+        either = ("SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label "
+                  "WHERE s.label = 'g0' AND (EXISTS (SELECT 1 FROM eventssmall x WHERE x.score = s.score + 299) "
+                  "OR EXISTS (SELECT 1 FROM eventssmall y WHERE y.score = s.score + 3))")
         for label, statement, plan_bit in (("initplan", with_init, "InitPlan"),
-                                           ("subplan", with_sub, "SubPlan")):
+                                           ("subplan", with_sub, "SubPlan"), ("either", either, "SubPlan")):
             under_plan = sql(db, realistic + nested + "EXPLAIN (COSTS OFF) " + statement)
             assert "Gather" in under_plan and plan_bit in under_plan, (label, under_plan)
             scans = [l for l in under_plan.splitlines() if "eventssmall" in l]
-            assert sum("Custom Scan (LakehouseManagedScan)" in l for l in scans) == 2 \
+            assert sum("Custom Scan (LakehouseManagedScan)" in l for l in scans) == 2 + (label == "either") \
                 and not any("Parallel Custom Scan" in l for l in scans), (label, scans)
             want_under = sql(db, SERIAL + nested + statement)
             under_analyzed = sql(db, realistic + nested +
                                  "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + statement)
-            launched = "Workers Launched: 0" not in under_analyzed
-            assert launched == (label == "initplan"), (label, under_analyzed[-900:])
+            assert "Workers Launched: 0" not in under_analyzed, (label, under_analyzed[-900:])
             assert sql(db, realistic + nested + statement) == want_under, label
-        receipt["serial_custom_scan_beside_parallel"][
-            "managed_read_under_the_managed_node_keeps_statement_serial"] = True
+        #     A sub plan and a plain scan are judged by their table, on every
+        #     run: a row only the leader can see in it keeps that run serial.
+        #     The table is one the rest of the plan does not read.
+        sql(db, f"""
+            CREATE TABLE aside (score bigint, label text) USING lakehouse WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('aside', '{db}.eventssmall', 'catalog');
+        """)
+        judged = {
+            "subplan": "SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label WHERE s.label = 'g0' "
+                       "AND s.score = (SELECT max(o.score) FROM aside o WHERE o.score <= s.score)",
+            "plain": "SELECT count(o.score + length(o.label)) FROM events a JOIN aside o ON a.label = o.label",
+            # the sub plan belongs to a plain scan of another managed table
+            "under_plain": "SELECT count(s.score + length(s.label)) FROM events a JOIN eventssmall s ON a.label = s.label "
+                           "WHERE s.score = (SELECT max(o.score) FROM aside o WHERE o.score <= s.score)",
+        }
+        for label, statement in judged.items():
+            shape = sql(db, realistic + nested + "EXPLAIN (COSTS OFF) " + statement)
+            assert "Gather" in shape and ("Seq Scan on aside" in shape) == (label == "plain"), (label, shape)
+            assert ("Seq Scan on eventssmall" in shape) == (label == "under_plain"), (label, shape)
+            analyze_judged = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE judged; "
+            runs = sql(db, realistic + nested + f"SET plan_cache_mode = force_generic_plan; PREPARE judged AS {statement}; "
+                       + analyze_judged + "BEGIN; INSERT INTO aside VALUES (0, 'g0'); " + analyze_judged
+                       + "EXECUTE judged; ROLLBACK; " + analyze_judged)
+            assert [int(n) > 0 for n in re.findall(r"Workers Launched: (\d+)", runs)] == [True, False, True], (label, runs)
+            staged = "BEGIN; INSERT INTO aside VALUES (0, 'g0'); "
+            assert sql(db, realistic + nested + staged + statement + "; ROLLBACK") == \
+                sql(db, SERIAL + nested + staged + statement + "; ROLLBACK"), label
+        #     And a capture-bound table keeps the statement serial, so that it
+        #     is read, or refused, as in a serial run: its binding is not
+        #     active here (55000), and a parallel section would refuse it with
+        #     0A000.  A count of it in staged mode is refused too, where the
+        #     ledger alone would answer.
+        sql(db, "SELECT lakehouse.require_managed_capture('aside')")
+        for statement in judged.values():
+            sql(db, SERIAL + nested + statement, error="55000")
+            sql(db, realistic + nested + statement, error="55000")
+        sql(db, "SET lakehouse.write_mode = 'staged'; SELECT count(*) FROM aside", error="0A000")
+        receipt["serial_custom_scan_beside_parallel"]["sub_plans_and_plain_scans_judged_by_table"] = True
 
         # 1c5. A nested managed read inside a parallel section. First in a
         #      function labelled PARALLEL SAFE that the workers run too: a
@@ -884,9 +927,9 @@ def exercise(db, directory):
         # 1c6. A managed read that execution never evaluates: a SubPlan in a
         #      CASE branch that is not taken.  Opening it early would load a
         #      table the statement never reads, or fail on a table it never
-        #      touches. A managed read in a sub plan keeps
-        #      the statement out of parallel mode; these non-parallel-aware
-        #      scans open on demand. The unattached arm would fail on open.
+        #      touches. The statement keeps its workers, and these
+        #      non-parallel-aware scans open on demand. The unattached arm
+        #      would fail on open.
         sql(db, """
             CREATE TABLE hollow (score bigint) USING lakehouse WITH (write_mode='cow');
             CREATE TABLE hollow2 (score bigint, label text) USING lakehouse WITH (write_mode='cow');
@@ -915,7 +958,7 @@ def exercise(db, directory):
             and "LakehouseManagedScan" in never_plan, never_plan
         never_analyzed = sql(db, realistic + nested +
                              "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + never)
-        assert "Workers Launched: 0" in never_analyzed, never_analyzed[-900:]
+        assert "Workers Launched: 0" not in never_analyzed and "never executed" in never_analyzed, never_analyzed[-900:]
         assert sql(db, realistic + nested + never) == sql(db, SERIAL + nested + never)
         #      Then an attached one under recorded statistics, where planning
         #      loads no table: the never-evaluated scan issues no load of it.
@@ -930,7 +973,7 @@ def exercise(db, directory):
         n_before = len(calls)
         att_analyzed = sql(db, recorded_settings +
                            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + never_attached)
-        assert "Workers Launched: 0" in att_analyzed, att_analyzed[-900:]
+        assert "Workers Launched: 0" not in att_analyzed, att_analyzed[-900:]
         assert "never executed" in att_analyzed, att_analyzed[-900:]
         att_loads = [p for m, p in calls[n_before:] if m == "GET" and p in (route, untaken_route)]
         assert att_loads == [route], ("the never-evaluated arm must not load its table", att_loads)
@@ -969,9 +1012,9 @@ def exercise(db, directory):
                 assert sql(db, settings + PARALLEL + forced) == want_forced
                 assert calls[n_before:].count(("GET", untaken_route)) == 1, calls[n_before:]
         #      What the init plan reads is judged as the main plan's reads are,
-        #      on every run of a plan: rows only the leader can see, or a sub
-        #      plan's managed read, keep the run serial. A CTE is an init plan
-        #      too, read by the leader above the Gathers.
+        #      on every run of a plan: rows only the leader can see keep the
+        #      run serial, a sub plan of the init plan does not. A CTE is an
+        #      init plan too, read by the leader above the Gathers.
         joined = "FROM events a JOIN eventssmall s ON a.label = s.label WHERE s.label = 'g0'"
         explain_run = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
         read = f"SELECT count(*), (SELECT max(h.score) FROM eventssmall2 h) {joined}"
@@ -979,10 +1022,10 @@ def exercise(db, directory):
                   f"(SELECT min(i.score) FROM eventssmall2 i WHERE i.score <= h.score)) {joined}")
         cte = (f"WITH c AS MATERIALIZED (SELECT score FROM eventssmall2) SELECT count(*), "
                f"(SELECT max(score) FROM c), (SELECT min(score) FROM c) {joined}")
-        for name, statement, workers in (("read", read, True), ("deeper", deeper, False), ("cte", cte, True)):
+        for name, statement in (("read", read), ("deeper", deeper), ("cte", cte)):
             seen = sql(db, recorded_settings + explain_run + statement)
             assert "Gather" in seen and "never executed" not in seen, (name, seen)
-            assert ("Workers Launched: 0" not in seen) == workers, (name, seen[-900:])
+            assert "Workers Launched: 0" not in seen, (name, seen[-900:])
             assert sql(db, recorded_settings + statement) == sql(db, SERIAL + nested + statement), name
         again = sql(db, recorded_settings + "SET plan_cache_mode = force_generic_plan; "
                     f"PREPARE again AS {read}; {explain_run} EXECUTE again; BEGIN; "
@@ -1001,6 +1044,48 @@ def exercise(db, directory):
         top_staged = sql(db, recorded_settings + "BEGIN; INSERT INTO eventssmall2 VALUES (987654321, 'x'); "
                          + explain_run + top + "; ROLLBACK")
         assert "Workers Launched: 0" in top_staged, top_staged
+        #      And for a sub plan of the Gather itself: a row only the leader
+        #      can see in the table it reads keeps that run serial.
+        own = ("SELECT a.score, (SELECT max(h.score) FROM eventssmall2 h WHERE h.score <= a.score) "
+               "FROM events a WHERE a.score % 500 = 0 ORDER BY 1")
+        own_plan = sql(db, recorded_settings + "EXPLAIN (COSTS OFF) " + own)
+        assert own_plan.startswith("Gather") and re.search(r"^  SubPlan", own_plan, re.M), own_plan
+        assert "Workers Launched: 0" not in sql(db, recorded_settings + explain_run + own)
+        assert sql(db, recorded_settings + own) == sql(db, SERIAL + nested + own)
+        own_staged = sql(db, recorded_settings + "BEGIN; INSERT INTO eventssmall2 VALUES (1, 'x'); "
+                         + explain_run + own + "; ROLLBACK")
+        assert "Workers Launched: 0" in own_staged, own_staged
+
+        #      Core can place a managed read below a Gather, where a worker
+        #      would begin it and be refused. For a parameterized Append it
+        #      builds the plain scan of a managed member anew, parallel-safe.
+        #      Such a statement runs without workers and answers: with the
+        #      Append in the main plan, and in a hashed sub plan.
+        sql(db, """
+            CREATE TABLE hot_facts AS SELECT g::bigint AS score, g % 5000 AS k FROM generate_series(1, 100000) g;
+            CREATE TABLE cold AS SELECT g::bigint AS score, 'g' || (g % 3) AS label FROM generate_series(300, 100000) g;
+            CREATE TABLE tiny_heap WITH (parallel_workers = 0) AS SELECT g::bigint AS score FROM generate_series(1, 10) g;
+            CREATE INDEX ON cold (score);
+            CREATE VIEW hot_cold AS SELECT score, label FROM cold UNION ALL SELECT score, label FROM eventssmall;
+            VACUUM ANALYZE hot_facts; VACUUM ANALYZE cold; ANALYZE tiny_heap;
+        """)
+        below_main = ("SELECT count(*), max(u.label) FROM hot_facts b JOIN hot_cold u "
+                      "ON u.score BETWEEN b.score AND b.score + 1 WHERE b.k = 7")
+        below_sub = ("SELECT count(*) FROM hot_facts b WHERE b.score NOT IN (SELECT u.score + length(u.label) "
+                     "FROM tiny_heap h JOIN hot_cold u ON u.score BETWEEN h.score AND h.score + 1)")
+        for name, statement in (("main", below_main), ("sub", below_sub)):
+            lines = sql(db, realistic + nested + "SET parallel_setup_cost = 0; EXPLAIN (COSTS OFF) " + statement).splitlines()
+            gather = next(i for i, line in enumerate(lines) if "Gather" in line)
+            plain_at = next(i for i, line in enumerate(lines) if "Seq Scan on eventssmall" in line)
+            indent = lambda line: len(line) - len(line.lstrip())
+            assert plain_at > gather and all(indent(line) > indent(lines[gather]) for line in lines[gather + 1:plain_at + 1]) \
+                and ("SubPlan" in "\n".join(lines[gather:plain_at])) == (name == "sub"), (name, lines)
+            seen = sql(db, realistic + nested + "SET parallel_setup_cost = 0; " + explain_run + statement)
+            assert "Workers Launched: 0" in seen, (name, seen)
+            assert sql(db, realistic + nested + "SET parallel_setup_cost = 0; " + statement) == \
+                sql(db, SERIAL + nested + statement), name
+        sql(db, "DROP VIEW hot_cold; DROP TABLE hot_facts, cold, tiny_heap")
+        receipt["serial_custom_scan_beside_parallel"]["managed_read_below_a_gather_runs_serial"] = True
         for arm in ("hollow2", "eventssmall2"):
             unread = (f"SELECT count(*) FROM events a JOIN eventssmall s ON a.label = s.label "
                       f"WHERE s.label = 'g0' UNION ALL SELECT h.score FROM {arm} h "
@@ -1106,7 +1191,7 @@ def exercise(db, directory):
         sql(db, recorded_settings + "SELECT max(score) FROM eventssmall2")
         assert ("GET", untaken_route) in calls[n_before:], "the control must load the arm's table"
         receipt["serial_custom_scan_beside_parallel"][
-            "never_evaluated_managed_read_keeps_statement_serial"] = True
+            "never_evaluated_managed_read_keeps_workers"] = True
 
         # 1c7. A row-limited portal over that plan executes locally, one
         #      Execute at a time. The unattached arm is never evaluated;
@@ -1422,19 +1507,22 @@ def exercise(db, directory):
         receipt["rescan_exact"] = join_parallel == join_serial
 
         # 4b. A TID point scan of a managed table is a plain scan as well: the
-        #     statement stays out of parallel mode.
+        #     leader begins it, here inside the parallel section, and the
+        #     statement keeps its workers.  (The access method resolves no TID,
+        #     so the scan returns no row.)
         sql(db, "CREATE TABLE tiny2 AS SELECT unnest(ARRAY['g0', 'g1', 'g2']) k; ANALYZE tiny2")
         tid_pre = "SET enable_hashjoin = off; SET enable_mergejoin = off; "
-        tid_q = "SELECT count(*) FROM tiny2 t JOIN events e ON e.label = t.k AND e.ctid = '(6,1)'"
+        tid_q = "SELECT count(*) FROM tiny2 t LEFT JOIN events e ON e.label = t.k AND e.ctid = '(6,1)'"
         tid_serial = sql(db, SERIAL + tid_pre + tid_q)
+        assert tid_serial == "3", tid_serial
         tid_plan = sql(db, PARALLEL + tid_pre + tid_q.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
         assert "Tid Scan on events" in tid_plan and "Gather" in tid_plan, tid_plan
         tid_analyzed = sql(db, PARALLEL + tid_pre + tid_q.replace(
             "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)"))
-        assert "Workers Launched: 0" in tid_analyzed, tid_analyzed
+        assert "Workers Launched: 0" not in tid_analyzed, tid_analyzed
         assert sql(db, PARALLEL + tid_pre + tid_q) == tid_serial
         sql(db, "DROP TABLE tiny2")
-        receipt["tid_scan_keeps_statement_serial"] = True
+        receipt["tid_scan_beside_parallel_keeps_workers"] = True
 
         # 5. Partial execution stays out of parallel mode and stays exact:
         #    a cursor fetched in several rounds, and the same statement

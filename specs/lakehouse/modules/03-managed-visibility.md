@@ -1076,7 +1076,7 @@ parallel mode. A worker's scan does not look up the active binding: it reads
 the leader's plan, and relies on the leader's check.
 A bound cut is always admitted outside parallel mode, because its proofs need
 snapshots core refuses there. An `ExecutorRun` hook runs a statement without
-parallelism when it holds a plain managed scan, a capture-bound table, or a
+parallelism when it holds a capture-bound table, or a
 managed table with state only the leader can see. A bound scan that a nested
 statement begins inside a parallel section is refused. The parallel-aware
 CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
