@@ -9,7 +9,10 @@
 #include "access/htup_details.h"
 #include "access/stratnum.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_proc.h"
+#include "executor/executor.h"
 #include "utils/array.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
@@ -38,9 +41,11 @@
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/timestamp.h"
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
@@ -1179,6 +1184,95 @@ column_name_json(Node *node, TupleDesc tupdesc)
 }
 
 /*
+ * A column as a comparison names it. PostgreSQL compares a varchar column as
+ * text and says so with a cast that changes no byte. A column declared with a
+ * length is left under its cast, for the values it gives can be cut.
+ */
+static Node *
+compared_column(Node *node, TupleDesc tupdesc)
+{
+	RelabelType *cast = (RelabelType *) node;
+	Var		   *var;
+
+	if (!IsA(node, RelabelType) || cast->resulttype != TEXTOID || !IsA(cast->arg, Var))
+		return node;
+	var = (Var *) cast->arg;
+	if (var->vartype != VARCHAROID || var->varattno <= 0 || var->varattno > tupdesc->natts ||
+		TupleDescAttr(tupdesc, var->varattno - 1)->atttypmod >= 0)
+		return node;
+	return (Node *) var;
+}
+
+/*
+ * LIKE and ^@ against a constant, as the range of the texts that begin with
+ * what stands before the first wildcard, or as an equality where there is no
+ * wildcard. Both compare characters by their bytes under every deterministic
+ * collation, and UTF-8 orders characters as their code points, so the range
+ * ends before the same text with its last character raised by one.
+ */
+static char *
+translate_prefix(OpExpr *op, bool is_like, TupleDesc tupdesc)
+{
+	Node	   *column = compared_column(linitial(op->args), tupdesc);
+	Const	   *con = lsecond_node(Const, op->args);
+	char	   *name = column_name_json(column, tupdesc);
+	const char *p;
+	StringInfoData prefix;
+	StringInfoData low;
+	StringInfoData high;
+	bool		whole = is_like;
+
+	if (name == NULL || con->constisnull || con->consttype != TEXTOID ||
+		(((Var *) column)->vartype != TEXTOID && ((Var *) column)->vartype != VARCHAROID) ||
+		GetDatabaseEncoding() != PG_UTF8 || !collation_is_deterministic(op->inputcollid))
+		return NULL;
+	initStringInfo(&prefix);
+	for (p = TextDatumGetCString(con->constvalue); *p; p++)
+	{
+		if (is_like && (*p == '%' || *p == '_'))
+		{
+			whole = false;
+			break;
+		}
+		/* A pattern that ends in its escape is an error of the comparison. */
+		if (is_like && *p == '\\' && *++p == '\0')
+			return NULL;
+		appendStringInfoChar(&prefix, *p);
+	}
+	initStringInfo(&low);
+	append_json_string(&low, prefix.data);
+	if (whole)
+		return psprintf("{\"op\":\"eq\",\"field\":%s,\"value\":%s}", name, low.data);
+	if (prefix.len == 0)
+		return NULL;
+
+	while (prefix.len > 0)
+	{
+		int			last = prefix.len - 1;
+		pg_wchar	next;
+		unsigned char raised[8];
+
+		while (last > 0 && ((unsigned char) prefix.data[last] & 0xC0) == 0x80)
+			last--;
+		next = utf8_to_unicode((unsigned char *) prefix.data + last) + 1;
+		prefix.data[last] = '\0';
+		prefix.len = last;
+		if (next > 0x10FFFF)
+			continue;			/* the last character there is */
+		if (next >= 0xD800 && next <= 0xDFFF)
+			next = 0xE000;
+		unicode_to_utf8(next, raised);
+		appendBinaryStringInfo(&prefix, raised, pg_utf_mblen(raised));
+		initStringInfo(&high);
+		append_json_string(&high, prefix.data);
+		return psprintf("{\"and\":[{\"op\":\"ge\",\"field\":%s,\"value\":%s},"
+						"{\"op\":\"lt\",\"field\":%s,\"value\":%s}]}",
+						name, low.data, name, high.data);
+	}
+	return psprintf("{\"op\":\"ge\",\"field\":%s,\"value\":%s}", name, low.data);
+}
+
+/*
  * IN and = ANY. A short list of integers goes as one membership, which files,
  * row groups and Bloom filters decide by. Every other list, and every list
  * for the rows, goes as the comparisons it stands for: one of them has to
@@ -1204,7 +1298,8 @@ translate_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bound_relid
 	if (bound_relid != 0)
 		return integers;
 	if (!op->useOr || list_length(op->args) != 2 ||
-		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Const))
+		!IsA(compared_column(linitial(op->args), tupdesc), Var) ||
+		!IsA(lsecond(op->args), Const))
 		return integers;
 	con = lsecond_node(Const, op->args);
 	elem = get_element_type(con->consttype);
@@ -1386,11 +1481,14 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 		json_op = "gt";
 	else if (strcmp(opname, ">=") == 0)
 		json_op = "ge";
+	else if (bound_relid == 0 && IsA(lsecond(op->args), Const) &&
+			 (strcmp(opname, "~~") == 0 || strcmp(opname, "^@") == 0))
+		return translate_prefix(op, opname[0] == '~', tupdesc);
 	else
 		return NULL;
 
-	a1 = (Node *) linitial(op->args);
-	a2 = (Node *) lsecond(op->args);
+	a1 = compared_column(linitial(op->args), tupdesc);
+	a2 = compared_column(lsecond(op->args), tupdesc);
 	if (IsA(a1, Var) && IsA(a2, Const))
 	{
 		var = (Var *) a1;
@@ -1726,6 +1824,227 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
 		pfree(pred.data);
 		return res;
 	}
+}
+
+/*
+ * Values that are fixed when a statement starts: a parameter of a prepared
+ * statement, now(), current_date, and what built-in functions that are not
+ * volatile make of them. The plan holds them as expressions, so the reader is
+ * told of such a condition when its scan begins.
+ */
+static bool
+function_may_vary(Oid funcid, void *context)
+{
+	return funcid >= FirstNormalObjectId || func_volatile(funcid) == PROVOLATILE_VOLATILE;
+}
+
+static bool
+not_fixed_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	switch (nodeTag(node))
+	{
+		case T_Param:
+			return ((Param *) node)->paramkind != PARAM_EXTERN;
+		case T_FuncExpr:
+			if (((FuncExpr *) node)->funcretset)
+				return true;
+			break;
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			if (((OpExpr *) node)->opretset)
+				return true;
+			break;
+		case T_Const:
+		case T_List:
+		case T_ScalarArrayOpExpr:
+		case T_BoolExpr:
+		case T_RelabelType:
+		case T_CoerceViaIO:
+		case T_ArrayExpr:
+		case T_NullTest:
+		case T_BooleanTest:
+		case T_CoalesceExpr:
+		case T_SQLValueFunction:
+			break;
+		default:
+			return true;
+	}
+	if (check_functions_in_node(node, function_may_vary, context))
+		return true;
+	return expression_tree_walker(node, not_fixed_walker, context);
+}
+
+static bool
+is_fixed_value(Node *node)
+{
+	return node != NULL && !IsA(node, Const) && !IsA(node, List) &&
+		!not_fixed_walker(node, NULL);
+}
+
+static bool
+has_fixed_value_walker(Node *node, void *context)
+{
+	if (node == NULL || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan))
+		return false;
+	if (is_fixed_value(node))
+		return true;
+	return expression_tree_walker(node, has_fixed_value_walker, context);
+}
+
+/*
+ * Does a condition hold a value the statement fixes when it starts?
+ */
+bool
+lakehouse_has_start_value(List *clauses)
+{
+	return has_fixed_value_walker((Node *) clauses, NULL);
+}
+
+/*
+ * `node` with each such value as a constant. An AND or OR that is only partly
+ * fixed stays as it is: something asks for its value here, not only whether it
+ * is true, and its parts may guard one another.
+ */
+static Node *
+fix_values_mutator(Node *node, void *context)
+{
+	PlanState  *ps = (PlanState *) context;
+
+	if (node == NULL || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan))
+		return node;
+	if (is_fixed_value(node))
+	{
+		ExprState  *state = ExecInitExpr((Expr *) node, ps);
+		int16		typlen;
+		bool		typbyval;
+		bool		isnull;
+		Datum		value;
+
+		get_typlenbyval(exprType(node), &typlen, &typbyval);
+		value = ExecEvalExprSwitchContext(state, ps->ps_ExprContext, &isnull);
+		if (!isnull)
+			value = datumCopy(value, typbyval, typlen);
+		return (Node *) makeConst(exprType(node), exprTypmod(node), exprCollation(node),
+								  typlen, value, isnull, typbyval);
+	}
+	if (is_andclause(node) || is_orclause(node))
+		return node;
+	return expression_tree_mutator(node, fix_values_mutator, context);
+}
+
+/*
+ * The same for a condition a row has to make true. AND and OR go through their
+ * parts in order and stop where PostgreSQL would, so that a part which guards
+ * another from an error still does. A part that is NULL counts as false, which
+ * holds only as long as nothing but AND and OR stands above it.
+ */
+static Node *
+fix_condition(Node *node, PlanState *ps)
+{
+	bool		either = is_orclause(node);
+	List	   *parts = NIL;
+	ListCell   *lc;
+
+	if (!either && !is_andclause(node))
+		return fix_values_mutator(node, ps);
+	foreach(lc, ((BoolExpr *) node)->args)
+	{
+		Node	   *part = fix_condition(lfirst(lc), ps);
+
+		if (IsA(part, Const))
+		{
+			bool		holds = !((Const *) part)->constisnull &&
+				DatumGetBool(((Const *) part)->constvalue);
+
+			if (holds == either)
+				return makeBoolConst(either, false);
+			continue;
+		}
+		parts = lappend(parts, part);
+	}
+	if (parts == NIL)
+		return makeBoolConst(!either, false);
+	if (list_length(parts) == 1)
+		return linitial(parts);
+	return (Node *) (either ? make_orclause(parts) : make_andclause(parts));
+}
+
+/*
+ * The condition with its values fixed, or as it was when one of them raises an
+ * error. The scan may stand where PostgreSQL would never have come to that
+ * value: under a condition on parameters alone, which is checked above the
+ * scan, or in a part of the plan that is not run. PostgreSQL still holds the
+ * condition, and raises the error when it comes to it.
+ */
+static Node *
+fix_condition_quietly(Node *clause, PlanState *ps)
+{
+	MemoryContext context = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	Node	   *volatile fixed = clause;
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(context);
+	PG_TRY();
+	{
+		fixed = fix_condition(clause, ps);
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(context);
+		CurrentResourceOwner = owner;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error;
+
+		MemoryContextSwitchTo(context);
+		error = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(context);
+		CurrentResourceOwner = owner;
+		if (error->sqlerrcode == ERRCODE_QUERY_CANCELED ||
+			error->sqlerrcode == ERRCODE_ASSERT_FAILURE)
+			ReThrowError(error);
+		FreeErrorData(error);
+		fixed = clause;
+	}
+	PG_END_TRY();
+	return fixed;
+}
+
+/*
+ * The predicate of a scan that begins, with the values its statement fixes.
+ * NULL when the plan's own predicate already says all there is.
+ */
+char *
+lakehouse_start_predicate_json(PlanState *ps, TupleDesc tupdesc)
+{
+	List	   *fixed = NIL;
+	ListCell   *lc;
+
+	if (!lakehouse_has_start_value(ps->plan->qual))
+		return NULL;
+	foreach(lc, ps->plan->qual)
+	{
+		Node	   *clause = lfirst(lc);
+
+		if (has_fixed_value_walker(clause, NULL))
+			clause = fix_condition_quietly(clause, ps);
+
+		if (IsA(clause, Const))
+		{
+			/* No row comes through a clause that is false. */
+			if (((Const *) clause)->constisnull || !DatumGetBool(((Const *) clause)->constvalue))
+				return NULL;
+			continue;
+		}
+		fixed = lappend(fixed, clause);
+	}
+	ResetExprContext(ps->ps_ExprContext);
+	return lakehouse_build_predicate_json(tupdesc, fixed, 0);
 }
 
 ForeignScan *

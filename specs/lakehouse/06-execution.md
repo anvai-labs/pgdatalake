@@ -121,6 +121,32 @@ types, and collations whose semantics the byte-order pruner can model:
   local. *(Superseded 2026-12-24: only a comparison and a list of integers were
   admitted, and that list decided no rows.)* A capture-bound managed table
   admits none of these but the list of integers.
+- **Values a statement fixes when it starts.** A parameter of a prepared
+  statement, `now()`, `current_date`, and what built-in functions that are not
+  volatile make of them and of constants, are evaluated once when the scan
+  begins, and the condition is then sent as if it held the constant. So a
+  generic plan skips what a plan for the values would. `AND` and `OR` stop at
+  the part that decides them, and a part that is NULL counts as false there,
+  but not where an expression asks for the truth of the `AND` or `OR` itself,
+  as `(b OR $1) IS NULL` does. A condition with a value that raises an error is
+  not sent with its values: PostgreSQL raises the error if it comes to it,
+  which it does not behind a guard or in a scan that is not run. A value
+  that depends on a row, a join or a subquery, a volatile function and a
+  function that is not built in stay local. `EXPLAIN` without `ANALYZE` shows
+  the predicate as planned. Capture-bound managed tables and a scan with a
+  restriction pushed from a shared CTE keep the planned predicate.
+- **Beginnings of texts.** `LIKE` and `^@` against a constant are sent as the
+  range of the texts that begin with what stands before the first `%` or `_`:
+  from that text up to the same text with its last character raised by one
+  code point. A pattern without a wildcard is an equality. This needs a
+  deterministic collation and a UTF-8 database, but not a byte-ordered one:
+  both operators compare characters by their bytes. A pattern that begins with
+  a wildcard, `NOT LIKE` and `ILIKE` stay local.
+- **`varchar` columns.** PostgreSQL compares them as `text` through a cast that
+  changes no byte, and the reader sees through it. A column declared with a
+  length stays local, as the values it gives can be shorter than the stored
+  ones. *(Superseded 2026-12-24: the cast kept every comparison of such a
+  column local.)*
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
   PostgreSQL itself compares by bytes: those whose locale is `C` or
   `POSIX` (the built-in ones and a named one under the libc provider),
