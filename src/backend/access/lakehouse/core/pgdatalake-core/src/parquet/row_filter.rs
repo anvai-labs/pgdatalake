@@ -1,9 +1,10 @@
 //! Row conditions, evaluated on whole columns of an Arrow batch before
 //! anything is converted for the host.
 //!
-//! A row is dropped only when a condition is false for its value. NULL, a type
-//! without a rule here and a column outside the projection keep the row, and
-//! the host checks its own condition again.
+//! A row is dropped only when a comparison is false for its value, or its
+//! column is or is not NULL against a condition that asks. A comparison with
+//! NULL, a type without a rule here and a column outside the projection keep
+//! the row, and the host checks its own condition again.
 use crate::scan::ScanPredicate;
 use anvai_io_contracts::predicate::{
     date_literal, decimal_literal, timestamp_literal, DecimalLiteral,
@@ -17,6 +18,7 @@ use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
 use arrow::datatypes::{DataType, Int64Type, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
@@ -50,33 +52,103 @@ struct Condition {
     literal: Literal,
 }
 
-/// Conditions that must all hold.
+/// What a row has to meet, as far as the batch can tell.
+#[derive(Clone, Debug)]
+enum Rule {
+    Compare(Condition),
+    /// The column is NULL, or is not.
+    Null {
+        column: usize,
+        wanted: bool,
+    },
+    /// The column equals one of these texts. Each value is looked up once,
+    /// however long the list is.
+    Texts {
+        column: usize,
+        texts: HashSet<String>,
+    },
+    All(Vec<Rule>),
+    Any(Vec<Rule>),
+}
+
+/// Rules that must all hold.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RowFilter {
-    conditions: Vec<Condition>,
+    rules: Vec<Rule>,
 }
 
 impl RowFilter {
     /// Conditions on fields outside the projection stay with the host.
     pub(super) fn compile(predicate: &ScanPredicate, projection: &[&str]) -> Self {
-        let mut filter = Self::default();
-        filter.add(predicate, projection);
-        filter
+        let rules = match Rule::compile(predicate, projection, false) {
+            Some(Rule::All(rules)) => rules,
+            rule => rule.into_iter().collect(),
+        };
+        Self { rules }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.conditions.is_empty()
+        self.rules.is_empty()
     }
 
-    fn add(&mut self, predicate: &ScanPredicate, projection: &[&str]) {
+    /// The rows no rule excludes, or `None` when none applies to this
+    /// batch. `columns` maps a projected column to its place in the batch.
+    pub(super) fn keeps(&self, batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
+        all_keep(&self.rules, batch, columns)
+    }
+}
+
+/// A rule that does not apply excludes nothing beside others.
+fn all_keep(rules: &[Rule], batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
+    rules
+        .iter()
+        .filter_map(|rule| rule.keeps(batch, columns))
+        .reduce(|a, b| &a & &b)
+}
+
+impl Rule {
+    /// `None` for a condition the filter cannot decide. `alternative` is set
+    /// below an OR, where a list of integers is a condition of the host's own:
+    /// what a join adds for coverage stands beside the host's conditions.
+    fn compile(predicate: &ScanPredicate, projection: &[&str], alternative: bool) -> Option<Self> {
         use ScanPredicate as P;
+        let place = |field: &String| projection.iter().position(|name| name == field);
         let (field, op, value) = match predicate {
-            P::PruningOnly(_) | P::IntegerIn { .. } => return,
+            P::PruningOnly(_) => return None,
+            P::IntegerIn { field, keys } => {
+                let column = place(field).filter(|_| alternative)?;
+                let equal = |key: &i64| {
+                    Self::Compare(Condition {
+                        column,
+                        op: Op::Eq,
+                        literal: Literal::Integer(*key),
+                    })
+                };
+                return Some(Self::Any(keys.values().iter().map(equal).collect()));
+            }
             P::And(parts) => {
+                let mut rules = Vec::with_capacity(parts.len());
                 for part in parts {
-                    self.add(part, projection);
+                    match Self::compile(part, projection, alternative) {
+                        Some(Self::All(more)) => rules.extend(more),
+                        rule => rules.extend(rule),
+                    }
                 }
-                return;
+                return (!rules.is_empty()).then_some(Self::All(rules));
+            }
+            P::Or(parts) => {
+                // One part that cannot be decided keeps every row.
+                let rules: Vec<_> = parts
+                    .iter()
+                    .map(|part| Self::compile(part, projection, true))
+                    .collect::<Option<_>>()?;
+                return (!rules.is_empty()).then(|| Self::any(rules));
+            }
+            P::IsNull { field } | P::NotNull { field } => {
+                return Some(Self::Null {
+                    column: place(field)?,
+                    wanted: matches!(predicate, P::IsNull { .. }),
+                })
             }
             P::Eq { field, value } => (field, Op::Eq, value),
             P::Lt { field, value } => (field, Op::Lt, value),
@@ -92,24 +164,76 @@ impl RowFilter {
                 .map(Literal::Date)
                 .or_else(|| timestamp_literal(value).map(Literal::Timestamp))
                 .or_else(|| decimal_literal(value).map(Literal::Decimal)),
-        };
-        let column = projection.iter().position(|name| name == field);
-        if let (Some(column), Some(literal)) = (column, literal) {
-            self.conditions.push(Condition {
-                column,
-                op,
-                literal,
-            });
-        }
+        }?;
+        Some(Self::Compare(Condition {
+            column: place(field)?,
+            op,
+            literal,
+        }))
     }
 
-    /// The rows no condition excludes, or `None` when none applies to this
-    /// batch. `columns` maps a projected column to its place in the batch.
-    pub(super) fn keeps(&self, batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
-        self.conditions
-            .iter()
-            .filter_map(|c| c.keeps(batch.column(columns[c.column])))
-            .reduce(|a, b| &a & &b)
+    /// An OR of `rules`, with the texts one column may equal in one lookup.
+    fn any(rules: Vec<Self>) -> Self {
+        let mut parts: Vec<Self> = Vec::with_capacity(rules.len());
+        for rule in rules {
+            match rule {
+                Self::Compare(Condition {
+                    column,
+                    op: Op::Eq,
+                    literal: Literal::Text(text),
+                }) => {
+                    let known = parts.iter_mut().find_map(|part| match part {
+                        Self::Texts { column: c, texts } if *c == column => Some(texts),
+                        _ => None,
+                    });
+                    if let Some(texts) = known {
+                        texts.insert(text);
+                    } else {
+                        let texts = HashSet::from([text]);
+                        parts.push(Self::Texts { column, texts });
+                    }
+                }
+                rule => parts.push(rule),
+            }
+        }
+        Self::Any(parts)
+    }
+
+    fn keeps(&self, batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
+        match self {
+            Self::Texts { column, texts } => {
+                let column = batch.column(columns[*column]).as_any();
+                // A row that is NULL stays, as for a comparison.
+                if let Some(a) = column.downcast_ref::<StringArray>() {
+                    Some(BooleanBuffer::collect_bool(a.len(), |row| {
+                        a.is_null(row) || texts.contains(a.value(row))
+                    }))
+                } else {
+                    let a = column.downcast_ref::<LargeStringArray>()?;
+                    Some(BooleanBuffer::collect_bool(a.len(), |row| {
+                        a.is_null(row) || texts.contains(a.value(row))
+                    }))
+                }
+            }
+            Self::Compare(condition) => condition.keeps(batch.column(columns[condition.column])),
+            Self::Null { column, wanted } => {
+                let column = batch.column(columns[*column]);
+                Some(match column.logical_nulls() {
+                    Some(valid) if *wanted => !valid.inner(),
+                    Some(valid) => valid.into_inner(),
+                    None => BooleanBuffer::collect_bool(column.len(), |_| !wanted),
+                })
+            }
+            Self::All(rules) => all_keep(rules, batch, columns),
+            Self::Any(rules) => {
+                let mut kept: Option<BooleanBuffer> = None;
+                for rule in rules {
+                    let more = rule.keeps(batch, columns)?;
+                    kept = Some(kept.map_or(more.clone(), |kept| &kept | &more));
+                }
+                kept
+            }
+        }
     }
 }
 
@@ -599,7 +723,7 @@ mod tests {
             assert!(RowFilter::compile(&leaf(Op::Eq, other, json!(1)), &["c"]).is_empty());
         }
         let filter = RowFilter::compile(&leaf(Op::Eq, "ab", json!(1)), &["abc", "a", "ab"]);
-        assert_eq!(filter.conditions[0].column, 2);
+        assert!(matches!(&filter.rules[..], [Rule::Compare(c)] if c.column == 2));
         let hint = ScanPredicate::PruningOnly(Box::new(leaf(Op::Eq, "c", json!(1))));
         assert!(RowFilter::compile(&hint, &["c"]).is_empty());
     }
@@ -626,5 +750,136 @@ mod tests {
         ]);
         let mask = RowFilter::compile(&both, &["b", "a"]).keeps(&batch, &[1, 0]);
         assert_eq!(mask.unwrap().set_indices().collect::<Vec<_>>(), [1]);
+    }
+
+    /// Each condition against each row, by what PostgreSQL makes of it: `None`
+    /// is NULL. A row may go only when the whole is not true, and one that
+    /// comes out false by comparisons and NULL tests alone has to go.
+    #[test]
+    fn or_and_null_tests_drop_what_no_part_admits() {
+        let a = [Some(1), Some(2), None, None, Some(1), Some(3), None];
+        let b = [
+            Some("x"),
+            None,
+            Some("x"),
+            None,
+            Some("y"),
+            Some("y"),
+            Some("y"),
+        ];
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(Int32Array::from(a.to_vec())) as ArrayRef),
+            ("b", Arc::new(StringArray::from(b.to_vec())) as ArrayRef),
+            ("f", Arc::new(Float64Array::from(vec![1.0; 7])) as ArrayRef),
+        ])
+        .unwrap();
+        let eq = |field: &str, value: Value| leaf(Op::Eq, field, value);
+        let null = |field: &str| ScanPredicate::IsNull {
+            field: field.into(),
+        };
+        let not_null = |field: &str| ScanPredicate::NotNull {
+            field: field.into(),
+        };
+        let list = |keys: Vec<i64>| ScanPredicate::IntegerIn {
+            field: "a".into(),
+            keys: keys.try_into().unwrap(),
+        };
+        let kept = |p: &ScanPredicate| -> Option<String> {
+            for from in [0, 3] {
+                let part = batch.slice(from, 7 - from);
+                let whole = RowFilter::compile(p, &["a", "b", "f"]).keeps(&batch, &[0, 1, 2]);
+                let sliced = RowFilter::compile(p, &["a", "b", "f"]).keeps(&part, &[0, 1, 2]);
+                assert_eq!(whole.map(|m| m.slice(from, 7 - from)), sliced, "{p:?}");
+            }
+            let mask = RowFilter::compile(p, &["a", "b", "f"]).keeps(&batch, &[0, 1, 2])?;
+            Some(mask.iter().map(|k| if k { '1' } else { '.' }).collect())
+        };
+        let any = ScanPredicate::Or;
+        let all = ScanPredicate::And;
+        let unknown = || eq("f", json!(1));
+        for (predicate, want) in [
+            (null("a"), Some("..11..1")),
+            (not_null("a"), Some("11..11.")),
+            (null("f"), Some(".......")),
+            (not_null("f"), Some("1111111")),
+            // A comparison with NULL keeps its row for the host.
+            (
+                any(vec![eq("a", json!(1)), eq("a", json!(3))]),
+                Some("1.11111"),
+            ),
+            (any(vec![eq("a", json!(1)), null("b")]), Some("1111 1.1")),
+            (any(vec![null("a"), null("b")]), Some(".111..1")),
+            (
+                any(vec![not_null("a"), eq("b", json!("x"))]),
+                Some("1111 11."),
+            ),
+            (
+                any(vec![
+                    all(vec![eq("a", json!(1)), eq("b", json!("y"))]),
+                    all(vec![null("a"), eq("b", json!("x"))]),
+                ]),
+                Some("..111 .1"),
+            ),
+            (
+                any(vec![eq("b", json!("y")), eq("b", json!("z"))]),
+                Some(".1.1111"),
+            ),
+            (
+                any(vec![
+                    eq("b", json!("x")),
+                    eq("a", json!(3)),
+                    eq("b", json!("z")),
+                ]),
+                Some("1111.11"),
+            ),
+            // A text says nothing about another type, alone or in a list.
+            (any(vec![eq("a", json!("1")), eq("a", json!("2"))]), None),
+            // Below an OR a list is a condition; alone it is coverage.
+            (any(vec![list(vec![2, 3]), null("b")]), Some(".111 .11")),
+            (list(vec![2, 3]), None),
+            // What cannot be decided keeps the rows of an OR, and says
+            // nothing beside an AND.
+            (any(vec![eq("a", json!(1)), unknown()]), None),
+            (
+                any(vec![all(vec![eq("a", json!(1)), unknown()]), null("a")]),
+                Some("1.11 1.1"),
+            ),
+            (
+                all(vec![any(vec![unknown(), null("a")]), null("b")]),
+                Some(".1.1..."),
+            ),
+            (
+                any(vec![
+                    null("a"),
+                    ScanPredicate::PruningOnly(Box::new(null("b"))),
+                ]),
+                None,
+            ),
+            (any(vec![]), None),
+            (all(vec![]), None),
+        ] {
+            let want = want.map(|w| w.replace(' ', ""));
+            assert_eq!(kept(&predicate), want, "{predicate:?}");
+        }
+        let large: ArrayRef = Arc::new(LargeStringArray::from(b.to_vec()));
+        let batch = RecordBatch::try_from_iter([("b", large)]).unwrap();
+        let either = any(vec![eq("b", json!("y")), eq("b", json!("z"))]);
+        let mask = RowFilter::compile(&either, &["b"]).keeps(&batch, &[0]);
+        let mask: Vec<bool> = mask.unwrap().iter().collect();
+        assert_eq!(mask, [false, true, false, true, true, true, true]);
+        // Two columns of texts each keep a list of their own.
+        let (one, two) = (["x", "y", "x", "z"], ["y", "x", "x", "y"]);
+        let batch = RecordBatch::try_from_iter([
+            ("b", Arc::new(StringArray::from(one.to_vec())) as ArrayRef),
+            ("c", Arc::new(StringArray::from(two.to_vec())) as ArrayRef),
+        ])
+        .unwrap();
+        let either = any(vec![eq("b", json!("y")), eq("c", json!("y"))]);
+        let mask = RowFilter::compile(&either, &["b", "c"]).keeps(&batch, &[0, 1]);
+        let mask: Vec<bool> = mask.unwrap().iter().collect();
+        assert_eq!(mask, [true, true, false, true]);
+        // A column the scan does not read is as good as unknown.
+        let outside = any(vec![null("a"), null("elsewhere")]);
+        assert!(RowFilter::compile(&outside, &["a"]).is_empty());
     }
 }

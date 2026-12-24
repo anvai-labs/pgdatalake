@@ -185,7 +185,7 @@ ordinary path's reliance on the partition status of the data file alone.
 | Identity partition | Equality, signed integer interval or admitted membership misses a typed value bound by spec and source ID | Unknown tuple, evolution ambiguity or unsupported transform retains the file |
 | Manifest lower and upper bounds | Disjoint signed interval or no set member in range | Unreadable, inverted or incompatible bounds retain the file. A single valid endpoint can suffice |
 | Exact group min and max | Same exclusion rule after mapping physical leaves to logical fields | Missing, inexact, repeated, unprojected or incompatible leaves keep the group |
-| Null and value counts | Future IS NULL when exact null count is zero, IS NOT NULL when all logical rows are null | Missing counts, nested values and absent-column defaults need a separate proof |
+| Null and value counts | IS NULL when the null count is zero, IS NOT NULL when every row is null | A missing count, a nested column or a column the file lacks keeps the file or group |
 | Distinct count, histograms, sampled summaries, HLL | Cost estimates only | Never exclude a candidate from an estimate |
 | Optional split-block Bloom | Equality or positive IN with every key definitely absent | Any possible hit, unsupported hash or physical representation, unavailable or over-budget block retains coverage |
 | Optional column and offset indexes | Future page exclusion with a matching row interval for every projected leaf | Missing half, malformed offsets, unknown row boundaries or incompatible deletes keep whole groups |

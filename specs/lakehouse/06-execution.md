@@ -85,6 +85,27 @@ types, and collations whose semantics the byte-order pruner can model:
   if a caller passes comparison JSON directly. This includes an integer
   JSON literal applied to a floating column. Floating data can still be
   projected normally.
+- **More than one comparison.** `OR` is admitted as `{"or":[…]}` when every
+  part of it can be sent, and `AND` below it when at least one can. A part is
+  a comparison, a list, a NULL test, or another `OR` or `AND`. An `OR` skips a
+  file, a row group or a row only when each part of it excludes it, so one
+  part the reader cannot decide for a file or a column keeps it. `IN` and
+  `= ANY` against a constant list are the `OR` of their equalities, by the
+  rules of the element type; a NULL in the list is left out, as it can never
+  make the condition true. A list of integers also goes as a membership, by
+  which Bloom filters decide. An `OR` or a list of more than 64 parts is not
+  sent. `IS NULL` and `IS NOT NULL` of a column are admitted as
+  `{"op":"is_null"}` and `{"op":"not_null"}` for a column of any type. A file
+  is skipped by the counts of its manifest entry: no NULL, or nothing but
+  NULL. A row group is skipped by its own NULL count in the same way. A
+  missing count, a nested column and a column the file lacks decide nothing,
+  and neither do partition values. The row filter reads what the column gives
+  each row, the initial default included. A `boolean` column alone or below
+  `NOT`, which is how PostgreSQL writes a comparison with `true` or `false`,
+  goes as an equality. `NOT` of anything else, `<>` and `NOT IN` stay local.
+  *(Superseded 2026-12-24: only a comparison and a list of integers were
+  admitted, and that list decided no rows.)* A capture-bound managed table
+  admits none of these but the list of integers.
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
   PostgreSQL itself compares by bytes: those whose locale is `C` or
   `POSIX` (the built-in ones and a named one under the libc provider),

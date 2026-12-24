@@ -11,6 +11,15 @@ pub enum ScanPredicate {
     /// Restrict physical coverage only. The host retains the exact join.
     PruningOnly(Box<ScanPredicate>),
     And(Vec<ScanPredicate>),
+    /// At least one must hold. A part that cannot be decided leaves the whole
+    /// undecided, and an empty list excludes nothing.
+    Or(Vec<ScanPredicate>),
+    IsNull {
+        field: String,
+    },
+    NotNull {
+        field: String,
+    },
     /// Membership is coverage only. The host checks the original list.
     IntegerIn {
         field: String,

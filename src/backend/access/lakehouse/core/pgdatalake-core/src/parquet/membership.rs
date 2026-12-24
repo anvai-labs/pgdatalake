@@ -28,7 +28,10 @@ fn membership(pred: &ScanPredicate) -> Option<(&str, Keys<'_>)> {
         ScanPredicate::And(parts) => parts.iter().find_map(membership),
         ScanPredicate::Eq { field, value } => Some((field, Keys::One(value.as_i64()?))),
         ScanPredicate::IntegerIn { field, keys } => Some((field, Keys::List(keys.values()))),
-        ScanPredicate::Lt { .. }
+        ScanPredicate::Or(_)
+        | ScanPredicate::IsNull { .. }
+        | ScanPredicate::NotNull { .. }
+        | ScanPredicate::Lt { .. }
         | ScanPredicate::Le { .. }
         | ScanPredicate::Gt { .. }
         | ScanPredicate::Ge { .. } => None,

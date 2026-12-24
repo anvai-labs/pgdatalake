@@ -310,6 +310,11 @@ def manifest_with_bounds():
                                                 avro_field("value", field_id + 2, "bytes")])
         data_field["type"]["fields"].append(avro_field(name, field_id,
             {"type": "array", "logicalType": "map", "items": entries}, optional=True))
+    for name, field_id, key_id in (("value_counts", 109, 119), ("null_value_counts", 110, 121)):
+        entries = avro_record(name + "_entry", [avro_field("key", key_id, "int"),
+                                                avro_field("value", key_id + 1, "long")])
+        data_field["type"]["fields"].append(avro_field(name, field_id,
+            {"type": "array", "logicalType": "map", "items": entries}, optional=True))
     return manifest_schema
 
 

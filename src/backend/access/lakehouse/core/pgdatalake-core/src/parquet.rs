@@ -2437,8 +2437,33 @@ fn truth_of(holds: Option<bool>) -> RgTruth {
     }
 }
 
-/// AND-tree over leaf truths; OR (when added to the vocabulary) composes
-/// by dual.
+/// Can a row group hold a row whose `field` is NULL, or one where it is not?
+/// A writer that gives no count decides nothing. The caller admits only files
+/// of flat columns, where each row has one value or NULL.
+fn rg_null_truth(
+    field: &str,
+    want_null: bool,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> RgTruth {
+    let nulls = names
+        .iter()
+        .position(|name| !name.is_empty() && *name == field)
+        .and_then(|index| rg.columns().get(index))
+        .and_then(parquet::file::metadata::ColumnChunkMetaData::statistics)
+        .and_then(parquet::file::statistics::Statistics::null_count_opt)
+        .and_then(|nulls| i64::try_from(nulls).ok());
+    match nulls {
+        Some(nulls) if nulls <= rg.num_rows() => truth_of(Some(if want_null {
+            nulls > 0
+        } else {
+            nulls < rg.num_rows()
+        })),
+        _ => RgTruth::Unknown,
+    }
+}
+
+/// AND and OR over leaf truths.
 fn rg_pred_truth(
     pred: &ScanPredicate,
     rg: &parquet::file::metadata::RowGroupMetaData,
@@ -2458,6 +2483,23 @@ fn rg_pred_truth(
             }
             t
         }
+        P::Or(v) => {
+            let mut t = if v.is_empty() {
+                RgTruth::Unknown
+            } else {
+                RgTruth::NoMatch
+            };
+            for p in v {
+                match rg_pred_truth(p, rg, names) {
+                    RgTruth::Match => return RgTruth::Match,
+                    RgTruth::Unknown => t = RgTruth::Unknown,
+                    RgTruth::NoMatch => {}
+                }
+            }
+            t
+        }
+        P::IsNull { field } => rg_null_truth(field, true, rg, names),
+        P::NotNull { field } => rg_null_truth(field, false, rg, names),
         P::IntegerIn { field, keys } => {
             let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, names) else {
                 return RgTruth::Unknown;
@@ -8493,6 +8535,81 @@ mod tests {
             truth("number", "lt", serde_json::json!(5)),
             RgTruth::NoMatch
         );
+    }
+
+    /// A row group goes by its NULL counts only where the writer gives one that
+    /// fits it, and by an OR only when every part of it excludes the group.
+    #[test]
+    fn null_counts_and_alternatives_decide_for_row_groups() {
+        use parquet::basic::Type as Physical;
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::Statistics;
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let column = Type::primitive_type_builder("a", Physical::INT32);
+        let fields = vec![Arc::new(column.build().unwrap())];
+        let group = Type::group_type_builder("schema").with_fields(fields);
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(group.build().unwrap())));
+        let row_group = |bounds: Option<(i32, i32)>, nulls: Option<Option<u64>>| {
+            let mut chunk = ColumnChunkMetaData::builder(schema.column(0));
+            if let Some(nulls) = nulls {
+                let (min, max) = bounds.unzip();
+                chunk = chunk.set_statistics(Statistics::int32(min, max, None, nulls, false));
+            }
+            RowGroupMetaData::builder(schema.clone())
+                .set_num_rows(10)
+                .set_column_metadata(vec![chunk.build().unwrap()])
+                .build()
+                .unwrap()
+        };
+        let truth = |group: &RowGroupMetaData, text: &str| {
+            let predicate = serde_json::from_str(text).unwrap();
+            let predicate = crate::scan::predicate_from_json(&predicate).unwrap();
+            rg_pred_truth(&predicate, group, &["a"])
+        };
+        let (yes, no, unknown) = (RgTruth::Match, RgTruth::NoMatch, RgTruth::Unknown);
+        let (null, value) = (
+            r#"{"op":"is_null","field":"a"}"#,
+            r#"{"op":"not_null","field":"a"}"#,
+        );
+        for (nulls, is_null, not_null) in [
+            (Some(Some(0)), no, yes),
+            (Some(Some(3)), yes, yes),
+            (Some(Some(10)), yes, no),
+            (Some(Some(11)), unknown, unknown),
+            (Some(None), unknown, unknown),
+            (None, unknown, unknown),
+        ] {
+            let group = row_group(None, nulls);
+            assert_eq!(truth(&group, null), is_null, "{nulls:?}");
+            assert_eq!(truth(&group, value), not_null, "{nulls:?}");
+        }
+        let group = row_group(Some((5, 9)), Some(Some(0)));
+        let (below, inside, elsewhere) = (
+            r#"{"op":"lt","field":"a","value":5}"#,
+            r#"{"op":"eq","field":"a","value":7}"#,
+            r#"{"op":"eq","field":"b","value":7}"#,
+        );
+        for (parts, want) in [
+            (vec![below, null], no),
+            (vec![below, inside], yes),
+            (vec![inside, below], yes),
+            (vec![below, elsewhere], unknown),
+            (vec![elsewhere, below], unknown),
+            (vec![elsewhere, inside], yes),
+        ] {
+            let any = format!(r#"{{"or":[{}]}}"#, parts.join(","));
+            assert_eq!(truth(&group, &any), want, "{any}");
+        }
+        assert_eq!(
+            rg_pred_truth(&ScanPredicate::Or(vec![]), &group, &["a"]),
+            unknown
+        );
+        // A name taken out of the pruning map decides nothing.
+        let test = ScanPredicate::IsNull {
+            field: String::new(),
+        };
+        assert_eq!(rg_pred_truth(&test, &group, &[""]), unknown);
     }
 
     /// A decimal's bounds in bytes count when the writer calls both exact. Some
