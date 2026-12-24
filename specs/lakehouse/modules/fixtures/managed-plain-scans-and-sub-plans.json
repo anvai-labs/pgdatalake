@@ -180,6 +180,7 @@
   "median_s": "Median of samples_s, here their mean.",
   "other_cpus": "CPUs busy on the host outside the measured server, sampled every 15 s during the timed pass.",
   "queries_ok, driver_errors": "The driver's counts for the timed pass.",
+  "query": "The TPC-DS query number.",
   "ratio": "Managed median_s over foreign median_s.",
   "rows": "Rows the query returned.",
   "samples_s": "Wall-clock seconds of the two timed executions, in order: a first execution and the one after an unrecorded warm-up.",

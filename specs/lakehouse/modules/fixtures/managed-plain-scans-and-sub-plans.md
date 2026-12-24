@@ -31,8 +31,11 @@ the previous receipt's.
   and one EXPLAIN ANALYZE. The face that goes first alternates by query. A
   median is the mean of a first and a warm execution; the first is the larger
   on 46 of 60 arms.
-- **Order.** The face that ran first loads the shared caches, and the second
-  finds them filled. Each query has one fixed order, so its ratio of medians
+- **Order.** The face that ran first likely loads the shared caches for the
+  second. In the timed executions and the warm-up the first face read 6.70 GB
+  from the disk cache and the object store, the second 2.55 GB. The second had
+  no disk-cache hit on 27 of 30 queries; q4, q14 and q15 are the exceptions, and
+  on q4 both faces read about 2.3 GB, so this does not explain its ratio. Each query has one fixed order, so its ratio of medians
   carries that bias, in either direction. The previous receipt used the same
   order, so its ratios carry it too. Geometric means of the ratios:
 
@@ -102,7 +105,7 @@ so their equal digests show little. Both faces plan the same number of workers
 on 29 queries; q58 plans 6 on the foreign face and 4 on the managed one. q14 and q15
 plan the same and launched one apart.
 All samples are in [the JSON record](managed-plain-scans-and-sub-plans.json),
-which defines its fields and holds the timeline.
+which defines its numeric fields and holds the timeline.
 
 ## What remains
 
@@ -110,10 +113,12 @@ which defines its fields and holds the timeline.
   are more than 15% behind: q4 (1.23×), q10 (1.19×), q26 (1.65×), q30 (1.26×), q60 (1.34×), q62 (1.27×), q68 (1.35×), q79 (1.16×).
   All but q10 ran the managed face first, and both faster queries, q1 and
   q58, ran the foreign one first. By the second samples 5 of the 8 stay
-  behind: q4 (1.27×), q10 (1.17×), q26 (1.17×), q60 (1.27×), q62 (1.17×). Of these only
-  q60 was also more than 15% behind by the second samples of the previous
-  receipt, q10 aside. Three others pass 15% by the second samples alone:
-  q6 (1.18×), q15 (1.20×), q27 (1.16×). A run with both orders per query would settle the rest.
+  behind: q4 (1.27×), q10 (1.17×), q26 (1.17×), q60 (1.27×), q62 (1.17×).
+  Three others pass 15% by the second samples alone:
+  q6 (1.18×), q15 (1.20×), q27 (1.16×).
+  q10 aside, two queries are more than 15% behind by the second samples of
+  both receipts: q6 (1.17×, then 1.18×) and q60 (1.30×, then 1.27×).
+  A run with both orders per query would settle the rest.
 - **q99 is slow on both faces**, for the reason the previous receipt gives.
 
 ## Cost
