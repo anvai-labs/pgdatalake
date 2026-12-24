@@ -24,10 +24,14 @@ and 18 and the features each omits", decided in
    macro includes `pg_compat.h` first, and `check-shared-sources` fails
    when a shared source tests a `LAKEHOUSE_*` name that is not defined:
    an undefined macro would read as 0 and drop the feature without a
-   message.
+   message. The check sees what the stock build compiles. It does not
+   see a fork-only source, a branch under `#ifndef LAKEHOUSE_STOCK_FDW`
+   or an `#ifdef` test; the fork build has its tests only.
 4. The stock [`Makefile`](../../../src/backend/access/lakehouse/stock/Makefile)
    accepts a `pg_config` whose version starts with `17.`, `18.` or `19.`
-   and refuses any other, including pre-releases.
+   and refuses any other, including pre-releases. On 17 it refuses 17.0
+   to 17.5: `fdw_stats.c` calls `all_rows_selectable`, which the server
+   headers declare from 17.6 on.
 
 ## Shims
 
@@ -47,7 +51,7 @@ Version tests in shared sources, without a shim:
 - `cte_pred_pushdown.c`: the `WindowFunc.ignore_nulls` check. The field and
   the `IGNORE NULLS` syntax do not exist on 18.
 - `batch_fill.c`: a text input difference between stock 19 and the fork.
-  It predates this module and is the same on 18 and 19.
+  It predates this module and is the same on 17, 18 and 19.
 - `fdw_plan.c`: the disabled-nodes argument of the three path constructor
   calls, from PostgreSQL 18 on (see the 17 table below).
 
@@ -96,7 +100,7 @@ with the grouping range table entry that PostgreSQL 18 added.
 |---|---|
 | CTE pivot (`lakehouse.cte_pivot`) | Not built. The setting is not defined. |
 | CTE predicate pushdown (`lakehouse.cte_predicate_pushdown`) | Not built. The setting is not defined. |
-| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | Not built. The settings are not defined. |
+| Grouped membership and group estimates (`lakehouse.grouped_membership`, `lakehouse.group_estimates`) | `grouped_membership.c` is not built and the settings are not defined. The group estimate and pair statistics functions in `fdw_distinct.c` are compiled and cannot be reached. |
 | Distinct refresh (`lakehouse.refresh_distinct`) | The function exists and raises `0A000`: it stores its result with `pg_restore_attribute_stats`, which PostgreSQL 18 added. |
 
 The aggregate pull-up stays on.
@@ -118,9 +122,11 @@ on 18. The same run built the package on PostgreSQL 18.7 and 19.0,
 installed it into private copies of those installs and passed the same
 19 fixtures on each.
 
-That run has no ICU, and CI's lanes for 17 and 18 are built without ICU
-and without assertions: the non-deterministic branch of the collation
-shim has not run on 17.
+The 17 and 18 builds of that run have no ICU, and CI's lanes for 17 and
+18 are built without ICU and without assertions. The second review of
+the change built 17.12 with ICU and reported that
+`text-order-pushdown-check.py --require-icu` passed there; no lane
+repeats that run.
 
 The PostgreSQL 18 evidence follows.
 

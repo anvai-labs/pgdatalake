@@ -8,8 +8,13 @@ shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
 
 PG_CONFIG ?= pg_config
-ifeq ($(filter 17.% 18.% 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
+pg_version := $(word 2,$(shell $(PG_CONFIG) --version))
+ifeq ($(filter 17.% 18.% 19.%,$(pg_version)),)
 $(error The stock lakehouse package requires a PostgreSQL 17, 18 or 19 pg_config)
+endif
+# all_rows_selectable() is declared from 17.6 on.
+ifneq ($(filter 17.0 17.1 17.2 17.3 17.4 17.5,$(pg_version)),)
+$(error The stock lakehouse package requires PostgreSQL 17.6 or later on 17; found $(pg_version))
 endif
 
 lake_dir := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
