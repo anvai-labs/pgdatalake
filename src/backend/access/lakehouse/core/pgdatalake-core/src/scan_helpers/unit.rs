@@ -1,8 +1,9 @@
 //! One file per call, with a private cursor. The pool owns scheduling,
 //! backpressure and joining. No thread is started by this module.
 
+use super::ColumnViews;
 use crate::memory::front::{self, ExecutionPermit};
-use crate::parquet::{BatchParts, ColumnViews, ParquetRows};
+use crate::parquet::{BatchParts, ParquetRows};
 use crate::published_reader::RowGroupStats;
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
 use crate::scan::ScanPredicate;
@@ -35,14 +36,14 @@ impl FileBatch {
                  live_idx,
                  index_credit,
                  data,
-                 view,
+                 cols,
              }| Self {
                 file,
                 start_abs,
                 live_idx,
                 index_credit,
                 data,
-                view,
+                view: cols.map(ColumnViews::new),
             },
         ))
     }

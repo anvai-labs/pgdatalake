@@ -1,5 +1,5 @@
 use super::*;
-use crate::scan_helpers::TIMEOUT;
+use crate::scan_helpers::{ColumnViews, TIMEOUT};
 use arrow::array::{ArrayRef, BinaryArray, Int64Array};
 use arrow::record_batch::RecordBatch;
 use std::cell::Cell;
@@ -61,7 +61,7 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
             &["n".into()],
             &(0..b.data.num_rows() as u32).collect::<Vec<_>>(),
         );
-        Some(crate::parquet::ColumnViews::new(cols.unwrap()))
+        Some(ColumnViews::new(cols.unwrap()))
     };
     let mut b = batch(0, 0);
     let bare = b.charge().unwrap();

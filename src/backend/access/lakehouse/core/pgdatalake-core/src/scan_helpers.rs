@@ -1,5 +1,7 @@
 //! Bounded decoder threads for one scan (module 06m).
 
+mod column_views;
+pub(crate) use column_views::ColumnViews;
 mod output;
 pub(crate) use output::OutputBatch;
 mod pool;
