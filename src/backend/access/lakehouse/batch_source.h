@@ -11,6 +11,8 @@
 #ifndef LAKEHOUSE_BATCH_SOURCE_H
 #define LAKEHOUSE_BATCH_SOURCE_H
 
+#include "pg_compat.h"
+
 #include "batch_fill.h"
 #include "join_filter.h"
 #include "lakehouse.h"

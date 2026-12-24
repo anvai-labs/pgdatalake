@@ -14,8 +14,6 @@
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"

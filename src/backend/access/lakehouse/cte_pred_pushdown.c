@@ -55,6 +55,8 @@
 #include "cte_pred_pushdown.h"
 #include "lakehouse_fdw.h"
 
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
+
 #define CTE_PRED_MAX_DISJUNCTS 16
 
 typedef struct CteOuterRefCtx
@@ -2683,3 +2685,14 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 
 	return any_applied;
 }
+
+#else
+
+/* The rewrite is not built on this major: no clause is one it wrote. */
+bool
+lakehouse_cte_pred_is_pushed(Expr *clause)
+{
+	return false;
+}
+
+#endif							/* LAKEHOUSE_PG_HAS_GROUP_RTE */

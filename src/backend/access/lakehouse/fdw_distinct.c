@@ -301,8 +301,10 @@ distinct_check_import(Relation rel)
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_SCHEMA, get_namespace_name(nsp));
 	if (object_aclcheck(NamespaceRelationId, PG_CATALOG_NAMESPACE, caller, ACL_USAGE) != ACLCHECK_OK)
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_SCHEMA, "pg_catalog");
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 	if (object_aclcheck(ProcedureRelationId, F_PG_RESTORE_ATTRIBUTE_STATS, caller, ACL_EXECUTE) != ACLCHECK_OK)
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FUNCTION, "pg_restore_attribute_stats");
+#endif
 }
 
 /*
@@ -626,6 +628,11 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 	int64		remaining = (int64) limit_mb * 1024 * 1024;
 	char		errbuf[1024];
 
+#if !LAKEHOUSE_PG_HAS_GROUP_RTE
+	/* pg_restore_attribute_stats, which stores the result, is newer. */
+	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("lakehouse.refresh_distinct requires PostgreSQL 18 or later")));
+#endif
 	PreventCommandIfReadOnly("lakehouse.refresh_distinct");
 	PreventCommandIfParallelMode("lakehouse.refresh_distinct");
 	InitMaterializedSRF(fcinfo, 0);

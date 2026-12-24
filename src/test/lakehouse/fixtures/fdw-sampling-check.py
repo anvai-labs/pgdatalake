@@ -134,19 +134,32 @@ def check(sql, endpoint, calls, identity):
         CREATE FOREIGN TABLE events (serial_id bigint, bucket bigint, sensor integer, label text)
           SERVER scoped OPTIONS (table 'sampling.events', snapshot_id '501');
     """)
+    grouped = int(sql("SHOW server_version_num")) >= 180000
+    if not grouped:
+        # PostgreSQL 17 has no grouping range table entry: grouped membership
+        # is not built and its setting is not defined. The plan decisions
+        # below are skipped there; the ANALYZE passes still run.
+        try:
+            sql("SHOW lakehouse.grouped_membership")
+        except RuntimeError as error:
+            assert 'unrecognized configuration parameter "lakehouse.grouped_membership"' in str(error), error
+        else:
+            raise AssertionError("lakehouse.grouped_membership is defined on PostgreSQL 17")
     query = """WITH pairs AS (SELECT a.bucket FROM events a, events b
                     WHERE a.bucket=b.bucket AND a.sensor<>b.sensor)
                SELECT count(*) FROM events WHERE bucket IN (SELECT bucket FROM pairs)
                  AND bucket IN (SELECT bucket FROM pairs)"""
 
     def decision(source, expected, role=""):
+        if not grouped:
+            return
         before = len(calls)
         plan = sql(f"SET lakehouse.stats_source={source}; "
                    f"{role} EXPLAIN (COSTS OFF, VERBOSE) {query}")
         assert len(calls) == before, calls[before:]
         assert ("Filter: (count(DISTINCT" in plan) == expected, plan
 
-    assert sql("SHOW lakehouse.grouped_membership") == "auto"
+    assert not grouped or sql("SHOW lakehouse.grouped_membership") == "auto"
     decision("dynamic", False)
     for budget in (64, 1, 64):
         start = len(calls)
@@ -174,6 +187,8 @@ def check(sql, endpoint, calls, identity):
             decision("dynamic", True)
         print(budget, len(files), count, stats)
 
+    if not grouped:
+        return
     sql("""CREATE ROLE sampling_reader;
         GRANT USAGE ON FOREIGN SERVER scoped TO sampling_reader;
         GRANT SELECT(bucket,sensor) ON events TO sampling_reader;

@@ -38,6 +38,8 @@
 #include "lakehouse_fdw.h"
 #include "read_planning.h"
 
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
+
 /* Require a flat comma list, without hidden join aliases or other readers. */
 static bool
 flat_select(Query *q)
@@ -662,3 +664,5 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 	emit_grouped_producer(body, key, value, gt);
 	return true;
 }
+
+#endif							/* LAKEHOUSE_PG_HAS_GROUP_RTE */

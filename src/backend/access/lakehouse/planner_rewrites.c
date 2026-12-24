@@ -23,6 +23,10 @@
 #include "cte_pivot.h"
 #include "cte_pred_pushdown.h"
 
+bool		lakehouse_group_estimates = false;
+
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
+
 enum
 {
 	MEMBERSHIP_OFF,
@@ -30,7 +34,6 @@ enum
 	MEMBERSHIP_FORCE
 };
 
-bool		lakehouse_group_estimates = false;
 static int	grouped_membership_mode = MEMBERSHIP_AUTO;
 static const struct config_enum_entry membership_options[] = {
 	{"off", MEMBERSHIP_OFF, false},
@@ -96,9 +99,12 @@ static bool lakehouse_cte_pivot_enabled = true;
 static bool lakehouse_cte_pred_pushdown_enabled = true;
 #endif
 
+#endif							/* LAKEHOUSE_PG_HAS_GROUP_RTE */
+
 void
 lakehouse_cte_pivot_guc_init(void)
 {
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 	DefineCustomBoolVariable("lakehouse.group_estimates",
 							 "Collect and use paired integer statistics for grouped distinct counts.",
 							 "Applies to two-column refresh_distinct calls in key, value order and new plans.",
@@ -122,9 +128,11 @@ lakehouse_cte_pivot_guc_init(void)
 							 lakehouse_cte_pred_pushdown_enabled,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
+#endif
 }
 
 #ifdef LAKEHOUSE_STOCK_FDW
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 /*
  * A loaded stock backend plans unrelated statements too. Require a direct
  * scan through our handler in the candidate CTE and decline other wrappers.
@@ -169,6 +177,7 @@ stock_pivot_scope(List *leaves)
 	}
 	return found;
 }
+#endif
 
 static planner_hook_type previous_planner_hook;
 
@@ -178,7 +187,11 @@ lakehouse_fdw_planner(Query *parse, const char *query_string,
 {
 	lakehouse_agg_pullup(parse);
 	return lakehouse_plan_with_pivot(previous_planner_hook,
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 									 (lakehouse_cte_pivot_enabled || grouped_membership_mode != MEMBERSHIP_OFF) ? lakehouse_cte_target(parse, NULL) : parse,
+#else
+									 parse,
+#endif
 									 parse,
 									 query_string, cursor_options, params, es);
 }
@@ -193,6 +206,7 @@ lakehouse_fdw_install_planner_hook(void)
 }
 #endif
 
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 /*
  * A bare count(*) over one ordinary subquery has no per-row expressions,
  * no other consumers and no siblings. Each aggregate preserves a planner
@@ -242,6 +256,7 @@ lakehouse_cte_target(Query *parse, Index *level)
 		*level = depth;
 	return q;
 }
+#endif
 
 /*
  * The fork calls here after collecting CTE statistics on the original
@@ -252,16 +267,19 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 						  const char *query_string, int cursor_options,
 						  ParamListInfo params, ExplainState *es)
 {
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 #ifdef LAKEHOUSE_STOCK_FDW
 	LakehousePivotScope in_scope = stock_pivot_scope;
 #else
 	LakehousePivotScope in_scope = NULL;
+#endif
 #endif
 	bool		checked_any_value = false;
 	List	   *checked_procs = NIL;
 	ListCell   *lc;
 	PlannedStmt *result;
 
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
 	if (grouped_membership_mode != MEMBERSHIP_OFF &&
 		lakehouse_grouped_membership_apply(target, &checked_procs, grouped_membership_mode == MEMBERSHIP_FORCE))
 		elog(DEBUG1, "lakehouse: grouped membership applied");
@@ -273,6 +291,7 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 	if (lakehouse_cte_pred_pushdown_enabled &&
 		lakehouse_cte_pred_pushdown_apply(parse))
 		elog(DEBUG1, "lakehouse count_exec: cte-pred-pushdown applied");
+#endif
 
 	if (previous)
 		result = lakehouse_call_planner(previous, parse, query_string, cursor_options, params, es);

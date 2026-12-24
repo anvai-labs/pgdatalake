@@ -8,8 +8,8 @@ shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
 
 PG_CONFIG ?= pg_config
-ifeq ($(filter 18.% 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
-$(error The stock lakehouse package requires a PostgreSQL 18 or 19 pg_config)
+ifeq ($(filter 17.% 18.% 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
+$(error The stock lakehouse package requires a PostgreSQL 17, 18 or 19 pg_config)
 endif
 
 lake_dir := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)

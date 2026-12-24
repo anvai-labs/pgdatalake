@@ -9,8 +9,6 @@
 #ifndef LAKEHOUSE_HELPER_SOURCE_H
 #define LAKEHOUSE_HELPER_SOURCE_H
 
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
 
 #include "batch_source.h"
 #include "scan_helper_admission.h"

@@ -179,7 +179,7 @@ flowchart LR
 | M1 · REST catalog client, OAuth2, SigV4 | R1. OAuth2 reaches SQL options and SigV4 signs REST requests for the Glue profile. |
 | M1 · Metadata model, v2 and v3 | R1 |
 | M1 · S3 file IO, range GETs, footer parsing | R1. Session tokens, vended credentials, AWS addressing and provider-neutral storage options are added here. |
-| M1 · `lakehouse_fdw` | R1, with builds for PostgreSQL 17 and 18 and the features each omits. *(2026-12-24: the PostgreSQL 18 build exists, [module 06n](modules/06n-pg-compat.md); 17 is open.)* |
+| M1 · `lakehouse_fdw` | R1, with builds for PostgreSQL 17 and 18 and the features each omits. *(2026-12-24: the PostgreSQL 18 and 17 builds exist, [module 06n](modules/06n-pg-compat.md).)* |
 | M1 · Type matrix, read side | R1 |
 | M1 · Gate | Its TPC-DS part is the R1 gate above, and the conformance read half and the Trino-written table are R1. The hosted isolation and external TLS run belongs to the operator ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)) and R1 does not wait for it. |
 | M2 · `lakehouse` TableAM | R2, on stock PostgreSQL through explicit attachment. |

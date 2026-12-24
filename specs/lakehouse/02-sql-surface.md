@@ -254,7 +254,7 @@ the same RTE field once M2 lands; external-table semantics above are final.
 ## Pinned integer distinct counts
 
 Version 1.47 and stock 1.5-fdw add
-`lakehouse.refresh_distinct(target regclass, key_columns text[], max_file_mib integer)`.
+`lakehouse.refresh_distinct(target regclass, key_columns text[], max_file_mib integer)` (2026-12-24: raises `0A000` on the PostgreSQL 17 stock package, [module 06n](modules/06n-pg-compat.md)).
 The strict, volatile, parallel-unsafe function runs with the caller's
 rights. PUBLIC has no EXECUTE privilege. It returns one row per key in
 input order with `column_name text`, `snapshot_id bigint`, `files_read bigint`,
@@ -370,12 +370,12 @@ repeated inner `GroupAggregate` loops (the `q15`/`q82`/`q68` shapes), and
 quadratic `Materialize` loops when correlated multi-key joins underestimate
 one side.
 
-**`lakehouse.group_estimates`** (`PGC_USERSET`, default `off` on both
+**`lakehouse.group_estimates`** (2026-12-24: not on the PostgreSQL 17 stock package, [module 06n](modules/06n-pg-compat.md)) (`PGC_USERSET`, default `off` on both
 hosts) enables collection on explicit two-column distinct refreshes
 and use in new plans for grouped distinct counts. Column order matters.
 See [setup, scope and caveats](08-maintenance.md#42-estimate-groups-with-multiple-values).
 
-**`lakehouse.grouped_membership`** (`PGC_USERSET`, default `auto` on both
+**`lakehouse.grouped_membership`** (2026-12-24: not on the PostgreSQL 17 stock package, [module 06n](modules/06n-pg-compat.md)) (`PGC_USERSET`, default `auto` on both
 hosts) controls a cost-based rewrite of a repeated self-join CTE used
 only in positive integer key membership tests on pinned lakehouse foreign
 tables. On stock PG19, have an administrator
@@ -393,7 +393,7 @@ Skew or stale statistics can make grouping slower. Replan prepared
 queries with `DISCARD PLANS` after changing the setting. See
 [spec 19, entry 4](19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join).
 
-`lakehouse.cte_predicate_pushdown` (`PGC_USERSET`, default `on` on the fork,
+`lakehouse.cte_predicate_pushdown` (2026-12-24: not on the PostgreSQL 17 stock package, [module 06n](modules/06n-pg-compat.md)) (`PGC_USERSET`, default `on` on the fork,
 `off` on stock PG19) wraps a multiply-referenced, non-recursive, volatile-free
 CTE (`CTEMaterializeDefault`, all references direct in a volatile-free outer
 `FROM`) with

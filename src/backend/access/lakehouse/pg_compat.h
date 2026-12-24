@@ -15,13 +15,22 @@
 #include "postgres.h"
 
 #include "commands/explain.h"
+#if PG_VERSION_NUM >= 180000
+#include "commands/explain_format.h"
 #include "commands/explain_state.h"
+#include "storage/waiteventset.h"
+#else
+#include "storage/latch.h"
+#endif
 #include "nodes/memnodes.h"
 #include "nodes/params.h"
 #include "nodes/plannodes.h"
+#include "executor/executor.h"
 #include "optimizer/planner.h"
 #include "storage/dsm_registry.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
@@ -31,6 +40,14 @@
  * them.
  */
 #define LAKEHOUSE_PG_HAS_PATH_STRATEGY (PG_VERSION_NUM >= 190000)
+
+/*
+ * The grouping range table entry (RTE_GROUP): the CTE pivot, the CTE
+ * predicate pushdown and grouped membership read or build queries in that
+ * shape.  The distinct refresh stores what it counts with
+ * pg_restore_attribute_stats, which arrived in the same major.
+ */
+#define LAKEHOUSE_PG_HAS_GROUP_RTE (PG_VERSION_NUM >= 180000)
 
 #if PG_VERSION_NUM >= 190000
 
@@ -45,7 +62,7 @@
 #define lakehouse_named_segment(name, size, init, found) \
 	GetNamedDSMSegment((name), (size), (init), (found), NULL)
 
-#else							/* PostgreSQL 18 */
+#else							/* PostgreSQL 18 and older */
 
 #define lakehouse_call_planner(fn, parse, query_string, cursor_options, params, es) \
 	((void) (es), (fn) ((parse), (query_string), (cursor_options), (params)))
@@ -99,8 +116,10 @@ attribute_is_analyzable(Relation onerel, int attnum, Form_pg_attribute attr,
 
 	if (attr->attisdropped)
 		return false;
+#ifdef ATTRIBUTE_GENERATED_VIRTUAL
 	if (attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 		return false;
+#endif
 	atttuple = SearchSysCache2(ATTNUM, ObjectIdGetDatum(RelationGetRelid(onerel)),
 							   Int16GetDatum(attnum));
 	if (!HeapTupleIsValid(atttuple))
@@ -115,6 +134,38 @@ attribute_is_analyzable(Relation onerel, int attnum, Form_pg_attribute attr,
 		*p_attstattarget = attstattarget;
 	return true;
 }
+
+#endif
+
+#if PG_VERSION_NUM >= 180000
+
+#define lakehouse_collation_is_c(collid) \
+	(pg_newlocale_from_collation(collid)->collate_is_c)
+#define lakehouse_collation_is_deterministic(collid) \
+	(pg_newlocale_from_collation(collid)->deterministic)
+
+/* ExecutorRun and its hook take three arguments. */
+#define LAKEHOUSE_EXECUTOR_RUN_ONCE_PARAM
+#define LAKEHOUSE_EXECUTOR_RUN_ONCE_ARG
+
+#else							/* PostgreSQL 17 */
+
+#define pg_noreturn _Noreturn
+
+/*
+ * The locale of a libc default collation is a null pointer on this major:
+ * ask the catalog and the older helper instead of reading the struct.
+ */
+#define lakehouse_collation_is_c(collid) lc_collate_is_c(collid)
+#define lakehouse_collation_is_deterministic(collid) \
+	get_collation_isdeterministic(collid)
+
+/* The same operator class lookup under its older name. */
+#define get_op_index_interpretation(opno) get_op_btree_interpretation(opno)
+
+/* ExecutorRun and its hook take a fourth argument. */
+#define LAKEHOUSE_EXECUTOR_RUN_ONCE_PARAM , bool execute_once
+#define LAKEHOUSE_EXECUTOR_RUN_ONCE_ARG , execute_once
 
 #endif
 

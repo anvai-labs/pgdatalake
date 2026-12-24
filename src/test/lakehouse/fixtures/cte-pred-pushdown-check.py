@@ -990,6 +990,18 @@ def main():
     name = "ctepd_" + os.urandom(4).hex()
     sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
     try:
+        if int(sql(name, "SHOW server_version_num")) < 180000:
+            # PostgreSQL 17: the rewrite is not built; only that its setting
+            # is not defined.
+            sql(name, "CREATE EXTENSION lakehouse")
+            try:
+                sql(name, "LOAD 'anvai_lake_fdw'; SHOW lakehouse.cte_predicate_pushdown")
+            except RuntimeError as error:
+                assert 'unrecognized configuration parameter "lakehouse.cte_predicate_pushdown"' in str(error), error
+            else:
+                raise AssertionError("lakehouse.cte_predicate_pushdown is defined on PostgreSQL 17")
+            print("cte-pred-pushdown-check: ok (PostgreSQL 17: not built, no setting)")
+            return 0
         sql(name, "CREATE EXTENSION lakehouse;\n" + SETUP)
         default_guc = sql(name, "SHOW lakehouse.cte_predicate_pushdown")
         if default_guc == "off":

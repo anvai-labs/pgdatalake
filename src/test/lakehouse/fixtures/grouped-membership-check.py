@@ -196,6 +196,18 @@ def main():
         objects, ddl = stock.iceberg("membership", db, Path(tmp), tables, {"signals": bounds})
         with stock.origins(objects) as (endpoint, calls), admission.cluster(
                 args.bindir, args.module, 4) as sql:
+            if int(sql("SHOW server_version_num")) < 180000:
+                # PostgreSQL 17: the rewrite is not built; only that its
+                # setting is not defined.
+                sql("CREATE EXTENSION lakehouse")
+                try:
+                    sql("LOAD 'anvai_lake_fdw'; SHOW lakehouse.grouped_membership")
+                except RuntimeError as error:
+                    assert 'unrecognized configuration parameter "lakehouse.grouped_membership"' in str(error), error
+                else:
+                    raise AssertionError("lakehouse.grouped_membership is defined on PostgreSQL 17")
+                print("grouped membership: not built on PostgreSQL 17, no setting")
+                return
             check(sql, endpoint, ddl, calls)
 
 
