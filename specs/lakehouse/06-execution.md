@@ -44,8 +44,24 @@ types, and collations whose semantics the byte-order pruner can model:
   and file bounds decide by it for a `date` field only. Row-group statistics and
   the row filter decide where the file itself stores the column as a date,
   whatever the type of the field. `infinity` and `-infinity` stay local,
-  and so does a date compared with a timestamp. Timestamp comparisons remain
-  local until the contract conveys their units and rounding. A capture-bound
+  and so does a date compared with a timestamp. A `timestamp` or
+  `timestamptz` column against a finite constant of its own kind is admitted
+  as `{"timestamp": N}`, microseconds since 1970-01-01. Identity partitions
+  and file bounds decide by it for a `timestamp` or `timestamptz` field only:
+  not for `timestamp_ns`, whose bounds count nanoseconds, and not by a
+  partition value a manifest holds in milliseconds, or in days from before the
+  field became a timestamp. The statistics of a row
+  group and the row filter decide where the file counts the column as a
+  timestamp, in any unit. The reader gives PostgreSQL microseconds and cuts a
+  nanosecond value toward zero; each layer applies the same rule before it
+  compares. `infinity` stays local, and so does a comparison of one kind with
+  the other, which goes through the session's time zone, and a constant later
+  than 294247-01-10 04:00:54.775807, the last moment 64 bits can count from
+  1970. A column declared with fewer than six digits behind the point keeps
+  its comparisons local too: PostgreSQL rounds each of its values to that
+  many digits before it compares.
+  *(Superseded 2026-12-23: timestamp comparisons stayed local until the contract conveyed
+  their units and rounding.)* A capture-bound
   managed table still admits integer comparisons alone.
   *(Superseded 2026-12-23: date comparisons stayed local too.)* Floating
   predicates remain with the host. Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
@@ -136,7 +152,10 @@ load at scan planning (eager; small relative to data) into
   Ignore a position row for a different partition or an older delete.
   A partition value stored as a date counts in that comparison.
   *(Superseded 2026-12-23: it was left out, so a position delete filed under
-  another day still applied.)*
+  another day still applied.)* So does one stored as a timestamp in
+  microseconds, the unit Iceberg writes, beside another one. A value in
+  milliseconds is left out, as it was, and a moment beside a day is no evidence
+  of a mismatch.
   A matching row outside the file's declared row count is an error.
   Keep the pruned target's sequence, count and bound partition for this
   check when position rows exist. Do not open the skipped data file or
@@ -151,7 +170,8 @@ load at scan planning (eager; small relative to data) into
 - **v3 deletion vectors** use the manifest selection and visibility rules
   in [v3 conformance](14-v3-conformance.md). An applicable vector already
   includes inherited position deletes. A contradictory manifest reference
-  is an error. Only the historical ordinary single-vector fallback reads a
+  is an error, a vector filed under another partition value than its data file
+  included. Only the historical ordinary single-vector fallback reads a
   complete container and it checks the declared object length.
 
 **Predicate pruning.** Data files can be excluded by partition evidence or

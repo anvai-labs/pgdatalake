@@ -47,6 +47,14 @@ pub fn date_literal(value: &serde_json::Value) -> Option<i32> {
     i32::try_from(object.get("date")?.as_i64()?).ok()
 }
 
+/// The microseconds since 1970-01-01 of a timestamp constant, written
+/// `{"timestamp": N}`. The unit is part of the value, as for a date.
+#[must_use]
+pub fn timestamp_literal(value: &serde_json::Value) -> Option<i64> {
+    let object = value.as_object().filter(|object| object.len() == 1)?;
+    object.get("timestamp")?.as_i64()
+}
+
 impl ScanPredicate {
     /// True when this predicate restricts physical file/row-group coverage only
     /// and compiles to no row-level filter inside the Parquet decoder.
@@ -269,7 +277,30 @@ pub fn bind(schema: &Schema, terms: &[IntegerPredicate]) -> Option<ScanPredicate
 
 #[cfg(test)]
 mod tests {
-    use super::{IntegerBuildDomain, INTEGER_SET_MAX};
+    use super::{timestamp_literal, IntegerBuildDomain, INTEGER_SET_MAX};
+    use serde_json::json;
+
+    /// The unit is part of the value: nothing else is a moment.
+    #[test]
+    fn a_timestamp_constant_names_its_unit() {
+        for micros in [0, -1, i64::MIN, i64::MAX] {
+            assert_eq!(
+                timestamp_literal(&json!({ "timestamp": micros })),
+                Some(micros)
+            );
+        }
+        for other in [
+            json!(0),
+            json!({ "date": 0 }),
+            json!({ "timestamp": 1.5 }),
+            json!({ "timestamp": u64::MAX }),
+            json!({ "timestamp": null }),
+            json!({ "timestamp": 1, "zone": "x" }),
+            json!({}),
+        ] {
+            assert_eq!(timestamp_literal(&other), None, "{other}");
+        }
+    }
 
     /// A build may have any number of rows; the summary may not grow with it.
     #[test]

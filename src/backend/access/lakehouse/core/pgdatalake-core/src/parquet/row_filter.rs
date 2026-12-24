@@ -5,14 +5,15 @@
 //! without a rule here and a column outside the projection keep the row, and
 //! the host checks its own condition again.
 use crate::scan::ScanPredicate;
-use anvai_io_contracts::predicate::date_literal;
+use anvai_io_contracts::predicate::{date_literal, timestamp_literal};
 use arrow::array::{
     Array, BooleanArray, Date32Array, Datum, Int32Array, Int64Array, LargeStringArray, Scalar,
-    StringArray,
+    StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Int64Type, TimeUnit};
 use arrow::record_batch::RecordBatch;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +31,8 @@ enum Literal {
     Boolean(bool),
     /// Days since 1970-01-01.
     Date(i32),
+    /// Microseconds since 1970-01-01.
+    Timestamp(i64),
     /// Compared by its UTF-8 bytes. The host sends one only under a collation
     /// that agrees with them.
     Text(String),
@@ -81,7 +84,9 @@ impl RowFilter {
             serde_json::Value::Number(n) => n.as_i64().map(Literal::Integer),
             serde_json::Value::Bool(b) => Some(Literal::Boolean(*b)),
             serde_json::Value::String(s) => Some(Literal::Text(s.clone())),
-            value => date_literal(value).map(Literal::Date),
+            value => date_literal(value)
+                .map(Literal::Date)
+                .or_else(|| timestamp_literal(value).map(Literal::Timestamp)),
         };
         let column = projection.iter().position(|name| name == field);
         if let (Some(column), Some(literal)) = (column, literal) {
@@ -125,6 +130,33 @@ impl Condition {
             }
             (DataType::Date32, Literal::Date(day)) => {
                 self.compare(&column, &Date32Array::new_scalar(*day))
+            }
+            (DataType::Timestamp(unit, _), Literal::Timestamp(micros)) => {
+                // What the host makes of each value, in microseconds. It cuts
+                // a nanosecond value toward zero.
+                let as_micros = match unit {
+                    TimeUnit::Second => {
+                        let a = column.as_any().downcast_ref::<TimestampSecondArray>()?;
+                        a.unary::<_, Int64Type>(|v| v.wrapping_mul(1_000_000))
+                    }
+                    TimeUnit::Millisecond => {
+                        let a = column
+                            .as_any()
+                            .downcast_ref::<TimestampMillisecondArray>()?;
+                        a.unary::<_, Int64Type>(|v| v.wrapping_mul(1_000))
+                    }
+                    TimeUnit::Microsecond => {
+                        let a = column
+                            .as_any()
+                            .downcast_ref::<TimestampMicrosecondArray>()?;
+                        a.unary::<_, Int64Type>(|v| v)
+                    }
+                    TimeUnit::Nanosecond => {
+                        let a = column.as_any().downcast_ref::<TimestampNanosecondArray>()?;
+                        a.unary::<_, Int64Type>(|v| v / 1_000)
+                    }
+                };
+                self.compare(&as_micros, &Int64Array::new_scalar(*micros))
             }
             (DataType::Boolean, Literal::Boolean(b)) => {
                 self.compare(&column, &BooleanArray::new_scalar(*b))
@@ -177,6 +209,13 @@ mod tests {
     }
 
     const OPS: [Op; 5] = [Op::Eq, Op::Lt, Op::Le, Op::Gt, Op::Ge];
+
+    /// What the host makes of a stored timestamp, in microseconds.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Host(i64);
+
+    /// A column, the values it stores, and what the host makes of each.
+    type MomentColumn = (ArrayRef, Vec<Option<i64>>, fn(i64) -> i64);
 
     fn holds<T: Ord>(op: Op, a: &T, b: &T) -> bool {
         match op {
@@ -277,6 +316,116 @@ mod tests {
             &[i32::MIN, -1, 0, 10_957, i32::MAX],
             |day| json!({ "date": day }),
         );
+        // A timestamp column in each unit the host can meet. `Host` is what the
+        // host makes of a stored value, in microseconds: it multiplies seconds
+        // and milliseconds and cuts nanoseconds toward zero.
+        let columns: Vec<MomentColumn> = vec![
+            (
+                Arc::new(TimestampSecondArray::from(vec![
+                    Some(-1),
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(1_709_164_496),
+                ])),
+                vec![Some(-1), None, Some(0), Some(1), Some(1_709_164_496)],
+                |v| v.wrapping_mul(1_000_000),
+            ),
+            (
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(-1_999),
+                    Some(-1_000),
+                    None,
+                    Some(-999),
+                    Some(0),
+                    Some(1_000),
+                    Some(1_709_164_496_789),
+                ])),
+                vec![
+                    Some(-1_999),
+                    Some(-1_000),
+                    None,
+                    Some(-999),
+                    Some(0),
+                    Some(1_000),
+                    Some(1_709_164_496_789),
+                ],
+                |v| v.wrapping_mul(1_000),
+            ),
+            (
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(i64::MIN),
+                    Some(-1_000),
+                    None,
+                    Some(999),
+                    Some(0),
+                    Some(1_000),
+                    Some(i64::MAX),
+                ])),
+                vec![
+                    Some(i64::MIN),
+                    Some(-1_000),
+                    None,
+                    Some(999),
+                    Some(0),
+                    Some(1_000),
+                    Some(i64::MAX),
+                ],
+                |v| v,
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(-9_223_372_036_854),
+                    Some(-1_999),
+                    Some(-1_001),
+                    None,
+                    Some(-999),
+                    Some(1),
+                    Some(9_223_372_036_854),
+                ])),
+                vec![
+                    Some(-9_223_372_036_854),
+                    Some(-1_999),
+                    Some(-1_001),
+                    None,
+                    Some(-999),
+                    Some(1),
+                    Some(9_223_372_036_854),
+                ],
+                |v| v / 1_000,
+            ),
+            // The same cut, in a column that names a time zone.
+            (
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(-1_999), None, Some(1)])
+                        .with_timezone("+00:00"),
+                ),
+                vec![Some(-1_999), None, Some(1)],
+                |v| v / 1_000,
+            ),
+        ];
+        let literals = [
+            i64::MIN,
+            -2_000,
+            -1_000,
+            -999,
+            -1,
+            0,
+            1,
+            999,
+            1_000,
+            i64::MAX,
+        ];
+        for (column, stored, host) in columns {
+            let hosts: Vec<Option<Host>> =
+                stored.iter().map(|v| v.map(|v| Host(host(v)))).collect();
+            check(
+                &column,
+                &hosts,
+                &literals.map(Host),
+                |moment: &Host| json!({ "timestamp": moment.0 }),
+            );
+        }
         let flags = [Some(true), None, Some(false), Some(true), Some(false), None];
         check(
             &(Arc::new(BooleanArray::from(flags.to_vec())) as ArrayRef),
@@ -335,6 +484,25 @@ mod tests {
         }
         let floats = Arc::new(Float64Array::from(vec![1.0, f64::NAN])) as ArrayRef;
         assert_eq!(kept(floats, Op::Gt, json!(1)), None);
+        // A moment against a column of another kind, and any other constant
+        // against a moment.
+        let stamps = Arc::new(TimestampMicrosecondArray::from(vec![1, 2])) as ArrayRef;
+        for literal in [json!({ "date": 1 }), json!(1), json!(true)] {
+            assert_eq!(kept(stamps.clone(), Op::Eq, literal), None);
+        }
+        let days = Arc::new(Date32Array::from(vec![1, 2])) as ArrayRef;
+        let numbers = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+        for column in [days, numbers] {
+            assert_eq!(kept(column, Op::Eq, json!({ "timestamp": 1 })), None);
+        }
+        for literal in [
+            json!({ "timestamp": 1.5 }),
+            json!({ "timestamp": u64::MAX }),
+            json!({ "timestamp": null }),
+            json!({ "timestamp": 1, "zone": "x" }),
+        ] {
+            assert!(RowFilter::compile(&leaf(Op::Eq, "c", literal), &["c"]).is_empty());
+        }
         let numbers = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
         for literal in [json!("1"), json!(true)] {
             assert_eq!(kept(numbers.clone(), Op::Eq, literal), None);

@@ -706,6 +706,10 @@ fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_js
         V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) | V::Date(_) => {
             avro_to_json(value)
         }
+        // A moment names its unit, in the form of a timestamp constant: a day
+        // filed while the field was a date is a plain number and never meets it.
+        // Some older manifests hold a moment in milliseconds; it is left out.
+        V::TimestampMicros(micros) => Some(serde_json::json!({ "timestamp": micros })),
         _ => None,
     }
 }
@@ -1026,6 +1030,14 @@ mod tests {
             (V::Null, Some(serde_json::Value::Null)),
             (V::TimeMillis(5), None),
             (V::Double(1.5), None),
+            // A moment in microseconds, as Iceberg stores it.
+            (
+                V::TimestampMicros(1_709_164_496_789_012),
+                Some(serde_json::json!({ "timestamp": 1_709_164_496_789_012_i64 })),
+            ),
+            // One in milliseconds, as older manifests hold it: left out, since
+            // no layer here changes it to microseconds.
+            (V::TimestampMillis(1_709_164_496_789), None),
         ] {
             assert_eq!(partition_pruning_value(&value), want, "{value:?}");
         }
