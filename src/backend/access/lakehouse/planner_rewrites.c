@@ -42,7 +42,7 @@ static const struct config_enum_entry membership_options[] = {
 /*
  * Compare equivalent CTE producers before core path construction. Charge
  * sorting and the shared spool once, then a tuple visit per reference.
- * cost_sort does not inspect root or pathkeys on either supported host.
+ * cost_sort does not inspect root or pathkeys on any supported host.
  * Common scan costs cancel. Core still selects the physical paths.
  */
 static Cost

@@ -155,7 +155,7 @@ class Qualification(unittest.TestCase):
                     self.assertEqual(environment.read_text(), "")
 
     def test_independent_lanes_and_required_check(self):
-        integration = ("aws-storage-contract", "fork-tests", "stock-tests")
+        integration = ("aws-storage-contract", "fork-tests", "stock-tests", "stock-pg18-tests")
         for name in integration:
             self.assertEqual(JOBS[name]["needs"], "changes")
             self.assertEqual(JOBS[name]["if"], "needs.changes.outputs.integration == 'true'")
@@ -163,7 +163,8 @@ class Qualification(unittest.TestCase):
         self.assertEqual(set(gate["needs"]), {"changes", *integration})
         self.assertEqual(gate["if"], "always() && (needs.changes.result != 'success' || needs.changes.outputs.integration != 'false')")
         check, = gate["steps"]
-        results = dict(PLAN="changes", AWS="aws-storage-contract", FORK="fork-tests", STOCK="stock-tests")
+        results = dict(PLAN="changes", AWS="aws-storage-contract", FORK="fork-tests", STOCK="stock-tests",
+                       STOCK18="stock-pg18-tests")
         for var, job in results.items():
             self.assertEqual(check["env"][var], "${{ needs." + job + ".result }}")
         states = ("success", "skipped", "cancelled", "failure")

@@ -50,7 +50,7 @@ The publisher/recovery worker binary must be built first:
 | `catalog-reply-loss-check.py` | The lost-reply barrier around catalog acceptance |
 | `fdw-direct-write-check.py` | FDW direct append (module 05b F1–F11): commit, rollback and savepoint, COPY across the batch and file-size boundaries, a moved `main`, a cancel, permissions and the definer view, every refusal, a lost reply, `pg_dump`, two tables with a failing second commit, the fragmentation canary — against a commit-capturing fake origin (`--stock` for the stock PG19 package) |
 | `scoped-read-check.py` | Login runner semantics (`login()` returns lists of lines; `sqlstate=` kwarg) — imported by the SQL drills |
-| `fdw-count-check.py` | Stock-PG19 read-only package: COUNT elision + pinned reads (needs a **separate stock PG19 cluster**, `COUNT_FORK_SMOKE=1` for the fork variant) |
+| `fdw-count-check.py` | Stock read-only package: COUNT elision + pinned reads (needs a **separate stock PG19 or PG18 cluster**, `COUNT_FORK_SMOKE=1` for the fork variant) |
 | `pinned-reader-io-check.py` | Pinned reader request counts and bounded reads |
 | `stock-fdw-check.py` | Stock FDW package read path |
 | `publication_fixture.py` | Shared helpers: `sql()`, gateway/`HDR`/`SEG` constants |

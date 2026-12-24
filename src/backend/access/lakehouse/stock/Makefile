@@ -8,8 +8,7 @@ shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
 
 PG_CONFIG ?= pg_config
-pg_major := $(firstword $(subst ., ,$(subst devel, ,$(subst beta, ,$(subst rc, ,$(word 2,$(shell $(PG_CONFIG) --version)))))))
-ifeq ($(filter 18 19,$(pg_major)),)
+ifeq ($(filter 18.% 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
 $(error The stock lakehouse package requires a PostgreSQL 18 or 19 pg_config)
 endif
 

@@ -63,6 +63,7 @@ PR to either tier   -> sentinel
                                -> aws-storage-contract -+
                                -> fork-tests -----------+-> build-and-test
                                -> stock-tests ----------+
+                               -> stock-pg18-tests -----+
 manual datalake-ci  -> all qualification jobs and their required checks
 PR touching lakehouse sources or the package
                     -> stock-package quickstart (not a required check)

@@ -800,11 +800,11 @@ jobs:
           fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
           fixture-ghcr-token: ${{ github.token }}
 
-      - name: Fetch unmodified PostgreSQL 18 (REL_18_STABLE, reports 18.7)
+      - name: Fetch unmodified PostgreSQL 18.7 for the stock package
         uses: actions/checkout@v4
         with:
           repository: postgres/postgres
-          ref: efa2572579c48c302821a0fc3e6bb91def38264b
+          ref: f5c41f6681c910b3f69951bf6fb97c6d74605d25
           path: build/stock-pg18-src
           persist-credentials: false
 
@@ -843,7 +843,8 @@ jobs:
           python3 $fixtures/fdw-analyze-visible-check.py
           python3 $fixtures/writer-options-check.py
           python3 $fixtures/file-inventory-check.py
-          python3 $fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-pg18-reader.json"
+          # no receipt: the stock reader receipt contract names PostgreSQL 19
+          python3 $fixtures/stock-fdw-check.py
           python3 $fixtures/stock-pivot-check.py
           PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
             python3 $fixtures/cte-pred-pushdown-check.py
@@ -858,14 +859,6 @@ jobs:
           python3 $fixtures/fdw-join-pruning-check.py
           python3 $fixtures/text-order-pushdown-check.py
           python3 $fixtures/date-pushdown-check.py
-
-      - name: Retain the PostgreSQL 18 reader receipt
-        uses: actions/upload-artifact@v4
-        with:
-          name: stock-pg18-reader-receipt
-          path: ${{ runner.temp }}/stock-pg18-reader.json
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Upload PostgreSQL 18 logs on failure
         if: failure()

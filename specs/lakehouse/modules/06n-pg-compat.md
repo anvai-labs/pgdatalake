@@ -1,8 +1,8 @@
 # Stock package on more than one PostgreSQL major
 
-**2026-12-24 · PostgreSQL 18 implemented; PostgreSQL 17 is a design target.**
-The stock package builds against released PostgreSQL 18 and 19 from the same
-shared sources. The differences between the majors are in one header,
+**2026-12-24 · PostgreSQL 18 implemented; PostgreSQL 17 not started.**
+The stock package builds against PostgreSQL 18 and 19 from the same shared
+sources. Most differences between the majors are in one header,
 [`pg_compat.h`](../../../src/backend/access/lakehouse/pg_compat.h). This is
 the first step of the
 [R1 train](../12-roadmap.md#release-trains) item "builds for PostgreSQL 17
@@ -12,16 +12,17 @@ and 18 and the features each omits", decided in
 ## Rules
 
 1. A shared source names a shim from `pg_compat.h`. It does not test
-   `PG_VERSION_NUM` for an interface that has a shim there. The two
-   interfaces without a shim are marked in the table.
+   `PG_VERSION_NUM` for an interface that has a shim there. The version
+   tests that remain in shared sources are listed below the table.
 2. A shim keeps the newest major's call shape. The fork and PostgreSQL 19
    take the first branch of every block.
 3. A feature that a major cannot carry is switched off as a whole by a
-   `LAKEHOUSE_PG_HAS_*` macro: its code is not built and its settings do not
-   exist on that major. This module names each such feature, and a fixture
-   checks on that major that the setting is absent.
+   `LAKEHOUSE_PG_HAS_*` macro, and this module names it. Its settings are
+   not defined on that major, and a fixture checks there that `SHOW` of
+   each setting fails.
 4. The stock [`Makefile`](../../../src/backend/access/lakehouse/stock/Makefile)
-   refuses a `pg_config` of any other major.
+   accepts a `pg_config` whose version starts with `18.` or `19.` and
+   refuses any other, including pre-releases.
 
 ## Shims
 
@@ -29,11 +30,19 @@ and 18 and the features each omits", decided in
 |---|---|---|
 | Planner hook and `standard_planner` | Take the `ExplainState`. | Do not. `lakehouse_call_planner` drops the argument; `LAKEHOUSE_DEFINE_PLANNER_HOOK` defines the function that core calls, which passes NULL on. |
 | `GetNamedDSMSegment` | The initializer takes a caller argument. | It does not. `lakehouse_named_segment` and `LAKEHOUSE_SEGMENT_INIT_ARGS` hide the difference; no caller passes an argument. |
-| `cost_material` | Takes an `enabled` flag. | Does not. No shim: the read-planning check allows no macro that names a core coster, so the one caller tests the version. |
 | `MemoryContextUnregisterResetCallback` | In core. | A static copy of the same list walk. |
 | `attribute_is_analyzable` | In core. | A static copy of the same three rules. |
 | `ExplainState` type name | Declared by `commands/explain.h`. | Declared by `commands/explain_state.h`, which `pg_compat.h` includes. |
-| `WindowFunc.ignore_nulls` | Checked by the CTE predicate pushdown. | The field and the syntax do not exist. No shim: the one check tests the version and is not built. |
+
+Version tests in shared sources, without a shim:
+
+- `planner_rewrites.c`: `cost_material` takes an `enabled` flag from
+  PostgreSQL 19 on. The read-planning check allows no macro that names a
+  core coster, so the one caller tests the version.
+- `cte_pred_pushdown.c`: the `WindowFunc.ignore_nulls` check. The field and
+  the `IGNORE NULLS` syntax do not exist on 18.
+- `batch_fill.c`: a text input difference between stock 19 and the fork.
+  It predates this module and is the same on 18 and 19.
 
 ## Features PostgreSQL 18 omits
 
@@ -42,36 +51,48 @@ Both need planner interfaces that PostgreSQL 19 added
 
 | Feature | What it needs | On PostgreSQL 18 |
 |---|---|---|
-| Nested-loop guard (`lakehouse.nestloop_guard`) | Path generation strategies and `join_path_setup_hook`. | Not built. The setting does not exist. The planner may choose an unmaterialized nested loop over a remote inner input where PostgreSQL 19 would not. |
-| Join-count estimates (`lakehouse.join_count_estimates`, `join_count_capture`, `join_count_session`) | Planner extension state, `joinrel_setup_hook` and `planner_shutdown_hook`. | Not built. None of the three settings exists. Runtime join-key pruning then never runs for a plan that depends on the role. |
+| Nested-loop guard (`lakehouse.nestloop_guard`) | Path generation strategies and `join_path_setup_hook`. | Not built. The setting is not defined. |
+| Join-count estimates (`lakehouse.join_count_estimates`, `join_count_capture`, `join_count_session`) | Planner extension state, `joinrel_setup_hook` and `planner_shutdown_hook`. | The planner half is not built. The capture half is compiled and can never run, because none of the three settings is defined. |
+
+The package does not reserve the `lakehouse.` prefix. On 18, PostgreSQL
+therefore accepts `SET` and `ALTER SYSTEM SET` of an omitted setting as a
+placeholder that nothing reads; `SHOW` in a session that has not set it
+fails.
 
 The grouped-membership cost estimate sets a path strategy mask on
 PostgreSQL 19 and leaves the join data zeroed on 18.
 
 ## Evidence (2026-12-24)
 
-PostgreSQL 18 was built from the `REL_18_STABLE` branch at commit
-`efa2572579c4` (it reports 18.7). On that build, 19 of the fixtures of CI's
-stock job passed on one workstation run: file-open admission, distinct
-refresh, sampling, grouped membership, visible ANALYZE, writer options,
-file inventory, the stock reader receipt, the CTE pivot, CTE predicate
-pushdown, aggregate pull-up, count, parallel scan, the nested-loop guard
-fixture (which on 18 checks only that the setting is absent), direct
-writes, decimal virtual slots, join pruning, text order pushdown and date
+One workstation run, on PostgreSQL 18.7 built from the `REL_18_7` tag
+(commit `f5c41f6681c9`), of 19 fixtures from CI's stock job. All 19
+passed: file-open admission, distinct refresh, sampling, grouped
+membership, visible ANALYZE, writer options, file inventory, the stock
+reader fixture, the CTE pivot, CTE predicate pushdown, aggregate pull-up,
+count, parallel scan, the nested-loop guard fixture, direct writes,
+decimal virtual slots, join pruning, text order pushdown and date
 pushdown. The same sources compiled against PostgreSQL 19.0.
+
+Two of these fixtures do less on 18. The nested-loop guard fixture checks
+that the setting is not defined and stops; none of its plan and result
+comparisons runs. The join-count part of the distinct fixture creates its
+tables, checks that the three settings are not defined and stops.
 
 Not run on PostgreSQL 18: the embedded-reader fixtures, the performance
 probes, the scoped TLS fixture, dump and restore across majors, and any
-benchmark. No plan was compared between the two majors.
+benchmark. No plan was compared between the two majors. The
+[stock reader receipt](10-downstream-handoff.md) names the PostgreSQL 19
+profile alone: both fixtures that write a receipt refuse `--receipt` on
+18, and no receipt exists for 18.
 
 The `stock-pg18-tests` job in
 [the workflow](../../../.github/workflows/datalake-ci.yml) repeats the
-build and those fixtures on every change.
+build at the same tag and those fixtures whenever the integration suites
+are selected, and `build-and-test` requires it.
 
-## PostgreSQL 17 (design target)
+## PostgreSQL 17
 
-A text search of the shared sources found three more headers that
-PostgreSQL 17 lacks: `commands/explain_format.h`,
-`commands/explain_state.h` and `storage/waiteventset.h`. No compile against
-PostgreSQL 17 has been tried. The roadmap expects 17 to omit also the CTE
-and group rewrites and the distinct refresh; that is not decided here.
+No compile against PostgreSQL 17 has been tried. A text search of the
+shared sources found three more headers that it lacks:
+`commands/explain_format.h`, `commands/explain_state.h` and
+`storage/waiteventset.h`. Which features 17 omits is not decided.

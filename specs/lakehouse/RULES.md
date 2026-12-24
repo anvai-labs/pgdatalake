@@ -74,8 +74,8 @@ reserve merge commits for sync sources alone. The independent review in
 the verification shell so all `gh` commands here target the fork. On both
 branches require `sentinel` and the `datalake-ci` checks `changes`,
 `rust-checks` and `build-and-test` on the current PR head. The last check
-requires success from `aws-storage-contract`, `fork-tests` and
-`stock-tests` when integration is selected (doc 10 §1a). Verify the PR
+requires success from `aws-storage-contract`, `fork-tests`,
+`stock-tests` and `stock-pg18-tests` when integration is selected (doc 10 §1a). Verify the PR
 run, including the actual build for syncs, with
 `gh run list --workflow datalake-ci`. Upstream's
 `CI for PostgreSQL` and push smoke tests cannot certify the integration.
