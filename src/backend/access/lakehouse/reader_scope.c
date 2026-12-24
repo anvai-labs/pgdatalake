@@ -40,14 +40,18 @@
 #include "postgres.h"
 
 #include "access/parallel.h"
+#include "access/transam.h"
 #include "access/xact.h"
-#include "commands/prepare.h"
+#include "catalog/pg_proc.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 
 #include "lakehouse_fdw.h"
 #include "read_planning.h"
@@ -276,128 +280,200 @@ limit_scan_gather(PlanState *node, void *context)
 }
 
 /*
- * Planning cycles open now, one inside another, and utility commands running
- * now that only read.
+ * Whether `source` is the statement the client sent. One a function runs has
+ * a text of its own, also where nothing that asks is around it: while a
+ * statement is parsed or bound (the CHECK of a domain a literal or a
+ * parameter has), in a deferred trigger at the commit, or in a process with
+ * no client.
  */
-int			lakehouse_planning_depth = 0;
-static int	reading_commands = 0;
-
-/* Whether a statement of this backend is running now. */
 static bool
-running_scope(void)
+is_clients_own(const char *source)
 {
-	for (int i = 0; i < n_tracked_scopes; i++)
+	return debug_query_string != NULL && source != NULL &&
+		strcmp(debug_query_string, source) == 0;
+}
+
+/* The mark lakehouse_mark_plan leaves on a plan. */
+#define READS_ALONE "lakehouse_reads_alone"
+
+/*
+ * A function that could read a table by a query of its own, or change
+ * something: any that is not built in, any VOLATILE one, and the built-in
+ * ones the server calls STABLE that run a query (the XML mappings of a
+ * table) or the input function of a type they are given by name.
+ */
+static bool
+may_read_or_write(Oid funcid, void *context)
+{
+	switch (funcid)
 	{
-		if (tracked_scopes[i].running)
+		case F_PG_INPUT_IS_VALID:
+		case F_PG_INPUT_ERROR_INFO:
+		case F_TABLE_TO_XML:
+		case F_TABLE_TO_XMLSCHEMA:
+		case F_TABLE_TO_XML_AND_XMLSCHEMA:
+		case F_SCHEMA_TO_XML:
+		case F_SCHEMA_TO_XMLSCHEMA:
+		case F_SCHEMA_TO_XML_AND_XMLSCHEMA:
+		case F_DATABASE_TO_XML:
+		case F_DATABASE_TO_XMLSCHEMA:
+		case F_DATABASE_TO_XML_AND_XMLSCHEMA:
+			return true;
+		default:
+			return funcid >= FirstUnpinnedObjectId ||
+				func_volatile(funcid) == PROVOLATILE_VOLATILE;
+	}
+}
+
+static bool
+any_not_built_in(List *oids)
+{
+	foreach_oid(oid, oids)
+	{
+		if (oid >= FirstUnpinnedObjectId)
 			return true;
 	}
 	return false;
 }
 
 /*
- * Whether `source` is what the client sent, or runs inside something that is
- * served: a statement or a command being run, or a planning cycle. Those
- * tell for themselves whether they ask, and what runs inside them follows.
- *
- * What is left is a statement a function runs while nothing of the client's
- * is planned or run: while a statement is parsed or bound (the CHECK of a
- * domain a literal or a parameter has), in a deferred trigger at the commit,
- * or in a process with no client. What it reads may be stored, and nothing
- * else says so: the client's text is not its text.
+ * Whether anything in a query could run another query. A type that is not
+ * built in counts, wherever a value gets it: its input, output or cast
+ * function, or the CHECK of a domain in it, may.
  */
 static bool
-runs_for_client(const char *source)
+runs_more(Node *node, void *context)
 {
-	if (reading_commands > 0 || lakehouse_planning_depth > 0)
+	Oid			type = InvalidOid;
+
+	if (node == NULL)
+		return false;
+	if (check_functions_in_node(node, may_read_or_write, context))
 		return true;
-	if (running_scope())
-		return true;
-	return debug_query_string != NULL && source != NULL &&
-		strcmp(debug_query_string, source) == 0;
+	switch (nodeTag(node))
+	{
+		case T_Query:
+			{
+				Query	   *query = (Query *) node;
+
+				if (query->commandType != CMD_SELECT || query->hasModifyingCTE)
+					return true;
+				return query_tree_walker(query, runs_more, context,
+										 QTW_EXAMINE_SORTGROUP);
+			}
+		case T_RangeTblFunction:
+			if (any_not_built_in(((RangeTblFunction *) node)->funccoltypes))
+				return true;
+			break;
+		case T_TableFunc:
+			if (any_not_built_in(((TableFunc *) node)->coltypes))
+				return true;
+			break;
+		case T_TableSampleClause:
+			type = ((TableSampleClause *) node)->tsmhandler;
+			break;
+		case T_SortGroupClause:
+			type = Max(((SortGroupClause *) node)->eqop,
+					   ((SortGroupClause *) node)->sortop);
+			break;
+		case T_WindowClause:
+			type = Max(((WindowClause *) node)->startInRangeFunc,
+					   ((WindowClause *) node)->endInRangeFunc);
+			break;
+		case T_JsonExpr:
+			type = ((JsonExpr *) node)->returning->typid;
+			break;
+		case T_JsonConstructorExpr:
+			type = ((JsonConstructorExpr *) node)->returning->typid;
+			break;
+		case T_Var:
+		case T_Const:
+		case T_Param:
+		case T_Aggref:
+		case T_WindowFunc:
+		case T_SubscriptingRef:
+		case T_FuncExpr:
+		case T_OpExpr:
+		case T_FieldSelect:
+		case T_FieldStore:
+		case T_RelabelType:
+		case T_CoerceViaIO:
+		case T_ArrayCoerceExpr:
+		case T_ConvertRowtypeExpr:
+		case T_CaseExpr:
+		case T_CaseTestExpr:
+		case T_ArrayExpr:
+		case T_RowExpr:
+		case T_CoalesceExpr:
+		case T_MinMaxExpr:
+		case T_XmlExpr:
+		case T_CoerceToDomain:
+		case T_CoerceToDomainValue:
+			type = exprType(node);
+			break;
+		default:
+			break;
+	}
+	return type >= FirstUnpinnedObjectId ||
+		expression_tree_walker(node, runs_more, context);
+}
+
+/*
+ * Whether a query is a SELECT that runs nothing but itself. `query` is
+ * rewritten: what a view or a row security policy adds is in it.
+ */
+bool
+lakehouse_query_reads_alone(Query *query)
+{
+	return !runs_more((Node *) query, NULL);
+}
+
+/* Say so on its plan, for the executor, which may run it much later. */
+void
+lakehouse_mark_plan(PlannedStmt *plan)
+{
+	plan->extension_state = lappend(plan->extension_state,
+									makeDefElem(READS_ALONE, NULL, -1));
+}
+
+static bool
+plan_reads_alone(const PlannedStmt *plan)
+{
+	foreach_node(DefElem, mark, plan->extension_state)
+	{
+		if (strcmp(mark->defname, READS_ALONE) == 0)
+			return true;
+	}
+	return false;
 }
 
 /*
  * Whether a statement takes no table answer kept from an earlier one (spec
- * 23 section 4). A kept answer serves the client's plain SELECT and what
- * runs inside it. One that changes data, in its own command or in a CTE,
- * asks, and so does the action of a rule on a statement of another kind,
- * which alone does not set the command tag.
- *
- * A parallel worker starts with no answers, so one it keeps is no older than
- * the statement it works for.
+ * 23 section 4). A kept answer serves one kind of statement: the client's
+ * own SELECT that `reads_alone`. No statement is served that could run
+ * another inside it, and what runs inside one that asks asks too, so two
+ * reads of one table in one statement never disagree on whether to ask.
+ * The action of a rule on a statement of another kind does not set the
+ * command tag, and asks.
  */
 bool
-lakehouse_statement_asks(CmdType command, bool modifying_cte, bool sets_tag,
+lakehouse_statement_asks(CmdType command, bool sets_tag, bool reads_alone,
 						 const char *source)
 {
-	if (IsParallelWorker())
-		return false;
-	return command != CMD_SELECT || modifying_cte || !sets_tag ||
-		!runs_for_client(source);
-}
-
-static bool
-query_reads(const Query *query)
-{
-	return query->commandType == CMD_SELECT && !query->hasModifyingCTE;
+	return IsParallelWorker() || command != CMD_SELECT || !sets_tag ||
+		!reads_alone || !is_clients_own(source);
 }
 
 /*
- * Whether the prepared statement `name` only reads: as typed, for a rule may
- * have made a SELECT of an INSERT, and by the queries it was rewritten to.
- * One that cannot be found makes the command ask; the command reports it. So
- * does one with no query: its last analysis failed, and what it will run is
- * not known before the next.
+ * Every utility command asks, for what is read in it may be stored, but
+ * EXPLAIN of a statement of the executor: that one decides for itself, as it
+ * is planned and as it is run.
  */
 static bool
-prepared_reads(const char *name)
+utility_asks(Node *command)
 {
-	PreparedStatement *prepared = FetchPreparedStatement(name, false);
-
-	if (prepared == NULL || prepared->plansource->commandTag != CMDTAG_SELECT ||
-		prepared->plansource->query_list == NIL)
-		return false;
-	foreach_node(Query, query, prepared->plansource->query_list)
-	{
-		if (!query_reads(query))
-			return false;
-	}
-	return true;
-}
-
-/*
- * Whether a utility command only reads: it declares, fetches or closes a
- * cursor, executes a prepared statement that only reads, or explains one of
- * these or a statement of the executor. Every other command asks: it may
- * store what a function or a scan in it reads (COPY, ANALYZE, ALTER TABLE, a
- * routine, an event trigger it fires), and so may one this file has not
- * heard of.
- */
-static bool
-utility_reads(Node *command)
-{
-	switch (nodeTag(command))
-	{
-		case T_ClosePortalStmt:
-		case T_DeclareCursorStmt:
-		case T_FetchStmt:
-			return true;
-
-		case T_ExplainStmt:
-			{
-				/* a statement of the executor decides for itself */
-				Query	   *query = castNode(Query, ((ExplainStmt *) command)->query);
-
-				return query->commandType != CMD_UTILITY ||
-					utility_reads(query->utilityStmt);
-			}
-
-		case T_ExecuteStmt:
-			return prepared_reads(((ExecuteStmt *) command)->name);
-
-		default:
-			return false;
-	}
+	return !IsA(command, ExplainStmt) ||
+		castNode(Query, ((ExplainStmt *) command)->query)->commandType == CMD_UTILITY;
 }
 
 static void
@@ -409,41 +485,20 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 	ProcessUtility_hook_type run = prev_scope_utility_hook
 		? prev_scope_utility_hook
 		: standard_ProcessUtility;
-	bool		reads = runs_for_client(queryString) &&
-		utility_reads(pstmt->utilityStmt);
-	volatile bool ran = false;
+	bool		asks = utility_asks(pstmt->utilityStmt);
 
-	if (reads)
-		reading_commands++;
-	else
+	if (asks)
 		pg_datalake_core_table_answers_ask(true);
 	PG_TRY();
 	{
 		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-		ran = true;
 	}
 	PG_FINALLY();
 	{
-		if (reads)
-			reading_commands--;
-		else
+		if (asks)
 			pg_datalake_core_table_answers_ask(false);
-		if (!ran)
-			pg_datalake_core_table_answers_drop();	/* see the run hook */
 	}
 	PG_END_TRY();
-}
-
-/*
- * Whether two snapshots of a table could meet in this parallel plan: its
- * leader's, from a kept answer, and the one a function reads in a worker,
- * which has none. The planner lists each function that is not built in.
- */
-static bool
-workers_may_read(const PlannedStmt *plan)
-{
-	return plan->parallelModeNeeded && plan->invalItems != NIL &&
-		!IsParallelWorker();
 }
 
 static void
@@ -459,31 +514,10 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
 	{
 		PlannedStmt *plan = queryDesc->plannedstmt;
-		bool		asks = lakehouse_statement_asks(plan->commandType, plan->hasModifyingCTE,
-													plan->canSetTag, queryDesc->sourceText);
+		bool		asks = lakehouse_statement_asks(plan->commandType, plan->canSetTag,
+													plan_reads_alone(plan),
+													queryDesc->sourceText);
 
-		if (!asks && workers_may_read(plan) &&
-			pg_datalake_core_table_answers_serving())
-		{
-			/*
-			 * The client's own SELECT asks. One a function runs inside a
-			 * served SELECT must read what that one reads: it runs without
-			 * workers, by a copy of its plan's header, as the plan may be a
-			 * cached one.
-			 */
-			if (running_scope())
-			{
-				MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(queryDesc));
-
-				plan = palloc_object(PlannedStmt);
-				*plan = *queryDesc->plannedstmt;
-				plan->parallelModeNeeded = false;
-				queryDesc->plannedstmt = plan;
-				MemoryContextSwitchTo(old);
-			}
-			else
-				asks = true;
-		}
 		lakehouse_origin_stats_prepare();
 		statement = ++next_statement_id;
 		pg_datalake_core_read_scope_enter(statement, asks);

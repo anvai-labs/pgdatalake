@@ -815,56 +815,65 @@ fails or is cancelled while it is planned or run, and a command that fails,
 drops every answer the backend keeps, so the next one asks the catalog. A transaction that ends with `ROLLBACK`, or a
 `ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.
 
-**A kept answer serves a plain `SELECT` only**: one the client sent, and
-what runs inside it. The text of the client's statement tells it from one a
-function runs. Everything else asks the catalog as it did before answers
-were kept, for every table it reads:
+**A kept answer serves a plain `SELECT` only.** A plain `SELECT` is one
+statement the client sent that can run no other inside it:
 
-- a statement that changes data, by its own command (`INSERT`, `UPDATE`,
-  `DELETE`, `MERGE`) or in a CTE: its plan, its target, any other table it
-  reads, and what runs inside it;
-- the action of a rule on a statement of another kind, planned or run, by
-  the user or by a function: a `SELECT` a rule made of an `INSERT`, or added
-  to it;
-- a statement a function runs while nothing of the client's is planned or
-  run: the `CHECK` of a domain, which a literal meets while its statement is
-  parsed and a parameter while it is bound; a deferred trigger, which fires
-  at the commit; and a process with no client, as an apply worker;
-- the parameters `EXECUTE` evaluates, before its statement starts, unless
-  the prepared statement only reads;
-- every other command: `COPY`, `CREATE TABLE AS`,
-  `REFRESH MATERIALIZED VIEW`, `ANALYZE`, `ALTER TABLE`, `DO`, `CALL`,
-  `COMMIT` and each one not named here, with what an event trigger it fires
-  reads. A scan opened outside any statement asks too, as autovacuum's.
+- its text is the client's, and it changes no data, in a CTE neither;
+- each function and operator in it is built in and not `VOLATILE`, and none
+  is one of the few built-in ones that run a query or a type's input function
+  given by name (`table_to_xml` and its kind, `pg_input_is_valid`,
+  `pg_input_error_info`);
+- each type in it is built in: another's input or output function, or a
+  domain's `CHECK`, may read a table.
 
-`EXPLAIN` of a statement of the executor, a cursor's `DECLARE`, `FETCH` and
-`CLOSE`, and `EXECUTE` of a prepared statement that only reads, read as a
-`SELECT` does; a prepared statement is planned when it is first run. Each
-table a command that asks reads costs the requests it cost before answers
-were kept. Otherwise a `DELETE` could miss a row another engine had
-committed and report success, an `INSERT … WHERE NOT EXISTS` could store
-that row twice, and a trigger or a rule could write from a row the table no
-longer held. The answers such a command receives are kept for the reads that
-follow, and a write session asks the catalog as before (§4).
+It is judged as the server has rewritten it, so what a view or a row security
+policy adds counts. The planner judges it once and marks the plan, and the
+executor reads the mark (`PlannedStmt.extension_state`).
 
-**A parallel plan reads one snapshot.** A parallel worker starts with no
-answers. A function that reads a table in a worker would ask, and could see
-another snapshot than the leader took from a kept answer. So a `SELECT` that
-runs in parallel and calls a function that is not built in asks. One that a
-function runs inside a served `SELECT` runs without workers instead, and
-reads what that `SELECT` reads: whatever tables it names, while the backend
-keeps an answer, and not otherwise. Other parallel plans are served: their
-workers read by the leader's plan.
+Everything else asks the catalog as it did before answers were kept, for
+every table it reads, and so does whatever runs inside it:
 
-**Where the rule stops.** It is one command's. A value one `SELECT` read,
-in a transaction or a routine, and a later statement writes, is as old as
-that read was; so are the rows of a cursor opened before the statement that
-fetches them, though a function its query calls at that `FETCH` asks. A
-function a `SELECT` calls may store what it reads
-(`SELECT setval(…, (SELECT max(k) FROM t))`): the statement is a plain
-`SELECT` all the same. Two spellings of one table in one statement, as two
-servers whose storage endpoints are written differently, are two keys with
-an answer each, and can read two snapshots; at an age of zero they cannot.
+- a statement that changes data (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, or
+  one of them in a CTE), and the action of a rule on it;
+- a `SELECT` with a function of a user or an extension, with a volatile
+  function (`random`, `setval`), or with a type that is not built in, a whole
+  row of a table included;
+- a statement a function, a trigger or a domain's `CHECK` runs, also while
+  a literal is parsed, a parameter is bound or a transaction commits; and one
+  in a process with no client, as an apply worker;
+- every utility command: `COPY`, `CREATE TABLE AS`, `ANALYZE`, `DO`, `CALL`,
+  a cursor's `DECLARE` and `FETCH`, SQL `EXECUTE`, and each one not named
+  here, with what an event trigger it fires reads. `EXPLAIN` of a statement
+  of the executor is the exception: that statement is judged as it would be
+  alone. A statement prepared through the extended protocol is no utility
+  command, and is judged as any other;
+- a scan opened outside any statement, as autovacuum's.
+
+Two things follow. A kept answer decides no write: otherwise a `DELETE`
+could miss a row another engine had committed and report success, and an
+`INSERT … WHERE NOT EXISTS` could store that row twice. And one statement
+never mixes a kept answer with a fresh one of the same table: nothing inside
+a served statement could ask, and nothing inside one that asks is served. It
+also holds in a parallel plan, whose workers start with no answers: a served
+one has no function that could read in a worker, and its workers read by the
+leader's plan. The answers a statement that asks receives are kept for the
+reads that follow, and a write session asks the catalog as before (§4).
+
+*(2026-12-23)* Earlier heads of this change served what ran inside a served
+`SELECT` too, cursors, and `EXECUTE` of a prepared `SELECT`. A failure the
+function caught, a commit, or the age could end the kept answer between two
+reads of one statement, which then compared two snapshots. Narrower costs
+those statements the requests they always made, and nothing more.
+
+**Where the rule stops.** It is one statement's. A value one `SELECT` read,
+in a transaction, and a later statement writes, is as old as that read was.
+The judgement trusts the catalogs: a function an index, a partition key or a
+statistics object uses is `IMMUTABLE` by its declaration, and is not looked
+at. A foreign table of another wrapper that leads back to a lake table reads
+through a session of its own. Two spellings of one table in one statement, as
+two servers whose storage endpoints are written differently, are two keys
+with an answer each, and can read two snapshots; at an age of zero they
+cannot.
 
 **What is never kept.** An answer whose catalog sends storage credentials
 with the configuration or the table. A lookup with no observation key also
@@ -918,20 +927,16 @@ above with Trino as the other engine: a new snapshot, a new column and
 expired files are read at once, a replaced column fails one statement and
 not its retry after a `ROLLBACK TO SAVEPOINT`, and two scans of a tag or a
 time read one snapshot; a `DELETE`, an `UPDATE`, an anti-join `INSERT`, a
-prepared statement, a CTE read or not, a function, a trigger, `ANALYZE`,
+prepared statement, a CTE read or not, a trigger, `ANALYZE`,
 `CREATE TABLE AS`, a `DO` block, a procedure, a deferred trigger, an event
-trigger and a rule's
-action, typed, run by a function or folded while it is planned, all see the
-other engine's row, as do a prepared write whose last analysis failed and a
-function in a cursor a write fetches from, and a domain's `CHECK` of a
-literal or a bound value; an error a kept answer causes in planning or in a
-parameter of `EXECUTE` fails one statement; a parallel query whose function
-reads the table sees one snapshot; the parameters of `EXECUTE` do, for
-an `INSERT`, for the same in a CTE, and under `EXPLAIN ANALYZE`; a function
-folded while a write is planned stores the current value; a `ROLLBACK` keeps
-what was read; and `EXECUTE` of a prepared `SELECT`, with its planning, a
-cursor's plan and rows, `EXPLAIN ANALYZE` of a plain `SELECT` and a function
-in a parallel worker are served. The stock package runs the cases it has.
+trigger, a rule's action, a domain's `CHECK`, a cursor, and `EXECUTE` with
+its parameters all see the other engine's row. A `SELECT` whose function
+reads the table it reads sees one snapshot, whether the function first
+catches an error, writes, or ends what is kept, and in a parallel plan. One
+case lists what is served and what asks, by the parts of the `SELECT`: a
+view, a window, a join, a bound statement and a parallel plan with built-in
+functions are served, `EXPLAIN ANALYZE` too, and a `ROLLBACK` keeps what was
+read. The stock package runs the cases it has.
 `table-answers-hold-check.py`, on a cluster of its
 own since the hold lasts the ceiling, pins the hold: a commit a proxy
 answers with 503 makes each of a backend's next statements ask the

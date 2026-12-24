@@ -1811,23 +1811,15 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	PlannedStmt *result = NULL;
 	bool		active = lakehouse_stats_source == LAKEHOUSE_STATS_DYNAMIC;
 	bool		outermost = lakehouse_stats_depth == 0;
-	bool		asks = lakehouse_statement_asks(parse->commandType, parse->hasModifyingCTE,
-												parse->canSetTag, query_string);
+	bool		reads_alone = lakehouse_query_reads_alone(parse);
+	bool		asks = lakehouse_statement_asks(parse->commandType, parse->canSetTag,
+												reads_alone, query_string);
 	volatile bool planned = false;
 
 	/* whatever plan was made before, this cycle's is the one made last */
 	if (outermost)
 		lakehouse_planned_forget();
 
-	/*
-	 * Planning a statement that writes may run a function (an IMMUTABLE one
-	 * is folded into the plan), and what the function reads decides what the
-	 * statement stores: the planning asks, whatever the statistics source
-	 * (spec 23 §4).
-	 */
-	if (asks)
-		pg_datalake_core_table_answers_ask(true);
-	lakehouse_planning_depth++;
 
 	if (active)
 	{
@@ -1840,7 +1832,7 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		 * load-table answers of those walks, and ends with the cycle, before
 		 * any executor starts; it is left when the planner threw too. Only
 		 * the answers outlive it, pending for the executor that runs this
-		 * plan (lakehouse_plan_is_fresh). A statement that writes is planned,
+		 * plan (lakehouse_plan_is_fresh). A statement that asks is planned,
 		 * as it is run, without the answers earlier statements kept.
 		 */
 		pg_datalake_core_plan_scope_enter(asks);
@@ -1858,9 +1850,6 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 	}
 	PG_FINALLY();
 	{
-		lakehouse_planning_depth--;
-		if (asks)
-			pg_datalake_core_table_answers_ask(false);
 		if (!planned)
 			pg_datalake_core_table_answers_drop();	/* see reader_scope.c */
 		if (active)
@@ -1870,6 +1859,9 @@ lakehouse_stats_planner(Query *parse, const char *query_string,
 		}
 	}
 	PG_END_TRY();
+
+	if (reads_alone && result != NULL)
+		lakehouse_mark_plan(result);
 
 	if (active && outermost && result != NULL)
 	{

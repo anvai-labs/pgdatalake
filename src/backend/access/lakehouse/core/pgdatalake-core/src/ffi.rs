@@ -4358,18 +4358,6 @@ pub extern "C" fn pg_datalake_core_table_answers_ask(begin: bool) {
     });
 }
 
-/// Whether a statement that starts now could be served from a table answer
-/// this backend keeps (spec 23 §4).
-///
-/// # Safety
-/// No pointers; always safe.
-#[no_mangle]
-pub extern "C" fn pg_datalake_core_table_answers_serving() -> bool {
-    contained("table answers serving", true, || {
-        crate::reuse::table_answers::serving()
-    })
-}
-
 /// A statement failed: drop every table answer this backend keeps, so that
 /// the next one cannot fail for what a kept answer lacks (spec 23 §4).
 ///

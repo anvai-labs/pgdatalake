@@ -8,10 +8,11 @@ A kept answer may delay when a read sees another engine's commit. It may not:
 - fail a read the catalog's answer would serve. A snapshot, a column or the
   files the kept pointer lacks drop the answer, and the table is loaded once
   more in the same statement;
-- decide a write. A kept answer serves a plain SELECT only, and nothing that
-  runs inside another command: not its plan, its target, a table it reads, a
-  parameter EXECUTE evaluates, a trigger, a rule's action or an event
-  trigger. Each of those asks the catalog as it did before.
+- decide a write, or give one statement two snapshots. A kept answer serves
+  a SELECT the client sent that can run nothing inside it. A statement that
+  writes, any other command, a SELECT with a function or a type that is not
+  built in or with a volatile function, and whatever runs inside any of them,
+  ask the catalog as they did before.
 
 Each case first proves that the kept answer is in play: a plain read after
 Trino's commit still shows the old count. `--stock` runs the cases the stock
@@ -77,7 +78,16 @@ class Case:
             assert self.run(query) == rows
             return
         got, loads, used = self.loads(query)
-        assert got == rows and loads == 0 and used > 0, ("a kept answer", got, loads, used)
+        assert got == rows and loads == 0 and used > 0, ("a kept answer", query, got, loads, used)
+
+    def asks(self, query, rows):
+        """`query` returns `rows`, what the catalog's answer gives, whatever is kept."""
+        if self.stock:
+            got = self.run(query)
+            assert got == rows, ("asks", query, got)
+            return
+        got, loads, used = self.loads(query)
+        assert got == rows and loads > 0 and used == 0, ("asks", query, got, loads, used)
 
     def commit(self, values):
         """Another engine's commit, which a kept answer does not show."""
@@ -319,13 +329,17 @@ def rollback_keeps(t):
     t.served(f"SELECT count(k) FROM {t.name}", ["3"])
 
 
-def execute_select_keeps(t):
-    """EXECUTE of a prepared SELECT is a plain read: planning it and running
-    it are both served (a prepared statement is planned at EXECUTE)."""
+def execute_select_asks(t):
+    """EXECUTE asks: its parameters are read before its statement starts, and
+    its plan may be one with workers. All see one snapshot."""
     t.foreign().keep()
-    t.run(f"PREPARE {t.name}_sel AS SELECT sum(k) FROM {t.name}")
+    top = loop_top(t)
+    t.run(f"PREPARE {t.name}_sel(bigint) AS SELECT count(*) FROM {t.name} WHERE k >= $1")
     t.commit("20")
-    t.served(f"EXECUTE {t.name}_sel", ["6"])
+    t.asks(f"EXECUTE {t.name}_sel({top}())", ["1"])
+    t.keep()
+    t.commit("30")
+    t.asks(f"EXECUTE {t.name}_sel(1)", ["5"])
 
 
 def explain_keeps(t):
@@ -358,15 +372,14 @@ def explain_execute_params(t):
     execute_params(t, explain=True)
 
 
-def cursor_keeps(t):
-    """A cursor only reads: what DECLARE opens and what FETCH evaluates are
-    served."""
+def cursor_asks(t):
+    """A cursor asks: its rows and what a FETCH evaluates see one snapshot."""
     t.foreign().keep()
     top = loop_top(t)
     t.commit("20")
     t.run("BEGIN")
     t.run(f"DECLARE {t.name}_c CURSOR FOR SELECT count(k), {top}() FROM {t.name}")
-    assert t.run(f"FETCH ALL IN {t.name}_c") == ["3|3"], "a cursor"
+    assert t.run(f"FETCH ALL IN {t.name}_c") == ["4|20"], "a cursor"
     t.run(f"CLOSE {t.name}_c")
     t.run("COMMIT")
 
@@ -565,42 +578,32 @@ def cursor_in_a_write(t):
 
 
 def parallel_functions(t):
-    """A worker starts with no answers. A parallel plan whose function reads
-    the table must not see two snapshots, the leader's and the workers': run
-    by the client it asks, and inside a served SELECT it runs serially."""
+    """A parallel SELECT whose function reads the table asks, in the leader
+    and in the workers; one with built-in functions alone is served, and
+    keeps its workers."""
     t.foreign().keep()
-    fn, inner = f"{t.name}_slow", f"{t.name}_inner"
+    fn, dom = f"{t.name}_slow", f"{t.name}_d"
     t.run(f"CREATE FUNCTION {fn}(x int) RETURNS bigint LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$ BEGIN "
           f"PERFORM pg_sleep(0.02); RETURN (SELECT max(k) FROM {t.name}); END $$")
+    t.run(f"CREATE DOMAIN {dom} AS bigint CHECK (VALUE <= {fn}(1))")
     t.run(f"CREATE TABLE {t.name}_h WITH (parallel_workers = 2) AS "
           "SELECT x, repeat('f', 1500) AS filler FROM generate_series(1, 60) x")
-    query = (f"SELECT string_agg(v::text, ',' ORDER BY v) FROM "
-             f"(SELECT {fn}(x) AS v FROM {t.name}_h GROUP BY 1) g")
-    t.run(f"CREATE FUNCTION {inner}() RETURNS text LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN ({query}); END $$")
     for setting in ("parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_table_scan_size = 0"):
         t.run(f"SET {setting}")
-    assert "Workers Planned: 2" in "\n".join(t.run(f"EXPLAIN {query}")), "the plan is parallel"
-    t.keep()
-    t.commit("20")
-    got = t.run(f"SELECT {inner}(), (SELECT max(k) FROM {t.name})")
-    assert got == ["3|3"], ("a parallel query in a served SELECT", got)
-    got = t.run(query)
-    assert got == ["20"], ("a parallel SELECT with a function", got)
-    # with nothing kept there is nothing to mix: the workers stay
-    t.run(f"CREATE FUNCTION {t.name}_pid(x int) RETURNS int LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$ "
-          "BEGIN PERFORM pg_sleep(0.02); RETURN pg_backend_pid(); END $$")
-    t.run(f"CREATE FUNCTION {t.name}_pids() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN "
-          f"(SELECT count(*) FROM (SELECT {t.name}_pid(x) FROM {t.name}_h GROUP BY 1) g); END $$")
-    assert t.run(f"SELECT {t.name}_pids()") == ["1"], "an answer is kept"
-    t.run("SET lakehouse.table_max_age = 0")
-    assert int(t.run(f"SELECT {t.name}_pids()")[0]) > 1, "nothing is kept"
-    t.run("SET lakehouse.table_max_age = '5min'")
-    t.keep()
-    if not t.stock:
-        # no function that could read in a worker: served as a serial one is
-        query = f"SELECT count(*), (SELECT max(k) FROM {t.name}) FROM {t.name}_h"
+    outer = f"(SELECT max(k) FROM {t.name})"
+    for value, call, want in ((20, f"{fn}(x) = {outer}", "60"),
+                              (30, f"pg_input_is_valid((30 - x % 1)::text, '{dom}') AND {outer} = 30", "60"),
+                              (40, f"('{{' || (40 - x % 1) || '}}')::{dom}[] IS NOT NULL AND {outer} = 40", "60")):
+        query = f"SELECT count(*) FROM {t.name}_h WHERE {call}"
         assert "Workers Planned: 2" in "\n".join(t.run(f"EXPLAIN {query}")), "the plan is parallel"
-        t.served(query, ["60|20"])
+        t.keep()
+        t.commit(str(value))
+        t.asks(query, [want])
+    t.keep()
+    query = f"SELECT count(*), {outer} FROM {t.name}_h"
+    assert "Workers Launched: 2" in "\n".join(t.run(f"EXPLAIN (ANALYZE) {query}")), "the workers stay"
+    t.commit("50")
+    t.served(query, ["60|40"])
 
 
 def domain_check(t):
@@ -625,9 +628,9 @@ def domain_check(t):
         value += 10
 
 
-def error_does_not_repeat(t):
-    """An error raised while planning, or by a parameter of EXECUTE, for what
-    a kept answer lacks fails one statement."""
+def no_error_of_its_own(t):
+    """What the planner folds, or EXECUTE evaluates, raises no error for what
+    a kept answer lacks."""
     t.foreign().keep()
     fn = f"{t.name}_need"
     t.run(f"CREATE FUNCTION {fn}(n bigint) RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN "
@@ -635,28 +638,12 @@ def error_does_not_repeat(t):
     t.run(f"CREATE TABLE {t.name}_h AS SELECT x FROM generate_series(1, 100) x")
     t.run(f"ANALYZE {t.name}_h")
     t.run(f"PREPARE {t.name}_p(bigint) AS SELECT $1")
+    # neither uses a kept answer, so neither fails
     for value, query, want in ((20, f"SELECT count(*) FROM {t.name}_h WHERE x < {fn}(20)", "19"),
                                (30, f"EXECUTE {t.name}_p({fn}(30))", "30")):
         t.keep()
         t.commit(str(value))
-        t.run(query, "P0001")
-        assert t.run(query) == [want], ("the statement after the failed one", query)
-
-
-def worker_keeps(t):
-    """A function in a parallel worker keeps what the worker received."""
-    t.foreign()
-    fn = f"{t.name}_used"
-    t.run(f"CREATE FUNCTION {fn}() RETURNS text LANGUAGE plpgsql PARALLEL SAFE AS $$ DECLARE seen text; BEGIN "
-          f"PERFORM count(k) FROM {t.name}; PERFORM lakehouse.request_stats_reset(); "
-          f"PERFORM count(k) FROM {t.name}; SELECT (s->>'table_answers_used') || ' ' || "
-          "(s->>'catalog_load_table_gets') INTO seen FROM lakehouse.request_stats() s; "
-          "RETURN pg_backend_pid() || ' ' || seen; END $$")
-    leader = t.run("SELECT pg_backend_pid()")[0]
-    t.run("SET debug_parallel_query = on")
-    pid, used, loads = t.run(f"SELECT {fn}()")[0].split()
-    t.run("RESET debug_parallel_query")
-    assert pid != leader and int(used) > 0 and loads == "0", ("a parallel worker", pid, leader, used, loads)
+        assert t.run(query) == [want], ("an error a kept answer would cause", query)
 
 
 def planned_function(t):
@@ -679,6 +666,10 @@ def create_as_asks(t):
     t.commit("20")
     t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT * FROM {t.name}")
     assert t.run(f"SELECT count(*) FROM {t.name}_copy") == ["4"], ("CREATE TABLE AS",)
+    t.keep()
+    t.commit("30")
+    t.run(f"EXPLAIN (ANALYZE) CREATE TEMP TABLE {t.name}_copy2 AS SELECT * FROM {t.name}")
+    assert t.run(f"SELECT count(*) FROM {t.name}_copy2") == ["5"], ("EXPLAIN ANALYZE CREATE TABLE AS",)
 
 
 def one_statement_one_snapshot(t):
@@ -732,12 +723,114 @@ def reads_still_keep(t):
     assert t.loads(f"SELECT count(k) FROM {t.name}")[1:] == (0, 1), "the next read uses the kept answer"
 
 
+def one_answer_a_statement(t):
+    """A SELECT whose function reads the table it reads sees one snapshot,
+    whatever the function does before that: it fails and recovers, it writes,
+    or the kept answer ends in the middle."""
+    t.foreign()
+    t.run(f"CREATE TABLE {t.name}_log (v bigint PRIMARY KEY)")
+    value = 3
+    for n, before in enumerate((
+            "NULL",
+            "BEGIN PERFORM 1/0; EXCEPTION WHEN division_by_zero THEN NULL; END",
+            f"BEGIN INSERT INTO {t.name}_log VALUES (-1), (-1); EXCEPTION WHEN unique_violation THEN NULL; END",
+            f"BEGIN DROP TABLE {t.name}_none; EXCEPTION WHEN undefined_table THEN NULL; END",
+            f"INSERT INTO {t.name}_log SELECT max(k) FROM {t.name}",
+            "PERFORM set_config('lakehouse.table_max_age', '0', true)")):
+        t.run("SET lakehouse.table_max_age = '5min'")
+        t.run(f"CREATE FUNCTION {t.name}_f{n}() RETURNS bigint LANGUAGE plpgsql STABLE AS "
+              f"$$ DECLARE v bigint; BEGIN {before}; SELECT max(k) INTO v FROM {t.name}; RETURN v; END $$"
+              .replace("STABLE", "VOLATILE" if "INSERT" in before or "DROP" in before else "STABLE"))
+        # under `recorded` the plan loads nothing for the statement to start from
+        for source in ("dynamic", "recorded"):
+            t.run(f"SET lakehouse.stats_source = {source}")
+            t.run(f"DELETE FROM {t.name}_log")
+            t.run("SET lakehouse.table_max_age = '5min'")
+            t.keep()
+            value += 1
+            t.commit(str(value))
+            got = t.run(f"SELECT count(*), max(k) FROM {t.name} WHERE k = (SELECT {t.name}_f{n}())")
+            assert got == [f"1|{value}"], ("one snapshot", before, source, got)
+
+
+def runs_nothing_inside(t):
+    """What may be served, and what may not, by the parts of the SELECT."""
+    t.foreign()
+    name = t.name
+    sees = f"(SELECT max(k) FROM {name})"
+    t.run(f"CREATE FUNCTION {name}_id(v bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT v'")
+    t.run(f"CREATE DOMAIN {name}_dom AS bigint")
+    t.run(f"CREATE TYPE {name}_row AS (v bigint)")
+    t.run(f"CREATE VIEW {name}_plain AS SELECT k FROM {name}")
+    t.run(f"CREATE VIEW {name}_calls AS SELECT {name}_id(k) AS k FROM {name}")
+    t.run(f"CREATE TABLE {name}_local AS SELECT 1::{name}_dom AS d, 1 AS n")
+    t.run(f"CREATE SEQUENCE {name}_seq")
+    t.run(f"CREATE TABLE {name}_ruled (v int)")
+    t.run(f"CREATE RULE r AS ON INSERT TO {name}_ruled DO ALSO SELECT max(k) FROM {name}")
+    t.run(f"CREATE FUNCTION {name}_lt(a bigint, b bigint) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT a < b'")
+    t.run(f"CREATE OPERATOR <<< (LEFTARG = bigint, RIGHTARG = bigint, FUNCTION = {name}_lt)")
+    t.run(f"CREATE OPERATOR CLASS {name}_ops FOR TYPE bigint USING btree AS OPERATOR 1 <<<, OPERATOR 3 =, "
+          "FUNCTION 1 btint8cmp(bigint, bigint)")
+    served = [
+        f"SELECT max(k) FROM {name}",
+        f"SELECT max(k) FROM {name}_plain",
+        f"WITH c AS (SELECT k FROM {name}) SELECT max(a.k) FROM c a JOIN c b USING (k)",
+        f"SELECT max(k) FROM (SELECT k, rank() OVER (ORDER BY k) FROM {name} ORDER BY k LIMIT 9) x WHERE now() > '2020-01-01'",
+        f"SELECT max(k) FROM {name} WHERE k::text::numeric > 0 AND k <> ALL (ARRAY[-1, -2]::bigint[])",
+        f"SELECT {sees} FROM {name}_local",
+        f"SELECT max(v) FROM {name}, jsonb_to_record(jsonb_build_object('v', k)) AS r(v bigint)",
+        f"SELECT max(k) FROM {name} \\bind\n",
+        f"/* a comment */ SELECT max(k) FROM {name};",
+    ]
+    asks = [
+        f"INSERT INTO {name}_ruled VALUES (1)",
+        f"SELECT max({name}_id(k)) FROM {name}",
+        f"SELECT max(k) FROM {name}_calls",
+        f"SELECT max(k) FROM {name} WHERE {name}_id(1) = 1",
+        f"SELECT max(k) FROM {name} WHERE random() >= 0",
+        f"SELECT setval('{name}_seq', {sees})",
+        f"SELECT max(k::{name}_dom) FROM {name}",
+        f"SELECT {sees} FROM {name}_local WHERE d = 1",
+        f"SELECT max((ROW(k)::{name}_row).v) FROM {name}",
+        f"SELECT max(k) FROM {name}, jsonb_to_record(jsonb_build_object('v', k)) AS r(v {name}_dom)",
+        f"SELECT max(k) FROM {name}, XMLTABLE('/r' PASSING ('<r>1</r>'::xml) COLUMNS d {name}_dom PATH '.')",
+        f"SELECT max(k) FROM (SELECT k FROM {name} ORDER BY k USING <<< LIMIT 99) x",
+        f"SELECT max(k) FROM {name}, JSON_TABLE('[1]', '$[*]' COLUMNS (d {name}_dom PATH '$'))",
+        f"SELECT max(k) FROM {name} WHERE JSON_VALUE('1', '$' RETURNING {name}_dom) = 1",
+        f"SELECT max(k) FROM {name} WHERE pg_input_is_valid('1', '{name}_dom')",
+        f"SELECT max(k) FROM {name} WHERE xpath_exists('//v', query_to_xml('SELECT 1 AS v', false, false, ''))",
+        f"SELECT max(k) FROM {name} WHERE table_to_xml('{name}_local'::regclass, false, false, '') IS NOT NULL",
+    ]
+    try:
+        t.run("SELECT '<v/>'::xml")
+    except AssertionError:  # a server built without libxml
+        asks = [query for query in asks if "xml" not in query.lower()]
+    value = 3
+    for queries, serve in ((served, True), (asks, False)):
+        for query in queries:
+            t.keep()
+            old = value
+            value += 1
+            t.commit(str(value))
+            if serve:
+                if not t.stock:
+                    t.served(query, [str(old)])
+                else:
+                    got = t.run(query)
+                    assert got == [str(old)], ("served", query, got)
+            else:
+                t.asks(query, [str(value)])
+            t.run("SET lakehouse.table_max_age = 0")
+            t.run("SET lakehouse.table_max_age = '5min'")
+
+
 STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
-         rollback_keeps, execute_select_keeps, execute_params, execute_params_cte,
-         explain_execute_params, cursor_keeps, routine_asks, deferred_trigger_loop, rule_through_utility,
+         rollback_keeps, execute_select_asks, execute_params, execute_params_cte,
+         explain_execute_params, cursor_asks, routine_asks, deferred_trigger_loop, rule_through_utility,
          event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
-         parallel_functions, domain_check, error_does_not_repeat, create_as_asks]
-FORK = [reads_still_keep, explain_keeps, worker_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
+         parallel_functions, domain_check, no_error_of_its_own, create_as_asks,
+         one_answer_a_statement, runs_nothing_inside]
+FORK = [reads_still_keep, explain_keeps, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column]
 

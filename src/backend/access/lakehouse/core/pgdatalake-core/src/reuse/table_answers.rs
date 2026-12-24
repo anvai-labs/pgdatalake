@@ -35,10 +35,11 @@
 //!   catalog once more (`CatalogClient::observe_and_plan`). What only the
 //!   rows show fails one statement: a statement whose run fails drops every
 //!   kept answer.
-//! - **It decides no write.** A kept answer serves a plain `SELECT` only
-//!   (`scope::must_ask`): a statement that writes, its plan, what runs
-//!   inside it, in a trigger or in a rule's action, and any other command
-//!   ask; the answers received are kept for the reads that follow.
+//! - **It decides no write, and mixes with no other read.** The host names
+//!   the statements a kept answer may serve: a `SELECT` its client sent that
+//!   can run no other statement inside it. Everything else asks
+//!   (`scope::must_ask`); the answers received are kept for the reads that
+//!   follow.
 //!
 //! An answer is kept and used only while the statement shares (`lakehouse.
 //! reuse_scope`), and only while the catalog's configuration may be kept
@@ -370,13 +371,6 @@ fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
 /// Whether a usable answer is kept for `key` (see [`answer`]).
 pub(crate) fn holds(key: &[u8; 32]) -> bool {
     usable(key).is_some()
-}
-
-/// Whether a statement that starts now, inside what runs, could be served
-/// from an answer this thread keeps. Without one, a parallel statement's
-/// leader has nothing its workers lack.
-pub(crate) fn serving() -> bool {
-    open() && !crate::reuse::scope::surroundings_ask() && KEPT.with(|map| !map.borrow().is_empty())
 }
 
 /// Drop the answer kept for `key`: its pointer could not be read, or the
@@ -1151,23 +1145,6 @@ mod tests {
         assert_eq!(backend.scan().0, 42);
         assert_eq!(snapshot_of(&origin).1, catalog(0, 1));
         assert_eq!(backend.scan().1, catalog(0, 0));
-    }
-
-    /// What a statement that starts now could be served: nothing before the
-    /// first answer, at an age of zero, or inside a statement that asks.
-    #[test]
-    fn serving_needs_an_answer_that_may_be_used() {
-        let origin = Origin::start(table_objects(), METADATA);
-        let mut backend = Backend::new(&origin, DEFAULT_AGE);
-        assert!(!serving());
-        backend.scan();
-        assert!(serving());
-        scope::enter_as(87, true);
-        let inside = serving();
-        scope::leave(87);
-        assert!(!inside);
-        set_max_age(Duration::ZERO);
-        assert!(!serving());
     }
 
     /// Creating a table moves the epoch, whatever the catalog answers.
