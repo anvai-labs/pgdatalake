@@ -695,17 +695,40 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
         // The temporary view is smaller than the detached array.
         let credit = ReadBudget::for_test(1536);
         front::install_helper(Some(credit.clone()));
-        let pending = || {
+        let cursor = || {
             let data = RecordBatch::try_from_iter([(
                 "n",
                 Arc::new(Int64Array::from(vec![42; 128])) as ArrayRef,
             )])
             .unwrap();
-            let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(data)));
-            let batch = rows.next_file_batch(0).unwrap().unwrap();
+            ParquetRows::from_test_batches(std::iter::once(Ok(data)))
+        };
+        let pending = || {
+            let batch = FileBatch::next(&mut cursor(), 0).unwrap().unwrap();
             assert_eq!(credit.free(), 1024);
             batch
         };
+
+        // One byte short of the index: refused, and the cursor stays ended
+        // when the credit is back.
+        let competing = front::ExecutionPermit::take(1025).unwrap();
+        let mut short = cursor();
+        let mut refused = || {
+            matches!(
+                FileBatch::next(&mut short, 0),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            )
+        };
+        assert!(refused());
+        assert_eq!(credit.free(), 511);
+        drop(competing);
+        assert!(refused());
+        assert_eq!(credit.free(), 1536);
+
+        // A batch that is never transferred returns its credit too. The GDB
+        // probe scan-helper-index-order.py checks that the index goes first.
+        drop(pending());
+        assert_eq!(credit.free(), 1536);
 
         // The full capacity counts against the queue despite prior payment.
         assert!(matches!(

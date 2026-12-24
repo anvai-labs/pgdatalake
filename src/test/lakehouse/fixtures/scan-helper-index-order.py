@@ -68,10 +68,10 @@ continue
         ], cwd=core, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     # Ignore temporary views, a competing debit and detached array bytes.
     events = re.findall(r"index-test (free|refund (?:8|512))$", run.stdout, re.M)
-    expected = ["free", "refund 8"] * 2 + ["free", "refund 512"] * 4
+    expected = ["free", "refund 8"] * 2 + ["free", "refund 512"] * 5
     if run.returncode or "2 passed; 0 failed" not in run.stdout or events != expected:
         raise RuntimeError(f"{run.stdout}\nExpected {expected}, observed {events}")
-    print("All six index frees preceded their credit refunds")
+    print("All seven index frees preceded their credit refunds")
 
 
 if __name__ == "__main__":

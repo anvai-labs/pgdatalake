@@ -2,7 +2,7 @@
 //! backpressure and joining. No thread is started by this module.
 
 use crate::memory::front::{self, ExecutionPermit};
-use crate::parquet::ColumnViews;
+use crate::parquet::{BatchParts, ColumnViews, ParquetRows};
 use crate::published_reader::RowGroupStats;
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
 use crate::scan::ScanPredicate;
@@ -23,6 +23,29 @@ pub(crate) struct FileBatch {
     pub(crate) data: RecordBatch,
     /// Absent under a memory budget, whose copy of the arrays it would not fit.
     pub(crate) view: Option<ColumnViews>,
+}
+
+impl FileBatch {
+    /// Pull the next batch of `file` and fund its index from this helper's credit.
+    pub(crate) fn next(rows: &mut ParquetRows, file: u64) -> Result<Option<Self>, StorageError> {
+        let parts = rows.next_batch_parts(Self::reserve_index)?;
+        Ok(parts.map(
+            |BatchParts {
+                 start_abs,
+                 live_idx,
+                 index_credit,
+                 data,
+                 view,
+             }| Self {
+                file,
+                start_abs,
+                live_idx,
+                index_credit,
+                data,
+                view,
+            },
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -174,7 +197,7 @@ impl HelperPlan {
             opened(groups, self.read.task_bytes(file));
             loop {
                 self.token.check()?;
-                let batch = rows.next_file_batch(file)?;
+                let batch = FileBatch::next(&mut rows, file)?;
                 self.token.check()?;
                 let Some(batch) = batch else { return Ok(()) };
                 if !batch.live_idx.is_empty() {

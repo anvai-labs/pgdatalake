@@ -77,7 +77,7 @@ mod row_filter;
 mod row_positions;
 use anvai_io_contracts::predicate::date_literal;
 #[cfg(feature = "host-integration")]
-pub(crate) use column_views::ColumnViews;
+pub(crate) use column_views::{BatchParts, ColumnViews};
 #[cfg(test)]
 use group_ranges::GroupReadPolicy;
 #[cfg(any(test, feature = "host-integration"))]
@@ -4653,13 +4653,14 @@ impl ParquetRows {
 
     /// Keep the SQL cursor's deletion, predicate and conversion checks, but
     /// send only owned projected arrays. Private equality keys stay here.
+    /// `reserve` funds the row index before it is filled, one slot per physical
+    /// row. What it returns travels with the index. A refusal ends the cursor.
     #[cfg(feature = "host-integration")]
-    pub(crate) fn next_file_batch(
+    pub(crate) fn next_batch_parts<T>(
         &mut self,
-        file: u64,
-    ) -> Result<Option<crate::scan_helpers::FileBatch>, StorageError> {
-        let Some(live) = self.next_live_indices(crate::scan_helpers::FileBatch::reserve_index)?
-        else {
+        reserve: impl Fn(usize) -> Result<T, StorageError>,
+    ) -> Result<Option<BatchParts<T>>, StorageError> {
+        let Some(live) = self.next_live_indices(reserve)? else {
             return Ok(None);
         };
         // The views keep a slot for every physical row. Under a budget they are
@@ -4679,11 +4680,10 @@ impl ParquetRows {
             .expect("current batch")
             .project(&self.column_indices[..self.projection_len])
             .map_err(|error| StorageError::Decode(error.to_string()))?;
-        Ok(Some(crate::scan_helpers::FileBatch {
-            index_credit: live.credit,
-            file,
+        Ok(Some(BatchParts {
             start_abs: view.start_abs,
             live_idx: view.live_idx,
+            index_credit: live.credit,
             data,
             view: converted,
         }))
