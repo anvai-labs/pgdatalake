@@ -446,8 +446,9 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
   answer. The table's location is listed once. The catalog is then asked
   again, and the metadata it names now is walked: each manifest list and
   each manifest once. A file committed while the listing ran is therefore
-  referenced by the walk and is not reported. If the table's location
-  differs between the two answers the table is refused.
+  referenced by the walk and is not reported. A listed object outside the
+  location the walk found refuses the table, so a table that moved in
+  between to a location that does not hold the listed one is refused.
 - **What it returns.** Each listed object that the walk does not reference
   and that was last modified more than `older_than` before the call, by
   the object store's clock. `older_than` is the caller's margin for uploads
@@ -469,7 +470,7 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
 - **Not yet.** A foreign table on a bound read server is refused with
   `0A000`: the bound observation keeps neither the metadata location nor a
   storage handle for the walk. The stock package does not carry the
-  function. The listing is not interruptible; the fetches are.
+  function. A cancel is seen by the fetches and not by the listing, which is one call.
 
 ## Acceptance
 

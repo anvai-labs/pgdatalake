@@ -78,9 +78,6 @@ fn fetch(
     deadline: Duration,
     interrupt: Option<ReadInterruptProbe>,
 ) -> Result<Vec<u8>, StorageError> {
-    if interrupt.is_some_and(|interrupted| interrupted()) {
-        return Err(StorageError::ReadInterrupted);
-    }
     let (io, key) = crate::scan::open_for(uri, Some(s3))?;
     io.with_read_interrupt(interrupt)
         .get_bytes_bounded_with_errors(&key, max_bytes, deadline, BoundedReadErrors::Provider)
@@ -172,11 +169,8 @@ unsafe fn candidates(
         fetch(uri, &s3, MANIFEST_BYTES, MANIFEST_DEADLINE, interrupt)
     })
     .map_err(refusal)?;
-    if reachable.location != location {
-        return Err(ReadError::unsupported(
-            "the table's location changed during the report",
-        ));
-    }
+    // A table that moved since the listing is refused by the difference
+    // itself: it refuses a listed object outside the location the walk found.
     let found = orphan_candidates(&reachable, &listed, input.older_than_ms).map_err(refusal)?;
     Ok((found, listed.len(), reachable.objects.len()))
 }

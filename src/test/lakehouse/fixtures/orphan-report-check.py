@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from xml.sax.saxutils import escape
@@ -26,18 +27,20 @@ DATABASE = "orphans_" + uuid4().hex
 OLD = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 
-def table(tmp):
-    """Objects by key under the bucket, each with its last-modified time.
+def lake(tmp, prefix):
+    """One table under `prefix`: its metadata and its objects by key.
 
-    One snapshot, one manifest with a live file and a tombstone, a metadata
-    log of one earlier file. Beside them: an old and a new object that
-    nothing references, a version hint, and a sibling prefix.
+    One snapshot, one manifest with a live file and a tombstone, and a
+    metadata log of one earlier file.
     """
+    root = f"s3://{BUCKET}/{prefix}"
+    tmp = tmp / prefix.replace("/", "-")
+    tmp.mkdir()
     schema = {"type": "struct", "schema-id": 0,
               "fields": [{"id": 1, "name": "id", "type": "long", "required": False}]}
     entries = [
         {"status": status, "snapshot_id": 1, "sequence_number": 1, "file_sequence_number": 1,
-         "data_file": {"content": 0, "file_path": f"{ROOT}/data/{name}.parquet",
+         "data_file": {"content": 0, "file_path": f"{root}/data/{name}.parquet",
                        "file_format": "PARQUET", "partition": {}, "record_count": 10,
                        "file_size_in_bytes": 4, "equality_ids": None}}
         for status, name in [(1, "live"), (2, "gone")]]
@@ -45,50 +48,60 @@ def table(tmp):
                {"format-version": "2", "schema": json.dumps(schema), "partition-spec": "[]",
                 "partition-spec-id": "0", "content": "data"}, entries)
     write_avro(tmp / "list.avro", MANIFEST_LIST_SCHEMA, {"format-version": "2"}, [{
-        "manifest_path": f"{ROOT}/metadata/m.avro",
+        "manifest_path": f"{root}/metadata/m.avro",
         "manifest_length": (tmp / "m.avro").stat().st_size,
         "partition_spec_id": 0, "content": 0, "sequence_number": 1, "min_sequence_number": 1,
         "added_snapshot_id": 1, "added_files_count": 1, "existing_files_count": 0,
         "deleted_files_count": 1, "added_rows_count": 10, "existing_rows_count": 0,
         "deleted_rows_count": 10}])
     metadata = {
-        "format-version": 2, "table-uuid": UUID, "location": ROOT, "schemas": [schema],
+        "format-version": 2, "table-uuid": UUID, "location": root, "schemas": [schema],
         "current-schema-id": 0, "last-sequence-number": 1, "last-updated-ms": 1600000000001,
         "last-column-id": 1, "partition-specs": [{"spec-id": 0, "fields": []}],
         "default-spec-id": 0, "last-partition-id": 999, "properties": {},
         "current-snapshot-id": 1,
         "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1600000000001,
-                       "schema-id": 0, "manifest-list": f"{ROOT}/metadata/list.avro",
+                       "schema-id": 0, "manifest-list": f"{root}/metadata/list.avro",
                        "summary": {"operation": "append"}}],
         "metadata-log": [{"timestamp-ms": 1600000000000,
-                          "metadata-file": f"{ROOT}/metadata/00000.metadata.json"}],
+                          "metadata-file": f"{root}/metadata/00000.metadata.json"}],
     }
-    now = datetime.now(timezone.utc)
-    body = json.dumps(metadata).encode()
     stored = {
-        f"{PREFIX}/metadata/00001.metadata.json": body,
-        f"{PREFIX}/metadata/00000.metadata.json": b"{}",
-        f"{PREFIX}/metadata/list.avro": (tmp / "list.avro").read_bytes(),
-        f"{PREFIX}/metadata/m.avro": (tmp / "m.avro").read_bytes(),
-        f"{PREFIX}/metadata/version-hint.text": b"1",
-        f"{PREFIX}/data/live.parquet": b"live",
-        f"{PREFIX}/data/gone.parquet": b"gone",
-        # nothing references these two
-        f"{PREFIX}/data/abandoned.parquet": b"abandoned",
-        f"{PREFIX}/metadata/stale.avro": b"stale!",
-        # another table: outside the prefix, never listed
-        f"{PREFIX}2/data/other.parquet": b"other",
+        f"{prefix}/metadata/00001.metadata.json": json.dumps(metadata).encode(),
+        f"{prefix}/metadata/00000.metadata.json": b"{}",
+        f"{prefix}/metadata/list.avro": (tmp / "list.avro").read_bytes(),
+        f"{prefix}/metadata/m.avro": (tmp / "m.avro").read_bytes(),
+        f"{prefix}/data/live.parquet": b"live",
+        f"{prefix}/data/gone.parquet": b"gone",
     }
-    objects = {key: (data, OLD) for key, data in stored.items()}
+    return metadata, {key: (data, OLD) for key, data in stored.items()}
+
+
+def answer(metadata):
+    return json.dumps({"metadata-location": f"{metadata['location']}/metadata/00001.metadata.json",
+                       "metadata": metadata}).encode()
+
+
+def table(tmp):
+    """The table under test, with what lies beside it, and a table inside it.
+
+    Beside the table's own objects: an old and a new object that nothing
+    references, a version hint, and a sibling prefix.
+    """
+    metadata, objects = lake(tmp, PREFIX)
+    for key, data in {
+            f"{PREFIX}/metadata/version-hint.text": b"1",
+            # nothing references these two
+            f"{PREFIX}/data/abandoned.parquet": b"abandoned",
+            f"{PREFIX}/metadata/stale.avro": b"stale!",
+            # another table: outside the prefix, never listed
+            f"{PREFIX}2/data/other.parquet": b"other"}.items():
+        objects[key] = (data, OLD)
     # an upload that has not committed yet
-    objects[f"{PREFIX}/data/uploading.parquet"] = (b"new", now)
-    catalog = {
-        "/v1/config": b'{"defaults": {}, "overrides": {}}',
-        "/v1/namespaces/demo/tables/t": json.dumps({
-            "metadata-location": f"{ROOT}/metadata/00001.metadata.json",
-            "metadata": metadata}).encode(),
-    }
-    return objects, catalog
+    objects[f"{PREFIX}/data/uploading.parquet"] = (b"new", datetime.now(timezone.utc))
+    catalog = {"/v1/config": b'{"defaults": {}, "overrides": {}}',
+               "/v1/namespaces/demo/tables/t": answer(metadata)}
+    return objects, catalog, metadata, lake(tmp, PREFIX + "/inner")
 
 
 def query(sql, error=None, db=DATABASE):
@@ -102,7 +115,7 @@ def query(sql, error=None, db=DATABASE):
     return result.stdout.strip()
 
 
-def check(url, requests, objects):
+def check(url, requests, objects, catalog, metadata, inner, hooks):
     query("CREATE EXTENSION lakehouse")
     assert query("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.8"
     query(f"""
@@ -170,10 +183,77 @@ def check(url, requests, objects):
     del objects[f"{PREFIX}/data/a%20b.parquet"]
     assert query(owner + report) == expected
 
+    # A commit that lands while the listing runs. The walk reads the metadata
+    # the catalog names after the listing, so what that commit references is
+    # not reported: here the later metadata names stale.avro in its log.
+    route = "/v1/namespaces/demo/tables/t"
+    first = catalog[route]
+
+    def commit(name, **changes):
+        later = dict(metadata, **changes)
+        objects[f"{PREFIX}/metadata/{name}"] = (json.dumps(later).encode(), OLD)
+        catalog[route] = json.dumps({"metadata-location": f"{ROOT}/metadata/{name}",
+                                     "metadata": later}).encode()
+
+    log = metadata["metadata-log"] + [
+        {"timestamp-ms": 1600000000001, "metadata-file": f"{ROOT}/metadata/00001.metadata.json"},
+        {"timestamp-ms": 1600000000002, "metadata-file": f"{ROOT}/metadata/stale.avro"}]
+    hooks["listed"] = lambda: commit("00002.metadata.json", **{"metadata-log": log})
+    assert query(owner + report) == expected.split("\n")[0]
+    assert not hooks
+    del objects[f"{PREFIX}/metadata/00002.metadata.json"]
+    catalog[route] = first
+    # A table whose location moves while the listing runs is refused: to a
+    # sibling, which the walk refuses by itself, and into a complete table
+    # under the listed prefix, where the walk succeeds and the listed objects lie outside what it found.
+    hooks["listed"] = lambda: commit("00003.metadata.json", location=ROOT + "2")
+    query(owner + report, "0A000")
+    assert not hooks
+    del objects[f"{PREFIX}/metadata/00003.metadata.json"]
+    catalog[route] = first
+
+    def descend():
+        objects.update(inner[1])
+        catalog[route] = answer(inner[0])
+
+    hooks["listed"] = descend
+    query(owner + report, "0A000")
+    assert not hooks and requests[-1][1].endswith("/inner/metadata/m.avro"), requests[-3:]
+    for key in inner[1]:
+        del objects[key]
+    catalog[route] = first
+    assert query(owner + report) == expected
+
     # The catalog refuses the caller's token.
     query("ALTER USER MAPPING FOR orph_owner SERVER orph OPTIONS (SET token 'wrong')")
     query(owner + report, "08000")
     query("ALTER USER MAPPING FOR orph_owner SERVER orph OPTIONS (SET token 'owner')")
+
+    # A cancel that arrives during the listing ends the report before the
+    # walk fetches anything.
+    hooks["listed"] = lambda: time.sleep(2)
+    before = len(requests)
+    query("SET statement_timeout = '500ms'; " + owner + report, "57014")
+    assert not any(r[1].endswith(".avro") for r in requests[before:]), requests[before:]
+
+    # The object store denies a read of a referenced manifest.
+    hooks["denied"] = f"{PREFIX}/metadata/m.avro"
+    query(owner + report, "42501")
+    del hooks["denied"]
+
+    # A managed table attached to the same lake table, staged and
+    # copy-on-write, answers as the foreign table does. Row security on the
+    # table refuses its owner, as the file inventory does.
+    for mode in ("staged", "cow"):
+        query(f"""CREATE TABLE orph_{mode}(id bigint) USING lakehouse WITH (write_mode='{mode}');
+                  SELECT lakehouse.attach_table('orph_{mode}','demo.t','orph');
+                  ALTER TABLE orph_{mode} OWNER TO orph_owner;""")
+        assert query(owner + report.replace("orph_fact", f"orph_{mode}")) == expected
+    query("ALTER TABLE orph_cow ENABLE ROW LEVEL SECURITY")
+    query(owner + report.replace("orph_fact", "orph_cow"), "42501")
+    # A table that is not a lakehouse table.
+    query("CREATE TABLE orph_heap(id bigint) USING heap; ALTER TABLE orph_heap OWNER TO orph_owner")
+    query(owner + report.replace("orph_fact", "orph_heap"), "42809")
 
     # A table the catalog does not know.
     query("""CREATE FOREIGN TABLE orph_absent(id bigint) SERVER orph OPTIONS (table 'demo.absent');
@@ -203,7 +283,8 @@ def check(url, requests, objects):
 def main():
     requests = []
     with TemporaryDirectory() as tmp:
-        objects, catalog = table(Path(tmp))
+        objects, catalog, metadata, inner = table(Path(tmp))
+    hooks = {}
 
     class Origin(BaseHTTPRequestHandler):
         def send(self, status, data, kind="application/octet-stream"):
@@ -240,9 +321,13 @@ def main():
                         f"<Name>{BUCKET}</Name><Prefix>{escape(prefix)}</Prefix>"
                         f"<KeyCount>{found.count('<Contents>')}</KeyCount><MaxKeys>1000</MaxKeys>"
                         f"<IsTruncated>false</IsTruncated>{found}</ListBucketResult>")
+                hooks.pop("listed", lambda: None)()
                 self.send(200, body.encode(), "application/xml")
                 return
             key = url.path.removeprefix(f"/{BUCKET}/")
+            if key == hooks.get("denied"):
+                self.send_error(403)
+                return
             if key not in objects:
                 self.send_error(404)
                 return
@@ -276,7 +361,7 @@ def main():
         try:
             query(f"CREATE DATABASE {DATABASE}", db="postgres")
             try:
-                check(f"http://127.0.0.1:{server.server_port}", requests, objects)
+                check(f"http://127.0.0.1:{server.server_port}", requests, objects, catalog, metadata, inner, hooks)
             finally:
                 query(f"DROP DATABASE {DATABASE}", db="postgres")
                 query("DROP ROLE IF EXISTS orph_owner, orph_other", db="postgres")
