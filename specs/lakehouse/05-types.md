@@ -20,7 +20,7 @@ rejected at DDL with a suggestion.
 | `timestamptz` | `timestamp with time zone` | `timestamptz` | v3 supports nanos; PG is µs — see §2 |
 | `nanotimestamp`/`nanotimestamptz` (v3) | `timestamp(6)` + WARNING on write (truncation) | read: exact ns retained in Parquet stats, returned truncated | documented truncation, `lakehouse.nanosecond_mode = truncate|error` |
 | `string` | `text` | `text` | PG `varchar(n)` writes as string; length constraint NOT enforced by Iceberg — enforced by PG-side CHECK that we synthesize (managed tables) or warn (external) |
-| `uuid` | `uuid` | `uuid` | A manifest whose partition tuple has a `uuid` value is refused: see the note below the table's amendments |
+| `uuid` | `uuid` | `uuid` | A manifest entry whose partition tuple holds a `uuid` value is refused: see the amendment of 2026-12-24 below |
 | `fixed[L]` | `bytea` with CHECK (octet_length = L) | `bytea` (CREATE) | no PG-native fixed-length binary; length via synthesized constraint |
 | `binary` | `bytea` | `bytea` | |
 | `list<T>` | `T[]` | `T[]` | 0-based PG arrays vs 0-based list — compatible for 1-D; nested arrays → `list<list<T>>` |
@@ -37,15 +37,15 @@ Integer width policy: PG `smallint` has no Iceberg counterpart — maps to `int`
 (widening, safe on read; on write, value range checked, overflow → error).
 Unsigned types don't exist in PG; Iceberg's are all signed. Good.
 
-*(Amendment, 2026-12-25 — partition values in manifests.)* A manifest whose
-Avro schema carries a `uuid` or a `duration` logical type is refused, by a
-scan and by the count an append makes of a carried manifest. Iceberg writes a
-UUID partition value as `fixed[16]` with the `uuid` logical type; the Avro
-library in use reads a length before such a value, so the entry either
-failed to decode or, for some values, decoded with a wrong record count. A
-table partitioned by identity on a `uuid` column therefore cannot be read. A
-`uuid` data column in a table partitioned otherwise is not affected: column
-bounds are stored as bytes.
+*(Amendment, 2026-12-24 — partition values in manifests.)* Wherever a
+manifest's entries are read, an entry whose partition tuple holds a `uuid`
+value is refused. Iceberg writes such a value as `fixed[16]` with the `uuid`
+logical type; the Avro library in use reads a length before it, so the entry
+either failed to decode or, for some values, decoded with a wrong record
+count. An entry in which the field is null is read. A table whose manifests
+hold a UUID partition value, as identity partitioning on a `uuid` column
+gives, therefore cannot be read. The same holds for an Avro `duration`
+value, which no Iceberg type maps to.
 
 *(Slice 21 amendment, 2026-11-19 — read-half conformance status.)* All
 primitive types decode to their PG input-function-compatible TEXT on the

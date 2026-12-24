@@ -72,8 +72,8 @@ fn manifest_counts(
 /// `status` and `data_file.record_count` only, and applies none of the scan
 /// readers' rules about partition specs, format versions or inherited
 /// fields. The Avro library still decodes every field of an entry, so a
-/// manifest it cannot open or decode is refused, and so is one whose
-/// schema `refuse_misread_schema` names.
+/// manifest it cannot open or decode is refused, and so is an entry that
+/// `checked_entry` refuses.
 fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     use apache_avro::types::Value as V;
     fn plain(v: &V) -> &V {
@@ -94,10 +94,10 @@ fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     let invalid = |what: &str| StorageError::Decode(format!("manifest entry: {what}"));
     let reader = apache_avro::Reader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
-    crate::manifest::refuse_misread_schema(reader.writer_schema())?;
+    let marker = crate::manifest::misread_marker(reader.writer_schema())?;
     let mut counts = [(0_i64, 0_i64); 3];
     for value in reader {
-        let value = value.map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
+        let value = crate::manifest::checked_entry(marker.as_deref(), value)?;
         let status = match field(&value, "status") {
             Some(V::Int(s @ 0..=2)) => usize::try_from(*s).map_err(|_| invalid("status"))?,
             _ => return Err(invalid("status")),
@@ -1797,8 +1797,8 @@ mod uncountable_manifest_tests {
         out
     }
 
-    /// Each value is refused by the schema. The library fails on the
-    /// first; the second it would decode with a record count of 15.
+    /// Each value is refused. The library fails on the first; the second
+    /// it decodes with a record count of 15, and the value's type refuses it.
     #[test]
     fn a_carried_manifest_with_a_uuid_partition_field_is_not_counted() {
         uuid_case(7, 10);
@@ -1879,7 +1879,7 @@ mod uncountable_manifest_tests {
             .expect_err("a scan refuses it")
             .to_string();
         assert!(
-            scan.contains("manifest schema has a uuid logical type"),
+            scan.contains("uuid") && scan.contains("which this build cannot decode"),
             "{scan}"
         );
         let entry = |count: Option<i64>| ManifestListEntry {
@@ -1929,7 +1929,9 @@ mod uncountable_manifest_tests {
             .to_string();
         assert!(
             error.contains("cannot count carried manifest")
-                && error.contains("metadata/uuid-spec.avro: storage decode error: manifest schema has a uuid logical type"),
+                && error.contains("metadata/uuid-spec.avro: storage decode error: manifest entry")
+                && error.contains("uuid")
+                && error.contains("which this build cannot decode"),
             "{error}"
         );
     }
