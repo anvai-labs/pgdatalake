@@ -853,14 +853,15 @@ fn a_blocked_wide_batch_goes_before_later_narrow_ones() {
     cap.batches = 12;
     let (queued, first) = mpsc::channel();
     let (resume, waiting) = mpsc::channel();
-    let gates = Mutex::new((first, waiting));
+    // One lock each: a file holds its lock while it waits.
+    let (first, waiting) = (Mutex::new(first), Mutex::new(waiting));
     let mut pool = ScanPool::launch(
         2,
         ReadCancellation::default(),
         cap,
         move |file, emit| {
             if file == 0 {
-                gates.lock().unwrap().0.recv_timeout(TIMEOUT).unwrap();
+                first.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
                 let mut wide = batch(0, 0);
                 wide.live_idx.reserve(4096);
                 return emit(wide);
@@ -868,7 +869,7 @@ fn a_blocked_wide_batch_goes_before_later_narrow_ones() {
             emit(batch(1, 0))?;
             queued.send(()).unwrap();
             // The wide batch is waiting by now.
-            gates.lock().unwrap().1.recv_timeout(TIMEOUT).unwrap();
+            waiting.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
             for start in 1..20 {
                 emit(batch(1, start))?;
             }
