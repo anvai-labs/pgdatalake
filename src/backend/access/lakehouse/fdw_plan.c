@@ -6,6 +6,7 @@
  */
 #include "postgres.h"
 
+#include "access/detoast.h"
 #include "access/htup_details.h"
 #include "access/stratnum.h"
 #include "access/transam.h"
@@ -1904,6 +1905,9 @@ lakehouse_has_start_value(List *clauses)
 	return has_fixed_value_walker((Node *) clauses, NULL);
 }
 
+/* A longer value is not sent: its text could outgrow what a string holds. */
+#define MAX_START_VALUE_BYTES (1024 * 1024)
+
 /*
  * `node` with each such value as a constant. An AND or OR that is only partly
  * fixed stays as it is: something asks for its value here, not only whether it
@@ -1926,6 +1930,9 @@ fix_values_mutator(Node *node, void *context)
 
 		get_typlenbyval(exprType(node), &typlen, &typbyval);
 		value = ExecEvalExprSwitchContext(state, ps->ps_ExprContext, &isnull);
+		if (!isnull && typlen == -1 &&
+			toast_raw_datum_size(value) > MAX_START_VALUE_BYTES)
+			return node;
 		if (!isnull)
 			value = datumCopy(value, typbyval, typlen);
 		return (Node *) makeConst(exprType(node), exprTypmod(node), exprCollation(node),
@@ -2089,7 +2096,8 @@ fix_condition_quietly(Node *clause, PlanState *ps)
 
 /*
  * The predicate of a scan that begins, with the values its statement fixes.
- * NULL when the plan's own predicate already says all there is.
+ * NULL when no condition holds such a value, or none can be sent: the plan's
+ * own predicate then stands.
  */
 char *
 lakehouse_start_predicate_json(PlanState *ps, TupleDesc tupdesc)
@@ -2106,13 +2114,13 @@ lakehouse_start_predicate_json(PlanState *ps, TupleDesc tupdesc)
 		if (has_fixed_value_walker(clause, NULL))
 			clause = fix_condition_quietly(clause, ps);
 
+		/*
+		 * A clause that is true says nothing of a row. One that is false lets
+		 * none through, which the reader has no word for: the others go on
+		 * deciding what is read.
+		 */
 		if (IsA(clause, Const))
-		{
-			/* No row comes through a clause that is false. */
-			if (((Const *) clause)->constisnull || !DatumGetBool(((Const *) clause)->constvalue))
-				return NULL;
 			continue;
-		}
 		fixed = lappend(fixed, clause);
 	}
 	ResetExprContext(ps->ps_ExprContext);

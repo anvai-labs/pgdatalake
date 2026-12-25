@@ -55,7 +55,9 @@ CONDITIONS = 200
 # In the order of their bytes; the sixth to eighth end at the edges of UTF-8.
 WORDS = ["", "a", "a%b", "a\\b", "a_b", "ab", "abc", "ab\ud7ff", "ab\ue000", "ab\U0010ffff", "ab\U0010ffffz",
          "ac", "b", "ba  ", "\u00e9a", "\u00e9b", "\U0010ffff", "\U0010ffffa", None, None]
-PATTERNS = ["", "%", "_", "a\\b", "a%", "ab%", "ab_", "abc", "a\\%%", "a\\_%", "a\\\\%", "ab\ud7ff%", "ab\ue000%", "ab\U0010ffff%",
+LATIN = ["a", "a\u00e9", "b", "z", "\u00e9", "\u00e9a"]
+PATTERNS = ["", "%", "_", "a\\b",
+            "a%", "ab%", "ab_", "abc", "a\\%%", "a\\_%", "a\\\\%", "ab\ud7ff%", "ab\ue000%", "ab\U0010ffff%",
             "\U0010ffff%", "\u00e9%", "\u00e9_", "a%c", "%b", "ba%", "ba  ", "z%", "ab\\c", "a_c%"]
 
 
@@ -199,9 +201,27 @@ def reaches(db, tables):
         ("a = mine()", "", ""),
         ("a = 3 + (random() * 0)::int", "", ""),
         ("a = $1 OR x = $1", "(int)", "(3)"),
+        ("a = $1", "(int)", "(NULL)"),
+        ("f = $1", "(bool)", "(true)"),
+        ("a = greatest($1, 1)", "(int)", "(3)"),
+        ("a = ($1)[1]", "(int[])", "('{3}')"),
+        ("a = CASE WHEN $1 = 1 THEN 3 ELSE 4 END", "(int)", "(1)"),
+        # More than 1 MiB; the last one below is sent.
+        ("t = repeat($1, 1100000)", "(text)", "('x')"),
     ]:
         for table in tables:
             assert scan(db, table, condition, types, values)[:2] == (0, 0), (table, condition)
+    for table in tables:
+        # A condition that turns out false takes nothing from the other one.
+        plain = table.removeprefix("managed_")
+        got = scan(db, table, "a = $1 AND ($2 = 'x' AND f OR $2 = 'y' AND NOT f)", "(int, text)", "(3, 'z')")
+        assert got[:2] == base.scan(db, plain, "a = 3")[:2] != (0, 0), (table, got)
+        got = scan(db, table, "t = repeat($1, 1000000)", "(text)", "('x')")
+        assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 1100000)", "(text)", "('x')"), (table, got)
+        # PostgreSQL checks each row by the setting at the FETCH, the scan by that at its start.
+        rows = sql(db, SERIAL + f"SET foo.k = '05'; BEGIN; DECLARE c CURSOR FOR SELECT t FROM {table} "
+                   "WHERE t >= 'k' || current_setting('foo.k'); SET foo.k = '03'; FETCH ALL FROM c; COMMIT").split()
+        assert rows and min(rows) >= "k05", (table, rows)
 
 
 NO_CACHE = "SET lakehouse.instance_cache = off; "
@@ -215,7 +235,10 @@ def errors(db, tables):
         for plan in (SERIAL, PARALLEL):
             sql(db, plan + GENERIC + raising, error="22012")
         for types, values, condition in (("bool, text", "false, 'x'", "a = $2::int"),
-                                         ("bool, int[], int[]", "false, '{1}', '{2,3}'", "a = ANY (ARRAY[$2, $3])")):
+                                         ("bool, int[], int[]", "false, '{1}', '{2,3}'", "a = ANY (ARRAY[$2, $3])"),
+                                         ("bool, text", "false, 'x'", "d = to_date($2, 'YYYY-MM-DD')"),
+                                         ("bool, int", "false, -1", "t = substr('k03', 1, $2)"),
+                                         ("bool, text, text[]", "false, 'xy', ARRAY['x\\']", "(a = 3 OR $2 LIKE ANY ($3))")):
             kept = f"PREPARE q({types}) AS SELECT count(*) FROM {table} WHERE $1 AND {condition}; EXECUTE q({values})"
             assert sql(db, SERIAL + GENERIC + kept) == "0", (table, condition)
         # To read a field of a record that has none is an error, too. The first
@@ -227,14 +250,61 @@ def errors(db, tables):
                 got = sql(db, SERIAL + GENERIC + f"""
                     CREATE OR REPLACE FUNCTION pick(given int) RETURNS bigint LANGUAGE plpgsql AS $$
                     DECLARE r record; n bigint; BEGIN
-                        IF given = 1 THEN SELECT 5 AS a INTO r; ELSIF given = 2 THEN SELECT 5 AS other INTO r; END IF;
+                        IF given = 1 THEN SELECT 5 AS a INTO r; ELSIF given = 2 THEN SELECT 5 AS other INTO r;
+                        ELSIF given = 3 THEN SELECT 5::bigint AS a INTO r; END IF;
                         {asked.format(t)};
                         RETURN n; END $$;
-                    SELECT pick(1); SELECT pick(0); SELECT pick(2);""").split()
-                assert got == [five, "0", "0"], (t, asked, got)
+                    SELECT pick(1); SELECT pick(0); SELECT pick(2); SELECT pick(3);""").split()
+                assert got == [five, "0", "0", "0"], (t, asked, got)
         # Seconds of work with a check for a cancel in it.
         slow = f"PREPARE q(int) AS SELECT count(*) FROM {table} WHERE m < factorial($1); EXECUTE q(30000)"
         sql(db, SERIAL + GENERIC + "SET statement_timeout = '300ms'; " + slow, error="57014")
+
+
+def server(endpoint):
+    return f"""
+        CREATE EXTENSION lakehouse;
+        CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+            (s3_access_key 'fixture', s3_secret_key 'fixture-secret');"""
+
+
+def add_words(root, namespace, objects, table, words):
+    """An Iceberg table of texts, three to a file, each file with its bounds."""
+    files = []
+    for first in range(0, len(words), 3):
+        part = words[first:first + 3]
+        known = [w.encode() for w in part if w is not None]
+        files.append((f"w{first:02d}.parquet", [pa.array(part, pa.string()),
+                                                pa.array(range(first, first + len(part)), pa.int32())],
+                      ({1: min(known)}, {1: max(known)}) if known else None))
+    (root / table).mkdir()
+    location = f"s3://warehouse/{namespace}/{table}"
+    base.pruning.write_iceberg_table(
+        root / table, location, base.uuid4(),
+        [base.pruning.fid("w", pa.string(), 1), base.pruning.fid("i", pa.int32(), 2)],
+        [{"id": 1, "name": "w", "required": False, "type": "string"},
+         {"id": 2, "name": "i", "required": False, "type": "int"}], files)
+    for path in (root / table).iterdir():
+        objects[f"/warehouse/{namespace}/{table}/{path.name}"] = path.read_bytes()
+    objects[f"/v1/enrolled/namespaces/{namespace}/tables/{table}"] = json.dumps({
+        "metadata-location": f"{location}/metadata.json",
+        "metadata": json.loads((root / table / "metadata.json").read_bytes())}).encode()
+
+
+def in_latin1(name, endpoint):
+    """Here the bytes of a pattern are not those the files hold."""
+    db = f"{name}_latin1"
+    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'")
+    try:
+        sql(db, server(endpoint) + f"""
+            CREATE FOREIGN TABLE latin (w text, i int) SERVER catalog OPTIONS (table '{name}.latin');""")
+        for condition, want in (("w LIKE '\u00e9%'", "2"), ("w ^@ '\u00e9'", "2"), ("w LIKE 'b%'", "1"), ("w LIKE 'x%'", "0")):
+            got = sql(db, f"SET client_encoding = 'UTF8'; SELECT count(*) FROM latin WHERE {condition}")
+            assert got == want, (condition, got)
+    finally:
+        sql("postgres", f"DROP DATABASE {db} WITH (FORCE)")
 
 
 def in_parallel_mode(db, tables, calls):
@@ -314,36 +384,14 @@ if __name__ == "__main__":
         with TemporaryDirectory() as directory:
             root = Path(directory)
             objects = base.build(root, name, rows)
-            files = []
-            for first in range(0, len(WORDS), 3):
-                part = WORDS[first:first + 3]
-                known = [w.encode() for w in part if w is not None]
-                files.append((f"w{first:02d}.parquet", [pa.array(part, pa.string()),
-                                                        pa.array(range(first, first + len(part)), pa.int32())],
-                              ({1: min(known)}, {1: max(known)}) if known else None))
-            (root / "words").mkdir()
-            location = f"s3://warehouse/{name}/words"
-            base.pruning.write_iceberg_table(
-                root / "words", location, base.uuid4(),
-                [base.pruning.fid("w", pa.string(), 1), base.pruning.fid("i", pa.int32(), 2)],
-                [{"id": 1, "name": "w", "required": False, "type": "string"},
-                 {"id": 2, "name": "i", "required": False, "type": "int"}], files)
-            for path in (root / "words").iterdir():
-                objects[f"/warehouse/{name}/words/{path.name}"] = path.read_bytes()
-            objects[f"/v1/enrolled/namespaces/{name}/tables/words"] = json.dumps({
-                "metadata-location": f"{location}/metadata.json",
-                "metadata": json.loads((root / "words" / "metadata.json").read_bytes())}).encode()
+            add_words(root, name, objects, "words", WORDS)
+            add_words(root, name, objects, "latin", LATIN)
             with base.pruning.delayed_origins(objects, {}) as (endpoint, calls):
                 columns = ", ".join(f"{c} {COLUMNS[c][2]}" for c in COLUMNS) + ", i int"
                 value = lambda r, c: "NULL" if r[c] is None else literal(c, r[c])
                 heap = ", ".join(f"({', '.join(value(r, c) for c in COLUMNS)}, {n})" for n, r in enumerate(rows))
                 words = ", ".join(f"({'NULL' if w is None else quoted(w)}, {n})" for n, w in enumerate(WORDS))
-                sql(name, f"""
-                    CREATE EXTENSION lakehouse;
-                    CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                        (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
-                    CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-                        (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+                sql(name, server(endpoint) + f"""
                     CREATE FUNCTION mine() RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN 3; END';
                     CREATE TABLE heap ({columns}); INSERT INTO heap VALUES {heap};
                     CREATE FOREIGN TABLE spread ({columns}) SERVER catalog OPTIONS (table '{name}.spread');
@@ -366,6 +414,7 @@ if __name__ == "__main__":
                 reaches(name, tables)
                 errors(name, tables)
                 in_parallel_mode(name, tables, calls)
+                in_latin1(name, endpoint)
                 checked = texts(name)
                 helpers = sql(name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'").strip() == "1"
                 rng = random.Random(23)

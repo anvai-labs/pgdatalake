@@ -124,28 +124,32 @@ types, and collations whose semantics the byte-order pruner can model:
 - **Values a statement fixes when it starts.** A parameter of a prepared
   statement, `now()`, `current_date`, and what built-in functions that are not
   volatile make of them and of constants, are evaluated once when the scan
-  begins, and the condition is then sent as if it held the constant. So a
-  generic plan skips what a plan for the values would. `AND` and `OR` stop at
-  the part that decides them, and a part that is NULL counts as false there,
-  but not where an expression asks for the truth of the `AND` or `OR` itself,
-  as `(b OR $1) IS NULL` does. A condition with a value that raises an error is
-  not sent with its values: PostgreSQL raises the error if it comes to it,
-  which it does not behind a guard or in a scan that is not run. A scan that
-  begins in parallel mode, such as that of a function the leader of a parallel
-  statement calls, cannot catch the error. There only a condition whose values
-  are constants and parameters is sent with them. A parameter without a value,
-  such as a field of a PL/pgSQL record that is not assigned, counts as one that
-  raises an error. A value that depends on a row, a join or a subquery, a
-  volatile function and a function that is not built in stay local. The values
-  are those of the start. A boolean column compared with a parameter (`f = $1`)
-  stays local, though `f = true` is sent. A cursor over `current_setting(…)`
-  does not see a setting that changes between its `DECLARE` and a `FETCH`, as
-  PostgreSQL's own choice of partitions at the start does not. A managed table
-  with such a condition may be planned as a `CustomScan` even where the
-  condition turns out to be one that is not sent. `EXPLAIN` without `ANALYZE`
-  shows the predicate of a managed table as planned; for a foreign table it
-  shows none. Capture-bound managed tables and a scan with a restriction pushed
-  from a shared CTE keep the planned predicate.
+  begins, and the condition is then sent with them as constants. So a generic
+  plan skips most of what a plan for the values would. It skips less where that
+  plan would fold more: a comparison with a NULL, a condition that turns out
+  false, and what `greatest`, `least`, a `CASE` or an element of an array makes
+  of parameters tell the reader nothing. Neither does a value of more than 1
+  MiB. `AND` and `OR` stop at the part that decides them, and a part that is
+  NULL counts as false there, but not where an expression asks for the truth of
+  the `AND` or `OR` itself, as `(b OR $1) IS NULL` does. A condition with a
+  value that raises an error is not sent with its values: PostgreSQL raises the
+  error if it comes to it, which it does not behind a guard or in a scan that
+  is not run. A scan that begins in parallel mode, such as that of a function
+  the leader of a parallel statement calls, cannot catch the error. There only
+  a condition whose values are constants and parameters is sent with them. A
+  parameter without a value, such as a field of a PL/pgSQL record that is not
+  assigned, counts as one that raises an error. A value that depends on a row,
+  a join or a subquery, a volatile function and a function that is not built in
+  stay local. The values are those of the start. A boolean column compared with
+  a parameter (`f = $1`) stays local, though `f = true` is sent. PostgreSQL
+  works a value out again for each row it checks. So where a setting changes
+  between the `DECLARE` of a cursor over `current_setting(…)` and a `FETCH`, a
+  row has to match with both values. A managed table with such a condition may
+  be planned as a `CustomScan` even where the condition turns out to be one
+  that is not sent. `EXPLAIN` without `ANALYZE` shows the predicate of a
+  managed table as planned; for a foreign table it shows none. Capture-bound
+  managed tables and a scan with a restriction pushed from a shared CTE keep
+  the planned predicate.
 - **Beginnings of texts.** `LIKE` and `^@` against a constant are sent as the
   range of the texts that begin with what stands before the first `%` or `_`:
   from that text up to the same text with its last character raised by one
