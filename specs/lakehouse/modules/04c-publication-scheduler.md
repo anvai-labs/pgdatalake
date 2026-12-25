@@ -294,6 +294,11 @@ were the only ones, the default delay was 60 s and the bound was
 is what the present rule gives for a table that follows an instance delay.
 "The defaults" in this section are a delay of 60 s and a sleep of 30 s. No
 run of the present drill is recorded.)*
+*(2026-12-25: a publish deletes the ledger rows it published
+([spec 15 §4.3](../15-staged-writes-and-caching.md)), so the drill copies each
+one to a table of its own as it goes, by a trigger, and computes the lag from
+the copy. The copy also has the start of the publishing transaction, and the
+receipt reports how long each publish took.)*
 
 A worker that finds a segment just short of its deadline wakes again one floor
 second later, so on a healthy worker a segment can wait `publish_max_delay`

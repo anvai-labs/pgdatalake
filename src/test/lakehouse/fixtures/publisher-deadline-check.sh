@@ -178,6 +178,7 @@ reset_conf() {
 HOLDER=
 TABLEHOLDER=
 cleanup() {
+    psql_run -q -c "DROP SCHEMA IF EXISTS lh_test CASCADE" >/dev/null 2>&1 || true
     # End the table lock holder's session in the server too (case H)
     if [ -n "$TABLEHOLDER" ]; then
         psql_val "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
@@ -297,8 +298,8 @@ if [ "$OLD_SQL" = "1" ]; then
     [ "$(grep -c "retrying after its backoff\|could not record" "$SERVER_LOG" || true)" = "0" ] \
         || { echo "FAIL: at extension 0.5 the worker tried to keep a record"; exit 1; }
     psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
-    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.9" ] \
-        || { echo "FAIL: the extension did not update to 0.9"; exit 1; }
+    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.10" ] \
+        || { echo "FAIL: the extension did not update to 0.10"; exit 1; }
     deadline=$(( $(date +%s) + 20 ))
     while [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state
             WHERE relid = $BROKEN_RELID AND consecutive_failures > 0")" = "0" ]; do
@@ -311,6 +312,8 @@ else
     psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
     echo "extension 0.5 under this library: SKIPPED (the extension existed before this run)"
 fi
+
+psql_run -q -f "$(dirname "$0")/published-segments.sql"   # lh_test.segments: the ledger with what a publish deleted
 
 # --- A. one row a second: published about once per delay window ---------------
 MAX_AGE=0
@@ -338,7 +341,7 @@ SNAPS=$(rest count "$REM_TRICKLE")
 # and the last
 [ "$SNAPS" -ge 2 ] && [ "$SNAPS" -le $((LOOP_SECONDS / DELAY + 2)) ] \
     || { echo "FAIL: $RUN_SECONDS inserts over ${LOOP_SECONDS}s gave $SNAPS snapshots at a ${DELAY}s delay"; exit 1; }
-[ "$(psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_dl_trickle'::regclass")" = "$RUN_SECONDS" ] \
+[ "$(psql_val "SELECT count(*) FROM lh_test.segments WHERE relid = 'pub_dl_trickle'::regclass")" = "$RUN_SECONDS" ] \
     || { echo "FAIL: the trickle table does not hold $RUN_SECONDS segments"; exit 1; }
 echo "age rule: $RUN_SECONDS segments over ${LOOP_SECONDS}s in $SNAPS snapshots, oldest unpublished age at most ${MAX_AGE}s (limit $((DELAY + AGE_SLACK))s) OK"
 
@@ -596,7 +599,7 @@ SELECT concat_ws(' ',
     round(extract(epoch FROM (SELECT at FROM seen WHERE n = 3) - (SELECT at FROM seen WHERE n = 2))::numeric, 1),
     round(extract(epoch FROM (SELECT at FROM seen WHERE n = 4) - (SELECT at FROM seen WHERE n = 3))::numeric, 1),
     round(extract(epoch FROM (SELECT at FROM seen WHERE n = 0)
-        - (SELECT max(staged_at) FROM lakehouse.lakehouse_delta_segments
+        - (SELECT max(staged_at) FROM lh_test.segments
             WHERE relid = 'pub_dl_late'::regclass))::numeric, 1));
 EOF
 )
@@ -808,7 +811,7 @@ BEGIN
         PERFORM pg_sleep(0.2);
     END LOOP;
 END $$;
-SELECT string_agg(coalesce(round(extract(epoch FROM d.at - (SELECT min(staged_at) FROM lakehouse.lakehouse_delta_segments
+SELECT string_agg(coalesce(round(extract(epoch FROM d.at - (SELECT min(staged_at) FROM lh_test.segments
                                                   WHERE relid = t::regclass)))::text, '-'), ' ' ORDER BY o)
   FROM unnest(ARRAY['pub_dl_quick', 'pub_dl_viasrv', 'pub_dl_slow', 'pub_dl_sized']) WITH ORDINALITY u(t, o)
   LEFT JOIN done d ON d.name = t;

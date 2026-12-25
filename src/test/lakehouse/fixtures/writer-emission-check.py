@@ -217,7 +217,9 @@ def main():
                     metadata = catalog("GET", path)["metadata"]
                     layouts[mode] = verify_files(db, name, shape, s3, metadata)
                     if mode == "staged":
-                        published = sql(db, f"SELECT published_snapshot_id {ledger} AND published")
+                        assert sql(db, f"SELECT count(*) {ledger}") == "0"
+                        published = sql(db, "SELECT base_snapshot_id FROM lakehouse.managed_tables"
+                                            f" WHERE relid='{name}'::regclass")
                         assert published == str(metadata["current-snapshot-id"])
             assert layouts["staged"] == layouts["cow"], layouts
             print(f"{shape} staged = cow, ZSTD, target {TARGET}, (rows, bytes) {layouts['cow']}", flush=True)

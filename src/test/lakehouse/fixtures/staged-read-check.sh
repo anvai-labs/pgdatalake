@@ -167,8 +167,7 @@ PUB=$(psql_val "SELECT lakehouse.publish_staged('sr_tbl'::regclass)")
 [ "$PUB" = "2" ] || { echo "FAIL: publish_staged(sr_tbl) reported $PUB, expected 2"; exit 1; }
 PUB=$(psql_val "SELECT lakehouse.publish_staged('sr_guc'::regclass)")
 [ "$PUB" = "2" ] || { echo "FAIL: publish_staged(sr_guc) reported $PUB, expected 2"; exit 1; }
-FIRST_SNAP=$(psql_val "SELECT published_snapshot_id FROM lakehouse.lakehouse_delta_segments
-    WHERE relid = 'sr_tbl'::regclass ORDER BY seg_id LIMIT 1")
+FIRST_SNAP=$(psql_val "SELECT base_snapshot_id FROM lakehouse.managed_tables WHERE relid = 'sr_tbl'::regclass")
 
 # --- post-publish: the published base is served (was 0 before #149) ---------
 expect "post-publish, table-level staged, fresh session count (was 0)" "3" "SELECT count(*) FROM sr_tbl"
@@ -181,9 +180,9 @@ expect "post-publish, GUC table read in direct mode (unchanged path)" "3" "SELEC
 REMOTE=$(rest snapshots "$REMTBL")
 [ "$(echo "$REMOTE" | sed -n 1p)" = "1" ] || { echo "FAIL: expected 1 remote snapshot, got: $(echo "$REMOTE" | head -1)"; exit 1; }
 [ "$(echo "$REMOTE" | sed -n 2p)" = "$FIRST_SNAP append 3" ] || { echo "FAIL: remote snapshot summary wrong: $(echo "$REMOTE" | sed -n 2p)"; exit 1; }
-echo "remote: 1 append of 3 records, id matches the ledger's published_snapshot_id OK"
+echo "remote: 1 append of 3 records, id matches the table's published base OK"
 
-# --- append + publish again: the base follows the ledger's newest snapshot ---
+# --- append + publish again: the base follows the newest snapshot ---
 psql_run -q -c "SET lakehouse.write_mode='staged'; INSERT INTO sr_tbl VALUES (4, 'four', '2026-12-04 01:02:06+00')"
 expect "after a new unpublished segment: base + delta" "4" "SELECT count(*) FROM sr_tbl"
 expect "and the delta row is visible with its instant" "2026-12-04 01:02:06+00" "SET TimeZone='UTC'; SELECT occurred_at::text FROM sr_tbl WHERE id = 4"
@@ -193,7 +192,7 @@ expect "after the second publish: newer base, delta drained" "4" "SELECT count(*
 REMOTE=$(rest snapshots "$REMTBL")
 [ "$(echo "$REMOTE" | sed -n 1p)" = "2" ] && [ "$(echo "$REMOTE" | sed -n 3p | cut -d' ' -f2-)" = "append 1" ] \
     || { echo "FAIL: expected 2 remote snapshots ending in a 1-record append, got: $(echo "$REMOTE" | tr '\n' ' ')"; exit 1; }
-echo "second publish: base followed the ledger's newest snapshot OK"
+echo "second publish: base followed the newest snapshot OK"
 
 # --- explicit pin: honored as-is, delta skipped for that scan ---------------
 # ANALYZE's row counter must come from the SAME source as the scan (base +

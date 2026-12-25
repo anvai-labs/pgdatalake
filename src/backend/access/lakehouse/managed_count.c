@@ -483,12 +483,13 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	/*
 	 * The ledger is the whole table only where a scan reads nothing else
 	 * (lakehouse_scan_common_setup, install_staged_read): the staged write
-	 * mode, no time-travel pin, and nothing published (the ledger read below
-	 * proves the last). A cow table keeps every row in the remote table,
-	 * whatever its ledger holds; a pinned scan serves exactly that snapshot
-	 * and no delta. Decided here, at execution, as the scan decides it: the
-	 * write mode follows the session GUC unless the reloption sets it, and
-	 * the pin lives in the attach row, so no plan can carry the answer.
+	 * mode, no time-travel pin, and nothing published (no published base in
+	 * the attach row, and no published segment without one). A cow table
+	 * keeps every row in the remote table, whatever its ledger holds; a
+	 * pinned scan serves exactly that snapshot and no delta. Decided here, at
+	 * execution, as the scan decides it: the write mode follows the session
+	 * GUC unless the reloption sets it, and the pin lives in the attach row,
+	 * so no plan can carry the answer.
 	 */
 	{
 		Relation	rel = RelationIdGetRelation(relid);
@@ -509,7 +510,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	PG_TRY();
 	{
 		bool		attached = false;
-		bool		pinned = false;
+		bool		has_files = false;
 
 		SPI_connect();
 		PushActiveSnapshot(count_exec_snapshot());
@@ -523,7 +524,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		 * the same way. The attach row is read under the snapshot the sum
 		 * below is read under; a read that fails leaves the ledger unused.
 		 */
-		ret = SPI_execute(psprintf("SELECT snapshot_id IS NOT NULL"
+		ret = SPI_execute(psprintf("SELECT snapshot_id IS NOT NULL OR base_snapshot_id IS NOT NULL"
 								   " FROM lakehouse.managed_tables"
 								   " WHERE relid = %u",
 								   (unsigned) relid),
@@ -533,11 +534,11 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 			bool		isnull;
 
 			attached = true;
-			pinned = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
-												SPI_tuptable->tupdesc,
-												1, &isnull));
+			has_files = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+												   SPI_tuptable->tupdesc,
+												   1, &isnull));
 		}
-		if (attached && !pinned)
+		if (attached && !has_files)
 		{
 			lakehouse_change_owner(&owner, "lakehouse_delta_segments");
 			ret = SPI_execute(psprintf("SELECT"

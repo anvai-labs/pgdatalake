@@ -63,9 +63,11 @@ Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
 8181, SeaweedFS on 9000). Dependency-free (stdlib only).
 """
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+import pathlib
 import shutil
 import subprocess
 import tempfile
@@ -256,6 +258,7 @@ def setup(namespace, port, table, db=None, staged=True, extra=(), options=""):
     columns = "".join(f", {c} int" for c in extra)
     psql(f"""
 CREATE EXTENSION IF NOT EXISTS lakehouse;
+\\i '{pathlib.Path(__file__).with_name("published-segments.sql")}'
 CREATE FOREIGN DATA WRAPPER {namespace} HANDLER lakehouse.lakehouse_fdw_handler;
 CREATE SERVER {namespace}_srv FOREIGN DATA WRAPPER {namespace} OPTIONS
     (endpoint 'http://127.0.0.1:{port}/catalog', warehouse 'smoke',
@@ -273,9 +276,10 @@ def stage(namespace, rows, db=None):
 
 
 def ledger(namespace, db=None):
-    """`seg_id:published:snapshot` per ledger row, by seg_id."""
+    """`seg_id:published:snapshot` by seg_id, the rows that a publish deleted
+    from the ledger included."""
     out = psql(f"SELECT seg_id || ':' || published || ':' || coalesce(published_snapshot_id::text, '-') "
-               f"FROM lakehouse.lakehouse_delta_segments WHERE relid = '{namespace}_t'::regclass "
+               f"FROM lh_test.segments WHERE relid = '{namespace}_t'::regclass "
                f"ORDER BY seg_id;", db=db).stdout.split()
     return out
 
@@ -321,7 +325,7 @@ def drop_remote_table(prefix, ns, name="events"):
 
 def drop_local(ns):
     """Exact names only: one scenario's local table, ledger rows and FDW."""
-    psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+    psql(f"DELETE FROM lh_test.segments WHERE relid = '{ns}_t'::regclass;"
          f"DROP TABLE {ns}_t CASCADE; DROP FOREIGN DATA WRAPPER {ns} CASCADE;", check=False)
 
 
@@ -415,7 +419,7 @@ def main():
         results.append("B: set grew -> old segment flipped to its carrier, only the new one committed")
     finally:
         gateway.shutdown()
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+        psql(f"DELETE FROM lh_test.segments WHERE relid = '{ns}_t'::regclass;"
              f"DROP TABLE {ns}_t CASCADE; DROP FOREIGN DATA WRAPPER {ns} CASCADE;", check=False)
         conn = http.client.HTTPConnection(*CATALOG, timeout=20)
         conn.request("DELETE", f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true")
@@ -464,7 +468,7 @@ def main():
         results.append("C: no-Conflict window -> held attempt landed mid-attempt, base check found it, one snapshot")
     finally:
         gateway.shutdown()
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+        psql(f"DELETE FROM lh_test.segments WHERE relid = '{ns}_t'::regclass;"
              f"DROP TABLE {ns}_t CASCADE; DROP FOREIGN DATA WRAPPER {ns} CASCADE;", check=False)
         conn = http.client.HTTPConnection(*CATALOG, timeout=20)
         conn.request("DELETE", f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true")
@@ -622,7 +626,7 @@ def main():
 
     def lose_flips(namespace, base, where="true"):
         """The ledger as a crash after the catalog commit leaves it."""
-        psql(f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+        psql(f"UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL"
              f" WHERE relid = '{namespace}_t'::regclass AND {where};"
              f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base}"
              f" WHERE relid = '{namespace}_t'::regclass;")
@@ -661,7 +665,7 @@ def main():
         # it are sent again, the documented bound; every other group is ours
         ids = [l.split(":")[0] for l in ledger(ns)]
         base = snapshots_of(ns)[0]["snapshot-id"]
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass"
+        psql(f"DELETE FROM lh_test.segments WHERE relid = '{ns}_t'::regclass"
              f" AND seg_id > {ids[3590]};")
         lose_flips(ns, "NULL")
         run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
@@ -746,7 +750,7 @@ def main():
             psql("SET lakehouse.write_mode = 'staged';\n" + "\n".join(
                 f"INSERT INTO {ns}_t (id) SELECT generate_series({a}, {b});" for a, b in spans))
             first, *others = (l.split(":")[0] for l in ledger(ns))
-            hidden = "UPDATE lakehouse.lakehouse_delta_segments SET published = {} WHERE seg_id = " + first + ";"
+            hidden = "UPDATE lh_test.segments SET published = {} WHERE seg_id = " + first + ";"
             psql(hidden.format("true"))
             assert publish_expecting_unknown(f"{ns}_t") == "40003"
             psql(hidden.format("false"))
@@ -779,7 +783,7 @@ def main():
                         f" WHERE relid = '{ns}_t'::regclass;").stdout.strip()
 
         def lose_first_flip():
-            psql("UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+            psql("UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL"
                  f" WHERE seg_id = {ledger(ns)[0].split(':')[0]};")
 
         stage(ns, [(1, "one")])
@@ -801,7 +805,7 @@ def main():
         # table: nothing is published, whatever the base was
         first_id, second_id = (l.split(":")[0] for l in ledger(ns))
         for base, pending in (("NULL", [second_id]), (first, [second_id]), ("NULL", [first_id, second_id])):
-            lost = ("UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+            lost = ("UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL"
                     f" WHERE seg_id IN ({','.join(pending)});"
                     f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base} WHERE relid = '{ns}_t'::regclass;")
             receipt = [str(len(pending)), second, "published"]
@@ -1054,7 +1058,7 @@ COMMIT;""")
         assert carrier["summary"]["pgdatalake.segment-ids"] == ",".join(lost), carrier["summary"]
 
         # recovery to a point before the stretch that published snap_lost
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+        psql(f"DELETE FROM lh_test.segments WHERE relid = '{ns}_t'::regclass;"
              f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before} "
              f"WHERE relid = '{ns}_t'::regclass;"
              f"SELECT setval('{seq}', {horizon[0]}, {horizon[1]});")
@@ -1118,8 +1122,8 @@ COMMIT;""")
 
         # recovery to a point after the kept segment's insert, before the
         # lost one's insert and the flip
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = {lost};"
-             f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+        psql(f"DELETE FROM lh_test.segments WHERE seg_id = {lost};"
+             f"UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL"
              f" WHERE seg_id = {kept};"
              f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before} "
              f"WHERE relid = '{ns}_t'::regclass;"
@@ -1181,7 +1185,7 @@ COMMIT;""")
         carrier = remote_table(prefix, ns, "events")["metadata"]["snapshots"][0]
         assert "pgdatalake.segment-digests" not in carrier["summary"], carrier["summary"]
         assert state["stripped"] == 1, state
-        psql(f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+        psql(f"UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL"
              f" WHERE relid = '{ns}_t'::regclass;"
              f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before}"
              f" WHERE relid = '{ns}_t'::regclass;")
@@ -1202,7 +1206,7 @@ COMMIT;""")
         stage(ns, [(1, "one")])
         stage(ns, [(2, "two")])
         published, snap_c, outcome = publish_table_receipt(f"{ns}_t")
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+        psql(f"DELETE FROM lh_test.segments WHERE relid = '{ns}_t'::regclass;"
              f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before}"
              f" WHERE relid = '{ns}_t'::regclass;"
              f"SELECT setval('{seq}', {horizon[0]}, {horizon[1]});")
@@ -1221,8 +1225,8 @@ COMMIT;""")
         stage(ns, [(2, "two")])
         lost = ledger(ns)[1].split(":")[0]
         published, snap_c, outcome = publish_table_receipt(f"{ns}_t")
-        psql(f"DELETE FROM lakehouse.lakehouse_delta_segments WHERE seg_id = {lost};"
-             f"UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+        psql(f"DELETE FROM lh_test.segments WHERE seg_id = {lost};"
+             f"UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL"
              f" WHERE seg_id = {kept};"
              f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base_before}"
              f" WHERE relid = '{ns}_t'::regclass;"
@@ -1371,6 +1375,85 @@ COMMIT;""")
         drop_local(ns)
         drop_remote_table(prefix, ns)
 
+    # ------------------------------------------------------------ R
+    # the ledger keeps no published row. A statement with an older snapshot
+    # still reads it, rows that an earlier version left stay, and so do those
+    # of a publish whose base could not be recorded: they are its only record
+    ns = "lpmr_" + uuid.uuid4().hex[:10]
+    create_remote_table(prefix, ns)
+    kept = f"SELECT count(*) FROM lakehouse.lakehouse_delta_segments WHERE relid = '{ns}_t'::regclass;"
+    # count(*) may be answered from the ledger, the ids come from a scan
+    read = f"SELECT count(*) FROM {ns}_t; SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;"
+    try:
+        setup(ns, CATALOG[1], f"{ns}.events")
+        stage(ns, [(1, "one")])
+        publish = f"\\! {os.getenv('PSQL', 'psql')} -XqAt -c \"SELECT (lakehouse.publish_table('{ns}_t')).state\"\n"
+        for before, after in (("1", "1"), ("1,2", "2")):
+            out = psql(f"BEGIN ISOLATION LEVEL REPEATABLE READ;\n{read}\n{publish}{read}\nCOMMIT;\n{read}").stdout.split()
+            assert out == [after, before, "published"] + [after, before] * 2, out
+            assert psql(kept).stdout.strip() == "0"
+            stage(ns, [(2, "two")]) if after == "1" else None
+        # the empty ledger does not pass for a table that never published
+        out = psql(f"BEGIN; CREATE SERVER {ns}_anchor FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS"
+                   " (endpoint 'http://127.0.0.1:8181/catalog', warehouse 'smoke', s3_endpoint 'http://127.0.0.1:9000');"
+                   f"SELECT lakehouse.enroll_managed_capture_with_anchor('{ns}_t', '{ns}.events', '{ns}_anchor',"
+                   " gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),"
+                   " 's3://smoke/r', 0, 0, 1);", check=False)
+        assert out.returncode and "requires a table without a published base" in out.stderr, out.stderr
+        # rows of two snapshots, both only found
+        psql(f"UPDATE lh_test.segments SET published = false, published_snapshot_id = NULL WHERE relid = '{ns}_t'::regclass;")
+        assert psql(kept).stdout.strip() == "2"
+        assert publish_table_receipt(f"{ns}_t")[2] == "published"
+        assert psql(kept).stdout.strip() == "0" and psql(read).stdout.split() == ["2", "1,2"]
+        psql("INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count, published, published_snapshot_id)"
+             f" VALUES ('{ns}_t'::regclass, convert_to('[]', 'UTF8'), 0, true, 1);")
+        # a row of the certified path is not this publisher's to delete
+        psql("INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count, published,"
+             " published_snapshot_id, authority_id, table_uuid, payload_digest)"
+             f" SELECT '{ns}_t'::regclass, p, 1, true, 1, gen_random_uuid(), gen_random_uuid(), sha256(p)"
+             " FROM convert_to('[]', 'UTF8') p;")
+        stage(ns, [(3, "three")])
+        psql("""CREATE FUNCTION lh_test.no_base() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+                CREATE TRIGGER lh_test_no_base BEFORE UPDATE ON lakehouse.managed_tables
+                    FOR EACH ROW EXECUTE FUNCTION lh_test.no_base();""")
+        assert publish_table_receipt(f"{ns}_t")[::2] == ["1", "published"]
+        assert psql(kept).stdout.strip() == "3"
+        psql("DROP FUNCTION lh_test.no_base CASCADE;")
+        psql(f"UPDATE lakehouse.managed_tables SET base_snapshot_id = NULL WHERE relid = '{ns}_t'::regclass;")
+        assert psql(read).stdout.split() == ["3", "1,2,3"]
+        stage(ns, [(4, "four")])
+        assert publish_table_receipt(f"{ns}_t")[::2] == ["1", "published"]
+        assert psql(kept).stdout.strip() == "3" and psql(read).stdout.split() == ["4", "1,2,3,4"]
+        # A row that another session commits after the publish chose its rows stays.
+        psql("""CREATE FUNCTION lh_test.no_base() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+                    FOR i IN 1..400 LOOP
+                        EXIT WHEN to_regclass('lh_test.staged') IS NOT NULL;
+                        PERFORM pg_sleep(0.05);
+                    END LOOP;
+                    RETURN NEW;
+                END$$;
+                CREATE TRIGGER lh_test_no_base BEFORE UPDATE ON lakehouse.managed_tables
+                    FOR EACH ROW EXECUTE FUNCTION lh_test.no_base();""")
+        stage(ns, [(5, "five")])
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(publish_table_receipt, f"{ns}_t")
+            deadline = time.monotonic() + 30
+            while psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+                       " AND query LIKE '%publish_table%' AND pid <> pg_backend_pid()").stdout.strip() == "0":
+                assert time.monotonic() < deadline and not running.done()
+                time.sleep(0.05)
+            stage(ns, [(6, "six")])
+            psql("CREATE TABLE lh_test.staged();")
+            assert running.result()[::2] == ["1", "published"]
+        assert psql(kept).stdout.strip() == "4" and psql(read).stdout.split() == ["6", "1,2,3,4,5,6"]
+        results.append("R: a publish deletes the ledger rows it flipped; an older snapshot still reads them; without a"
+                       " recorded base they stay, as certified, older published and newly staged rows always do")
+    finally:
+        psql("DROP FUNCTION IF EXISTS lh_test.no_base CASCADE; DROP TABLE IF EXISTS lh_test.staged;", check=False)
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    psql("DROP SCHEMA lh_test CASCADE;")
     for line in results:
         print(line)
     print("legacy-publish-marker acceptance: ALL CHECKS PASSED")

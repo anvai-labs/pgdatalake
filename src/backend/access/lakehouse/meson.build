@@ -105,7 +105,7 @@ if host_system == 'darwin'
 endif
 
 install_data(
-  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--0.7--0.8.sql', 'lakehouse--0.8--0.9.sql', 'lakehouse--1.48--0.1.sql'],
+  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--0.7--0.8.sql', 'lakehouse--0.8--0.9.sql', 'lakehouse--0.9--0.10.sql', 'lakehouse--1.48--0.1.sql'],
   install_dir: dir_data_extension,
 )
 

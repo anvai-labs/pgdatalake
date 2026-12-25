@@ -4,7 +4,7 @@ import unittest
 
 from publication_load_drill import (around_stamp, bound_seconds, delay_option,
                                     expected_policy, judge, ledger_lags, literal,
-                                    parse_ledger, percentile, server_wide, setting_seconds,
+                                    parse_ledger, percentile, publish_durations, server_wide, setting_seconds,
                                     settle_seconds, sleep_seconds, summarize)
 
 
@@ -135,23 +135,25 @@ class SettingReadTests(unittest.TestCase):
 
 class LedgerTests(unittest.TestCase):
     def test_ledger_keeps_every_digit_of_a_snapshot_id(self):
-        rows = parse_ledger("1885377268565939685|1798041563123.456000|1798041569000.5|812\n"
-                            "-9223372036854775807|1000.000000||813")
-        self.assertEqual(rows, [(1885377268565939685, 1798041563123, 1798041569000, 812),
-                                (-9223372036854775807, 1000, None, 813)])
+        rows = parse_ledger("1885377268565939685|1798041563123.456000|1798041569000.5|812|1798041568000.9\n"
+                            "-9223372036854775807|1000.000000||813|900")
+        self.assertEqual(rows, [(1885377268565939685, 1798041563123, 1798041569000, 812,
+                                 1798041568000),
+                                (-9223372036854775807, 1000, None, 813, 900)])
         self.assertEqual(parse_ledger(""), [])
 
     def test_lags(self):
-        lags, missing = ledger_lags([(7, 1000, 6000, 1), (7, 3500, 6000, 1),
-                                     (8, 4000, 4250, 2), (9, 1, None, 3)])
+        lags, missing = ledger_lags([(7, 1000, 6000, 1, 0), (7, 3500, 6000, 1, 0),
+                                     (8, 4000, 4250, 2, 0), (9, 1, None, 3, 0)])
         self.assertEqual(lags, [5.0, 2.5, 0.25])
         self.assertEqual(missing, 1)
         self.assertEqual(ledger_lags([]), ([], 0))
 
     def test_intervals_around_the_first_snapshot_stamp_of_a_publish(self):
         # publish 1 (xmin 10) wrote snapshots 7 and 8; publish 2 (xmin 11) wrote 9
-        ledger = [(7, 1000, 9000, 10), (7, 3000, 9000, 10), (8, 5000, 9000, 10),
-                  (9, 9100, 15000, 11), (9, 9500, None, 12), (6, 1, 2, 13)]
+        ledger = [(7, 1000, 9000, 10, 6000), (7, 3000, 9000, 10, 6000),
+                  (8, 5000, 9000, 10, 6000), (9, 9100, 15000, 11, 14100),
+                  (9, 9500, None, 12, 0), (6, 1, 2, 13, 1)]
         before, after = around_stamp(ledger, {7: 6400, 8: 7000, 9: 14200})
         self.assertEqual(before, [5.4, 5.1])
         self.assertEqual(after, [2.6, 0.8])
@@ -159,6 +161,8 @@ class LedgerTests(unittest.TestCase):
         # the ledger comes in no order: the minimum counts, not the first row
         self.assertEqual(around_stamp(list(reversed(ledger)), {8: 7000, 9: 14200, 7: 6400}),
                          (before, after))
+        self.assertEqual(publish_durations(ledger[:-1]), [3.0, 0.9])
+        self.assertEqual(publish_durations([]), [])
 
     def test_literal(self):
         self.assertEqual(literal("a'b"), "'a''b'")

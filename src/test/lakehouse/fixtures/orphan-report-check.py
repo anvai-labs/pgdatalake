@@ -117,7 +117,7 @@ def query(sql, error=None, db=DATABASE):
 
 def check(url, requests, objects, catalog, metadata, inner, hooks):
     query("CREATE EXTENSION lakehouse")
-    assert query("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.9"
+    assert query("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'") == "0.10"
     query(f"""
         CREATE ROLE orph_owner;
         CREATE ROLE orph_other;

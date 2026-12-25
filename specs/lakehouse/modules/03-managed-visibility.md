@@ -55,8 +55,9 @@ the write-state, RLS and inheritance gates already are:
   (`lakehouse.managed_tables.snapshot_id` — the only pin a managed scan
   honors; a pinned scan serves exactly that snapshot and no delta). Without
   the attach row the scan refuses (`0A000`), and so does the count;
-- no segment is published (the published base is read from the remote table)
-  and no unpublished segment has a NULL `row_count`.
+- the attach row names no published base and no segment is published (what is
+  published is read from the remote table; a publish deletes its segments,
+  spec 15 §4.3), and no unpublished segment has a NULL `row_count`.
 
 Every other `count(*)` runs the ordinary aggregate through the same scan and
 answers what the scan answers. Counting a cow table from the manifests, as

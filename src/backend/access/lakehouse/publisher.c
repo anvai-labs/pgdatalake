@@ -731,7 +731,10 @@ sleep_cycle:
  *           set (restart with a fresh selection, bounded); an unknown
  *           outcome aborts and is reconciled by the next cycle's rule 1 —
  *           never retried in place;
- *   rule 4  the marker is verified on main's ancestry before the flip.
+ *   rule 4  the marker is verified on main's ancestry before the flip. A
+ *           publish with several snapshots, or with one it only found, looks
+ *           for them all once more (publish_base) before it deletes the
+ *           segments it flipped.
  *
  * Every carrier the rules look at must be THIS ledger's: segment ids are
  * ledger-local (each database's identity sequence starts at 1), so a
@@ -744,33 +747,6 @@ sleep_cycle:
  * all of them.
  */
 #define LAKEHOUSE_PUBLISH_RESTARTS_MAX 3
-
-/*
- * Flip exactly `expected` unpublished segments of `relid` to `snap`. The
- * exact-cardinality check is the ledger's integrity guard: anything else
- * means the ledger moved under our lock — surface it, never paper over it.
- */
-static void
-flip_published(Oid relid, int64 snap, const char *ids_csv, int expected,
-			   const char *what)
-{
-	int			ret = SPI_execute(psprintf("UPDATE lakehouse.lakehouse_delta_segments"
-										   " SET published = true, published_snapshot_id = %lld"
-										   " WHERE relid = %u AND NOT published"
-										   " AND seg_id = ANY(ARRAY[%s])",
-										   (long long) snap,
-										   (unsigned) relid, ids_csv),
-								  false, 0);
-
-	if (ret != SPI_OK_UPDATE || SPI_processed != expected)
-		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
-				 errmsg("lakehouse: publisher %s flip marked %d segments but expected %d",
-						what, ret == SPI_OK_UPDATE ? (int) SPI_processed : -1,
-						expected),
-				 errdetail("The flip must cover exactly the selected segment"
-						   " set — refusing to leave the ledger inconsistent.")));
-}
 
 /*
  * Run a statement on one of the extension's internal tables as that
@@ -809,9 +785,10 @@ internal_exec(const char *table, const char *sql, bool read_only)
  * and other engines at random), so neither numbers the rows by publish
  * time. Set at the end of every publish (publish_base), by adopt_base (the
  * head), and re-pointed by a truncate with every published row. The caller
- * has SPI connected.
+ * has SPI connected. False without an attach row (the identity is in the
+ * table's options): the newest published segment is then the only record.
  */
-static void
+static bool
 set_published_base(Oid relid, int64 snapshot)
 {
 	int			ret;
@@ -826,6 +803,71 @@ set_published_base(Oid relid, int64 snapshot)
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: could not record the published base of relation %u",
 						(unsigned) relid)));
+	return SPI_processed == 1;
+}
+
+/* The segments one publish flipped. */
+typedef struct PublishedSegments
+{
+	StringInfoData ids;			/* comma-separated */
+	int			n;
+} PublishedSegments;
+
+/*
+ * Flip exactly `expected` unpublished segments of `relid` to `snap`. The
+ * exact-cardinality check is the ledger's integrity guard: anything else
+ * means the ledger moved under our lock — surface it, never paper over it.
+ */
+static void
+flip_published(PublishedSegments *flipped, Oid relid, int64 snap,
+			   const char *ids_csv, int expected, const char *what)
+{
+	int			ret = SPI_execute(psprintf("UPDATE lakehouse.lakehouse_delta_segments"
+										   " SET published = true, published_snapshot_id = %lld"
+										   " WHERE relid = %u AND NOT published"
+										   " AND seg_id = ANY(ARRAY[%s])",
+										   (long long) snap,
+										   (unsigned) relid, ids_csv),
+								  false, 0);
+
+	if (ret != SPI_OK_UPDATE || SPI_processed != expected)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: publisher %s flip marked %d segments but expected %d",
+						what, ret == SPI_OK_UPDATE ? (int) SPI_processed : -1,
+						expected),
+				 errdetail("The flip must cover exactly the selected segment"
+						   " set — refusing to leave the ledger inconsistent.")));
+	if (flipped->ids.data == NULL)
+		initStringInfo(&flipped->ids);
+	appendStringInfo(&flipped->ids, "%s%s", flipped->n > 0 ? "," : "", ids_csv);
+	flipped->n += expected;
+}
+
+/*
+ * The base is recorded, and what this publish flipped is read from there: the
+ * copy here has done its work.  A statement with an older snapshot still sees
+ * the rows as unpublished, and vacuum keeps them for it.  Published rows of an
+ * earlier version and adopt_base's marker stay: this publish did not look for
+ * their snapshots.
+ */
+static void
+delete_published_segments(Oid relid, const PublishedSegments *flipped)
+{
+	int			ret;
+
+	if (flipped->n == 0)
+		return;
+	ret = internal_exec("lakehouse_delta_segments",
+						psprintf("DELETE FROM lakehouse.lakehouse_delta_segments"
+								 " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])",
+								 (unsigned) relid, flipped->ids.data),
+						false);
+	if (ret != SPI_OK_DELETE || SPI_processed != flipped->n)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: could not remove the %d published segments of relation %u",
+						flipped->n, (unsigned) relid)));
 }
 
 /* The snapshots one publish flipped rows to, in that order. */
@@ -868,18 +910,20 @@ seg_csv(const int64 *ids, int n)
  * then miss rows the ledger calls published, so the publish fails.
  */
 static int64
-publish_base(LakehouseWriteEntry *entry, Oid relid, PublishedSnapshots *snapshots)
+publish_base(LakehouseWriteEntry *entry, Oid relid, PublishedSnapshots *snapshots,
+			 bool *recorded)
 {
 	bool		present;
 	int64		base;
 	char		errbuf[1024];
 
+	*recorded = false;
 	if (snapshots->n == 0)
 		return 0;
 	/* one snapshot, committed and verified on the head */
 	if (snapshots->n == 1 && snapshots->committed)
 	{
-		set_published_base(relid, snapshots->ids[0]);
+		*recorded = set_published_base(relid, snapshots->ids[0]);
 		return snapshots->ids[0];
 	}
 	base = lakehouse_managed_base_pointer(relid, &present);
@@ -897,7 +941,7 @@ publish_base(LakehouseWriteEntry *entry, Oid relid, PublishedSnapshots *snapshot
 				 errmsg("lakehouse: a snapshot of this publish is no longer on the table's main branch"),
 				 errdetail("Another client moved the branch meanwhile. The rows stay unpublished here."),
 				 errhint("Publish again.")));
-	set_published_base(relid, base);
+	*recorded = set_published_base(relid, base);
 	return base;
 }
 
@@ -1031,6 +1075,8 @@ publish_locked(Relation rel, LakehouseWriteEntry *entry, int *published_count_ou
 	Oid			relid = RelationGetRelid(rel);
 	int			published_count = 0;
 	PublishedSnapshots snapshots = {0};
+	PublishedSegments flipped = {0};
+	bool		recorded;
 	int			restarts = 0;
 	bool		configured = false;
 	int			ret;
@@ -1311,7 +1357,7 @@ restart:
 						n_group++;
 						found_snap[k] = -1; /* consumed */
 					}
-					flip_published(relid, gsnap, group.data, n_group,
+					flip_published(&flipped, relid, gsnap, group.data, n_group,
 								   "reconciliation");
 					published_count += n_group;
 				}
@@ -1550,7 +1596,7 @@ restart:
 						 * id list — never a blanket relid flip (exact
 						 * cardinality).
 						 */
-						flip_published(relid, snap_id, chunk, n_chunk, "ledger");
+						flip_published(&flipped, relid, snap_id, chunk, n_chunk, "ledger");
 						published_count += n_chunk;
 						note_snapshot(&snapshots, snap_id, committed);
 					}
@@ -1561,7 +1607,9 @@ restart:
 		}
 	}
 done:
-	*snapshot_id_out = publish_base(entry, relid, &snapshots);
+	*snapshot_id_out = publish_base(entry, relid, &snapshots, &recorded);
+	if (recorded)
+		delete_published_segments(relid, &flipped);
 	PopActiveSnapshot();
 	SPI_finish();
 	MemoryContextSwitchTo(cb_ctx);
@@ -1879,9 +1927,9 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 		/*
 		 * the adopted head is the relation's published base
 		 * (managed_tables.base_snapshot_id), and a zero-row published marker
-		 * keeps "this table has a base" true for every consumer that reads it
-		 * off the ledger: no payload to decode (published segments are never
-		 * read back), no rows for a count.
+		 * records it in the ledger too, for a library older than the rule
+		 * that a publish deletes its segments: no payload to decode, no rows
+		 * for a count. A publish leaves it.
 		 */
 		ret = internal_exec("lakehouse_delta_segments",
 							psprintf("INSERT INTO lakehouse.lakehouse_delta_segments"
@@ -1894,7 +1942,7 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 			ereport(ERROR,
 					(errcode(ERRCODE_IO_ERROR),
 					 errmsg("lakehouse: could not record the adopted base")));
-		set_published_base(relid, head);
+		(void) set_published_base(relid, head);
 	}
 	PG_CATCH();
 	{
