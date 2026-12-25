@@ -273,7 +273,7 @@ impl Shared {
     fn work(
         &self,
         index: usize,
-        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<(), UnitError>,
+        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<bool, UnitError>,
     ) -> Result<(), UnitError> {
         loop {
             let mut state = self.lock();
@@ -303,15 +303,21 @@ impl Shared {
             let result = run(file as u64, continued, &opened, &mut |batch| {
                 self.send(index, batch)
             });
-            if let Err(error) = result {
-                let failed = FailedFile {
-                    file: file as u64,
-                    opened: was_opened.get(),
-                };
-                self.fail(error, Some(failed));
-                return Err(UnitError::Cancelled);
-            }
-            self.lock().running -= 1;
+            let without_match = match result {
+                Ok(without_match) => without_match,
+                Err(error) => {
+                    let failed = FailedFile {
+                        file: file as u64,
+                        opened: was_opened.get(),
+                    };
+                    self.fail(error, Some(failed));
+                    return Err(UnitError::Cancelled);
+                }
+            };
+            let mut state = self.lock();
+            state.continued |= without_match;
+            state.running -= 1;
+            drop(state);
             self.changed.notify_all();
         }
     }
@@ -374,7 +380,7 @@ impl ScanPool {
             token,
             limits,
             None,
-            move |file, _, _, emit| run(file, emit),
+            move |file, _, _, emit| run(file, emit).map(|()| false),
             start,
         )
     }
@@ -384,7 +390,7 @@ impl ScanPool {
         token: ReadCancellation,
         limits: Limits,
         plan: Option<Arc<HelperPlan>>,
-        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<(), UnitError>
+        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<bool, UnitError>
             + Send
             + Sync
             + 'static,
@@ -682,7 +688,7 @@ impl ScanPool {
         let files: Vec<_> = self.pending.drain(..grant as usize).collect();
         self.requested = 0;
         let mut state = self.shared.lock();
-        state.continued = self.visible;
+        state.continued |= self.visible;
         state.opening += files.len();
         state.open.extend(files);
         state.last = self.next_file == self.files && self.pending.is_empty();

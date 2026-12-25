@@ -615,17 +615,14 @@ impl PostCommit for RestCatalog {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError> {
-        let token = self
-            .tokens
-            .token()
-            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
-        let sent = self
-            .commit_client()?
-            .post(url)
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send();
+        let sent = super::rest::authorized_without_url(
+            &*self.auth,
+            self.commit_client()?
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload),
+        )?
+        .send();
         // Sent, whatever the outcome (a lost reply may still have
         // committed): no backend of the instance uses a table answer kept
         // before (spec 23 §4, "Table answers across statements").
@@ -692,6 +689,44 @@ mod tests {
 
     /// Minimal loadTable result with one snapshot and a main ref pointing
     /// at it — the base a plan closure asserts against.
+    /// An endpoint that does not build as a URL is refused before a token
+    /// is asked for and before anything is sent: the commit's text leaves
+    /// the URL out, table creation's keeps it, and neither ends the kept
+    /// table answers.
+    #[test]
+    fn an_endpoint_that_does_not_build_is_refused_before_the_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Counting(Arc<AtomicUsize>);
+        impl crate::catalog::rest::TokenProvider for Counting {
+            fn token(&self) -> Result<String, RestError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("tok".into())
+            }
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let catalog =
+            RestCatalog::new("localhost:8181", Box::new(Counting(Arc::clone(&asked)))).unwrap();
+        let before = crate::reuse::table_answers::epoch();
+
+        let commit = catalog.commit_table(&["a"], "t", &[], &[]).unwrap_err();
+        assert!(
+            matches!(&commit, RestError::Http(text) if text == "builder error"),
+            "{commit:?}"
+        );
+        let schema =
+            serde_json::from_str(r#"{"type": "struct", "schema-id": 0, "fields": []}"#).unwrap();
+        let created = catalog.create_table(&["a"], "t", &schema).unwrap_err();
+        assert!(
+            matches!(&created, RestError::Http(text)
+                if text == "builder error for url (localhost:8181/v1/namespaces/a/tables)"),
+            "{created:?}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::reuse::table_answers::epoch(), before);
+    }
+
     fn load_result(cur_snapshot: i64) -> LoadTableResult {
         LoadTableResult {
             metadata_location: format!("s3://w/t/metadata/000{cur_snapshot}-abc.metadata.json"),

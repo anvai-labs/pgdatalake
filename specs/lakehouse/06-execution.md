@@ -85,6 +85,42 @@ types, and collations whose semantics the byte-order pruner can model:
   if a caller passes comparison JSON directly. This includes an integer
   JSON literal applied to a floating column. Floating data can still be
   projected normally.
+- **More than one comparison.** `OR` is admitted as `{"or":[…]}` when every
+  part of it can be sent, and `AND` below it when at least one can. A part is
+  a comparison, a list, a NULL test, or another `OR` or `AND`. An `OR` skips a
+  file, a row group or a row only when each part of it excludes it, so one
+  part the reader cannot decide for a file or a column keeps it. `IN` and
+  `= ANY` against a constant list are the `OR` of their equalities, and `ANY`
+  with another comparison, such as `< ANY`, is the `OR` of those. Each follows
+  the rules of the element type, but a list of booleans is not sent. A NULL in
+  the list is left out, as it can never make the condition true, and a list
+  without any other item stays local, like `ALL`. An equality list of `int2`,
+  `int4` or `int8` items against an `int4` or `int8` column also goes as a
+  membership, by which Bloom filters decide, when it has one dimension, 1 to 64
+  items, no NULL, and no item outside the type of the column. Any other list
+  that is sent, one against an `int2` column included, goes as its comparisons
+  only. An `OR` or a list of more than 64 parts is not sent, and neither is a
+  condition with more than 16 levels of `OR` and `AND`. The
+  JSON parsers of the reader and of a worker stop at 128 levels, of which each
+  of these takes two and the plan around them some; 16 leaves a wide margin. `IS NULL` and `IS NOT NULL` of a column are admitted as
+  `{"op":"is_null"}` and `{"op":"not_null"}` for a column of any type but a
+  composite one, whose test asks about its fields. A file
+  is skipped by the counts of its manifest entry: no NULL, or nothing but
+  NULL. Its value count has to equal its record count, or the counts do not
+  speak of every row. Like the bounds, the counts are trusted as the manifest
+  gives them: a NULL count that is wrong beside a value count that is right can
+  lose rows. A row group is skipped by its own NULL count in the same way. A
+  missing count, a nested column and a column the file lacks decide nothing,
+  and neither do partition values. The row filter reads what the column gives
+  each row, the initial default included. A `boolean` column alone or below
+  `NOT`, which is how PostgreSQL writes a comparison with `true` or `false`,
+  goes as an equality. The row filter stops at the part that settles every row
+  of a batch; an `OR` of many parts that leaves a few rows open tries each part
+  on the whole batch, and one that then drops next to nothing costs more
+  processor time than it saves. `NOT` of anything else, `<>` and `NOT IN` stay
+  local. *(Superseded 2026-12-24: only a comparison and a list of integers were
+  admitted, and that list decided no rows.)* A capture-bound managed table
+  admits none of these but the list of integers.
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
   PostgreSQL itself compares by bytes: those whose locale is `C` or
   `POSIX` (the built-in ones and a named one under the libc provider),
@@ -128,13 +164,14 @@ types, and collations whose semantics the byte-order pruner can model:
 |---|---|
 | Projection | Parquet decodes admitted physical columns. Include any columns needed for residual checks and applicable deletes. |
 | Identity-partition equality | Prove the schema source ID and partition member through the active spec. Decline floating fields. |
-| File and row-group pruning | Use supported exact comparisons and conservative bounds. Keep candidates when type, statistics or delete ordinals are uncertain. |
+| File and row-group pruning | Use supported exact comparisons, conservative bounds and exact NULL counts. Keep candidates when type, statistics or delete ordinals are uncertain. |
 | Join-key bounds | Use complete integer build keys for qualified execution paths and preserve the original join and its residuals. [Join-bound contract](modules/02c-parquet-range-delivery.md#r5-prune-with-a-complete-join-key-bound) |
 | Metadata `COUNT(*)` | Qualified paths prove the visible count from the selected pin and applicable overlay, or fall back to ordinary visible rows. [Managed visibility](modules/03-managed-visibility.md) |
 | Correlated existence | PostgreSQL can rewrite qualified `COUNT(*) > 0` shapes to SQL `EXISTS` and choose the execution plan. [Count-existence contract](19-query-shape-taxonomy-and-cost-model.md#count-existence-planning-and-telemetry) |
 
-Generic metadata `MIN`/`MAX`, null-count filters, sort-order-based `LIMIT`,
-and co-partitioned execution remain proposed capabilities. Ordinary
+Generic metadata `MIN`/`MAX`, sort-order-based `LIMIT` and co-partitioned
+execution remain proposed capabilities. *(Superseded 2026-12-24: null-count
+filters stood in this list; NULL tests now skip files and row groups.)* Ordinary
 executor `LIMIT` can stop future pulls. The host still evaluates the
 original predicates on retained rows.
 
@@ -468,3 +505,5 @@ eligible and included generic null-count filters, metadata aggregates,
 sort-aware LIMIT and co-partitioned joins. The current contract keeps
 temporal conversion and floating comparisons with the SQL host and lists
 the metadata optimizations with implemented eligibility checks.
+*(Superseded 2026-12-24: dates, timestamps and NULL tests are pushed again, by
+the rules of section 1.)*

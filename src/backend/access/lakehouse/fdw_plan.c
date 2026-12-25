@@ -1145,9 +1145,192 @@ plain_decimal(const char *text)
 	return digits > 0 && digits <= 38 && p[-1] != '.';
 }
 
+static char *TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid);
+
+/* The most parts of one OR or IN that the reader is asked to try. */
+#define MAX_ALTERNATIVES 64
+
 /*
- * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
- * Rust side understands (slice 15). Returns NULL for anything we cannot
+ * The most levels of OR and AND. The reader's JSON parser stops at 128
+ * levels. Each of these takes two, and the plan a worker imports adds some.
+ */
+#define MAX_CONDITION_DEPTH 16
+
+/*
+ * The JSON name of a plain column, or NULL for anything else.
+ */
+static char *
+column_name_json(Node *node, TupleDesc tupdesc)
+{
+	Var		   *var = (Var *) node;
+	Form_pg_attribute attr;
+	StringInfoData buf;
+
+	if (!IsA(node, Var) || var->varlevelsup != 0 ||
+		var->varattno <= 0 || var->varattno > tupdesc->natts)
+		return NULL;
+	attr = TupleDescAttr(tupdesc, var->varattno - 1);
+	if (attr->attisdropped || attr->atttypid != var->vartype)
+		return NULL;
+	initStringInfo(&buf);
+	append_json_string(&buf, NameStr(attr->attname));
+	return buf.data;
+}
+
+/*
+ * IN and = ANY. A short list of integers goes as one membership, which files,
+ * row groups and Bloom filters decide by. Every other list, and every list
+ * for the rows, goes as the comparisons it stands for: one of them has to
+ * hold. A NULL in the list can make the result NULL but never true.
+ */
+static char *
+translate_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bound_relid)
+{
+	char	   *integers = translate_integer_membership(op, tupdesc, bound_relid);
+	Const	   *con;
+	ArrayType  *array;
+	Oid			elem;
+	Oid			collid;
+	Datum	   *items;
+	bool	   *nulls;
+	int			n;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	StringInfoData out;
+	bool		any = false;
+
+	if (bound_relid != 0)
+		return integers;
+	if (!op->useOr || list_length(op->args) != 2 ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Const))
+		return integers;
+	con = lsecond_node(Const, op->args);
+	elem = get_element_type(con->consttype);
+	if (con->constisnull || !OidIsValid(elem))
+		return integers;
+	array = DatumGetArrayTypeP(con->constvalue);
+	if (ArrayGetNItems(ARR_NDIM(array), ARR_DIMS(array)) > MAX_ALTERNATIVES)
+		return integers;
+	get_typlenbyvalalign(elem, &typlen, &typbyval, &typalign);
+	deconstruct_array(array, elem, typlen, typbyval, typalign, &items, &nulls, &n);
+	collid = get_typcollation(elem);
+	initStringInfo(&out);
+	appendStringInfoString(&out, "{\"or\":[");
+	for (int i = 0; i < n; i++)
+	{
+		Const	   *item;
+		char	   *part;
+
+		if (nulls[i])
+			continue;
+		item = makeConst(elem, -1, collid, typlen, items[i], false, typbyval);
+		part = TranslateQual(make_opclause(op->opno, BOOLOID, false,
+										   linitial(op->args), (Expr *) item,
+										   InvalidOid, op->inputcollid),
+							 tupdesc, 0);
+		if (part == NULL)
+			return integers;
+		appendStringInfo(&out, "%s%s", any ? "," : "", part);
+		any = true;
+	}
+	appendStringInfoString(&out, "]}");
+	if (!any)
+		return integers;
+	if (integers != NULL)
+		return psprintf("{\"and\":[%s,%s]}", integers, out.data);
+	return out.data;
+}
+
+/*
+ * How many levels of OR and AND a condition has.
+ */
+static int
+condition_depth(Node *node)
+{
+	int			depth = 0;
+	ListCell   *lc;
+
+	check_stack_depth();
+	if (!is_orclause(node) && !is_andclause(node))
+		return 0;
+	foreach(lc, ((BoolExpr *) node)->args)
+	{
+		/* Max() evaluates its arguments twice. */
+		int			below = condition_depth(lfirst(lc));
+
+		depth = Max(depth, below);
+	}
+	return depth + 1;
+}
+
+/*
+ * What is no comparison: OR and AND, a test for NULL, and a boolean column
+ * that stands for itself or below NOT, as the planner writes a comparison
+ * with true or false. Every part of an OR has to be translated, for a part
+ * the reader does not know may be the one that holds. Below an AND the parts
+ * it knows suffice.
+ */
+static char *
+translate_condition(Expr *expr, TupleDesc tupdesc)
+{
+	char	   *name;
+
+	check_stack_depth();
+	if (IsA(expr, NullTest))
+	{
+		NullTest   *test = (NullTest *) expr;
+
+		name = test->argisrow ? NULL : column_name_json((Node *) test->arg, tupdesc);
+		return name == NULL ? NULL :
+			psprintf("{\"op\":\"%s\",\"field\":%s}",
+					 test->nulltesttype == IS_NULL ? "is_null" : "not_null", name);
+	}
+	if (IsA(expr, Var) || is_notclause(expr))
+	{
+		Node	   *arg = IsA(expr, Var) ? (Node *) expr : (Node *) get_notclausearg(expr);
+
+		if (!IsA(arg, Var) || ((Var *) arg)->vartype != BOOLOID)
+			return NULL;
+		name = column_name_json(arg, tupdesc);
+		return name == NULL ? NULL :
+			psprintf("{\"op\":\"eq\",\"field\":%s,\"value\":%s}",
+					 name, IsA(expr, Var) ? "true" : "false");
+	}
+	if (is_orclause(expr) || is_andclause(expr))
+	{
+		BoolExpr   *list = (BoolExpr *) expr;
+		bool		either = list->boolop == OR_EXPR;
+		StringInfoData out;
+		bool		any = false;
+		ListCell   *lc;
+
+		if (either && list_length(list->args) > MAX_ALTERNATIVES)
+			return NULL;
+		initStringInfo(&out);
+		appendStringInfoString(&out, either ? "{\"or\":[" : "{\"and\":[");
+		foreach(lc, list->args)
+		{
+			char	   *part = TranslateQual(lfirst(lc), tupdesc, 0);
+
+			if (part == NULL && either)
+				return NULL;
+			if (part == NULL)
+				continue;
+			appendStringInfo(&out, "%s%s", any ? "," : "", part);
+			any = true;
+		}
+		appendStringInfoString(&out, "]}");
+		return any ? out.data : NULL;
+	}
+	return NULL;
+}
+
+/*
+ * Translate one qual clause into the ScanPredicate JSON the Rust side
+ * understands (slice 15): a Var-op-Const comparison here, a list through
+ * translate_membership, and what is no comparison through
+ * translate_condition. Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
  * not pruning). Integer constants retain their numeric values. A date
  * column pushes against a finite date constant, as days since 1970, and a
@@ -1174,9 +1357,9 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	Node	   *a2;
 
 	if (IsA(expr, ScalarArrayOpExpr))
-		return translate_integer_membership((ScalarArrayOpExpr *) expr, tupdesc, bound_relid);
+		return translate_membership((ScalarArrayOpExpr *) expr, tupdesc, bound_relid);
 	if (!IsA(expr, OpExpr))
-		return NULL;
+		return bound_relid == 0 ? translate_condition(expr, tupdesc) : NULL;
 	op = (OpExpr *) expr;
 	if (list_length(op->args) != 2)
 		return NULL;
@@ -1517,8 +1700,10 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
 	foreach(lc, scan_clauses)
 	{
 		Expr	   *expr = (Expr *) lfirst(lc);
-		char	   *clause = TranslateQual(expr, tupdesc, bound_relid);
+		char	   *clause = NULL;
 
+		if (condition_depth((Node *) expr) <= MAX_CONDITION_DEPTH)
+			clause = TranslateQual(expr, tupdesc, bound_relid);
 		if (clause != NULL)
 		{
 			if (!first_pred)

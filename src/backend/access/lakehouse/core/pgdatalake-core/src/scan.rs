@@ -372,7 +372,7 @@ fn partition_matches(
     partition: &serde_json::Value,
     pred: &ScanPredicate,
 ) -> bool {
-    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, Le, Lt, PruningOnly};
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
 
     let field = match pred {
         PruningOnly(inner) => return partition_matches(spec, schema, partition, inner),
@@ -381,6 +381,15 @@ fn partition_matches(
                 .iter()
                 .all(|p| partition_matches(spec, schema, partition, p))
         }
+        Or(preds) => {
+            return preds.is_empty()
+                || preds
+                    .iter()
+                    .any(|p| partition_matches(spec, schema, partition, p))
+        }
+        // The null counts of the file decide these. A tuple can name a value
+        // the file itself lacks, and its rows read NULL there.
+        IsNull { .. } | NotNull { .. } => return true,
         Eq { field, .. }
         | IntegerIn { field, .. }
         | Lt { field, .. }
@@ -422,7 +431,7 @@ fn partition_matches(
             Le { .. } => stored <= wanted,
             Gt { .. } => stored > wanted,
             Ge { .. } => stored >= wanted,
-            IntegerIn { .. } | And(_) | PruningOnly(_) => true,
+            _ => true,
         };
     }
     if !matches!(sf.r#type, IcebergType::Int | IcebergType::Long) {
@@ -452,33 +461,33 @@ fn partition_matches(
         Le { value, .. } => value.as_i64().is_none_or(|v| n <= v),
         Gt { value, .. } => value.as_i64().is_none_or(|v| n > v),
         Ge { value, .. } => value.as_i64().is_none_or(|v| n >= v),
-        And(_) | PruningOnly(_) => true,
+        _ => true,
     }
 }
 
 /// The date constant of one comparison.
 fn date_literal_of(pred: &ScanPredicate) -> Option<i32> {
-    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, Le, Lt, PruningOnly};
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
     match pred {
         Eq { value, .. }
         | Lt { value, .. }
         | Le { value, .. }
         | Gt { value, .. }
         | Ge { value, .. } => date_literal(value),
-        And(_) | IntegerIn { .. } | PruningOnly(_) => None,
+        And(_) | Or(_) | IsNull { .. } | NotNull { .. } | IntegerIn { .. } | PruningOnly(_) => None,
     }
 }
 
 /// The timestamp constant of one comparison, in microseconds.
 fn timestamp_literal_of(pred: &ScanPredicate) -> Option<i64> {
-    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, Le, Lt, PruningOnly};
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
     match pred {
         Eq { value, .. }
         | Lt { value, .. }
         | Le { value, .. }
         | Gt { value, .. }
         | Ge { value, .. } => timestamp_literal(value),
-        And(_) | IntegerIn { .. } | PruningOnly(_) => None,
+        And(_) | Or(_) | IsNull { .. } | NotNull { .. } | IntegerIn { .. } | PruningOnly(_) => None,
     }
 }
 
@@ -544,6 +553,36 @@ fn cmp_bound(bound: Option<&BoundVal>, other: &BoundVal) -> Option<std::cmp::Ord
     }
 }
 
+/// Can the file hold a row whose `field` is NULL, or one where it is not? Only
+/// a count the manifest gives decides. A column the file lacks has none there,
+/// and the counts of a nested field speak of its leaves.
+fn nulls_keep(
+    data_file: &crate::manifest::DataFile,
+    schema: &crate::catalog::metadata::Schema,
+    field: &str,
+    want_null: bool,
+) -> bool {
+    use crate::catalog::metadata::IcebergType as IT;
+    let Some(f) = schema.fields.iter().find(|f| f.name == field) else {
+        return true;
+    };
+    if matches!(
+        f.r#type,
+        IT::Struct(_) | IT::List(_) | IT::Map(_) | IT::Variant | IT::Unknown
+    ) {
+        return true;
+    }
+    let Some(&nulls) = data_file.null_value_counts.get(&f.id) else {
+        return true;
+    };
+    // The counts have to speak of every row. They do not for a column that
+    // its writer lists with none.
+    if data_file.value_counts.get(&f.id) != Some(&data_file.record_count) {
+        return true;
+    }
+    nulls != if want_null { 0 } else { data_file.record_count }
+}
+
 /// Can this predicate still match, given the file's column bounds?
 /// Conservative by construction: missing bounds/ids/type mismatches keep.
 fn bounds_keep(
@@ -558,6 +597,11 @@ fn bounds_keep(
         ScanPredicate::And(preds) => {
             return preds.iter().all(|p| bounds_keep(data_file, schema, p))
         }
+        ScanPredicate::Or(preds) => {
+            return preds.is_empty() || preds.iter().any(|p| bounds_keep(data_file, schema, p))
+        }
+        ScanPredicate::IsNull { field } => return nulls_keep(data_file, schema, field, true),
+        ScanPredicate::NotNull { field } => return nulls_keep(data_file, schema, field, false),
         ScanPredicate::IntegerIn { field, .. }
         | ScanPredicate::Eq { field, .. }
         | ScanPredicate::Lt { field, .. }
@@ -652,9 +696,7 @@ fn bounds_keep(
             None => true,
             Some(ref b) => cmp_bound(Some(b), &value) != Some(std::cmp::Ordering::Less),
         },
-        ScanPredicate::IntegerIn { .. } | ScanPredicate::And(_) | ScanPredicate::PruningOnly(_) => {
-            unreachable!("handled above")
-        }
+        _ => unreachable!("handled above"),
     }
 }
 
@@ -716,7 +758,8 @@ pub(crate) fn join_domain_narrowed(
 
 /// The JSON contract for translated C-side quals (slice 15):
 /// `{"op":"eq|lt|le|gt|ge|in","field":name,"value":any}` and
-/// `{"and":[...]}`. A date constant is the value `{"date": days since 1970}`
+/// `{"and":[...]}`, a non-empty `{"or":[...]}`, and
+/// `{"op":"is_null|not_null","field":name}`. A date constant is the value `{"date": days since 1970}`
 /// and a timestamp constant `{"timestamp": microseconds since 1970}`. A decimal
 /// constant is `{"decimal": "digits"}`, with `"column_scale"` where the host
 /// declares one. Anything else is a hard error so the C side keeps the qual
@@ -727,6 +770,17 @@ pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, Strin
             .as_array()
             .ok_or_else(|| format!("and without array: {v}"))?;
         return Ok(ScanPredicate::And(
+            arr.iter()
+                .map(predicate_from_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ));
+    }
+    if let Some(items) = v.get("or") {
+        let arr = items
+            .as_array()
+            .filter(|parts| !parts.is_empty())
+            .ok_or_else(|| format!("or without parts: {v}"))?;
+        return Ok(ScanPredicate::Or(
             arr.iter()
                 .map(predicate_from_json)
                 .collect::<Result<Vec<_>, _>>()?,
@@ -772,6 +826,8 @@ pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, Strin
             field: field()?,
             value: value()?,
         }),
+        "is_null" => Ok(ScanPredicate::IsNull { field: field()? }),
+        "not_null" => Ok(ScanPredicate::NotNull { field: field()? }),
         other => Err(format!("unsupported predicate op {other:?}")),
     }
 }
@@ -5040,6 +5096,106 @@ mod tests {
         let _ = md;
     }
 
+    /// A file holds rows by its null counts only where every count it gives
+    /// says so, and an OR keeps a file that one part keeps.
+    #[test]
+    fn null_counts_and_alternatives_decide_for_files() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "schema-id": 0, "type": "struct", "fields": [
+                {"id": 1, "name": "a", "required": false, "type": "int"},
+                {"id": 2, "name": "f", "required": false, "type": "double"},
+                {"id": 3, "name": "l", "required": false, "type":
+                    {"type": "list", "element-id": 4, "element": "int", "element-required": false}},
+            ]
+        }))
+        .unwrap();
+        let pred = |text: &str| predicate_from_json(&serde_json::from_str(text).unwrap()).unwrap();
+        let entry = |id: i64, values: Option<i64>, nulls: Option<i64>| {
+            let mut file = super::prune_i64_tests::data_file(0, 0);
+            file.record_count = 10;
+            file.lower_bounds.clear();
+            file.upper_bounds.clear();
+            file.value_counts.extend(values.map(|n| (id, n)));
+            file.null_value_counts.extend(nulls.map(|n| (id, n)));
+            file
+        };
+        // (values, nulls, may hold NULL, may hold a value)
+        for (values, nulls, null, value) in [
+            (Some(10), Some(0), false, true),
+            (Some(10), Some(3), true, true),
+            (Some(10), Some(10), true, false),
+            (None, Some(10), true, true),
+            (Some(12), Some(10), true, true),
+            (Some(12), Some(12), true, true),
+            (Some(0), Some(0), true, true),
+            (Some(2), Some(0), true, true),
+            (None, Some(0), true, true),
+            (Some(10), None, true, true),
+            (Some(10), Some(-1), true, true),
+        ] {
+            for (id, field) in [(1, "a"), (2, "f"), (3, "l"), (1, "elsewhere")] {
+                let file = entry(id, values, nulls);
+                let decides = matches!(field, "a" | "f");
+                let is_null = pred(&format!(r#"{{"op":"is_null","field":"{field}"}}"#));
+                let not_null = pred(&format!(r#"{{"op":"not_null","field":"{field}"}}"#));
+                let got = (
+                    bounds_keep(&file, &schema, &is_null),
+                    bounds_keep(&file, &schema, &not_null),
+                );
+                let want = if decides { (null, value) } else { (true, true) };
+                assert_eq!(got, want, "{field} {values:?} {nulls:?}");
+            }
+        }
+        let mut file = entry(1, Some(10), Some(0));
+        file.lower_bounds.insert(1, 5_i32.to_le_bytes().to_vec());
+        file.upper_bounds.insert(1, 9_i32.to_le_bytes().to_vec());
+        for (parts, want) in [
+            (
+                r#"{"op":"eq","field":"a","value":1},{"op":"is_null","field":"a"}"#,
+                false,
+            ),
+            (
+                r#"{"op":"eq","field":"a","value":1},{"op":"eq","field":"a","value":7}"#,
+                true,
+            ),
+            (
+                r#"{"op":"eq","field":"a","value":1},{"op":"eq","field":"f","value":7}"#,
+                true,
+            ),
+            (
+                r#"{"op":"in","field":"a","value":[1,10]},{"op":"gt","field":"a","value":9}"#,
+                false,
+            ),
+        ] {
+            let any = pred(&format!(r#"{{"or":[{parts}]}}"#));
+            assert_eq!(bounds_keep(&file, &schema, &any), want, "{parts}");
+            let spec = PartitionSpec {
+                spec_id: 0,
+                fields: vec![crate::catalog::metadata::PartitionField {
+                    field_id: 1000,
+                    name: "a".into(),
+                    transform: "identity".into(),
+                    source_id: 1,
+                }],
+            };
+            let tuple = serde_json::json!({"a": 7});
+            let filed = partition_matches(&spec, &schema, &tuple, &any);
+            assert_eq!(filed, !parts.contains("gt"), "{parts}");
+        }
+        assert!(bounds_keep(&file, &schema, &ScanPredicate::Or(vec![])));
+        for text in [
+            r#"{"or":[]}"#,
+            r#"{"or":1}"#,
+            r#"{"or":[{"op":"ne"}]}"#,
+            r#"{"op":"is_null"}"#,
+        ] {
+            assert!(
+                predicate_from_json(&serde_json::from_str(text).unwrap()).is_err(),
+                "{text}"
+            );
+        }
+    }
+
     /// TDD anchor (M1 slice 15): the C/FDW side serializes translated
     /// quals as JSON; `predicate_from_json` is the deserialization contract:
     /// {"op":"eq|lt|le|gt|ge","field":...,"value":...} and
@@ -5392,7 +5548,7 @@ mod prune_i64_tests {
         }
     }
 
-    fn data_file(lower: i64, upper: i64) -> crate::manifest::DataFile {
+    pub(super) fn data_file(lower: i64, upper: i64) -> crate::manifest::DataFile {
         crate::manifest::DataFile {
             content: crate::manifest::DataContent::Data,
             file_path: "file:///t/data/1.parquet".into(),

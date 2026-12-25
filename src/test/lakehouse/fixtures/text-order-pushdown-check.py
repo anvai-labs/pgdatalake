@@ -240,6 +240,10 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
         ("column names ICU, equality", "icu_en", "k = 'apple'", True, "icu_en"),
         ("column names a case-folded collation, ordering", "nd_ci", "k < 'b'", False, "nd_ci"),
         ("column names a case-folded collation, equality", "nd_ci", "k = 'apple'", False, "nd_ci"),
+        ("column in C, a list", "c", "k IN ('apple', 'zzz')", True, None),
+        ("column names a case-folded collation, a list", "nd_ci", "k IN ('apple', 'zzz')", False, "nd_ci"),
+        ("column in C, a list names a case-folded collation", "c", "k COLLATE {nd_ci} IN ('apple', 'zzz')",
+         False, "nd_ci"),
     ]
     results, skipped = [], []
     for label, variant, predicate, pushed, needs in cases:

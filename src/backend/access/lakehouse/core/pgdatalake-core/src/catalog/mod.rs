@@ -12,6 +12,7 @@ pub mod rest;
 pub mod run_input;
 #[cfg(feature = "host-integration")]
 pub mod segment_note;
+pub mod sigv4;
 pub mod types;
 
 pub use anvai_io_contracts::metadata;

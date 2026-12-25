@@ -291,8 +291,9 @@ naming the column and the problem. Cell-level rules:
   converts (it used to become an EMPTY string), and so is any value the
   declared type cannot take: a string too long for its `varchar(n)`, a number
   out of range. The reader spares a row it reads its conversion only when a delete
-  covers it or when its own row filter evaluates a pushed comparison on the
-  row and finds it false. It converts every other row it keeps, and such a
+  covers it or when its own row filter evaluates a pushed condition (a
+  comparison, a list, a NULL test, or an `OR` or `AND` of them) on the row and
+  finds it false. It converts every other row it keeps, and such a
   row can raise even if PostgreSQL's own conditions then reject it.
   *(Superseded 2026-12-23: the scan converted whole batches and applied its
   row filter to the converted rows.)*

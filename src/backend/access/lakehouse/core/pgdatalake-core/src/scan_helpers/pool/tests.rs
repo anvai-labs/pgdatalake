@@ -924,6 +924,7 @@ fn permitted(
                 row_out.store(true, Ordering::SeqCst);
                 emit(batch)
             })
+            .map(|()| false)
         },
         spawn,
     )
@@ -977,7 +978,7 @@ fn opening_after(sent: &'static [u64], room: usize, after: fn(u64) -> u64) -> Sc
                 emit(batch(file, start))?;
             }
             finished.fetch_max(file + 1, Ordering::SeqCst);
-            Ok(())
+            Ok(false)
         },
         spawn,
     )
@@ -1098,7 +1099,7 @@ fn small_files_during_a_long_open(workers: usize, permits: u32, full: u64) -> (S
             if file < full {
                 emit(batch(file, 0))?;
             }
-            Ok(())
+            Ok(false)
         },
         spawn,
     )
@@ -1208,7 +1209,7 @@ fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -
             if file < full {
                 emit(batch(file, 0))?;
             }
-            Ok(())
+            Ok(false)
         },
         spawn,
     )
@@ -1594,4 +1595,30 @@ fn a_stopped_pool_keeps_the_wait_of_its_blocked_worker() {
     // Nobody waits any more.
     thread::sleep(Duration::from_millis(2));
     assert_eq!(pool.work(), ended);
+}
+
+/// A file that gave rows but had none left is demand for the next one. One
+/// without rows is not.
+#[test]
+fn a_file_without_a_match_continues_the_scan() {
+    let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let mut pool = ScanPool::launch_inner(
+        4,
+        plan.token().clone(),
+        limits(1),
+        Some(plan),
+        move |file, continued, opened, _| {
+            log.lock().unwrap().push(continued);
+            opened(RowGroupStats::default(), 0);
+            Ok(file == 1)
+        },
+        spawn,
+    )
+    .unwrap();
+    while let Pull::Open(files) = poll(&mut pool) {
+        grant(&mut pool, files);
+    }
+    assert_eq!(*seen.lock().unwrap(), [false, false, true, true]);
 }
