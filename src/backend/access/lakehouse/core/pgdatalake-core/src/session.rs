@@ -1101,8 +1101,10 @@ impl CatalogClient {
     {
         let key = self.statement_key;
         // a refused or missing table: whatever this backend learned of the
-        // catalog is not trusted by the next statement
+        // catalog is not trusted by the next statement, and no check of
+        // stored metadata counts any more (spec 23 §6)
         Self::forget(key);
+        crate::reuse::metadata_age::end_all();
         // The config was lent or kept, not asked for now, and the catalog
         // does not know the route: it may have moved the route since. Ask
         // once more and load again; a second answer is the catalog's. A
@@ -1242,15 +1244,16 @@ impl CatalogClient {
             } else {
                 scope::PointerSource::Planned
             };
-            match Self::observe_loaded(&planned.pointer, &planned.s3, key, source) {
-                Ok(observation) => return Ok(observation),
-                // the backend's own copy may still name the same pointer
-                Err(_) if planned.kept => {
-                    if let Some(key) = key.as_ref() {
-                        table_answers::forget(key);
-                    }
-                }
-                Err(_) => {}
+            if let Ok(observation) =
+                Self::observe_loaded(&planned.pointer, &planned.s3, key, source)
+            {
+                return Ok(observation);
+            }
+            // No check of stored metadata counts any more (spec 23 §6), and
+            // the backend's own copy may still name the same pointer.
+            crate::reuse::metadata_age::end_all();
+            if let Some(key) = key.as_ref().filter(|_| planned.kept) {
+                table_answers::forget(key);
             }
         }
         self.load_observed(namespace, table, key)

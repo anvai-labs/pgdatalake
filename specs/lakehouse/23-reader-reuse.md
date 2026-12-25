@@ -1284,13 +1284,17 @@ A check of the other objects counts only while all of these hold.
   check, of every table, in every backend. A commit of unknown outcome holds
   checks off as it holds table answers off.
 - **The statement may use a kept answer** (§4, "A kept answer serves a plain
-  `SELECT` only"). Writes, and what reads beside a transaction's own writes,
-  ask for every object.
+  `SELECT` only"). Writes ask for every object, and so does every read of a
+  transaction that has written a managed table. An `INSERT` into a foreign
+  table changes nothing its own transaction reads before the commit, so the
+  reads after it may use a check.
 - **It was made for the same storage credentials, endpoint and key.**
 - **Nothing has gone wrong since, and the setting is the same.** Each of
   these ends every check: a statement that fails while it is planned, started
-  or run; a load-table request that fails, although the statement then
-  follows a moved route and succeeds; a table answer that did not serve; a
+  or run; a lookup's load-table request that fails, one of several sent
+  together included, although the statement then follows a moved route and
+  succeeds; a kept table answer, or the one planning received, that did not
+  serve; a
   change of
   `lakehouse.validation_max_age`, of `lakehouse.cache_catalog_config` or of
   `lakehouse.catalog_config_ttl`. A change of `lakehouse.table_max_age` drops

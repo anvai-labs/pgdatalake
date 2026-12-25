@@ -136,7 +136,12 @@ pub(crate) fn load_all(
     let answers = runtime.block_on(wait_for_read(interrupt, wave))?;
     let mut answered = 0;
     for (item, answer) in answers {
-        answered += usize::from(answer.is_ok());
+        if answer.is_ok() {
+            answered += 1;
+        } else {
+            // whether or not a walk reaches the table (spec 23 §6)
+            crate::reuse::metadata_age::end_all();
+        }
         scope::remember_batched_load(
             item.key,
             scope::BatchedLoad {

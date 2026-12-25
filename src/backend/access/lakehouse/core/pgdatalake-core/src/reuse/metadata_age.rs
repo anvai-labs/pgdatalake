@@ -69,8 +69,8 @@ pub(crate) fn counts(_proof: Proof) -> bool {
     false
 }
 
-/// No proof taken so far counts any more: a statement failed, or a kept
-/// answer turned out not to serve. A later handle asks. The one that read by
+/// No proof taken so far counts any more: a statement or a load-table request
+/// of a lookup failed, or a kept or planned answer turned out not to serve. A later handle asks. The one that read by
 /// a check that no longer counts keeps those bytes, which are what the name
 /// stands for ([`super::validate`]).
 #[cfg(feature = "host-integration")]
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(
             backend.read(),
             (3, 0),
-            "beside the transaction's own writes"
+            "in a transaction that has written a managed table"
         );
         scope::set_asking(false);
         assert_eq!(backend.read(), (1, 2));
@@ -313,6 +313,88 @@ mod tests {
         assert_eq!(backend.read(), (3, 0));
         assert_eq!(backend.read(), (1, 2));
         config_cache::set_enabled(false);
+    }
+
+    /// Two tables planning looks up together, whose requests fail: every
+    /// check has ended, whether or not a walk takes the answers.
+    #[test]
+    fn a_failed_batch_of_loads_ends_every_check() {
+        use crate::catalog_batch::{load_all, Lookup};
+        let origin = started(1);
+        let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
+        backend.read();
+        assert_eq!(backend.read(), (1, 2));
+        let lookups = ["gone", "missing"].map(|table| Lookup {
+            endpoint: origin.endpoint.clone(),
+            warehouse: DEFAULT_WAREHOUSE.into(),
+            token: String::new(),
+            s3: crate::storage::S3ClientOptions {
+                endpoint: Some(origin.endpoint.clone()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some(DEFAULT_KEY.into()),
+                secret_access_key: Some("secret-a".into()),
+                path_style: true,
+            },
+            namespace: vec!["analytics".into()],
+            table: table.into(),
+        });
+        scope::enter_plan_as(false);
+        let report = load_all(&lookups, 8, None).unwrap();
+        scope::leave_plan();
+        scope::drop_plan_loads();
+        assert_eq!((report.asked, report.answered), (2, 0));
+        assert_eq!(backend.read(), (3, 0));
+        assert_eq!(backend.read(), (1, 2));
+    }
+
+    /// What every caller does with a refused or unknown table ends them,
+    /// the caller that keeps no answers (the orphan report) included.
+    #[test]
+    fn following_a_failed_load_ends_every_check() {
+        let origin = started(1);
+        let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
+        backend.read();
+        assert_eq!(backend.read(), (1, 2));
+        let error = crate::catalog::rest::RestError::NotFound("the route".into());
+        origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .after_failed_load(&["analytics"], "events", &error, false)
+            .unwrap();
+        assert_eq!(backend.read(), (3, 0));
+    }
+
+    /// The pointer planning was given cannot be read any more: the table is
+    /// loaded again, and every check has ended, the other tables' included.
+    #[test]
+    fn a_planned_answer_that_does_not_serve_ends_every_check() {
+        const ROUTE: &str = "/v1/namespaces/analytics/tables/moved";
+        // names that may be used twice, so that the scan asks about them
+        let (old, new) = (METADATA, METADATA_V2);
+        for answers in [AGE_ON, Duration::ZERO] {
+            let origin = started(1);
+            origin.point(ROUTE, old);
+            let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
+            backend.read();
+            assert_eq!(backend.read(), (1, 2));
+            table_answers::set_max_age(answers);
+            scope::enter_plan_as(false);
+            origin.stats_named("", "secret-a", "moved").unwrap();
+            scope::leave_plan();
+            origin.point(ROUTE, new);
+            origin.remove(&object_path(old));
+            scope::enter(504);
+            scope::adopt_plan_loads();
+            let read = origin.scan_named("", "secret-a", "moved");
+            scope::leave(504);
+            table_answers::set_max_age(Duration::ZERO);
+            let (snapshot, _, did) = read.expect("the table is loaded again");
+            assert_eq!((snapshot, did.load_table), (43, 1), "{answers:?}");
+            assert_eq!(
+                backend.read().1,
+                0,
+                "{answers:?}: the first table's metadata is asked about"
+            );
+        }
     }
 
     /// A table dropped and created again under a reused metadata name: the

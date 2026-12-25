@@ -626,7 +626,9 @@ The shared reader supplies the 300-second default. For example,
 a transaction and `RESET` restores the inherited value. Zero requests fresh
 validation. On PostgreSQL 19 and in the fork, a plain `SELECT` within the age
 reads stored manifests, and a `metadata.json` with a UUID in its name,
-without asking the object store, for at most ten minutes, until this instance sends a commit. The manifest
+without asking the object store, for at most ten minutes. A commit this
+instance sends ends that at once, and so do a failure and the other events
+the rule below lists. The manifest
 list and the data files are always checked with the provider, so an expired
 snapshot or a revoked storage grant is seen by the next statement that reads
 a table with a snapshot ([rule](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
