@@ -95,7 +95,7 @@ fn fetch(
     match store::global().held(authority, key) {
         Held::Unqualified => plain(io, key).map(|bytes| (bytes, true)),
         Held::Absent => fetch_and_keep(io, authority, key),
-        Held::Stored { bytes, proof, .. } if metadata_age::counts(&proof) => {
+        Held::Stored { bytes, proof, .. } if metadata_age::counts(proof) => {
             store::record(Event::Skip);
             Ok((copy_validated(&bytes), false))
         }

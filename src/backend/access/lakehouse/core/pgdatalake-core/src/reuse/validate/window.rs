@@ -127,7 +127,7 @@ impl<'a> Window<'a> {
             };
             // One whose earlier check still counts needs none: the walk
             // serves it at its position.
-            if bytes.is_empty() || !store::s3_validator(&tag) || metadata_age::counts(&proof) {
+            if bytes.is_empty() || !store::s3_validator(&tag) || metadata_age::counts(proof) {
                 break;
             }
             batch.push(Candidate {

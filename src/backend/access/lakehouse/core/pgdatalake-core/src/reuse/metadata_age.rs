@@ -51,7 +51,7 @@ pub(crate) fn asking() -> Proof {
 
 /// Whether `proof` still stands for a request to the provider now.
 #[cfg(feature = "host-integration")]
-pub(crate) fn counts(proof: &Proof) -> bool {
+pub(crate) fn counts(proof: Proof) -> bool {
     proof.round == ROUND.with(Cell::get)
         && proof.at.elapsed() < AGE.with(Cell::get)
         && super::table_answers::instance_open()
@@ -61,7 +61,7 @@ pub(crate) fn counts(proof: &Proof) -> bool {
 }
 
 #[cfg(not(feature = "host-integration"))]
-pub(crate) fn counts(_proof: &Proof) -> bool {
+pub(crate) fn counts(_proof: Proof) -> bool {
     false
 }
 
