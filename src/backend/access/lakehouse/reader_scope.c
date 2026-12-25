@@ -771,8 +771,8 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 
 /*
  * The executor's last phase is the statement's too: it runs AFTER triggers,
- * foreign key checks among them, and a modifying CTE the query did not read
- * to its end.
+ * immediate foreign key checks among them, and a modifying CTE the query did
+ * not read to its end.
  */
 static void
 reader_scope_exec_finish(QueryDesc *queryDesc)

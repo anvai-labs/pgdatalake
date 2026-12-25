@@ -831,9 +831,11 @@ show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
 planned, or deleted ahead of its snapshot's manifest list
 ([§6](#checks-that-count-for-a-while--2026-12-24)). An error does not repeat for the age, though: a statement that
-fails or is cancelled while it is planned, started or run, its AFTER
-triggers and foreign key checks included, drops every answer
-the backend keeps, so the next one asks the catalog. A utility command that
+fails or is cancelled while it is planned, started or run, its immediate AFTER
+triggers and constraint checks included, drops every answer
+the backend keeps, so the next one asks the catalog. A deferred constraint or
+constraint trigger that fails as the transaction commits drops nothing: the
+statement had already run. A utility command that
 fails drops nothing of its own: it used no kept answer. A transaction that ends with `ROLLBACK`, or a
 `ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.
 
@@ -1292,7 +1294,8 @@ A check of the other objects counts only while all of these hold.
 - **It was made for the same storage credentials, endpoint and key.**
 - **Nothing has gone wrong since, and the setting is the same.** Each of
   these ends every check: a statement that fails while it is planned, started
-  or run; a lookup's load-table request that fails, one of several sent
+  or run (a deferred constraint fails later, at the commit, and ends none:
+  §4); a lookup's load-table request that fails, one of several sent
   together included, although the statement then follows a moved route and
   succeeds; a kept table answer, or the one planning received, that did not
   serve; a

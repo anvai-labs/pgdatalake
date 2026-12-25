@@ -623,6 +623,7 @@ mod tests {
     /// scan and for a planner's statistics walk; and it is not kept.
     #[test]
     fn a_fresh_pointer_that_cannot_be_read_is_not_asked_again() {
+        let _serial = crate::stats_head::test_serial();
         let origin = Origin::start(table_objects(), METADATA);
         let _backend = Backend::new(&origin, DEFAULT_AGE);
         origin.remove(&object_path(METADATA));
@@ -1170,6 +1171,7 @@ mod tests {
     /// from: the statement asks for nothing.
     #[test]
     fn a_plans_second_walk_serves_its_statement() {
+        let _serial = crate::stats_head::test_serial();
         let origin = Origin::start(table_objects(), METADATA);
         let mut backend = Backend::new(&origin, DEFAULT_AGE);
         assert_eq!(backend.scan().0, 42);
