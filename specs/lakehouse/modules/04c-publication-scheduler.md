@@ -265,7 +265,10 @@ Each slice updates this table when it lands.
 [publication_load_drill.py](../../../scripts/qualification/publication_load_drill.py)
 inserts one row per transaction into one staged table at a declared rate. The
 roadmap's R2 gate asks that the age of the oldest unpublished commit stays
-within the table's delay plus one worker sleep. The table's delay is its own
+within the table's delay plus one worker sleep. *(Superseded 2026-12-24: the
+roadmap's gate now bounds a commit's age when its publication starts. This
+section and the drill keep the earlier measure, which adds the publication's
+duration and is the stricter one.)* The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
 after the one before than `publish_max_lag`, the instance's delay if that is
@@ -440,6 +443,12 @@ Cases 8, 9 and 12 are cases F to I of
 [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
 
 ## Superseded
+
+On 2026-12-24 the roadmap's R2 gate stopped bounding the sampled age of the
+oldest unpublished commit and bounds a commit's age when its publication
+starts. The drill, its two measures, its refusal of a sleep of one second and
+the four receipts keep the earlier measure; the drill does not record when a
+publication starts.
 
 On 2026-12-24 the load drill's bound stopped being
 `publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))` over the

@@ -527,10 +527,13 @@ does not ship, and the next milestone does not start.
 
 **Third-party notices (owner, 2026-12-24).** A release artifact and a
 container image carry one file of third-party notices: the licence text and
-attribution of every crate in the locked dependency set, generated in CI
-from `Cargo.lock` and never written by hand. A release without it does not
-ship. Neither the generator nor a check for it exists yet; both are owed
-before the first tagged release.
+attribution of every third-party crate the shipped module is built from,
+generated in CI from the locked dependency set (`Cargo.lock`) and never
+written by hand. A release without it does not ship. This rule adds to the
+notices [module 06a](modules/06a-release-contract.md) asks an artifact to
+retain and replaces none of them. Neither the generator nor a check for it
+exists yet; both are owed before the next release that ships a built
+artifact or an image.
 
 ## 10. Cloud and runtime evidence
 

@@ -17,8 +17,11 @@
 
 ## Design proposal (2026-12-22)
 
-*(Status: the owner confirmed the recommendation on 2026-12-24: a trigger
-outbox first, logical decoding as the next source. No code exists for
+*(Status: the owner confirmed the recommendation of this section on
+2026-12-24: a trigger outbox first, with a decoding source as the candidate
+for the step after it, decided as the first slice below says.
+Superseded 2026-12-24: the status was "proposed, awaiting the owner's
+confirmation". No code exists for
 this module, and under the [release trains](../12-roadmap.md#release-trains)
 none starts before train R2 passes its gate. This section does not set the
 gate of train R3. It recommends a source mechanism for item 1 above, lists
@@ -237,7 +240,10 @@ would let its old change rows outrank the new `r` rows.
 ### Where this departs from the brief above
 
 These become dated notes on the sentences concerned if the owner confirms the
-recommendation; until then the brief stands as written.
+recommendation; until then the brief stands as written. *(Superseded
+2026-12-24: the owner confirmed. The dated notes on the brief's sentences and
+on the module index are owed and not yet written; until they are, this
+section governs where the two differ.)*
 
 | The brief says | This proposal |
 |---|---|
