@@ -354,13 +354,16 @@ impl Origin {
 
     /// One statistics-head walk of `analytics.<table>`, as a planner makes
     /// it (module 06d), through a client of its own, with the catalog
-    /// requests it issued; `None` when the walk fails.
+    /// requests it issued; `None` when the walk fails. It may store in the
+    /// process-wide statistics memo, so it waits for the tests that count
+    /// what the memo holds.
     pub(crate) fn stats_named(
         &self,
         token: &str,
         secret: &str,
         table: &str,
     ) -> Option<RequestCounters> {
+        let _serial = crate::stats_head::test_serial();
         crate::reuse::meter::begin_capture();
         let walked = self
             .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)

@@ -831,7 +831,8 @@ show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
 planned, or deleted ahead of its snapshot's manifest list
 ([§6](#checks-that-count-for-a-while--2026-12-24)). An error does not repeat for the age, though: a statement that
-fails or is cancelled while it is planned, started or run drops every answer
+fails or is cancelled while it is planned, started or run, its AFTER
+triggers and foreign key checks included, drops every answer
 the backend keeps, so the next one asks the catalog. A utility command that
 fails drops nothing of its own: it used no kept answer. A transaction that ends with `ROLLBACK`, or a
 `ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.

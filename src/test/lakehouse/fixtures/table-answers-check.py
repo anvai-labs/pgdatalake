@@ -90,6 +90,20 @@ def metadata_checks(run, name, receipt):
         "another backend's commit ends the checks", carried, data, after)
     again = checks()
     assert again[0] == 1 and again[2] > 0, again
+    # A statement that fails in the executor's last phase, where foreign keys
+    # are checked, ends the checks as any failed statement does.
+    run("CREATE TABLE parent (id int PRIMARY KEY)")
+    run("CREATE TABLE child (id int REFERENCES parent)")
+    run("INSERT INTO parent VALUES (1)")
+    insert = ("DO $$ BEGIN INSERT INTO child VALUES ({}); "
+              "EXCEPTION WHEN foreign_key_violation THEN NULL; END $$")
+    run(insert.format(1))
+    kept = checks()
+    assert kept[0] == 1 and kept[2] > 0, ("a statement that succeeds ends no check", kept)
+    run(insert.format(2))
+    failed = checks()
+    assert failed[0] == again[0] + again[2] and failed[2] == 0, (
+        "a foreign key error ends every check", again, failed)
     # A volatile function makes the statement one that asks.
     asks = checks("SELECT count(k) FROM events WHERE random() >= 0")
     assert asks[0] > 0 and asks[2] == 0, ("a statement that asks", asks)

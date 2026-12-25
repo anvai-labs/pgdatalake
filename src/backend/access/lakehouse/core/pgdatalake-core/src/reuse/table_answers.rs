@@ -826,6 +826,23 @@ mod tests {
         assert_eq!((snapshot, counters), (43, catalog(0, 1)));
     }
 
+    /// The catalog refuses the table to a statement that asks: the answer
+    /// kept before is dropped, and the next statement asks too.
+    #[test]
+    fn a_refused_lookup_drops_the_kept_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        backend.scan();
+        assert_eq!(backend.scan().1, catalog(0, 0));
+        origin.refuse(DEFAULT_ROUTE);
+        scope::set_asking(true);
+        let refused = origin.scan_named("", "secret-a", "events");
+        scope::set_asking(false);
+        origin.admit(DEFAULT_ROUTE);
+        assert!(refused.is_none());
+        assert_eq!(backend.scan().1.load_table, 1);
+    }
+
     /// An answer's age counts from before its request was sent, not from its
     /// arrival: a slow answer is not used past the age of what it says.
     #[test]
