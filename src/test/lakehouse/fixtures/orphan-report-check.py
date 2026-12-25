@@ -250,6 +250,38 @@ def check(url, requests, objects, catalog, metadata, inner, hooks):
     hooks["denied"] = "the listing"
     query(owner + report, "08000")
     del hooks["denied"]
+    # A cancel while the store holds the metadata file or a manifest.
+    for held in ("00001.metadata.json", "m.avro"):
+        hooks["held"] = f"{PREFIX}/metadata/{held}"
+        started = time.monotonic()
+        query("SET statement_timeout = '500ms'; " + owner + report, "57014")
+        # under the metadata fetch's own deadline of 4 s
+        assert time.monotonic() - started < 3, (held, time.monotonic() - started)
+    del hooks["held"]
+    # The limit holds for what the metadata references as well. With three
+    # objects listed and six referenced, five refuses and six answers.
+    rest = {key: objects.pop(key) for key in list(objects) if key.startswith(PREFIX + "/")
+            and key.rsplit("/", 1)[1] not in ("00001.metadata.json", "list.avro", "m.avro")}
+    query(owner + "SELECT * FROM lakehouse.orphan_candidates('orph_fact', '1 day', 5)", "0A000")
+    assert query(owner + "SELECT * FROM lakehouse.orphan_candidates('orph_fact', '1 day', 6)") == ""
+    objects.update(rest)
+    # A mapping without storage keys is a failure to read, not a refusal of
+    # the table, and no storage request is made.
+    query("ALTER USER MAPPING FOR orph_owner SERVER orph OPTIONS (DROP s3_access_key, DROP s3_secret_key)")
+    before = len(requests)
+    query(owner + report, "08000")
+    assert all(r[1].startswith("/v1/") for r in requests[before:]), requests[before:]
+    query("ALTER USER MAPPING FOR orph_owner SERVER orph OPTIONS "
+          "(ADD s3_access_key 'fixture', ADD s3_secret_key 'fixture')")
+    # A listed key the storage client cannot take, here an empty segment,
+    # fails the listing; the walk refuses the same name in a manifest.
+    objects[f"{PREFIX}/data//x.parquet"] = (b"x", OLD)
+    query(owner + report, "08000")
+    del objects[f"{PREFIX}/data//x.parquet"]
+    # A metadata file at an address that is not an S3 one refuses the table.
+    catalog[route] = json.dumps({"metadata-location": f"s3a://{BUCKET}/{PREFIX}/metadata/00001.metadata.json",
+                                 "metadata": metadata}).encode()
+    query(owner + report, "0A000")
     # A metadata file over 8 MiB refuses the table.
     objects[f"{PREFIX}/metadata/huge.metadata.json"] = (b" " * (9 << 20), OLD)
     catalog[route] = json.dumps({"metadata-location": f"{ROOT}/metadata/huge.metadata.json",
@@ -346,6 +378,8 @@ def main():
                 self.send(200, body.encode(), "application/xml")
                 return
             key = url.path.removeprefix(f"/{BUCKET}/")
+            if key == hooks.get("held"):
+                time.sleep(12)
             if key == hooks.get("denied"):
                 self.send_error(403)
                 return

@@ -14,7 +14,8 @@ use crate::retention::{
 };
 use crate::session::{CatalogClient, S3ClientOptions};
 use crate::storage::{
-    expand_metadata_bounded, BoundedReadErrors, ReadInterruptProbe, S3Options, StorageError,
+    expand_metadata_bounded, parse_location, BoundedReadErrors, Location, ReadInterruptProbe,
+    S3Options, StorageError,
 };
 
 /// The most one manifest list or manifest may hold, and how long one may
@@ -101,21 +102,29 @@ fn current_metadata(
     Ok((loaded.metadata_location, s3))
 }
 
-/// A metadata file over the limit, or at an address this build does not
-/// read, refuses the table as a manifest in that state does.
+/// A metadata file over the limit, or at an address that is not an S3 one,
+/// refuses the table as a manifest in that state does. A handle that cannot
+/// be opened for a sound address, as with a mapping that holds no storage
+/// keys, is not a property of the table and stays a failure to read.
 fn metadata_bytes(
     uri: &str,
     s3: &S3Options,
     interrupt: Option<ReadInterruptProbe>,
 ) -> Result<Vec<u8>, ReadError> {
-    fetch(
-        uri,
-        s3,
-        SCOPED_METADATA_BYTES as u64,
-        SCOPED_METADATA_DEADLINE,
-        interrupt,
-    )
-    .map_err(refusal)
+    if !matches!(parse_location(uri), Ok(Location::S3 { .. })) {
+        return Err(ReadError::unsupported(
+            "the metadata file is not at an S3 address",
+        ));
+    }
+    let (io, key) = crate::scan::open_for(uri, Some(s3))?;
+    io.with_read_interrupt(interrupt)
+        .get_bytes_bounded_with_errors(
+            &key,
+            SCOPED_METADATA_BYTES as u64,
+            SCOPED_METADATA_DEADLINE,
+            BoundedReadErrors::Provider,
+        )
+        .map_err(refusal)
 }
 
 fn table_location(metadata: &[u8]) -> Result<String, ReadError> {

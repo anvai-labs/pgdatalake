@@ -445,7 +445,9 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
 - **What it reads.** The catalog is asked for the table, never a kept
   answer. The table's location is listed once. The catalog is then asked
   again, and the metadata it names now is walked: each manifest list and
-  each manifest once. A file committed while the listing ran is therefore
+  each manifest once. When it names the same metadata file as before the
+  listing, the bytes fetched then are walked: a metadata file is written
+  once, and a store where one is rewritten in place is not supported. A file committed while the listing ran is therefore
   referenced by the walk and is not reported. A listed object outside the
   location the walk found refuses the table, so a table that moved in
   between to a location that does not hold the listed one is refused.
@@ -462,8 +464,11 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
   metadata file, manifest list or manifest the table names is absent;
   `42P01` when the catalog does not know the table; `42501` when the object
   store denies the read of one of those files; `08000` for any other
-  failure to read, a catalog that refuses the caller's token and a listing
-  the store denies among them. An infinite `older_than` or one with a
+  failure to read. Among those are a catalog that refuses the caller's
+  token, a listing the store denies, a user mapping without the storage
+  keys the store needs, and a listed key the storage client cannot take
+  (an empty or dot segment): the last is a lasting state of the bucket
+  that reads as a failure, where the same name in a manifest is `0A000`. An infinite `older_than` or one with a
   negative field (`'1 day -1 hour'` too), a `max_objects` outside 1 to
   1,000,000 and a NULL argument are refused with `22023` before any
   request. The ceiling is there because the listing and the referenced set
@@ -475,7 +480,7 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
 - **Not yet.** A foreign table on a bound read server is refused with
   `0A000`: the bound observation keeps neither the metadata location nor a
   storage handle for the walk. The stock package does not carry the
-  function. A cancel, a statement timeout or a termination ends the listing and the fetches; the catalog requests are not interrupted.
+  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: each runs to its answer or to the catalog client's timeout of 30 s, two of them come before the first point a cancel is seen, and the table's lock is held meanwhile. A termination and a fast shutdown wait as a cancel does.
 
 ## Acceptance
 
