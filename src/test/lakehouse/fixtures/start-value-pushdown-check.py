@@ -227,12 +227,12 @@ def reaches(db, tables):
         got = scan(db, table, "t = repeat($1, 65000)", "(text)", "('x')")
         assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 66000)", "(text)", "('x')"), (table, got)
     # A name has a fixed length and no header, whatever its first bytes look like.
-    for table in ("spread", "managed_spread"):
+    for table in (t for t in tables if t.endswith("spread")):
         got = sql(db, SERIAL + GENERIC + f"PREPARE q(name) AS SELECT count(*) FROM {table} WHERE t = $1; "
                   r"EXECUTE q(E'\x01\x01abc')")
         assert got == "0", (table, got)
     # Many texts that grow when they are escaped still fit into one predicate.
-    for table in ("spread", "managed_spread"):
+    for table in (t for t in tables if t.endswith("spread")):
         got = sql(db, SERIAL + GENERIC + f"PREPARE q(text[]) AS SELECT count(*) FROM {table} WHERE t = ANY ($1) "
                   "AND t >= ANY ($1) AND t <= ANY ($1); "
                   r"EXECUTE q(array_fill(repeat(E'\x01', 1000000), ARRAY[60]))")
