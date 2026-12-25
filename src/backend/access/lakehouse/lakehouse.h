@@ -216,6 +216,8 @@ extern bool lakehouse_rowgroup_pruning;
 extern List *lakehouse_clauses_of_rel(List *clauses, Index relid);
 extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
 											List *scan_clauses, Index bound_relid);
+extern bool lakehouse_has_start_value(List *clauses);
+extern char *lakehouse_start_predicate_json(PlanState *ps, TupleDesc tupdesc);
 extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);
 
 /*

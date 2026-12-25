@@ -115,7 +115,12 @@ def delayed_origins(objects, delays):
         def log_message(self, *_args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+    class Server(ThreadingHTTPServer):
+        # Each request is a connection. One that finds the queue full is tried
+        # again only after a second, and then after two and four.
+        request_queue_size = 128
+
+    with Server(("127.0.0.1", 0), Origin) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

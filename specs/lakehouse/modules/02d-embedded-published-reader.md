@@ -1140,7 +1140,8 @@ substitutes for a host recheck.
 | IS DISTINCT FROM | Keep local. |
 | Boolean, date, time, timestamp, timestamp with zone, nanoseconds, decimal | Keep outside the new integer path. Separate codecs must prove epoch, units, timezone semantics, scale and precision without rounding. |
 | Float32 and float64 | Keep local until NaN, infinity, signed zero and host comparison semantics agree. |
-| String, binary, fixed, UUID, SQL enum, LIKE and prefix | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |
+| LIKE and prefix | A host sends the range of the texts that begin with the fixed part, by the [execution rules](../06-execution.md). The reader knows no pattern. *(Superseded 2026-12-24: kept outside.)* |
+| String, binary, fixed, UUID, SQL enum | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |
 | Struct, list, map, variant, unknown, user functions and subqueries | Keep local. No flattened ordinal, SQL function or unbound input can supply a proof. |
 
 ### Optional acceleration contract

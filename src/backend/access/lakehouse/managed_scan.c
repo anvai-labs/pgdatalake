@@ -301,6 +301,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	TupleDesc	tupdesc;
 	List	   *scan_clauses;
 	char	   *pred_json;
+	bool		start_value;
 	Oid			amoid;
 	Bitmapset  *used_attrs = NULL;
 	List	   *projection_attrs = NIL;
@@ -434,6 +435,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 		List	   *own = lakehouse_clauses_of_rel(scan_clauses, rti);
 
 		pred_json = lakehouse_build_predicate_json(tupdesc, own, bound ? rti : 0);
+		start_value = !bound && lakehouse_has_start_value(own);
 		list_free(own);
 	}
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
@@ -453,14 +455,15 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	/*
 	 * The serial CustomScan is offered only when projection or predicate
-	 * pruning actually narrows the work compared to a full SeqScan — a
+	 * pruning narrows the work compared to a full SeqScan, or may do so once
+	 * a value is known that the statement fixes when it starts — a
 	 * full-width scan without quals keeps the plain SeqScan.  The parallel
 	 * twin is offered whenever the statement can run in parallel, narrowed or
 	 * not: it is the only way a managed table executes with workers, and its
 	 * Gather competes with the serial SeqScan on cost, so small tables stay
 	 * serial.
 	 */
-	narrows = pred_json != NULL ||
+	narrows = pred_json != NULL || start_value ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
 	parallel_ok = !bound && !appendrel_member && rel->consider_parallel &&
 		bms_is_empty(rel->lateral_relids) && !root->parse->hasModifyingCTE;
@@ -964,6 +967,14 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	state->shared = NULL;
 	state->plan_json = NULL;
 	lakehouse_read_policy_capture(&state->policy);
+	if (!state->explain_only && !state->cut_candidate)
+	{
+		char	   *started = lakehouse_start_predicate_json(&node->ss.ps,
+															 RelationGetDescr(node->ss.ss_currentRelation));
+
+		if (started != NULL)
+			state->pred_json = started;
+	}
 
 	/*
 	 * A parallel plan (spec 22 follow-up Slice 2): the LEADER opens its scan

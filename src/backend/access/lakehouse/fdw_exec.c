@@ -260,6 +260,18 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 			}
 		}
 	}
+
+	/*
+	 * A restriction pushed under a conversion proof stays as it was planned:
+	 * the proof speaks of that one.
+	 */
+	if (state->exact_proof == NULL && node->ss.ps.plan != NULL)
+	{
+		char	   *started = lakehouse_start_predicate_json(&node->ss.ps, tupdesc);
+
+		if (started != NULL)
+			state->predicate_json = started;
+	}
 	pg_datalake_core_cache_stats(&state->cache_at_begin);
 
 	/* Retain local quals when the measurement profile disables pruning. */

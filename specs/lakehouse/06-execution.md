@@ -121,6 +121,65 @@ types, and collations whose semantics the byte-order pruner can model:
   local. *(Superseded 2026-12-24: only a comparison and a list of integers were
   admitted, and that list decided no rows.)* A capture-bound managed table
   admits none of these but the list of integers.
+- **Values a statement fixes when it starts.** A parameter of a prepared
+  statement, `now()`, `current_date`, and what built-in functions that are not
+  volatile make of them and of constants, are evaluated once when the scan
+  begins, and the condition is then sent with them as constants. So a generic
+  plan skips most of what a plan for the values would. It skips less where that
+  plan would fold more: a comparison with a NULL, and what `greatest`, `least`,
+  a `CASE`, an element of an array or the cast of an array to another type
+  makes of parameters, tell the reader nothing. Neither does a text of more
+  than 64 KiB, be it such a value or a constant. Of a condition that turns out
+  false the reader is told what the plan knew. `AND` and `OR` within a
+  condition stop at the part that decides them. The conditions that the `AND`
+  of the `WHERE` clause joins are each worked out, also when one of them is
+  false. A part that is NULL counts as false there, but not where an expression
+  asks for the truth of the `AND` or `OR` itself, as `(b OR $1) IS NULL` does.
+  A condition with a value that raises an error is not sent with its values:
+  PostgreSQL raises the error if it comes to it, which it does not behind a
+  guard or in a scan that is not run. A scan that begins in parallel mode, such
+  as that of a function the leader of a parallel statement calls, cannot catch
+  the error. There only a condition whose values are constants and parameters
+  is sent with them. A parameter without a value, such as a field of a PL/pgSQL
+  record that is not assigned, counts as one that raises an error. A value that
+  depends on a row, a join or a subquery, a volatile function, a function that
+  is not built in and a value of a type that is not built in, such as a domain,
+  stay local. A built-in function can still call a function that is not:
+  `pg_input_is_valid` that of a domain check, `table_to_xml` that of a view,
+  and `to_jsonb` a cast to `json` of a type in a record. The values are those
+  of the start. A boolean column compared with a parameter (`f = $1`) stays
+  local, though `f = true` is sent. PostgreSQL works a value out again for each
+  row it checks. A cursor reads its rows in later statements, when a setting,
+  the current user or the time of the statement may be another. In a cursor,
+  that of a PL/pgSQL `FOR` loop over a query included, only what cannot change
+  is therefore sent: parameters, `now()` as a `timestamptz`, and what immutable
+  functions make of them whose arguments and result are whole numbers,
+  `numeric`, `date` or `boolean`. Some functions of other types read a setting
+  although PostgreSQL calls them immutable, as `quote_ident` does.
+  `current_date` depends on the time zone and is not sent either. A statement
+  in a function that the query of a cursor calls counts as part of the cursor,
+  although it may be run whole. The unnamed portal of a client counts as a
+  plain statement, and there a limit remains: where the client changes a
+  setting or the user between the `Bind` and the last `Execute` of that portal,
+  rows that match only with the new value can be missing.
+  `statement_timestamp()` stays local everywhere. A managed table with such a
+  condition may be planned as a `CustomScan` even where the condition turns out
+  to be one that is not sent. `EXPLAIN` without `ANALYZE` shows the predicate
+  of a managed table as planned; for a foreign table it shows none.
+  Capture-bound managed tables and a scan with a restriction pushed from a
+  shared CTE keep the planned predicate.
+- **Beginnings of texts.** `LIKE` and `^@` against a constant are sent as the
+  range of the texts that begin with what stands before the first `%` or `_`:
+  from that text up to the same text with its last character raised by one
+  code point. A pattern without a wildcard is an equality. This needs a
+  deterministic collation and a UTF-8 database, but not a byte-ordered one:
+  both operators compare characters by their bytes. A pattern that begins with
+  a wildcard, a `char(n)` column, `NOT LIKE` and `ILIKE` stay local.
+- **`varchar` columns.** PostgreSQL compares them as `text` through a cast that
+  changes no byte, and the reader sees through it. A column declared with a
+  length stays local: a stored text that is longer is an error of the scan,
+  which a comparison in the reader could hide. *(Superseded 2026-12-24: the cast kept every comparison of such a
+  column local.)*
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
   PostgreSQL itself compares by bytes: those whose locale is `C` or
   `POSIX` (the built-in ones and a named one under the libc provider),
@@ -130,7 +189,9 @@ types, and collations whose semantics the byte-order pruner can model:
   collations. Each rule reads the comparison's own collation, which a
   constant's explicit `COLLATE` can set, and asks PostgreSQL for the locale's
   own flags, which loads a named collation's locale while the statement is
-  planned: one the server cannot load fails there. A comparison whose
+  planned: one the server cannot load fails there. A comparison with a value
+  the statement fixes at its start loads it when the scan begins, and fails
+  there even if PostgreSQL would never have come to the comparison. One whose
   collation PostgreSQL cannot determine stays local and raises its error.
   Otherwise the qual stays local — locale ordering (ICU en-US, the libc
   locale `C.UTF-8`) and non-deterministic equality (case-folded) match rows
