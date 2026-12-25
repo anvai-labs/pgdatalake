@@ -24,7 +24,9 @@ Pins:
      of UTF-8 too, and agree with the heap table for every pattern. Under a
      collation that takes different texts for equal, and for a char(n) column,
      whose blanks a stored text lacks, they stay with PostgreSQL.
-  6. A varchar column is compared like a text column, but not when it is
+  6. What names the current user or schema stays with PostgreSQL: a cursor may
+     be read by another user than the one who opened it.
+  7. A varchar column is compared like a text column, but not when it is
      declared with a length: a longer stored text is an error of the scan.
 
 The nondeterministic collation needs ICU and PostgreSQL 18, which gave LIKE to
@@ -216,6 +218,9 @@ def reaches(db, tables):
         plain = table.removeprefix("managed_")
         got = scan(db, table, "a = $1 AND ($2 = 'x' AND f OR $2 = 'y' AND NOT f)", "(int, text)", "(3, 'z')")
         assert got[:2] == base.scan(db, plain, "a = 3")[:2] != (0, 0), (table, got)
+        # Nor does it lose what the plan knew of it.
+        got = scan(db, table, "a >= $1 AND (a = 3 AND $2 = 'x' OR a = 4 AND $2 = 'y')", "(int, text)", "(0, 'z')")
+        assert got[:2] == base.scan(db, plain, "a IN (3, 4)")[:2] != (0, 0), (table, got)
         got = scan(db, table, "t = repeat($1, 1000000)", "(text)", "('x')")
         assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 1100000)", "(text)", "('x')"), (table, got)
         # PostgreSQL checks each row by the setting at the FETCH, the scan by that at its start.
@@ -225,6 +230,46 @@ def reaches(db, tables):
 
 
 NO_CACHE = "SET lakehouse.instance_cache = off; "
+
+
+def data_gets(db, table, calls, text):
+    calls.clear()
+    sql(db, SERIAL + GENERIC + NO_CACHE + text)
+    folder = f"/warehouse/{db}/{table.removeprefix('managed_')}/"
+    return sum(m == "GET" and path.startswith(folder) and path.endswith(".parquet") for m, path in calls)
+
+
+def stored_values(db, tables, calls):
+    """A value read from a table is a pointer of a few bytes: its text counts."""
+    sql(db, """CREATE TABLE stored (n int, v text);
+               INSERT INTO stored SELECT n, repeat('x', n) FROM unnest('{1000000,1100000}'::int[]) n;""")
+    # The files of the other tables have no bounds, and not every PyArrow marks those of a row group exact.
+    for table in (t for t in tables if t.endswith("spread")):
+        sql(db, f"""CREATE FUNCTION stored_{table}(asked int) RETURNS bigint LANGUAGE plpgsql AS $$
+                    DECLARE long text; BEGIN
+                        SELECT v INTO long FROM stored WHERE n = asked;
+                        RETURN (SELECT count(*) FROM {table} WHERE t = long); END $$""")
+        sent, kept = (data_gets(db, table, calls, f"SELECT stored_{table}({n})") for n in (1000000, 1100000))
+        assert sent < kept, (table, sent, kept)
+
+
+def other_users(db, tables):
+    """A cursor opened as one user, along one search path, and read as another."""
+    for asked in ("CURRENT_USER = 'pg_monitor'", "CURRENT_ROLE = 'pg_monitor'", "USER = 'pg_monitor'",
+                  "pg_catalog.\"current_user\"() = 'pg_monitor'", "CURRENT_SCHEMA = 'pg_catalog'",
+                  "pg_catalog.current_schema() = 'pg_catalog'",
+                  "pg_catalog.current_schemas(false) = '{pg_catalog}'::name[]"):
+        found = {}
+        for table in ("heap", *tables):
+            found[table] = sql(db, SERIAL + f"""
+                CREATE OR REPLACE FUNCTION opened() RETURNS refcursor LANGUAGE plpgsql SECURITY DEFINER
+                    SET search_path = public AS $$
+                    DECLARE c refcursor := 'c'; BEGIN
+                        OPEN c FOR SELECT i FROM {table} WHERE a = 5 AND {asked} OR a = 9 AND NOT {asked};
+                        RETURN c; END $$;
+                SET ROLE pg_monitor; SET search_path = pg_catalog;
+                BEGIN; SELECT 'c' = public.opened()::text; FETCH ALL FROM c; COMMIT""").split()[1:]
+            assert found[table] and sorted(found[table]) == sorted(found["heap"]), (table, asked, found)
 
 
 def errors(db, tables):
@@ -413,6 +458,8 @@ if __name__ == "__main__":
                         tables.append(f"managed_{table}")
                 reaches(name, tables)
                 errors(name, tables)
+                other_users(name, tables)
+                stored_values(name, tables, calls)
                 in_parallel_mode(name, tables, calls)
                 in_latin1(name, endpoint)
                 checked = texts(name)

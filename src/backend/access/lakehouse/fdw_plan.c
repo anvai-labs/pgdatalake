@@ -1837,7 +1837,22 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
 static bool
 function_may_vary(Oid funcid, void *context)
 {
-	return funcid >= FirstNormalObjectId || func_volatile(funcid) == PROVOLATILE_VOLATILE;
+	switch (funcid)
+	{
+			/*
+			 * A cursor that a SECURITY DEFINER function opens is read by
+			 * another user than the one its scan began with.
+			 */
+		case F_CURRENT_USER:
+#ifdef F_GETPGUSERNAME
+		case F_GETPGUSERNAME:
+#endif
+		case F_CURRENT_SCHEMA:
+		case F_CURRENT_SCHEMAS:
+			return true;
+		default:
+			return funcid >= FirstNormalObjectId || func_volatile(funcid) == PROVOLATILE_VOLATILE;
+	}
 }
 
 static bool
@@ -1869,7 +1884,18 @@ not_fixed_walker(Node *node, void *context)
 		case T_NullTest:
 		case T_BooleanTest:
 		case T_CoalesceExpr:
+			break;
 		case T_SQLValueFunction:
+			switch (((SQLValueFunction *) node)->op)
+			{
+				case SVFOP_CURRENT_ROLE:
+				case SVFOP_CURRENT_USER:
+				case SVFOP_USER:
+				case SVFOP_CURRENT_SCHEMA:
+					return true;	/* see function_may_vary() */
+				default:
+					break;
+			}
 			break;
 		default:
 			return true;
@@ -2115,12 +2141,16 @@ lakehouse_start_predicate_json(PlanState *ps, TupleDesc tupdesc)
 			clause = fix_condition_quietly(clause, ps);
 
 		/*
-		 * A clause that is true says nothing of a row. One that is false lets
-		 * none through, which the reader has no word for: the others go on
-		 * deciding what is read.
+		 * A clause that is true says nothing of a row. One that is not lets
+		 * none through, which the reader has no word for: it is told what the
+		 * plan knew of that clause, and the others go on deciding as well.
 		 */
 		if (IsA(clause, Const))
-			continue;
+		{
+			if (!((Const *) clause)->constisnull && DatumGetBool(((Const *) clause)->constvalue))
+				continue;
+			clause = lfirst(lc);
+		}
 		fixed = lappend(fixed, clause);
 	}
 	ResetExprContext(ps->ps_ExprContext);
