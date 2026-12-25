@@ -95,7 +95,7 @@ fn current_metadata(
     let (loaded, s3) = match client.catalog().load_table(levels, table) {
         Ok(loaded) => (loaded, client.merged_storage(&config)),
         Err(error) => match client.after_failed_load(levels, table, &error, asked) {
-            Ok(retried) => retried,
+            Ok(retried) => (retried.answer, retried.s3),
             Err(_) => return Err(error.into()),
         },
     };

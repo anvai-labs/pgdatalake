@@ -498,7 +498,13 @@ pub(crate) fn remember_plan_load(
         source,
     });
     with_plan(|scope| {
-        if scope.loads.len() < CAPACITY {
+        // The backend keeps what an earlier walk of this cycle received. A
+        // later walk of the same table finds it kept, but the catalog gave
+        // it to this cycle: that walk's entry stays.
+        let ours = scope.loads.get(&key).is_some_and(|had| {
+            source.is_kept() && !had.source.is_kept() && had.pointer == load.pointer
+        });
+        if !ours && scope.loads.len() < CAPACITY {
             scope.loads.insert(key, load);
         }
     });

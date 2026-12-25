@@ -1,7 +1,8 @@
 # 02i: every setting of the extension
 
-*(2026-12-25)* The 73 settings the server defines, with their defaults and
-limits, as `pg_settings` reports them in the fork. What a setting is for, and
+*(2026-12-25)* The 73 settings the fork defines when it preloads the library
+(`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
+reports them. What a setting is for, and
 what it costs, is in the owning spec; the ones most often changed are in
 [02 §5](../02-sql-surface.md#5-gucs). Every name below carries the prefix
 `lakehouse.`.
@@ -16,9 +17,20 @@ there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
 `publish_database`, `publish_max_delay`, `publish_max_lag`,
 `publish_target_bytes`, `publisher_enabled`, `scan_helper_server_limit`,
 `scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
-`telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`. On
-PostgreSQL 17 and 18 `table_max_age` and `validation_max_age` keep nothing
+`telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
+
+**On PostgreSQL 18** the package has 53: `table_max_age`, `nestloop_guard`,
+`join_count_capture`, `join_count_estimates` and `join_count_session` are not
+defined there. **On 17** it has 49: `cte_pivot`, `cte_predicate_pushdown`,
+`group_estimates` and `grouped_membership` are not defined either.
+`validation_max_age` exists on both, and no check is skipped there
 ([06n](06n-pg-compat.md)).
+
+**Without preloading**, in a session that ran `LOAD`, `publish_database` and
+`publisher_enabled` are not defined, and seven settings keep their default for
+good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
+`instance_cache_dirs`, `instance_cache_memory`, `memory_budget`,
+`memory_execution_reserve`, `memory_total` and `scan_helper_server_limit`.
 
 `validation_max_age` accepts a longer age than the reader honours for stored
 metadata, which is ten minutes at most
@@ -112,12 +124,12 @@ Defaults and limits are PostgreSQL's own.
 | `max_parallel_workers` | 8 | 0 to 1024 | user | Parallel workers of the whole server at once |
 | `max_worker_processes` | 8 | 0 to 262143 | postmaster | Background processes of the server, parallel workers included |
 | `plan_cache_mode` | auto | auto, force_generic_plan, force_custom_plan | user | A generic plan is made once: its later runs take no answer from a planning cycle |
-| `shared_preload_libraries` | (empty) | text | postmaster | Load the extension here for the settings above marked `postmaster` |
+| `shared_preload_libraries` | (empty) | text | postmaster | Load the extension here for the settings above marked `postmaster`, and for `instance_cache_dirs`, `memory_execution_reserve` and `memory_total` |
 
 ## Refreshing this page
 
-Run this in a session that has loaded the library, and replace the first
-table's rows with its output (`psql -XqAt`). A change that adds a setting, or
+Run this on a server of the fork that preloads the library, and replace the
+first table's rows with its output (`psql -XqAt`). A change that adds a setting, or
 changes a default or a limit, updates its row.
 
 ```sql

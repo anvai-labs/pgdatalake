@@ -111,7 +111,7 @@ def metadata_checks(run, name, receipt):
     run("RESET lakehouse.validation_max_age")
 
 
-def explained_answers(run, receipt):
+def explained_answers(run, ns, receipt):
     """What EXPLAIN ANALYZE says of where a scan had its table's answer."""
     def answer(statement="SELECT k FROM events", options="ANALYZE"):
         lines = run(f"EXPLAIN ({options}, FORMAT JSON) {statement}")
@@ -133,6 +133,22 @@ def explained_answers(run, receipt):
     run("RESET plan_cache_mode")
     run("SET lakehouse.table_max_age = '5min'")
     assert answer()[0] == "planned", "a new age starts with nothing kept"
+    # Two foreign tables over one remote table, nothing kept: one request, by
+    # this statement's planning, answers both scans.
+    run("SET lakehouse.table_max_age = 0")
+    run("SET lakehouse.table_max_age = '5min'")
+    run(f"CREATE FOREIGN TABLE twin (k bigint) SERVER s OPTIONS (table '{ns}.events')")
+    run("SELECT lakehouse.request_stats_reset()")
+    lines = run("EXPLAIN (ANALYZE, FORMAT JSON) SELECT e.k, t.k FROM events e JOIN twin t ON e.k = t.k")
+    nodes, scans = [json.loads("\n".join(lines))[0]["Plan"]], []
+    while nodes:
+        node = nodes.pop()
+        nodes += node.get("Plans", [])
+        if node["Node Type"] == "Foreign Scan":
+            scans.append((node["Relation Name"], node.get("Iceberg table answer")))
+    loads = run(STATS)[0].split("|")[1]
+    assert sorted(scans) == [("events", "planned"), ("twin", "planned")], scans
+    assert loads == "1", loads
     run("SELECT pg_sleep(1.1)")
     cached = answer()
     assert cached[0] == "cached" and 1_100 <= cached[1] < 300_000, cached
@@ -218,7 +234,7 @@ def main():
                                       "fresh": fresh[1], "after_other_backend": after[1],
                                       "after_own_commit": own[1]}
                 metadata_checks(run, name, receipt)
-                explained_answers(run, receipt)
+                explained_answers(run, ns, receipt)
             print(json.dumps(receipt), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")

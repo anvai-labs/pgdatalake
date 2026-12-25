@@ -984,13 +984,16 @@ configuration's.
 `table_answers_used`: each one is a load-table request not sent.
 *(2026-12-25)* `EXPLAIN ANALYZE` names each scan's own: `Iceberg table answer`
 is `fetched` when the statement asked the catalog itself, `planned` when its
-planning did, and `cached` when the backend had kept the answer from an
-earlier statement, also where the plan handed that one over. For the last two
-`Iceberg table answer age` gives the milliseconds from just before that
-request was sent to the scan's opening; `TIMING OFF` leaves it out. Scans of
-one statement that share an observation share its source. The line is the
-leader's. A plain `EXPLAIN`, a bound scan, a managed table's certified cut and
-a `count(*)` answered without a scan print none.
+planning did, once or for several scans of the table, and `cached` when the
+backend had kept the answer from before that, also where the plan handed that
+one over. For the last two `Iceberg table answer age` gives the milliseconds
+from just before that load-table request was sent to the scan's opening;
+`TIMING OFF` leaves it out. Scans of one statement that share an observation
+share its source. The line is the leader's. These print none: a plain
+`EXPLAIN`, a bound scan, a managed table's certified cut, a managed table read
+by PostgreSQL's own `Seq Scan` (as `SELECT *` is, and any read of every
+column), a managed scan that never opened, and a `count(*)` answered without
+a scan.
 
 **Tests.** The core's tests (`reuse/table_answers.rs`) pin:
 - a kept answer to no catalog request, and an age of zero to the old shape;

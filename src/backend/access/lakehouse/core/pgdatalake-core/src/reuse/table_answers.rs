@@ -358,9 +358,10 @@ pub(crate) fn reset_used() {
 
 /// The kept answer for the table under `key`, when it is young enough and no
 /// write of this instance has moved the epoch since: the metadata pointer and
-/// the storage options. An answer that no longer qualifies is dropped.
+/// the storage options, and when its request was about to be sent. An answer
+/// that no longer qualifies is dropped.
 /// Each answer returned is counted as used: a load-table request not sent.
-pub(crate) fn answer(key: &[u8; 32]) -> Option<(String, S3Options)> {
+pub(crate) fn answer(key: &[u8; 32]) -> Option<(String, S3Options, Instant)> {
     let found = usable(key);
     if found.is_some() {
         USED.with(|used| used.set(used.get() + 1));
@@ -368,7 +369,7 @@ pub(crate) fn answer(key: &[u8; 32]) -> Option<(String, S3Options)> {
     found
 }
 
-fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
+fn usable(key: &[u8; 32]) -> Option<(String, S3Options, Instant)> {
     if !open() || crate::reuse::scope::must_ask() {
         return None;
     }
@@ -377,7 +378,9 @@ fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
     KEPT.with(|map| {
         let mut map = map.borrow_mut();
         match map.get(key) {
-            Some(kept) if kept.usable(now, age) => Some((kept.pointer.clone(), kept.s3.clone())),
+            Some(kept) if kept.usable(now, age) => {
+                Some((kept.pointer.clone(), kept.s3.clone(), kept.born))
+            }
             Some(_) => {
                 map.remove(key);
                 None
@@ -389,14 +392,7 @@ fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
 
 /// Whether a usable answer is kept for `key` (see [`answer`]).
 pub(crate) fn holds(key: &[u8; 32]) -> bool {
-    held_since(key).is_some()
-}
-
-/// When the request behind the usable answer kept for `key` was about to be
-/// sent, or `None` when no usable answer is kept.
-pub(crate) fn held_since(key: &[u8; 32]) -> Option<Instant> {
-    usable(key)?;
-    KEPT.with(|map| map.borrow().get(key).map(|kept| kept.born))
+    usable(key).is_some()
 }
 
 /// Drop the answer kept for `key`: its pointer could not be read, or the
@@ -1148,6 +1144,144 @@ mod tests {
             };
             assert!(before <= at && at <= after, "planned {planned}");
         }
+    }
+
+    /// Hold the next answer at `path`: when the origin had received that
+    /// request, and when it was about to answer it.
+    fn hold_next(origin: &Origin, path: &str) -> std::thread::JoinHandle<(Instant, Instant)> {
+        let (send, holds) = std::sync::mpsc::channel();
+        origin.script(path, Answer::HoldFor(Duration::from_secs(10), send));
+        std::thread::spawn(move || {
+            let release = holds.recv_timeout(Duration::from_secs(60)).unwrap();
+            let received = Instant::now();
+            std::thread::sleep(Duration::from_millis(20));
+            let answered = Instant::now();
+            release.send(()).unwrap();
+            (received, answered)
+        })
+    }
+
+    /// Plan with `walks` walks of the table, run the plan, and say where the
+    /// run had its pointer.
+    fn planned_source(origin: &Origin, walks: usize) -> scope::PointerSource {
+        scope::enter_plan();
+        for _ in 0..walks {
+            origin.stats_named("", "secret-a", "events").unwrap();
+        }
+        scope::leave_plan();
+        scope::enter(110);
+        scope::adopt_plan_loads();
+        let source = observed_source(origin);
+        scope::leave(110);
+        source
+    }
+
+    fn observed_source(origin: &Origin) -> scope::PointerSource {
+        origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .observe(&["analytics"], "events")
+            .unwrap()
+            .source()
+    }
+
+    /// The time of a planned answer: after the configuration arrived, and
+    /// before the catalog received the table's request. A second walk of the
+    /// cycle, for another foreign table or another snapshot of the same
+    /// remote table, finds the answer kept; it is the cycle's own all the
+    /// same.
+    #[test]
+    fn a_planned_answer_is_as_old_as_its_own_request() {
+        for walks in [1, 2] {
+            let origin = Origin::start(table_objects(), METADATA);
+            let _backend = Backend::new(&origin, DEFAULT_AGE);
+            let config = hold_next(&origin, "/v1/config");
+            let table = hold_next(&origin, DEFAULT_ROUTE);
+            let source = planned_source(&origin, walks);
+            let (_, configured) = config.join().unwrap();
+            let (received, _) = table.join().unwrap();
+            let scope::PointerSource::Planned(at) = source else {
+                panic!("{walks} walks: {source:?}")
+            };
+            assert!(configured <= at && at <= received, "{walks} walks");
+        }
+    }
+
+    /// The same for an answer a batch received some time before the walk.
+    #[test]
+    fn a_batched_answer_is_as_old_as_the_batch() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        let table = hold_next(&origin, DEFAULT_ROUTE);
+        scope::enter_plan();
+        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+        let key = client.batch_key(&["analytics"], "events").unwrap();
+        let pending = client.pending_lookup(key).unwrap();
+        pending.keep(client.catalog().load_table(&["analytics"], "events"));
+        let (received, _) = table.join().unwrap();
+        origin.stats_named("", "secret-a", "events").unwrap();
+        scope::leave_plan();
+        scope::enter(111);
+        scope::adopt_plan_loads();
+        let source = observed_source(&origin);
+        scope::leave(111);
+        let scope::PointerSource::Planned(at) = source else {
+            panic!("{source:?}")
+        };
+        assert!(at <= received);
+    }
+
+    /// A kept answer that cannot be used is asked for again: the scan then
+    /// reports the new request, not the kept answer, whether the planning or
+    /// the statement itself sent it.
+    #[test]
+    fn an_answer_asked_for_again_is_not_a_kept_one() {
+        for planned in [true, false] {
+            let origin = Origin::start(table_objects(), METADATA);
+            let mut backend = Backend::new(&origin, DEFAULT_AGE);
+            assert_eq!(backend.scan().0, 42);
+            let kept = Instant::now();
+            origin.point(DEFAULT_ROUTE, METADATA_V2);
+            origin.remove(&object_path(METADATA));
+            let table = hold_next(&origin, DEFAULT_ROUTE);
+            let source = if planned {
+                planned_source(&origin, 1)
+            } else {
+                scope::enter(112);
+                let source = observed_source(&origin);
+                scope::leave(112);
+                source
+            };
+            let (received, _) = table.join().unwrap();
+            match source {
+                scope::PointerSource::Planned(at) if planned => {
+                    assert!(kept <= at && at <= received);
+                }
+                scope::PointerSource::Asked if !planned => {}
+                other => panic!("planned {planned}: {other:?}"),
+            }
+        }
+    }
+
+    /// A walk that follows a moved route reports its second request.
+    #[test]
+    fn a_followed_route_dates_the_answer_from_its_second_request() {
+        const MOVED: &str = "/v1/p2/namespaces/analytics/tables/events";
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        assert_eq!(backend.scan().0, 42);
+        moved();
+        origin.point(MOVED, METADATA);
+        origin.drop_route(DEFAULT_ROUTE);
+        origin.set_prefix(DEFAULT_WAREHOUSE, Some("p2"));
+        let config = hold_next(&origin, "/v1/config");
+        let table = hold_next(&origin, MOVED);
+        let source = planned_source(&origin, 1);
+        let (_, configured) = config.join().unwrap();
+        let (received, _) = table.join().unwrap();
+        let scope::PointerSource::Planned(at) = source else {
+            panic!("{source:?}")
+        };
+        assert!(configured <= at && at <= received);
     }
 
     /// Storage keys in the catalog's defaults, in its overrides or in the
