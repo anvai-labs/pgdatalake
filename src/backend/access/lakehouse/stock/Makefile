@@ -3,9 +3,10 @@
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
 DATA = lakehouse--0.1-fdw.sql lakehouse--1.5-fdw--0.1-fdw.sql
-# The notices of the third-party crates the module is built from (RULES §9),
-# generated below and installed with the package's documentation.
-DOCS = .pgdatalake-build/lakehouse-third-party-notices.txt
+# The notices of the third-party code the module is built from (RULES §9),
+# generated below and installed with the package's documentation. Plain
+# names: PGXS removes an installed file by the name given here.
+DOCS = lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html
 # The fork's Meson target consumes the same source manifest.
 shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
@@ -20,11 +21,12 @@ rust_dir := $(CURDIR)/.pgdatalake-build
 CARGO_TARGET_DIR ?= $(rust_dir)/target
 header := $(rust_dir)/pg_datalake_core.h
 archive := $(rust_dir)/libpgdatalake_core.a
-notices := $(rust_dir)/lakehouse-third-party-notices.txt
+notices := $(CURDIR)/lakehouse-third-party-notices.txt
+library_notices := $(CURDIR)/lakehouse-rust-library-notices.html
 
 PG_CPPFLAGS = -DLAKEHOUSE_STOCK_FDW -I$(lake_dir) -I$(rust_dir)
 SHLIB_LINK = $(archive) -lpthread -ldl -lm
-EXTRA_CLEAN = .pgdatalake-build
+EXTRA_CLEAN = .pgdatalake-build lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html
 
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
@@ -57,11 +59,14 @@ $(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake
 	    --target-dir "$(abspath $(CARGO_TARGET_DIR))" --out-dir "$(rust_dir)"
 	@touch "$(header)" "$(archive)"
 
-# After the archive: the build has fetched the sources of every locked crate.
-all: $(notices)
-$(notices): $(archive) $(lake_dir)/third_party_notices.py $(lake_dir)/core/Cargo.lock
+# After the archive, which fetches most of the locked crates. The generator
+# reads the whole locked set, so it fetches the few the build does not need
+# (those of the Python package and of tests) and needs the network for them.
+all: $(notices) $(library_notices)
+$(notices) $(library_notices) &: $(archive) $(lake_dir)/third_party_notices.py $(lake_dir)/core/Cargo.lock \
+    $(lake_dir)/core/rust-toolchain.toml
 	env -u MAKEFLAGS -u MFLAGS python3 "$(lake_dir)/third_party_notices.py" \
-	    --manifest-dir "$(lake_dir)/core" --out "$@"
+	    --manifest-dir "$(lake_dir)/core" --out "$(notices)" --library-out "$(library_notices)"
 
 .PHONY: check-shared-sources
 check-shared-sources: $(header)

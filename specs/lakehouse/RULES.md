@@ -533,11 +533,14 @@ written by hand. A release that ships a built artifact or an image does not
 ship without it. This rule adds to the
 notices [module 06a](modules/06a-release-contract.md) asks an artifact to
 retain and replaces none of them. *(Superseded 2026-12-25: neither the
-generator nor a check for it existed.)* The stock package's build writes the
-file
-([third_party_notices.py](../../src/backend/access/lakehouse/third_party_notices.py))
-and `scripts/stock_package.sh collect` refuses a tarball without it. The
-fork's own build installs no such file yet.
+generator nor a check for it existed, and both were owed before the next
+release that ships a built artifact or an image.)* The stock package's build
+writes the crates' notices and copies the toolchain's notices of the Rust
+standard library
+([third_party_notices.py](../../src/backend/access/lakehouse/third_party_notices.py)),
+and `scripts/stock_package.sh collect` refuses a tarball without both. Still
+owed before such a release: the same for the fork's own build, which installs
+no such files, and a judgement that the two files are sufficient.
 
 ## 10. Cloud and runtime evidence
 

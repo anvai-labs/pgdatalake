@@ -12,6 +12,9 @@
 #       Unpack the tarball over a plain PostgreSQL image, as the README
 #       tells a user to, and create the extension there. It reads only that
 #       directory and the base image named in the Dockerfile.
+#   stock_package.sh notices <tarball>
+#       The check collect makes: the tarball carries the notices of the
+#       third-party code the module is built from. It needs no Docker.
 #
 # Run from the repository root.
 set -eu
@@ -57,7 +60,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# RULES §9: no artifact without the notices of the code it is built from.
+# Both files, once each in the extension's documentation directory; the
+# crate list has as many entries as its first line says.
+check_notices() {
+    notices_work=$(mktemp -d)
+    tar -tzf "$1" > "$notices_work/members"
+    for name in lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html; do
+        grep -E "(^|/)doc/([^/]+/)*extension/$(printf '%s' "$name" | sed 's/\./\\./g')\$" \
+            "$notices_work/members" > "$notices_work/found" || true
+        if [ "$(grep -c . "$notices_work/found" || true)" != 1 ]; then
+            rm -rf "$notices_work"
+            echo "FAIL: the tarball does not carry exactly one $name in the extension's documentation" >&2; exit 1
+        fi
+        tar -xzOf "$1" "$(cat "$notices_work/found")" > "$notices_work/$name"
+    done
+    named=$(sed -n '3s/^The locked dependency set of the module names the \([1-9][0-9]*\) third-party Rust crates below\.$/\1/p' \
+        "$notices_work/lakehouse-third-party-notices.txt")
+    listed=$(grep -c '^Licence: ' "$notices_work/lakehouse-third-party-notices.txt" || true)
+    library=$(wc -c < "$notices_work/lakehouse-rust-library-notices.html")
+    rm -rf "$notices_work"
+    [ "$named" = "$listed" ] \
+        || { echo "FAIL: the third-party notices file does not list the crates its first line counts" >&2; exit 1; }
+    [ "$library" -gt 0 ] \
+        || { echo "FAIL: the standard library notices file is empty" >&2; exit 1; }
+}
+
 case "${1:-}" in
+notices)
+    check_notices "${2:?notices needs a tarball}"
+    ;;
 smoke)
     [ "$(sql "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.1-fdw" ] \
         || { echo "FAIL: the lakehouse extension is not installed at 0.1-fdw" >&2; exit 1; }
@@ -110,12 +142,7 @@ collect)
     fi
     [ "$(member_times "$tarball")" = "$committed" ] \
         || { echo "FAIL: not every member of the tarball is dated with the commit ($committed)" >&2; exit 1; }
-    # RULES §9: no artifact without the notices of the crates it is built from.
-    notices=$(grep -E '/lakehouse-third-party-notices\.txt$' "$work/members" || true)
-    [ "$(printf '%s\n' "$notices" | grep -c .)" = 1 ] \
-        || { echo "FAIL: the tarball does not carry exactly one third-party notices file" >&2; exit 1; }
-    tar -xzOf "$tarball" "$notices" | grep -q '^The module is built from the [1-9][0-9]* third-party Rust crates below\.$' \
-        || { echo "FAIL: the third-party notices file names no crates" >&2; exit 1; }
+    check_notices "$tarball"
     python3 scripts/reader_conformance.py build "$work/candidate" >/dev/null
     cp "$work/candidate/pgdatalake-pg19-fdw-source-v1.zip" "$out/anvai-lake-fdw-$label-source.zip"
     (cd "$out" && sha256sum -- * > SHA256SUMS)

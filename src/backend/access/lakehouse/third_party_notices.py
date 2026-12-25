@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Write the third-party notices of the Rust module (RULES §9).
 
-The notices file lists every third-party crate that `pgdatalake-core` is
-built from on this platform, as the locked dependency set resolves it, with
-each crate's licence expression and the licence, copying and notice files its
-package carries. Crates used only by tests are left out; crates used only to
-build (build scripts, procedural macros) are kept, which lists more than the
-module links and never less.
+Two files. The first lists every third-party crate the locked dependency set
+names for `pgdatalake-core` on this platform, with each crate's licence
+expression and the licence, copying and notice files found anywhere in its
+package. Crates used only by tests are left out. Crates used only to build
+(build scripts, procedural macros) and optional dependencies the build does
+not compile are kept, so the list is longer than what the module links.
+
+The second is the toolchain's own notices of the Rust standard library and
+the crates built into it, which the module also links and which the locked
+set does not name. It is copied as the toolchain ships it.
 
 It fails, writing nothing, when a crate has no licence expression, when an
-expression names a licence this file does not list, or when a crate carries no
-licence file and is not named in WITHOUT_FILE.
+expression names a licence this file does not list, when a crate carries no
+licence file and is not named in WITHOUT_FILE, when a licence file is not
+UTF-8, or when the toolchain ships no library notices.
 """
 import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +43,8 @@ WITHOUT_FILE = {"apache-avro": "Apache-2.0", "flatbuffers": "Apache-2.0"}
 
 FILE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
 APACHE_OPENING = "Apache License"
+# Where a rustup toolchain keeps the notices of the standard library.
+LIBRARY_NOTICES = Path("share/doc/rust/COPYRIGHT-library.html")
 
 
 def licence_ids(expression):
@@ -67,13 +75,21 @@ def closure(metadata, root_name=ROOT_CRATE):
 
 
 def licence_files(directory):
-    """The licence, copying and notice files at the top of a package, by name."""
-    return sorted(entry for entry in os.listdir(directory)
-                  if entry.upper().startswith(FILE_PREFIXES)
-                  and (Path(directory) / entry).is_file())
+    """The licence, copying and notice files of a package, at any depth, by relative path."""
+    found = []
+    for parent, _, names in os.walk(directory):
+        found += [os.path.relpath(os.path.join(parent, name), directory)
+                  for name in names if name.upper().startswith(FILE_PREFIXES)]
+    return sorted(found)
 
 
-def render(packages, read=lambda path: Path(path).read_text(encoding="utf-8", errors="replace")):
+def read_text(path):
+    """A licence file's text with its own line ends."""
+    with open(path, encoding="utf-8", newline="") as source:
+        return source.read()
+
+
+def render(packages, read=read_text):
     """The notices text, or ValueError listing every problem found."""
     problems, entries, apache_at = [], [], None
     for package in packages:
@@ -86,7 +102,12 @@ def render(packages, read=lambda path: Path(path).read_text(encoding="utf-8", er
         unknown = sorted(set(licence_ids(expression)) - KNOWN)
         if unknown:
             problems.append(f"{name} {version}: licence not in the known list: {', '.join(unknown)}")
-        texts = [(entry, read(os.path.join(directory, entry))) for entry in licence_files(directory)]
+        texts = []
+        for entry in licence_files(directory):
+            try:
+                texts.append((entry, read(os.path.join(directory, entry))))
+            except UnicodeDecodeError:
+                problems.append(f"{name} {version}: {entry} is not UTF-8")
         if not texts:
             if WITHOUT_FILE.get(name) != expression:
                 problems.append(f"{name} {version}: the package carries no licence file")
@@ -106,9 +127,13 @@ def render(packages, read=lambda path: Path(path).read_text(encoding="utf-8", er
     out = [
         "Third-party notices",
         "",
-        f"The module is built from the {len(entries)} third-party Rust crates below.",
-        "Each entry gives the crate's licence expression and the licence, copying",
-        "and notice files its package carries, unchanged.",
+        f"The locked dependency set of the module names the {len(entries)} third-party Rust crates below.",
+        "The module is built from these; some are used only while building, and a few",
+        "are optional dependencies that the build does not compile. Each entry gives",
+        "the crate's licence expression and every licence, copying and notice file",
+        "found in its package. The Rust standard library, which the module also",
+        "links, has its notices in lakehouse-rust-library-notices.html beside this",
+        "file.",
         "",
     ]
     for package, expression, texts in entries:
@@ -121,8 +146,21 @@ def render(packages, read=lambda path: Path(path).read_text(encoding="utf-8", er
             out += ["", "The package carries no licence file. The text of the Apache License,",
                     f"Version 2.0, stands in this file under {apache_at}.", ""]
         for entry, text in texts:
-            out += ["", f"--- {entry} ---", "", text.rstrip("\n"), ""]
+            out += ["", f"--- {entry} ---", "", text.rstrip("\r\n"), ""]
     return "\n".join(out) + "\n"
+
+
+def library_notices(sysroot):
+    """The toolchain's notices of the standard library, or ValueError."""
+    path = Path(sysroot) / LIBRARY_NOTICES
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"the toolchain ships no standard library notices ({LIBRARY_NOTICES})")
+    return path
+
+
+def sysroot(manifest_dir):
+    return subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True,
+                          text=True, cwd=manifest_dir).stdout.strip()
 
 
 def cargo_metadata(manifest_dir):
@@ -138,14 +176,21 @@ def main(argv=None):
     parser.add_argument("--manifest-dir", required=True, type=Path,
                         help="directory of the cargo workspace (core/)")
     parser.add_argument("--out", required=True, type=Path, help="the notices file to write")
+    parser.add_argument("--library-out", required=True, type=Path,
+                        help="where to copy the toolchain's standard library notices")
     args = parser.parse_args(argv)
+    manifest_dir = args.manifest_dir.resolve()
     try:
-        text = render(closure(cargo_metadata(args.manifest_dir.resolve())))
+        text = render(closure(cargo_metadata(manifest_dir)))
+        library = library_notices(sysroot(manifest_dir))
     except ValueError as problem:
         print(f"third-party notices: refused\n{problem}", file=sys.stderr)
         return 1
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(text, encoding="utf-8")
+    for target in (args.out, args.library_out):
+        target.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.out, "w", encoding="utf-8", newline="") as target:
+        target.write(text)
+    shutil.copyfile(library, args.library_out)
     return 0
 
 

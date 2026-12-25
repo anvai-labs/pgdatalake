@@ -26,13 +26,18 @@ Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens o
 
 | Artifact | Content |
 |---|---|
-| `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode), as built against the PostgreSQL 19 packages of the official image on Debian 13. The module needs that release's C library: it does not load on Debian 12. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL 19 from the PostgreSQL apt repository. |
+| `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode, the two notices files), as built against the PostgreSQL 19 packages of the official image on Debian 13. The module needs that release's C library: it does not load on Debian 12. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL 19 from the PostgreSQL apt repository. |
 | `anvai-lake-fdw-<label>-source.zip` | The committed sources this package builds from. |
 | `SHA256SUMS` | Checksums of both. |
 
 `scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres:19` container that way and creates the extension.
 
-Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes their notices to `lakehouse-third-party-notices.txt` and installs it with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry it; `collect` refuses a tarball without it ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)). The file covers the Rust crates only: it lists each crate's licence expression and the licence files its package carries, and it is not a legal review of them. The notices of PostgreSQL and of the base image's own packages are those the base image carries.
+Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
+
+- `lakehouse-third-party-notices.txt` lists the third-party crates the locked dependency set names for the module, each with its licence expression and every licence, copying and notice file found in its package. The list is longer than what the module links: it keeps crates used only while building and a few optional ones the build does not compile.
+- `lakehouse-rust-library-notices.html` is the Rust toolchain's own notices of the standard library, which the module also links.
+
+These files are what the build can collect; they are not a legal review, and no one has yet judged them sufficient for redistribution. They do not cover PostgreSQL or the base image's own packages, whose notices are those the base image carries. Generating them reads the whole locked dependency set, so the build fetches a few crates it does not compile and needs the network for that.
 
 ## Build from source
 
