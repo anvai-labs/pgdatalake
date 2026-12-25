@@ -21,6 +21,8 @@ For each face (the guard's ENTRY_POINTS) it fails when:
     written through a member, or exposed by taking its address or a member's address;
   - rows, pages or tuples of a RelOptInfo is written, or a whole Path or
     RelOptInfo is assigned;
+  - a LakehousePartialShape is initialized, assigned whole or written through a
+    member (only lakehouse_read_partial_shape fills it);
   - lakehouse_read_cost is called with anything but `x->rows` and `x->pages`
     of one pointer parameter `x` of its function;
   - create_foreignscan_path is given costs other than the startup_cost and
@@ -47,13 +49,14 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_read_planning import ENTRY_POINTS, LAKE, MODEL, PARTIAL_COST  # noqa: E402
+from check_read_planning import ENTRY_POINTS, LAKE, MODEL, PARTIAL_COST, PARTIAL_SHAPE  # noqa: E402
 
 COST_FIELDS = ("startup_cost", "total_cost")
 INPUT_FIELDS = ("rows", "pages", "tuples")
 WHOLE_RECORDS = ("Path", "RelOptInfo")
 MODEL_HEADER = "read_planning.h"
 COST_TYPE = "LakehouseReadCost"
+SHAPE_TYPE = "LakehousePartialShape"
 # CXUnaryOperatorKind in clang-c/Index.h (libclang 18.1.1).
 UNARY_ADDRESS_OF = 5
 UNARY_DEREFERENCE = 6
@@ -154,6 +157,7 @@ class Face:
         self.model_header = self.real(model_header or Path(self.path).with_name(MODEL_HEADER))
         self.kind = cindex.CursorKind
         self.problems = []
+        self.shape_record = self.model_typedef_record(SHAPE_TYPE)
 
     # -- cursor helpers -------------------------------------------------
 
@@ -190,6 +194,14 @@ class Face:
     def is_cost_type(self, type_):
         declaration = type_.get_canonical().get_declaration()
         return declaration.spelling == COST_TYPE and self.declared_in_model(declaration)
+
+    def is_shape(self, declaration):
+        """The model header's record, not another type of the same name."""
+        return declaration is not None and declaration.canonical == self.shape_record
+
+    def is_shape_value(self, expr):
+        """A shape itself; a pointer to one may be rebound."""
+        return expr is not None and self.is_shape(expr.type.get_canonical().get_declaration())
 
     def writes(self, root):
         """Yield (target, operator, value, cursor), using the parsed operator
@@ -288,10 +300,17 @@ class Face:
     def check(self):
         found = {function.spelling: function for function in self.functions()}
         self.check_renames()
-        model_record = self.model_cost_record()
+        model_record = self.model_typedef_record(COST_TYPE)
         self.check_model_values(found, model_record)
         self.check_model_addresses(model_record)
         self.check_path_cost_copies()
+        if self.shape_record is None:
+            self.problems.append(f"{self.name}: {MODEL_HEADER} declares no {SHAPE_TYPE}, "
+                                 f"so writes to it cannot be checked [ast]")
+        else:
+            self.check_shape_initializers()
+            for function in found.values():
+                self.check_shape_writes(function)
         for function in found.values():
             self.check_writes(function)
             self.check_model_calls(function)
@@ -355,11 +374,11 @@ class Face:
                     self.problems.append(f"{self.where(cursor)}: writes member {member[0]} of a "
                                          f"{COST_TYPE} [ast]")
 
-    def model_cost_record(self):
+    def model_typedef_record(self, name):
         # The typedef in the actual model header fixes the record identity
         # even if its first tag declaration was in another file.
         for cursor in self.tu.cursor.get_children():
-            if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == COST_TYPE:
+            if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == name:
                 location = cursor.location.file
                 if location is not None and self.real(location.name) == self.model_header:
                     return cursor.underlying_typedef_type.get_canonical().get_declaration().canonical
@@ -582,6 +601,26 @@ class Face:
             if op == "=" and whole in WHOLE_RECORDS:
                 self.problems.append(f"{self.where(cursor)}: assigns a whole {whole}, which sets "
                                      f"its costs or the model's inputs unnamed [ast]")
+
+    def check_shape_initializers(self):
+        initializer = self.ci.conf.lib.clang_Cursor_getVarDeclInitializer
+        for decl in self.tu.cursor.walk_preorder():
+            if (decl.kind == self.kind.VAR_DECL and self.in_face(decl) and self.is_shape_value(decl)
+                    and initializer(decl) is not None):
+                self.problems.append(f"{self.where(decl)}: initializes {decl.spelling}, a {SHAPE_TYPE}; "
+                                     f"only {PARTIAL_SHAPE} fills it [ast]")
+
+    def check_shape_writes(self, function):
+        for target, op, _, cursor in self.writes(function):
+            target = self.unwrap(target)
+            if self.is_shape_value(target):
+                self.problems.append(f"{self.where(cursor)}: assigns a whole {SHAPE_TYPE}; "
+                                     f"only {PARTIAL_SHAPE} fills it [ast]")
+            elif target is not None and target.kind == self.kind.MEMBER_REF_EXPR:
+                field = target.referenced
+                if field is not None and self.is_shape(field.semantic_parent):
+                    self.problems.append(f"{self.where(cursor)}: writes {field.spelling} ('{op}') of a "
+                                         f"{SHAPE_TYPE}; only {PARTIAL_SHAPE} fills it [ast]")
 
     def is_model_member(self, value, field, function):
         member = self.member(value)
