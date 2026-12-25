@@ -22,7 +22,7 @@ Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens o
 
 ## Package artifacts
 
-`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry, and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same on pull requests that touch the package or its sources:
+`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry, and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same on pull requests that touch the package's own files, on a `v*` tag and on manual dispatch:
 
 | Artifact | Content |
 |---|---|

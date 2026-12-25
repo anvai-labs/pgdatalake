@@ -66,7 +66,7 @@ PR to either tier   -> sentinel
                                -> stock-pg18-tests -----+
                                -> stock-pg17-tests -----+
 manual datalake-ci  -> all qualification jobs and their required checks
-PR touching lakehouse sources or the package
+PR touching the stock package's own files, or a v* tag
                     -> stock-package quickstart (not a required check)
 daily on main       -> read-only PostgreSQL drift and conflict report
 ```
@@ -88,13 +88,15 @@ image. It publishes nothing and its third-party images are pinned by
 digest in the compose file.
 
 It runs on a pull request that changes the stock package's own directory,
-the workflow or its two scripts, and on every `v*` tag. *(Superseded
-2026-12-24: it ran on any change under `src/backend/access/lakehouse`. The
-owner narrowed it because the runners are shared and an image build per pull
-request repeats what `stock-tests` already builds from the same sources.)* A
-change to the shared sources that breaks only under the image's toolchain is
-therefore found at the next run of this workflow and not in its own pull
-request.
+the two files that set the image's toolchain (`rust-toolchain.toml` and
+`cbindgen.toml` of the core), the workflow or its two scripts; on a `v*` tag
+pushed on a commit that carries this trigger; and on manual dispatch.
+*(Superseded 2026-12-24: it ran on any change under `src/backend/access/lakehouse`. The owner narrowed it: an image build on every such pull request repeats most of what `stock-tests` builds from the same sources.)*
+`stock-tests` does not build the image, run the quickstart against the
+compose file's pinned catalog and store, restart on kept volumes or install
+the tarball on a plain PostgreSQL image. A change to the shared sources that
+breaks only one of those is therefore found at the next run of this workflow
+and not in its own pull request.
 
 Include both sides of the C and Rust interface in the Rust inputs.
 Select C sources and headers under `src/backend/access/lakehouse` and
