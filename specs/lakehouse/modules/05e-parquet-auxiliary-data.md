@@ -48,7 +48,7 @@ not a promise that it is built.
 | Section | We write | We read | Gap |
 |---|---|---|---|
 | Bounds in the footer: whole numbers, booleans, dates, timestamps, decimals stored as integers | yes | yes, any writer | none |
-| The same, text | yes, cut at 64 bytes, exact when not cut | only when marked exact | **R2** |
+| The same, text | yes, cut at 64 bytes, exact when not cut | only when marked exact | kept: other bounds cannot be relied on (**R2**, dropped) |
 | The same, decimals stored as bytes | yes | only when marked exact | kept: older releases of one writer got them wrong |
 | The same, floating point | yes, in the IEEE 754 total order | no | the reader must know the order and the count of NaN, and keep the group of a file without them |
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
@@ -65,7 +65,7 @@ not a promise that it is built.
 and up to 8 MiB for the filters of one column in a file. It comes in a pull
 request of its own, and [02g](02g-predicate-evidence.md) states what is merged.
 
-**R2 is the largest gap for files of others.** The writer that Spark and
+**Text is the largest gap for files of others.** The writer that Spark and
 Iceberg Java use, parquet-java, fills `min_value` and `max_value` and does not
 set the newer marks that say they are exact. PyArrow 20 does not either. The
 reader's library takes a missing mark as "not exact" for text and bytes, and
@@ -78,28 +78,37 @@ for one value:
 | PyArrow 20 | 3 of 4 | **0 of 4** |
 
 The format defines `min_value` and `max_value` as limits of the values in the
-column's own order, whether shortened or not. So for a text column they can
-exclude a group without the mark. The reader checks two things in the file:
+column's own order, whether shortened or not. Step R2 was to use them for text
+without the mark. **It was tried and dropped on 2026-12-25**: a bound that a
+value passes makes the scan lose that row, such bounds exist, and a file does
+not show them.
 
-1. It declares the type-defined order for that column.
-2. The values come from these fields and not from the older `min` and `max`.
+| Writer | Text bounds that were wrong |
+|---|---|
+| Polars before 1.37 | a maximum of `zz` beside `zzq` in another page. Releases before and after write the same name, `Polars` |
+| Apache Arrow for Go | before 18.7.0, bounds from [memory it had given back](https://github.com/apache/arrow-go/pull/917); before 18.9.0, a minimum that [skips empty texts](https://github.com/apache/arrow-go/issues/1524) |
+| `github.com/parquet-go/parquet-go` 0.17 to 0.20 | 0.18 to 0.20 forget the first page if it holds an empty text; 0.17.0 takes bounds from memory that the next page overwrites |
+| Arrow C++ | a minimum that [leaves out an empty text](https://github.com/apache/arrow/issues/47995) handed over with a null pointer. PyArrow does not do that |
 
-A third cannot be checked. A writer that shortens an upper bound has to raise
-it, and without the mark a file does not show whether it did. **R2 trusts the
-format there.** A writer that broke this rule would make the scan lose rows, so
-R2 starts with a search for releases known to have done it, and the reader
-ignores the bounds of those by name.
+**The name of the writer does not help.** The footer's `created_by` says who
+wrote the footer, not who computed the bounds. parquet-java (`appendFile`,
+`ParquetRewriter`), Iceberg Java (`Parquet.concat`) and `parquet-concat` of the
+Rust library copy whole row groups with their bounds and put their own name on
+the file. A row group of Polars 1.32.3 copied by any of them has the wrong
+maximum under a name that writes right ones itself. So neither a list of faulty
+writers nor one of tested writers is safe.
 
-This changes a rule the reader has kept on purpose: the row "exact group min and
-max" of [02g](02g-predicate-evidence.md) keeps a group on an inexact bound, and
-R2 amends it for text. It covers a missing mark and one that is present and
-false. Our own library writes the second kind for a text it cut, and raises the
-upper bound.
+A bound marked exact counts from any writer. That trusts the mark: Arrow C++
+24.0.0 marks the minimum of the last line above as exact, and our reader then
+loses that row.
 
-R2 is a step of its own. Its tests need shortened bounds, which parquet-java and
-PyArrow do not produce by default: a maximum cut and raised, one cut inside a
-character of several bytes, one that cannot be raised, and a group whose
-matching row lies between the cut text and the full one.
+[`text_bounds.py`](../../../scripts/qualification/text_bounds/text_bounds.py)
+compares the bounds a release writes with its values, in 120 files with texts
+that begin alike, empty texts and NULLs over many pages. It found none wrong in
+eight releases of parquet-java (1.10.1 to 1.18.2) and eight of PyArrow (6.0.1 to
+27.0.0), and finds those of Polars 1.32.3. It says nothing about copied row
+groups. For equality on text, a Bloom filter in the file can take the place of
+the bounds.
 
 ## What a file of ours carries today
 
@@ -290,15 +299,14 @@ counts as in order by its bytes alone.
 |---|---|---|
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
 | R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
-| R2 | The reader uses text bounds that are not marked exact, as described above | the search for faulty releases |
+| R2 | Dropped 2026-12-25: text bounds that are not marked exact, as described above | |
 | W2 | Bloom filters by property and option, with the rules above | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
-R2 comes first: it needs no new file and helps every table that Spark or
-Iceberg Java wrote. Reading the page indexes, to skip pages, is reader work
-independent of the five. The column index has no exact marks at all, so page
-skipping trusts shortened bounds as R2 does and uses the same list of faulty
-releases.
+Reading the page indexes, to skip pages, is reader work independent of these
+steps. The column index has no exact marks at all, so the bounds of text pages
+have the same problem as those above. Page skipping starts with whole numbers,
+booleans, dates and timestamps, and text needs an answer of its own first.
 
 ## Acceptance
 
@@ -336,5 +344,6 @@ releases.
    the gain depends on the queries.
 2. A table property we cannot honour gives a notice, not an error, so that
    tables of other engines stay writable.
-3. R2 goes first, then page skipping, then W2. The first two need no
-   change of our files.
+3. Page skipping goes first, then W2. *(Superseded 2026-12-25: R2 was to go
+   before both. It was dropped when its second review showed that copied files
+   carry wrong bounds under the name of a writer that is right.)*
