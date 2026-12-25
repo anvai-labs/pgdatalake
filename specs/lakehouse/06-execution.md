@@ -90,14 +90,18 @@ types, and collations whose semantics the byte-order pruner can model:
   a comparison, a list, a NULL test, or another `OR` or `AND`. An `OR` skips a
   file, a row group or a row only when each part of it excludes it, so one
   part the reader cannot decide for a file or a column keeps it. `IN` and
-  `= ANY` against a constant list are the `OR` of their equalities, by the
-  rules of the element type, but a list of booleans is not sent; a NULL in the
-  list is left out, as it can never make the condition true. A list of integers also goes as a membership, by
-  which Bloom filters decide. An `OR` or a list of more than 64 parts is not
+  `= ANY` against a constant list are the `OR` of their equalities, and `ANY`
+  with another comparison, such as `< ANY`, is the `OR` of those. Each follows
+  the rules of the element type, but a list of booleans is not sent. A NULL in
+  the list is left out, as it can never make the condition true, and a list
+  without any other item stays local, like `ALL`. An equality list of `int4` or
+  `int8` without a NULL also goes as a membership, by which Bloom filters
+  decide. An `OR` or a list of more than 64 parts is not
   sent, and neither is a condition with more than 16 levels of `OR` and `AND`. The
   JSON parsers of the reader and of a worker stop at 128 levels, of which each
   of these takes two and the plan around them some; 16 leaves a wide margin. `IS NULL` and `IS NOT NULL` of a column are admitted as
-  `{"op":"is_null"}` and `{"op":"not_null"}` for a column of any type. A file
+  `{"op":"is_null"}` and `{"op":"not_null"}` for a column of any type but a
+  composite one, whose test asks about its fields. A file
   is skipped by the counts of its manifest entry: no NULL, or nothing but
   NULL. Its value count has to equal its record count, or the counts do not
   speak of every row. Like the bounds, the counts are trusted as the manifest

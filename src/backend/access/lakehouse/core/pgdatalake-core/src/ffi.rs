@@ -9099,7 +9099,7 @@ mod scan_advance_tests {
     }
 
     #[test]
-    fn later_file_admission_requires_visible_rows_and_eof() {
+    fn later_file_admission_requires_rows_and_eof() {
         use arrow::{array::StringArray, record_batch::RecordBatch};
         use std::sync::Arc;
 

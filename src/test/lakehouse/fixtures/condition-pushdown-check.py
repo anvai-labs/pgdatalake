@@ -238,6 +238,14 @@ def reaches(db, rows):
         for table in ("spread", "one"):
             matching = len(answers(db, "heap", [text], SERIAL)[0].split(","))
             assert scan(db, table, text) == (0, 0, ROWS - matching), (table, text)
+    # A list without an item that can match is never true, and asks the reader nothing.
+    for text in ("a = ANY ('{}'::int[])", "t IN (NULL, NULL)", "a = ANY ('{}'::int[]) OR a = 3",
+                 "a < ANY ('{}'::bigint[]) OR t IN (NULL, NULL)", "a < ANY ('{4,2,NULL}')", "a > ALL ('{4,2}')",
+                 "d >= ANY (ARRAY[DATE '2020-01-05', NULL])"):
+        want = answers(db, "heap", [text], SERIAL)
+        for table in ("spread", "one"):
+            assert answers(db, table, [text], SERIAL) == want, (table, text)
+    assert scan(db, "spread", "a < ANY ('{4,2,NULL}')")[0] > 0 and scan(db, "spread", "a > ALL ('{4,2}')")[0] == 0
     # A list longer than the reader takes stays with PostgreSQL.
     long = f"t IN ({', '.join(literal('t', n) for n in range(5, 75))})"
     assert scan(db, "spread", long)[0] == 0

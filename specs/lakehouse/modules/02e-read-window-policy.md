@@ -179,8 +179,9 @@ PG session / worker         Rust visible stream        recorded run (local, S3)
   5–64 projected leaves. Wider or ambiguous projections retain the decoder
   fallback. Cap applies per file, independently of concurrency.
 * Embedded streams with a growth policy carry visible completion between
-  files like the PostgreSQL cursor. Only a nonempty delivered batch followed
-  by EOF qualifies. Opening, empty output, early close, cancellation and
+  files. Only a nonempty delivered batch followed by EOF qualifies there. The
+  PostgreSQL cursor also counts a file that gave rows of which none was left
+  *(since 2026-12-24)*. Opening, empty output, early close, cancellation and
   rewind cannot manufacture it. A prepared footer can retain the policy at
   preparation. Never pass a completion flag, handle or cached bytes via DSM.
 * PostgreSQL uses `SET LOCAL lakehouse.read_window_growth = bulk` (ABI 4).
