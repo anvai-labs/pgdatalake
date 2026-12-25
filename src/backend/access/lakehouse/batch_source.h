@@ -119,8 +119,12 @@ extern const char *lakehouse_batch_source_cell_text(LakehouseBatchSource *source
  * them too, so a failure is worded and classified alike whoever read it.
  */
 pg_noreturn extern void lakehouse_batch_source_open_failed(const LakehouseBatchSource *source,
-														   uint64 task, const char *err);
-pg_noreturn extern void lakehouse_batch_source_read_failed(uint64 task, const char *err);
+														   uint64 task,
+														   PgDatalakeReadStatus status,
+														   const char *err);
+pg_noreturn extern void lakehouse_batch_source_read_failed(uint64 task,
+														   PgDatalakeReadStatus status,
+														   const char *err);
 
 /* Start the same session again from its first task. */
 extern void lakehouse_batch_source_rewind(LakehouseBatchSource *source);

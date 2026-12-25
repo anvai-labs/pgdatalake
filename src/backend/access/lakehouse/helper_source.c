@@ -110,13 +110,16 @@ helper_failed(LakehouseBatchSource *source, const char *err)
 	uint64		task = 0;
 	int			failed = pg_datalake_scan_helpers_failed_file(helpers->grant.handle, &task);
 
+	/* Both are asked before the stop, which lets the handle go. */
+	PgDatalakeReadStatus status = pg_datalake_scan_helpers_failure_status(helpers->grant.handle);
+
 	lakehouse_batch_source_stop_provider(source);
 	if (failed == 1)
-		lakehouse_batch_source_open_failed(source, task, err);
+		lakehouse_batch_source_open_failed(source, task, status, err);
 	if (failed == 2)
-		lakehouse_batch_source_read_failed(task, err);
+		lakehouse_batch_source_read_failed(task, status, err);
 	ereport(ERROR,
-			(errcode(lakehouse_rows_error_sqlstate(err, ERRCODE_DATA_EXCEPTION)),
+			(errcode(lakehouse_read_failure_sqlstate(status, err, ERRCODE_DATA_EXCEPTION)),
 			 errmsg("lakehouse: row read failed in a scan helper: %s",
 					err[0] != '\0' ? err : "unknown error")));
 }
@@ -265,7 +268,7 @@ helper_cell_text(LakehouseBatchSource *source, int column, uint32 row)
 	if (text == NULL)
 	{
 		lakehouse_batch_source_stop_provider(source);
-		lakehouse_batch_source_read_failed(source->task, errbuf);
+		lakehouse_batch_source_read_failed(source->task, ReadUnavailable, errbuf);
 	}
 	return text;
 }

@@ -1149,3 +1149,140 @@ fn each_number_of_the_work_keeps_its_name() {
     };
     assert_eq!(PgDatalakeScanHelperWork::from(&work), expected);
 }
+
+/// Only a task's own storage failure says anything about a file.
+#[test]
+fn a_helper_failure_that_is_no_task_failure_says_nothing_of_a_file() {
+    use super::scan_helpers::status_of;
+    use crate::read_root::{PgDatalakeReadStatus, TaskOpenError};
+    use crate::scan_helpers::UnitError;
+    use crate::storage::StorageError;
+    for error in [
+        UnitError::Cancelled,
+        UnitError::Panicked,
+        UnitError::InvalidLimits,
+        UnitError::InvalidGrant,
+        UnitError::Start(std::io::ErrorKind::NotFound),
+        UnitError::ByteOverflow,
+        UnitError::BatchTooLarge { bytes: 2, limit: 1 },
+        UnitError::Task(TaskOpenError::IndexOutOfRange(9)),
+        UnitError::Task(TaskOpenError::Storage(StorageError::Decode("bad".into()))),
+    ] {
+        assert_eq!(status_of(&error), PgDatalakeReadStatus::ReadUnavailable);
+    }
+    assert_eq!(
+        status_of(&UnitError::Task(TaskOpenError::Storage(
+            StorageError::NotFound("gone".into())
+        ))),
+        PgDatalakeReadStatus::ReadObjectAbsent
+    );
+}
+
+struct StopOnDrop(u64);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        Error::default().stop(self.0);
+    }
+}
+
+/// A file the store does not have, or refuses: the serial open and the
+/// helpers say which, and an open that succeeds says so again.
+#[test]
+fn a_failed_open_says_what_the_store_said_about_the_file() {
+    use crate::read_root::PgDatalakeReadStatus::{
+        ReadDenied, ReadObjectAbsent, ReadOk, ReadUnavailable,
+    };
+    use crate::read_task_tests::scan_helpers::{ffi_fixture_without, FFI_FIRST, FFI_LATER};
+    let serial = |session: &mut ScanSession, file: u64, projection: &CStr| {
+        let mut err = Error::default();
+        // SAFETY: the session is live and the handle, if any, is closed here.
+        unsafe {
+            let rows = pg_datalake_rows_open_interruptible(
+                session,
+                file,
+                projection.as_ptr(),
+                Some(super::tests::keep_reading),
+                err.0.as_mut_ptr(),
+                err.0.len(),
+            );
+            let opened = !rows.is_null();
+            if opened {
+                assert_eq!(super::pg_datalake_rows_failure_status(rows), ReadOk);
+                super::pg_datalake_rows_close(rows);
+            }
+            (opened, super::pg_datalake_scan_open_failure_status(session))
+        }
+    };
+    // SAFETY: null is one of the two inputs each export documents.
+    unsafe {
+        assert_eq!(
+            super::pg_datalake_scan_open_failure_status(std::ptr::null()),
+            ReadUnavailable
+        );
+        assert_eq!(
+            super::pg_datalake_rows_failure_status(std::ptr::null()),
+            ReadUnavailable
+        );
+    }
+    assert_eq!(pg_datalake_scan_helpers_failure_status(0), ReadUnavailable);
+
+    for (object, file, denied, status) in [
+        (FFI_FIRST, 0, false, ReadObjectAbsent),
+        (FFI_LATER, 1, false, ReadObjectAbsent),
+        (FFI_FIRST, 0, true, ReadDenied),
+    ] {
+        let mut session = ScanSession::from_read_plan(ffi_fixture_without(object, denied));
+        // SAFETY: the session is live.
+        assert_eq!(
+            unsafe { super::pg_datalake_scan_open_failure_status(&raw const session) },
+            ReadOk,
+            "before the first open"
+        );
+        assert_eq!(serial(&mut session, file, c"[\"score\"]"), (false, status));
+        assert_eq!(
+            serial(&mut session, 1 - file, c"[\"score\"]"),
+            (true, ReadOk)
+        );
+        assert_eq!(serial(&mut session, 7, c"[]"), (false, ReadUnavailable));
+        assert_eq!(
+            serial(&mut session, 1 - file, c"not json"),
+            (false, ReadUnavailable)
+        );
+
+        let mut err = Error::default();
+        let id = err.begin(&session, c"[\"score\"]", None);
+        assert_ne!(id, 0, "{}", err.text());
+        // A failed assertion must not leave the handle to the thread's end.
+        let _stop = StopOnDrop(id);
+        assert_eq!(pg_datalake_scan_helpers_failure_status(id), ReadOk);
+        let mut failed = None;
+        for _ in 0..2 {
+            if let Err(code) = err.next(id) {
+                failed = Some(code);
+                break;
+            }
+        }
+        assert_eq!(
+            failed,
+            Some(2),
+            "the helpers read a file the store does not serve"
+        );
+        assert_eq!(pg_datalake_scan_helpers_failure_status(id), status);
+        let mut blamed = u64::MAX;
+        // SAFETY: `blamed` is writable.
+        assert_eq!(
+            unsafe { pg_datalake_scan_helpers_failed_file(id, &raw mut blamed) },
+            1
+        );
+        assert_eq!(blamed, file);
+        assert!(matches!(err.next(id), Err(2)));
+        assert_eq!(
+            pg_datalake_scan_helpers_failure_status(id),
+            status,
+            "the failure is final"
+        );
+        assert_eq!(err.stop(id), 0);
+        assert_eq!(pg_datalake_scan_helpers_failure_status(id), ReadUnavailable);
+    }
+}

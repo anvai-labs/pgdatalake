@@ -181,8 +181,9 @@ def exercise(db, reader, directory):
         # (0A000) and opens nothing else. An absent manifest list or
         # manifest is a lost held object (LD001). A pointer outside the
         # approved root is refused before any object is requested. The data
-        # file is opened by the scan's task, which still collapses the
-        # outcome.
+        # file is opened by the scan's task: one the store does not have is
+        # a lost object too (LD001), while one the provider refuses keeps
+        # the task's I/O failure (58030), an unknown state of the object.
         with absent(listing):
             check("bound/absent-manifest-list", "LD001", [route, metadata, listing],
                   "could not resolve bound scan", "object not found")
@@ -201,8 +202,13 @@ def exercise(db, reader, directory):
               "could not resolve bound scan")
         del refusals[metadata]
         with absent(parquet):
-            check("bound/absent-data-file", "58030",
-                  [route, metadata, listing, data_manifest, parquet], "could not open task 0")
+            check("bound/absent-data-file", "LD001",
+                  [route, metadata, listing, data_manifest, parquet], "could not open task 0",
+                  "object not found")
+        refusals[parquet] = 403
+        check("bound/provider-refused-data-file", "58030",
+              [route, metadata, listing, data_manifest, parquet], "could not open task 0")
+        del refusals[parquet]
 
         # An unbound scan start has no binding and no retention outcome: an
         # absent object is an unknown object state (08000) on either step. A
@@ -223,11 +229,36 @@ def exercise(db, reader, directory):
             check("unbound/absent-metadata", "08000",
                   [config, route, metadata, metadata, route, metadata], "could not plan scan")
 
+        def lost(name, statement, *words, sqlstate="LD001"):
+            """`statement` fails with `sqlstate` after asking for the data
+            file, and writes nothing. The requests before it are not pinned."""
+            mark = len(calls)
+            error = refused(db, statement, sqlstate, *words).splitlines()[0]
+            assert all(method == "GET" for method, _ in calls[mark:]), calls[mark:]
+            assert calls[mark:][-1] == ("GET", parquet), (name, calls[mark:])
+            which, case = name.split("/", 1)
+            outcomes.setdefault(which, {})[case] = sqlstate
+            messages.append(error)
+
+        # The task open has no binding to ask: the table's metadata names the
+        # file, so its absence is a lost object for an unbound scan as well.
+        # ANALYZE of a foreign table opens the same tasks.
+        with absent(parquet):
+            lost("unbound/absent-data-file", face["unbound"], "could not open task 0", "object not found")
+            for which, table in (("bound", "published"), ("unbound", "unpinned")):
+                lost(f"{which}/analyze-absent-data-file", f"ANALYZE {table}",
+                     "ANALYZE could not open task 0", "object not found")
+        refusals[parquet] = 403
+        lost("unbound/provider-refused-data-file", face["unbound"], "could not open task 0", sqlstate="58030")
+        lost("bound/analyze-provider-refused-data-file", "ANALYZE published",
+             "ANALYZE could not open task 0", sqlstate="22000")
+        del refusals[parquet]
+
         # A managed cut observes before it certifies, selects and plans, and
         # its COUNT takes the same steps. The observation rule holds there,
-        # and no step reports a lost object: planning over an absent manifest
-        # list or manifest fails the plan, and the task open collapses the
-        # outcome as an FDW scan's does.
+        # and none of them reports a lost object: planning over an absent
+        # manifest list or manifest fails the plan. The task open does, as an
+        # FDW scan's does.
         for which in ("managed", "count"):
             with absent(metadata):
                 check(f"{which}/absent-metadata", "0A000", [route, metadata],
@@ -239,8 +270,13 @@ def exercise(db, reader, directory):
                 check(f"{which}/absent-manifest", "55000", [route, metadata, listing],
                       "could not plan the selected pin", any_of=manifests)
             with absent(parquet):
-                check(f"{which}/absent-data-file", "58030",
-                      [route, metadata, listing, data_manifest, parquet], "could not open")
+                check(f"{which}/absent-data-file", "LD001",
+                      [route, metadata, listing, data_manifest, parquet], "could not open",
+                      "object not found")
+            refusals[parquet] = 403
+            check(f"{which}/provider-refused-data-file", "58030",
+                  [route, metadata, listing, data_manifest, parquet], "could not open")
+            del refusals[parquet]
 
         # The observe step's own refusals. A pointer outside the approved
         # root and a catalog that refuses the table are denied (42501) before

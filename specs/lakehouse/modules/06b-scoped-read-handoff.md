@@ -80,7 +80,8 @@ ambiguous logical field names or IDs return `08000`. The evolved profile uses
 the selected schema for projection and pruning and requires
 physical IDs and exact types in Parquet for every field it has, save the
 ones the admission named as possibly absent. A data file open failure returns
-`58030`. Managed cuts require a single schema and explicit matching IDs for
+`58030`, except that a file the store reports as not there returns `LD001`
+(2026-12-25, [retention](retention.md)). Managed cuts require a single schema and explicit matching IDs for
 the snapshot and enrollment. [Iceberg snapshot fields](https://iceberg.apache.org/spec/#snapshots) · [Managed visibility](03-managed-visibility.md)
 
 A malformed, oversized or stalled catalog response stops before any storage

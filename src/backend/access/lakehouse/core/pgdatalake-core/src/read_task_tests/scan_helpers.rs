@@ -571,6 +571,24 @@ pub(crate) fn ffi_fixture(
     })
 }
 
+/// The ordinary files behind a store that refuses ranges of one of them
+/// (`denied`) or has no such object (`!denied`).
+pub(crate) fn ffi_fixture_without(object: &'static str, denied: bool) -> PreparedReadPlan {
+    let response = if denied {
+        ProviderResponse::DenyRange(object)
+    } else {
+        ProviderResponse::Absent(object)
+    };
+    let fixture = SignedFixture::new(fixture_objects(Some(7)), response);
+    let plan = fixture.plan(None).prepare_managed().unwrap();
+    // The origin outlives the test: its thread ends with the process.
+    std::mem::forget(fixture);
+    plan
+}
+
+pub(crate) const FFI_FIRST: &str = FIRST;
+pub(crate) const FFI_LATER: &str = LATER;
+
 #[test]
 fn opens_follow_demand_and_partial_grants_without_reusing_a_permit() {
     use crate::scan_helpers::{Limits, Pull, ScanPool};

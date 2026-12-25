@@ -263,6 +263,9 @@ pub struct ScanSession {
     read: PreparedReadPlan,
     file_open: FileOpenQueue,
     completed_visible_file: Arc<AtomicBool>,
+    /// What the last task open of this session said: `ReadOk` after an open
+    /// that succeeded, and before the first one.
+    open_status: PgDatalakeReadStatus,
     tile_end: usize,
     join_hint: Option<crate::scan::ScanPredicate>,
     file_paths: Vec<CString>,
@@ -320,6 +323,7 @@ impl ScanSession {
         Self {
             file_open: FileOpenQueue::new(1),
             completed_visible_file: Arc::default(),
+            open_status: PgDatalakeReadStatus::ReadOk,
             tile_end: 0,
             join_hint: None,
             preferences,
@@ -1686,12 +1690,29 @@ pub struct RowsHandle {
     current_null: Vec<bool>,
     /// Terminal diagnostic returned by all subsequent advance calls.
     last_err: Option<String>,
+    /// What that failure said about the file: `ReadOk` while there is none.
+    last_status: PgDatalakeReadStatus,
     /// M3-R1 batch view: the materialized batch (keeps arrow buffers
     /// alive for the spans) plus the flat C-facing column array.
     current_batch: Option<crate::parquet::BatchView>,
     batch_cols: Vec<PgDatalakeBatchColumn>,
     /// backing store for `pg_datalake_rows_batch_cell_text`
     fallback_cell: CString,
+}
+
+/// A failed open or read: what it says about the file, and its text.
+struct RowsFailure(PgDatalakeReadStatus, String);
+
+impl RowsFailure {
+    /// A failure that says nothing about the file.
+    fn untyped(text: impl Into<String>) -> Self {
+        Self(PgDatalakeReadStatus::ReadUnavailable, text.into())
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // the shape `map_err` wants
+    fn storage(error: crate::storage::StorageError) -> Self {
+        Self(crate::read_root::storage_status(&error), error.to_string())
+    }
 }
 
 impl RowsHandle {
@@ -1714,20 +1735,21 @@ impl RowsHandle {
 
     fn advance<T>(
         &mut self,
-        read: impl FnOnce(&mut Self) -> Result<T, String>,
+        read: impl FnOnce(&mut Self) -> Result<T, RowsFailure>,
         describe_panic: impl FnOnce(&Box<dyn std::any::Any + Send>) -> String,
     ) -> Result<T, &str> {
         if self.last_err.is_none() {
             self.invalidate_views();
-            let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self)))
-            {
-                Ok(Ok(value)) => return Ok(value),
-                Ok(Err(error)) => error,
-                Err(panic) => describe_panic(&panic),
-            };
+            let RowsFailure(status, error) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self))) {
+                    Ok(Ok(value)) => return Ok(value),
+                    Ok(Err(failure)) => failure,
+                    Err(panic) => RowsFailure::untyped(describe_panic(&panic)),
+                };
             self.invalidate_views();
             contained("rows discard", (), || self.rows.discard_batches());
             self.last_err = Some(error);
+            self.last_status = status;
         }
         Err(self.last_err.as_deref().expect("terminal advance error"))
     }
@@ -1735,11 +1757,11 @@ impl RowsHandle {
     fn advance_row(&mut self) -> Result<bool, &str> {
         self.advance(
             |h| {
-                if !h.rows.next().map_err(|error| error.to_string())? {
+                if !h.rows.next().map_err(RowsFailure::storage)? {
                     h.complete_file();
                     return Ok(false);
                 }
-                let (values, nulls) = render_row(&mut h.rows)?;
+                let (values, nulls) = render_row(&mut h.rows).map_err(RowsFailure::untyped)?;
                 h.current_row = values;
                 h.current_null = nulls;
                 Ok(true)
@@ -1759,7 +1781,7 @@ impl RowsHandle {
     fn advance_batch(&mut self) -> Result<Option<PgDatalakeRowBatch>, &str> {
         self.advance(
             |h| {
-                let Some(view) = h.rows.next_batch().map_err(|error| error.to_string())? else {
+                let Some(view) = h.rows.next_batch().map_err(RowsFailure::storage)? else {
                     h.complete_file();
                     return Ok(None);
                 };
@@ -2030,9 +2052,9 @@ unsafe fn rows_open_impl(
 ) -> *mut RowsHandle {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.task_open_ns);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> Result<RowsHandle, String> {
+        || -> Result<RowsHandle, RowsFailure> {
             let Some(s) = session.as_mut() else {
-                return Err("NULL scan session".into());
+                return Err(RowsFailure::untyped("NULL scan session"));
             };
             let projection = borrow_string(projection);
             // counted JSON ARRAY (13-review #8b): comma-separated names broke
@@ -2040,8 +2062,9 @@ unsafe fn rows_open_impl(
             let projection_owned: Vec<String> = if projection.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_str(&projection)
-                    .map_err(|e| format!("projection is not a JSON array: {e}"))?
+                serde_json::from_str(&projection).map_err(|e| {
+                    RowsFailure::untyped(format!("projection is not a JSON array: {e}"))
+                })?
             };
             let projection: Vec<&str> = projection_owned
                 .iter()
@@ -2058,13 +2081,14 @@ unsafe fn rows_open_impl(
             } else {
                 s.read.open_task(task_idx, &projection, options)
             }
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| RowsFailure(e.status(), e.to_string()))?;
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: Some(s.completed_visible_file.clone()),
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
+                last_status: PgDatalakeReadStatus::ReadOk,
                 current_batch: None,
                 batch_cols: Vec::new(),
                 fallback_cell: CString::new("").unwrap_or_default(),
@@ -2075,21 +2099,58 @@ unsafe fn rows_open_impl(
         if lookahead_end.is_some() {
             unsafe { pg_datalake_scan_file_open_rewind(session) };
         }
-        Err(if let Some(x) = panic.downcast_ref::<&str>() {
-            format!("pgdatalake-core panic: {x}")
-        } else if let Some(x) = panic.downcast_ref::<String>() {
-            format!("pgdatalake-core panic: {x}")
-        } else {
-            "pgdatalake-core panic".to_string()
-        })
+        Err(RowsFailure::untyped(
+            if let Some(x) = panic.downcast_ref::<&str>() {
+                format!("pgdatalake-core panic: {x}")
+            } else if let Some(x) = panic.downcast_ref::<String>() {
+                format!("pgdatalake-core panic: {x}")
+            } else {
+                "pgdatalake-core panic".to_string()
+            },
+        ))
     });
+    let status = handle
+        .as_ref()
+        .map_or_else(|failure| failure.0, |_| PgDatalakeReadStatus::ReadOk);
+    if let Some(s) = unsafe { session.as_mut() } {
+        s.open_status = status;
+    }
     match handle {
         Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
+        Err(RowsFailure(_, e)) => {
             unsafe { set_err(err_buf, err_len, &e) };
             std::ptr::null_mut()
         }
     }
+}
+
+/// What the last task open of this session said about its file: `ReadOk`
+/// after an open that succeeded and before the first one, `ReadObjectAbsent`
+/// when the store answered that the file is not there, `ReadDenied` when it
+/// refused the read, and `ReadUnavailable` for every other failure. Ask after
+/// a `pg_datalake_rows_open_interruptible` or `pg_datalake_rows_open_tiled`
+/// that returned null, before the next open of the session.
+///
+/// # Safety
+/// `session` is null or a live scan session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_open_failure_status(
+    session: *const ScanSession,
+) -> PgDatalakeReadStatus {
+    unsafe { session.as_ref() }.map_or(PgDatalakeReadStatus::ReadUnavailable, |s| s.open_status)
+}
+
+/// What the terminal failure of this handle said about its file, as
+/// `pg_datalake_scan_open_failure_status` puts it: `ReadOk` while the handle
+/// has not failed.
+///
+/// # Safety
+/// `rows` is null or a live handle from a `pg_datalake_rows_open_*` export.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_failure_status(
+    rows: *const RowsHandle,
+) -> PgDatalakeReadStatus {
+    unsafe { rows.as_ref() }.map_or(PgDatalakeReadStatus::ReadUnavailable, |h| h.last_status)
 }
 
 /// Advance to the next row. Status 0 selects a row for the column accessors,
@@ -5033,6 +5094,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
+                last_status: PgDatalakeReadStatus::ReadOk,
                 current_batch: None,
                 batch_cols: Vec::new(),
                 fallback_cell: CString::new("").unwrap_or_default(),
@@ -6910,6 +6972,7 @@ mod tests {
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
+            last_status: PgDatalakeReadStatus::ReadOk,
             current_batch: None,
             batch_cols: Vec::new(),
             fallback_cell: CString::new("").unwrap_or_default(),
@@ -6966,6 +7029,7 @@ mod tests {
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
+            last_status: PgDatalakeReadStatus::ReadOk,
             current_batch: None,
             batch_cols: Vec::new(),
             fallback_cell: CString::new("").unwrap_or_default(),
@@ -9015,6 +9079,65 @@ mod native_lookup_tests {
 mod scan_advance_tests {
     use super::*;
 
+    /// A read that fails after the file opened keeps what the store said of
+    /// the file, for both ways of advancing, and keeps it for good.
+    #[test]
+    fn a_failed_read_says_what_the_store_said_about_the_file() {
+        use crate::storage::StorageError;
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        for (error, status) in [
+            (
+                StorageError::NotFound("gone".into()),
+                PgDatalakeReadStatus::ReadObjectAbsent,
+            ),
+            (
+                StorageError::ReadDenied("no".into()),
+                PgDatalakeReadStatus::ReadDenied,
+            ),
+            (
+                StorageError::Decode("bad page".into()),
+                PgDatalakeReadStatus::ReadUnavailable,
+            ),
+        ] {
+            for by_batch in [false, true] {
+                let text = error.to_string();
+                let array = Arc::new(StringArray::from(vec!["kept"])) as ArrayRef;
+                let mut pulls = vec![
+                    Err(error.clone()),
+                    Ok(RecordBatch::try_from_iter([("s", array)]).unwrap()),
+                ];
+                let mut h = RowsHandle {
+                    rows: crate::parquet::ParquetRows::from_test_batches(std::iter::from_fn(
+                        move || pulls.pop(),
+                    )),
+                    completed_visible_file: None,
+                    current_row: Vec::new(),
+                    current_null: Vec::new(),
+                    last_err: None,
+                    last_status: PgDatalakeReadStatus::ReadOk,
+                    current_batch: None,
+                    batch_cols: Vec::new(),
+                    fallback_cell: CString::default(),
+                };
+                let said = |h: &RowsHandle| unsafe { pg_datalake_rows_failure_status(h) };
+                assert_eq!(said(&h), PgDatalakeReadStatus::ReadOk);
+                if by_batch {
+                    assert!(h.advance_batch().unwrap().is_some());
+                    assert_eq!(said(&h), PgDatalakeReadStatus::ReadOk);
+                    assert_eq!(h.advance_batch().err().unwrap(), text);
+                } else {
+                    assert!(h.advance_row().unwrap());
+                    assert_eq!(said(&h), PgDatalakeReadStatus::ReadOk);
+                    assert_eq!(h.advance_row().unwrap_err(), text);
+                }
+                assert_eq!(said(&h), status, "{text}");
+                assert_eq!(h.advance_row().unwrap_err(), text);
+                assert_eq!(said(&h), status, "the failure is final");
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum AdvanceFailure {
         RowRender,
@@ -9058,6 +9181,7 @@ mod scan_advance_tests {
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
+            last_status: PgDatalakeReadStatus::ReadOk,
             current_batch: None,
             batch_cols: Vec::new(),
             fallback_cell: CString::default(),
@@ -9137,6 +9261,7 @@ mod scan_advance_tests {
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
+            last_status: PgDatalakeReadStatus::ReadOk,
             current_batch: None,
             batch_cols: Vec::new(),
             fallback_cell: CString::default(),

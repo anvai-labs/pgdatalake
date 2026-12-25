@@ -5,6 +5,7 @@ use super::{
     ScanSession,
 };
 use crate::parquet::{BatchColumnView, ParquetRows};
+use crate::read_root::PgDatalakeReadStatus;
 use crate::scan_helpers::{HelperPlan, Limits, OutputBatch, PoolWork, Pull, ScanPool, UnitError};
 use crate::storage::{ReadCancellation, ReadInterruptProbe};
 use std::borrow::Cow;
@@ -69,6 +70,16 @@ struct Scan {
     output: Option<OutputBatch>,
     pool: ScanPool,
     failure: Option<String>,
+    /// What the failure said about its file: `ReadOk` while there is none.
+    failure_status: PgDatalakeReadStatus,
+}
+
+/// What a helper failure says about the file it worked on.
+pub(super) fn status_of(error: &UnitError) -> PgDatalakeReadStatus {
+    match error {
+        UnitError::Task(error) => error.status(),
+        _ => PgDatalakeReadStatus::ReadUnavailable,
+    }
 }
 
 fn describe(error: UnitError) -> String {
@@ -96,6 +107,7 @@ impl Scan {
             fallback_cell: None,
             columns: Vec::new(),
             failure: None,
+            failure_status: PgDatalakeReadStatus::ReadOk,
         }
     }
 
@@ -146,11 +158,8 @@ impl Scan {
     fn pull(&mut self) -> Result<Pull<(u64, PgDatalakeRowBatch)>, String> {
         self.invalidate();
         let probe = self.probe;
-        let batch = match self
-            .pool
-            .next_interruptible(|| probe.is_some_and(|f| f()))
-            .map_err(describe)?
-        {
+        let pulled = self.pool.next_interruptible(|| probe.is_some_and(|f| f()));
+        let batch = match pulled.map_err(|error| self.typed(error))? {
             Pull::Open(n) => return Ok(Pull::Open(n)),
             Pull::End => return Ok(Pull::End),
             Pull::Batch(batch) => batch,
@@ -188,6 +197,12 @@ impl Scan {
         ))
     }
 
+    /// Keep what a failure says about its file, and return its text.
+    fn typed(&mut self, error: UnitError) -> String {
+        self.failure_status = status_of(&error);
+        describe(error)
+    }
+
     fn run<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, String>,
@@ -201,6 +216,9 @@ impl Scan {
             self.invalidate();
             self.pool.stop();
             self.failure = Some(error.clone());
+            if self.failure_status == PgDatalakeReadStatus::ReadOk {
+                self.failure_status = PgDatalakeReadStatus::ReadUnavailable;
+            }
         }
         result
     }
@@ -409,6 +427,21 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_failed_file(id: u64, file: *mu
     1 + i32::from(failed.opened)
 }
 
+/// What the terminal failure of this handle said about its file, as
+/// `pg_datalake_scan_open_failure_status` puts it: `ReadOk` while the handle
+/// has not failed, `ReadUnavailable` for a handle that is not there. Ask
+/// before stop.
+#[no_mangle]
+pub extern "C" fn pg_datalake_scan_helpers_failure_status(id: u64) -> PgDatalakeReadStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        registry(|scans| Ok(scans.get(&id).map(|scan| scan.failure_status)))
+    }))
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .unwrap_or(PgDatalakeReadStatus::ReadUnavailable)
+}
+
 /// Text for one non-null live cell of the current private helper batch.
 /// The row is a physical index from `live_idx`. Returns NULL on error.
 /// The result expires on the next text request, pull, stop or terminal failure.
@@ -469,13 +502,12 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_open(
             }
             scan.run(|scan| {
                 let probe = scan.probe;
-                scan.pool
-                    .open_with(
-                        grant,
-                        || probe.is_some_and(|f| f()),
-                        |want, opening| more.map_or(0, |f| f(want, opening)),
-                    )
-                    .map_err(describe)
+                let opened = scan.pool.open_with(
+                    grant,
+                    || probe.is_some_and(|f| f()),
+                    |want, opening| more.map_or(0, |f| f(want, opening)),
+                );
+                opened.map_err(|error| scan.typed(error))
             })
         })
     }))

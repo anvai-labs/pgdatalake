@@ -522,6 +522,8 @@ def check_failures(db, objects, damaged):
         assert states[0] == states[1] and message in str(states[0]), states
         seen.append(str(states[0]).strip("['")[:5])
     objects[victim] = intact
+    # A file the store does not have is a lost object, with helpers or without.
+    assert seen[0] == "LD001", seen
 
     # A statement cancelled while its helpers run returns every permit.
     with session(db) as run:

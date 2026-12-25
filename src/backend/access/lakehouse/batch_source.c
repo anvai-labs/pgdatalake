@@ -108,20 +108,21 @@ next_task(LakehouseBatchSource *source)
 
 void
 lakehouse_batch_source_open_failed(const LakehouseBatchSource *source, uint64 task,
-								   const char *err)
+								   PgDatalakeReadStatus status, const char *err)
 {
 	ereport(ERROR,
-			(errcode(lakehouse_rows_error_sqlstate(err, ERRCODE_IO_ERROR)),
+			(errcode(lakehouse_read_failure_sqlstate(status, err, ERRCODE_IO_ERROR)),
 			 errmsg("lakehouse: could not open task %llu (%s): %s",
 					(unsigned long long) task,
 					pg_datalake_scan_task_file(source->session, task), err)));
 }
 
 void
-lakehouse_batch_source_read_failed(uint64 task, const char *err)
+lakehouse_batch_source_read_failed(uint64 task, PgDatalakeReadStatus status,
+								   const char *err)
 {
 	ereport(ERROR,
-			(errcode(lakehouse_rows_error_sqlstate(err, ERRCODE_DATA_EXCEPTION)),
+			(errcode(lakehouse_read_failure_sqlstate(status, err, ERRCODE_DATA_EXCEPTION)),
 			 errmsg("lakehouse: row read failed in task %llu: %s",
 					(unsigned long long) task,
 					err[0] != '\0' ? err : "unknown error")));
@@ -151,7 +152,9 @@ open_task(LakehouseBatchSource *source)
 												errbuf, sizeof(errbuf));
 	CHECK_FOR_INTERRUPTS();
 	if (source->rows == NULL)
-		lakehouse_batch_source_open_failed(source, source->task, errbuf);
+		lakehouse_batch_source_open_failed(source, source->task,
+										   pg_datalake_scan_open_failure_status(source->session),
+										   errbuf);
 	opened.bytes = Max(pg_datalake_scan_task_size(source->session, source->task), 0);
 	opened.groups = pg_datalake_rows_row_groups_total(source->rows);
 	opened.groups_pruned = pg_datalake_rows_row_groups_pruned(source->rows);
@@ -228,7 +231,9 @@ lakehouse_batch_source_next(LakehouseBatchSource *source)
 			return true;
 		}
 		if (status != 1)
-			lakehouse_batch_source_read_failed(source->task, errbuf);
+			lakehouse_batch_source_read_failed(source->task,
+											   pg_datalake_rows_failure_status(source->rows),
+											   errbuf);
 		close_file(source);
 		/* A parallel scan takes its next task from the shared counter. */
 		if (source->claim == NULL)
@@ -249,7 +254,11 @@ lakehouse_batch_source_cell_text(LakehouseBatchSource *source, int column, uint3
 	text = pg_datalake_rows_batch_cell_text(source->rows, column, row,
 											errbuf, sizeof(errbuf));
 
+	/*
+	 * Text is made from a batch in memory: its failure says nothing of the
+	 * file.
+	 */
 	if (text == NULL)
-		lakehouse_batch_source_read_failed(source->task, errbuf);
+		lakehouse_batch_source_read_failed(source->task, ReadUnavailable, errbuf);
 	return text;
 }
