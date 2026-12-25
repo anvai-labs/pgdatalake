@@ -164,13 +164,14 @@ types, and collations whose semantics the byte-order pruner can model:
 |---|---|
 | Projection | Parquet decodes admitted physical columns. Include any columns needed for residual checks and applicable deletes. |
 | Identity-partition equality | Prove the schema source ID and partition member through the active spec. Decline floating fields. |
-| File and row-group pruning | Use supported exact comparisons and conservative bounds. Keep candidates when type, statistics or delete ordinals are uncertain. |
+| File and row-group pruning | Use supported exact comparisons, conservative bounds and exact NULL counts. Keep candidates when type, statistics or delete ordinals are uncertain. |
 | Join-key bounds | Use complete integer build keys for qualified execution paths and preserve the original join and its residuals. [Join-bound contract](modules/02c-parquet-range-delivery.md#r5-prune-with-a-complete-join-key-bound) |
 | Metadata `COUNT(*)` | Qualified paths prove the visible count from the selected pin and applicable overlay, or fall back to ordinary visible rows. [Managed visibility](modules/03-managed-visibility.md) |
 | Correlated existence | PostgreSQL can rewrite qualified `COUNT(*) > 0` shapes to SQL `EXISTS` and choose the execution plan. [Count-existence contract](19-query-shape-taxonomy-and-cost-model.md#count-existence-planning-and-telemetry) |
 
-Generic metadata `MIN`/`MAX`, null-count filters, sort-order-based `LIMIT`,
-and co-partitioned execution remain proposed capabilities. Ordinary
+Generic metadata `MIN`/`MAX`, sort-order-based `LIMIT` and co-partitioned
+execution remain proposed capabilities. *(Superseded 2026-12-24: null-count
+filters stood in this list; NULL tests now skip files and row groups.)* Ordinary
 executor `LIMIT` can stop future pulls. The host still evaluates the
 original predicates on retained rows.
 
@@ -504,3 +505,5 @@ eligible and included generic null-count filters, metadata aggregates,
 sort-aware LIMIT and co-partitioned joins. The current contract keeps
 temporal conversion and floating comparisons with the SQL host and lists
 the metadata optimizations with implemented eligibility checks.
+*(Superseded 2026-12-24: dates, timestamps and NULL tests are pushed again, by
+the rules of section 1.)*
