@@ -57,13 +57,13 @@ not a promise that it is built.
 | Bloom filters | no | whole numbers, up to 64 KiB in one read for a file | text and larger filters in the reader, then **R1**, **W2** |
 | Sorting columns | no | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
-| Page checksums | no | no | needs a feature of the library we do not build; integrity is a decision of its own |
+| Page checksums | no | no | the library cannot write them, and checking those of others needs a feature we do not build; integrity is a decision of its own |
 | Encoding statistics, size statistics and their histograms | yes | no | estimates and buffer sizes only |
 | Distinct counts | no | no | see "Not proposed" |
 
 "Text and larger filters" is reader work in progress: text beside whole numbers,
-and up to 8 MiB for the filters of one column in a file. It has a pull request
-of its own, and [02g](02g-predicate-evidence.md) states what is merged.
+and up to 8 MiB for the filters of one column in a file. It comes in a pull
+request of its own, and [02g](02g-predicate-evidence.md) states what is merged.
 
 **R2 is the largest gap for files of others.** The writer that Spark and
 Iceberg Java use, parquet-java, fills `min_value` and `max_value` and does not
@@ -153,7 +153,8 @@ and 2% more. Its receipt comes with that pull request.
 ## Decision proposed
 
 1. **Standard structures only.** No private sections, side files or
-   key-value entries. [15 §6.3a](../15-staged-writes-and-caching.md#63a-layer-2a-parquet-page-indexes--bloom-filters-through-the-same-cache-parquet--60)
+   key-value entries for evidence. The entry `ARROW:schema`, which the library
+   adds to every file, stays. [15 §6.3a](../15-staged-writes-and-caching.md#63a-layer-2a-parquet-page-indexes--bloom-filters-through-the-same-cache-parquet--60)
    already refuses a side store, which would need its own invalidation.
 2. **Page indexes stay on,** and a test holds that. Today they depend on a
    default of the library.
@@ -206,7 +207,11 @@ and a probe with an unpadded constant would be a false absence.
   filter for the first, all kept one for the second, and the file had 10.2 MB
   instead of 11.8 MB.
 - **Small groups.** 32 bytes and a header are the least a filter takes, so a
-  group of few rows has none by the rule above.
+  group with a small payload has none by the rule above.
+- **No filter at all.** Some columns never pass the rule: an `int4` column with
+  all values distinct has filters of 33% at the defaults. If no group of a file
+  keeps the filter its table asks for, a notice names the column, once for a
+  statement. A larger `fpp` makes the filter smaller.
 - **Whole file.** No limit. The second review wrote a file with the default
   target of 128 MiB and a filter on `id` alone. It had 19 groups and 10.0 MB of
   filters, more than the 8 MiB the reader work in progress takes in one read.
@@ -241,8 +246,8 @@ filter is never fetched alone. A group whose filter was not read stays undecided
 and is read.
 
 The same holds for a group that has no filter. Today one such group makes the
-reader leave all filters of the file alone. By the size rule above the last,
-short group of a file often has none, so R1 has to decide the groups that do.
+reader leave all filters of the file alone. By the size rule above a small
+last group can have none, so R1 has to decide the groups that do.
 
 This amends the rule "never issue one speculative GET per group" of
 [02d](02d-embedded-published-reader.md): a request for one group's filter is
@@ -284,7 +289,7 @@ counts as in order by its bytes alone.
 | Step | Content | Needs |
 |---|---|---|
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
-| R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large | text and larger filters in the reader |
+| R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
 | R2 | The reader uses text bounds that are not marked exact, as described above | the search for faulty releases |
 | W2 | Bloom filters by property and option, with the rules above | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
