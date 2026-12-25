@@ -693,13 +693,6 @@ def main():
         drop_local(ns)
         drop_remote_table(prefix, ns)
 
-    def lake_rows(namespace):
-        """The same through a foreign table of one column, which reads no other."""
-        return psql(f"CREATE FOREIGN TABLE {namespace}_f (id bigint) SERVER {namespace}_srv"
-                    f" OPTIONS (table '{namespace}.events');"
-                    f"SELECT count(*) || '/' || count(DISTINCT id) FROM {namespace}_f;"
-                    f"DROP FOREIGN TABLE {namespace}_f;").stdout.strip()
-
     # ------------------------------------------------------------ N
     # A snapshot's files fill before its note does: the batch ends after the
     # segment that brings it to 256 files, here to 6. A file closes at 32,768
@@ -727,9 +720,7 @@ def main():
         run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
         assert "do not match" not in run.stderr and state["posts"] == 2, (run.stderr, state["posts"])
         assert ledger(ns) == [f"{seg}:true:{snaps[i >= 3]['snapshot-id']}" for i, seg in enumerate(ids)], ledger(ns)
-        # through a foreign table of the one column: the staged table's scan
-        # reads all 1,502, with a request for each column chunk
-        rows = lake_rows(ns)
+        rows = rows_seen(ns)
         assert rows == "210/210", rows
         results.append("N: five segments of two files, six files to a batch -> two snapshots split between segments; the second's reply lost, "
                        "both reconciled by their notes, nothing committed twice")
@@ -868,7 +859,7 @@ def main():
         assert [l.split(":")[1] for l in ledger(ns)] == ["true", "true", "false", "false"], ledger(ns)
         state.update(scenario="pass")
         assert publish_table_receipt(f"{ns}_t")[::2] == ["2", "published"] and len(snapshots_of(ns)) == 4
-        rows = lake_rows(ns)
+        rows = rows_seen(ns)
         assert rows == "168/168", rows
         state.update(scenario="back_before_second", posts=0, back_to=snapshots_of(ns)[-1]["snapshot-id"])
         failed = split_publish(200)
@@ -877,7 +868,7 @@ def main():
         assert [l.split(":")[1] for l in ledger(ns)] == ["true"] * 4 + ["false"] * 2, ledger(ns)
         state.update(scenario="pass")
         assert publish_table_receipt(f"{ns}_t")[::2] == ["2", "published"]
-        rows = lake_rows(ns)
+        rows = rows_seen(ns)
         assert rows == "252/252", rows
         results.append("N5: main moved back while a split publish runs -> an error, and the next publish finds what is on main and sends the rest")
     finally:

@@ -301,6 +301,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	bool		narrows;
 	bool		parallel_ok;
 	bool		bound;
+	bool		staged;
 	bool		appendrel_member;
 
 	if (prev_set_rel_pathlist_hook)
@@ -406,16 +407,13 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	tupdesc = RelationGetDescr(pgrel);
 
 	/*
-	 * Only an enrolled table can transfer the candidate during cut selection.
-	 * The ordinary staged base-plus-delta scan still needs full coverage.
+	 * A staged table reads its published files and then the rows not yet
+	 * published (install_staged_read).  Columns and predicate narrow the
+	 * files; the other rows meet the quals in the executor, like every row.
+	 * They keep the scan serial: the process that opens it reads them, and no
+	 * worker gets them (lakehouse_table_needs_serial_read).
 	 */
-	if (!bound && lakehouse_rel_is_staged_write_mode(pgrel))
-	{
-		table_close(pgrel, NoLock);
-		bms_free(used_attrs);
-		list_free(scan_clauses);
-		return;
-	}
+	staged = !bound && lakehouse_rel_is_staged_write_mode(pgrel);
 
 	for (i = 0; i < tupdesc->natts; i++)
 	{
@@ -456,7 +454,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	narrows = pred_json != NULL ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
-	parallel_ok = !bound && !appendrel_member && rel->consider_parallel &&
+	parallel_ok = !bound && !staged && !appendrel_member && rel->consider_parallel &&
 		bms_is_empty(rel->lateral_relids) && !root->parse->hasModifyingCTE;
 	if (!narrows && !parallel_ok)
 	{

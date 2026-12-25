@@ -526,6 +526,8 @@ jobs:
           # appendrel members (UNION ALL arms, inheritance children) read through
           # the serial managed CustomScan with their own projection and pruning
           python3 src/test/lakehouse/fixtures/managed-appendrel-scan-check.py
+          # a staged table: published files narrowed, unpublished and own rows added
+          python3 src/test/lakehouse/fixtures/managed-staged-scan-check.py
           python3 src/test/lakehouse/fixtures/fdw-nestloop-guard-check.py
           python3 src/test/lakehouse/fixtures/managed-scan-origin-check.py
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py

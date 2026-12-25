@@ -255,10 +255,7 @@ ROLLBACK;
 
 -- ============================================================
 -- Slice 4: Managed TableAM CustomScan projection & pruning.
--- Pushdown is only offered for cow-mode tables (a staged table opens no
--- scan session, so a pushed predicate could never be applied); with no
--- reachable catalog the EXPLAIN-only plan still shows the pushdown, and
--- the staged tables above keep plain Seq Scan for that reason.
+-- With no reachable catalog the EXPLAIN-only plan still shows the pushdown.
 CREATE TABLE parity_cow (id int, grp text, val bigint) USING lakehouse WITH (
     table = 'ns.parity_cow',
     endpoint = 'http://127.0.0.1:9',
@@ -273,7 +270,7 @@ SELECT * FROM parity_cow WHERE id = 1;
 EXPLAIN (COSTS OFF)
 SELECT id FROM parity_cow WHERE id > 5;
 
--- Staged tables: no session, so no CustomScan (no false pushdown line).
+-- Staged tables: the published files are narrowed the same way.
 EXPLAIN (COSTS OFF)
 SELECT id FROM parity_staged WHERE id > 5;
 
@@ -328,7 +325,7 @@ CREATE TEMP TABLE parity_reads (label text, q text);
 INSERT INTO parity_reads VALUES
     ('custom scan',  'SELECT * FROM parity_cow WHERE id = 1'),
     ('foreign scan', 'SELECT id FROM parity_ft'),
-    ('plain scan',   'SELECT id FROM parity_staged WHERE id > 5');
+    ('plain scan',   'SELECT ctid FROM parity_cow WHERE id > 5');
 
 -- The model at the defaults.
 CREATE TEMP TABLE parity_at_default AS

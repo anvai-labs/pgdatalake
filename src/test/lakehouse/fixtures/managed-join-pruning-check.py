@@ -43,8 +43,8 @@ Pins (the numbers are those of the comments in exercise()):
       once the decline is gone: a row this transaction staged in either
       table, a row it deleted (8a), row security (8c), a column of a
       user-defined type (8d).  The same with or without the decline, since
-      its scan installs no base: a truncate intent (8a).  No CustomScan at
-      all: the staged write mode, on either side (8b).
+      its scan installs no base: a truncate intent (8a).  The staged write
+      mode, on either side, published or not (8b).
   8e. Owner-rights views decline on either input.
   8f. A value its column cannot receive: on both faces, reading it raises an
       error, inside the join's range too, and a file or a row group the
@@ -508,11 +508,15 @@ def exercise(db, directory):
                  "BEGIN; DELETE FROM fact WHERE d_date_sk = 250; ")
         declined("a truncate of the probe's table", q_par, "BEGIN; TRUNCATE fact; ")
 
-        # 8b. The staged write mode, on either side.  A table of that mode is
-        #     no managed CustomScan here: the planner hook leaves it the
-        #     access method's own sequential scan, which carries no filter.  So
-        #     a build of that mode is no build, and the probe is read in full;
-        #     a probe of that mode is not pruned.
+        # 8b. The staged write mode, on either side: such a scan takes no part
+        #     (managed_may_take_part), as it can have rows beside its files.
+        #     First with files that the filter would skip, then with rows alone.
+        for name in ("fact", "dim_date"):
+            sql(db, f"CREATE TABLE {name}_pub (LIKE {name}) USING lakehouse WITH (write_mode='staged'); "
+                    f"SELECT lakehouse.attach_table('{name}_pub', '{db}.{name}', 'catalog'); "
+                    f"SELECT lakehouse.adopt_base('{name}_pub');")
+        declined("staged write mode with files, the probe", q_par.replace("fact f", "fact_pub f"), probe=("fact_pub",))
+        declined("staged write mode with files, the build", q_par.replace("dim_date d", "dim_date_pub d"))
         sql(db, f"CREATE TABLE dim_staged (d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int) "
                 f"USING lakehouse WITH (write_mode='staged'); "
                 f"SELECT lakehouse.attach_table('dim_staged', '{db}.dim_staged', 'catalog'); "
@@ -528,7 +532,7 @@ def exercise(db, directory):
         assert sql(db, serial + off + q_staged) == "2|12|250|450"
         assert sql(db, serial + q_staged) == "2|12|250|450"
         staged_plan = json.loads(sql(db, serial + ex + q_staged))[0]["Plan"]
-        assert len(scans(staged_plan, "Seq Scan", "fact_staged")) == 1, staged_plan
+        assert len(scans(staged_plan, "Custom Scan", "fact_staged")) == 1, staged_plan
         assert pruned(staged_plan) == [], staged_plan
 
 
