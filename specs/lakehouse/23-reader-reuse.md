@@ -800,9 +800,14 @@ parallel worker) and a bound or scoped table send nothing early.
 
 **What it can cost.** One small request for each list whose scan never opens,
 such as a scan in a branch the executor does not reach, or opens later than
-two seconds after the check, and one for each list whose check failed, because
-its scan repeats it. The host's interrupt
-probe ends the wave as it ends a catalog batch. DEBUG1 reports it:
+two seconds after the check, one for each list whose check failed, because
+its scan repeats it, and one for a stored list the backend evicts between its
+check and its scan. The statement waits for all the checks to end before its
+first scan opens, the storage client's own retries included. While the store
+keeps failing, the early checks therefore add their retries to those of the
+scan, which asks again itself and, as before, may ask once more after loading
+the table again. The host's interrupt probe ends the wave as it ends a catalog
+batch. DEBUG1 reports it:
 `lakehouse: checked N manifest lists together (C at a time)`.
 No time is claimed here: none has been measured.
 [Wave](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate/lists.rs) ·

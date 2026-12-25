@@ -167,11 +167,11 @@ def lists_together(name, ns, receipt):
     sql(name, f"CREATE FOREIGN TABLE others (k bigint) SERVER s OPTIONS (table '{ns}.others')")
     join = "SELECT count(*) FROM events e JOIN others o ON e.k = o.k"
 
-    def second_run(settings, query=join):
+    def second_run(settings, query=join, between=""):
         """The second run of `query` in one backend: its rows, its checks, and
         how many lists each wave checked."""
         script = ("SET lakehouse.table_max_age = '5min'; SET lakehouse.validation_max_age = '5min'; "
-                  f"{settings} {query}; SELECT lakehouse.request_stats_reset(); "
+                  f"{settings} {query}; {between} SELECT lakehouse.request_stats_reset(); "
                   f"SET client_min_messages = debug1; {query}; RESET client_min_messages; {CHECKS};")
         done = subprocess.run([os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", name],
                               input=script, capture_output=True, text=True, timeout=60)
@@ -189,8 +189,9 @@ def lists_together(name, ns, receipt):
     # one table, and a plan that only is explained: nothing to send together
     assert second_run("", "SELECT count(k) FROM events")[2] == []
     assert second_run("", "EXPLAIN (COSTS OFF) " + join)[2] == []
-    # with the block cache off no scan would use an early check
-    assert second_run("SET lakehouse.cache_enabled = off;")[2] == []
+    # With the block cache off no scan would use an early check. It goes off
+    # after the first run, which stored the lists.
+    assert second_run("", between="SET lakehouse.cache_enabled = off;")[2] == []
     receipt["lists_together"] = {"serial": serial[1], "together": together[1]}
 
 
