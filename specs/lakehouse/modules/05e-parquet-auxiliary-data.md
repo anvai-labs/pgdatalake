@@ -1,6 +1,6 @@
 # 05e · Auxiliary data in written Parquet files
 
-2026-12-25 · Proposed. Nothing here is built. It extends the
+2026-12-25 · Direction decided, nothing here is built. It extends the
 [emission contract](05d-parquet-emission.md) and serves the reader rules of
 [02g](02g-predicate-evidence.md).
 
@@ -245,11 +245,11 @@ independent of the five.
 8. **Cost.** Encoding time, peak memory and file size with 0, 1 and 4 filters,
    at most three samples per arm, on the hosts 05d names.
 
-## Open questions for the owner
+## Decisions of the owner, 2026-12-25
 
-1. Is off by default right? Recommended: yes. The cost is certain and the gain
-   depends on the queries.
-2. Should a table property we cannot honour be an error instead of a notice?
-   Recommended: a notice, so that tables of other engines stay writable.
-3. Does W2 go before page skipping (step 6)? Recommended: no. Page indexes are
-   already in our files, so that work pays without a change of format.
+1. Bloom filters are off unless a table asks for them. The cost is certain and
+   the gain depends on the queries.
+2. A table property we cannot honour gives a notice, not an error, so that
+   tables of other engines stay writable.
+3. R2 goes first, then page skipping (step 6), then W2. The first two need no
+   change of our files.
