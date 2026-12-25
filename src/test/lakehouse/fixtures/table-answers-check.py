@@ -19,6 +19,8 @@ ledger (lakehouse.request_stats()).
   object store no check of the metadata it stored but the manifest list's,
   whether or not the catalog was asked; a commit of this instance, a statement that writes, and the age
   at zero bring the checks back.
+- A statement over two tables checks their manifest lists together before its
+  scans open, with the requests it makes one after another.
 
 The CI clusters run at the default age. A fixture that pins per-statement
 request shapes, or reads another engine's commit in one backend, sets
@@ -30,6 +32,8 @@ itself.
 import importlib
 import json
 import os
+import re
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -157,16 +161,52 @@ def explained_answers(run, ns, receipt):
     receipt["explain"] = {"planned": planned[0], "fetched": fetched[0], "cached": cached[0]}
 
 
+def lists_together(name, ns, receipt):
+    """The manifest lists of a join's tables: checked together, by the same
+    requests as one after another."""
+    sql(name, f"CREATE FOREIGN TABLE others (k bigint) SERVER s OPTIONS (table '{ns}.others')")
+    join = "SELECT count(*) FROM events e JOIN others o ON e.k = o.k"
+
+    def second_run(settings, query=join):
+        """The second run of `query` in one backend: its rows, its checks, and
+        how many lists each wave checked."""
+        script = ("SET lakehouse.table_max_age = '5min'; SET lakehouse.validation_max_age = '5min'; "
+                  f"{settings} {query}; SELECT lakehouse.request_stats_reset(); "
+                  f"SET client_min_messages = debug1; {query}; RESET client_min_messages; {CHECKS};")
+        done = subprocess.run([os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", name],
+                              input=script, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        rows = [line for line in done.stdout.splitlines() if line]
+        waves = [int(n) for n in re.findall(r"checked (\d+) manifest lists together", done.stderr)]
+        return rows[-2], [int(v) for v in rows[-1].split("|")], waves
+
+    serial = second_run("SET lakehouse.catalog_concurrency = 1;")
+    together = second_run("")
+    assert serial[0] == together[0] == "50", (serial, together)
+    assert serial[1][0] - serial[1][1] == 2, ("one check for each table's list", serial)
+    assert serial[2] == [] and together[2] == [2], (serial, together)
+    assert serial[1] == together[1], ("the requests are the scans' own", serial, together)
+    # one table, and a plan that only is explained: nothing to send together
+    assert second_run("", "SELECT count(k) FROM events")[2] == []
+    assert second_run("", "EXPLAIN (COSTS OFF) " + join)[2] == []
+    # with the block cache off no scan would use an early check
+    assert second_run("SET lakehouse.cache_enabled = off;")[2] == []
+    receipt["lists_together"] = {"serial": serial[1], "together": together[1]}
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the table answers fixture requires Python assertions")
     ns = "tans_" + uuid4().hex[:12]
     name = "tans_" + uuid4().hex[:8]
     events = f"iceberg.{ns}.events"
+    others = f"iceberg.{ns}.others"
     trino(f"CREATE SCHEMA iceberg.{ns}")
     try:
         trino(f"CREATE TABLE {events} (k bigint) WITH (format_version = 2)")
         trino(f"INSERT INTO {events} SELECT x FROM UNNEST(sequence(1, 100)) u(x)")
+        trino(f"CREATE TABLE {others} (k bigint) WITH (format_version = 2)")
+        trino(f"INSERT INTO {others} SELECT x FROM UNNEST(sequence(51, 100)) u(x)")
         sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE); "
                         f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
         try:
@@ -235,11 +275,13 @@ def main():
                                       "after_own_commit": own[1]}
                 metadata_checks(run, name, receipt)
                 explained_answers(run, ns, receipt)
+            lists_together(name, ns, receipt)
             print(json.dumps(receipt), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     finally:
         trino(f"DROP TABLE IF EXISTS {events}")
+        trino(f"DROP TABLE IF EXISTS {others}")
         trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
 
 

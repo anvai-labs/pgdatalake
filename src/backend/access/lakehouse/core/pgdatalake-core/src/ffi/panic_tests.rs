@@ -145,6 +145,9 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("plan loads adopt", &(), || {
         pg_datalake_core_plan_loads_adopt();
     });
+    refuses("plan lists check", &0, || {
+        pg_datalake_core_plan_lists_check(8, None)
+    });
     refuses("plan loads drop", &(), || {
         pg_datalake_core_plan_loads_drop();
     });

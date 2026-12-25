@@ -871,7 +871,15 @@ impl CatalogClient {
             .tables
             .plan_statistics(namespace, table, selector, known)?
         {
-            StatisticsWalk::Known(stats) => return Ok((stats, true)),
+            StatisticsWalk::Known(stats) => {
+                self.tables.note_list(
+                    namespace,
+                    table,
+                    &stats.metadata_location,
+                    &stats.manifest_list,
+                );
+                return Ok((stats, true));
+            }
             StatisticsWalk::Planned(walk) => walk,
         };
         walk.plan.validate_task_readers(false)?;
@@ -881,6 +889,13 @@ impl CatalogClient {
             &schema,
             walk.pointer,
             walk.observation.table_uuid(),
+            walk.observation.manifest_list(walk.plan.snapshot_id),
+        );
+        self.tables.note_list(
+            namespace,
+            table,
+            &stats.metadata_location,
+            &stats.manifest_list,
         );
         crate::stats_head::remember(&key, stats.clone());
         Ok((stats, false))

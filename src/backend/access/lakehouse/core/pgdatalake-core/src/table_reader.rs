@@ -713,6 +713,14 @@ impl TableReader {
         })))
     }
 
+    /// The scan of the plan this cycle makes will read `list`, the manifest
+    /// list of a snapshot at `pointer`: note it with the table's answer.
+    pub(crate) fn note_list(&self, namespace: &[&str], table: &str, pointer: &str, list: &str) {
+        if let Some(observed) = self.observation_key(namespace, table) {
+            scope::note_plan_list(&observed, pointer, list);
+        }
+    }
+
     /// Whether a batch of lookups would leave its answers anywhere now: a
     /// sharing planning cycle is open and no statement is running.
     pub(crate) fn batch_open() -> bool {
@@ -746,6 +754,15 @@ impl TableReader {
 /// Planning a table a statement observed. The observation itself is what
 /// the statement keeps (`reuse::scope`).
 impl TableObservation {
+    /// The manifest list of `snapshot`; empty when the metadata names none.
+    pub(crate) fn manifest_list(&self, snapshot: i64) -> String {
+        self.metadata()
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id == snapshot)
+            .map_or_else(String::new, |s| s.manifest_list.clone())
+    }
+
     /// Plan a scan of the observed table. A selector resolves inside the
     /// observation: it names a snapshot the same metadata version lists.
     pub(crate) fn plan(

@@ -28,6 +28,7 @@ import os
 import socket
 import struct
 import sys
+import time
 from contextlib import contextmanager
 from uuid import uuid4
 
@@ -230,6 +231,31 @@ def expired_after_planning(t):
         t.expire()
         assert sorted(send(execute("p"))) == ["1", "2", "3", "4"], "files expired after the Bind"
         send(*command("COMMIT"))
+
+
+def expired_after_planning_two(t):
+    """The same over two tables, whose manifest lists the statement's start
+    checked together: a scan that opens later asks for itself."""
+    t.managed()
+    other = Case(t.ns, t.run, f"{t.name}_other", t.stock)
+    checks = "SELECT (s->>'validate_gets')::int FROM lakehouse.request_stats() s"
+    try:
+        other.managed()
+        # a second file each: a lone one is not rewritten, and then stays
+        t.commit("4")
+        other.commit("4")
+        with portals(t.run("SELECT current_database()")[0]) as send:
+            send(*command("SET max_parallel_workers_per_gather = 0"))
+            send(*command("BEGIN"))
+            send(parse(f"SELECT a.k FROM {t.name} a JOIN {other.name} b ON a.k = b.k"), bind("p"))
+            assert send(*command(checks)) == ["2"], "both lists were checked at the Bind"
+            t.expire()
+            other.expire()
+            time.sleep(2)  # the early check stands for two seconds
+            assert sorted(send(execute("p"))) == ["1", "2", "3", "4"], "files of both expired after the Bind"
+            send(*command("COMMIT"))
+    finally:
+        trino(f"DROP TABLE IF EXISTS {other.remote}")
 
 
 def delete_unseen_row(t):
@@ -1314,7 +1340,7 @@ STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, repl
          role_changes_in_a_portal,
          other_code_reads, many_tables, catalog_column_hides_a_type,
          clients_text_in_a_function, explain_in_a_functions_cursor]
-FORK = [expired_after_planning, reads_still_keep, explain_keeps, explain_through_the_protocol, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
+FORK = [expired_after_planning, expired_after_planning_two, reads_still_keep, explain_keeps, explain_through_the_protocol, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column,
         managed_unread_column, own_writes_of_a_managed_table]

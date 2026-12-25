@@ -4618,6 +4618,30 @@ pub extern "C" fn pg_datalake_core_plan_loads_adopt() {
     });
 }
 
+/// Check the manifest lists of the tables whose answers the running
+/// statement adopted, `concurrency` at a time (spec 23 §4). Each is the
+/// check the table's scan would make, and a scan that opens within the next
+/// moment sends none for a list the provider confirmed. Any other list is
+/// left to its scan.
+///
+/// Returns how many checks were sent, or -1 when `read_interrupt` reported
+/// an interruption; every request has ended by then.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_plan_lists_check(
+    concurrency: i32,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+) -> i32 {
+    contained("plan lists check", 0, || {
+        let width = usize::try_from(concurrency).unwrap_or(1);
+        match crate::reuse::validate::lists::check_together(width, read_interrupt) {
+            Ok(sent) => i32::try_from(sent).unwrap_or(i32::MAX),
+            Err(crate::storage::StorageError::ReadInterrupted) => -1,
+            // any other failure leaves every list to its scan
+            Err(_) => 0,
+        }
+    })
+}
+
 /// Drop the load-table answers of the planning cycle that ended last: the
 /// executor that starts does not run that cycle's plan, or not first.
 ///

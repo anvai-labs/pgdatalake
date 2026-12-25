@@ -25,6 +25,8 @@
 use std::sync::Arc;
 
 use super::metadata_age::{self, Proof};
+#[cfg(feature = "host-integration")]
+use super::scope;
 use super::store::{self, Authority, Event, Held};
 use crate::cache;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo, Validation};
@@ -156,6 +158,15 @@ fn fetch(
             store::record(Event::Skip);
             Ok((copy_validated(&bytes), false))
         }
+        // The statement asked about this list a moment ago, before its scans
+        // opened (`lists`).
+        #[cfg(feature = "host-integration")]
+        Held::Stored { bytes, e_tag, .. }
+            if matches!(checks, Checks::Asked)
+                && scope::take_confirmed_list(&io.scope_id, key, &e_tag) =>
+        {
+            Ok((copy_validated(&bytes), false))
+        }
         Held::Stored { bytes, e_tag, .. } => probe(io, authority, key, &bytes, &e_tag),
     }
 }
@@ -244,6 +255,8 @@ fn accepted(
     Ok(false)
 }
 
+#[cfg(feature = "host-integration")]
+pub(crate) mod lists;
 #[cfg(feature = "host-integration")]
 pub(crate) mod window;
 
