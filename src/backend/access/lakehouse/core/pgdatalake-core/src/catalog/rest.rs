@@ -298,6 +298,12 @@ pub(crate) struct ScopedCatalogReader {
 
 impl ScopedCatalogReader {
     pub(crate) fn new(endpoint: &str, token: String) -> Result<Self, RestError> {
+        // this client sends a bearer token and cannot sign
+        if token.starts_with(super::credential::FIELD) {
+            return Err(RestError::Http(
+                "a scoped catalog load takes a bearer token, not a signing credential".into(),
+            ));
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -487,9 +493,18 @@ impl RestCatalog {
         endpoint: &str,
         tokens: Box<dyn TokenProvider>,
     ) -> Result<Self, RestError> {
+        Self::new_scoped_with(endpoint, Arc::new(Bearer(tokens)))
+    }
+
+    /// As [`Self::new_scoped`], authorized by `auth`.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn new_scoped_with(
+        endpoint: &str,
+        auth: Arc<dyn RequestAuthorizer>,
+    ) -> Result<Self, RestError> {
         Self::with_read_client(
             endpoint,
-            Arc::new(Bearer(tokens)),
+            auth,
             reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())

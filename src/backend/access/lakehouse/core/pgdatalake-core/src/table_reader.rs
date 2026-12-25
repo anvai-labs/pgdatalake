@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::catalog::metadata::SnapshotSelector;
-use crate::catalog::rest::{RestCatalog, RestError, StaticToken, TokenProvider};
+use crate::catalog::rest::{RestCatalog, RestError, TokenProvider};
 use crate::catalog::types::{CatalogConfig, LoadTableResult};
 use crate::reuse::authority::ReadAuthority;
 use crate::reuse::scope::TableObservation;
@@ -162,7 +162,10 @@ impl TableReader {
         let rest = if let Some(rest) = statement_key.and_then(|key| scope::catalog(&key)) {
             rest
         } else {
-            let rest = RestCatalog::new(endpoint, Box::new(StaticToken(token.to_string())))
+            // a bearer token, or the signing credential a caller sent in
+            // its place
+            let rest = crate::catalog::credential::authorizer(token)
+                .and_then(|auth| RestCatalog::with_authorizer(endpoint, auth))
                 .map_err(|e| StorageError::Config(e.to_string()))?;
             // the route a configuration this backend kept names is the one
             // the response would

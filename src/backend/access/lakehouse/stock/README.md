@@ -62,6 +62,17 @@ CREATE FOREIGN TABLE events_at_snapshot (id bigint) SERVER analytics
 SELECT id FROM events_at_snapshot ORDER BY id;
 ```
 
+A catalog that takes an AWS Signature Version 4 signature in place of a bearer token is named by a signing region on the server, with the keys on the user mapping ([module 09](../../../../../specs/lakehouse/modules/09-cloud-profiles.md)). This has been run against a local origin that verifies each signature, not against AWS:
+
+```sql
+CREATE SERVER signed FOREIGN DATA WRAPPER lakehouse_fdw
+  OPTIONS (endpoint 'https://catalog.example/iceberg', warehouse 'analytics',
+           s3_endpoint 'https://storage.example', catalog_signing_region 'us-east-1');
+CREATE USER MAPPING FOR CURRENT_USER SERVER signed
+  OPTIONS (catalog_access_key '<access key>', catalog_secret_key '<secret key>',
+           s3_access_key '<access key>', s3_secret_key '<secret key>');
+```
+
 Direct appends are opt-in per foreign table (`OPTIONS (writable 'true')`) and append-only: `INSERT` and `COPY FROM` stage their rows for the transaction and commit one Iceberg append snapshot per table at PostgreSQL's pre-commit, through the same writer the managed distribution uses. `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused, as does every write to a table without the option. The commit unit is the transaction, so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot; every transaction pays its own object-store round trips and produces its own files ([module 05b](../../../../../specs/lakehouse/modules/05b-fdw-direct-writes.md)). The `fdw-direct-write-check.py --stock` fixture qualifies the band on this package; the [writer options](../../../../../specs/lakehouse/modules/05d-parquet-emission.md) include `lakehouse.target_file_size`; `lakehouse.commit_retries` (default 3) bounds the attempts an append commit makes after a requirement conflict, and `lakehouse.direct_stage_max_size` (default 256 MB) the memory a direct append stages before streaming rows into the writer, as on the managed distribution.
 
 The package also ships [explicit distinct maintenance](../../../../../specs/lakehouse/08-maintenance.md#41-refresh-clustered-integer-keys)

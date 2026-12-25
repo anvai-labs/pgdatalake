@@ -4,6 +4,7 @@
 
 #[cfg(feature = "host-integration")]
 pub mod commit;
+pub mod credential;
 pub(crate) mod digest;
 pub mod oauth;
 #[cfg(feature = "host-integration")]

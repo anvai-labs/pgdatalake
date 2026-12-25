@@ -172,6 +172,20 @@ extern void lakehouse_reader_scope_init(void);
 extern bool lakehouse_IsBoundServerOption(const char *name);
 
 /*
+ * Options of a catalog that takes a signature (AWS Signature Version 4)
+ * and no bearer token: region and service on the server, keys on the user
+ * mapping.
+ */
+#define LAKEHOUSE_CATALOG_SIGNING_REGION "catalog_signing_region"
+#define LAKEHOUSE_CATALOG_SIGNING_SERVICE "catalog_signing_service"
+#define LAKEHOUSE_CATALOG_SIGNING_SERVICE_DEFAULT "glue"
+#define LAKEHOUSE_CATALOG_ACCESS_KEY "catalog_access_key"
+#define LAKEHOUSE_CATALOG_SECRET_KEY "catalog_secret_key"
+#define LAKEHOUSE_CATALOG_SESSION_TOKEN "catalog_session_token"
+extern char *lakehouse_catalog_credential(List *server_options,
+										  List *mapping_options);
+
+/*
  * Canonical RTE selector string ("ts:<ms>" / "id:<n>" / "ref:<name>") ->
  * selector JSON for the FFI (slice 19).
  */

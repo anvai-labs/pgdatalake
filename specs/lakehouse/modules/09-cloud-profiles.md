@@ -43,9 +43,19 @@ The first core OSS target is a reproducible self-hosted stock PostgreSQL FDW pil
 | Step | State |
 |---|---|
 | A catalog request is authorized by a request authorizer, and Signature Version 4 is one (`catalog/rest.rs`, `catalog/sigv4.rs`). | Landed. Every request of the catalog client that carried a bearer token goes through the authorizer; a bearer token is the other one. |
-| A server or user mapping can ask for signing. | Not started. No SQL option reaches the signer: every catalog a table names is still authorized by a bearer token. |
+| A server or user mapping can ask for signing. | Landed for foreign tables. A server that names `catalog_signing_region` has its catalog requests signed with the keys of the user mapping; see below. Managed tables refuse such a server. |
 | A session token and vended table credentials for the object store; region and virtual-host addressing for S3. | Not started. |
 | A run against a real AWS account. | Not started. It needs an account and a role for CI. |
+
+**Asking for signing.** A server signs when it has the option `catalog_signing_region`. `catalog_signing_service` names the service and defaults to `glue`. The user mapping carries `catalog_access_key`, `catalog_secret_key` and, for a temporary credential, `catalog_session_token`.
+
+- The keys are user mapping options like `token`: readable by the mapping's owner and a superuser, written by `pg_dump` for a role that may read them, and never part of a table or server definition. They are separate from the object store's `s3_access_key` and `s3_secret_key`, also when both happen to hold the same credential.
+- A value may not be empty, the session token excepted, and may not hold a control character. The validator refuses both when the object is made, without naming the value.
+- The validator sees one object at a time. What only a use can see is refused there, before any request: a bearer `token` on a mapping whose server signs, signing keys on a mapping whose server does not sign, a service without a region, and a missing access or secret key.
+- Reads, `IMPORT FOREIGN SCHEMA` and the two catalog lookups a direct append makes before its commit go through the signer. [`catalog-signing-check.py`](../../../src/test/lakehouse/fixtures/catalog-signing-check.py) runs the first two against an origin that verifies each signature by the published rules and answers 403 otherwise. A direct append through a signing server has not been run.
+- Managed tables refuse a server that signs (`0A000`): some of their catalog requests go through clients that send a bearer token only. A scoped read binding (`storage_root`, `expected_table_uuid`) on a server that signs fails at its catalog load for the same reason.
+- The keys are the ones the options hold. Nothing reads the environment, a profile file, instance metadata or a role to assume, and nothing refreshes a temporary credential: when it expires the catalog refuses the request and the mapping must be altered.
+- Inside the extension the signing credential travels where a bearer token did, as one string that no bearer token can equal (`catalog/credential.rs`), so a client kept for one mapping is never used for another.
 
 What the signer does and does not do:
 

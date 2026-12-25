@@ -140,8 +140,8 @@ credentials that were never mapped:
 
 | Home | Options | Rationale |
 |---|---|---|
-| SERVER | `endpoint`, `warehouse`, `s3_endpoint` | transport identity; dumpable by design, contains no secrets |
-| USER MAPPING | `token`, `s3_access_key`, `s3_secret_key` | per-user, ACL-controlled, one place to rotate |
+| SERVER | `endpoint`, `warehouse`, `s3_endpoint`, `catalog_signing_region`, `catalog_signing_service` | transport identity; dumpable by design, contains no secrets |
+| USER MAPPING | `token`, `s3_access_key`, `s3_secret_key`, `catalog_access_key`, `catalog_secret_key`, `catalog_session_token` | per-user, ACL-controlled, one place to rotate |
 | FOREIGN TABLE | `table`, `snapshot_id` | relation identity + time-travel pin |
 
 - A table-level `s3_endpoint` is rejected: a storage destination the

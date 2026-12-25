@@ -110,12 +110,18 @@ static const LakehouseOptSpec lakehouse_opt_specs[] = {
 	{"storage_root", LOPT_SERVER},
 	{"catalog_prefix", LOPT_SERVER},
 	{"s3_region", LOPT_SERVER},
+	/* a catalog that takes a signature and no bearer token (module 09) */
+	{LAKEHOUSE_CATALOG_SIGNING_REGION, LOPT_SERVER},
+	{LAKEHOUSE_CATALOG_SIGNING_SERVICE, LOPT_SERVER},
 #ifndef LAKEHOUSE_STOCK_FDW
 	/* for the managed tables attached to the server (publish_policy.c) */
 	{LAKEHOUSE_PUBLISH_MAX_DELAY, LOPT_SERVER},
 	{LAKEHOUSE_PUBLISH_TARGET_BYTES, LOPT_SERVER},
 #endif
 	{"token", LOPT_MAPPING},
+	{LAKEHOUSE_CATALOG_ACCESS_KEY, LOPT_MAPPING},
+	{LAKEHOUSE_CATALOG_SECRET_KEY, LOPT_MAPPING},
+	{LAKEHOUSE_CATALOG_SESSION_TOKEN, LOPT_MAPPING},
 	{"s3_access_key", LOPT_MAPPING},
 	{"s3_secret_key", LOPT_MAPPING},
 	{"table", LOPT_TABLE},
@@ -303,6 +309,133 @@ lakehouse_IsBoundServerOption(const char *name)
 		strcmp(name, "s3_region") == 0;
 }
 
+static bool
+is_catalog_signing_option(const char *name)
+{
+	return strcmp(name, LAKEHOUSE_CATALOG_SIGNING_REGION) == 0 ||
+		strcmp(name, LAKEHOUSE_CATALOG_SIGNING_SERVICE) == 0 ||
+		strcmp(name, LAKEHOUSE_CATALOG_ACCESS_KEY) == 0 ||
+		strcmp(name, LAKEHOUSE_CATALOG_SECRET_KEY) == 0 ||
+		strcmp(name, LAKEHOUSE_CATALOG_SESSION_TOKEN) == 0;
+}
+
+/*
+ * A signing option's value goes into a request header or the string the
+ * core takes the credential in (catalog/credential.rs), where a control
+ * character separates fields.  None has one, and only the session token may
+ * be empty.  The error names the option, never the value.
+ */
+static void
+check_catalog_signing_value(const char *name, const char *value)
+{
+	const unsigned char *c;
+
+	if (value[0] == '\0' &&
+		strcmp(name, LAKEHOUSE_CATALOG_SESSION_TOKEN) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+				 errmsg("option \"%s\" must not be empty", name)));
+	for (c = (const unsigned char *) value; *c != '\0'; c++)
+		if (*c < 0x20 || *c == 0x7f)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+					 errmsg("option \"%s\" must not contain a control character",
+							name)));
+}
+
+/*
+ * The credential the core opens a server's catalog with for one user
+ * mapping: the mapping's bearer token, or, where the server names a signing
+ * region, a signing credential made of that region, the service and the
+ * mapping's keys.  NULL where a bearer server's mapping has no token.
+ *
+ * A server that signs takes no bearer token, and a mapping's signing keys
+ * mean nothing on a server that does not sign: both are refused here, on
+ * use, because the validator sees one object at a time.
+ */
+char *
+lakehouse_catalog_credential(List *server_options, List *mapping_options)
+{
+	const char *region = NULL;
+	const char *service = NULL;
+	const char *token = NULL;
+	const char *access_key = NULL;
+	const char *secret_key = NULL;
+	const char *session_token = NULL;
+	ListCell   *lc;
+	StringInfoData credential;
+
+	foreach(lc, server_options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, LAKEHOUSE_CATALOG_SIGNING_REGION) == 0)
+			region = defGetString(def);
+		else if (strcmp(def->defname, LAKEHOUSE_CATALOG_SIGNING_SERVICE) == 0)
+			service = defGetString(def);
+	}
+	foreach(lc, mapping_options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, "token") == 0)
+			token = defGetString(def);
+		else if (strcmp(def->defname, LAKEHOUSE_CATALOG_ACCESS_KEY) == 0)
+			access_key = defGetString(def);
+		else if (strcmp(def->defname, LAKEHOUSE_CATALOG_SECRET_KEY) == 0)
+			secret_key = defGetString(def);
+		else if (strcmp(def->defname, LAKEHOUSE_CATALOG_SESSION_TOKEN) == 0)
+			session_token = defGetString(def);
+	}
+
+	if (region == NULL)
+	{
+		if (service != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+					 errmsg("a server with option \"%s\" needs option \"%s\"",
+							LAKEHOUSE_CATALOG_SIGNING_SERVICE,
+							LAKEHOUSE_CATALOG_SIGNING_REGION)));
+		if (access_key != NULL || secret_key != NULL || session_token != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+					 errmsg("the user mapping has catalog signing keys, but its server does not sign"),
+					 errhint("Set option \"%s\" on the server, or remove the keys from the user mapping.",
+							 LAKEHOUSE_CATALOG_SIGNING_REGION)));
+		return token == NULL ? NULL : pstrdup(token);
+	}
+
+	if (token != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+				 errmsg("the user mapping has a bearer token, but its server signs catalog requests"),
+				 errhint("Remove option \"token\" from the user mapping, or option \"%s\" from the server.",
+						 LAKEHOUSE_CATALOG_SIGNING_REGION)));
+	if (access_key == NULL || secret_key == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+				 errmsg("the server signs catalog requests, but the user mapping lacks option \"%s\"",
+						access_key == NULL ? LAKEHOUSE_CATALOG_ACCESS_KEY :
+						LAKEHOUSE_CATALOG_SECRET_KEY)));
+	if (service == NULL)
+		service = LAKEHOUSE_CATALOG_SIGNING_SERVICE_DEFAULT;
+	if (session_token == NULL)
+		session_token = "";
+
+	/* objects made before the validator checked these values */
+	check_catalog_signing_value(LAKEHOUSE_CATALOG_SIGNING_REGION, region);
+	check_catalog_signing_value(LAKEHOUSE_CATALOG_SIGNING_SERVICE, service);
+	check_catalog_signing_value(LAKEHOUSE_CATALOG_ACCESS_KEY, access_key);
+	check_catalog_signing_value(LAKEHOUSE_CATALOG_SECRET_KEY, secret_key);
+	check_catalog_signing_value(LAKEHOUSE_CATALOG_SESSION_TOKEN, session_token);
+
+	/* the layout catalog/credential.rs reads */
+	initStringInfo(&credential);
+	appendStringInfo(&credential, "\001sigv4\001%s\001%s\001%s\001%s\001%s",
+					 region, service, access_key, secret_key, session_token);
+	return credential.data;
+}
+
 static const LakehouseOptSpec *
 find_lakehouse_option(const char *name)
 {
@@ -450,6 +583,9 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 					 errdetail("Option \"%s\" belongs on %s.",
 							   def->defname,
 							   option_home_name(spec->homes))));
+
+		if (is_catalog_signing_option(def->defname))
+			check_catalog_signing_value(def->defname, defGetString(def));
 
 		/* Validate writable and the physical layout at DDL and on use. */
 		if (catalog == ForeignTableRelationId &&
@@ -611,13 +747,9 @@ lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 						server->servername)));
 
 	mapping = GetUserMapping(GetUserId(), serverOid);
-	foreach(lc, mapping->options)
-	{
-		DefElem    *def = lfirst_node(DefElem, lc);
-
-		if (strcmp(def->defname, "token") == 0)
-			token = defGetString(def);
-	}
+	token = lakehouse_catalog_credential(server->options, mapping->options);
+	if (token == NULL)
+		token = "";
 
 	/*
 	 * LIMIT TO / EXCEPT are pushed down as a JSON filter (safe for table
@@ -864,6 +996,9 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 			opts->read_binding.catalog_prefix = defGetString(def);
 		else if (strcmp(def->defname, "s3_region") == 0)
 			opts->read_binding.s3_region = defGetString(def);
+		/* read with the mapping, by lakehouse_catalog_credential below */
+		else if (is_catalog_signing_option(def->defname))
+			continue;
 #ifndef LAKEHOUSE_STOCK_FDW
 
 		/*
@@ -912,8 +1047,9 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 	{
 		DefElem    *def = (DefElem *) lfirst(lc);
 
-		if (strcmp(def->defname, "token") == 0)
-			opts->token = defGetString(def);
+		if (strcmp(def->defname, "token") == 0 ||
+			is_catalog_signing_option(def->defname))
+			continue;
 		else if (strcmp(def->defname, "s3_access_key") == 0)
 			opts->s3_access_key = defGetString(def);
 		else if (strcmp(def->defname, "s3_secret_key") == 0)
@@ -922,6 +1058,7 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 			reject_misplaced_option(def->defname, "user mappings",
 									LOPT_MAPPING);
 	}
+	opts->token = lakehouse_catalog_credential(server->options, um->options);
 
 	if (table_opt == NULL)
 		ereport(ERROR,
