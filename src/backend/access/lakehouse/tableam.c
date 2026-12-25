@@ -134,6 +134,44 @@ capture_table_owner(const char *name)
 }
 
 /*
+ * Run what follows as the owner of `table`, an internal table of the
+ * extension, until lakehouse_leave_owner.  Every query of this file, of
+ * managed_count.c and of publisher.c that runs as such an owner goes through
+ * here.  A query that runs as its caller names pg_catalog itself.
+ *
+ * The search_path is fixed meanwhile, as core does it for maintenance commands.
+ * Call it ahead of PG_TRY, and lakehouse_leave_owner in PG_FINALLY.
+ */
+void
+lakehouse_enter_owner(LakehouseOwnerScope *scope, const char *table)
+{
+	Oid			owner = capture_table_owner(table);
+
+	GetUserIdAndSecContext(&scope->userid, &scope->sec_context);
+	scope->guc_level = NewGUCNestLevel();
+	SetUserIdAndSecContext(owner,
+						   scope->sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+	RestrictSearchPath();
+}
+
+/* Go on as the owner of another internal table. */
+void
+lakehouse_change_owner(const LakehouseOwnerScope *scope, const char *table)
+{
+	SetUserIdAndSecContext(capture_table_owner(table),
+						   scope->sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_RESTRICTED_OPERATION);
+}
+
+void
+lakehouse_leave_owner(const LakehouseOwnerScope *scope)
+{
+	AtEOXact_GUC(false, scope->guc_level);
+	SetUserIdAndSecContext(scope->userid, scope->sec_context);
+}
+
+/*
  * Does this table require a capture binding?  Presence of its policy row is the
  * answer, whether or not the binding is active.
  *
@@ -174,9 +212,7 @@ capture_binding_required(Oid relid)
 static bool
 lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 {
-	Oid			owner;
-	Oid			user;
-	int			sec_context;
+	LakehouseOwnerScope owner;
 	bool		required = false;
 
 	if (!capture_binding_required(relid))
@@ -195,8 +231,7 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 				 errmsg("lakehouse: a capture-bound managed table cannot be opened inside a parallel statement"),
 				 errhint("Run the statement without parallelism: SET max_parallel_workers_per_gather = 0.")));
 
-	owner = capture_table_owner("managed_capture_state");
-	GetUserIdAndSecContext(&user, &sec_context);
+	lakehouse_enter_owner(&owner, "managed_capture_state");
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
@@ -205,9 +240,6 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 		Datum		arg = ObjectIdGetDatum(relid);
 		int			ret;
 		const char *sql;
-
-		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-							   SECURITY_RESTRICTED_OPERATION);
 
 		sql = "SELECT b.binding_id,"
 			" b.source_columns OPERATOR(pg_catalog.=) lakehouse.capture_source_columns($1)"
@@ -240,7 +272,7 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(user, sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	PopActiveSnapshot();
@@ -1950,15 +1982,11 @@ lakehouse_find_write_entry(Oid relid)
 static bool
 lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
 {
-	Oid			save_userid;
-	int			save_sec_context;
+	LakehouseOwnerScope owner;
 	Snapshot	snap = GetLatestSnapshot();
 	volatile bool found = false;
 
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(owner_table),
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_RESTRICTED_OPERATION);
+	lakehouse_enter_owner(&owner, owner_table);
 	PG_TRY();
 	{
 		int			ret;
@@ -1973,7 +2001,7 @@ lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(save_userid, save_sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	return found;
@@ -3718,8 +3746,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	char	   *schema_json = lakehouse_build_schema_json(tupdesc);
 	int			ret;
 	int			i;
-	Oid			save_userid;
-	int			save_sec_context;
+	LakehouseOwnerScope owner;
 
 	scan->delta_loaded = true;
 	scan->delta_rows = NULL;
@@ -3735,12 +3762,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	 * the SPI connection and the pushed snapshot; only the identity is
 	 * switched here and restored before this body returns.
 	 */
-	save_userid = InvalidOid;
-	save_sec_context = 0;
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_RESTRICTED_OPERATION);
+	lakehouse_enter_owner(&owner, "lakehouse_delta_segments");
 
 	PG_TRY();
 	{
@@ -3756,7 +3778,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(save_userid, save_sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 
@@ -3859,8 +3881,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	if (!pinned)
 	{
 		int			ret = -1;
-		Oid			save_userid;
-		int			save_sec_context;
+		LakehouseOwnerScope owner;
 
 		/*
 		 * The ledger is internal table state: read the published-base pointer
@@ -3868,10 +3889,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		 * load_delta_segments_in_snapshot does, so a definer's-rights view
 		 * grantee without lakehouse-schema privileges still reads.
 		 */
-		GetUserIdAndSecContext(&save_userid, &save_sec_context);
-		SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
-							   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-							   SECURITY_RESTRICTED_OPERATION);
+		lakehouse_enter_owner(&owner, "lakehouse_delta_segments");
 		SPI_connect();
 		PushActiveSnapshot(scan->rs_base.rs_snapshot);
 		PG_TRY();
@@ -3904,7 +3922,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		}
 		PG_FINALLY();
 		{
-			SetUserIdAndSecContext(save_userid, save_sec_context);
+			lakehouse_leave_owner(&owner);
 		}
 		PG_END_TRY();
 		PopActiveSnapshot();
@@ -4072,9 +4090,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
 	Oid			reader = lakehouse_effective_role(relid);
-	Oid			owner = capture_table_owner("managed_capture_state");
-	Oid			user;
-	int			sec_context;
+	LakehouseOwnerScope owner;
 	MemoryContext scan_context = GetMemoryChunkContext(scan);
 	bool		admitted = false;
 
@@ -4089,7 +4105,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support scans with staged writes")));
 
-	GetUserIdAndSecContext(&user, &sec_context);
+	lakehouse_enter_owner(&owner, "managed_capture_state");
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
@@ -4097,9 +4113,6 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 		Oid			argtypes[2] = {OIDOID, OIDOID};
 		Datum		args[2] = {ObjectIdGetDatum(relid), ObjectIdGetDatum(reader)};
 		int			ret;
-
-		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-							   SECURITY_RESTRICTED_OPERATION);
 
 		ret = SPI_execute_with_args("SELECT * FROM lakehouse.admit_managed_read($1, $2)",
 									2, argtypes, args, NULL, true, 1);
@@ -4117,7 +4130,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(user, sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	PopActiveSnapshot();
@@ -4145,13 +4158,11 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 static void
 load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 {
-	Oid			owner = capture_table_owner("managed_v3_tombstones");
-	Oid			user;
-	int			sec_context;
+	LakehouseOwnerScope owner;
 	Oid			argtype = OIDOID;
 	Datum		arg = ObjectIdGetDatum(RelationGetRelid(scan->rs_base.rs_rd));
 
-	GetUserIdAndSecContext(&user, &sec_context);
+	lakehouse_enter_owner(&owner, "managed_v3_tombstones");
 	SPI_connect();
 	PushActiveSnapshot(scan->rs_base.rs_snapshot);
 	PG_TRY();
@@ -4159,8 +4170,6 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 		SPIPlanPtr	plan;
 		int			ret;
 
-		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-							   SECURITY_RESTRICTED_OPERATION);
 		plan = SPI_prepare("SELECT binding_id, authority_id, table_uuid, parent_snapshot_id,"
 						   " data_file, data_sequence_number, row_position"
 						   " FROM lakehouse.managed_v3_tombstones WHERE relid OPERATOR(pg_catalog.=) $1",
@@ -4233,7 +4242,7 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(user, sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	PopActiveSnapshot();
@@ -4374,11 +4383,9 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	 * the observation makes a single request.
 	 */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state");
-		Oid			user;
-		int			sec_context;
+		LakehouseOwnerScope owner;
 
-		GetUserIdAndSecContext(&user, &sec_context);
+		lakehouse_enter_owner(&owner, "managed_capture_state");
 		SPI_connect();
 		PushActiveSnapshot(scan->rs_base.rs_snapshot);
 		PG_TRY();
@@ -4390,8 +4397,6 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			};
 			int			ret;
 
-			SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-								   SECURITY_RESTRICTED_OPERATION);
 			{
 				SPIPlanPtr	plan = SPI_prepare(
 											   "SELECT EXISTS (SELECT FROM lakehouse.get_managed_read_scope($1, $2))",
@@ -4431,7 +4436,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		}
 		PG_FINALLY();
 		{
-			SetUserIdAndSecContext(user, sec_context);
+			lakehouse_leave_owner(&owner);
 		}
 		PG_END_TRY();
 		PopActiveSnapshot();
@@ -4510,12 +4515,10 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 2. fresh-proof frame ---- */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			reader = lakehouse_effective_role(RelationGetRelid(scan->rs_base.rs_rd));
-		Oid			user;
-		int			sec_context;
+		LakehouseOwnerScope owner;
 
-		GetUserIdAndSecContext(&user, &sec_context);
+		lakehouse_enter_owner(&owner, "managed_capture_state");
 		SPI_connect();
 		fresh_snapshot = RegisterSnapshot(GetLatestSnapshot());
 		PG_TRY();
@@ -4524,9 +4527,6 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			Oid			argtypes[6];
 			Datum		args[6];
 			int			ret;
-
-			SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-								   SECURITY_RESTRICTED_OPERATION);
 
 			/*
 			 * admission recheck: the operator's read decision must still
@@ -4814,7 +4814,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		}
 		PG_FINALLY();
 		{
-			SetUserIdAndSecContext(user, sec_context);
+			lakehouse_leave_owner(&owner);
 		}
 		PG_END_TRY();
 		SPI_finish();
@@ -4883,11 +4883,9 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 3. statement frame: visible segments + retention ---- */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state");
-		Oid			user;
-		int			sec_context;
+		LakehouseOwnerScope owner;
 
-		GetUserIdAndSecContext(&user, &sec_context);
+		lakehouse_enter_owner(&owner, "managed_capture_state");
 		SPI_connect();
 		PushActiveSnapshot(scan->rs_base.rs_snapshot);
 		PG_TRY();
@@ -4899,8 +4897,6 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			int			ret;
 			int			retention_pos = 0;
 
-			SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-								   SECURITY_RESTRICTED_OPERATION);
 			{
 				SPIPlanPtr	plan = SPI_prepare(
 											   "SELECT segment_id, row_count FROM lakehouse.get_managed_read_visible_segments($1, $2)",
@@ -4984,7 +4980,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		}
 		PG_FINALLY();
 		{
-			SetUserIdAndSecContext(user, sec_context);
+			lakehouse_leave_owner(&owner);
 		}
 		PG_END_TRY();
 		PopActiveSnapshot();
@@ -5050,11 +5046,9 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						 errmsg("managed read overlay selection is unordered")));
 		{
-			Oid			owner = capture_table_owner("managed_capture_state");
-			Oid			user;
-			int			sec_context;
+			LakehouseOwnerScope owner;
 
-			GetUserIdAndSecContext(&user, &sec_context);
+			lakehouse_enter_owner(&owner, "managed_capture_state");
 			SPI_connect();
 			PushActiveSnapshot(scan->rs_base.rs_snapshot);
 			PG_TRY();
@@ -5068,8 +5062,6 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				};
 				int			ret;
 
-				SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-									   SECURITY_RESTRICTED_OPERATION);
 				{
 					SPIPlanPtr	plan = SPI_prepare(
 												   "SELECT segment_id, payload_digest, payload, sha256(payload)"
@@ -5140,7 +5132,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			}
 			PG_FINALLY();
 			{
-				SetUserIdAndSecContext(user, sec_context);
+				lakehouse_leave_owner(&owner);
 			}
 			PG_END_TRY();
 			PopActiveSnapshot();
@@ -5519,9 +5511,7 @@ static void
 capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer tid)
 {
 	Oid			relid = RelationGetRelid(rel);
-	Oid			owner = capture_table_owner("managed_v3_tombstones");
-	Oid			user;
-	int			sec_context;
+	LakehouseOwnerScope owner;
 	uint64		task;
 	uint64		position;
 	PgDatalakePhysicalRow row;
@@ -5572,15 +5562,13 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 	args[6] = Int64GetDatum(row.data_sequence_number);
 	args[7] = Int64GetDatum(row.row_position);
 
-	GetUserIdAndSecContext(&user, &sec_context);
+	lakehouse_enter_owner(&owner, "managed_v3_tombstones");
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
 	{
 		int			ret;
 
-		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-							   SECURITY_RESTRICTED_OPERATION);
 		/* An old statement snapshot can predate the latest append. */
 		ret = SPI_execute_with_args("SELECT 1 FROM lakehouse.lakehouse_delta_segments"
 									" WHERE relid OPERATOR(pg_catalog.=) $1",
@@ -5624,7 +5612,7 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(user, sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	PopActiveSnapshot();
@@ -5646,35 +5634,26 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 		Int32GetDatum((int32) entry->staged_rows),
 		UUIDPGetDatum(&entry->binding_id),
 	};
-	Oid			owner = capture_table_owner("lakehouse_delta_segments");
-	Oid			tombstone_owner = capture_table_owner("managed_v3_tombstones");
-	Oid			user;
-	int			sec_context;
+	LakehouseOwnerScope owner;
 
-	GetUserIdAndSecContext(&user, &sec_context);
+	lakehouse_enter_owner(&owner, "managed_v3_tombstones");
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
 	{
 		int			ret;
 
-		if (OidIsValid(tombstone_owner))
-		{
-			SetUserIdAndSecContext(tombstone_owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-								   SECURITY_RESTRICTED_OPERATION);
-			ret = SPI_execute_with_args("SELECT 1 FROM lakehouse.managed_v3_tombstones"
-										" WHERE relid OPERATOR(pg_catalog.=) $1",
-										1, argtypes, values, NULL, true, 1);
-			if (ret != SPI_OK_SELECT)
-				elog(ERROR, "could not check the managed v3 tombstone ledger");
-			if (SPI_processed != 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("managed append requires reconciliation of the pending v3 tombstone")));
-		}
+		ret = SPI_execute_with_args("SELECT 1 FROM lakehouse.managed_v3_tombstones"
+									" WHERE relid OPERATOR(pg_catalog.=) $1",
+									1, argtypes, values, NULL, true, 1);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "could not check the managed v3 tombstone ledger");
+		if (SPI_processed != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("managed append requires reconciliation of the pending v3 tombstone")));
 
-		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
-							   SECURITY_RESTRICTED_OPERATION);
+		lakehouse_change_owner(&owner, "lakehouse_delta_segments");
 		ret = SPI_execute_with_args(
 									"INSERT INTO lakehouse.lakehouse_delta_segments"
 									" (relid, payload, row_count, capture_binding_id, authority_id, table_uuid)"
@@ -5694,7 +5673,7 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(user, sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	PopActiveSnapshot();
@@ -5883,14 +5862,10 @@ int
 lakehouse_internal_exec_count(const char *table, const char *sql, bool read_only,
 							  uint64 *processed)
 {
-	Oid			save_userid;
-	int			save_sec_context;
+	LakehouseOwnerScope owner;
 	volatile int ret_v = -1;
 
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(table),
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_RESTRICTED_OPERATION);
+	lakehouse_enter_owner(&owner, table);
 	PG_TRY();
 	{
 		SPIPlanPtr	plan;
@@ -5911,7 +5886,7 @@ lakehouse_internal_exec_count(const char *table, const char *sql, bool read_only
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(save_userid, save_sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	return ret_v;
@@ -5942,14 +5917,12 @@ lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel)
 static int64
 lakehouse_published_base(Relation rel, bool fresh)
 {
-	Oid			save_userid;
-	int			save_sec_context;
+	LakehouseOwnerScope owner;
 	int64		base = 0;
 	bool		present;
 	volatile int ret_v = -1;
 	SPIPlanPtr	plan;
 	StringInfoData sql;
-	int			guc_level;
 
 	base = lakehouse_managed_base_pointer(RelationGetRelid(rel), &present);
 	if (present && base > 0)
@@ -5967,16 +5940,11 @@ lakehouse_published_base(Relation rel, bool fresh)
 	 * datum must be read while SPI is still connected — the tuple table is
 	 * gone after SPI_finish.
 	 */
-	guc_level = NewGUCNestLevel();
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_RESTRICTED_OPERATION);
+	lakehouse_enter_owner(&owner, "lakehouse_delta_segments");
 	PG_TRY();
 	{
 		Snapshot	snap = fresh ? GetLatestSnapshot() : GetActiveSnapshot();
 
-		RestrictSearchPath();
 		SPI_connect();
 		/* TRUNCATE uses a fresh ledger. Inventory uses statement visibility. */
 		plan = SPI_prepare(sql.data, 0, NULL);
@@ -5999,8 +5967,7 @@ lakehouse_published_base(Relation rel, bool fresh)
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(save_userid, save_sec_context);
-		AtEOXact_GUC(false, guc_level);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	pfree(sql.data);

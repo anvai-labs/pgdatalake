@@ -448,10 +448,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	int			ret;
 	int64		result = 0;
 	bool		from_ledger = false;
-	Oid			save_userid;
-	int			save_sec_context;
-	Oid			attach_owner;
-	Oid			ledger_owner;
+	LakehouseOwnerScope owner;
 
 	/*
 	 * PERMISSION (the plan carries no rtable, so the executor's
@@ -508,20 +505,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 	 * its own owner (local user switch, restricted operations), exactly like
 	 * the scan path, so a definer's-rights view counts for its grantee.
 	 */
-	attach_owner = capture_table_owner("managed_tables");
-	ledger_owner = capture_table_owner("lakehouse_delta_segments");
-	save_userid = InvalidOid;
-	save_sec_context = 0;
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-
-	/*
-	 * Both are internal table state owned by the extension owner (the
-	 * discipline lakehouse_admit_managed_cut uses), not by the user table's
-	 * owner: a non-superuser table owner has no privileges on them.
-	 */
-	SetUserIdAndSecContext(attach_owner,
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_RESTRICTED_OPERATION);
+	lakehouse_enter_owner(&owner, "managed_tables");
 	PG_TRY();
 	{
 		bool		attached = false;
@@ -555,9 +539,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		}
 		if (attached && !pinned)
 		{
-			SetUserIdAndSecContext(ledger_owner,
-								   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-								   SECURITY_RESTRICTED_OPERATION);
+			lakehouse_change_owner(&owner, "lakehouse_delta_segments");
 			ret = SPI_execute(psprintf("SELECT"
 									   " count(*) FILTER (WHERE published) AS p,"
 									   " count(*) FILTER (WHERE NOT published AND"
@@ -603,7 +585,7 @@ lakehouse_managed_count(PG_FUNCTION_ARGS)
 		 * An ERROR or cancel inside SPI must not leave the session as the
 		 * owner.
 		 */
-		SetUserIdAndSecContext(save_userid, save_sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 
@@ -663,7 +645,7 @@ count_exec_run_ordinary(Oid relid, int64 *result)
 			*result = 0;
 			return;
 		}
-		ret = SPI_execute(psprintf("SELECT count(*) FROM %s",
+		ret = SPI_execute(psprintf("SELECT pg_catalog.count(*) FROM %s",
 								   quote_qualified_identifier(nsp, nm)),
 						  true, 0);
 	}
