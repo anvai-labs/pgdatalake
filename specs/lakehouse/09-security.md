@@ -209,7 +209,9 @@ the provider for `metadata.json` or a manifest stands for a new one within
 in effect), for the same credentials and for plain `SELECT`s only
 ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
 Each handle still asks about the snapshot's manifest list and every data
-file, so a revoked grant is refused in the next statement. A policy that
+file, so a revoked grant is refused in the next statement. The exception is
+a table without a snapshot, which has no list: it reads as empty until the
+age has passed. A policy that
 refuses only `metadata.json` or single manifests is seen for those once the
 age has passed. Any role may set the age for itself: it is a cost setting,
 not an access control.

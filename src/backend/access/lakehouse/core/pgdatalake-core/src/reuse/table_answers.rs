@@ -34,9 +34,10 @@
 //!   column the scan names), the answer is dropped and the walk asks the
 //!   catalog once more (`CatalogClient::observe_and_plan`). Two things fail
 //!   one statement, and a statement whose run fails drops every kept answer:
-//!   what only the rows show, and a column or files a later scan of the
-//!   statement lacks when an earlier one read from the kept answer, for a
-//!   fresh one would give the statement a second snapshot.
+//!   what only the rows show (a data file another engine deleted ahead of
+//!   the snapshot's manifest list among it), and a column or files a later
+//!   scan of the statement lacks when an earlier one read from the kept
+//!   answer, for a fresh one would give the statement a second snapshot.
 //! - **It decides no write, and mixes with no other read.** The host names
 //!   the statements a kept answer may serve: a `SELECT` its client sent that
 //!   can run no other statement inside it. Everything else asks

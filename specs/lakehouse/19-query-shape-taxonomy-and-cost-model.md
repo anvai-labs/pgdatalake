@@ -128,7 +128,7 @@ decode. Each of the following breaks the first condition:
 1. **First read per handle.** A handle's first read of each object in a
    statement is a fetch or a conditional GET, even when the instance cache
    holds the bytes ([21a](modules/21a-instance-ranges.md), [spec 23 §6](23-reader-reuse.md)).
-   `metadata.json` and manifests checked within
+   A uniquely named `metadata.json` and manifests checked within
    `lakehouse.validation_max_age` are the exception; the manifest list and
    the data files are not.
    A serial rescan reuses the scan's session and handle, so this floor of

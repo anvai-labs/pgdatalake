@@ -294,8 +294,8 @@ Three rules make the reuse tiers satisfy them:
   pointer is re-read every statement, except where the backend keeps the
   table's answer within `lakehouse.table_max_age` and no commit of this
   instance has been sent since ([§4](#table-answers-across-statements--2026-12-22)).
-  A conditional GET decides whether cached bytes may be reused; for
-  `metadata.json` and manifests one sent within
+  A conditional GET decides whether cached bytes may be reused; for a
+  uniquely named `metadata.json` and manifests one sent within
   `lakehouse.validation_max_age` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)).
   A refusal fails closed.
 
@@ -820,7 +820,8 @@ again; any other, one of a tag or a time included, would read another
 snapshot than the earlier scan did, so its error stands. What only the rows
 show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
-planned. An error does not repeat for the age, though: a statement that
+planned, or deleted ahead of its snapshot's manifest list
+([§6](#checks-that-count-for-a-while--2026-12-24)). An error does not repeat for the age, though: a statement that
 fails or is cancelled while it is planned, started or run drops every answer
 the backend keeps, so the next one asks the catalog. A utility command that
 fails drops nothing of its own: it used no kept answer. A transaction that ends with `ROLLBACK`, or a
@@ -1237,9 +1238,14 @@ disablement, admission and eviction policies unchanged.
 ### Checks that count for a while · 2026-12-24
 
 Within `lakehouse.validation_max_age` (300 seconds by default) of the last
-request that showed a stored `metadata.json` or manifest current, a read
+request that showed a stored manifest or `metadata.json` current, a read
 serves the stored bytes and sends no request, in every mode of
 `lakehouse.reuse_metadata` that stores metadata (`off` stores none).
+
+**A `metadata.json` counts only when its name holds a UUID.** Such a name is
+never used twice. `v3.metadata.json` may be: a table dropped and created again
+can answer it with other content (§1), so every handle asks about it as
+before. The common catalogs and engines write a UUID into the name.
 
 **The manifest list is always asked about.** Each handle that reads a table
 sends one small request for the snapshot's manifest list, whatever its age.
@@ -1247,7 +1253,9 @@ An engine that expires a snapshot deletes that list, so a statement that
 reads from a kept table answer still finds out, and loads the table again
 (§4, "A kept answer fails no read"). The same request carries the reader's
 credentials, so a revoked storage grant is refused in the next statement,
-one that the manifests alone could answer included. Data files are checked by
+one that the manifests alone could answer included. A table without a
+snapshot has no list: within the age a statement reads it as empty and asks
+the object store nothing, a revoked grant notwithstanding. Data files are checked by
 each handle as before.
 
 A check of the other objects counts only while all of these hold.
@@ -1269,10 +1277,10 @@ A check of the other objects counts only while all of these hold.
 The catalog's answer still decides which metadata is read, so a new pointer
 is followed at once. The setting costs this: a storage policy that comes to
 refuse `metadata.json` or a manifest but not the list is seen for them once
-the age has passed, and so is either object rewritten or deleted alone under
-its name, which Iceberg does not do. An engine that deletes a snapshot's
-files before its list leaves a short time in which the list still answers; a
-statement that reads then can fail, and the next one asks.
+the age has passed, and so is either object deleted alone. An engine that
+deletes a snapshot's files before its list leaves a short time in which the
+list still answers; a statement that reads from a kept answer then can fail
+at a deleted data file (§4), and the next one asks.
 
 Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
 write epoch (§4) and always ask. `validations_skipped` in
@@ -1420,7 +1428,7 @@ its probe, or an earlier probe still counted ([§6](#checks-that-count-for-a-whi
 observation in the scope and walks again inside the statement, through the
 statement's handle: its second walk reads the pointer's target from that
 handle, and sees the first walk's snapshot. The next statement's first read
-asks again. With the setting off the same second walk fetches, and sees
+asks again, or an earlier check counts. With the setting off the same second walk fetches, and sees
 what the provider serves now.
 
 **The store is independent of `lakehouse.cache_enabled`.** With the cache
@@ -2513,8 +2521,8 @@ ordinary PostgreSQL attachment: it only chose a window of the validation-age
 study, and "A numeric preference alone never authorizes cross-statement data
 reuse" covered metadata too. §6's "one small request per handle" for every
 stored metadata object held in every statement. Both still hold with the
-setting at zero, and for data files and manifest lists at any setting. For
-`metadata.json` and manifests the owner decided otherwise on 2026-12-22: at
+setting at zero, and for data files, manifest lists and other names of `metadata.json` at any setting. For a
+uniquely named `metadata.json` and manifests the owner decided otherwise on 2026-12-22: at
 300 seconds by default a recent check stands for a new one ([§6](#checks-that-count-for-a-while--2026-12-24)).
 
 ## Superseded · 2026-12-22

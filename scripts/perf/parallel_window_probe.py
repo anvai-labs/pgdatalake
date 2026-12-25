@@ -77,6 +77,8 @@ def check_validated(cur, traffic, size, files, denied):
     # fork; the stock kit has no cache_memory_stats().
     has_memory = memory(cur) is not None
     cur.execute("SET lakehouse.instance_cache=off")
+    # Each stored metadata object is checked in every step (spec 23 §6).
+    cur.execute("SET lakehouse.validation_max_age=0")
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache')), "
                 "pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')), "

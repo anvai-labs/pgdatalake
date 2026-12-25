@@ -64,6 +64,21 @@ fn read_as(io: &StorageIo, key: &str, checks: Checks) -> Result<Vec<u8>, Storage
     }
 }
 
+/// Whether the last part of `key` holds a UUID, as every writer that never
+/// uses a metadata name twice puts there. `v3.metadata.json` or
+/// `metadata.json` may name another table's metadata after the table was
+/// dropped and created again.
+#[cfg(feature = "host-integration")]
+pub(super) fn names_one_content(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key).as_bytes();
+    name.windows(36).any(|part| {
+        part.iter().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+    })
+}
+
 /// `read` for the object the catalog's pointer names, `metadata.json`. Its
 /// path may be served with new content (spec 15 §2a), so with the setting
 /// off, or through a handle that carries no storage authority, it is never
@@ -78,7 +93,16 @@ pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, 
         .reuse_authority()
         .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
     {
-        Some(authority) => validated(io, authority, key, Checks::Count),
+        Some(authority) => {
+            // A name a writer may use again says nothing about what is
+            // under it now: only the provider does.
+            let checks = if names_one_content(key) {
+                Checks::Count
+            } else {
+                Checks::Asked
+            };
+            validated(io, authority, key, checks)
+        }
         None => io.get_bytes(key),
     }
 }

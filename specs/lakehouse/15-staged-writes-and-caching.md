@@ -969,8 +969,8 @@ digest), its bucket and its key, and capped by `lakehouse.reuse_max_bytes`.
 "A new remote handle establishes provider access before reuse" is kept as
 it was: the handle's first read of a stored object is a one-byte
 conditional GET, and the stored bytes are served only on its 304; a 401,
-403 or 404 fails closed and drops the entry. *(Amended 2026-12-24: for
-`metadata.json` and manifests an earlier check counts within
+403 or 404 fails closed and drops the entry. *(Amended 2026-12-24: for a
+uniquely named `metadata.json` and manifests an earlier check counts within
 `lakehouse.validation_max_age`, spec 23 §6.)* The validated bytes are then
 kept under the handle in the block cache of §6.2, so the handle's later
 reads of the object are hits. The store itself does not depend on

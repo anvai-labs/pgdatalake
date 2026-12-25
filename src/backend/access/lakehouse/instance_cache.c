@@ -234,8 +234,8 @@ lakehouse_instance_cache_guc_init(void)
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
 	DefineCustomIntVariable("lakehouse.validation_max_age",
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
-							"How long an earlier check of a table's stored metadata.json or manifest stands for a new one, in seconds.",
-							"Within it, for at most ten minutes, a SELECT that may use kept table answers reads them without asking the object store. "
+							"How long an earlier check of a table's stored metadata stands for a new one, in seconds.",
+							"Within it, for at most ten minutes, a SELECT that may use kept table answers reads stored manifests, and a metadata.json with a UUID in its name, without asking the object store. "
 							"Any commit this instance sends ends every check at once. The manifest list and the data files are always checked. "
 							"Zero asks for each object. The validation age study measures this window.",
 #else
@@ -246,7 +246,7 @@ lakehouse_instance_cache_guc_init(void)
 							0, INT_MAX, PGC_USERSET, GUC_UNIT_S, NULL, assign_validation_max_age, NULL);
 	DefineCustomBoolVariable("lakehouse.validation_age_shadow",
 							 "Observe fixed 300- and 600-second Parquet validation windows in this backend.",
-							 "All provider checks still run. Assigning the setting starts or ends a study.",
+							 "All provider checks of Parquet data still run. Assigning the setting starts or ends a study.",
 							 &validation_age_shadow, false, PGC_SUSET, GUC_NOT_IN_SAMPLE,
 							 NULL, assign_validation_age_shadow, NULL);
 	DefineCustomStringVariable("lakehouse.validation_age_stats",

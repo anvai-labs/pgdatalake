@@ -6,11 +6,12 @@
 //! bytes current, it need not: a [`Proof`] says when that request was about
 //! to be sent, and [`counts`] is the one place that decides.
 //!
-//! It covers `metadata.json` and manifests. The manifest list is asked about
-//! by every handle: its answer shows that the snapshot was not expired and
-//! that the credentials still read the table (`validate::read_list`), so what
-//! is served beside it fails no read that asking would have saved. Data files
-//! are checked as before. The rules are those of
+//! It covers manifests, and a `metadata.json` whose name holds a UUID: names
+//! no writer uses twice (`validate::names_one_content`). The manifest list is
+//! asked about by every handle: its answer shows that the snapshot was not
+//! expired and that the credentials still read the table
+//! (`validate::read_list`). Data files are checked as before. The rules are
+//! those of
 //! `reuse::table_answers`: only a statement a kept answer may serve, only
 //! under the epoch the proof was taken in, and only where the host registered
 //! one. A proof is never renewed by a read it saved.
@@ -69,8 +70,9 @@ pub(crate) fn counts(_proof: Proof) -> bool {
 }
 
 /// No proof taken so far counts any more: a statement failed, or a kept
-/// answer turned out not to serve. The next read asks, so it cannot fail for
-/// what a stored object lacks.
+/// answer turned out not to serve. A later handle asks. The one that read by
+/// a check that no longer counts keeps those bytes, which are what the name
+/// stands for ([`super::validate`]).
 #[cfg(feature = "host-integration")]
 pub(crate) fn end_all() {
     ROUND.with(|round| round.set(round.get().wrapping_add(1)));
@@ -97,6 +99,22 @@ mod tests {
         object_path, table_objects, table_objects_with, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE,
         DEFAULT_WAREHOUSE, LIST, MANIFEST, METADATA, METADATA_V2,
     };
+
+    /// `METADATA` and `METADATA_V2` under names no writer uses twice.
+    const UNIQUE: &str =
+        "s3://fixture/table/metadata/00000-0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a99.metadata.json";
+    const UNIQUE_V2: &str =
+        "s3://fixture/table/metadata/00001-7b1e2c3d-4f5a-4b6c-8d7e-9f0a1b2c3d4e.metadata.json";
+
+    /// The fixture's table with `manifests` manifests, at [`UNIQUE`].
+    fn started(manifests: usize) -> Origin {
+        let mut objects = table_objects_with(manifests);
+        for (from, to) in [(METADATA, UNIQUE), (METADATA_V2, UNIQUE_V2)] {
+            let bytes = objects[&object_path(from)].clone();
+            objects.insert(object_path(to), bytes);
+        }
+        Origin::start(objects, UNIQUE)
+    }
 
     const AGE_ON: Duration = Duration::from_secs(300);
 
@@ -152,7 +170,7 @@ mod tests {
     #[test]
     fn a_check_counts_for_the_age_and_a_read_it_saved_does_not_renew_it() {
         for mode in MODES {
-            let origin = Origin::start(table_objects(), METADATA);
+            let origin = started(1);
             let mut backend = Backend::new(&origin, mode, Duration::from_secs(2));
             assert_eq!(backend.read(), (0, 0), "{mode:?}: the cold read");
             let filled = Instant::now();
@@ -178,7 +196,7 @@ mod tests {
     #[test]
     fn age_zero_asks_every_time() {
         for mode in MODES {
-            let origin = Origin::start(table_objects(), METADATA);
+            let origin = started(1);
             let mut backend = Backend::new(&origin, mode, Duration::ZERO);
             assert_eq!(backend.read(), (0, 0));
             assert_eq!(backend.read(), (3, 0), "{mode:?}");
@@ -187,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_commit_of_this_instance_ends_every_check() {
-        let origin = Origin::start(table_objects(), METADATA);
+        let origin = started(1);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
         assert_eq!(backend.read(), (1, 2));
@@ -203,7 +221,7 @@ mod tests {
 
     #[test]
     fn only_a_statement_that_may_use_kept_answers_skips_the_check() {
-        let origin = Origin::start(table_objects(), METADATA);
+        let origin = started(1);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
         let (result, did) = backend.run(true, "secret-a");
@@ -230,7 +248,7 @@ mod tests {
     /// answer did not serve: the next read asks.
     #[test]
     fn a_failed_statement_or_a_dropped_answer_ends_every_check() {
-        let origin = Origin::start(table_objects(), METADATA);
+        let origin = started(1);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
         let failed: fn() = table_answers::clear_all;
@@ -239,6 +257,46 @@ mod tests {
             assert_eq!(backend.read(), (1, 2));
             end();
             assert_eq!(backend.read(), (3, 0));
+        }
+    }
+
+    /// A table dropped and created again under a reused metadata name: the
+    /// name is asked about, so the new table is read at once.
+    #[test]
+    fn a_reused_metadata_name_is_always_asked_about() {
+        for mode in MODES {
+            let origin = Origin::start(table_objects(), METADATA);
+            let mut backend = Backend::new(&origin, mode, AGE_ON);
+            backend.read();
+            assert_eq!(backend.read(), (2, 1), "{mode:?}: the manifest alone");
+            let other = origin.object(&object_path(METADATA_V2)).unwrap();
+            origin.replace(&object_path(METADATA), other);
+            let (result, _) = backend.run(false, "secret-a");
+            assert_eq!(result, Ok(43), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_uuid_in_the_last_part_makes_a_name_unique() {
+        use crate::reuse::validate::names_one_content;
+        for name in [
+            "table/metadata/00000-0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a99.metadata.json",
+            "0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a99.gz.metadata.json",
+            "m/00001-0D7D1F6E-5E0C-4C0E-9F43-2A4D3C1B0A99",
+        ] {
+            assert!(names_one_content(name), "{name}");
+        }
+        for name in [
+            "",
+            "metadata.json",
+            "table/metadata/v3.metadata.json",
+            "table/metadata/00000-x.metadata.json",
+            // the table's directory is reused with its name
+            "0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a99/metadata/v3.metadata.json",
+            "00000-0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a9.metadata.json",
+            "00000-0d7d1f6e_5e0c_4c0e_9f43_2a4d3c1b0a99.metadata.json",
+        ] {
+            assert!(!names_one_content(name), "{name}");
         }
     }
 
@@ -253,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_check_serves_no_other_credentials() {
-        let origin = Origin::start(table_objects(), METADATA);
+        let origin = started(1);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
         let (result, did) = backend.run(false, "secret-b");
@@ -266,7 +324,7 @@ mod tests {
     #[test]
     fn a_revoked_grant_or_an_expired_list_is_seen_by_the_next_statement() {
         for mode in MODES {
-            let origin = Origin::start(table_objects(), METADATA);
+            let origin = started(1);
             let mut backend = Backend::new(&origin, mode, AGE_ON);
             backend.read();
             assert_eq!(backend.read(), (1, 2), "{mode:?}");
@@ -303,7 +361,7 @@ mod tests {
             })
         };
         for mode in MODES {
-            let origin = Origin::start(table_objects(), METADATA);
+            let origin = started(1);
             let mut backend = Backend::new(&origin, mode, AGE_ON);
             let commit = commit_during(&origin);
             assert_eq!(backend.read(), (0, 0), "{mode:?}: the fetch");
@@ -315,7 +373,7 @@ mod tests {
             assert_eq!(backend.read(), (1, 2), "{mode:?}");
         }
         // the concurrent walk
-        let origin = Origin::start(table_objects_with(2), METADATA);
+        let origin = started(2);
         let mut backend = Backend::new(&origin, ReuseMetadata::AutoPrefix, AGE_ON);
         backend.read();
         end_all();
@@ -337,14 +395,14 @@ mod tests {
     /// The catalog's answer still decides which metadata is read.
     #[test]
     fn a_moved_pointer_is_followed_at_once() {
-        let mut objects = table_objects();
-        let v2 = String::from_utf8(objects[&object_path(METADATA)].clone()).unwrap();
-        objects.insert(object_path(METADATA_V2), v2.into_bytes());
-        let origin = Origin::start(objects, METADATA);
+        let origin = started(1);
+        // a new pointer to metadata that carries the manifests forward
+        let same = origin.object(&object_path(UNIQUE)).unwrap();
+        origin.replace(&object_path(UNIQUE_V2), same);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
         let mark = origin.mark();
-        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        origin.point(DEFAULT_ROUTE, UNIQUE_V2);
         assert_eq!(
             backend.read(),
             (1, 1),
@@ -353,7 +411,7 @@ mod tests {
         assert!(origin
             .since(mark)
             .iter()
-            .any(|served| served.is_whole_get() && served.path == object_path(METADATA_V2)));
+            .any(|served| served.is_whole_get() && served.path == object_path(UNIQUE_V2)));
     }
 
     /// The concurrent walk decides as the sequential one does.
@@ -362,7 +420,7 @@ mod tests {
         extern "C" fn go_on() -> bool {
             false
         }
-        let origin = Origin::start(table_objects_with(5), METADATA);
+        let origin = started(5);
         let mut backend = Backend::new(&origin, ReuseMetadata::AutoPrefix, AGE_ON);
         backend.read();
         crate::ffi::pg_datalake_core_manifest_validation_set_width(4);
