@@ -365,7 +365,8 @@ keeping file 1's `LIMIT 1` prefix unchanged) and, when `skip_file_head`
 provides a declared length `>= 128 KiB`, reads the last `16 KiB` in one
 speculative suffix GET (fetching only the missing non-overlapping prefix if
 metadata exceeds 16 KiB). On single-group scans without deletes, with or
-without reader predicates, which run on decoded batches, both narrow
+without reader predicates, which run on decoded batches (so a scan with one
+can fetch more bytes in fewer requests, as one without always could), both narrow
 (`1..=4` leaves) and wide (`5..=64` leaves) projections enable full-slot
 `fill_on_continued_miss` refills, and a later requested file can merge
 contiguous runs of two or more touching projected chunks (up to 2 MiB per run)

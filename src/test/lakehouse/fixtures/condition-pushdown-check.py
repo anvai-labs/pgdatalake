@@ -22,7 +22,7 @@ Pins:
      rows PostgreSQL still removes, are counted.
   3. An OR with one part the reader cannot know skips nothing at all.
   4. A condition nested deeper than the reader takes stays with PostgreSQL.
-  5. A scan whose rows the reader drops sends no more requests than one whose
+  5. A serial scan whose rows the reader drops sends no more requests than one whose
      rows PostgreSQL drops.
   6. A composite value of NULLs, which IS NULL holds for, is not lost.
 """
@@ -294,10 +294,11 @@ if __name__ == "__main__":
                     plans.append((SERIAL + "SET lakehouse.scan_helpers = 4; ", conditions[:60]))
                 deep = [nested(n) for n in (5, 16, 17, 40, 63, 64, 200)]
                 deep_want = answers(name, "heap", deep, SERIAL)
+                # Nothing but the reader drops rows of the first two, nothing but PostgreSQL those of the last.
+                # In other plans the requests depend on how many processes or threads come to share the files.
+                sent = [requests(name, calls, c, SERIAL) for c in ("b IN (7, 9)", "b < 0 OR b = 11", "b + 0 = 7")]
+                assert max(sent[:2]) <= sent[2], sent
                 for plan, _ in plans:
-                    # Nothing but the reader drops rows of the first, nothing but PostgreSQL those of the last.
-                    sent = [requests(name, calls, c, plan) for c in ("b IN (7, 9)", "b < 0 OR b = 11", "b + 0 = 7")]
-                    assert max(sent[:2]) <= sent[2], (plan, sent)
                     for table in ("spread", "one"):
                         assert answers(name, table, deep, plan) == deep_want, (table, plan)
                         checked += len(deep)

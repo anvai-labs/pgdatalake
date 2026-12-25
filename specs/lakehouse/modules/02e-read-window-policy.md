@@ -318,9 +318,10 @@ the former to be larger. Admission also requires a surviving group, exact
 same-object extents, established authorization for every fetched byte and a simultaneous
 fetch and retention reservation within existing reader limits. A zero or
 ambiguous span, overlap with another group or footer metadata, or unproved
-extent selects the ordinary path. Start with unfiltered, delete-free groups
-and ordinary full-chunk decoding. Filtered, delete-bearing, and page-index
-selective scans use their existing paths. [DuckDB coverage rule](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1240-L1258) · [DuckDB threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43)
+extent selects the ordinary path. Start with delete-free groups
+and ordinary full-chunk decoding. A filtered scan plans the groups its
+statistics leave *(since 2026-12-24)*. Delete-bearing and page-index selective
+scans use their existing paths. [DuckDB coverage rule](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/parquet_reader.cpp#L1240-L1258) · [DuckDB threshold](https://github.com/duckdb/duckdb/blob/v1.4.4/extension/parquet/include/parquet_reader.hpp#L40-L43)
 
 For each eligible group, compare one range GET for the entire span with
 the currently feasible decoder-demanded ranges. Charge extra bytes against

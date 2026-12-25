@@ -298,8 +298,9 @@ or reread on a successful full request. Failed requests contribute neither.
 one slot for the demand header above or one complete projected range.
 Only an interruptible scan that has continued to another file can grow
 that slot. Require a growth mode that accepts the projection width, one
-row group, no row filter (pruning alone is allowed), no deletes, no loaded
-page index and no index page offsets. The initial file, even in bulk mode,
+row group, no deletes, no loaded page index and no index page offsets. A
+row filter runs on decoded batches and does not matter. *(Superseded
+2026-12-24: a row filter excluded the scan.)* The initial file, even in bulk mode,
 uses demand reads.
 
 Plan one validated projected chunk or, with `read_coalescing=on`, one
