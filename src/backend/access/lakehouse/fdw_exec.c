@@ -368,7 +368,8 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 			CHECK_FOR_INTERRUPTS();
 			if (rows == NULL)
 				ereport(ERROR,
-						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
+						(errcode(lakehouse_read_failure_sqlstate(pg_datalake_scan_open_failure_status(session),
+																 errbuf, ERRCODE_IO_ERROR)),
 						 errmsg("lakehouse: could not open COUNT task %llu: %s",
 								(unsigned long long) task, errbuf)));
 
@@ -385,7 +386,8 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 					break;
 				if (status != 0)
 					ereport(ERROR,
-							(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
+							(errcode(lakehouse_read_failure_sqlstate(pg_datalake_rows_failure_status(rows),
+																	 errbuf, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: could not count rows in task %llu: %s",
 									(unsigned long long) task, errbuf)));
 				rows_in_batch = batch.live_count;

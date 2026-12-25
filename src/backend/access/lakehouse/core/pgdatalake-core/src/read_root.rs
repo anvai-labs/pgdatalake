@@ -62,18 +62,22 @@ impl ReadError {
     }
 }
 
+/// What a storage failure says about the object it was read from.
+pub(crate) fn storage_status(error: &StorageError) -> PgDatalakeReadStatus {
+    match error {
+        StorageError::ReadDenied(_) => PgDatalakeReadStatus::ReadDenied,
+        StorageError::NotFound(_) => PgDatalakeReadStatus::ReadObjectAbsent,
+        // `Precondition` also carries local integrity and transport
+        // failures, so it cannot mean a refused version proof here; it
+        // stays an unknown object state until the storage layer separates
+        // a provider 412 from the rest.
+        _ => PgDatalakeReadStatus::ReadUnavailable,
+    }
+}
+
 impl From<StorageError> for ReadError {
     fn from(error: StorageError) -> Self {
-        let status = match error {
-            StorageError::ReadDenied(_) => PgDatalakeReadStatus::ReadDenied,
-            StorageError::NotFound(_) => PgDatalakeReadStatus::ReadObjectAbsent,
-            // `Precondition` also carries local integrity and transport
-            // failures, so it cannot mean a refused version proof here; it
-            // stays an unknown object state until the storage layer separates
-            // a provider 412 from the rest.
-            _ => PgDatalakeReadStatus::ReadUnavailable,
-        };
-        Self(status, error.to_string())
+        Self(storage_status(&error), error.to_string())
     }
 }
 
@@ -88,6 +92,17 @@ impl fmt::Display for TaskOpenError {
         match self {
             Self::IndexOutOfRange(index) => write!(f, "task {index} out of range"),
             Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+
+impl TaskOpenError {
+    /// The read status of a task that did not open.
+    #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
+    pub(crate) fn status(&self) -> PgDatalakeReadStatus {
+        match self {
+            Self::IndexOutOfRange(_) => PgDatalakeReadStatus::ReadUnavailable,
+            Self::Storage(error) => storage_status(error),
         }
     }
 }
@@ -569,6 +584,34 @@ mod tests {
             TaskOpenError::from(storage()).to_string(),
             storage().to_string()
         );
+    }
+
+    #[test]
+    fn a_task_that_did_not_open_says_what_its_file_is() {
+        for (error, status) in [
+            (
+                TaskOpenError::Storage(StorageError::NotFound("gone".into())),
+                PgDatalakeReadStatus::ReadObjectAbsent,
+            ),
+            (
+                TaskOpenError::Storage(StorageError::ReadDenied("no".into())),
+                PgDatalakeReadStatus::ReadDenied,
+            ),
+            (
+                TaskOpenError::Storage(StorageError::Precondition("changed".into())),
+                PgDatalakeReadStatus::ReadUnavailable,
+            ),
+            (
+                TaskOpenError::Storage(StorageError::Decode("bad".into())),
+                PgDatalakeReadStatus::ReadUnavailable,
+            ),
+            (
+                TaskOpenError::IndexOutOfRange(3),
+                PgDatalakeReadStatus::ReadUnavailable,
+            ),
+        ] {
+            assert_eq!(error.status(), status, "{error}");
+        }
     }
 
     #[test]

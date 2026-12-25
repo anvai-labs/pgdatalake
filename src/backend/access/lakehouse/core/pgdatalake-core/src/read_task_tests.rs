@@ -479,6 +479,8 @@ enum ProviderResponse {
     DenyCatalog,
     DenyRange(&'static str),
     DenyOffset(&'static str, usize),
+    /// The store has no such object: 404 to every request for it.
+    Absent(&'static str),
     RetryRange(&'static str),
     Held {
         object: &'static str,
@@ -584,6 +586,10 @@ impl SignedFixture {
                     range,
                 });
                 if request.method() == &Method::Get && provider_response.hold(name) {
+                    continue;
+                }
+                if matches!(provider_response, ProviderResponse::Absent(absent) if name == absent) {
+                    request.respond(Response::empty(404)).unwrap();
                     continue;
                 }
                 if range.is_some()

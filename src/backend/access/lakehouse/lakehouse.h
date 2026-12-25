@@ -99,6 +99,23 @@ extern void lakehouse_server_delivery_snapshot(DeliveryCounters *out);
  * fund a read window, `otherwise` for any other failure.
  */
 extern int	lakehouse_rows_error_sqlstate(const char *message, int otherwise);
+
+/*
+ * The SQLSTATE for a data file that could not be opened or read, given what
+ * the reader says of the file (pg_datalake_scan_open_failure_status and its
+ * siblings). A file the store reports as not there is a lost object, LD001:
+ * the table's metadata names it, so nothing short of a new snapshot brings
+ * the rows back. The memory budget keeps its own code, and every other
+ * failure keeps `otherwise`: an unknown state of the object is not a loss.
+ */
+static inline int
+lakehouse_read_failure_sqlstate(PgDatalakeReadStatus status, const char *message,
+								int otherwise)
+{
+	if (status == ReadObjectAbsent || status == ReadObjectVersionMismatch)
+		otherwise = LAKEHOUSE_SQLSTATE_RETENTION_LOST;
+	return lakehouse_rows_error_sqlstate(message, otherwise);
+}
 extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 task,
 												const char *projection, LakehouseFileOpen *cursor,
 												char *errbuf, size_t errlen);

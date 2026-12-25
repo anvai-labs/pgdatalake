@@ -399,11 +399,11 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
             assert any(method == "GET" and item.endswith("/" + name) for method, item in count_calls), count_calls
         assert any(item.endswith("/shared.puffin") for _, item in count_calls) == (anchor == V3_CHILD)
         # Manifest row counts still exist when a required Parquet file is
-        # unavailable. The rewritten COUNT must surface the failed read.
+        # gone. The rewritten COUNT must surface the lost object.
         missing = f"/warehouse/{db}/data/b.parquet"
         saved = objects.pop(missing)
         mark = len(calls)
-        managed(count_query, error="58030")
+        managed(count_query, error="LD001")
         assert any(item == missing for _, item in calls[mark:])
         objects[missing] = saved
         with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
@@ -511,7 +511,7 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
         print(json.dumps({"case": "bound-v3-read-anchor", "anchor": anchor,
                           "managed_and_fdw_rows": rows, "count": len(rows), "count_catalog_gets": 1,
                           "missing_schema_id_or_spec_fields_sqlstate": "0A000",
-                          "missing_required_parquet_count_sqlstate": "58030",
+                          "missing_required_parquet_count_sqlstate": "LD001",
                           "single_delete_target_ctid": target, "matched_delete_rows": 1,
                           "count_after_savepoint_rollback": len(rows), "rotated_binding_sqlstate": "55000",
                           "delete_sqlstate": "0A000", "moved_anchor_sqlstate": "0A000",

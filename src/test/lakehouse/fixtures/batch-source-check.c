@@ -33,6 +33,7 @@ static int	batches[TASKS];		/* nonempty batches of each file */
 static int	failing_open;
 static int	failing_read;
 static bool failing_text;
+static PgDatalakeReadStatus said;	/* what the reader says of a failed file */
 static uint64 dropped;			/* bit set of tasks the join bounds drop */
 static int	retries;			/* unpruned retries the filter still grants */
 static uint64 groups_hidden;
@@ -160,6 +161,20 @@ lakehouse_open_admitted_file(ScanSession *s, uint64 task, const char *projection
 		.task = task, .open = true
 	};
 	return &readers[task];
+}
+
+PgDatalakeReadStatus
+pg_datalake_scan_open_failure_status(const ScanSession *s)
+{
+	assert(s == session && failing_open >= 0);
+	return said;
+}
+
+PgDatalakeReadStatus
+pg_datalake_rows_failure_status(const RowsHandle *rows)
+{
+	assert(rows == &readers[failing_read] && rows->open);
+	return said;
 }
 
 void
@@ -451,6 +466,35 @@ main(void)
 	assert(sqlstate == ERRCODE_IO_ERROR && source.rows == NULL && !source.valid);
 	assert(strcmp(message, "lakehouse: could not open task 1 (b): no such object") == 0);
 
+	/* A file the store does not have is a lost object, at the open and at a read. */
+	for (said = ReadOk; said <= ReadObjectVersionMismatch; said++)
+	{
+		bool		lost = said == ReadObjectAbsent || said == ReadObjectVersionMismatch;
+
+		source = start();
+		failing_open = 1;
+		if (sigsetjmp(raised, 1) == 0)
+		{
+			drain(&source);
+			abort();
+		}
+		assert(sqlstate == (lost ? LAKEHOUSE_SQLSTATE_RETENTION_LOST : ERRCODE_IO_ERROR));
+		assert(strcmp(message, "lakehouse: could not open task 1 (b): no such object") == 0);
+
+		source = start();
+		batches[2] = 3;
+		failing_read = 2;
+		if (sigsetjmp(raised, 1) == 0)
+		{
+			drain(&source);
+			abort();
+		}
+		assert(sqlstate == (lost ? LAKEHOUSE_SQLSTATE_RETENTION_LOST : ERRCODE_DATA_EXCEPTION));
+		assert(strcmp(message, "lakehouse: row read failed in task 2: bad page") == 0);
+		lakehouse_batch_source_close(&source);
+	}
+	said = ReadUnavailable;
+
 	/* A read failure is not the end. The file closes with the source. */
 	source = start();
 	batches[2] = 3;
@@ -476,6 +520,7 @@ main(void)
 		abort();
 	}
 	assert(strcmp(message, "lakehouse: row read failed in task 0: unknown error") == 0);
+	assert(sqlstate == ERRCODE_DATA_EXCEPTION);	/* text says nothing of the file */
 
 	/* A provider reads the pass, in its own order, and opens nothing here. */
 	source = start();
