@@ -2436,7 +2436,7 @@ pub unsafe extern "C" fn pg_datalake_scan_table_answer(
     }
 }
 
-/// Row groups skipped by exact min/max stats at `rows_open` (2a, spec 15
+/// Row groups skipped by min/max stats at `rows_open` (2a, spec 15
 /// §6.3a / doc 06 §1 step 5). 0 when no pruning ran.
 ///
 /// # Safety

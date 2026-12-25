@@ -2156,8 +2156,8 @@ fn text_spans<O: arrow::array::OffsetSizeTrait>(
 
 /// Three-valued row-group predicate truth over min/max statistics:
 /// `Match` (some row could satisfy the conjunct), `NoMatch` (provably
-/// empty), `Unknown` (stats missing, inexact, or type-incomparable —
-/// keep).
+/// empty), `Unknown` (stats missing, not to be relied on, or
+/// type-incomparable — keep).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum RgTruth {
     Match,
@@ -2218,8 +2218,8 @@ struct RgColumns<'a> {
     names: Vec<&'a str>,
     /// The file declares the order its type defines for the column.
     ordered: Vec<bool>,
-    /// The writer is known for text bounds that miss values.
-    faulty_text: bool,
+    /// The writer is known to write text bounds that no value passes.
+    right_text: bool,
 }
 
 impl<'a> RgColumns<'a> {
@@ -2233,24 +2233,38 @@ impl<'a> RgColumns<'a> {
         Self {
             names,
             ordered,
-            faulty_text: file.created_by().is_some_and(writes_faulty_text_bounds),
+            right_text: file.created_by().is_some_and(writes_right_text_bounds),
         }
     }
 }
 
-/// Apache Arrow for Go before 18.7.0 kept the bounds of a text column in
-/// memory it had given back (apache/arrow-go#917), so they could be anything.
-/// Another library of that name gives no number, and is not trusted either.
-fn writes_faulty_text_bounds(created_by: &str) -> bool {
-    let Some(version) = created_by.strip_prefix("parquet-go version ") else {
-        return false;
-    };
-    let mut parts = version.split('.').map(str::parse::<u32>);
-    // A pre-release, such as 18.7.0-SNAPSHOT, has no number in third place.
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_))) => (major, minor) < (18, 7),
-        _ => true,
-    }
+/// Writers whose text bounds are used without the mark. Releases of several
+/// others wrote a bound that a value passes, some under a name that later
+/// releases share, so a list of the faulty ones would miss some. Spec 05e says
+/// how a writer gets into this list.
+fn writes_right_text_bounds(created_by: &str) -> bool {
+    const WRITERS: [(&str, (u32, u32)); 3] = [
+        // Spark, Iceberg Java and every other user of parquet-java
+        ("parquet-mr version ", (1, 10)),
+        // Arrow C++ and PyArrow
+        ("parquet-cpp-arrow version ", (6, 0)),
+        // the library of our own writer
+        ("parquet-rs version ", (60, 0)),
+    ];
+    WRITERS.iter().any(|(name, first)| {
+        let Some(version) = created_by.strip_prefix(name) else {
+            return false;
+        };
+        let version = version
+            .split_once(" (build ")
+            .map_or(version, |(number, _)| number);
+        let mut parts = version.split('.').map(str::parse::<u32>);
+        // A pre-release, such as 1.10.0-SNAPSHOT, has no number in third place.
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) => (major, minor) >= *first,
+            _ => false,
+        }
+    })
 }
 
 fn rg_bounds(
@@ -2275,7 +2289,8 @@ fn rg_bounds(
     let (logical, converted) = (column.logical_type_ref(), column.converted_type());
     let is_text = matches!(logical, Some(LogicalType::String)) || converted == ConvertedType::UTF8;
     // parquet 60: min/max are Option (absent stats = Unknown); pruning
-    // only on EXACT bounds (writer-emitted, not stale/truncated)
+    // only on EXACT bounds (writer-emitted, not stale/truncated), except for
+    // text of a writer known to write its limits right
     macro_rules! exact_bounds {
         ($t:expr) => {
             match (
@@ -2332,12 +2347,14 @@ fn rg_bounds(
         }
         // The format calls these fields limits, shortened or not, and that is
         // all an exclusion needs. Few writers mark them exact.
-        Statistics::ByteArray(t) if is_text && !columns.faulty_text => {
+        Statistics::ByteArray(t) if is_text => {
             let (Some(a), Some(b)) = (t.min_opt(), t.max_opt()) else {
                 return None;
             };
             let exact = t.min_is_exact() && t.max_is_exact();
-            let limits = columns.ordered.get(idx) == Some(&true) && !st.is_min_max_deprecated();
+            let limits = columns.right_text
+                && columns.ordered.get(idx) == Some(&true)
+                && !st.is_min_max_deprecated();
             if !exact && !limits {
                 return None;
             }
@@ -3264,7 +3281,7 @@ pub struct ParquetRows {
     /// width of the caller's projection (`column_indices` may exceed it —
     /// eq-delete internal columns ride beyond this mark)
     projection_len: usize,
-    /// 2a: row groups skipped by exact min/max stats at open (0 when the
+    /// 2a: row groups skipped by min/max stats at open (0 when the
     /// predicate kept everything, stats were absent, or the schema is not
     /// flat 1:1)
     pub(crate) row_groups_pruned: usize,
@@ -3989,7 +4006,7 @@ impl ParquetRows {
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
         // A row group is SKIPPED only when some conjunct PROVES emptiness
-        // against EXACT min/max stats — everything else is kept, and PG
+        // against the min/max stats `rg_bounds` admits — everything else is kept, and PG
         // re-checks every surviving row locally anyway (never-trust law).
         // Flat 1:1 schemas only: stats are keyed by leaf column ordinal,
         // which for our flat tables equals the arrow field index.
@@ -8684,12 +8701,13 @@ mod tests {
         RgColumns {
             names: names.to_vec(),
             ordered: vec![],
-            faulty_text: false,
+            right_text: false,
         }
     }
 
-    /// Text bounds are limits, marked exact or not, where the file declares
-    /// their order. A value between a shortened bound and the full one stays.
+    /// Text bounds of a known writer are limits, marked exact or not, where the
+    /// file declares their order. A value between a shortened bound and the full
+    /// one stays.
     #[test]
     fn text_bounds_are_limits_without_a_mark() {
         use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as Physical};
@@ -8698,15 +8716,20 @@ mod tests {
         use parquet::file::statistics::{Statistics, ValueStatistics};
         use parquet::schema::types::{SchemaDescriptor, Type};
 
-        let column = Type::primitive_type_builder("t", Physical::BYTE_ARRAY)
-            .with_logical_type(Some(LogicalType::String))
-            .build()
-            .unwrap();
-        let root = Type::group_type_builder("schema").with_fields(vec![Arc::new(column)]);
+        let column = |name| {
+            Type::primitive_type_builder(name, Physical::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::String))
+                .build()
+                .unwrap()
+        };
+        let fields = vec![Arc::new(column("other")), Arc::new(column("t"))];
+        let root = Type::group_type_builder("schema").with_fields(fields);
         let schema = Arc::new(SchemaDescriptor::new(Arc::new(root.build().unwrap())));
         let typed = ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED);
+        let ours = Some("parquet-rs version 60.1.0");
+        // The other column has no order, so that none can lend it to this one.
         let file = |order: Option<ColumnOrder>, writer: Option<&str>| {
-            let orders = order.map(|order| vec![order]);
+            let orders = order.map(|order| vec![ColumnOrder::UNDEFINED, order]);
             FileMetaData::new(2, 1, writer.map(String::from), None, schema.clone(), orders)
         };
         let bytes = |data: &[u8]| ByteArray::from(data.to_vec());
@@ -8716,15 +8739,14 @@ mod tests {
                 .with_max_is_exact(exact)
         };
         let truth = |file: &FileMetaData, bounds: ValueStatistics<ByteArray>, op, value: &str| {
-            let chunk = ColumnChunkMetaData::builder(schema.column(0))
-                .set_statistics(Statistics::ByteArray(bounds))
-                .build()
-                .unwrap();
+            let other = ColumnChunkMetaData::builder(schema.column(0));
+            let chunk = ColumnChunkMetaData::builder(schema.column(1))
+                .set_statistics(Statistics::ByteArray(bounds));
             let group = RowGroupMetaData::builder(schema.clone())
-                .set_column_metadata(vec![chunk])
+                .set_column_metadata(vec![other.build().unwrap(), chunk.build().unwrap()])
                 .build()
                 .unwrap();
-            let columns = RgColumns::of(file, vec!["t"]);
+            let columns = RgColumns::of(file, vec!["other", "t"]);
             rg_leaf_truth("t", op, &serde_json::json!(value), &group, &columns)
         };
         let (yes, no, unknown) = (RgTruth::Match, RgTruth::NoMatch, RgTruth::Unknown);
@@ -8770,36 +8792,61 @@ mod tests {
             Some(ColumnOrder::UNDEFINED),
             Some(ColumnOrder::UNKNOWN),
         ] {
-            assert_eq!(far(&file(order, None), false, false), unknown);
-            assert_eq!(far(&file(order, None), true, false), no);
+            assert_eq!(far(&file(order, ours), false, false), unknown);
+            assert_eq!(far(&file(order, ours), true, false), no);
             for (min, max) in [(true, false), (false, true)] {
                 let one = bounds(b"a", b"b", false, false)
                     .with_min_is_exact(min)
                     .with_max_is_exact(max);
-                assert_eq!(truth(&file(order, None), one, "eq", "z"), unknown);
+                assert_eq!(truth(&file(order, ours), one, "eq", "z"), unknown);
             }
         }
-        assert_eq!(far(&file(Some(typed), None), false, false), no);
+        let orders = Some(vec![typed, ColumnOrder::UNDEFINED]);
+        let swapped = FileMetaData::new(2, 1, ours.map(String::from), None, schema.clone(), orders);
+        assert_eq!(far(&swapped, false, false), unknown);
 
-        // A mark does not heal the bounds of a faulty writer.
+        // Without the mark the writer decides, and with it none does.
         for (writer, want) in [
-            ("parquet-go version 18.6.0", unknown),
-            ("parquet-go version 17.0.0", unknown),
-            ("parquet-go version 18.7.0-SNAPSHOT", unknown),
-            ("parquet-go version latest", unknown),
-            ("parquet-go version ", unknown),
-            ("parquet-go version 18.7.0", no),
-            ("parquet-go version 19.0.0", no),
             (
-                "github.com/parquet-go/parquet-go version 0.25.0(build )",
+                Some("parquet-mr version 1.10.0 (build 031a6654009e3b82020012a18434c582bd74c73a)"),
                 no,
             ),
-            ("parquet-cpp-arrow version 20.0.0", no),
+            (Some("parquet-mr version 2.0.0"), no),
+            (
+                Some("parquet-mr version 1.9.0 (build 38262e2c80015d0935dad20f8e18f2d6f9fbd03c)"),
+                unknown,
+            ),
+            (
+                Some("parquet-mr version 1.10.0-SNAPSHOT (build 0)"),
+                unknown,
+            ),
+            (Some("parquet-mr"), unknown),
+            (Some("parquet-cpp-arrow version 6.0.1"), no),
+            (Some("parquet-cpp-arrow version 27.0.0"), no),
+            (Some("parquet-cpp-arrow version 5.0.0"), unknown),
+            (Some("parquet-cpp-arrow version 6.0.1.2"), unknown),
+            (Some("parquet-cpp version 1.5.1-SNAPSHOT"), unknown),
+            (ours, no),
+            (Some("parquet-rs version 59.9.9"), unknown),
+            (Some("parquet-go version 18.9.0"), unknown),
+            (
+                Some("github.com/parquet-go/parquet-go version 0.20.1(build )"),
+                unknown,
+            ),
+            (Some("Polars"), unknown),
+            (Some("a parquet-rs version 60.1.0"), unknown),
+            (None, unknown),
         ] {
-            for exact in [false, true] {
-                let found = far(&file(Some(typed), Some(writer)), exact, false);
-                assert_eq!(found, want, "{writer} {exact}");
-            }
+            assert_eq!(
+                far(&file(Some(typed), writer), false, false),
+                want,
+                "{writer:?}"
+            );
+            assert_eq!(
+                far(&file(Some(typed), writer), true, false),
+                no,
+                "{writer:?}"
+            );
         }
     }
 

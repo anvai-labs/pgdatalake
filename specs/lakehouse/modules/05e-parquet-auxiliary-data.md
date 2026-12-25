@@ -1,8 +1,8 @@
 # 05e · Auxiliary data in written Parquet files
 
-2026-12-25 · Direction decided, nothing here is built. It extends the
-[emission contract](05d-parquet-emission.md) and serves the reader rules of
-[02g](02g-predicate-evidence.md).
+2026-12-25 · Direction decided. Of the [steps](#steps) only R2 is built. It
+extends the [emission contract](05d-parquet-emission.md) and serves the reader
+rules of [02g](02g-predicate-evidence.md).
 
 ## Request
 
@@ -48,7 +48,7 @@ not a promise that it is built.
 | Section | We write | We read | Gap |
 |---|---|---|---|
 | Bounds in the footer: whole numbers, booleans, dates, timestamps, decimals stored as integers | yes | yes, any writer | none |
-| The same, text | yes, cut at 64 bytes, exact when not cut | yes, of any writer that declares the order, but one faulty range of releases | none (**R2**) |
+| The same, text | yes, cut at 64 bytes, exact when not cut | of any writer when marked exact, else of the writers tested for it (**R2**) | other writers, once tested |
 | The same, decimals stored as bytes | yes | only when marked exact | kept: older releases of one writer got them wrong |
 | The same, floating point | yes, in the IEEE 754 total order | no | the reader must know the order and the count of NaN, and keep the group of a file without them |
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
@@ -80,15 +80,34 @@ writes for a text it cut. The reader checks two things in the file:
 1. It declares the type-defined order for that column.
 2. The values come from these fields and not from the older `min` and `max`.
 
-A third cannot be checked. A writer that shortens an upper bound has to raise
-it, and without the mark a file does not show whether it did. **The reader
-trusts the format there**, except for releases known to have written wrong
-limits. A search of the trackers of the common writers on 2026-12-25 found one:
-Apache Arrow for Go before 18.7.0 (`parquet-go version …`) [kept text bounds in
-memory it had given back](https://github.com/apache/arrow-go/pull/917). Its text
-bounds are ignored, marked or not. A program that used it and wrote a name of
-its own into the file cannot be told apart. The tracker of cuDF could not be
-searched.
+A third cannot be checked: whether the writer kept to the format. A bound that a
+value passes would make a scan lose that row, and such writers exist. Found on
+2026-12-25 by running them or in their trackers:
+
+| Writer | Text bounds that were wrong |
+|---|---|
+| Polars before 1.37 | a maximum of `zz` beside `zzq` in another page. Releases before and after write the same name, `Polars` |
+| Apache Arrow for Go before 18.9.0 | bounds from [memory it had given back](https://github.com/apache/arrow-go/pull/917), and later a minimum that [skipped empty texts](https://github.com/apache/arrow-go/issues/1524) |
+| `github.com/parquet-go/parquet-go` 0.17 to 0.20 | bounds that forget the pages before one with an empty text; in 0.17 a wrong maximum |
+
+**So the reader uses unmarked bounds only of writers that were tested**, by the
+name and version in the file, `created_by`. A bound marked exact counts from any
+writer, as before.
+
+| Name in the file | From | Tested |
+|---|---|---|
+| `parquet-mr version`, of parquet-java | 1.10.0 | 1.10.1, 1.11.2, 1.12.3, 1.13.1, 1.14.4, 1.15.2, 1.16.0, 1.18.2 |
+| `parquet-cpp-arrow version`, of PyArrow and Arrow C++ | 6.0.0 | 6.0.1, 9.0.0, 12.0.1, 14.0.2, 17.0.0, 19.0.1, 20.0.0, 27.0.0 |
+| `parquet-rs version`, of our own writer | 60.0.0 | 60.1.0, by the unit tests of the reader |
+
+The first two were tested with
+[`text_bounds.py`](../../../scripts/qualification/text_bounds/text_bounds.py):
+120 files for each release, with texts that begin alike, empty texts and NULLs
+spread over many pages. It found no wrong bound there, and does find those of
+Polars 1.32.3. A writer is added to `writes_right_text_bounds` after such a run
+beside a release known to be wrong. Three risks remain: a release between or
+after those tested, a pattern the files do not hold, and a program that writes
+one of these names without using the library.
 
 The reader compares the bounds as bytes and never reads them as text, so a
 maximum cut inside a character still orders. [02g](02g-predicate-evidence.md)
@@ -290,8 +309,8 @@ counts as in order by its bytes alone.
 R2 comes first: it needs no new file and helps every table that Spark or
 Iceberg Java wrote. Reading the page indexes, to skip pages, is reader work
 independent of the five. The column index has no exact marks at all, so page
-skipping trusts shortened bounds as R2 does and uses the same list of faulty
-releases.
+skipping needs a list of tested writers of its own: the bounds of pages come from
+other code than those of a row group.
 
 ## Acceptance
 
