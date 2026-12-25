@@ -2212,15 +2212,59 @@ fn rg_json_val(v: &serde_json::Value) -> Option<RgVal> {
     })
 }
 
+/// What a file says of its columns, as far as its statistics are concerned.
+struct RgColumns<'a> {
+    /// An empty name marks an unavailable field.
+    names: Vec<&'a str>,
+    /// The file declares the order its type defines for the column.
+    ordered: Vec<bool>,
+    /// The writer is known for text bounds that miss values.
+    faulty_text: bool,
+}
+
+impl<'a> RgColumns<'a> {
+    fn of(file: &parquet::file::metadata::FileMetaData, names: Vec<&'a str>) -> Self {
+        use parquet::basic::ColumnOrder;
+        let ordered = file.column_orders().map_or_else(Vec::new, |orders| {
+            let declared =
+                |order: &ColumnOrder| matches!(order, ColumnOrder::TYPE_DEFINED_ORDER(_));
+            orders.iter().map(declared).collect()
+        });
+        Self {
+            names,
+            ordered,
+            faulty_text: file.created_by().is_some_and(writes_faulty_text_bounds),
+        }
+    }
+}
+
+/// Apache Arrow for Go before 18.7.0 kept the bounds of a text column in
+/// memory it had given back (apache/arrow-go#917), so they could be anything.
+/// Another library of that name gives no number, and is not trusted either.
+fn writes_faulty_text_bounds(created_by: &str) -> bool {
+    let Some(version) = created_by.strip_prefix("parquet-go version ") else {
+        return false;
+    };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    // A pre-release, such as 18.7.0-SNAPSHOT, has no number in third place.
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_))) => (major, minor) < (18, 7),
+        _ => true,
+    }
+}
+
 fn rg_bounds(
     field: &str,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> Option<(RgVal, RgVal)> {
     use parquet::basic::{ConvertedType, LogicalType};
     use parquet::file::statistics::Statistics;
     // An empty name marks an unavailable field in the pruning map.
-    let idx = names.iter().position(|n| !n.is_empty() && *n == field)?;
+    let idx = columns
+        .names
+        .iter()
+        .position(|n| !n.is_empty() && *n == field)?;
     if idx >= rg.columns().len() {
         return None;
     }
@@ -2286,8 +2330,17 @@ fn rg_bounds(
             let (a, b) = exact_bounds!(t);
             (RgVal::I(*a), RgVal::I(*b))
         }
-        Statistics::ByteArray(t) if is_text => {
-            let (a, b) = exact_bounds!(t);
+        // The format calls these fields limits, shortened or not, and that is
+        // all an exclusion needs. Few writers mark them exact.
+        Statistics::ByteArray(t) if is_text && !columns.faulty_text => {
+            let (Some(a), Some(b)) = (t.min_opt(), t.max_opt()) else {
+                return None;
+            };
+            let exact = t.min_is_exact() && t.max_is_exact();
+            let limits = columns.ordered.get(idx) == Some(&true) && !st.is_min_max_deprecated();
+            if !exact && !limits {
+                return None;
+            }
             (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
         }
         // Finite float statistics cannot exclude NaN matches under host ordering.
@@ -2304,10 +2357,10 @@ fn rg_bounds(
 fn rg_column_is_date(
     field: &str,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> bool {
     use parquet::basic::{ConvertedType, LogicalType};
-    let index = names.iter().position(|name| *name == field);
+    let index = columns.names.iter().position(|name| *name == field);
     let column = index.and_then(|index| rg.columns().get(index));
     column
         .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)
@@ -2322,10 +2375,11 @@ fn rg_column_is_date(
 fn rg_timestamp_unit(
     field: &str,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> Option<TimeUnit> {
     use parquet::basic::{ConvertedType, LogicalType};
-    let column = names
+    let column = columns
+        .names
         .iter()
         .position(|name| *name == field)
         .and_then(|index| rg.columns().get(index))
@@ -2349,10 +2403,11 @@ fn rg_timestamp_unit(
 fn rg_decimal_scale(
     field: &str,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> Option<u32> {
     use parquet::basic::{ConvertedType, LogicalType};
-    let column = names
+    let column = columns
+        .names
         .iter()
         .position(|name| *name == field)
         .and_then(|index| rg.columns().get(index))?;
@@ -2371,14 +2426,14 @@ fn rg_leaf_truth(
     op: &str,
     value: &serde_json::Value,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> RgTruth {
     if let Some(decimal) = anvai_io_contracts::predicate::decimal_literal(value) {
         // The constant counts on the scale the column names, or the leaf says
         // nothing.
         let (Some(scale), Some((RgVal::W(lo), RgVal::W(hi)))) = (
-            rg_decimal_scale(field, rg, names),
-            rg_bounds(field, rg, names),
+            rg_decimal_scale(field, rg, columns),
+            rg_bounds(field, rg, columns),
         ) else {
             return RgTruth::Unknown;
         };
@@ -2392,7 +2447,7 @@ fn rg_leaf_truth(
             &RgVal::W(hi),
         ));
     }
-    let unit = rg_timestamp_unit(field, rg, names);
+    let unit = rg_timestamp_unit(field, rg, columns);
     // A plain number counts microseconds for such a column, as it does for the
     // bounds of a file.
     let micros = anvai_io_contracts::predicate::timestamp_literal(value)
@@ -2401,7 +2456,8 @@ fn rg_leaf_truth(
         // The host gives a stored value to PostgreSQL in microseconds, and cuts
         // a nanosecond value toward zero. That keeps the smaller values first,
         // so the least and the most it can give lie at the two bounds.
-        let (Some(unit), Some((RgVal::I(lo), RgVal::I(hi)))) = (unit, rg_bounds(field, rg, names))
+        let (Some(unit), Some((RgVal::I(lo), RgVal::I(hi)))) =
+            (unit, rg_bounds(field, rg, columns))
         else {
             return RgTruth::Unknown;
         };
@@ -2419,11 +2475,11 @@ fn rg_leaf_truth(
     }
     let date = date_literal(value);
     let value = date.map_or_else(|| rg_json_val(value), |day| Some(RgVal::I(day.into())));
-    let (Some(v), Some((min, max))) = (value, rg_bounds(field, rg, names)) else {
+    let (Some(v), Some((min, max))) = (value, rg_bounds(field, rg, columns)) else {
         return RgTruth::Unknown;
     };
     // A date constant says nothing about a column of plain numbers.
-    if date.is_some() && !rg_column_is_date(field, rg, names) {
+    if date.is_some() && !rg_column_is_date(field, rg, columns) {
         return RgTruth::Unknown;
     }
     truth_of(rg_interval_satisfies(op, &v, &min, &max))
@@ -2444,9 +2500,10 @@ fn rg_null_truth(
     field: &str,
     want_null: bool,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> RgTruth {
-    let nulls = names
+    let nulls = columns
+        .names
         .iter()
         .position(|name| !name.is_empty() && *name == field)
         .and_then(|index| rg.columns().get(index))
@@ -2467,15 +2524,15 @@ fn rg_null_truth(
 fn rg_pred_truth(
     pred: &ScanPredicate,
     rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    columns: &RgColumns,
 ) -> RgTruth {
     use ScanPredicate as P;
     match pred {
-        P::PruningOnly(inner) => rg_pred_truth(inner, rg, names),
+        P::PruningOnly(inner) => rg_pred_truth(inner, rg, columns),
         P::And(v) => {
             let mut t = RgTruth::Match;
             for p in v {
-                match rg_pred_truth(p, rg, names) {
+                match rg_pred_truth(p, rg, columns) {
                     RgTruth::NoMatch => return RgTruth::NoMatch,
                     RgTruth::Unknown => t = RgTruth::Unknown,
                     RgTruth::Match => {}
@@ -2490,7 +2547,7 @@ fn rg_pred_truth(
                 RgTruth::NoMatch
             };
             for p in v {
-                match rg_pred_truth(p, rg, names) {
+                match rg_pred_truth(p, rg, columns) {
                     RgTruth::Match => return RgTruth::Match,
                     RgTruth::Unknown => t = RgTruth::Unknown,
                     RgTruth::NoMatch => {}
@@ -2498,10 +2555,10 @@ fn rg_pred_truth(
             }
             t
         }
-        P::IsNull { field } => rg_null_truth(field, true, rg, names),
-        P::NotNull { field } => rg_null_truth(field, false, rg, names),
+        P::IsNull { field } => rg_null_truth(field, true, rg, columns),
+        P::NotNull { field } => rg_null_truth(field, false, rg, columns),
         P::IntegerIn { field, keys } => {
-            let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, names) else {
+            let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, columns) else {
                 return RgTruth::Unknown;
             };
             if keys.overlaps(lo, hi) {
@@ -2510,11 +2567,11 @@ fn rg_pred_truth(
                 RgTruth::NoMatch
             }
         }
-        P::Eq { field, value } => rg_leaf_truth(field, "eq", value, rg, names),
-        P::Lt { field, value } => rg_leaf_truth(field, "lt", value, rg, names),
-        P::Le { field, value } => rg_leaf_truth(field, "le", value, rg, names),
-        P::Gt { field, value } => rg_leaf_truth(field, "gt", value, rg, names),
-        P::Ge { field, value } => rg_leaf_truth(field, "ge", value, rg, names),
+        P::Eq { field, value } => rg_leaf_truth(field, "eq", value, rg, columns),
+        P::Lt { field, value } => rg_leaf_truth(field, "lt", value, rg, columns),
+        P::Le { field, value } => rg_leaf_truth(field, "le", value, rg, columns),
+        P::Gt { field, value } => rg_leaf_truth(field, "gt", value, rg, columns),
+        P::Ge { field, value } => rg_leaf_truth(field, "ge", value, rg, columns),
     }
 }
 
@@ -3989,15 +4046,16 @@ impl ParquetRows {
                         }
                     }
                 }
+                let columns = RgColumns::of(md.file_metadata(), names);
                 let mut keep = Vec::with_capacity(group_capacity);
                 for rg_idx in 0..md.num_row_groups() {
-                    match rg_pred_truth(pred, md.row_group(rg_idx), &names) {
+                    match rg_pred_truth(pred, md.row_group(rg_idx), &columns) {
                         RgTruth::NoMatch => {}
                         _ => keep.push(rg_idx),
                     }
                 }
                 if !budgeted {
-                    membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
+                    membership::prune(&ranged, md, &arrow_schema, &columns.names, pred, &mut keep)?;
                 }
                 single_selected_group = match keep.as_slice() {
                     [index] => Some(*index),
@@ -8447,7 +8505,8 @@ mod tests {
         let group = reader.metadata().row_group(0);
         let schema = batch.schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        let truth = |field: &str, op, value| rg_leaf_truth(field, op, &value, group, &names);
+        let truth =
+            |field: &str, op, value| rg_leaf_truth(field, op, &value, group, &rg_named(&names));
 
         for field in ["binary", "uuid", "wide", "long", "short"] {
             for op in ["eq", "lt", "le", "gt", "ge"] {
@@ -8573,7 +8632,7 @@ mod tests {
         let truth = |group: &RowGroupMetaData, text: &str| {
             let predicate = serde_json::from_str(text).unwrap();
             let predicate = crate::scan::predicate_from_json(&predicate).unwrap();
-            rg_pred_truth(&predicate, group, &["a"])
+            rg_pred_truth(&predicate, group, &rg_named(&["a"]))
         };
         let (yes, no, unknown) = (RgTruth::Match, RgTruth::NoMatch, RgTruth::Unknown);
         let (null, value) = (
@@ -8610,14 +8669,132 @@ mod tests {
             assert_eq!(truth(&group, &any), want, "{any}");
         }
         assert_eq!(
-            rg_pred_truth(&ScanPredicate::Or(vec![]), &group, &["a"]),
+            rg_pred_truth(&ScanPredicate::Or(vec![]), &group, &rg_named(&["a"])),
             unknown
         );
         // A name taken out of the pruning map decides nothing.
         let test = ScanPredicate::IsNull {
             field: String::new(),
         };
-        assert_eq!(rg_pred_truth(&test, &group, &[""]), unknown);
+        assert_eq!(rg_pred_truth(&test, &group, &rg_named(&[""])), unknown);
+    }
+
+    /// Columns of a file that declares no order.
+    fn rg_named<'a>(names: &[&'a str]) -> RgColumns<'a> {
+        RgColumns {
+            names: names.to_vec(),
+            ordered: vec![],
+            faulty_text: false,
+        }
+    }
+
+    /// Text bounds are limits, marked exact or not, where the file declares
+    /// their order. A value between a shortened bound and the full one stays.
+    #[test]
+    fn text_bounds_are_limits_without_a_mark() {
+        use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as Physical};
+        use parquet::data_type::ByteArray;
+        use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+        use parquet::file::statistics::{Statistics, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let column = Type::primitive_type_builder("t", Physical::BYTE_ARRAY)
+            .with_logical_type(Some(LogicalType::String))
+            .build()
+            .unwrap();
+        let root = Type::group_type_builder("schema").with_fields(vec![Arc::new(column)]);
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(root.build().unwrap())));
+        let typed = ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED);
+        let file = |order: Option<ColumnOrder>, writer: Option<&str>| {
+            let orders = order.map(|order| vec![order]);
+            FileMetaData::new(2, 1, writer.map(String::from), None, schema.clone(), orders)
+        };
+        let bytes = |data: &[u8]| ByteArray::from(data.to_vec());
+        let bounds = |min: &[u8], max: &[u8], exact: bool, old: bool| {
+            ValueStatistics::new(Some(bytes(min)), Some(bytes(max)), None, Some(0), old)
+                .with_min_is_exact(exact)
+                .with_max_is_exact(exact)
+        };
+        let truth = |file: &FileMetaData, bounds: ValueStatistics<ByteArray>, op, value: &str| {
+            let chunk = ColumnChunkMetaData::builder(schema.column(0))
+                .set_statistics(Statistics::ByteArray(bounds))
+                .build()
+                .unwrap();
+            let group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(vec![chunk])
+                .build()
+                .unwrap();
+            let columns = RgColumns::of(file, vec!["t"]);
+            rg_leaf_truth("t", op, &serde_json::json!(value), &group, &columns)
+        };
+        let (yes, no, unknown) = (RgTruth::Match, RgTruth::NoMatch, RgTruth::Unknown);
+
+        // "abcz" was cut to "abc" and raised to "abd".
+        let java = file(
+            Some(typed),
+            Some("parquet-mr version 1.13.1 (build db4183109)"),
+        );
+        for (op, value, want) in [
+            ("eq", "abcz", yes),
+            ("eq", "abd", yes),
+            ("eq", "abda", no),
+            ("eq", "aa", no),
+            ("gt", "abcz", yes),
+            ("gt", "abd", no),
+            ("ge", "abd", yes),
+            ("lt", "ab", no),
+            ("le", "ab", yes),
+        ] {
+            let found = truth(&java, bounds(b"ab", b"abd", false, false), op, value);
+            assert_eq!(found, want, "{op} {value}");
+        }
+        // A maximum cut inside a character is no text, and orders all the same.
+        for (value, want) in [("a\u{e9}", yes), ("a\u{100}", no)] {
+            let found = truth(&java, bounds(b"a", b"a\xc3\xff", false, false), "eq", value);
+            assert_eq!(found, want, "{value}");
+        }
+
+        // One bound is no interval, and neither are bounds the wrong way round.
+        let half = ValueStatistics::new(Some(bytes(b"a")), None, None, Some(0), false);
+        assert_eq!(truth(&java, half, "eq", "0"), unknown);
+        let turned = bounds(b"b", b"a", false, false);
+        assert_eq!(truth(&java, turned, "eq", "z"), unknown);
+
+        // The older fields and a file without an order need the mark.
+        let far = |file: &FileMetaData, exact, old| {
+            truth(file, bounds(b"a", b"b", exact, old), "eq", "z")
+        };
+        assert_eq!(far(&java, false, true), unknown);
+        for order in [
+            None,
+            Some(ColumnOrder::UNDEFINED),
+            Some(ColumnOrder::UNKNOWN),
+        ] {
+            assert_eq!(far(&file(order, None), false, false), unknown);
+            assert_eq!(far(&file(order, None), true, false), no);
+        }
+        assert_eq!(far(&file(Some(typed), None), false, false), no);
+
+        // A mark does not heal the bounds of a faulty writer.
+        for (writer, want) in [
+            ("parquet-go version 18.6.0", unknown),
+            ("parquet-go version 17.0.0", unknown),
+            ("parquet-go version 18.7.0-SNAPSHOT", unknown),
+            ("parquet-go version latest", unknown),
+            ("parquet-go version ", unknown),
+            ("parquet-go version 18.7.0", no),
+            ("parquet-go version 19.0.0", no),
+            (
+                "github.com/parquet-go/parquet-go version 0.25.0(build )",
+                no,
+            ),
+            ("parquet-cpp-arrow version 20.0.0", no),
+        ] {
+            for exact in [false, true] {
+                let found = far(&file(Some(typed), Some(writer)), exact, false);
+                assert_eq!(found, want, "{writer} {exact}");
+            }
+        }
     }
 
     /// A decimal's bounds in bytes count when the writer calls both exact. Some
@@ -8655,7 +8832,7 @@ mod tests {
                 .build()
                 .unwrap();
             let value = serde_json::json!({ "decimal": text });
-            rg_leaf_truth("amount", op, &value, &group, &["amount"])
+            rg_leaf_truth("amount", op, &value, &group, &rg_named(&["amount"]))
         };
         let bytes = |data: &[u8]| Some(ByteArray::from(data.to_vec()));
         // -1.00 to 5.00
@@ -8743,7 +8920,7 @@ mod tests {
         }
         let truth = |field: &str, op, micros: i64| {
             let moment = serde_json::json!({ "timestamp": micros });
-            rg_leaf_truth(field, op, &moment, group, &names)
+            rg_leaf_truth(field, op, &moment, group, &rg_named(&names))
         };
         let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
         assert_eq!(truth("milli", "ge", 1_000_000), yes);
