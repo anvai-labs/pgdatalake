@@ -17,8 +17,8 @@ It fails, writing nothing, when a crate has no licence expression, when an
 expression names a licence this file does not list, when a crate carries no
 licence file and is not named in WITHOUT_FILE, when a licence file is not
 UTF-8, when a line of a licence text opens like an entry's licence line (the
-package check counts those), when a field of an entry's heading holds a line
-break, or when the toolchain ships no library notices.
+package check counts those), when anything an entry writes on one line holds
+a line end, or when the toolchain ships no library notices.
 """
 import argparse
 import json
@@ -150,21 +150,29 @@ def render(packages, read=read_text):
                     f"Version 2.0, stands in this file under {apache_at}.", ""]
         for entry, text in texts:
             out += ["", f"--- {entry} ---", "", text.rstrip("\r\n"), ""]
-    # The package check counts the entries' licence lines against the first
-    # line's number, so no licence text may hold a line that opens like one.
+    # The package check counts the lines that open like an entry's licence
+    # line against the first line's number. No licence text may hold such a
+    # line, and nothing written on one line may hold a line end. A NUL counts
+    # as one: grep ends a line there.
     alike = [f"{package['name']} {package['version']}: a line of {entry} opens like an entry's licence line"
              for package, _, texts in entries for entry, text in texts
              if re.search(r"^Licence: ", text, flags=re.M)]
-    # Nor may a field of an entry's own heading: each is written on one line.
-    alike += [f"{package['name']} {package['version']}: its {field} holds a line break"
-              for package, expression, _ in entries
-              for field, value in (("name", package["name"]), ("version", package["version"]),
-                                   ("licence expression", expression),
-                                   ("repository", package.get("repository") or ""))
-              if "\n" in value or "\r" in value]
+    alike += [f"{package['name']} {package['version']}: {entry} holds a NUL"
+              for package, _, texts in entries for entry, text in texts if "\0" in text]
+    for package, expression, texts in entries:
+        fields = [("name", package["name"]), ("version", package["version"]),
+                  ("licence expression", expression), ("repository", package.get("repository") or "")]
+        fields += [("licence file path", entry) for entry, _ in texts]
+        alike += [f"{package['name']} {package['version']}: its {field} holds a line end"
+                  for field, value in fields if re.search(r"[\n\r\0]", value)]
+    text = "\n".join(out) + "\n"
+    # Whatever the checks above let through, the count itself must hold.
+    lines = len(re.findall(r"^Licence: ", text, flags=re.M))
+    if not alike and lines != len(entries):
+        alike.append(f"{lines} lines open like an entry's licence line, for {len(entries)} entries")
     if alike:
         raise ValueError("\n".join(alike))
-    return "\n".join(out) + "\n"
+    return text
 
 
 def library_notices(sysroot):

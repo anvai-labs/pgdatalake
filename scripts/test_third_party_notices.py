@@ -54,6 +54,10 @@ class NoticesTest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.tree = Tree(self.dir.name)
 
+    def fresh(self):
+        """Another tree, in a directory of its own."""
+        return Tree(tempfile.mkdtemp(dir=self.dir.name))
+
     def test_lists_normal_and_build_dependencies_and_their_files(self):
         t = self.tree
         t.add("alpha", "MIT OR Apache-2.0", {"LICENSE-MIT": "MIT text\n", "LICENSE-APACHE": APACHE,
@@ -170,19 +174,74 @@ class NoticesTest(unittest.TestCase):
                                     "--filter-platform", "test-triple"])
 
     def test_a_licence_text_cannot_pass_for_an_entry(self):
-        # every licence file of the crate is looked at, not the first alone
-        self.tree.add("tricky", "MIT", {"LICENSE": "plain text\n",
-                                        "NOTICE": "text\nLicence: not an entry\n"})
-        self.tree.link("pgdatalake-core", [("tricky", None)])
-        self.refused("tricky 1.0.0: a line of NOTICE opens like an entry's licence line")
+        # every licence file of the crate is looked at: the first, and the last
+        for files, named in (({"LICENSE": "text\nLicence: not an entry\n", "NOTICE": "plain\n"}, "LICENSE"),
+                             ({"LICENSE": "plain\n", "NOTICE": "text\nLicence: not an entry\n"}, "NOTICE")):
+            with self.subTest(files=files):
+                tree = self.fresh()
+                tree.add("tricky", "MIT", files)
+                tree.link("pgdatalake-core", [("tricky", None)])
+                with self.assertRaises(ValueError) as caught:
+                    tree.render()
+                self.assertIn(f"tricky 1.0.0: a line of {named} opens like an entry's licence line",
+                              str(caught.exception))
 
-    def test_a_heading_field_with_a_line_break_is_refused(self):
-        self.tree.add("broken", "MIT", {"LICENSE": "x\n"})
-        self.tree.link("pgdatalake-core", [("broken", None)])
-        self.tree.packages[-1]["repository"] = "https://example.test/x\nLicence: MIT"
-        self.refused("broken 1.0.0: its repository holds a line break")
-        self.tree.packages[-1]["repository"] = None
-        self.assertIn("broken 1.0.0\nLicence: MIT\n=", self.tree.render())
+    def test_nothing_written_on_one_line_holds_a_line_end(self):
+        for end in ("\n", "\r", "\0"):
+            for field, key, value in (("name", "name", f"bro{end}ken"),
+                                      ("version", "version", f"1.0{end}.0"),
+                                      ("licence expression", "license", f"MIT{end}OR Apache-2.0"),
+                                      ("repository", "repository", f"https://example.test/x{end}Licence: MIT")):
+                if end == "\0" and field == "licence expression":
+                    continue    # refused before this, as an unknown licence
+                with self.subTest(end=end, field=field):
+                    tree = self.fresh()
+                    tree.add("broken", "MIT", {"LICENSE": "x\n"})
+                    tree.link("pgdatalake-core", [("broken", None)])
+                    tree.packages[-1][key] = value
+                    with self.assertRaises(ValueError) as caught:
+                        tree.render()
+                    self.assertIn(f"its {field} holds a line end", str(caught.exception))
+        # a crate without a repository is no reason to skip the others, nor the first entry
+        tree = self.fresh()
+        tree.add("aaa-first", "MIT", {"LICENSE": "x\n"})
+        tree.add("later", "MIT", {"LICENSE": "x\n"})
+        tree.link("pgdatalake-core", [("aaa-first", None), ("later", None)])
+        tree.packages[-2]["repository"] = None
+        tree.packages[-1]["version"] = "1.0\n.0"
+        with self.assertRaises(ValueError) as caught:
+            tree.render()
+        self.assertIn("its version holds a line end", str(caught.exception))
+        tree.packages[-1]["version"] = "1.0.0"
+        tree.packages[-2]["name"] = "aaa\nfirst"
+        with self.assertRaises(ValueError) as caught:
+            tree.render()
+        self.assertIn("its name holds a line end", str(caught.exception))
+        tree.packages[-2]["name"] = "aaa-first"
+        self.assertIn("aaa-first 1.0.0\nLicence: MIT\n=", tree.render())
+
+    def test_a_licence_file_path_or_text_cannot_add_a_line(self):
+        tree = self.fresh()
+        tree.add("pathy", "MIT", {"sub\nLicence: MIT/LICENSE": "x\n"})
+        tree.link("pgdatalake-core", [("pathy", None)])
+        with self.assertRaises(ValueError) as caught:
+            tree.render()
+        self.assertIn("pathy 1.0.0: its licence file path holds a line end", str(caught.exception))
+        tree = self.fresh()
+        tree.add("nul", "MIT", {"LICENSE": "x\0Licence: MIT\n"})
+        tree.link("pgdatalake-core", [("nul", None)])
+        with self.assertRaises(ValueError) as caught:
+            tree.render()
+        self.assertIn("nul 1.0.0: LICENSE holds a NUL", str(caught.exception))
+
+    def test_the_count_of_licence_lines_is_the_count_of_entries(self):
+        tree = self.fresh()
+        tree.add("named", "MIT", {"LICENSE": "x\n"})
+        tree.link("pgdatalake-core", [("named", None)])
+        tree.packages[-1]["name"] = "Licence:"
+        with self.assertRaises(ValueError) as caught:
+            tree.render()
+        self.assertIn("lines open like an entry's licence line, for", str(caught.exception))
 
     def test_the_library_notices_are_the_toolchains_file(self):
         self.assertEqual(notices.LIBRARY_NOTICES, Path("share/doc/rust/COPYRIGHT-library.html"))
