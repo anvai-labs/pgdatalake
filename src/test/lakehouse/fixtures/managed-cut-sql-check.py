@@ -9,11 +9,12 @@ denied, expired and uncertifiable enrollments never emit a row.
 """
 
 import argparse
+import hashlib
 import importlib
 import json
 from pathlib import Path
 from time import sleep
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from publication_fixture import HDR, SEG, sql
 
@@ -24,6 +25,24 @@ login = importlib.import_module("scoped-read-check").login
 trino = restart.trino
 
 PROFILE = "lakehouse_publication_credentials"
+
+
+def retention_key(table, pin):
+    """The key of a cut's hold (module retention): the first 64 bits of
+    SHA-256(0x01 || table UUID || pin, big-endian), as pg_locks shows an
+    advisory lock on one bigint (classid high, objid low) and as SQL takes it."""
+    digest = hashlib.sha256(b"\x01" + UUID(table).bytes + int(pin).to_bytes(8, "big", signed=True)).digest()
+    key = int.from_bytes(digest[:8], "big")
+    return key >> 32, key & 0xFFFFFFFF, int.from_bytes(digest[:8], "big", signed=True)
+
+
+def holds(db, pid):
+    """The advisory locks of one backend: (classid, objid, mode), single-bigint keys only."""
+    rows = sql(db, f"""
+        SELECT classid::bigint, objid::bigint, mode FROM pg_locks
+        WHERE locktype = 'advisory' AND objsubid = 1 AND granted AND pid = {pid}
+        ORDER BY 1, 2""")
+    return [(int(a), int(b), mode) for a, b, mode in (row.split("|") for row in rows.splitlines())]
 
 
 def reader_mapping(db, reader, server):
@@ -197,6 +216,21 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                             assert len(reads) - scan_reads == 3, reads[scan_reads:]
                             assert reads[scan_reads:] == [(route, "Bearer fixture-read")] * 3, reads
                             assert len(posts) == 1
+
+                            # The hold (module retention): each cut holds one
+                            # shared advisory lock on the key of its table
+                            # and pin, and no other. Two readers of one pin
+                            # share it; an exclusive taker is kept out.
+                            pids = {r: int(r("SELECT pg_backend_pid()")[0])
+                                    for r in (before_r, between_r, fresh_r)}
+                            for scanner, _, pin, _ in expected:
+                                high, low, _ = retention_key(table, pin)
+                                assert holds(db, pids[scanner]) == [(high, low, "ShareLock")], \
+                                    (pin, holds(db, pids[scanner]))
+                            for pin in (parent, child):
+                                assert sql(db, f"SELECT pg_try_advisory_xact_lock({retention_key(table, pin)[2]})") == "f"
+                            print(json.dumps({"case": "retention-hold", "pins": [int(parent), int(child)],
+                                              "holders": 3}), flush=True)
 
                             # Managed COUNT red case: bound COUNT must
                             # produce the same multiplicity as the
@@ -437,10 +471,52 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                                               "rc3_gets": len(reads) - rc3_reads}),
                                   flush=True)
 
+                        # The hold belongs to the transaction. Taken by a
+                        # statement inside a savepoint, or by the first FETCH
+                        # of an older cursor inside one, it outlives the
+                        # savepoint's rollback and the cursor, and ends with
+                        # the transaction.
+                        with login(db, reader) as direct:
+                            pid = int(direct("SELECT pg_backend_pid()")[0])
+                            direct("BEGIN")
+                            direct("SAVEPOINT inner_cut")
+                            assert direct("SELECT count(*) FROM events") == ["3"]
+                            pin = json.loads(direct("SELECT lakehouse.managed_read_cut_evidence()")[0])["pin"]
+                            high, low, signed = retention_key(table, pin)
+                            assert holds(db, pid) == [(high, low, "ShareLock")], holds(db, pid)
+                            direct("ROLLBACK TO inner_cut")
+                            assert holds(db, pid) == [(high, low, "ShareLock")], holds(db, pid)
+                            assert sql(db, f"SELECT pg_try_advisory_xact_lock({signed})") == "f"
+                            direct("COMMIT")
+                            assert holds(db, pid) == [], holds(db, pid)
+                        with login(db, reader) as older:
+                            pid = int(older("SELECT pg_backend_pid()")[0])
+                            older("BEGIN")
+                            older("DECLARE older_cut CURSOR FOR SELECT id FROM events")
+                            assert holds(db, pid) == [], holds(db, pid)
+                            older("SAVEPOINT inner_fetch")
+                            assert len(older("FETCH 1 IN older_cut")) == 1
+                            assert holds(db, pid) == [(high, low, "ShareLock")], holds(db, pid)
+                            older("ROLLBACK TO inner_fetch")
+                            assert holds(db, pid) == [(high, low, "ShareLock")], holds(db, pid)
+                            assert len(older("FETCH ALL IN older_cut")) == 2
+                            older("CLOSE older_cut")
+                            assert holds(db, pid) == [(high, low, "ShareLock")], holds(db, pid)
+                            older("COMMIT")
+                            assert holds(db, pid) == [], holds(db, pid)
+                        print(json.dumps({"case": "retention-hold-savepoint", "pin": pin}), flush=True)
+
                         # Release the held snapshots (their AccessShare
                         # locks would block the rotation's exclusive lock).
+                        held_before = holds(db, pids[before_r])
+                        assert len(held_before) == 1, held_before
                         before_r("COMMIT")
+                        assert holds(db, pids[before_r]) == []
+                        assert holds(db, pids[between_r]) == held_before
                         between_r("COMMIT")
+                        assert holds(db, pids[between_r]) == []
+                        # with its last holder gone the key is free
+                        assert sql(db, f"SELECT pg_try_advisory_xact_lock({retention_key(table, parent)[2]})") == "t"
 
                         # Denied and expired scans decline with zero origin
                         # requests.
