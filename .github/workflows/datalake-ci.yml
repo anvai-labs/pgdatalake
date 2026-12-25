@@ -530,6 +530,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-analyze-visible-check.py
           python3 src/test/lakehouse/fixtures/writer-options-check.py
           python3 src/test/lakehouse/fixtures/file-inventory-check.py
+          # the read-only orphan-candidate report (module retention, step 2)
+          python3 src/test/lakehouse/fixtures/orphan-report-check.py
           # FDW direct append, opt-in per table: F1-F11 of module 05b against a commit-capturing origin
           python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py
           python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py

@@ -40,6 +40,7 @@ lakehouse_sources = files(fs.read('stock/SHARED_SOURCES').split())
 lakehouse_sources += files(
   'tableam.c',
   'publisher.c',
+  'orphan_report.c',
   'publish_policy.c',
   'managed_credentials.c',
   'managed_lookup.c',
@@ -102,7 +103,7 @@ if host_system == 'darwin'
 endif
 
 install_data(
-  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--1.48--0.1.sql'],
+  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--0.7--0.8.sql', 'lakehouse--1.48--0.1.sql'],
   install_dir: dir_data_extension,
 )
 

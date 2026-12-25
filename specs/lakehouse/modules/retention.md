@@ -16,7 +16,7 @@ removal is deleting.
 | What a missing object raises | Path-dependent. A bound FDW scan start (`fdw.c`) raises `LD001` for an absent manifest list or manifest, and `0A000` when the metadata object is absent; an unbound FDW scan start raises `08000` for either (`fdw.c`). A managed cut raises `0A000` when the metadata object is absent at its observe step, and `55000` when it plans over an absent manifest list or manifest (`tableam.c`). `55000` comes from the selection and exact-plan steps (`tableam.c`), `08000` from FDW statistics planning (`fdw_stats.c`), `58030` from a managed scan's task open (`tableam.c`) and from an FDW scan's task open (`fdw_exec.c`), and `22000` from a row read after the task is open or from a foreign table's ANALYZE (`tableam.c`, `fdw_exec.c`, `fdw_analyze.c`). No managed step reaches `LD001`: the observe remap turns an absent metadata object into an observation failure, the exact-plan step raises `55000` over an absent manifest list or manifest, and the pending proof collapses its failures. The task-open and row-read paths still collapse a missing object; the next slice carries the status through them. The [read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py) pins each of these on a loopback origin. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
-| The enumeration of what a table references | In the Rust core, read-only (`retention.rs`): the walk of step 2 under [Maintenance](#maintenance), a complete listing under the table's location, and the listed objects that nothing references. No SQL reaches it, and nothing deletes. See [Delivery order](#delivery-order). |
+| The enumeration of what a table references | In the Rust core, read-only (`retention.rs`): the walk of step 2 under [Maintenance](#maintenance), a complete listing under the table's location, and the listed objects that nothing references. `lakehouse.orphan_candidates()` reports them (extension 0.8, [the report](#the-orphan-candidate-report)); nothing deletes. See [Delivery order](#delivery-order). |
 | The publication key | The legacy staged publisher takes `pg_advisory_xact_lock(relid)` (`publisher.c`). No path takes `publication_key`: the bound publisher and the FDW direct writer take no publication-key lock. Binpack compaction (`rewrite_data_files.c`, #308) takes the legacy publisher's advisory lock on a managed table and no publication key. *(Corrected 2026-12-22: this row said compaction was not implemented.)* |
 
 A managed cut selects an Iceberg pin and reads published base objects beside
@@ -384,7 +384,7 @@ Removal is the last step, and each step before it lands with its own tests.
 | Step | What lands | State |
 |---|---|---|
 | 1 | The enumeration, the listing and the candidates, in the Rust core. Read-only. | Landed with this section (2026-12-22). |
-| 2 | A read-only SQL report of orphan candidates for a table its owner names. | Not started. Needs an extension version. |
+| 2 | A read-only SQL report of orphan candidates for a table its owner names. | Landed 2026-12-24 as extension 0.8, in the fork: [the report](#the-orphan-candidate-report). Not for a bound read server, and not in the stock package. |
 | 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | Not started. |
 | 4 | The publication key on every writer, the durable reservations and the maintenance fence of [Publication and orphan removal](#publication-and-orphan-removal). | Not started. |
 | 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
@@ -426,6 +426,61 @@ Step 1 fixes three rules that every later step inherits.
   needs the proof.
 
 The enumeration is a host capability: the Reader build does not carry it.
+
+### The orphan-candidate report
+
+```sql
+SELECT * FROM lakehouse.orphan_candidates('sales.orders', older_than => '7 days',
+                                          max_objects => 100000);
+-- file_path | file_size_in_bytes | last_modified
+```
+
+Step 2. `orphan_report.c` resolves the table as the file inventory does and
+`ffi/orphans.rs` runs the three functions of step 1.
+
+- **Who.** The table's owner, after an administrator grants EXECUTE: PUBLIC
+  has none. The caller needs what the file inventory needs: SELECT on the
+  table, and for a foreign table USAGE on its server and a user mapping of
+  their own.
+- **What it reads.** The catalog is asked for the table, never a kept
+  answer. The table's location is listed once. The catalog is then asked
+  again, and the metadata it names now is walked: each manifest list and
+  each manifest once. When it names the same metadata file as before the
+  listing, the bytes fetched then are walked: a metadata file is written
+  once, and a store where one is rewritten in place is not supported. A file committed while the listing ran is therefore
+  referenced by the walk and is not reported. A listed object outside the
+  location the walk found refuses the table, so a table that moved in
+  between to a location that does not hold the listed one is refused.
+- **What it returns.** Each listed object that the walk does not reference
+  and that was last modified more than `older_than` before the call. The
+  time of the call is the database server's and the time of modification
+  is the object store's, so a difference between the two clocks moves the
+  margin by as much. `older_than` is the caller's margin for uploads
+  in progress; with `'0'` an upload that has not committed is returned too.
+- **Refusals.** The rules of step 1, as one error and no rows: `0A000` for
+  a table with more than `max_objects` listed or referenced objects, a
+  metadata file over 8 MiB, a manifest or manifest list over 64 MiB, or a
+  name, manifest or location the enumeration refuses; `58P01` when a
+  metadata file, manifest list or manifest the table names is absent;
+  `42P01` when the catalog does not know the table; `42501` when the object
+  store denies the read of one of those files; `08000` for any other
+  failure to read. Among those are a catalog that refuses the caller's
+  token, a listing the store denies, a user mapping without the storage
+  keys the store needs, and a listed key the storage client cannot take
+  (an empty or dot segment, or a control character): the last is a lasting state of the bucket
+  that reads as a failure, where the same name in a manifest is `0A000`. An infinite `older_than` or one with a
+  negative field (`'1 day -1 hour'` too), a `max_objects` outside 1 to
+  1,000,000 and a NULL argument are refused with `22023` before any
+  request. The ceiling is there because the listing and the referenced set
+  are held in memory PostgreSQL does not account for.
+- **What it does not say.** A returned object is a candidate. Ownership is
+  not proved: an object of another table whose location lies under this one
+  is returned as well. Nothing is deleted, and no function of this version
+  deletes.
+- **Not yet.** A foreign table on a bound read server is refused with
+  `0A000`: the bound observation keeps neither the metadata location nor a
+  storage handle for the walk. The stock package does not carry the
+  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: a cancel, a termination or a fast shutdown waits for the one in flight, and for any that follow it before the first fetch, with the table's lock held. A call does not return to PostgreSQL between its steps, so until it ends its backend also takes no part in an operation that waits for every backend, such as `DROP DATABASE` of another database.
 
 ## Acceptance
 

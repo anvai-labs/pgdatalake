@@ -34,7 +34,8 @@ $$;
 -- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
 -- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
 -- lakehouse--0.4--0.5.sql, 2026-12-19; 0.6 with lakehouse--0.5--0.6.sql,
--- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23); bump it in the same commit that adds
+-- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23; 0.8 with
+-- lakehouse--0.7--0.8.sql, 2026-12-24); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -329,5 +330,12 @@ SELECT p.oid::regprocedure AS function, p.provolatile, p.proisstrict
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'lakehouse' AND p.proname IN ('publish_policy', 'publication_due')
  ORDER BY 1::text;
+
+-- 0.8's object (module retention, step 2): the orphan-candidate report,
+-- not executable by PUBLIC; orphan-report-check.py pins what it answers
+SELECT p.oid::regprocedure AS function, p.provolatile, p.proretset,
+       has_function_privilege('public', p.oid, 'EXECUTE') AS public_may_execute
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname = 'orphan_candidates';
 
 DROP EXTENSION lakehouse;

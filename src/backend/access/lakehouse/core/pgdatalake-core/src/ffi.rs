@@ -22,6 +22,8 @@ mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
 pub use rewrite::*;
+mod orphans;
+pub use orphans::*;
 #[cfg(all(test, target_os = "linux", feature = "host-integration"))]
 mod instance_tests;
 #[cfg(test)]
