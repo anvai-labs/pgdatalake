@@ -22,6 +22,8 @@ jobs:
         run: |
           python3 scripts/check_shared_sources.py --check-list
           prove -v scripts/test_postgres_sync.sh
+      - name: Check the third-party notices generator
+        run: python3 -B -m unittest discover -s scripts -p test_third_party_notices.py -v
       - name: Check shared module contract examples
         run: python3 src/test/lakehouse/test_contract_vectors.py -v
       - name: Check the core allowlist against the tree

@@ -51,5 +51,5 @@ COPY --from=build /out/ /
 LABEL org.opencontainers.image.title="Anvai Lake stock package" \
       org.opencontainers.image.description="PostgreSQL 19 with the lakehouse extension: Iceberg tables through a foreign data wrapper" \
       org.opencontainers.image.source="https://github.com/anvai-labs/pgdatalake"
-# No licence label: the module links third-party Rust code whose notices this
-# image does not carry yet. It is not for redistribution (see the README).
+# No licence label: the module links third-party Rust code under many
+# licences. Their notices are installed with the package (see the README).

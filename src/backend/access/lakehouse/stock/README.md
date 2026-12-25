@@ -32,7 +32,7 @@ Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens o
 
 `scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres:19` container that way and creates the extension.
 
-Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically, and neither the image nor the tarball carries their licence notices yet, so these artifacts are for testing a build, not for redistribution. Publishing waits for those notices and for a release rule in [RULES](../../../../../specs/lakehouse/RULES.md).
+Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes their notices to `lakehouse-third-party-notices.txt` and installs it with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry it; `collect` refuses a tarball without it ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)). The file covers the Rust crates only: it lists each crate's licence expression and the licence files its package carries, and it is not a legal review of them. The notices of PostgreSQL and of the base image's own packages are those the base image carries.
 
 ## Build from source
 

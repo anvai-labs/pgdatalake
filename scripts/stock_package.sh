@@ -110,6 +110,12 @@ collect)
     fi
     [ "$(member_times "$tarball")" = "$committed" ] \
         || { echo "FAIL: not every member of the tarball is dated with the commit ($committed)" >&2; exit 1; }
+    # RULES §9: no artifact without the notices of the crates it is built from.
+    notices=$(grep -E '/lakehouse-third-party-notices\.txt$' "$work/members" || true)
+    [ "$(printf '%s\n' "$notices" | grep -c .)" = 1 ] \
+        || { echo "FAIL: the tarball does not carry exactly one third-party notices file" >&2; exit 1; }
+    tar -xzOf "$tarball" "$notices" | grep -q '^The module is built from the [1-9][0-9]* third-party Rust crates below\.$' \
+        || { echo "FAIL: the third-party notices file names no crates" >&2; exit 1; }
     python3 scripts/reader_conformance.py build "$work/candidate" >/dev/null
     cp "$work/candidate/pgdatalake-pg19-fdw-source-v1.zip" "$out/anvai-lake-fdw-$label-source.zip"
     (cd "$out" && sha256sum -- * > SHA256SUMS)

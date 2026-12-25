@@ -3,6 +3,9 @@
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
 DATA = lakehouse--0.1-fdw.sql lakehouse--1.5-fdw--0.1-fdw.sql
+# The notices of the third-party crates the module is built from (RULES §9),
+# generated below and installed with the package's documentation.
+DOCS = .pgdatalake-build/lakehouse-third-party-notices.txt
 # The fork's Meson target consumes the same source manifest.
 shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
@@ -17,6 +20,7 @@ rust_dir := $(CURDIR)/.pgdatalake-build
 CARGO_TARGET_DIR ?= $(rust_dir)/target
 header := $(rust_dir)/pg_datalake_core.h
 archive := $(rust_dir)/libpgdatalake_core.a
+notices := $(rust_dir)/lakehouse-third-party-notices.txt
 
 PG_CPPFLAGS = -DLAKEHOUSE_STOCK_FDW -I$(lake_dir) -I$(rust_dir)
 SHLIB_LINK = $(archive) -lpthread -ldl -lm
@@ -52,6 +56,12 @@ $(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake
 	env -u MAKEFLAGS -u MFLAGS python3 "$(lake_dir)/rust_build.py" --manifest-dir "$(lake_dir)/core" \
 	    --target-dir "$(abspath $(CARGO_TARGET_DIR))" --out-dir "$(rust_dir)"
 	@touch "$(header)" "$(archive)"
+
+# After the archive: the build has fetched the sources of every locked crate.
+all: $(notices)
+$(notices): $(archive) $(lake_dir)/third_party_notices.py $(lake_dir)/core/Cargo.lock
+	env -u MAKEFLAGS -u MFLAGS python3 "$(lake_dir)/third_party_notices.py" \
+	    --manifest-dir "$(lake_dir)/core" --out "$@"
 
 .PHONY: check-shared-sources
 check-shared-sources: $(header)
