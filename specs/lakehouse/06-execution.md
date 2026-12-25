@@ -95,8 +95,8 @@ types, and collations whose semantics the byte-order pruner can model:
   the rules of the element type, but a list of booleans is not sent. A NULL in
   the list is left out, as it can never make the condition true, and a list
   without any other item stays local, like `ALL`. An equality list of `int4` or
-  `int8` without a NULL also goes as a membership, by which Bloom filters
-  decide. An `OR` or a list of more than 64 parts is not
+  `int8` also goes as a membership, by which Bloom filters decide, when it has
+  one dimension, no NULL, and no item outside the type of the column. An `OR` or a list of more than 64 parts is not
   sent, and neither is a condition with more than 16 levels of `OR` and `AND`. The
   JSON parsers of the reader and of a worker stop at 128 levels, of which each
   of these takes two and the plan around them some; 16 leaves a wide margin. `IS NULL` and `IS NOT NULL` of a column are admitted as

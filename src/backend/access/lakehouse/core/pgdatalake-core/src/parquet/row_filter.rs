@@ -845,7 +845,24 @@ mod tests {
                 let sliced = RowFilter::compile(p, &["a", "b", "f"]).keeps(&part, &[0, 1, 2]);
                 assert_eq!(whole.map(|m| m.slice(from, 7 - from)), sliced, "{p:?}");
             }
-            let mask = RowFilter::compile(p, &["a", "b", "f"]).keeps(&batch, &[0, 1, 2])?;
+            // A file may hold the columns of the projection in another order,
+            // beside columns of the same types.
+            let place = |index: usize| batch.column(index).clone();
+            let moved = RecordBatch::try_from_iter([
+                ("b", place(1)),
+                ("d", Arc::new(StringArray::from(vec!["-"; 7])) as ArrayRef),
+                ("f", place(2)),
+                ("c", Arc::new(Int32Array::from(vec![-1; 7])) as ArrayRef),
+                ("a", place(0)),
+            ])
+            .unwrap();
+            let filter = RowFilter::compile(p, &["a", "b", "f"]);
+            assert_eq!(
+                filter.keeps(&moved, &[4, 0, 2]),
+                filter.keeps(&batch, &[0, 1, 2]),
+                "{p:?}"
+            );
+            let mask = filter.keeps(&batch, &[0, 1, 2])?;
             Some(mask.iter().map(|k| if k { '1' } else { '.' }).collect())
         };
         let any = ScanPredicate::Or;
