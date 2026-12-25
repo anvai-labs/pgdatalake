@@ -23,7 +23,8 @@ def sql(db, statement, error=None, app="ledger_check"):
 
 
 # A plan reads the snapshot's manifest metrics by default (module 06d): it costs
-# two catalog requests per table and, on a backend's first look at a pointer,
+# a load-table request per table (and the catalog's configuration when neither
+# the plan nor the backend has it; spec 23 §4) and, on a backend's first look at a pointer,
 # one walk. A fixture whose subject is not the planner statistics — a request
 # ledger, a plan designed on the default estimates — runs its statements on the
 # recorded source, so that they keep meaning what they pin.

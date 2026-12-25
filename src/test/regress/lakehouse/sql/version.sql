@@ -13,12 +13,31 @@ SELECT lakehouse.version()
 -- pg_datalake_core_version(); it is a single value for both faces.
 SELECT lakehouse.version() = lakehouse.version() AS stable;
 
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_settings
+                  WHERE name = 'lakehouse.join_count_estimates'
+                    AND boot_val = 'off' AND context = 'superuser'
+                    AND short_desc LIKE '%before grouping%'
+                    AND extra_desc LIKE '%runtime join-key pruning%'
+                    AND extra_desc LIKE '%input relation changes%') THEN
+    RAISE EXCEPTION 'unexpected join count experiment settings';
+  END IF;
+END
+$$;
+
 -- Fresh-install schema completeness (TDD for the stale-default bug): a plain
--- CREATE EXTENSION must land on the CURRENT chain top, carrying the newest
+-- CREATE EXTENSION must land on the CURRENT version, carrying the newest
 -- SQL objects. default_version in lakehouse.control tracks the highest
--- lakehouse--<v>--<v+1>.sql; bump it in the same commit that adds a script.
--- (count_elision.out's ALTER EXTENSION UPDATE notice also follows
--- default_version — update that expectation in the same commit.)
+-- version a script reaches (0.1 when the pre-release versions 1.0-1.48 were
+-- collapsed into lakehouse--0.1.sql, 2026-12-17; 0.2 with
+-- lakehouse--0.1--0.2.sql, 2026-12-18; 0.3 with lakehouse--0.2--0.3.sql,
+-- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
+-- lakehouse--0.4--0.5.sql, 2026-12-19; 0.6 with lakehouse--0.5--0.6.sql,
+-- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23; 0.8 with
+-- lakehouse--0.7--0.8.sql, 2026-12-24); bump it in the same commit that adds
+-- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
+-- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -26,7 +45,114 @@ SELECT count(DISTINCT routine_name) AS newest_sql_objects
  WHERE routine_schema = 'lakehouse'
    AND routine_name IN ('shadow_integer_join_rows', 'shadow_integer_join_sample', 'shadow_plan_nodes',
                          'table_auto_publish', 'legacy_publish_pending',
-                         'ledger_drop_legacy_segments');
+                         'ledger_drop_legacy_segments', 'refresh_distinct', 'cache_memory_stats');
+
+-- 0.2's newest objects: the ledger's knowledge of main, ordered by the
+-- sequence numbers of the verified proposals (04b, "A lost tail on a bound
+-- table"), all restricted from PUBLIC, and the table the trigger fills.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid IN ('lakehouse.load_managed_publication_chain(uuid)'::regprocedure,
+               'lakehouse.proposal_sequence_number(bytea, bigint)'::regprocedure,
+               'lakehouse.record_publication_verified_recency()'::regprocedure)
+ ORDER BY proname;
+SELECT tgname, tgenabled FROM pg_trigger
+ WHERE tgrelid = 'lakehouse.publication_claims'::regclass
+   AND tgname = 'publication_verified_recency';
+
+-- 0.3's newest objects (04b, "A lost tail on a bound table", stage 2): a
+-- carrier refusal holds its operation. The dispatcher records it (any role
+-- may call the recorder, which acts only for the send grant's role), only
+-- the operator releases it, which PUBLIC cannot; discovery
+-- reports a held refusal as 'hold'; a bound claim holds 1 to 256 members at
+-- both claim entry points, and only such a claim is stamped.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid IN ('lakehouse.publication_stamp_ledger(uuid)'::regprocedure,
+               'lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure,
+               'lakehouse.release_publication_refusal(uuid)'::regprocedure)
+ ORDER BY proname;
+SELECT format_type(atttypid, atttypmod) AS refused_snapshot_type
+  FROM pg_attribute
+ WHERE attrelid = 'lakehouse.publication_claims'::regclass AND attname = 'refused_snapshot_id';
+SELECT pg_get_functiondef('lakehouse.discover_managed_publication_claims(uuid, integer)'::regprocedure)
+         LIKE '%WHEN c.refused_snapshot_id IS NOT NULL THEN ''hold''%' AS discovery_holds_refusals,
+       pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
+         LIKE '%''ledger_id'', lakehouse.publication_stamp_ledger(op)%' AS scope_names_the_ledger,
+       pg_get_functiondef('lakehouse.load_native_send_scope(uuid, bigint)'::regprocedure)
+         NOT LIKE '%''ledger_id'', lakehouse.ledger_identity()%' AS scope_leaves_wide_claims_unstamped,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS refusal_record_flushes_locally,
+       pg_get_functiondef('lakehouse.claim_publication_inputs(uuid, uuid, uuid, oid, bigint[], uuid)'::regprocedure)
+         LIKE '%most := CASE WHEN binding IS NULL THEN 1024 ELSE 256 END%' AS claim_entry_caps_bound,
+       pg_get_functiondef('lakehouse.record_publication_refusal(uuid, bigint, bigint)'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS recorder_requires_current_grant;
+SELECT lakehouse.claim_managed_publication('00000000-0000-0000-0000-000000000001',
+                                          array(SELECT generate_series(1, 257)::bigint));
+
+-- 0.4's newest object (04b, "A lost tail on a bound table", stage 3): the
+-- members a carrier of this ledger already holds are adopted there and the
+-- claim is released for the remainder. Any role may call it, it flushes
+-- locally, and it writes no attempt and verifies nothing.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid = 'lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure;
+SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS adoption_flushes_locally,
+       pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%DELETE FROM lakehouse.publication_claims WHERE operation_id = op%' AS adoption_releases_claim,
+       pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         NOT LIKE '%INSERT INTO lakehouse.publication_attempts%' AS adoption_writes_no_attempt,
+       pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         NOT LIKE '%verified_snapshot_id = snapshot%' AS adoption_verifies_nothing;
+-- The adoption verifies nothing, so an unexpired send grant is its only fence.
+SELECT pg_get_functiondef('lakehouse.adopt_carried_members(uuid, bigint, bigint, bigint[])'::regprocedure)
+         LIKE '%g.expires_at > clock_timestamp()%' AS adoption_requires_unexpired_grant;
+
+-- 0.5's newest object (04b, "A lost tail on a bound table", stage 4): a
+-- drained table is enrolled again as a new lineage anchored at the lake head
+-- the operator attests. Operator-only: it reads the staged rows to check the
+-- drain and writes none, and the old lineage keeps its rows, anchor and history.
+SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS public_exec
+  FROM pg_proc
+ WHERE oid = 'lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure;
+SELECT pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%re-enrollment requires every bound row of the table to be published%'
+             AS reenrol_requires_drain,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%re-enrollment requires no open publication for the table%'
+             AS reenrol_requires_no_open_claim,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%UPDATE lakehouse.lakehouse_delta_segments%'
+         AND pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%DELETE FROM lakehouse.lakehouse_delta_segments%'
+         AND pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         NOT LIKE '%INSERT INTO lakehouse.lakehouse_delta_segments%' AS reenrol_writes_no_row,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%INSERT INTO lakehouse.managed_read_anchors%' AS reenrol_anchors_the_head;
+-- The procedure runs under a fixed search_path, as enrolment does, and,
+-- unlike enrolment, as its owner: an operator who is neither a superuser nor
+-- the extension's owner needs USAGE on the schema and EXECUTE, and nothing
+-- else (the re-enrolment fixture pins the calls).
+SELECT proname, prosecdef, coalesce(proconfig, '{}') AS config
+  FROM pg_proc
+ WHERE oid = 'lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure;
+-- A head this ledger published above is refused, by its attempts and by its
+-- record of what it verified; a lookup approval follows the table, a read
+-- grant that can no longer be given is reported, and the record is flushed
+-- locally like every ledger record.
+SELECT pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%this ledger published snapshot % above the attested snapshot%'
+             AS reenrol_requires_current_head,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%verified a publication of the table after the attested snapshot%'
+             AS reenrol_requires_newest_verified,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%INSERT INTO lakehouse.publication_lookup_grants%' AS reenrol_carries_lookup_grants,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%read_grants_not_carried%' AS reenrol_reports_uncarried_grants,
+       pg_get_functiondef('lakehouse.reenrol_managed_capture(regclass, uuid, uuid, bigint)'::regprocedure)
+         LIKE '%SET LOCAL synchronous_commit TO local%' AS reenrol_flushes_locally;
 
 -- 1.32's newest objects: the ledger identity (spec 15 §4.3.1) and its
 -- accessor. A configuration SEQUENCE the script mints: the identity must
@@ -110,6 +236,39 @@ INSERT INTO shadow_fact SELECT i % 2, 'x' FROM generate_series(1, 100) AS i;
 ANALYZE shadow_fact;
 SELECT lakehouse.shadow_integer_join_rows('shadow_fact', 'k', ARRAY[1, 1, NULL]::bigint[]) = 100
        AS duplicate_pairs;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_settings
+                  WHERE name = 'lakehouse.join_count_capture'
+                    AND boot_val = 'off' AND context = 'superuser') THEN
+    RAISE EXCEPTION 'scan count capture must be opt-in';
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_settings
+                  WHERE name = 'lakehouse.join_count_session'
+                    AND boot_val = 'off' AND context = 'superuser') THEN
+    RAISE EXCEPTION 'session join counts must be opt-in';
+  END IF;
+  IF current_setting('lakehouse.join_count_estimates') <> 'off' THEN
+    RAISE EXCEPTION 'join count estimates must be opt-in';
+  END IF;
+END
+$$;
+-- Complete frequencies distinguish an absent key from a sample gap.
+DO $$
+BEGIN
+  IF lakehouse.shadow_integer_join_sample(
+      '{"fact_rows":100,"complete_counts":[[4,30],[7,60],[null,10]],
+        "build_keys":[4,4,9,null]}') IS DISTINCT FROM 60::float8 OR
+     lakehouse.shadow_integer_join_sample(
+      '{"fact_rows":100,"complete_counts":[[4,30],[7,60],[null,10]],
+        "build_keys":[9]}') IS DISTINCT FROM 0::float8 OR
+     lakehouse.shadow_integer_join_sample(
+      '{"fact_rows":100,"complete_counts":[[4,30]],"build_keys":[9]}') IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'wrong complete-frequency join estimate';
+  END IF;
+END
+$$;
 CREATE ROLE shadow_stats_reader;
 GRANT USAGE ON SCHEMA lakehouse TO shadow_stats_reader;
 GRANT SELECT (label) ON shadow_fact TO shadow_stats_reader;
@@ -138,5 +297,45 @@ SELECT * FROM lakehouse.shadow_full_pass_io(
   '{"target":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
     "samples":[{"scope":{"visibility":"role","coverage":"pin+fields","reader_profile":"cold"},
     "execution_id":"first","completed_full_pass":true,"logical_requests":8,"body_bytes":1024}]}');
+
+-- 0.6's objects (module 04c, slice 3): the publisher's state table is
+-- internal, the status view is public and a security barrier, and the retry
+-- rule is min(2^n, 300) seconds after the last failed attempt.
+SELECT has_table_privilege('public', 'lakehouse.publisher_state', 'SELECT') AS state_public,
+       has_table_privilege('public', 'lakehouse.publication_status', 'SELECT') AS status_public,
+       (SELECT reloptions FROM pg_class
+         WHERE oid = 'lakehouse.publication_status'::regclass) AS status_options,
+       (SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+         WHERE c.oid = 'lakehouse.publisher_state'::regclass) AS state_am;
+SELECT n,
+       lakehouse.publisher_retry_after('2026-01-01 00:00:00+00', n)
+         - '2026-01-01 00:00:00+00'::timestamptz AS backoff
+  FROM (VALUES (0), (1), (2), (8), (9), (40), (NULL)) v(n) ORDER BY n;
+SELECT attname, format_type(atttypid, atttypmod) AS type
+  FROM pg_attribute
+ WHERE attrelid = 'lakehouse.publication_status'::regclass AND attnum > 0
+ ORDER BY attnum;
+-- no pending work and no attempt: no row, and the due rule is false for it
+SELECT count(*) AS status_rows FROM lakehouse.publication_status;
+SELECT lakehouse.publication_due(NULL, NULL) AS due_null,
+       lakehouse.publication_due(now() - interval '1 day', 0) AS due_by_age,
+       lakehouse.publication_due(now(), 0) AS due_fresh_small,
+       lakehouse.publication_due(now(), 9223372036854775807) AS due_by_size;
+SELECT evtname, evtevent FROM pg_event_trigger
+ WHERE evtname = 'lakehouse_publisher_state_drop_gc';
+
+-- 0.7's objects (module 04c): what applies to a table, and the due rule
+-- under it; publish_policy.sql pins what they answer
+SELECT p.oid::regprocedure AS function, p.provolatile, p.proisstrict
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname IN ('publish_policy', 'publication_due')
+ ORDER BY 1::text;
+
+-- 0.8's object (module retention, step 2): the orphan-candidate report,
+-- not executable by PUBLIC; orphan-report-check.py pins what it answers
+SELECT p.oid::regprocedure AS function, p.provolatile, p.proretset,
+       has_function_privilege('public', p.oid, 'EXECUTE') AS public_may_execute
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname = 'orphan_candidates';
 
 DROP EXTENSION lakehouse;

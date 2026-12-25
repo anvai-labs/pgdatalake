@@ -5,16 +5,13 @@
 #include "access/table.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/dependency.h"
-#include "catalog/pg_proc_d.h"
 #include "catalog/pg_am_d.h"
 #include "commands/extension.h"
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
-#include "foreign/foreign.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
-#include "catalog/namespace.h"
 #include "parser/parsetree.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -57,17 +54,8 @@ reader_source(RangeTblEntry *rte)
 		rte->tablesample || (rte->inh && has_subclass(rte->relid)))
 		return false;
 	if (rte->relkind == RELKIND_FOREIGN_TABLE)
-	{
-		ForeignTable *table = GetForeignTable(rte->relid);
-		ForeignServer *server = GetForeignServer(table->serverid);
-		Oid			handler = GetForeignDataWrapper(server->fdwid)->fdwhandler;
-
-		return OidIsValid(handler) &&
-			get_func_namespace(handler) == get_namespace_oid("lakehouse", true) &&
-			getExtensionOfObject(ProcedureRelationId, handler) == extid &&
-			strcmp(get_func_name(handler), "lakehouse_fdw_handler") == 0 &&
+		return lakehouse_is_fdw_relation(rte->relid, extid) &&
 			builtin_reader_columns(rte->relid);
-	}
 #ifndef LAKEHOUSE_STOCK_FDW
 	if (rte->relkind == RELKIND_RELATION)
 	{

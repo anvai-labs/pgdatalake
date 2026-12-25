@@ -39,10 +39,9 @@ def main():
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
+            sql("postgres", f"ALTER DATABASE {name} SET lakehouse.scan_stats_sample_rate = 1")
             sql(name, f"""
-                -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-                CREATE EXTENSION lakehouse VERSION '1.6';
-                ALTER EXTENSION lakehouse UPDATE TO '1.24';
+                CREATE EXTENSION lakehouse;
                 CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
                 CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
                     (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');

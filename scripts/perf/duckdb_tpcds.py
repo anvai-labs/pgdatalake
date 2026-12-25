@@ -25,8 +25,10 @@ Queries are run as written, with recorded rewrites: the two the earlier
 comparison needed for DuckDB's dialect (q76, q81) and the integer division of
 q22, where PostgreSQL truncates and DuckDB does not. Others are found by the
 digest comparison: with ``--pg-sweep-records`` (a sweep's ``queries.jsonl``)
-each digest is compared with PostgreSQL's, and for a mismatch the first 50
-differing rows of each engine are kept, so the mismatch can be classified.
+each digest is compared with PostgreSQL's. With --pg-dsn the first 50
+normalized differences are kept if both engines reproduce their digests.
+Use --rewrites scripts/perf/tpcds/household-division.json in a separate
+q37/q77 control to test PostgreSQL integer division semantics.
 
 Environment: S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY for the object store.
 Needs duckdb (with its httpfs and iceberg extensions) and, for the mismatch
@@ -51,9 +53,9 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import aws_cost
 from pinned_receipt import result_digest
-from sweep99 import query_files
-from tpcds_sweep import csv_row
+from tpcds_sweep import csv_row, query_texts
 
 REWRITES = {
     76: [(r"w_warehouse_name,\s*d_week_seq\s+limit", "w_warehouse_name,d1.d_week_seq LIMIT")],
@@ -63,7 +65,6 @@ REWRITES = {
     # a derived table aliased `at`, a word DuckDB reserves
     94: [(r"\)\s*at\b", ') AS "at"')],
 }
-LIST_MARKERS = ("list-type=2", "list-type=1", "continuation-token", "marker=")
 MISMATCH_ROWS = 50
 
 
@@ -79,13 +80,23 @@ def rewrite(number, sql, extra=None):
     return sql, applied
 
 
+def query_record(number, source, threads, extra):
+    """Keep source identity comparable with PG and identify the actual DuckDB text."""
+    sql, applied = rewrite(number, source, extra)
+    return sql, {"status": "ok", "samples": [], "rewrites": applied, "threads": threads,
+                 "sql_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                 "executed_sql_sha256": hashlib.sha256(sql.encode()).hexdigest()}
+
+
 def classify(method, path):
     """The request kind of one object-store request."""
     if method == "HEAD":
         return "head"
     if method != "GET":
         return "other"
-    if any(marker in path for marker in LIST_MARKERS):
+    query = urllib.parse.parse_qs(path.partition("?")[2], keep_blank_values=True)
+    if ("continuation-token" in query or "marker" in query
+            or any(v in ("1", "2") for v in query.get("list-type", []))):
         return "list"
     return "get"
 
@@ -95,7 +106,7 @@ def summarize_requests(entries):
     ledger = {"head": 0, "whole_get": 0, "range_get": 0, "list": 0, "other": 0}
     whole_bytes = range_bytes = 0
     for entry in entries:
-        kind = classify(entry["method"], entry["path"])
+        kind = entry.get("kind") or classify(entry["method"], entry["path"])
         if kind == "get":
             kind = "range_get" if entry.get("range") else "whole_get"
         ledger[kind] += 1
@@ -158,9 +169,32 @@ class ProxyLog:
         with self.lock:
             return len(self.entries)
 
+    def begin(self, method, path, requested):
+        with self.lock:
+            index = len(self.entries)
+            self.entries.append({"kind": classify(method, path), "range": requested,
+                                 "bytes": 0, "status": None, "ms": None})
+            return index
+
+    def finish(self, index, status, sent, elapsed):
+        with self.lock:
+            self.entries[index] = dict(self.entries[index], status=status, bytes=sent,
+                                       ms=round(elapsed * 1000, 2))
+
     def since(self, mark):
         with self.lock:
             return self.entries[mark:]
+
+
+def proxy_block(log, offset, cost, start, number, arm, phase, status):
+    # Consecutive slices cover setup and teardown too. Admission fixes the
+    # request's owner even when the response finishes after the next mark.
+    entries = log.since(offset)
+    counts = summarize_requests(entries)
+    cost.record(start, number, arm, phase, status, basis="proxy",
+                get=counts["whole_get"] + counts["range_get"],
+                head=counts["head"], listing=counts["list"])
+    return offset + len(entries), counts
 
 
 def start_proxy(target_host, target_port, log, port):
@@ -175,6 +209,7 @@ def start_proxy(target_host, target_port, log, port):
 
         def _forward(self):
             started = time.perf_counter()
+            index = log.begin(self.command, self.path, self.headers.get("Range"))
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in ("connection", "keep-alive", "transfer-encoding",
                                             "expect")}
@@ -207,11 +242,8 @@ def start_proxy(target_host, target_port, log, port):
                     self.send_error(502, str(e)[:120])
                 except Exception:               # noqa: BLE001
                     pass
-            entry = {"t": round(started, 3), "method": self.command, "path": self.path[:500],
-                     "range": self.headers.get("Range"), "status": status, "bytes": sent,
-                     "ms": round((time.perf_counter() - started) * 1000, 2)}
-            with log.lock:
-                log.entries.append(entry)
+            finally:
+                log.finish(index, status, sent, time.perf_counter() - started)
 
         do_GET = _forward
         do_HEAD = _forward
@@ -339,7 +371,9 @@ def main():
     parser.add_argument("--source-sha", default="")
     parser.add_argument("--configuration", default="")
     parser.add_argument("--profile-id", default="")
+    aws_cost.add_options(parser)
     args = parser.parse_args()
+    cost = aws_cost.RunCost(args)
 
     import duckdb
     key, secret = os.environ.get("S3_ACCESS_KEY_ID"), os.environ.get("S3_SECRET_ACCESS_KEY")
@@ -356,23 +390,16 @@ def main():
     if args.rewrites:
         extra_rewrites = {int(q): [tuple(r) for r in rules]
                           for q, rules in json.loads(args.rewrites.read_text()).items()}
-    queries = [(number, path) for number, path in query_files(Path(args.query_dir))
-               if not args.only or number in args.only]
+    queries = query_texts(args.query_dir, args.only)
+    pg_digests, unverified = pg_reference(args.pg_sweep_records, args.pg_arm, queries)
     if names is None:
-        names = tables_referenced([path.read_text() for _, path in queries],
+        names = tables_referenced(queries.values(),
                                   catalog_tables(args.catalog, args.namespace))
     before = snapshots(args.catalog, args.namespace, names)
     target_host, _, target_port = args.s3_endpoint.partition(":")
     log = ProxyLog()
     server = start_proxy(target_host, int(target_port or 9000), log, args.proxy_port) \
-        if not args.no_requests else None
-    pg_digests = {}
-    if args.pg_sweep_records:
-        for line in args.pg_sweep_records.read_text().splitlines():
-            for number, entry in json.loads(line).items():
-                arm = entry.get(args.pg_arm) if isinstance(entry, dict) else None
-                if isinstance(arm, dict) and arm.get("digest"):
-                    pg_digests[int(number)] = arm["digest"]
+        if not args.no_requests and args.samples > 0 else None
     import psycopg2
     pg = psycopg2.connect(args.pg_dsn) if args.pg_dsn else None
     if pg is not None:
@@ -384,6 +411,7 @@ def main():
     bindings, extensions = {}, []
     for threads in args.threads:
         arm = f"duck{threads}"
+        start = time.monotonic_ns()
         duck = connect(args.s3_endpoint, key, secret, threads)
         if not extensions:
             extensions = [list(r) for r in duck.execute(
@@ -391,18 +419,20 @@ def main():
                 "WHERE loaded").fetchall()]
         for name, remote in sorted(names.items()):
             bindings[name] = bind(duck, name, remote, before[name], args.binding)
-        for number, path in queries:
-            sql, applied = rewrite(number, path.read_text().strip().rstrip(";"), extra_rewrites)
-            rec = {"status": "ok", "samples": [], "rewrites": applied, "threads": threads}
+        cost.record(start, None, arm, "direct_setup", "ok")
+        for number, source in queries.items():
+            start = time.monotonic_ns()
+            sql, rec = query_record(number, source, threads, extra_rewrites)
             try:
                 plan = duck.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall()[0][1]
                 rec["plan"] = json.loads(plan) if isinstance(plan, str) else plan
             except Exception as e:      # noqa: BLE001
                 rec["status"] = f"EXPLAIN_FAIL: {str(e)[:200]}"
+                cost.record(start, number, arm, "direct", rec["status"])
                 records.setdefault(number, {})[arm] = rec
                 write_line(args.out / "queries.jsonl", {str(number): {arm: rec}})
                 write_line(args.out / "status.jsonl", {"q": number, "arm": arm, "status": rec["status"],
-                                                       "p50": None, "rewrites": len(applied)})
+                                                       "p50": None, "rewrites": len(rec["rewrites"])})
                 print(f"{arm} {number}: {rec['status']}", flush=True)
                 continue
             if args.samples == 0:
@@ -431,44 +461,53 @@ def main():
                         rec["status"] = "RESULT_MISMATCH"
                     else:
                         rec["p50"] = round(statistics.median(s["wall_s"] for s in rec["samples"]), 3)
+            cost.record(start, number, arm, "direct", rec["status"])
             rec["pg_digest_match"] = digest_verdict(rec, number, pg_digests)
             if rec["pg_digest_match"] is not None:
                 rec["pg_digest"] = pg_digests[number]
                 if rec["pg_digest_match"] is False and pg is not None and rec["status"] == "ok":
-                    rec["mismatch"] = keep_mismatch(pg, duck, sql, pg_digests[number], rec["digest"])
+                    rec["mismatch"] = keep_mismatch(pg, duck, source, sql, pg_digests[number], rec["digest"])
             records.setdefault(number, {})[arm] = rec
             write_line(args.out / "queries.jsonl", {str(number): {arm: rec}})
             print(f"{arm} {number}: {rec['status']} p50={rec.get('p50', '-')} "
-                  f"rewrites={len(applied)} pg_match={rec.get('pg_digest_match', '-')}", flush=True)
+                  f"rewrites={len(rec['rewrites'])} pg_match={rec.get('pg_digest_match', '-')}", flush=True)
             write_line(args.out / "status.jsonl", {"q": number, "arm": arm, "status": rec["status"],
-                                                   "p50": rec.get("p50"), "rewrites": len(applied)})
+                                                   "p50": rec.get("p50"), "rewrites": len(rec["rewrites"])})
         duck.close()
 
     # ---- one counted execution per query through the proxy
     if server is not None and args.samples > 0:
         threads = args.threads[0]
         arm = f"duck{threads}"
-        duck = connect(args.s3_endpoint, key, secret, threads, port=args.proxy_port)
+        start = time.monotonic_ns()
+        duck = connect(args.s3_endpoint, key, secret, threads, port=server.server_port)
         for name, remote in sorted(names.items()):
             bind(duck, name, remote, before[name], args.binding)
-        for number, path in queries:
-            sql, _ = rewrite(number, path.read_text().strip().rstrip(";"), extra_rewrites)
-            mark = log.mark()
+        mark, _ = proxy_block(log, 0, cost, start, None, arm, "proxy_setup", "ok")
+        for number, source in queries.items():
+            sql, _ = rewrite(number, source, extra_rewrites)
+            start = time.monotonic_ns()
             outcome = run_query(duck, sql, args.cap)
             time.sleep(0.5)
-            rec = records.setdefault(number, {}).setdefault(arm, {"status": "ok", "samples": []})
-            rec["requests"] = summarize_requests(log.since(mark))
+            rec = records[number][arm]
             rec["counted_status"] = "ok" if not isinstance(outcome[0], str) else outcome[0]
+            mark, rec["requests"] = proxy_block(log, mark, cost, start, number, arm, "proxy",
+                                                rec["counted_status"])
             write_line(args.out / "queries.jsonl", {str(number): {arm: {"requests": rec["requests"]}}})
             print(f"requests {number}: {rec['requests']}", flush=True)
+        start = time.monotonic_ns()
         duck.close()
         server.shutdown()
+        server.server_close()
+        proxy_block(log, mark, cost, start, None, arm, "proxy_close", "ok")
+    if pg is not None:
+        pg.close()
     after = snapshots(args.catalog, args.namespace, names)
+    estimate = cost.finish()
     moved = [name for name in before if before[name] != after[name]]
 
     rows = []
     for number, entry in sorted(records.items()):
-        sql = (Path(args.query_dir) / f"query{number}.sql").read_text().strip().rstrip(";")
         for arm, rec in entry.items():
             requests = rec.get("requests", {})
             rows.append(csv_row(
@@ -482,18 +521,19 @@ def main():
                 range_bytes=requests.get("range_bytes") or None,
                 rows=rec.get("rows"), digest=rec.get("digest"), samples=len(rec.get("samples", [])),
                 workers_planned=str(rec.get("threads", "")),
-                sql_sha256=hashlib.sha256(sql.encode()).hexdigest(),
+                sql_sha256=rec["sql_sha256"],
                 reason="" if rec.get("status") == "ok" else rec.get("status", "")))
     with open(args.out / f"sweeps-{args.cohort}-duckdb.csv", "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else ["cohort"])
         writer.writeheader()
         writer.writerows(rows)
-    receipt = {"engine": "duckdb", "duckdb": duckdb.__version__, "binding": args.binding,
+    receipt = {"aws_cost": estimate, "engine": "duckdb", "duckdb": duckdb.__version__, "binding": args.binding,
                "bindings": bindings, "cohort": args.cohort, "started_utc": started,
                "source_sha": args.source_sha, "configuration": args.configuration,
                "profile_id": args.profile_id, "s3_endpoint": args.s3_endpoint,
                "extensions": extensions,
                "rewrites": {str(k): v for k, v in {**REWRITES, **extra_rewrites}.items()},
+               "pg_sql_unverified": unverified,
                "snapshots_before": before, "snapshots_after": after, "snapshots_moved": moved,
                "options": {k: (re.sub(r"://[^@/]*@", "://", v) if k == "pg_dsn" and isinstance(v, str) else v)
                            for k, v in vars(args).items()},
@@ -512,6 +552,28 @@ def main():
     return 2 if moved else 0
 
 
+def pg_reference(path, label, queries):
+    """Refuse a different source query. Keep legacy digests explicitly unverified."""
+    digests, unverified = {}, []
+    if path:
+        for line in path.read_text().splitlines():
+            for number, entry in json.loads(line).items():
+                arm = entry.get(label) if isinstance(entry, dict) else None
+                if not isinstance(arm, dict) or arm.get("status", "ok") != "ok" or not arm.get("digest"):
+                    continue
+                q = int(number)
+                if q not in queries:
+                    continue
+                if q in digests:
+                    raise ValueError(f"q{q}: duplicate PostgreSQL reference for {label}")
+                if not arm.get("sql_sha256"):
+                    unverified.append(q)
+                elif arm["sql_sha256"] != hashlib.sha256(queries[q].encode()).hexdigest():
+                    raise ValueError(f"q{q}: PostgreSQL source SQL differs from the selected query")
+                digests[q] = arm["digest"]
+    return digests, unverified
+
+
 def digest_verdict(rec, number, pg_digests):
     """True or False where PostgreSQL's digest of this query is known and the
     run produced one; None where the comparison did not take place. An unrun
@@ -521,17 +583,21 @@ def digest_verdict(rec, number, pg_digests):
     return None
 
 
-def keep_mismatch(pg, duck, sql, pg_digest, duck_digest):
+def keep_mismatch(pg, duck, source, sql, pg_digest, duck_digest):
     """The first differing rows of each engine, with the column types each
     returned, so a digest mismatch can be classified."""
     out = {"pg_digest": pg_digest, "duck_digest": duck_digest}
     try:
         cursor = pg.cursor()
-        cursor.execute(sql)
+        cursor.execute(source)
         left = cursor.fetchall()
         out["pg_column_types"] = [type(v).__name__ for v in (left[0] if left else ())]
         right = duck.execute(sql).fetchall()
         out["duck_column_types"] = [type(v).__name__ for v in (right[0] if right else ())]
+        out["replay_digests"] = {"pg": result_digest(left)[1], "duck": rows_digest(right)[1]}
+        if out["replay_digests"] != {"pg": pg_digest, "duck": duck_digest}:
+            out["error"] = "replay did not reproduce the measured digests"
+            return out
         out["pg_rows"], out["duck_rows"] = differing_rows(left, right)
         out["rows"] = {"pg": len(left), "duck": len(right)}
     except Exception as e:          # noqa: BLE001

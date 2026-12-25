@@ -10,6 +10,26 @@ Entry points (from the repo root, via the root `Makefile` forward):
 | `make lakehouse-down` | tear down containers + volumes |
 | `make perf-lakehouse` | perf gates (doc 10 §5) — M4+ |
 
+The stack's network is `10.213.80.0/24`. If that range is in use, export
+`LAKEHOUSE_FIXTURE_SUBNET` with another one and keep it for every command on
+the stack.
+
+A running stack must only be used from checkouts whose compose file agrees
+on that network block. A stack started from a checkout without the block
+(or with another subnet) has another network configuration, and the reverse
+holds too: a full `up` then replaces the network and restarts the containers
+without their service names, and `make lakehouse-up` stops services and
+fails. Before changing sides, take the whole stack down and check that its
+network is gone:
+
+```sh
+docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake --profile trino down
+docker network inspect pgdatalake_default    # must fail
+```
+
+This keeps the volumes. `make lakehouse-down` deletes them, and it leaves
+Trino and the network behind when the `trino` profile service is running.
+
 ## Endpoints after `lakehouse-up` (fixture-local fake creds — never use real ones)
 
 | Service | Endpoint | Credentials |
@@ -26,6 +46,69 @@ Hub images in Sept 2026; see the Superseded note in specs/lakehouse/10-testing.m
 server + the `lakehouse` extension; see specs/lakehouse/12-roadmap.md for the
 milestone gates and specs/lakehouse/RULES.md §9 for the smoke-test ceremony.
 
+## Fixture registry
+
+The integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).
+Maintainers can preview a replacement with the `LAKEHOUSE_FIXTURE_IMAGES`
+repository variable. A fork pull request can run without repository
+variables, so update the checked-in manifest to roll out new digests to
+every job. The manifest pairs Compose service names with registry references
+pinned by SHA-256 digest. It covers the five fixtures mirrored from Docker
+Hub. Azurite and Lakekeeper default to the Microsoft and Quay registries.
+One more Docker Hub image is outside the manifest: the Python image in which
+[staged-publish-check.sh](fixtures/staged-publish-check.sh) runs PyIceberg. It
+is pinned by digest in that script and still pulled from Docker Hub.
+
+From a host with the tested linux/amd64 images cached, preview the mirror
+then publish with credentials for an approved registry namespace. The
+mirror tool reads the source images from the local cache and prints the
+actual destination digests. All five tagged images share one package so
+its pull access can be managed together.
+
+```sh
+python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures
+python3 scripts/lakehouse_fixture_images.py mirror ghcr.io/anvai-labs/pgdatalake-fixtures \
+  --publish > lakehouse-fixture-images.json
+```
+
+In the [GHCR fixture package settings](https://github.com/orgs/anvai-labs/packages/container/pgdatalake-fixtures/settings),
+grant `anvai-labs/pgdatalake` at least **Read** under **Manage Actions access**.
+The package can stay private. The integration jobs use their read-only
+`GITHUB_TOKEN` to authenticate to GHCR, including on fork pull requests.
+Publish only upstream public fixture images to this package because fork
+workflows can pull its contents. Verify each manifest reference from an
+authorized runner before updating the checked-in pins or setting the variable.
+
+```sh
+gh variable set LAKEHOUSE_FIXTURE_IMAGES --repo anvai-labs/pgdatalake \
+  < lakehouse-fixture-images.json
+```
+
+The same manifest can configure a local run in a shell with Docker Compose.
+
+```sh
+python3 scripts/lakehouse_fixture_images.py environment < lakehouse-fixture-images.json > fixture-images.env
+set -a
+. ./fixture-images.env
+set +a
+make lakehouse-up
+```
+
+## Native AWS Emulator
+
+The fork and stock integration fixtures cover the native provider API
+differences. Separately, the official AWS Emulator can verify the S3 fixture
+contract on loopback without Docker or an AWS account. Use `boto3==1.41.5`
+and the pinned emulator binary from the CI setup action.
+
+```sh
+python3 src/test/lakehouse/fixtures/glue-emulator-read-check.py --s3-contract /path/to/aws-emulator
+```
+
+The stock job also runs the full Glue/S3 reader fixture against the same
+emulator version. These checks qualify the selected API behaviors for
+development. Real-provider retention and performance have separate lanes.
+
 ## Bound FDW read pilot
 
 Start the fixture services and Trino, then run `python3 src/test/lakehouse/fixtures/scoped-read-check.py`
@@ -41,3 +124,7 @@ row multiplicity, token and storage-key fixture labels, timings, provider
 403s, and catalog, object and forbidden-root request counts. A provider 403
 incurs a real request to the enrolled object. A PostgreSQL mapping refusal
 emits zero network requests.
+
+## Embedded Airflow example
+
+Run Python and single-user PostgreSQL against an exact Iceberg pin, with a local file profile and an optional Lakekeeper FDW comparison. [Setup and DAG](examples/airflow/README.md)

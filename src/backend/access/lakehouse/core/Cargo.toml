@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["pgdatalake-core"]
+members = ["anvai-io-contracts", "anvai-io-plan", "anvai-io-writer", "pgdatalake-core", "pgdatalake-python"]
+default-members = ["pgdatalake-core"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +12,9 @@ license = "PostgreSQL"
 #   cargo clippy --workspace --all-targets -- -D warnings
 # (the [workspace.lints] block below raises pedantic; do NOT pass -W clippy::pedantic
 # on the command line — it would override the justified allows below)
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgdatalake_backend_fixture)'] }
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Style-noise lints that fight this codebase's conventions; each needs a

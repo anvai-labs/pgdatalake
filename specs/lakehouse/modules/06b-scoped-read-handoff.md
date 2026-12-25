@@ -15,7 +15,7 @@ The stock PG19 fixture exercises an owner-rights view and a security-invoker vie
 
 ## Remote byte-cache authorization
 
-Whole objects and ranges cached from a network store are reusable within one open storage handle, including its clones. A newly opened handle must fetch through the object store again, even when it uses the same credentials and object key. Cache keys contain a process-local handle identity and no raw credentials. This narrows reuse because bytes that remain immutable can still become inaccessible after a provider policy change. The bounded in-memory cache retains old entries until eviction. A fresh remote handle cannot reach those entries.
+Whole objects and ranges cached from a network store are reusable within one open storage handle, including its clones. A newly opened handle must fetch through the object store again, even when it uses the same credentials and object key. Cache keys contain a process-local handle identity and no raw credentials. This narrows reuse because bytes that remain immutable can still become inaccessible after a provider policy change. On last clone release each participating block cache evicts that remote handle's entries. A fresh handle cannot reach them. Local root entries retain their separate lifetime. [Cache ownership and counters](../15-staged-writes-and-caching.md#62-layer-1-immutable-bytes-block-cache-the-big-win-and-the-safe-one)
 
 The 2026-11-27 foundation audit restored handle scope in the shared storage layer. A loopback S3 provider test warms an object and a range, observes two hits from a clone, then returns HTTP 403 on both reads from a fresh handle using the same credentials. The test records four HTTP requests and seven fetched bytes. The bound server pilot below adds a SQL fixture that warms two roots in one backend and checks both a database-side refusal and a fresh storage authorization failure. [Cache provider test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs)
 
@@ -41,19 +41,43 @@ manifest access. A single-schema observation accepts a snapshot that omits `sche
 and allows the legacy Parquet name lookup for fully untagged files. With schema
 history, the snapshot must identify a known schema. The planner admits
 top-level rename and reorder, since the manifest can contain files written
-under different schemas. It also admits a field an EARLIER schema lacks when
-the snapshot's schema has it optional and without an initial default, and no
-retained schema carries a default for it (spec 05 §4, 2026-12-11): the files written before it read NULL for it, and only
-those — the admission names the IDs a file may lack, and any other missing
-expected ID stays the file-open refusal it was. A field only a LATER schema
-has was added after that snapshot and does not concern it. In every case two
-schemas must agree on the ID, requiredness and supported type of each field
-they share, and a snapshot whose schema dropped a field is refused: files
-written before the drop still carry it, and a delete keyed on it could not be
-resolved. Failure to prove compatibility returns `0A000` before manifest
-access. A missing current schema, duplicate schema IDs, or
+under different schemas.
+
+For schema evolution, consider every lower-ID schema and every schema
+recorded by a retained ancestor of the requested pin. A catalog may reuse
+an earlier ID when a drop restores a previous schema. A higher-ID schema
+outside this ancestry supplies no evidence of a missing column. Stop at
+an expired parent. Reject duplicate snapshot IDs or a parent cycle in the
+evolved profile with `08000` before manifest access.
+
+Each field of the selected schema must keep its type and requiredness
+wherever it occurs. An earlier schema may lack a field if that field is
+optional and has no initial default in any retained schema. Files missing
+its ID read NULL. A required or defaulted addition or a change in type or
+requiredness returns `0A000` before manifest access.
+
+A field absent from the selected schema stays outside the projection.
+After manifest planning, resolve every referenced equality ID against
+the selected schema or its applicable history. An unresolved ID returns
+`0A000` before the first data or delete payload read, even when an earlier
+delete has valid keys. Retain only dropped IDs referenced by equality
+deletes. For each such key, use the name from the highest-ID applicable
+schema as an internal label. Require a positive 32-bit ID, a stable type
+and requiredness across applicable schemas, and no initial default.
+Supported types are boolean, int, long and string. Refuse an ambiguous
+label shared with a selected field or another carried key. These checks
+return `0A000` before any data or delete file opens. The parallel plan
+includes the same private fields. A file lacking a key reads NULL for
+that component, which matches a NULL equality key ([spec 05 §4](../05-types.md)).
+
+File metrics and partition predicates use the selected schema. Scoped
+row-group pruning and row filtering use only projected columns. An
+independent predicate or join hint that names a private key supplies no
+evidence for skipping rows, including on a parallel worker.
+
+A missing current schema, duplicate schema IDs, or
 ambiguous logical field names or IDs return `08000`. The evolved profile uses
-the selected schema for projection, pruning and delete keys and requires
+the selected schema for projection and pruning and requires
 physical IDs and exact types in Parquet for every field it has, save the
 ones the admission named as possibly absent. A data file open failure returns
 `58030`. Managed cuts require a single schema and explicit matching IDs for
@@ -72,9 +96,13 @@ The same fixture remaps each role in turn to the other root’s valid S3 key. Ea
 The schema fixture requires `08000` and one metadata GET for a duplicate pin.
 It requires `0A000` and one metadata GET when a pin omits its
 schema ID, identifies an unknown schema, or observes an added field with a
-default, a dropped field or a type promotion. It also compares real Trino
-rows before and after a rename and append. The newer snapshot contains both
-old and new Parquet spellings and retains the earlier position delete.
+default or a type promotion. The fixture reads a drop and reuse of the
+same name under a new ID, with one metadata GET per case. It compares
+rows and counts with Trino across rename, append, drop and name reuse.
+A separate fixture writes an equality delete on field 3 in schema 1,
+then restores schema 0. Both snapshots reference the same files. Trino’s
+parent result supplies the expected child rows. PostgreSQL must apply
+the delete on both pins and refuse projection of field 3 at the child.
 
 The catalog recorder tests the mapped token and allowed route and uses live Lakekeeper responses. The fixture exercises provider prefix policy, SQL mapping rotation and revocation in a disposable, self-hosted profile. Service-issued grant generations and authenticated Lakekeeper, hosted login and cloud IAM qualification remain release gates. [Scoped read fixture](../../../src/test/lakehouse/fixtures/scoped-read-check.py)
 
@@ -105,6 +133,33 @@ The provider model starts with direct access to the fixture grant and a cold cat
 3. An allowed canary compares exact parent `[10,20,20,30]` and child `[10,20,30]` with an independent reader. Alias the catalog name to another UUID, expire the requested pin, rotate credentials and stall the catalog. Require the named refusals, no implicit latest-snapshot retry and zero forbidden calls. Report any in-flight query separately. A revocation boundary for a new statement does not retroactively retract rows already delivered. Alongside stage, case ID and version, record cache state, permitted and forbidden request counts, bytes, rows, durations and sample count. Repeat per real cloud profile. [Storage scoping](09-cloud-profiles.md) · [Operator handoff](10-downstream-handoff.md)
 
 S2 unblocks a live pinned-reader admission test. Managed publication, writer failover and COUNT optimization can proceed on their own contracts. Passing the v1 model gives no permission to expose a route or advertise a latency target.
+
+## Proposed scoped instance admission · 2026-12-13
+
+[Spec 23 §6](../23-reader-reuse.md#scoped-range-admission) defines the
+only proposed exception to fetching every new scoped range. Resolve
+mapping, grant, table, snapshot and roots for each scan. Validate each
+retained object separately before any bytes are served. Keep the active
+handle private to its statement. Use a single demanded data object
+with an observable, nonempty result. Fill the owner, close the statement
+and prove an instance hit with the same binding in a second statement.
+Record the provider request and a positive served-byte delta. Exercise
+three independent failures from a confirmed warm state.
+
+* Deny only the signed one-byte validation of that data object. Leave
+  the mapping, host grant, metadata, manifests and deletes authorized.
+  Require the recorder to see the expected object, range, condition and
+  403. Fail the SQL statement without serving payload, publishing a fill
+  or retrying as a different authority. A metadata denial cannot pass.
+* Revoke the adapter grant separately. Require refusal before a data
+  lookup, provider data request or result delivery.
+* Replace the data with different bytes of the same length under the
+  same key. Check refusal on the warm validation and, with independently
+  trusted generation evidence, after owner eviction. Require a changed
+  generation to fail even if the new bytes decode to identical rows.
+
+Repeat across hot and disk hits. A provider-only probe cannot certify
+SQL admission.
 
 ## Conditional ranges for a future cache
 
@@ -157,17 +212,19 @@ returns an error without entering the SDK's file stream loop.
 
 The statement scope of [spec 23](../23-reader-reuse.md) §4 now reaches
 bound and scoped reads. Under `lakehouse.reuse_scope = statement` a bound
-scan opens one storage handle when it is prepared, and every object it opens
+scan acquires one storage handle when it is prepared, and every object it opens
 from the manifest list on (manifest list, manifests, delete files, deletion
 vectors and data files) is read through a clone of that handle: one
-object-store client and one `scope_id` per scan. With the setting off nothing
+object-store client and one `scope_id` for those opens. With the setting off nothing
 changes: every object opens a handle of its own, as before. There is no new
 GUC.
 
 The observation that admits the scan is not part of the scan. It still loads
 the catalog pointer and reads the metadata object through a handle of its
 own. A scan of N data files with M manifests and D delete files therefore
-opens 2 + M + D + N handles with the setting off and 2 with it on.
+opens 2 + M + D + N handles with the setting off. With it on the first scan
+opens two handles and a scan reusing the data handle opens just the metadata
+handle.
 
 The scan takes the setting when it is prepared, never when a file opens. Its
 files open later, and a published reader opens them outside any executor
@@ -198,19 +255,26 @@ What stays per open, whichever handle serves it:
 The handle carries the root's request meter, so the meter still sees every
 request.
 
-**R1 holds.** A key or range not yet read through the handle is a cache miss
-and reaches the provider. Two bound scans never share a handle, a scan and a
-sibling root never share one, and inside one scan every object is read for
-the first time through the handle, so the provider is asked about every
-object as before. The only requests one handle can remove are re-reads of an
-object the same scan already read, which is what the block cache does within
-any handle.
+**Statement reuse for bound scans (2026-12-12).** The first admitted
+S3 scan obtains the data handle. A later scan in the running statement can
+clone it only for the same UUID, exact snapshot, approved root and complete
+connection identity ([spec 23 §4](../23-reader-reuse.md)). The manifest list
+must pass the root check even on a hit. Metered scans remain private so that
+their request attribution is unchanged. At the statement capacity a new
+identity gets its own handle. Later statements start fresh (R2).
 
-What this saves is one storage client construction per file per scan, and on
-a real endpoint the handshake each new client costs (with
-`lakehouse.transport_pool = on` the pool already shares clients, and only the
-construction is saved). On a single pass over the files the request counts do
-not change, and neither do rows.
+A previously unseen range still goes to the provider (R1). Reuse can save
+client construction and repeated reads of resident ranges. Eviction, an
+uncached read, a length probe or a different range can still cause another
+request. The scoped-read fixture compares one scan with a self-join under
+both settings.
+
+The [historical q35 receipt](fixtures/bound-statement-handle.json) compares
+builds `37d80308cc0` and `301b6b1a2af`. With SF10 and X0 the bound plan
+scanned catalog_sales and date_dim twice each. Its logical range requests
+fell from 496 to 253 on both the LAN and dataserver3. Metadata still had a
+separate admission per scan. These counts describe those builds and cache
+conditions. They are neither a wire trace nor a guarantee for every plan.
 
 A file the same scan reads again, after a rescan or a rewind, with file opens
 one at a time, is served from the block cache, as from any handle that read
@@ -220,7 +284,8 @@ data ranges). A look-ahead wave reads its footers through the handle and
 never caches them, and a rewind drops the footers it kept, so its files ask
 for the probe and both footer ranges again on the later pass.
 
-The evidence is the Rust tests of `read_task_tests.rs` and `read_binding.rs`:
+The evidence is the Rust tests of `read_task_tests.rs`, `read_binding.rs`
+and `read_root.rs`:
 the signed loopback provider, which records every request, and the
 thread-local count of remote handles a test thread opens. For the test table
 (two data files, two manifests, one equality-delete file) a bound scan opens
@@ -247,5 +312,33 @@ handshake or a latency saving. That needs a TLS endpoint and a client-side
 connection count and remains a provider receipt to take.
 
 ## Superseded
+
+2026-12-13 · R1 previously required a provider fetch for every range
+unseen by the scoped handle. The proposed instance policy replaces that
+fetch only for covered bytes after independent validation. Keep the old
+rule until qualification and for all ineligible reads.
+
+- 2026-12-12. R1's paragraph said that two bound scans never share a handle,
+  and that one handle could remove only re-reads by the same scan, so a single
+  pass left the request counts unchanged; the handle count gave 2 handles per
+  bound scan with the setting on. With a handle per scan, a statement that
+  scanned one bound table twice read its files twice (the historical q35
+  receipt above: 496 logical range requests before, 253 after). #302 lets a
+  later admitted S3 scan in the same running statement clone the first scan's
+  data handle for the same table UUID, snapshot, approved root and connection,
+  so a scan that reuses it opens only its metadata handle and reads resident
+  ranges through the clone without a request. Each scan still makes its own
+  metadata admission, and a range not yet read through the handle still
+  reaches the provider. See “Statement reuse for bound scans” above and
+  [spec 23 §4](../23-reader-reuse.md).
+- 2026-12-12. A closed remote handle previously left its entries in the
+  block cache until capacity eviction. A new handle cannot reuse that
+  identity, so those bytes displaced useful entries. Each participating
+  cache now releases the scope at the last clone's drop. Local root
+  entries keep their existing lifetime. See [spec 15 §6.2](../15-staged-writes-and-caching.md#62-layer-1-immutable-bytes-block-cache-the-big-win-and-the-safe-one).
+- 2026-12-12. Bound reads formerly rejected a dropped field before reading
+  manifests because the selected schema could no longer resolve an equality
+  key. Looking up manifest keys in historical schemas allows these reads
+  while keeping dropped fields outside the selected schema.
 
 - 2026-11-30. The stable-schema pilot refused every observation with multiple schemas. The explicit FDW pin profile now admits compatible rename and reorder history with Parquet footer validation, including on delete-free COUNT.

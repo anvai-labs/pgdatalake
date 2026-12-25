@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "description": "Synthetic provider observations and expected consumer decisions. All names and grants are fixture-local.",
+  "definitions": {
+    "indexed": {
+      "contract_major": 1, "contract_minor": 0,
+      "source": {"profile": "purview-discovery-v1", "authority": "map-a", "api": "entity-get", "observed_at": "2026-12-02T11:00:00Z", "source_recorded_at": "2026-12-01T10:00:00Z"},
+      "locator": {"catalog": ["Warehouse"], "namespace": ["Sales.EU"], "name": "Orders"},
+      "native_object_id": "asset-31", "kind": "table", "representation": "unknown",
+      "schema": {"completeness": "partial", "fields": [
+        {"name": "old_score", "source_type": {"dialect": "scanned-sql", "expression": "BIGINT"}, "nullability": "unknown"}
+      ]}
+    },
+    "published": {
+      "contract_major": 1, "contract_minor": 0,
+      "source": {"profile": "fixture-iceberg-rest", "authority": "warehouse-a", "api": "loadTable", "observed_at": "2026-12-02T11:00:00Z"},
+      "locator": {"catalog": ["Warehouse"], "namespace": ["Sales.EU"], "name": "Orders"},
+      "kind": "table", "native_format": "Iceberg", "representation": "iceberg",
+      "schema": {"completeness": "complete", "fields": [
+        {"name": "score", "source_field_id": "7", "source_type": {"dialect": "iceberg", "expression": "long"}, "nullability": "optional"},
+        {"name": "customer_key", "source_field_id": "11", "source_type": {"dialect": "iceberg", "expression": "string"}, "nullability": "required"}
+      ]},
+      "iceberg": {"table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c", "format_version": 2, "schema_id": 2},
+      "partitioning": []
+    },
+    "native": {
+      "contract_major": 1, "contract_minor": 0,
+      "source": {"profile": "fixture-glue-native", "authority": "account-a.region-a", "api": "GetTable", "revision": "47", "observed_at": "2026-12-02T11:00:00Z"},
+      "locator": {"catalog": ["lake", "sales"], "namespace": ["reporting"], "name": "line_items"},
+      "kind": "table", "native_format": "Hive/Parquet", "representation": "provider_native",
+      "schema": {"completeness": "complete", "fields": [
+        {"name": "lines", "source_type": {"dialect": "hive", "expression": "array<struct<sku:string,price:decimal(18,4)>>"}, "nullability": "unknown"},
+        {"name": "day", "source_type": {"dialect": "hive", "expression": "date"}, "nullability": "unknown"}
+      ]},
+      "partitioning": [{"name": "day", "expression": "day"}]
+    }
+  },
+  "binding": {
+    "binding_id": "orders-a", "generation": 7, "authority": "warehouse-a",
+    "table_uuid": "ea230505-d856-4ebe-9f70-09f007f68e4c", "ref": "main",
+    "snapshot_id": "9007199254740993", "field_ids": [7]
+  },
+  "cases": [
+    {"id": "discovery-only", "operation": "describe", "definition": "indexed", "binding": null,
+     "expect": {"status": "definition", "completeness": "partial", "storage_requests": 0}},
+    {"id": "index-has-no-runtime-binding", "operation": "open_exact", "definition": "indexed", "binding": null,
+     "expect": {"status": "denied", "provider_requests": 0}},
+    {"id": "direct-open-without-discovery", "operation": "open_exact", "listing_grant": false, "read_grant": true, "authority_definition": "published", "mode": "direct",
+     "expect": {"status": "pin", "snapshot_id": "9007199254740993", "schema_id": 2, "listing_requests": 0, "rows_unordered": [[10], [12], [20], [20], [30], [null]]}},
+    {"id": "index-lags-through-rename", "operation": "open_exact", "definition": "indexed", "enrollment": "independently_linked", "authority_definition": "published", "mode": "direct",
+     "expect": {"status": "pin", "field_ids": [7], "field_names": ["score"], "snapshot_id": "9007199254740993"}},
+    {"id": "native-catalog-version", "operation": "open_exact", "definition": "native", "mode": "discovery_only", "attempted_selector": "47",
+     "expect": {"status": "unsupported", "storage_requests": 0}},
+    {"id": "same-name-new-uuid", "operation": "open_exact", "authority_definition": "published", "observed_uuid": "cb728568-4aea-4379-bf94-14051cf52f06",
+     "expect": {"status": "changed_binding", "data_requests": 0}},
+    {"id": "retention-expired", "operation": "open_exact", "authority_definition": "published", "snapshot_retained": false,
+     "expect": {"status": "pin_unavailable", "opens_at_head": 0}},
+    {"id": "generation-changed-before-cached-open", "operation": "open_exact", "authority_definition": "published", "live_generation": 8, "cache": "warm",
+     "expect": {"status": "changed_binding", "provider_requests": 0, "delivered_rows": 0}},
+    {"id": "protected-plan-unavailable", "operation": "open_exact", "required_mode": "governed", "installed_modes": ["direct"],
+     "expect": {"status": "unsupported", "original_object_requests": 0, "delivered_rows": 0}},
+    {"id": "protected-plan-serves-only-output", "operation": "open_exact", "required_mode": "governed", "installed_modes": ["governed"], "provider_source_pin": "9007199254740993", "viewer_proof": "current", "protected_output": "scoped",
+     "expect": {"status": "protected_output", "source_snapshot_id": "9007199254740993", "original_object_requests": 0}}
+  ]
+}

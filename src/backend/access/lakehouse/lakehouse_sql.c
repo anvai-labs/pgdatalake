@@ -165,7 +165,40 @@ pg_lakehouse_server_origin_stats_reset(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/* Independent of the original cache_stats and origin_stats row types. */
+static void
+append_delivery(StringInfo json, const DeliveryCounters *stats,
+				const DeliveryCounters *base)
+{
+	appendStringInfoString(json, "{\"version\": 1");
+#define APPEND_DELIVERY(field) \
+	appendStringInfo(json, ", \"" #field "\": " UINT64_FORMAT, stats->field - base->field);
+	LAKEHOUSE_DELIVERY_FIELDS(APPEND_DELIVERY);
+#undef APPEND_DELIVERY
+	appendStringInfoChar(json, '}');
+}
+
+PG_FUNCTION_INFO_V1(pg_lakehouse_cache_delivery_stats);
+
+Datum
+pg_lakehouse_cache_delivery_stats(PG_FUNCTION_ARGS)
+{
+	DeliveryCounters stats;
+	const DeliveryCounters zero = {0};
+	StringInfoData json;
+
+	if (PG_GETARG_BOOL(0))
+		lakehouse_server_delivery_snapshot(&stats);
+	else
+		pg_datalake_core_delivery_lifetime(&stats);
+	initStringInfo(&json);
+	append_delivery(&json, &stats, &zero);
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
+}
+
 #ifndef LAKEHOUSE_STOCK_FDW
+static DeliveryCounters request_delivery_base;
+
 PG_FUNCTION_INFO_V1(pg_lakehouse_read_profile);
 
 Datum
@@ -208,9 +241,9 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
  * client sends, once their exchange completes, whatever the status; a
  * request that got no response is not counted, and a same-origin redirect
  * the client follows is one request. Token-endpoint and commit requests are
- * not counted. The validator of stored metadata (spec 23 §6) counts here
- * too: validate_gets is its one-byte conditional GETs, each counted as it
- * is sent, and each ends in validated_reuses (a 304), invalidated_discards
+ * not counted. Metadata and Parquet probes count in validate_gets when
+ * sent. Each ends in validated_reuses (a matched 206 under automatic
+ * validation or 304 under explicit metadata validation), invalidated_discards
  * (the provider showed the entry changed, gone, replaced after validation
  * or unqualified) or auth_failures (401, 403), unless it had no outcome:
  * the read was interrupted, or the provider failed the probe and the plain
@@ -219,12 +252,43 @@ pg_lakehouse_read_profile(PG_FUNCTION_ARGS)
  * Reset with lakehouse.request_stats_reset().
  * jsonb so a later counter needs no composite-type change.
  */
+/*
+ * Tracked memory of this backend's caches as jsonb (memory plan M0): the
+ * block cache, the metadata store, the private range cache and its spool,
+ * each with charged bytes, entries and the cumulative copies, evictions,
+ * releases and rejections, and the owner's own document under "owner" as
+ * read through its status operation (null when no owner is published).
+ * Diagnostics only, never a policy input.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_cache_memory_stats);
+
+Datum
+pg_lakehouse_cache_memory_stats(PG_FUNCTION_ARGS)
+{
+	char		buf[8192];
+	char	   *owner = lakehouse_instance_status();
+	size_t		len = pg_datalake_core_memory_stats(buf, sizeof(buf), owner);
+	char	   *text;
+
+	if (len >= sizeof(buf))
+	{
+		text = palloc(len + 1);
+
+		pg_datalake_core_memory_stats(text, len + 1, owner);
+	}
+	else
+		text = buf;
+
+	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(text)));
+}
+
 PG_FUNCTION_INFO_V1(pg_lakehouse_request_stats);
 
 Datum
 pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 {
 	PgDatalakeRequestStats stats;
+	DeliveryCounters delivery;
 	StringInfoData json;
 
 	pg_datalake_core_request_stats(&stats);
@@ -244,8 +308,14 @@ pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 					 stats.validated_reuses);
 	appendStringInfo(&json, ", \"invalidated_discards\": " UINT64_FORMAT,
 					 stats.invalidated_discards);
-	appendStringInfo(&json, ", \"auth_failures\": " UINT64_FORMAT "}",
+	appendStringInfo(&json, ", \"auth_failures\": " UINT64_FORMAT,
 					 stats.auth_failures);
+	appendStringInfo(&json, ", \"table_answers_used\": " UINT64_FORMAT,
+					 stats.table_answers_used);
+	pg_datalake_core_delivery_lifetime(&delivery);
+	appendStringInfoString(&json, ", \"delivery_v1\": ");
+	append_delivery(&json, &delivery, &request_delivery_base);
+	appendStringInfoChar(&json, '}');
 
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
 										CStringGetDatum(json.data)));
@@ -257,6 +327,7 @@ Datum
 pg_lakehouse_request_stats_reset(PG_FUNCTION_ARGS)
 {
 	pg_datalake_core_request_stats_reset();
+	pg_datalake_core_delivery_lifetime(&request_delivery_base);
 	PG_RETURN_VOID();
 }
 #endif
@@ -350,6 +421,7 @@ pg_lakehouse_scan_files(PG_FUNCTION_ARGS)
 		s3_access_key = text_to_cstring(PG_GETARG_TEXT_PP(6));
 		s3_secret_key = text_to_cstring(PG_GETARG_TEXT_PP(7));
 
+		lakehouse_memory_configure();
 		errbuf[0] = '\0';
 		session = pg_datalake_scan_new(endpoint,
 									   warehouse,
@@ -365,7 +437,7 @@ pg_lakehouse_scan_files(PG_FUNCTION_ARGS)
 									   sizeof(errbuf));
 		if (session == NULL)
 			ereport(ERROR,
-					(errcode(ERRCODE_CONNECTION_EXCEPTION),
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_CONNECTION_EXCEPTION)),
 					 errmsg("lakehouse: could not plan scan: %s", errbuf)));
 
 		funcctx->user_fctx = session;

@@ -182,8 +182,10 @@ resource manager (RM_LAKEHOUSE_ID)**, not a bespoke sidecar log.
   (the delta is durable before COMMIT acks), **crash recovery** (startup
   replay reconstructs every unpublished delta — G2), **physical
   replication** (standbys replay deltas, so a promoted standby inherits
-  the delta — no operator procedure), and **PITR** (restore point
-  includes staged state).
+  the delta; publishing it afterwards follows the hold in
+  [06i](modules/06i-lake-compute-topology.md), "Recovery that can lose an
+  S2 tail", and 04a's cutover rule), and **PITR** (restore point includes
+  staged state).
 - Records larger than `XLogRecordMaxSize` chunk (records are chunked by
   XLogInsert machinery; the redo function reassembles — same contract
   bulk WAL records already follow).
@@ -286,7 +288,7 @@ Therefore:
 | INSERT | **yes** | appends commute; publish conflict = retry with fresh base |
 | DELETE/UPDATE (COW) | **no — synchronous COW commit as today (doc 07 §2)** initially | position-tombstones demand base-file liveness at commit time; deferring moves lost-update discovery past the ack |
 | DELETE/UPDATE via DV (doc 14 V3, merge-on-read) | **yes** (second phase) | DV blobs are also file-scoped but their publish is ADDITIVE (delete-file manifest entry), same commutativity as appends; the V3 machinery lands first |
-| MERGE | decomposes per doc 07 §3 → follows the two rows above |
+| MERGE | decomposes per doc 07 §3 → follows the two rows above | |
 
 **Superseded decision on deferred mutation.** [Doc 18](18-anvai-lake-dml.md#5-read-rules-mvcc-and-conflict-handling)
 requires stable row-version identity, durable operation membership and
@@ -310,9 +312,34 @@ COW rewrite that today runs per transaction).
 One **dynamic background worker** (per instance; leases tables via a
 shared-memory work queue, 13-review #7's lesson: per-table, never a
 process global). Wake triggers: (a) delta bytes/rows above threshold,
-(b) age of oldest unpublished segment above `lakehouse.publish_max_lag`
-(default 30s, operator-tunable — the G5 knob), (c) idle (quiesce:
-publish anything left, then park).
+(b) age of oldest unpublished segment above a deadline, (c) idle
+(quiesce: publish anything left, then park). *(Superseded 2026-12-22: a
+note of 2026-12-17 here said that none of the three triggers was
+implemented and that the worker slept `lakehouse.publish_max_lag` between
+cycles. The byte and age triggers now exist, as the next paragraph says;
+there is still no row threshold and no idle quiesce.)*
+
+**The loop as it runs (2026-12-22).** Each cycle takes the tables that are
+due under the [scheduler's two rules](modules/04c-publication-scheduler.md#the-rule)
+(the age of the oldest unpublished segment, or pending payload bytes),
+oldest unpublished segment first, and publishes them one at a time, each in
+its own transaction. It leaves the others to coalesce. The next cycle
+starts at the earliest age deadline among them, and no later after this one
+started than `lakehouse.publish_max_lag` or the shortest
+[delay in use](modules/04c-publication-scheduler.md#where-a-tables-values-come-from). A
+publish that fails is logged with the SQLSTATE and message it raised, and
+is retried after a
+[backoff per table](modules/04c-publication-scheduler.md#failure-and-backoff)
+that doubles from two seconds to five minutes (extension 0.6; a database
+whose extension is older retries at every cycle). The worker reloads its configuration on
+SIGHUP, so a changed `lakehouse.publish_max_lag` wakes a sleeping worker
+and applies from then on. After a cycle it waits at least one
+second: a lag of zero means that floor, not a loop without a pause. A lag
+above the shortest delay in use has no effect. A reload or a shutdown ends the wait
+early, and after a reload the next cycle starts at once. The lag is at most
+2147483 s, so that the wait fits the latch timeout in milliseconds. Pinned by
+`fixtures/publisher-reload-check.sh` and `fixtures/publisher-deadline-check.sh`
+against the live stack.
 
 **Scope (per-table opt-in, extension 1.30):** the worker drains only the
 tables that opted in with `WITH (auto_publish = on)`; nothing is handed to
@@ -333,11 +360,14 @@ Two adjacent questions are deliberately OUT of this scope and remain as they
 were: (a) an opted-in table that has no `lakehouse.managed_tables` identity
 row passes the predicate (relam + option only) and then fails per table
 inside `publish_staged_core` with the existing "no lakehouse identity" error
-— logged every cycle, never published, and it cannot affect other tables; the
-operator opted it in, so the loud per-cycle log is the right feedback. (b)
+— logged at every attempt, never published, and it cannot affect other
+tables; the operator opted it in, so the log line and the failure on
+`lakehouse.publication_status` are the right feedback. From extension 0.6 the
+attempts back off like any failing table's
+([module 04c](modules/04c-publication-scheduler.md#failure-and-backoff)). (b)
 No age watermark refuses old restored segments: an opted-in table's segments
-are drained at the worker's next cycle regardless of age (`publish_max_lag`
-is the cycle interval, not an age policy). The predicate also fails soft for a table whose
+are due at once by their age and are drained at the worker's next cycle
+(the age rule takes old segments; it refuses none). The predicate also fails soft for a table whose
 `pg_class.reloptions` cannot be loaded at all (the relation open sits inside
 its own `PG_TRY`): such a table is skipped with a log line and the cycle
 continues for every other table, preserving the worker's "one bad table never
@@ -345,15 +375,12 @@ wedges the loop" invariant.
 
 ### 4.2 Emission (small-file prevention, G3)
 
-The publisher coalesces across segments into file emissions bounded by
-`lakehouse.target_file_size` (doc 08's bin-pack target — SAME knob,
-prevention and repair share policy). It writes N coalesced parquet
-files, builds ONE manifest + list, and commits ONE snapshot per cycle
-(appends during staged mode; DV delete-files in the V3 phase). PUT
-volume per DML drops from O(transactions) to O(publish cycles); the
-SeaweedFS/S3 intermittently-flaky PUT behavior (observed since M2)
-is absorbed by bounded retry inside the publisher, off the transaction
-path.
+**2026-12-13.** At 688c9447a09 the legacy publisher grouped commits but
+flushed each nonempty segment. Plain push guessed 64 bytes per row at open,
+streamed push counted JSON and both buffered complete uncompressed files.
+[05d](modules/05d-parquet-emission.md) defines one output-byte policy and
+ownership boundaries. A marker owns a set of files. A cycle can publish
+several markers. No new retry or durability guarantee follows from packing.
 
 ### 4.3 The published-snapshot ledger (in-row: `published`, `published_snapshot_id`)
 
@@ -422,7 +449,8 @@ it, and every later publisher reads it before acting.
 #### 4.3.1 Legacy publish protocol: content-derived operation marker
 
 Implementation (#196): the marker and the per-attempt base check live
-in `core/pgdatalake-core/src/catalog/publication.rs` and `session.rs`
+in `src/backend/access/lakehouse/core/pgdatalake-core/src/catalog/publication.rs`
+and `session.rs` of the same crate
 (`commit_append_marked`); the reconcile / emit / verify flow is
 `publish_staged_core` in `publisher.c`; the acceptance is
 `fixtures/legacy-publish-marker-check.py`.
@@ -457,24 +485,28 @@ at is this ledger's; another ledger's carrier is never ours, whatever ids
 it lists, and each ledger emits its own snapshots
 (`fixtures/legacy-publish-marker-check.py`, scenario D).
 
-A database whose extension is still below 1.32 (the binary newer than its
-installed SQL) has no identity: its publish runs the path this protocol
-replaced — no reconcile, no marker, no base check — and a server-log line
-names the fix (the log, not the client: a warning on every publish would
-fall on every application until the operator acts). Refusing to publish
-would turn a binary upgrade into an outage for every database that has not
-updated its extension yet; the protection arrives with
-`ALTER EXTENSION lakehouse UPDATE` (scenario I).
+Every install carries the identity, so every publish reconciles, stamps
+and checks its base. Until the pre-release versions collapsed to 0.1
+(2026-12-17) a database whose installed SQL lagged its binary (below 1.32)
+had none: its publish ran the path this protocol replaced, and a server-log
+line named the fix (Superseded, below).
 
 1. **Reconcile before emitting.** After selecting the set, the publisher loads
    the table once and collects every snapshot reachable from `main` whose
-   summary carries `pgdatalake.segment-ids` and this ledger's
-   `pgdatalake.ledger-id`. Any selected segment already
-   listed there was published by an attempt whose local flip never landed
-   (crash after `commitTable`, or an unknown outcome, or a concurrent
-   publisher): it is flipped to that snapshot — in the same transaction, with
-   the exact-cardinality check — and dropped from the emission set. If the
-   set empties, the publish is a flip only.
+   summary has a segment note (below) and this ledger's
+   `pgdatalake.ledger-id`. A selected segment listed there **with its rows**
+   was published by an attempt whose local flip never landed (crash after
+   `commitTable`, or an unknown outcome, or a concurrent publisher): it is
+   flipped to that snapshot — in the same transaction, with the
+   exact-cardinality check — and dropped from the emission set. If the set
+   empties, the publish is a flip only. "With its rows": the snapshot's
+   digest of that segment, or of its group, matches the ledger
+   row; for a snapshot stamped before those digests, the ledger's rows
+   reproduce its input digest over its whole list. A snapshot that lists
+   the id for other rows — a ledger rewound under its identity, below — is
+   foreign for that segment, and the segment is emitted. The pass reads the
+   ledger on a snapshot taken after the claim, so a segment committed while
+   the publisher waited for the table's lock is judged with its rows.
 2. **Marked commit.** The remaining set is emitted under a marker derived
    from its content, so any publisher of the same set derives the same
    marker. The input digest is SHA-256 over the sorted `(seg_id, octet_length
@@ -486,12 +518,35 @@ updated its extension yet; the protection arrives with
    carries `pgdatalake.operation-id` (a UUID built from the digest's first 16
    bytes — the same 36-character form the bound transport stamps, so shared
    tooling may treat the key uniformly), `pgdatalake.input-sha256` (the
-   hex digest), `pgdatalake.segment-ids` (the sorted ids, comma-separated)
-   and `pgdatalake.ledger-id` (the ledger identity). The first two are the
-   bound transport's keys (`catalog/commit.rs`); `segment-ids` and
-   `ledger-id` are new. A batch carries at most 256 segments, which keeps the
-   marker under ~5 KB in every later `metadata.json`; a larger selection is
-   published in consecutive sets.
+   hex digest), `pgdatalake.segment-ids` (the sorted ids, comma-separated),
+   `pgdatalake.ledger-id` (the ledger identity) and, since 2026-12-17,
+   `pgdatalake.segment-digests` (one 16-hex-digit digest per listed
+   segment: the first 8 bytes of SHA-256 over its triple). The first two
+   are the bound transport's keys (`catalog/commit.rs`); the others are
+   new. `pgdatalake.segment-ids` and `pgdatalake.segment-digests` are the
+   snapshot's **segment note**. It stays in every later `metadata.json`, so its size limits a batch: a batch takes as
+   many segments as its note has room for, and a larger selection is published
+   in consecutive sets. Up to 256 segments the note is the plain one just
+   described, under 10 KB. Above that it is compact (2026-12-23):
+   `pgdatalake.segment-steps` holds the first id and the steps between ids,
+   equal steps in a row written once (`1001+1*3599+5`), and
+   `pgdatalake.segment-group-digests` one digest per 16 segments, the first 8
+   bytes of SHA-256 over their triples in id order. A compact note has a
+   budget of 32 KB, which holds more than 18,000 segments with adjacent ids,
+   and never more than 65,536. So an hour of one small commit a second is one
+   snapshot. `segment_note.rs` writes and reads both, and gives rule 1 one
+   model for all notes: groups of segments, each judged whole.
+
+   The writer holds at most 256 data files to one snapshot, whatever the
+   batch's size. A batch that encodes to more files is refused before its
+   commit, and the publish fails there. Batches before it in the same publish
+   are in the catalog already; the next publish reconciles them by rule 1. The
+   error names what helps: a larger `target_file_size`, or larger row groups
+   (`parquet_row_group_rows`, `parquet_row_group_size`) for a wide table whose
+   files close at the writer's bound of 32,768 column chunks, whatever their
+   target. Until 2026-12-23 a batch held at most 256 segments, so the same rows
+   could go out as several snapshots of fewer files each. A batch now reaches
+   the limit at about 32 GiB with the default file size.
 3. **Every attempt checks its own base.** The legacy commit reloads the
    table on every attempt and derives its `main` assertion from that fresh
    base, so the check must run on every attempt — the first one included, not
@@ -505,7 +560,9 @@ updated its extension yet; the protection arrives with
    snapshot). An operation id match without the input digest, or without any
    of this set's segment ids listed, is unresolved — refuse, never adopt.
    Any of this set's segment ids present means a concurrent publisher covered
-   part of the set — return `Overlap` and restart at rule 1.
+   part of the set — return `Overlap` and restart at rule 1 — except an id
+   rule 1 found foreign for that snapshot: that snapshot carries other rows
+   under the id, not this set's.
    Without the first-attempt check there is a window with no `Conflict` at
    all: attempt 1's reply is lost (`40003`, transaction aborted), attempt 2's
    rule-1 lookup still sees the old head, attempt 1 lands, and attempt 2's
@@ -522,7 +579,7 @@ in `main`'s ancestry, and only then runs the flip (rule 4 of the contract:
 completion after remote verification). The flip groups by target snapshot —
 segments reconciled by rule 1 take the snapshot that already holds them, the
 emitted remainder takes the new one — and keeps today's exact-cardinality
-check per group. Two constants: a batch carries at most 256 segments, and a
+check per group. A
 publish restarts at rule 1 at most 3 times on `Overlap` (a publisher that
 keeps losing the race is an error, not a loop). The manual paths and the
 worker share the core, so `publish_staged`, `publish_table` and the
@@ -540,10 +597,16 @@ fails, and refuses a commit that carries deletions under a marker at all (a
 marked commit is by construction an append).
 
 What this guarantees: no segment's rows are committed into `main`'s ancestry
-twice. A segment id listed in a reachable snapshot's marker is never
-re-emitted; a commit whose base already carries the marker or any of its
-segment ids is never made; a carrier of another ledger is never mistaken for
-this ledger's. That holds across a crash between `commitTable`
+twice. A segment a reachable snapshot of this ledger carries with its rows
+is never re-emitted; a commit whose base already carries the marker, or any
+of its segment ids for the same rows, is never made; a carrier of another
+ledger is never mistaken for this ledger's. One bound: segments under one digest
+are judged together, so a segment that recovery kept beside a lost one of its
+group is emitted again. That is up to 15 segments for a compact note, the
+whole list for a snapshot stamped before the digests existed, and none for a
+plain note
+([module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
+That holds across a crash between `commitTable`
 and the flip, an ambiguous commit outcome, two publishers of the same table,
 a segment set that grew between an unknown outcome and its
 reconciliation (rule 1 flips per segment), and two ledgers sharing one
@@ -555,13 +618,15 @@ again and its base moves past B's snapshot. And the identity scopes
 reconciliation, it does not deduplicate ledgers — with one consequence for
 copies: a database copied by template or restore carries its source's
 identity and is therefore the same ledger to the protocol. That is right
-for a migration (the source is decommissioned: the copy reconciles against
-the source's carriers and never re-emits them) and wrong for a fork that
+for a migration (the source is decommissioned: the copy reconciles each
+segment it holds against the source's carriers and never re-emits it) and wrong for a fork that
 will publish to the same remote table while the source lives: the fork's
 copy of the source's unpublished rows reconciles against the source's
 carriers (same content, correctly not re-emitted), but rows staged in both
-afterwards collide under one identity and the second publisher's are
-silently dropped. Rotate the fork's identity before it publishes:
+afterwards collide under one identity. Since 2026-12-17 a colliding segment
+whose rows differ meets a foreign carrier and is published (the paragraph
+below); one whose rows match the other publisher's byte for byte, under the
+same ids, is still reconciled against it and silently dropped. Rotate the fork's identity before it publishes:
 `SELECT lakehouse.ledger_identity_rotate()` (scenario D's last step pins
 that a rotated identity publishes as a new ledger). Object PUTs may still repeat —
 the orphan-objects crash row below stands — they are unreferenced and never
@@ -569,6 +634,20 @@ committed. Bound: reconciliation sees the snapshots still in the table
 metadata; the fork expires no snapshots today, and any future expiry (fork
 or catalog side) must run after reconciliation of that table's open
 publishes.
+
+A segment id alone does not make a carrier ours (2026-12-17). A ledger
+whose history was rewound under its identity (an archive restore, or a
+promotion that lost the tail of the WAL) issues the lost stretch's segment ids again, to other rows, while
+the lost stretch's carriers stay in the catalog. Rule 1 therefore maps a
+segment only to a carrier whose digest of that segment's group this ledger's
+rows reproduce; a carrier stamped without such digests is judged by its input
+digest over its whole list. A
+segment that does not match is emitted, and rule 3 skips that id of that
+carrier, never its other ids. A segment recovery kept beside one it lost
+from the same carrier still reconciles to it unless they share a digest
+([module 03, "A ledger rewound under its identity"](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17);
+scenario K). Until 2026-12-17 rule 1 matched by ledger and segment id
+alone, and such a segment was flipped published without being sent.
 
 After a successful commitTable, the publisher records
 `(segment → published snapshot-id)` IN THE SEGMENT'S DELTA ROW
@@ -580,7 +659,7 @@ may be deleted. Crash windows:
 |---|---|---|
 | before PUTs complete | segment unpublished, nothing remote | replay delta; publish later |
 | after PUTs, before commitTable | orphan objects, no snapshot | publisher retries commitTable with fresh plan; orphan PUTs are unreferenced (doc 08's orphan rule: provable-unreachability or age-based GC, never eager) |
-| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's `pgdatalake.segment-ids` marker, flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
+| after commitTable, before the delta row's published-columns UPDATE | snapshot exists, ledger columns stale | the next publish's rule 1 (§4.3.1) finds the segment in the snapshot's segment note (§4.3.1) with its rows, by the digest of its segment or of its group, flips it to that snapshot, and emits nothing (`fixtures/legacy-publish-marker-check.py`, scenario A) |
 
 #### 4.3.2 Legacy segments beside bound relations: the two remaining gaps (#201)
 
@@ -638,6 +717,12 @@ What closes the gap is prevention, with an honest statement of recovery:
   designed first. Writers this fork cannot refuse (other engines, pre-1.32
   binaries, this fork's direct mode) keep today's behavior: their carrier
   freezes the certified reader exactly as before.
+  *(Superseded 2026-12-19 in part: an owner's decision to accept the
+  uncertified history is now a procedure for a bound table.
+  `lakehouse.reenrol_managed_capture` enrols a drained table again at the
+  lake head the operator attests and carries its read grants, leaving every
+  row where it is ([04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table),
+  stage 4). It is not an online re-anchor.)*
 
 **Gap (c), a restored legacy segment on a bound relation.** A dump or a
 physical copy can put `authority_id IS NULL` rows back into the ledger of a
@@ -700,8 +785,9 @@ before a legacy carrier can commit above it. Two consequences are accepted as-is
 The publisher's check costs one extra table load per publish (per restart).
 And the discovery skip covers gap (c) only: an UNBOUND legacy relation
 pointing at a table another relation certified-writes to (the gap-(b)
-shape) is still selected every cycle and now fails with the refusal each
-time — a per-cycle failure line that demands operator action, honest
+shape) is still selected and fails with the refusal at each attempt, with
+the backoff of any failing table from extension 0.6 — a failure line and a
+row on `lakehouse.publication_status` that demand operator action, honest
 rather than silent, since no local state says that remote table is
 certified; a legacy-only relation poisoned that way can neither publish nor
 use `drop` (which needs a capture-binding state row): copy-out per the
@@ -715,13 +801,12 @@ transport is) and, per attempt, by a unit test on the commit's base.
 
 Publish of a segment must be **idempotent-or-additive**, never
 duplicating rows. Mechanism (§4.3.1): a publish batch stamps the
-snapshot summary with the segment ids it carries
-(`pgdatalake.segment-ids`) under a content-derived operation id; before
+snapshot summary with a note of the segment ids it carries and digests of
+their content, under a content-derived operation id; before
 emitting, the publisher checks the snapshot summaries reachable from
-`main` for the selected segment ids. Found: flip the ledger row to that
-snapshot, emit nothing. Not found: emit. The emission coalesces many
-segments into size-bounded files, so the marker lives on the snapshot,
-not on one manifest entry per segment. Concurrent-publisher protection:
+`main` for the selected segments. Found with its rows: flip the ledger row
+to that snapshot, emit nothing. Not found, or found for other rows: emit. The marker belongs to the
+snapshot independently of how segments map to files. Concurrent-publisher protection:
 the per-table advisory lock, then §4.3.1's rule 3 — the second committer
 checks its own freshly loaded base before proposing and usually finds the
 winner's marker or segment ids there without a 409; should the winner land
@@ -779,6 +864,17 @@ The lakehouse layer adds:
 
 ### 6.2 Layer 1: immutable-bytes block cache (the big win, and the safe one)
 
+**2026-12-13 · Effective capacity.** Fork and stock FDW register
+`lakehouse.cache_max_bytes` in the shared reader settings. A PostgreSQL
+assignment changes the Rust payload limit in that backend, including
+`SET LOCAL`, rollback, reset and worker startup. The default remains
+256 MiB, with a range of 32 MiB to 4 GiB. A decrease releases the least
+recently used entries immediately. Increasing the limit cannot resurrect
+them. An outstanding fill must observe the limit when it inserts.
+Keep existing counters, live readers, handle identities and scope-drop
+registrations intact. No resize grants access beyond §6.2.
+
+
 **Decision D3.** Keep immutable bytes in a capacity-bounded process-local
 cache. Network keys include the open storage handle, object key and byte
 range. Clones share the handle identity. A fresh handle re-establishes
@@ -813,6 +909,50 @@ Measure live request counts, resident memory and exact result digests before
 enabling wider reuse. Treat cache files as table data and restrict their
 directory to the service identity.
 
+**Automatic policy (2026-12-13).** Supersedes the disabled trial below.
+Keep D3 and the existing handle LRU. On direct S3 only, automatic reuse
+requires each new handle to read a fresh prefix successfully. Use one
+byte by default and always for metadata. [Module 21a](modules/21a-instance-ranges.md#choosing-the-validation-range)
+allows an explicit 2 KiB prefix on eligible data objects larger than
+2,048 bytes. The validator and length must match. No usable validator means
+ordinary handle reuse. Files evicted from the validated range budget can
+spill to one private anonymous temporary file. See [spec 23](23-reader-reuse.md#automatic-policy-2026-12-13).
+The earlier trial used a bodyless response that needs separate deployment
+qualification. The new default requires actual data access instead.
+
+**Superseded qualification amendment (2026-12-13).** D3 still governs the block cache.
+[Spec 21 §6.5](21-cache-performance-plan.md#65-proposed-reuse-of-parquet-data-ranges)
+adds an independently budgeted, administrator-only trial for direct S3
+Parquet reads. Retain immutable bytes in backend memory at most until
+eviction, explicit purge or backend exit. A new handle must prove access
+again even for an exact range hit. Keep it disabled on unqualified stores.
+No file tier or sharing between backends is enabled by this amendment.
+
+**Closed handles (2026-12-12).** A remote handle's entries are dropped when
+the last clone of the handle goes. Until then they stayed until capacity
+evicted them, although no later statement could read them: in the matrix
+record's baseline bound cells every statement at SF1 left 17.8 MB resident,
+none of it read again, and the resident set grew by that much with each of
+the cell's six attempts; at SF10 it stood just below the cap from the second
+statement on ([matrix record](modules/fixtures/q35-request-geometry-matrix.json),
+the baseline cells' `cache.used_bytes_after`). The hit, miss and fetched counters
+do not change when they are dropped: nothing is read. A local profile's
+entries, keyed by its configured root, are shared by every handle opened on
+it and stay. The cache-counters fixture checks that both statements return to the
+initial resident byte and entry counts. The [receipt](modules/fixtures/cache-closed-handle.json)
+compares a release baseline with a debugoptimized build of the change.
+It measures cache residency and counters only. The unit test records a
+miss, a hit and nonzero fetched bytes before removing the scope so a
+counter reset would fail the test.
+
+The same lifetime applies to independently constructed Rust block caches.
+A remote scope tracks only caches that accepted its entries, through weak
+references. Dropping a handle must neither create the global cache nor
+choose its capacity. A cache can disappear before the handle. A handle
+can outlive any number of transient caches without retaining their data.
+[Scoped cache tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs) ·
+[Initialization order](../../src/backend/access/lakehouse/core/pgdatalake-core/tests/cache_init.rs)
+
 ### 6.3 Layer 2: metadata cache
 
 Catalog metadata.json, manifest lists and manifests use the immutable
@@ -822,7 +962,7 @@ plain EXPLAIN free of origin I/O in the serving configuration. Upper
 COUNT delays origin access until the first row is demanded.
 
 Across statements (2026-12-06, [spec 23](23-reader-reuse.md) §6), behind
-`lakehouse.reuse_metadata = validate` (default `off`): a per-backend store
+`lakehouse.reuse_metadata = validate` (originally default `off`, now `auto`): a per-backend store
 keeps a metadata object's bytes with the `ETag` the provider served them
 with, keyed by the storage authority of the handle that fetched them (a
 digest), its bucket and its key, and capped by `lakehouse.reuse_max_bytes`.
@@ -971,7 +1111,7 @@ does not fire for AM scans):
 | user-mapping credential path (publisher needs it too) | ✅ slice 26 (`attach_table`, postgres_fdw model) | B |
 | typed row staging (BatchWriter row-JSON push) | ✅ slices 24/26 (`writer.rs`) | A, B |
 | **ranged/partial object reads** | ❌ `storage.rs get_bytes` fetches whole objects only | D (block cache), 13-review #2 |
-| **size-bounded writer rollover** (`target_file_size`, row-group, compression knobs) | ❌ writer emits one file-set per session, no rollover | G3 coalescing |
+| **File emission** | Two sizing heuristics and a segment-end flush at the review baseline. See [05d](modules/05d-parquet-emission.md) for convergence. | G3 |
 | **`lakehouse.*` GUC surface** (write_mode, publish_max_lag, cache dir/size) | ❌ zero lakehouse GUCs exist | everything configurable |
 | **DV write mode** (doc 14 V3: Puffin emission, DV manifest entries, `format_version` at create_remote) | ❌ read-only DV support (V1/V2) | staged DML (D2's second phase) |
 | **background worker infra** (publisher/compaction worker class, work queue) | ❌ none (doc 08 M4 unstarted) | B, C |
@@ -1011,10 +1151,10 @@ only if measured]
 | Slice | Deliverable | Acceptance (test-first) | Unblocks |
 |---|---|---|---|
 | **P0** | `storage.rs get_range(path, offset, len)` + footer-driven reads (parquet metadata tail, then column chunks); block cache layer behind StorageIo keyed `(warehouse, path, range)`, LRU, 0700 dir | byte-identity vs `get_bytes` on the S3/local fixtures; range-count assertions on a fixture table (EXPLAIN/LIMIT GET counts — 13-review perf #1 metrics); cache eviction under size cap; NO invalidation path (immutable-path law, §6.2) | R1, P5 |
-| **P1** | `BatchWriter` rolls files at `target_file_size` (GUC-backed), row-group size + compression codec knobs | writer test: N-row push > threshold produces ceil-sized file SET with exact row split; pyiceberg reads the set | R2 |
+| **P1** | Shared output-byte policy, codecs and group limits ([05d](modules/05d-parquet-emission.md)) | Compare file vectors at equivalent ownership cuts and independently read rows and footer metrics | R2 |
 | **P2** | GUC family `lakehouse.*` registered via **`DefineCustom*Variable` in `_PG_init`** (the extension seam — NO core edit; supersedes the earlier `guc_tables.c` allowlist route, RULES §3 note): `write_mode`, `target_file_size`, `publish_max_lag`, `delta_dir`, `cache_dir`, `cache_max_bytes` | negative tests (invalid enum rejected), postmaster-restart persistence, `SHOW`/`ALTER SYSTEM` round-trip | R2 |
 | **P3** | delta store as a POSTGRES TABLE (`lakehouse_delta_segments`: relid, payload bytea (typed batch), staged_at, published bool, published_snapshot_id) — durability by ordinary INSERT inside the committing txn (D1-rev, §2a); no rmgr, no segment files, no ledger file | **crash tests**: kill-9 after COMMIT-ack → the delta row IS restored by PG recovery → read-your-writes identical post-restart; publisher UPDATE visibility tests; autovacuum on the delta table does not touch unpublished rows (fillfactor + prune tests) | R2 |
-| **P4** | publisher bgworker (dynamic worker, per-table advisory lease), emission via P1, idempotent publish — ledger state lives IN the delta row (`published`, `published_snapshot_id`, §2a) | the §4.3 crash-window table AS tests (kill at each boundary); duplicate-publish no-op test; 409 retry re-plan test; lag enforcement (publish_max_lag) | R2 |
+| **P4** | publisher bgworker (dynamic worker, per-table advisory lease), emission via P1, idempotent publish — ledger state lives IN the delta row (`published`, `published_snapshot_id`, §2a) | the §4.3 crash-window table AS tests (kill at each boundary); duplicate-publish no-op test; 409 retry re-plan test; lag enforcement (proposed `publish_max_delay`, spec 17 §4; `publish_max_lag` is the cycle interval) | R2 |
 
 
 Ordering law: **P0 → P1 → P2 → P3 → P4** is the staged-INSERT critical path
@@ -1086,6 +1226,76 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-17 · §4.3.1 listed a crash under asynchronous commit among the ways
+a ledger's history is rewound under its identity. The legacy publisher now
+flushes the WAL before it sends a batch (module 03), so a crash can no
+longer lose a staging commit whose rows the catalog holds.
+
+2026-12-17 · §4.3.1 let a database at extension 1.31 or below (its binary
+newer than its installed SQL) publish without the operation marker: no
+reconcile, no base check, and a server-log line naming
+`ALTER EXTENSION lakehouse UPDATE`. Removed with the collapse of the
+pre-release versions to 0.1: no installable version lacks the identity.
+
+2026-12-17 · §3.2 said a promoted standby inherits the delta with "no
+operator procedure". The unpublished rows do come back with the WAL. A
+promotion or restore that lost the end of the WAL also leaves published
+carriers the recovered ledger does not know, so the first publish after it
+keeps the publisher off until they are reconciled
+([06i](modules/06i-lake-compute-topology.md), "Recovery that can lose an S2
+tail"; 04a's cutover rule: "Database restore and failover require a ledger
+with all send intents and single-writer fencing").
+
+2026-12-23 · A publish batch carried at most 256 segments. A segment is one
+commit, so a table with one small commit a second got about 15 snapshots and
+files an hour however long it was left to coalesce. The limit only kept the
+snapshot's note small; the note is now compact above 256 segments and its size
+limits the batch. A library older than this change reads a compact note as
+none: after going back to one, a publish whose local flip was lost would be
+sent again. Publish and let the flip commit before going back.
+
+2026-12-17 · §4.3.1 rule 1 reconciled a selected segment to any snapshot of
+this ledger that listed its id, rule 3 read any listed id as an overlap,
+and §4.4 stated "found: flip; not found: emit" by id. A ledger rewound under
+its identity issues ids again to other rows, so a segment was flipped
+published without being sent. Rule 1 now matches a segment by its content
+digest (whole-list digest for snapshots stamped before per-segment
+digests), and rule 3 skips the ids rule 1 found foreign
+([module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
+
+2026-12-17 · §4 listed three publisher wake triggers (bytes or rows, the
+age of the oldest segment through `lakehouse.publish_max_lag`, and idle
+quiesce), and the P4 row tested lag enforcement through that setting. The
+worker implements none of them: it uses the setting only as the sleep
+between cycles, as §4's own later text says. Size and age triggers are
+proposed separately in spec 17 §4.
+
+2026-12-13 · The fork initialized the block cache only at extension load.
+Later assignments could change SHOW while the process kept the first limit.
+The shared assignment hook supersedes that behavior after a 32 MiB
+two-scan test reproduced the mismatch.
+
+**2026-12-13.** Original §4.2 and P1 inventory superseded because commit batching did not implement file coalescing and the two direct paths sized different representations.
+
+The publisher coalesces across segments into file emissions bounded by
+`lakehouse.target_file_size` (doc 08's bin-pack target — SAME knob,
+prevention and repair share policy). It writes N coalesced parquet
+files, builds ONE manifest + list, and commits ONE snapshot per cycle
+(appends during staged mode; DV delete-files in the V3 phase). PUT
+volume per DML drops from O(transactions) to O(publish cycles); the
+SeaweedFS/S3 intermittently-flaky PUT behavior (observed since M2)
+is absorbed by bounded retry inside the publisher, off the transaction
+path.
+
+| **size-bounded writer rollover** (`target_file_size`, row-group, compression knobs) | ❌ writer emits one file-set per session, no rollover | G3 coalescing |
+| **P1** | `BatchWriter` rolls files at `target_file_size` (GUC-backed), row-group size + compression codec knobs | writer test: N-row push > threshold produces ceil-sized file SET with exact row split; pyiceberg reads the set | R2 |
+
+
+2026-12-12 (§6.2). Capacity eviction alone kept entries after a remote
+handle closed. A new handle must fetch under its own authority, so the old
+entries occupied space without serving another read. The last clone now
+releases those entries from each participating cache.
 
 The 2026-12-07 legacy publish protocol (§4.3.1, #150) supersedes two
 decisions in this document. §4.4's idempotency mechanism — a per-segment

@@ -173,9 +173,11 @@ def check(worker, name, expected, scope, catalog, candidates, observation, **pro
 
 
 @contextmanager
-def dropped_catalog_reply(route):
+def dropped_catalog_reply(route, allowed_posts=1):
     # Use the real catalog for metadata and commit. Withhold success only
-    # after the exact allowed POST has reached it and was accepted.
+    # after the exact allowed POST has reached it and was accepted. A caller
+    # that sends again afterwards may allow more POSTs: the first still loses
+    # its reply, and a later one is answered normally.
     posts, lookups = [], []
 
     class Gateway(BaseHTTPRequestHandler):
@@ -200,14 +202,20 @@ def dropped_catalog_reply(route):
                 self.send_error(403)
                 return
             payload = self.rfile.read(int(self.headers["Content-Length"]))
-            if posts:
+            if len(posts) >= allowed_posts:
                 posts.append((409, payload))
                 self.send_error(409)
                 return
-            status, _ = trino_fixture.catalog_request(
+            status, response = trino_fixture.catalog_request(
                 "POST", self.path, payload, {"Content-Type": "application/json"})
             posts.append((status, payload))
-            self.reply(504 if 200 <= status < 300 else status, b"")
+            # The first accepted POST loses its reply. A later one is answered
+            # with the catalog's own status and body, so the caller can confirm
+            # it: an empty body is not an acceptance it can prove.
+            if len(posts) == 1 and 200 <= status < 300:
+                self.reply(504, b"")
+            else:
+                self.reply(status, response)
 
         def reply(self, status, body):
             self.send_response(status)
@@ -263,7 +271,7 @@ def run_native_lookup(db, role, operation, binding, generation, child, posts, lo
     function = trino_fixture.NATIVE_LOOKUP
     call = f"SET ROLE {role}; SELECT {function}('{operation}', {generation});"
     reads_before = len(lookups)
-    trino_fixture.install_native_lookup_role(db, role, upgrade=False)
+    trino_fixture.install_native_lookup_role(db, role)
     sql(db, call, error="42501")
     sql(db, f"GRANT EXECUTE ON FUNCTION {function}(uuid, bigint) TO {role};")
     sql(db, call, error="42501")
@@ -326,10 +334,9 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
         '{authority}', '{table}', '{root}', 0, 0, {{anchor}})"""
     prior_binding, prior_lineage = (str(uuid4()) for _ in range(2))
     sql(db, f"""
-        CREATE EXTENSION lakehouse VERSION '1.18';
+        CREATE EXTENSION lakehouse;
         DROP EXTENSION lakehouse;
-        CREATE EXTENSION lakehouse VERSION '1.6';
-        ALTER EXTENSION lakehouse UPDATE TO '1.14';
+        CREATE EXTENSION lakehouse;
         CREATE SERVER cut_catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'smoke',
              s3_endpoint 'http://127.0.0.1:9000');
@@ -339,8 +346,6 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
         CREATE TABLE events(id bigint) USING lakehouse WITH (write_mode='staged');
         GRANT INSERT, SELECT ON events TO {role};
     """)
-    sql(db, enroll.format(anchor=parent), error="42883")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.15'")
     assert not sql(db, f"SELECT * FROM lakehouse.get_managed_read_scope('prior_events', '{prior_binding}')")
     sql(db, f"SELECT lakehouse.get_managed_read_visible_segments('prior_events', '{prior_binding}')",
         error="55000")
@@ -374,9 +379,6 @@ def check_visibility(db, role, owner, worker, approval, base, history, gateway, 
     for invalid in ("NULL::bigint[]", "'{}'::bigint[]", f"ARRAY[{parent},{parent}]",
                     f"ARRAY[[{parent}],[{parent}]]", f"array_fill({parent}::bigint, ARRAY[513])"):
         sql(db, f"SELECT lakehouse.get_managed_read_additions('events', '{binding}', {invalid})", error="22023")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.17'")
-    sql(db, f"SELECT * FROM {overlay_call(binding, [])}", error="42883")
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.18'")
     for accessor in (overlay_call(binding, []),
                      f"lakehouse.get_managed_read_pending_head('events', '{binding}', 2, 1)"):
         sql(db, f"SET ROLE {role}; SELECT * FROM {accessor}", error="42501")

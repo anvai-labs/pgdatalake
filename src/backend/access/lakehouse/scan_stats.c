@@ -1,255 +1,74 @@
-/*---------------------------------------------------------------------------
- * Scan statistics collector (spec 19 §4b, layer L0 — physical stats).
- *
- * One row per completed foreign-scan executor, keyed by (dbid, relid,
- * endpoint, namespace.table, snapshot_id), flushed per transaction into
- * lakehouse.table_stats — an EXTENSION-INTERNAL table (REVOKE ALL FROM
- * PUBLIC; inserts run as the table owner, same RI-trigger pattern as
- * telemetry.c). All values come from structures the scan already parsed
- * (Iceberg manifests / Parquet footers) — ZERO additional origin
- * requests beyond the scan itself.
- *
- * The failure contract is identical to telemetry.c: collection at
- * executor teardown wrapped in PG_TRY (palloc/pstrdup/relcache can
- * ereport; core does not wrap FDW End hooks), flush at
- * XACT_EVENT_PRE_COMMIT, every failure swallowed — statistics never
- * break a user query. The buffer is capped with drop-oldest (a
- * many-scan transaction must not grow session memory unboundedly or
- * stall PRE_COMMIT with thousands of inserts).
- *
- * v1 scope and caveats: table-level rows plus per-column composed
- * stats (datatype class, nulls, value-count upper bound, bounds
- * presence, metric coverage, filterability tier). Column-row SETS are
- * written per executor and are not atomic as a set — a mid-batch
- * flush failure leaves a snapshot's fields partially recorded.
- * Retention/disable knobs are the follow-up. No retention or disable switch yet (telemetry has both) —
- * operator-facing knobs are the follow-up. Statements that error
- * before EndForeignScan lose their record (same caveat class as
- * telemetry). One row per EXECUTOR (the spec's "first scan per
- * snapshot" phrasing is reconciled to per-executor semantics here).
- * The flush inserts rows individually (parameterized — endpoint and
- * namespace.table are user-controlled FDW options and are bound, never
- * interpolated): rows are independently valid, so a mid-batch failure
- * commits rows 1..k-1 rather than dropping the batch; the cap bounds
- * the worst-case commit cost. Atomic batching is the follow-up.
- *---------------------------------------------------------------------------
+/*-------------------------------------------------------------------------
+ * Scan statistics (spec 19 §4b). Sample one complete scan at teardown.
+ * Buffer only metadata already present in the reader. At pre-commit, write
+ * one typed array batch per destination in a single internal subtransaction.
+ *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
-#include "catalog/pg_class.h"
+#include "catalog/pg_type_d.h"
+#include "commands/extension.h"
+#include "common/int.h"
+#include "common/pg_prng.h"
 #include "executor/spi.h"
-#include "fmgr.h"
-#include "pg_datalake_core.h"
 #include "miscadmin.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "utils/relcache.h"
+#include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 
-void		install_lakehouse_scan_stats(void);
-void		lakehouse_scan_stats_record(Oid relid, const char *endpoint,
-										const char *ns_table,
-										int64 snapshot_id, int64 row_count,
-										int files_total, int files_pruned,
-										int scan_tasks, int64 total_bytes,
-										bool has_deletes);
-void		lakehouse_column_stats_record(Oid relid, const char *ns_table,
-										  int64 snapshot_id, int64 rows,
-										  ScanSession * session, Relation rel);
+#include "lakehouse_tableam.h"
+#include "pg_datalake_core.h"
 
+/* Bound both buffered rows and variable-width data, including array expansion. */
+#define SCAN_STATS_MAX_ROWS 1000
+#define SCAN_STATS_MAX_TEXT 1024
 
-/*
- * owner of lakehouse.table_stats, resolved at record time (inside a
- * transaction) and cached for the commit-callback flush. v1: not
- * invalidated on DROP/re-CREATE within a session.
- */
-static Oid	stats_owner = InvalidOid;
+static const Oid table_types[] = {
+	OIDOID, OIDOID, TEXTOID, TEXTOID, INT8OID, INT8OID,
+	INT4OID, INT4OID, INT4OID, INT8OID, BOOLOID, TIMESTAMPTZOID
+};
+static const Oid field_types[] = {
+	OIDOID, OIDOID, TEXTOID, INT8OID, TEXTOID, INT8OID, TEXTOID,
+	INT8OID, INT8OID, BOOLOID, BOOLOID, TEXTOID, TIMESTAMPTZOID
+};
 
 typedef struct ScanStatRecord
 {
-	Oid			dbid;
-	Oid			relid;
-	char	   *endpoint;		/* catalog endpoint, TopMemoryContext */
-	char	   *ns_table;		/* namespace.table, TopMemoryContext */
-	int64		snapshot_id;
-	int64		row_count;		/* parquet-metadata rows */
-	int			files_total;
-	int			files_pruned;
-	int			scan_tasks;
-	int64		total_bytes;
-	bool		has_deletes;
-	TimestampTz captured_at;
+	Datum		table[lengthof(table_types)];
+	int			nfields;
+	Datum		fields[FLEXIBLE_ARRAY_MEMBER];
 } ScanStatRecord;
 
 /*
- * bounded like telemetry: a many-scan transaction must not grow session
- * memory unboundedly or stall PRE_COMMIT with thousands of inserts
+ * These observations describe work done, even after ROLLBACK TO SAVEPOINT.
+ * All referenced datums must live in TopTransactionContext. The transaction
+ * callback clears the pointers before the context goes away.
  */
-#define SCAN_STATS_BUFFER_MAX 1000
+static List *records = NIL;
+static int	field_count;
+static Oid	table_destination;
+static Oid	field_destination;
+static bool stopped;
+static int	skipped_capacity;
+static double sample_rate = 0.0;
 
-static List *scan_stats_buffer = NIL;
-static bool in_scan_stats_flush = false;
-
-/*
- * composed per-column rows (spec 19 §4b): value_count is the explicit
- * UPPER bound (value_counts summed across files — values repeat across
- * files); the tier derives per the fixed §4b rules. Partition columns
- * (T0) are not derivable yet — no spec FFI — recorded as their
- * datatype tier with the partition refinement as follow-up.
- */
-typedef struct ColumnStatRecord
-{
-	Oid			dbid;
-	Oid			relid;
-	char	   *ns_table;
-	int64		snapshot_id;
-	char	   *field_name;
-	int64		field_id;
-	char		datatype_class[24]; /* numeric|string|boolean|temporal|other|metrics-incomplete */
-	int64		null_count;
-	int64		value_count_upper;
-	bool		has_bounds;
-	bool		metrics_covered;	/* every planned file reported metrics */
-	char		tier[3];		/* T1..T4 (T0 deferred) */
-	TimestampTz captured_at;
-} ColumnStatRecord;
-
-static List *column_stats_buffer = NIL;
-
-static void scan_stats_flush(void);
-static void scan_stats_xact_callback(XactEvent event, void *arg);
-
-static void
-scan_stats_drop_buffer(void)
-{
-	ListCell   *lc;
-
-	foreach(lc, scan_stats_buffer)
-	{
-		ScanStatRecord *rec = lfirst(lc);
-
-		pfree(rec->endpoint);
-		pfree(rec->ns_table);
-		pfree(rec);
-	}
-	list_free(scan_stats_buffer);
-	scan_stats_buffer = NIL;
-
-	foreach(lc, column_stats_buffer)
-	{
-		ColumnStatRecord *crec = lfirst(lc);
-
-		pfree(crec->ns_table);
-		pfree(crec->field_name);
-		pfree(crec);
-	}
-	list_free(column_stats_buffer);
-	column_stats_buffer = NIL;
-}
-
-/*
- * called from lakehouse_EndForeignScan BEFORE the scan session is
- * freed; every failure swallowed
- */
 void
-lakehouse_scan_stats_record(Oid relid, const char *endpoint,
-							const char *ns_table, int64 snapshot_id,
-							int64 row_count, int files_total,
-							int files_pruned, int scan_tasks,
-							int64 total_bytes, bool has_deletes)
+lakehouse_scan_stats_guc_init(void)
 {
-	MemoryContext ccxt = CurrentMemoryContext;
-
-	/*
-	 * statistics never break a user query: palloc/pstrdup/relcache can
-	 * ereport (OOM), and core does not wrap FDW End hooks
-	 */
-	PG_TRY();
-	{
-		ScanStatRecord *rec;
-		MemoryContext oldcxt;
-
-		/*
-		 * resolve + cache the stats-table owner while in a real transaction
-		 * (relcache asserts transaction state)
-		 */
-		if (!OidIsValid(stats_owner))
-		{
-			Oid			table_relid = get_relname_relid("table_stats",
-														get_namespace_oid("lakehouse",
-																		  true));
-
-			if (OidIsValid(table_relid))
-			{
-				Relation	rel = RelationIdGetRelation(table_relid);
-
-				if (RelationIsValid(rel))
-				{
-					stats_owner = rel->rd_rel->relowner;
-					RelationClose(rel);
-				}
-			}
-		}
-		if (!OidIsValid(stats_owner) || in_scan_stats_flush)
-			return;
-
-		/*
-		 * allocate + link under TopMemoryContext: the ambient context here is
-		 * the executor's query context, deleted before the PRE_COMMIT flush
-		 * reads the buffer
-		 */
-		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-		rec = (ScanStatRecord *) palloc(sizeof(ScanStatRecord));
-		rec->dbid = MyDatabaseId;
-		rec->relid = relid;
-		rec->endpoint = pstrdup(endpoint ? endpoint : "");
-		rec->ns_table = pstrdup(ns_table ? ns_table : "");
-		rec->snapshot_id = snapshot_id;
-		rec->row_count = row_count;
-		rec->files_total = files_total;
-		rec->files_pruned = files_pruned;
-		rec->scan_tasks = scan_tasks;
-		rec->total_bytes = total_bytes;
-		rec->has_deletes = has_deletes;
-		rec->captured_at = GetCurrentTimestamp();
-		if (list_length(scan_stats_buffer) >= SCAN_STATS_BUFFER_MAX)
-		{
-			ScanStatRecord *oldest = lfirst(list_head(scan_stats_buffer));
-
-			pfree(oldest->endpoint);
-			pfree(oldest->ns_table);
-			pfree(oldest);
-			scan_stats_buffer = list_delete_first(scan_stats_buffer);
-		}
-		scan_stats_buffer = lappend(scan_stats_buffer, rec);
-
-		/*
-		 * column rows multiply by #fields: same cap bounds the insert count
-		 * the PRE_COMMIT flush will perform
-		 */
-		while (list_length(column_stats_buffer) >= SCAN_STATS_BUFFER_MAX)
-		{
-			ColumnStatRecord *coldest =
-				lfirst(list_head(column_stats_buffer));
-
-			pfree(coldest->ns_table);
-			pfree(coldest->field_name);
-			pfree(coldest);
-			column_stats_buffer = list_delete_first(column_stats_buffer);
-		}
-		MemoryContextSwitchTo(ccxt);
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(ccxt);
-		FlushErrorState();
-	}
-	PG_END_TRY();
+	DefineCustomRealVariable("lakehouse.scan_stats_sample_rate",
+							 "Fraction of eligible scans recorded in lakehouse.table_stats and column_stats.",
+							 "Zero skips all scan statistics collection. Independent of query telemetry.",
+							 &sample_rate, 0.0, 0.0, 1.0, PGC_SUSET, 0, NULL, NULL, NULL);
 }
 
 /*
@@ -301,7 +120,7 @@ classify_column(Oid typid, bool has_bounds, int64 values, int64 rows,
 		 * of rows (an all-null column qualifies: 0 values IS the empty
 		 * value-set prune); T1 iff > 100 with bounds; else T4.
 		 */
-		if (values <= 100 && rows > 0 && values * 100 <= 5 * rows)
+		if (values <= 100 && rows > 0 && values <= rows / 20)
 			tier = "T2";		/* enum-like: dictionary/value-set prune */
 		else if (values > 100 && has_bounds)
 			tier = "T1";		/* row-group prune */
@@ -312,282 +131,308 @@ classify_column(Oid typid, bool has_bounds, int64 values, int64 rows,
 	strcpy(tier_out, tier);
 }
 
-/* called from lakehouse_EndForeignScan; every failure swallowed */
-void
-lakehouse_column_stats_record(Oid relid, const char *ns_table,
-							  int64 snapshot_id, int64 rows,
-							  ScanSession * session, Relation rel)
+/* A scan may use a reordered or partial projection. Match by name. */
+static Oid
+field_type(Relation rel, int index, const char *name)
 {
-	MemoryContext ccxt = CurrentMemoryContext;
+	TupleDesc	desc = RelationGetDescr(rel);
+	AttrNumber	attnum;
 
+	if (strlen(name) >= NAMEDATALEN)
+		return InvalidOid;
+	if (index < desc->natts)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, index);
+
+		if (!a->attisdropped && namestrcmp(&a->attname, name) == 0)
+			return a->atttypid;
+	}
+	attnum = get_attnum(RelationGetRelid(rel), name);
+	if (attnum <= 0 || attnum > desc->natts)
+		return InvalidOid;
+	return TupleDescAttr(desc, attnum - 1)->atttypid;
+}
+
+static void
+capture_scan(Relation rel, ScanSession *session, uint64 tasks,
+			 const char *endpoint, const char *nsp, const char *table)
+{
+	int64		snap = pg_datalake_scan_snapshot_id(session);
+	uint64		before = pg_datalake_scan_files_before_pruning(session);
+	uint64		after = pg_datalake_scan_files_after_pruning(session);
+	uint64		fields;
+	int64		rows = 0;
+	int64		bytes = 0;
+	ScanStatRecord *record;
+	Datum	   *t;
+
+	if (snap == 0 || tasks > PG_INT32_MAX || before > PG_INT32_MAX || after > before)
+		return;
+	if (!records)
+	{
+		Oid			schema = get_namespace_oid("lakehouse", true);
+
+		table_destination = get_relname_relid("table_stats", schema);
+		field_destination = get_relname_relid("column_stats", schema);
+		if (!OidIsValid(table_destination) || !OidIsValid(field_destination))
+			return;
+	}
+
+	/* Never split a field set. */
+	fields = pg_datalake_scan_field_count(session);
+	if (fields > SCAN_STATS_MAX_ROWS - field_count)
+	{
+		if (skipped_capacity < PG_INT32_MAX)
+			skipped_capacity++;
+		return;
+	}
+	if (strlen(endpoint) > SCAN_STATS_MAX_TEXT ||
+		strlen(nsp) + strlen(table) + 1 > SCAN_STATS_MAX_TEXT)
+		return;
+	for (uint64 i = 0; i < fields; i++)
+	{
+		const char *name = pg_datalake_scan_field_name(session, i);
+
+		if (!name || strlen(name) > SCAN_STATS_MAX_TEXT)
+			return;
+	}
+	for (uint64 i = 0; i < tasks; i++)
+	{
+		int64		nr = pg_datalake_scan_task_rows(session, i);
+		int64		size = pg_datalake_scan_task_size(session, i);
+
+		if ((nr > 0 && pg_add_s64_overflow(rows, nr, &rows)) ||
+			(size > 0 && pg_add_s64_overflow(bytes, size, &bytes)))
+			return;
+	}
+	record = palloc(offsetof(ScanStatRecord, fields) +
+					fields * lengthof(field_types) * sizeof(Datum));
+	record->nfields = fields;
+	t = record->table;
+	t[0] = ObjectIdGetDatum(MyDatabaseId);
+	t[1] = ObjectIdGetDatum(RelationGetRelid(rel));
+	t[2] = CStringGetTextDatum(endpoint);
+	t[3] = CStringGetTextDatum(psprintf("%s.%s", nsp, table));
+	t[4] = Int64GetDatum(snap);
+	t[5] = Int64GetDatum(rows);
+	t[6] = Int32GetDatum((int32) before);
+	t[7] = Int32GetDatum((int32) (before - after));
+	t[8] = Int32GetDatum((int32) tasks);
+	t[9] = Int64GetDatum(bytes);
+	t[10] = BoolGetDatum(pg_datalake_scan_has_deletes(session));
+	t[11] = TimestampTzGetDatum(GetCurrentTimestamp());
+
+	for (uint64 i = 0; i < fields; i++)
+	{
+		Datum	   *f = record->fields + i * lengthof(field_types);
+		const char *name = pg_datalake_scan_field_name(session, i);
+		Oid			type = field_type(rel, i, name);
+		int64		nulls,
+					values;
+		bool		bounds,
+					covered;
+		char		class[24],
+					tier[3];
+
+		if (!pg_datalake_scan_column_stats(session, i, &nulls, &values, &bounds, &covered))
+		{
+			/*
+			 * The reader returned an inconsistent schema. Bound even failed
+			 * allocations.
+			 */
+			stopped = true;
+			return;
+		}
+		if (OidIsValid(type) && covered)
+			classify_column(type, bounds, values, rows, class, tier);
+		else
+		{
+			strcpy(class, OidIsValid(type) ? "metrics-incomplete" : "other");
+			strcpy(tier, "T4");
+		}
+		f[0] = t[0];
+		f[1] = t[1];
+		f[2] = t[3];
+		f[3] = t[4];
+		f[4] = CStringGetTextDatum(name);
+		f[5] = Int64GetDatum(pg_datalake_scan_field_id(session, i));
+		f[6] = CStringGetTextDatum(class);
+		f[7] = Int64GetDatum(nulls);
+		f[8] = Int64GetDatum(values);
+		f[9] = BoolGetDatum(bounds);
+		f[10] = BoolGetDatum(covered);
+		f[11] = CStringGetTextDatum(tier);
+		f[12] = t[11];
+	}
+	records = lappend(records, record);
+	field_count += fields;
+}
+
+void
+lakehouse_scan_stats_record(Relation rel, ScanSession *session, uint64 tasks,
+							const char *endpoint, const char *nsp, const char *table)
+{
+	MemoryContext old;
+
+	if (!nsp || !table || sample_rate <= 0 || stopped || XactReadOnly || IsParallelWorker() ||
+		(sample_rate < 1 && pg_prng_double(&pg_global_prng_state) >= sample_rate))
+		return;
+	if (list_length(records) >= SCAN_STATS_MAX_ROWS || field_count >= SCAN_STATS_MAX_ROWS)
+	{
+		if (skipped_capacity < PG_INT32_MAX)
+			skipped_capacity++;
+		return;
+	}
+	old = MemoryContextSwitchTo(TopTransactionContext);
 	PG_TRY();
 	{
-		MemoryContext oldcxt;
-		TupleDesc	tupdesc;
-		uint64		field_count;
-
-		if (session == NULL || rel == NULL || rows < 0 ||
-			!OidIsValid(stats_owner) || in_scan_stats_flush)
-			return;
-
-		tupdesc = RelationGetDescr(rel);
-		field_count = pg_datalake_scan_field_count(session);
-		elog(DEBUG1, "col-stats trace: fields=%llu rows=%lld owner=%u",
-			 (unsigned long long) field_count, (long long) rows,
-			 stats_owner);
-
-		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-		for (uint64 idx = 0; idx < field_count; idx++)
-		{
-			const char *name = pg_datalake_scan_field_name(session, idx);
-			int64		nulls = 0;
-			int64		values = 0;
-			bool		has_bounds = false;
-			bool		metrics_covered = false;
-			ColumnStatRecord *crec;
-			Form_pg_attribute attr = NULL;
-
-			if (name == NULL || !pg_datalake_scan_column_stats(session, idx,
-															   &nulls,
-															   &values,
-															   &has_bounds,
-															   &metrics_covered))
-			{
-				elog(DEBUG1, "col-stats trace: FFI false at idx %llu",
-					 (unsigned long long) idx);
-				break;
-			}
-			elog(DEBUG1, "col-stats trace: idx=%llu name=%s nulls=%lld vals=%lld cov=%d bounds=%d",
-				 (unsigned long long) idx, name, (long long) nulls,
-				 (long long) values, (int) metrics_covered, (int) has_bounds);
-
-			/*
-			 * resolve the attribute BY NAME: the Iceberg schema order need
-			 * not match the foreign table's column order/subset (the reader
-			 * resolves parquet columns by name too), and a positional pair
-			 * mislabels datatype_class/tier while name/id/stats stay right.
-			 * Unmatched fields (dropped/ renamed attrs) record class 'other',
-			 * tier T4.
-			 */
-			for (int i = 0; i < tupdesc->natts; i++)
-			{
-				Form_pg_attribute a = TupleDescAttr(tupdesc, i);
-
-				if (!a->attisdropped &&
-					namestrcmp(&(a->attname), name) == 0)
-				{
-					attr = a;
-					break;
-				}
-			}
-
-			crec = (ColumnStatRecord *) palloc(sizeof(ColumnStatRecord));
-			crec->dbid = MyDatabaseId;
-			crec->relid = relid;
-			crec->ns_table = pstrdup(ns_table);
-			crec->snapshot_id = snapshot_id;
-			crec->field_name = pstrdup(name);
-			crec->field_id = pg_datalake_scan_field_id(session, idx);
-
-			/*
-			 * M4/coverage: value_counts are OPTIONAL per file — a sum over
-			 * partial coverage is neither an upper bound nor a null floor, so
-			 * a not-fully-covered field is recorded class 'other', tier T4
-			 * (metrics incomplete) regardless of datatype.
-			 */
-			if (attr != NULL && metrics_covered)
-				classify_column(attr->atttypid, has_bounds, values, rows,
-								crec->datatype_class, crec->tier);
-			else
-			{
-				strcpy(crec->datatype_class,
-					   attr == NULL ? "other" : attr->attisdropped ? "other" :
-					   "metrics-incomplete");
-				strcpy(crec->tier, "T4");
-			}
-
-			crec->null_count = nulls;
-			crec->value_count_upper = values;
-			crec->has_bounds = has_bounds;
-			crec->metrics_covered = metrics_covered;
-			crec->captured_at = GetCurrentTimestamp();
-			column_stats_buffer = lappend(column_stats_buffer, crec);
-		}
-		MemoryContextSwitchTo(ccxt);
+		capture_scan(rel, session, tasks, endpoint ? endpoint : "", nsp, table);
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(ccxt);
+		MemoryContextSwitchTo(old);
+		stopped = true;
+		if (geterrcode() != ERRCODE_OUT_OF_MEMORY)
+			PG_RE_THROW();
 		FlushErrorState();
 	}
 	PG_END_TRY();
+	MemoryContextSwitchTo(old);
 }
 
-/* flush buffered rows as the table owner; failures cost the buffer */
+/*
+ * Transpose the bounded records once. All parameters are arrays of equal
+ * length and all values are non-null. Never interpolate option strings.
+ */
 static void
-scan_stats_flush(void)
+insert_batch(const char *sql, const Oid *types, int width, bool columns)
 {
-	ListCell   *lc;
-	Oid			save_uid;
-	int			save_sec_context;
-	bool		connected = false;
-	bool		snap_pushed = false;
-	MemoryContext oldcxt;
+	int			count = columns ? field_count : list_length(records);
+	Datum	   *values = palloc(sizeof(Datum) * count);
+	Datum	   *args = palloc(sizeof(Datum) * width);
+	Oid		   *arrays = palloc(sizeof(Oid) * width);
 
-	if ((scan_stats_buffer == NIL && column_stats_buffer == NIL) ||
-		in_scan_stats_flush || !OidIsValid(stats_owner))
-		return;
-
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	GetUserIdAndSecContext(&save_uid, &save_sec_context);
-	SetUserIdAndSecContext(stats_owner, save_sec_context |
-						   SECURITY_LOCAL_USERID_CHANGE);
-
-	PG_TRY();
+	for (int j = 0; j < width; j++)
 	{
-		const char *stmt = "INSERT INTO lakehouse.table_stats "
-			"(dbid, relid, endpoint, ns_table, snapshot_id, "
-			"row_count, files_total, files_pruned, scan_tasks, "
-			"total_bytes, has_deletes, captured_at) "
-			"VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)";
-		Oid			argtypes[12] = {OIDOID, OIDOID, TEXTOID, TEXTOID,
-			INT8OID, INT8OID, INT4OID, INT4OID, INT4OID, INT8OID,
-		BOOLOID, TIMESTAMPTZOID};
-		Datum		vals[12];
-		char		nulls[13] = {' ', ' ', ' ', ' ', ' ', ' ', ' ',
-		' ', ' ', ' ', ' ', ' '};
+		ListCell   *lc;
+		int			n = 0;
+		int16		len;
+		bool		byval;
+		char		align;
 
-		in_scan_stats_flush = true;
-
-		if (SPI_connect() != SPI_OK_CONNECT)
-			elog(ERROR, "scan stats flush: SPI_connect failed");
-		connected = true;
-		/* commit callbacks run without an active snapshot */
-		PushActiveSnapshot(GetTransactionSnapshot());
-		snap_pushed = true;
-
-		/*
-		 * parameterized per-row inserts: endpoint and namespace.table are
-		 * user-controlled FDW options and are bound, never interpolated. Rows
-		 * are independently valid, so a mid-batch failure commits rows 1..k-1
-		 * rather than dropping the batch; the buffer cap bounds the
-		 * worst-case commit cost. Atomic batching is the follow-up.
-		 */
-		foreach(lc, scan_stats_buffer)
+		foreach(lc, records)
 		{
 			ScanStatRecord *rec = lfirst(lc);
 
-			vals[0] = ObjectIdGetDatum(rec->dbid);
-			vals[1] = ObjectIdGetDatum(rec->relid);
-			vals[2] = CStringGetTextDatum(rec->endpoint);
-			vals[3] = CStringGetTextDatum(rec->ns_table);
-			vals[4] = Int64GetDatum(rec->snapshot_id);
-			vals[5] = Int64GetDatum(rec->row_count);
-			vals[6] = Int32GetDatum(rec->files_total);
-			vals[7] = Int32GetDatum(rec->files_pruned);
-			vals[8] = Int32GetDatum(rec->scan_tasks);
-			vals[9] = Int64GetDatum(rec->total_bytes);
-			vals[10] = BoolGetDatum(rec->has_deletes);
-			vals[11] = TimestampTzGetDatum(rec->captured_at);
-
-			if (SPI_execute_with_args(stmt, 12, argtypes, vals,
-									  nulls, false, 0) != SPI_OK_INSERT)
-				elog(ERROR, "scan stats flush: insert failed");
-		}
-
-		/*
-		 * composed per-column rows: parameterized, 13 params in exact column
-		 * order (dbid, relid, ns_table, snapshot_id, field_name, field_id,
-		 * datatype_class, null_count, value_count_upper, has_bounds,
-		 * metrics_covered, tier, captured_at)
-		 */
-		{
-			const char *cstmt = "INSERT INTO lakehouse.column_stats "
-				"(dbid, relid, ns_table, snapshot_id, field_name, "
-				"field_id, datatype_class, null_count, value_count_upper, "
-				"has_bounds, metrics_covered, tier, captured_at) "
-				"VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)";
-			Oid			cargtypes[13] = {OIDOID, OIDOID, TEXTOID, INT8OID,
-				TEXTOID, INT8OID, TEXTOID, INT8OID, INT8OID, BOOLOID,
-			BOOLOID, TEXTOID, TIMESTAMPTZOID};
-			Datum		cvals[13];
-			char		cnulls[14] = {' ', ' ', ' ', ' ', ' ', ' ', ' ',
-			' ', ' ', ' ', ' ', ' ', ' '};
-
-			foreach(lc, column_stats_buffer)
+			if (columns)
 			{
-				ColumnStatRecord *crec = lfirst(lc);
-
-				cvals[0] = ObjectIdGetDatum(crec->dbid);
-				cvals[1] = ObjectIdGetDatum(crec->relid);
-				cvals[2] = CStringGetTextDatum(crec->ns_table);
-				cvals[3] = Int64GetDatum(crec->snapshot_id);
-				cvals[4] = CStringGetTextDatum(crec->field_name);
-				cvals[5] = Int64GetDatum(crec->field_id);
-				cvals[6] = CStringGetTextDatum(crec->datatype_class);
-				cvals[7] = Int64GetDatum(crec->null_count);
-				cvals[8] = Int64GetDatum(crec->value_count_upper);
-				cvals[9] = BoolGetDatum(crec->has_bounds);
-				cvals[10] = BoolGetDatum(crec->metrics_covered);
-				cvals[11] = CStringGetTextDatum(crec->tier);
-				cvals[12] = TimestampTzGetDatum(crec->captured_at);
-
-				if (SPI_execute_with_args(cstmt, 13, cargtypes, cvals,
-										  cnulls, false, 0) != SPI_OK_INSERT)
-					elog(ERROR, "scan stats flush: column insert failed");
+				for (int i = 0; i < rec->nfields; i++)
+					values[n++] = rec->fields[i * width + j];
 			}
+			else
+				values[n++] = rec->table[j];
 		}
+		Assert(n == count);
+		get_typlenbyvalalign(types[j], &len, &byval, &align);
+		arrays[j] = get_array_type(types[j]);
+		args[j] = PointerGetDatum(construct_array(values, count, types[j], len, byval, align));
+	}
+	if (SPI_execute_with_args(sql, width, arrays, args, NULL, false, 0) != SPI_OK_INSERT ||
+		SPI_processed != count)
+		elog(ERROR, "incomplete lakehouse scan statistics batch");
+}
 
-		SPI_finish();
-		connected = false;
+static void
+flush_batch(void)
+{
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	Oid			uid;
+	int			sec;
+
+	GetUserIdAndSecContext(&uid, &sec);
+	BeginInternalSubTransaction(NULL);
+	PG_TRY();
+	{
+		Oid			extid;
+		Oid			owner;
+
+		PushActiveSnapshot(GetTransactionSnapshot());
+		extid = get_extension_oid("lakehouse", true);
+		owner = lakehouse_stats_destination_owner(table_destination, "table_stats", extid);
+		if (OidIsValid(owner) &&
+			lakehouse_stats_destination_owner(field_destination, "column_stats", extid) == owner)
+		{
+			int			nest = NewGUCNestLevel();
+
+			SetUserIdAndSecContext(owner, sec | SECURITY_LOCAL_USERID_CHANGE |
+								   SECURITY_RESTRICTED_OPERATION);
+			RestrictSearchPath();
+			if (SPI_connect() != SPI_OK_CONNECT)
+				elog(ERROR, "scan statistics SPI_connect failed");
+			insert_batch("INSERT INTO lakehouse.table_stats "
+						 "(dbid,relid,endpoint,ns_table,snapshot_id,row_count,files_total,"
+						 "files_pruned,scan_tasks,total_bytes,has_deletes,captured_at) "
+						 "SELECT * FROM unnest($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+						 table_types, lengthof(table_types), false);
+			if (field_count)
+				insert_batch("INSERT INTO lakehouse.column_stats "
+							 "(dbid,relid,ns_table,snapshot_id,field_name,field_id,"
+							 "datatype_class,null_count,value_count_upper,has_bounds,"
+							 "metrics_covered,tier,captured_at) "
+							 "SELECT * FROM unnest($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+							 field_types, lengthof(field_types), true);
+			SPI_finish();
+			AtEOXact_GUC(false, nest);
+			SetUserIdAndSecContext(uid, sec);
+		}
 		PopActiveSnapshot();
-		snap_pushed = false;
-		in_scan_stats_flush = false;
-		SetUserIdAndSecContext(save_uid, save_sec_context);
-		scan_stats_drop_buffer();
+		ReleaseCurrentSubTransaction();
 	}
 	PG_CATCH();
 	{
-		/* best effort, but surface the cause once for diagnosis */
-		MemoryContextSwitchTo(oldcxt);
-		{
-			ErrorData  *err = CopyErrorData();
+		ErrorData  *err;
 
-			elog(WARNING, "scan stats flush failed: %s", err->message);
-			FreeErrorData(err);
-		}
-		in_scan_stats_flush = false;
-		SetUserIdAndSecContext(save_uid, save_sec_context);
-		scan_stats_drop_buffer();
-		if (snap_pushed)
-			PopActiveSnapshot();
-		if (connected)
-			SPI_finish();
+		MemoryContextSwitchTo(old);
+		err = CopyErrorData();
 		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		SetUserIdAndSecContext(uid, sec);
+		CurrentResourceOwner = oldowner;
+		if (err->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			ReThrowError(err);
+		elog(WARNING, "scan statistics batch dropped: %s", err->message);
+		FreeErrorData(err);
 	}
 	PG_END_TRY();
-	MemoryContextSwitchTo(oldcxt);
+	MemoryContextSwitchTo(old);
+	CurrentResourceOwner = oldowner;
 }
 
 static void
 scan_stats_xact_callback(XactEvent event, void *arg)
 {
-	if (event == XACT_EVENT_PRE_COMMIT ||
-		event == XACT_EVENT_PARALLEL_PRE_COMMIT)
-		scan_stats_flush();
-	else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT ||
-			 event == XACT_EVENT_PRE_PREPARE)
-		scan_stats_drop_buffer();
-	(void) arg;
+	if (event == XACT_EVENT_PRE_COMMIT)
+	{
+		stopped = true;
+		if (skipped_capacity)
+			elog(DEBUG1, "lakehouse scan statistics: skipped %d scans at transaction capacity", skipped_capacity);
+		if (records && sample_rate > 0 && !XactReadOnly)
+			flush_batch();
+	}
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+		event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_PARALLEL_ABORT ||
+		event == XACT_EVENT_PRE_PREPARE)
+	{
+		records = NIL;
+		field_count = 0;
+		skipped_capacity = 0;
+		stopped = false;
+	}
 }
 
 void
 install_lakehouse_scan_stats(void)
 {
-	static bool installed = false;
-
-	if (installed)
-		return;
-	installed = true;
 	RegisterXactCallback(scan_stats_xact_callback, NULL);
 }

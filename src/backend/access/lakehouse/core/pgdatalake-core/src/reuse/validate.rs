@@ -23,14 +23,17 @@ use std::sync::Arc;
 
 use super::store::{self, Authority, Event, Held};
 use crate::cache;
-use crate::storage::{StorageError, StorageIo, Validation};
+use crate::storage::{ObjectMetadata, StorageError, StorageIo, Validation};
 
 /// Read the whole metadata object `key` through `io`: a manifest list or a
 /// manifest, whose names are content-unique. With the setting off, or
 /// through a handle that carries no storage authority, this is the read of
 /// spec 15 §6.2: the handle's block cache, then a whole-object GET.
 pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    match io.reuse_authority().filter(|_| store::enabled()) {
+    match io
+        .reuse_authority()
+        .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
+    {
         Some(authority) => validated(io, authority, key),
         None => cache::cached_get_bytes(io, key),
     }
@@ -44,8 +47,12 @@ pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
 /// included: inside one statement the handle may serve what it fetched or
 /// validated earlier in that statement, a statement observing one snapshot
 /// (spec 23 §4).
+#[cfg(feature = "host-integration")]
 pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    match io.reuse_authority().filter(|_| store::enabled()) {
+    match io
+        .reuse_authority()
+        .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
+    {
         Some(authority) => validated(io, authority, key),
         None => io.get_bytes(key),
     }
@@ -63,8 +70,17 @@ fn validated(io: &StorageIo, authority: &Authority, key: &str) -> Result<Vec<u8>
     if let Some(bytes) = cache::global().held_bytes(io, key) {
         return Ok(bytes);
     }
+    fetch_miss(cache::global(), io, authority, key)
+}
+
+fn fetch_miss(
+    cache: &cache::BlockCache,
+    io: &StorageIo,
+    authority: &Authority,
+    key: &str,
+) -> Result<Vec<u8>, StorageError> {
     let (bytes, fetched) = fetch(io, authority, key)?;
-    cache::global().keep_bytes(io, key, &bytes, fetched);
+    cache.keep_bytes(io, key, &bytes, fetched);
     Ok(bytes)
 }
 
@@ -81,8 +97,18 @@ fn fetch(
     }
 }
 
+// A key disqualified by explicit validation stays uncached on a mode
+// switch, but the new mode still governs the integrity of its whole read.
+fn whole(io: &StorageIo, key: &str) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+    if store::prefix_enabled() {
+        io.checked_metadata(key)
+    } else {
+        io.get_bytes_with_meta(key, None)
+    }
+}
+
 fn plain(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    io.get_bytes_with_meta(key, None).map(|(bytes, _)| bytes)
+    whole(io, key).map(|(bytes, _)| bytes)
 }
 
 /// A plain fetch of an object nothing is held for. It fills the store only
@@ -93,8 +119,11 @@ fn fetch_and_keep(
     authority: &Authority,
     key: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
-    let (bytes, meta) = io.get_bytes_with_meta(key, None)?;
-    if let Some(e_tag) = meta.e_tag.filter(|tag| strong(tag)) {
+    let (bytes, meta) = whole(io, key)?;
+    if let Some(e_tag) = meta
+        .e_tag
+        .filter(|tag| strong(tag) && (!store::automatic() || store::s3_validator(tag)))
+    {
         store::global().insert(
             authority,
             key,
@@ -105,11 +134,53 @@ fn fetch_and_keep(
     Ok((bytes, true))
 }
 
+/// The stored bytes, copied out to the caller once their validation passed:
+/// one place for the copy and its accounting (memory plan M0), on the
+/// sequential path and on the concurrent manifest path alike.
+pub(crate) fn copy_validated(bytes: &[u8]) -> Vec<u8> {
+    store::global().copied(bytes.len() as u64);
+    bytes.to_vec()
+}
+
 fn strong(e_tag: &str) -> bool {
     !e_tag.is_empty() && !e_tag.starts_with("W/")
 }
 
-/// The one-byte conditional GET for an object the store holds.
+/// A failed generation check requires a fresh whole read. Invalidate
+/// immediately even if an earlier manifest is still waiting for its reply.
+fn accepted(
+    authority: &Authority,
+    key: &str,
+    bytes: &[u8],
+    e_tag: &str,
+    len: u64,
+    reply: Result<(Vec<u8>, ObjectMetadata), StorageError>,
+) -> Result<bool, StorageError> {
+    match reply {
+        Ok((body, meta))
+            if body.len() as u64 == len
+                && bytes.starts_with(&body)
+                && meta.size == bytes.len() as u64
+                && meta.e_tag.as_deref() == Some(e_tag) =>
+        {
+            // The ledger counts the matched response even if a prior
+            // manifest later fails and this body is never consumed.
+            store::record(Event::Reuse);
+            return Ok(true);
+        }
+        Err(StorageError::Precondition(_)) if store::prefix_enabled() => {}
+        Ok(_) => {}
+        Err(error) => return Err(refused(authority, key, &error).unwrap_or(error)),
+    }
+    drop_entry(authority, key);
+    store::record(Event::Discard);
+    Ok(false)
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) mod window;
+
+/// Validate under this handle before serving a stored object.
 fn probe(
     io: &StorageIo,
     authority: &Authority,
@@ -117,11 +188,30 @@ fn probe(
     bytes: &[u8],
     e_tag: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
+    if store::automatic() {
+        if !store::s3_validator(e_tag) || bytes.is_empty() {
+            drop_entry(authority, key);
+            return fetch_and_keep(io, authority, key);
+        }
+        store::record(Event::Probe);
+        // No reliance on 304, which can precede a provider's body permission check.
+        let prefix = store::prefix_enabled();
+        let len = crate::ValidationProbe::from_prefix(prefix).bytes(bytes.len() as u64);
+        let reply = if prefix {
+            io.read(io.validate_prefix(key, len, e_tag))
+        } else {
+            io.get_range_with_meta(key, 0, len)
+        };
+        if accepted(authority, key, bytes, e_tag, len, reply)? {
+            return Ok((copy_validated(bytes), false));
+        }
+        return fetch_and_keep(io, authority, key);
+    }
     store::record(Event::Probe);
     match io.validate(key, e_tag) {
         Ok(Validation::NotModified) => {
             store::record(Event::Reuse);
-            Ok((bytes.to_vec(), false))
+            Ok((copy_validated(bytes), false))
         }
         // The object is another one now: the 206 names its validator and
         // its length.

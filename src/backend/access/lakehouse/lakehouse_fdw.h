@@ -11,10 +11,20 @@
 #include "port/atomics.h"
 #include "foreign/fdwapi.h"
 #include "nodes/pathnodes.h"
+#include "optimizer/planner.h"
 #include "utils/palloc.h"
 #include "pg_datalake_core.h"
 #include "lakehouse.h"
+#include "join_filter.h"
+#include "reader_quals.h"
 #include "batch_fill.h"
+#include "batch_source.h"
+#include "scan_report.h"
+#include "lib/stringinfo.h"
+
+extern void lakehouse_writer_guc_init(void);
+extern bool lakehouse_write_option(const char *key, const char *value, StringInfo policy);
+extern char *lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int64 target_override);
 
 /*
  * parallel-scan coordination state (slice 17, 13-review #7): the DSM
@@ -31,6 +41,12 @@ typedef struct LakehouseShared
 	 * encodes this snapshot's task inventory and delete membership.
 	 */
 	uint64		snapshot_id;
+
+	/*
+	 * Join filters of a parallel-aware probe (join_filter.c): the block its
+	 * participants merge into, embedded here as this face's shared state.
+	 */
+	LakehouseJoinFilterShared join;
 
 	/*
 	 * The leader's authorized immutable task list (spec 02-iceberg-reader): a
@@ -52,42 +68,34 @@ typedef struct LakehouseShared
 /* per-executor-node state */
 typedef struct LakehouseJoinBuild LakehouseJoinBuild;
 
+typedef struct LakehouseJoinCounts LakehouseJoinCounts;
+
 typedef struct LakehouseExecState
 {
 	MemoryContextCallback cleanup;
 	LakehouseOptions opts;
 	char	   *predicate_json; /* translated quals (slice 15) */
 	char	   *rte_selector;	/* time travel pin from fdw_private (slice 19) */
+	char	   *exact_proof;	/* schema fields a pushed restriction was
+								 * proven safe against (plan -> executor) */
+	char	   *exact_rest;		/* the scan's own pushed restriction, without
+								 * the shared one (plan -> executor) */
+	bool		exact_schema_changed;	/* the proof no longer holds: the scan
+										 * was opened again without the shared
+										 * restriction */
 	bool		parallel;		/* running as a parallel worker (slice 17) */
 	ScanSession *session;
-	RowsHandle *rows;
+	LakehouseBatchSource source;	/* its files and batches */
+	struct LakehouseHelperSource *helpers;	/* NULL: this process reads */
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
 	LakehouseSlotProfile slot_profile;
-	uint64		observed_build_keys;
-	bool		build_completed;
-	bool		bound_before_probe;
-	uint64		groups_considered;
-	uint64		groups_pruned;
-	uint64		files_opened;
 	uint64		rescan_calls;
-	uint64		join_files_skipped;
 	int			projected_fields;
-	int			window_mode;
-	bool		parallel_ranges;
-	bool		cache_enabled;
-	bool		join_pruning_enabled;
-	bool		rowgroup_pruning_enabled;
-	bool		read_coalescing;
-	uint64		opened_manifest_bytes;
-	bool		probe_started;
-	bool		join_bound_active;
-	bool		preserve_first_slot;
-	bool		empty_probe_retried;
-	LakehouseJoinBuild *build_source;
-	LakehouseJoinBuild *probe_dependency;
-	uint64		current_task;
+	LakehouseReadPolicy policy; /* the settings at Begin */
+
+	/* The runtime join filter (join_filter.c), this scan's own. */
+	LakehouseJoinFilter join;
 	LakehouseFileOpen file_open;
-	uint64		task_count;
 	char	   *projection_csv; /* visible attribute names, comma-joined */
 
 	/*
@@ -108,18 +116,18 @@ typedef struct LakehouseExecState
 	FmgrInfo   *in_funcs;		/* per visible attribute */
 	Oid		   *typioparams;
 	int		   *slot_index;		/* attribute slot per projection column */
+	int		   *proj_attnos;	/* compact list of projected attribute indices */
 
 	/*
-	 * M3-R1 typed batch cursor: one arrow batch at a time, Datums built
-	 * directly (batch_fill.c); the per-row renderer is gone from this path.
-	 * rows_next is no longer called here.
+	 * The next live row of the source's batch. Datums are built directly from
+	 * its columns (batch_fill.c).
 	 */
-	PgDatalakeRowBatch batch;
-	bool		batch_valid;
 	uint64		batch_cursor;
 	LakehouseBatchMap *maps;	/* per visible attribute */
-	Datum	   *row_values;		/* reused per row */
-	bool	   *row_nulls;
+	MemoryContext row_cxt;		/* per-row varlena arena for virtual slots */
+
+	LakehouseJoinCounts *capture;
+	bool		capture_eof;
 
 	/*
 	 * Execution-time COUNT (spec 16 successor): one-row upper scan whose
@@ -133,25 +141,59 @@ typedef struct LakehouseExecState
 	int64		count_value;
 	char	   *count_selector; /* descriptor from the plan (no count) */
 	Oid			count_ftid;
+	Oid			count_user;		/* whose mapping it reads by, from Begin */
 } LakehouseExecState;
 
+/* False when the scan has nothing to report: a count, or no open session. */
+extern bool lakehouse_foreign_scan_report(ForeignScanState *node, LakehouseScanReport *report);
+
+extern bool lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc);
 extern void lakehouse_join_bound_init(void);
-extern void lakehouse_join_bound_rescan(LakehouseExecState *state);
+extern void lakehouse_join_bound_new_scan(LakehouseJoinFilter *filter,
+										  ForeignScanState *node);
 extern void lakehouse_join_guard_init(void);
 
+extern uint64 lakehouse_capture_generation(void);
+extern void lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint64 before);
+extern void lakehouse_capture_batch(LakehouseExecState *state);
+extern void lakehouse_capture_end(LakehouseExecState *state);
+extern void lakehouse_join_counts_init(void);
+extern LakehouseJoinCounts *lakehouse_counts_start(Relation rel, int ncols);
+extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter);
+extern void lakehouse_counts_add(LakehouseJoinCounts *counts, const PgDatalakeRowBatch *batch);
+extern void lakehouse_counts_finish(LakehouseJoinCounts *counts, int64 live, const char *uuid, const char *pin);
+
 extern bool lakehouse_trivial_count_shape(Query *parse);
-extern double lakehouse_parallel_divisor(Path *path);
+#ifndef LAKEHOUSE_STOCK_FDW
+extern bool lakehouse_is_managed_scan(PlanState *node);
+#endif
+extern bool lakehouse_plan_is_fresh(PlannedStmt *stmt);
+
+/* file_inventory.c */
+extern void lakehouse_inventory_check_server(Oid serverid);
+extern void lakehouse_inventory_options(Relation rel, LakehouseOptions *opts, bool target_overridden);
+extern bool lakehouse_fdw_has_write_entry(Oid relid);
 
 /* fdw.c */
+extern bool lakehouse_is_fdw_relation(Oid relid, Oid extid);
+extern void ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts, bool target_overridden);
 extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts);
 
 /* fdw_plan.c */
 extern bool lakehouse_cache_enabled;
+extern bool lakehouse_skip_file_head;
 extern bool lakehouse_join_key_pruning;
 extern bool lakehouse_read_coalescing;
 extern int	lakehouse_read_window_growth;
 extern bool lakehouse_parallel_small_ranges;
 extern int	lakehouse_range_prefetch_concurrency;
+extern int	lakehouse_catalog_concurrency;
+extern void lakehouse_stats_batch_level(PlannerInfo *root, bool built);
+extern void lakehouse_catalog_epoch_init(void);
+extern bool lakehouse_query_reads_alone(Query *query, const char *source);
+extern void lakehouse_mark_plan(PlannedStmt *plan);
+extern bool lakehouse_statement_asks(CmdType command, bool sets_tag,
+									 bool reads_alone);
 extern void lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 										Oid foreigntableid);
 extern void lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
@@ -178,15 +220,62 @@ extern int	lakehouse_AcquireSampleRows(Relation rel, int elevel,
 										double *totalrows,
 										double *totaldeadrows);
 
-/* fdw_exec.c */
+/* Planner rewrites and package hooks */
+typedef struct LakehouseColumnEstimate
+{
+	double		rows;
+	double		nonnull;
+	double		distinct;
+	double		equal_fraction; /* Two non-NULL draws compare equal. */
+} LakehouseColumnEstimate;
+
+extern bool lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, bool need_marginals,
+									  LakehouseColumnEstimate *out);
+
+/* Incremental work of producing and replaying a shared CTE. */
+typedef struct LakehouseCteWork
+{
+	Cost		producer_cost;
+	double		sort_rows;
+	int			sort_width;
+	double		output_rows;
+} LakehouseCteWork;
+
+extern bool lakehouse_prefer_cte(const LakehouseCteWork *original,
+								 const LakehouseCteWork *candidate,
+								 int width, int readers);
+extern bool lakehouse_joined_input_qual(Node *node);
+extern bool lakehouse_group_estimates;
+typedef struct LakehouseGroupEstimate
+{
+	double		rows;
+	double		keys;
+	double		comparisons;
+	double		pairs;
+	bool		has_pairs;
+} LakehouseGroupEstimate;
+
+typedef struct LakehousePairStats LakehousePairStats;
+extern LakehousePairStats *lakehouse_pair_init(void);
+extern void lakehouse_pair_add(LakehousePairStats *stats, uint64 rank, int64 value, bool isnull);
+extern void lakehouse_pair_sample(LakehousePairStats *stats, int64 rows, const int64 *counts, int used);
+extern bool lakehouse_pair_finish(LakehousePairStats *stats, double *comparisons, double *pairs);
+extern bool lakehouse_group_estimate(RangeTblEntry *rte, Var *key, Var *value, LakehouseGroupEstimate *out);
+extern void lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output);
+extern bool lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force);
+extern Query *lakehouse_cte_target(Query *parse, Index *level);
+extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous, Query *target,
+											  Query *parse, const char *query_string,
+											  int cursor_options, ParamListInfo params,
+											  ExplainState *es);
 extern void lakehouse_agg_pullup_guc_init(void);
 extern void lakehouse_agg_pullup(Query *parse);
-extern bool lakehouse_safe_reader_predicate(Node *node);
 extern void lakehouse_rewrite_count_exists(Query *parse);
 #ifdef LAKEHOUSE_STOCK_FDW
 extern void lakehouse_fdw_install_planner_hook(void);
 #endif
 
+/* fdw_exec.c */
 extern void lakehouse_BeginForeignScan(ForeignScanState *node, int eflags);
 extern TupleTableSlot *lakehouse_IterateForeignScan(ForeignScanState *node);
 extern void lakehouse_ReScanForeignScan(ForeignScanState *node);

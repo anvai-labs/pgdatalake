@@ -1,6 +1,617 @@
 # Lakehouse progress and release gates
 
+## Reader crate, accepted design
+
+2026-12-22 · The F1, F2 and F5 designs are accepted.
+[06h Group 5 preparation](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
+fixes the module order, the internal ports, the ScanUnit record and the
+admission port that lead to a separate Reader crate. The
+[admission port](modules/06h-lake-io-frame.md#admission-port) exists for
+Rust hosts, though the Reader reserves only retained output through it.
+The ScanUnit record exists as well, and nothing executes a unit yet. The
+first modules have moved into the new order. The work stopped there on the
+owner's decision, and 06h records
+[where to resume](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22).
+
+## Contracts crate, first types
+
+2026-12-22 · [06h Group 3](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+starts `anvai-io-contracts` with the Iceberg table model, `StorageError`,
+the scan predicates, the read window mode and the run records, moved
+without changing their JSON or texts. A kit check keeps host, Arrow and
+I/O crates out. The crate also holds the ScanUnit v1 record and its checks.
+Executing units and the Reader and Writer split remain open.
+
+## Finite stages on Reader workers
+
+2026-12-22 · [06h F6 finite work](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)
+has one shared adapter over `ctrlstep-graph` 0.0.3, tested in both build
+profiles. It replaces an external fixture that CI did not run. With the
+default features, tests also run it over the
+[tiles of a pinned table](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/finite_tiles.rs)
+and over
+[recorded opens](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs),
+against a loopback origin. No host uses it on storage reads yet. ProximaDB
+adoption and performance qualification remain open.
+
+## Recorded Reader worker admission
+
+2026-12-21 · The [06h F6 worker port](modules/06h-lake-io-frame.md#f6-worker-admission-and-progress-2026-12-21)
+reserves complete input groups on host-supplied threads.
+[Worker tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/workers/tests.rs)
+exercise paused consumers, saturation, cancellation, recovery after a
+panic during payload cleanup and close.
+[Recorded reads](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+cancel a held range, verify release and reopen on the same worker.
+Host adoption, dynamic tile scheduling and performance qualification
+remain open.
+
+## Recorded Reader object runtime
+
+2026-12-21 · The [F6 Rust runtime option](modules/06h-lake-io-frame.md#f6-recorded-object-runtime-2026-12-21)
+lets a host share one reactor across recorded opens.
+[Recorded stream tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+drive a current-thread runtime, refuse nested grants and pulls, cancel
+a held range and reopen with the same admission owner. Decode scheduling,
+downstream adoption and matched performance qualification remain open.
+
+## Scoped S3 request accounting
+
+2026-12-21 · The [06h Meter port](modules/06h-lake-io-frame.md#group-4-scoped-s3-request-accounting-2026-12-21)
+offers [08b attempt events](modules/08b-io-cost.md#scoped-s3-attempt-events-2026-12-21)
+on explicit Rust meters.
+[Service tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/request_meter/tests.rs)
+cover partial bodies and queue loss.
+[Recorded streams](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+compare events with the signed origin through reuse, retry and grant
+refusal. [Cancellation](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/inventory.rs)
+accounts for parallel probes. Host ledger adoption remains separate.
+
+## Host funding for retained output
+
+2026-12-21 · The [F5 Rust port](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+lets a recorded Reader share the host's memory envelope. The
+[funding tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/funding_tests.rs)
+exercise a racing refusal, a retained slice and a separately funded copy.
+[Recorded streams](../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+cover refusal, cancellation and release after close. The
+[admission port](modules/06h-lake-io-frame.md#admission-port) adds the
+other F5 classes. Their use by the Reader and host adoption remain open.
+
+## Portable projection sizing
+
+2026-12-21 · [06f](modules/06f-portable-planning.md#projection-sizing-before-reader-extraction-2026-12-21)
+moves decoded row targets and compressed window limits into the portable
+planner. The [projection tests](../../src/backend/access/lakehouse/core/anvai-io-plan/tests/projection.rs)
+check width bounds and static range ceilings. The [paired decoder test](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+compares resident and ranged batches on identical bytes. No host scheduling,
+release selection or default changes.
+
+## Range admission under one process owner
+
+2026-12-21 · [06l](modules/06l-scan-controls.md#process-local-range-admission-2026-12-21)
+limits concurrent ranges and requested bytes across participating file
+tiles and recorded local or Glue streams. [Portable group tests](../../src/backend/access/lakehouse/core/anvai-io-plan/tests/groups.rs)
+exercise partial merging at a smaller ceiling. The [installed wheel fixture](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
+checks admission and Arrow equivalence. The limits are optional and local
+to one process. Provider attempts and resident bytes remain separate.
+
+## Shared scan preferences
+
+2026-12-21 · [06l](modules/06l-scan-controls.md) carries seven physical
+hints through a checked Rust record. The [worker regression](../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs)
+compares the imported settings and provider count. The [wheel fixture](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
+checks matching Arrow output, explicit hints and refusal before
+authorization on local and emulated Glue routes. Distributed grants and
+downstream dependency pins remain separate work.
+
+## Continued Parquet group controls
+
+2026-12-21 · [06f](modules/06f-portable-planning.md#continued-group-planning-2026-12-21)
+compares compressed spans inside Anvai Lake I/O. The reader applies
+[02e](modules/02e-read-window-policy.md#which-control-wins-2026-12-21)
+at dispatch. The [loopback fixture](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+checks that continued reads respect the configured width even when
+several coalesced ranges are ready. No adaptive default or caller pin
+change.
+
+## Immutable Parquet publications
+
+2026-12-21 · The [06e](modules/06e-lake-io-transition.md) Rust host
+stages immutable spools, then publishes a pinned generation manifest.
+The embedded Reader can reopen the schema and inventory without a
+catalog. [Local storage fixtures](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/publication_tests.rs)
+check replay, incompatible attempts, ambiguous outcomes, field IDs,
+authority and replacement. The host retains responsibility for durable
+intent, generation selection and cleanup. No SQL or Python surface change.
+
+## Standalone Parquet datasets
+
+2026-12-21 · The embedded [06e](modules/06e-lake-io-transition.md)
+set contract binds an ordered inventory to physical files. The
+[writer tests](../../src/backend/access/lakehouse/core/anvai-io-writer/src/tests.rs)
+refuse incomplete transfers and late input errors. The
+[reader tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+exercise replacement, denied access, generation changes and an export
+of visible batches after position deletes. The detached
+[PyArrow fixture](../../src/test/lakehouse/fixtures/direct-parquet-check.py)
+checks tagged and untagged readback. This is local correctness evidence.
+Durable publication, remote qualification and SQL integration remain open.
+
+## Direct Parquet in Anvai Lake I/O
+
+2026-12-21 · [06e](modules/06e-lake-io-transition.md) separates file
+encoding from table visibility and commit. The embedded Rust
+[reader tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+cover pinned input, cancellation, projection and physical rows beside
+a position-delete mask. The [writer tests](../../src/backend/access/lakehouse/core/anvai-io-writer/src/tests.rs)
+keep Iceberg IDs mandatory on the table path. The [PyArrow check](../../src/test/lakehouse/fixtures/direct-parquet-check.py)
+runs an independent embedded consumer over both file shapes. This slice
+requires a resident input file and returns provisional output. No table
+protocol, host SQL syntax or release selection changes.
+
+## Anvai Lake I/O Writer
+
+2026-12-21 · The [05d](modules/05d-parquet-emission.md) Parquet encoder
+now accepts Arrow streams and PostgreSQL row groups in the same internal
+crate. [Stream tests](../../src/backend/access/lakehouse/core/anvai-io-writer/src/tests.rs)
+check filtered readback, invalid inputs, receiver failure and spool limits.
+[Adapter tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/writer/emission.rs)
+compare the emitted layouts. [06k](modules/06k-arrow-table-writes.md)
+tracks the remaining upload and publication gates.
+
+## Publication safety and extension packaging
+
+2026-12-17 · A legacy publish reconciles a staged segment only to a carrier
+whose digest of that segment the ledger's row reproduces (#412;
+[module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17),
+[15 §4.3.1](15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)).
+After an archive restore, a promotion that lost the end of the WAL, or,
+until #428 (below), a crash under asynchronous commit, a reissued segment
+id's rows are sent in a new snapshot instead of being lost. After a logical restore under the
+carried identity, the load publishes beside the source's snapshots instead
+of being lost, so the rows the source had already published are read
+twice; rotating the identity after a restore stays the rule. Scenarios K and K4 of the
+[marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
+pin the rewound ledger, and its scenario L pins that a segment committed
+during the publisher's lock wait is judged and sent with its rows. Steps
+5–7 of the
+[dump-restore fixture](../../src/test/lakehouse/fixtures/managed-dump-restore-check.py)
+pin the logical-restore outcome, and its hand-made lost flip pins that a
+carrier whose digests match still reconciles, with no snapshot added. Bounds: a segment kept beside a lost one
+of a carrier stamped before per-segment digests is sent again, so its rows
+are read twice; the bound transport (04b) is not covered.
+
+2026-12-17 · The pre-release extension versions 1.0 through 1.48 (stock
+1.0-fdw through 1.5-fdw) are one version, 0.1 (0.1-fdw) (#418;
+[Extension SQL](../../src/backend/access/lakehouse/README.md#extension-sql-migrations--behavior)).
+A fresh 0.1 install builds the same catalog as a fresh 1.48 install,
+members, rows and sequences included, and the empty 1.48 → 0.1 bridge
+leaves it unchanged; the stock package matches the same way. The
+comparison is recorded on #418. An installation below 1.48 (stock: below
+1.5-fdw) has no update path in this build. The
+[hygiene check](../../src/test/lakehouse/fixtures/extension-script-hygiene-check.sh)
+installs 0.1, runs every later upgrade script under
+`default_table_access_method = lakehouse`, and reads every script for a
+`CREATE TABLE` without `USING heap` (#418). #422 counts every table the
+extension owns, in any schema, and makes the
+[statement reader](../../src/test/lakehouse/fixtures/extension_script_tables.py)
+follow PostgreSQL's lexer, with a 67-case self-test.
+
+2026-12-17 · [06j](modules/06j-elastic-warehouse-execution.md) records the
+processes-against-threads analysis as a proposed decision (#429): an
+elastic warehouse is decided by where its cache lives and how work reaches
+it, not by whether a node runs processes or threads. It audits fourteen
+seams against 06h, 06i and 21a, four of them missing: affinity routing
+across readers, cache-holding and cold reader classes, memory totals
+checked against the container limit, and a start-time shared-memory
+check. It proposes a warm floor of cache-holding readers beside burst
+readers that read cold, and names the measurements that decide whether
+the scan and cache layer stays inside each backend or becomes one reader
+service per node. It amends no contract: its two changes to 06i and 06h
+take effect only when those modules adopt them.
+
+2026-12-17 · `lakehouse.create_remote` refuses in a read-only transaction
+before any other check (#427; [06i](modules/06i-lake-compute-topology.md#roles)).
+Creating a catalog table writes published state, and every transaction on
+a hot standby is read-only, so a standby session can no longer create a
+catalog namespace or table. A
+[regress case](../../src/test/regress/lakehouse/sql/tableam.sql) pins the
+refusal; the review also ran it on a streaming standby, where a recorder in
+place of the catalog saw no request.
+
+2026-12-17 · The legacy publisher flushes the WAL before it sends a batch
+(#428; [module 03](modules/03-managed-visibility.md#a-ledger-rewound-under-its-identity-2026-12-17)).
+A segment staged under `synchronous_commit = off` can be selected before
+its commit record is on disk, and a crash in that window lost the staging
+commit while the catalog kept its rows. The flush ends at the last WAL
+record: at a page boundary the insert position lies past the next page
+header, where no flush can reach until more WAL is written. The guarantee
+assumes `fsync = on` and is local, so promoting a synchronous standby can
+still lose such a commit. Scenario M of the
+[marker fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py)
+pins it; without the flush the scenario fails.
+
+2026-12-19 · The re-enrolment fixture pins what the second review of the
+re-enrolment change found unpinned
+(#444; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
+the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
+A revoked and an expired read grant do not follow the table, of two native
+send approvals the receipt counts one to repeat, and a grant that cannot be
+given is read before two grants that are carried, so the procedure goes on
+past a reported grant; the pin still holds with the first two roles swapped.
+What follows keeps its expiry, and another table's read grant and approvals
+are neither carried nor counted. 04b and 06i
+say that the record's refusal of a stale head cannot order a proposal that
+names no sequence number, which the transport's own never do. No behaviour
+changes.
+
+2026-12-19 · A table whose reads stopped below a carrier a lost tail left is
+enrolled again, so its reads start from the lake's head
+(#442; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 4;
+the [re-enrolment fixture](../../src/test/lakehouse/fixtures/publication-reenrol-check.py)).
+`lakehouse.reenrol_managed_capture` enrols a drained table as a new lineage
+at its first generation, anchored at `main`'s head read after the drain, in
+one transaction with the table locked. It refuses while a bound row is
+unpublished or a publication of the table is open, and a head this ledger
+published above. The old lineage is retired
+with its send grant and is never enrolled again; its rows, anchor and claim
+history stay, and nothing is copied, rebound or deleted. Read grants, lookup
+approvals and the send grant follow the table; a read grant that can no
+longer be given is named in the receipt. The procedure is revoked from
+PUBLIC and runs under a fixed `search_path`, as enrolment does, and unlike
+enrolment as its owner, so an operator's role needs USAGE on the schema and
+EXECUTE, and nothing else. Reads at
+snapshots older than the head are no
+longer served with an overlay. The extension moves to 0.5. This closes the
+four stages: sends are safe from stage 3 and reads recover from stage 4.
+
+2026-12-18 · A cut a lost tail left no longer stops a bound table: the
+members a carrier of this ledger already holds are adopted there and the
+claim is released for the remainder
+(#441; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 3;
+the lost-tail scenario of the
+[native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)).
+The dispatcher reads the stage-2 stamps of a carrier whose whole-list digest
+is not the claim's: a member it lists with that member's own digest is
+already in the lake, so it is adopted there instead of being sent again, and
+the claim is released so the remainder is claimed and sent beside it. A
+carrier holding none of the claim's members is passed over, whichever
+lineage of this database left it, so two lineages of one database on one
+remote table are no longer parted by a refusal; one without this ledger's
+well-formed stamps is still refused. A dispatch reports an adoption only
+once the ledger made it: at 0.3 it adopts nothing and holds the
+operation, as a refusal does, until the extension is updated and
+the operator releases it. The carrier gets no attempt
+and is never certified, because it also holds rows the restore undid: reads
+stay below it until the table is re-enrolled. The extension moves to 0.4.
+
+2026-12-18 · Every member of a new bound publication is stamped on its
+carrier, a bound claim holds at most 256 members, and a carrier refusal
+holds its operation until the operator releases it
+(#439; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table), stage 2;
+the lost-tail scenario of the
+[native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)
+and the [chain fixture](../../src/test/lakehouse/fixtures/publication-chain-check.py)).
+The send job names the ledger, and the dispatcher stamps each member's id
+and its digest over the claim's own member input under
+`pgdatalake.send-*` keys, so stage 3 can judge a carrier member by member.
+A refusal at 0.2 rolled back with the dispatch and stayed dispatchable;
+from 0.3 it is recorded first, discovery reports `hold`, the send scope
+refuses the operation, and `lakehouse.release_publication_refusal` is the
+operator's release. The extension moves to 0.3.
+
+2026-12-18 · A bound operation whose carrier already holds its members is
+confirmed at that carrier instead of being sent again, and a carrier it
+cannot attribute refuses the send
+(#437; [04b, "A lost tail on a bound table"](modules/04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table);
+the [chain fixture](../../src/test/lakehouse/fixtures/publication-chain-check.py),
+the lost-tail scenario of the
+[native dispatch fixture](../../src/test/lakehouse/fixtures/native-managed-dispatch-check.py)
+and the [standby fixture](../../src/test/lakehouse/fixtures/publisher-standby-check.sh)).
+A restore or a lossy promotion can take the claim or the attempt while the
+catalog keeps the carrier. Before its first attempt the dispatcher judges
+the carriers the bound transport stamped, walking down to the newest
+snapshot its lineage verified, by sequence number. One whose input digest
+is the claim's has its proposal rebuilt and recorded like any proposal,
+never sent, and the lookup role confirms it against the catalog. Any other
+refuses the send by name, and a carrier the transport did not stamp is
+passed over. This is the first upgrade script after 0.1, so the extension
+moves to 0.2. `lakehouse.start_publisher()` returns false on a standby and
+is revoked from PUBLIC.
+
+## Portable file planning
+
+2026-12-16 · [Range checks](modules/fixtures/portable-plan.md#touching-ranges--2026-12-16)
+cover the extracted adjacent Parquet chunk calculation. The
+[Arrow roadmap and local smoke](modules/06g-arrow-transforms.md) separate
+portable kernels from host planning and partition effects. ProximaDB's
+dependency stays at its own qualified revision.
+
+2026-12-16 · [06f](modules/06f-portable-planning.md) isolates file grouping.
+[Local checks](modules/fixtures/portable-plan.md) cover boundaries, Cargo
+features and incremental stock build inputs. Release gates remain open.
+
+The [local projection control](modules/fixtures/embedded-projection.json)
+matched the PyIceberg reference at SF1 and SF10 in both installed wheels
+and Python DuckDB. That control has no comparative timing or cost result.
+
+2026-12-16 · The [paired local jobs](modules/fixtures/embedded-pairs.md)
+separate Reader batch size from Arrow histogram size on one CPU.
+Both factors affected this projection. Keep the larger Reader batch
+experimental until wide input and concurrency limits are qualified.
+
+## Python decode target
+
+2026-12-16 · [02d](modules/02d-embedded-published-reader.md) exposes the
+[reader target](23-reader-reuse.md#parquet-decode-batches) per local or
+Glue scan. The [shared check](../../src/test/lakehouse/fixtures/embedded_reader_fixture.py)
+covers callback sizes, fallback and refusal before authorization on both
+routes. [Installed wheel and emulator receipt](modules/fixtures/python-decode.md).
+The [paired control](modules/fixtures/python-decode.md#local-projection)
+uses one release wheel with separate decoder and consumer settings.
+The default and recorded assignment format are unchanged.
+
+## Shared read-window default
+
+2026-12-17 · [02e](modules/02e-read-window-policy.md#shared-default-and-caller-overrides-2026-12-17)
+makes the shared reader the default owner for direct, recorded, Python and
+PostgreSQL read-window policy. Python omission and `None` inherit it. The C
+boot function keeps stock and fork `SET DEFAULT` and `RESET` aligned, and
+explicit `off` remains available for historical comparisons. The non-interruptible
+path still forces `Off`.
+
+Local qualification on the #397 base passed 792 core tests with one manual
+benchmark ignored, the Python native-host test, the installed-wheel fixture and
+the AWS emulator Glue/S3 suite. Disposable stock and assertion-built fork
+clusters both passed boot, session-local, transaction rollback, default, RESET
+and database-reset checks. The new stock and reader-reuse regression assertions
+cover the same values and a real transactional rollback. The recorded terminal
+fixture explicitly retains its historical `Off` cancellation contract. Raw copy-on-write and rewrite handles retain `Off`; they
+do not consume the PostgreSQL scan GUC. An independent review caught the initial
+constructor change before merge. ProximaDB must pin this merged reader revision
+before its inherited default changes; #2725's historical measurements retain
+their pinned `off` default. Broad TPC-DS performance and early-stop byte behavior
+still need separate requalification after the default rollout.
+
+## Benchmark accounting
+
+2026-12-15 · The [launch model](../../scripts/perf/aws-cost.md) prices
+one pass across all arms under the [comparison rule](RULES.md#101-benchmark-cost-reporting-2026-12-15).
+[Offline billing cases](../../scripts/perf/test_aws_cost.py) cover minimum
+billing, shared time, bundled cache, volumes and incomplete S3 counts.
+This is local modeling evidence only.
+
+## Cache accounting
+
+2026-12-15 · [Bounded manifest checks](modules/fixtures/manifest-window.md)
+passed signed loopback and fork regressions. Interruptible unbound
+`auto_prefix` scans can overlap up to eight retained manifest probes.
+The default stays serial.
+
+2026-12-15 · [Automatic metadata prefix](modules/fixtures/metadata-prefix.md)
+passed the signed loopback checks and fork regressions. The opt-in
+[metadata policy](23-reader-reuse.md#metadata-proof) preserves executor
+validation after dynamic planning. One byte remains the default.
+
+2026-12-13 UTC · [Range delivery v1](modules/fixtures/cache-delivery-v1.json)
+records local fork and stock FDW worker, connection and bypass checks
+against a loopback provider. The fork also checks managed reads following
+FDW fills. [W5](23-reader-reuse.md#range-delivery-accounting-2026-12-13)
+still needs the per-object q35 profile before scoped reuse qualification.
+
+## SF10 performance qualification
+
+2026-12-13 UTC · The [report](modules/08c-tpcds-hotspots.md#rebaseline-reports--2026-12-13)
+replays the [archived inputs](modules/fixtures/sf10-gap/README.md#historical-inputs)
+at fixed widths. At four threads, q15, q99 and q22 rank first among
+the 68 result-matched pairs. This is a historical diagnostic.
+
+2026-12-13 UTC · [Sweep diagnostics and local controls](modules/fixtures/sf10-gap/diagnostics.md)
+cover original versus translated query identity, opt-in instrumented plans,
+and a parallel FDW pruning and cache matrix. q15 repeated an aggregate on
+a local heap fixture. q82 did not. The pinned SF10 rerun remains open.
+
+2026-12-13 UTC · [Comparison audit and local PG19 controls](modules/fixtures/sf10-gap/README.md)
+reproduce 99 timed pairs, 68 with equal counts and digests. The
+[release sequence](modules/08c-tpcds-hotspots.md#sf10-release-sequence)
+requires native result checks and a fresh candidate run before claims.
+The local controls cover inner loops, catalog requests and temporary I/O.
+
+## Anvai Lake I/O distribution
+
+2026-12-15 · [Same-file failures](modules/fixtures/lake-io-switch/python-wheel.md#recorded-stream-failures)
+now cover installed Python and the standalone Rust Reader with emulated
+Glue and a loopback object origin. The [receipt](modules/fixtures/lake-io-switch/terminal-rows.json)
+records one delivered group before decode failure or cancellation,
+Rust repeat pulls and a fresh complete read. Remote replay remains open.
+
+2026-12-15 · [Installed row checks](modules/fixtures/lake-io-switch/python-wheel.md#installed-row-checks)
+now exercise both v2 generations on local files and emulated Glue/S3.
+The [receipt](modules/fixtures/lake-io-switch/installed-rows.json) also covers
+stock PG19 and cancellation during a loopback data request. The consumer
+switch remains gated.
+
+2026-12-15 · [Common Reader candidate](modules/fixtures/lake-io-switch/common-source.md)
+records three local builds against one source. The [observations](modules/fixtures/lake-io-switch/common-source.json)
+retain the host artifact identities and the scope of each check. Consumer
+promotion remains open.
+
+2026-12-14 · [Python recorded coverage](modules/fixtures/lake-io-switch/python-wheel.md#recorded-comparison-coverage)
+exercised the same Reader integer comparisons and authorized completion
+on local and emulated Glue/S3 inputs. The caller applies the exact filter.
+
+2026-12-14 · [Shared Reader limits](modules/fixtures/lake-io-switch/python-wheel.md#shared-recorded-read-limits)
+exercised contention, cancellation and retained Arrow ownership across
+recorded Rust opens and installed Python local and Glue scans. The opt-in
+limits cover one process. Consumer pin upgrades remain separate.
+
+2026-12-14 · [Signed release admission](modules/fixtures/lake-io-switch/python-wheel.md#signed-group-and-conditional-selection)
+verified a two-table group in Rust and the installed wheel. The optional
+Python host recovered a conditional S3 assignment under contention and
+reply loss on AWS Emulator. Hosted retention and dispatch controls remain open.
+
+2026-12-14 · [Local Glue coordinator](modules/fixtures/lake-io-switch/python-wheel.md#local-glue-coordinator)
+recovered the first committed selection after a lost acknowledgement.
+An independent worker receipt rejected a different valid assignment.
+Production dispatch authentication and host storage controls remain open.
+
+2026-12-14 UTC · [Installed Glue restart](modules/fixtures/lake-io-switch/python-wheel.md#recovering-a-glue-winner)
+restores required S3 validators in fresh workers. The private fixture
+store models one trusted host. Production store qualification remains open.
+
+2026-12-14 UTC · [Installed Python Reader](modules/fixtures/lake-io-switch/python-wheel.md)
+removed the PostgreSQL ABI from the Linux wheel. Local and emulator reads
+passed. Recovery against a durable host store remains open.
+
+2026-12-14 UTC · [Sidecar recovery](modules/fixtures/lake-io-switch/data-validators.md#sidecar-recovery-across-processes)
+checks a separately pinned S3 validator map across Rust processes. Each
+host must still prove its own durable trust store and restart behavior.
+
+2026-12-14 UTC · [Required S3 evidence controls](modules/fixtures/lake-io-switch/data-validators.md#required-evidence-on-retry)
+exercise admission with cold and warm caches. The shared Rust Reader
+can refuse absent or over-budget evidence before metadata resolution.
+Host-side decoding limits and restart qualification remain open.
+
+2026-12-14 UTC · [Reader profile fixture](modules/fixtures/lake-io-switch/reader-profile.md)
+builds the Reader from the unchanged workspace source, checks excluded
+APIs and replays local Arrow attachments. [06e](modules/06e-lake-io-transition.md)
+tracks direct files, independent Writer qualification and consumer gates.
+
+2026-12-14 UTC · [Recorded S3 validator fixture](modules/fixtures/lake-io-switch/data-validators.md)
+refused same-length replacement across owner loss in the Rust reader.
+[Stage A](modules/06e-lake-io-transition.md#generation-evidence) remains
+open for host evidence, races and profile qualification.
+
+2026-12-14 UTC · [Historical Reader dependency check](modules/fixtures/lake-io-switch/reader-boundary.md)
+compiles the reduced module graph and tests native local attachments.
+The independent distribution and integrated host gates remain open.
+
+2026-12-14 UTC · [Transition order](modules/06e-lake-io-transition.md)
+and [local replacement and transport controls](modules/fixtures/lake-io-switch/README.md).
+Owner loss exposed a dependency on source immutability. The new profile
+gate, detached Reader build, two-host oracle and switch rehearsal remain open.
+
+2026-12-13 UTC · [Reader Conformance Kit v1](modules/reader-conformance.md)
+packages shared reader checks independently of the combined Rust workspace
+and the PostgreSQL 19 FDW source. [Local source and stock receipts](modules/fixtures/reader-conformance/README.md)
+cover detached packaging and explicit-root integration.
+
+## Writer and maintenance
+
+| Date UTC | Scope | Evidence |
+|---|---|---|
+| 2026-12-13 | [08 pinned binpack](modules/08-pinned-binpack.md) on fork 1.45 and stock 1.3-fdw | [Replacement receipts](modules/fixtures/pinned-binpack-20261213.md). Explicit owner action only. |
+| 2026-12-13 | [05d](modules/05d-parquet-emission.md) shared emission, marker isolation and [owner inventory](modules/08-file-inventory.md) on fork 1.44 and stock 1.2-fdw | [Local qualification](modules/fixtures/writer-emission-20261213.md). Repair and destructive retention actions remain separate milestones. |
+
 ## Reader and planner performance
+
+2026-12-23 UTC · [Spec 19 §2: the q35 pair rerun at `c646c5dba3d`, with
+the server under a 16 GB memory cap](19-query-shape-taxonomy-and-cost-model.md).
+Both SF10 arms passed three samples. With caching on the medians are
+118.90 s without the rewrite and 1.42 s with it, repeating 2026-12-17.
+With caching off, where no tier retains bytes, they are 358.50 s and
+1.52 s: one execution sends 28,461 range GETs and 11.56 GB against 72–88
+GETs and 13–20 MB. The scope peaked at 0.21 GB and memory pressure
+stayed at zero (sidecar record, not receipted per sample). This answers the
+open-evidence question left by the failed 2026-12-17 arm; the instance
+and private tiers stay open for q35.
+[Defaults receipt](modules/fixtures/q35-pullup-20261223-defaults-sf10.json) ·
+[Cache-off receipt](modules/fixtures/q35-pullup-20261223-nocache-sf10.json) ·
+[Host record](modules/fixtures/q35-pullup-20261223-host.json)
+
+2026-12-20 UTC · [A serial managed scan beside a parallel one](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
+A statement whose plan holds a serial managed `CustomScan` beside a parallel
+one no longer runs without workers. The build measured here opened those scans
+before a run entered parallel mode; since
+[follow-up 8](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04) they open
+at their first fetch. On the SF10 rig, an earlier build
+brought managed q30 from 3.45× to 1.15× the foreign time (0 → 3 workers).
+That measured q30 shape has no managed init plan. The q68 result from the
+same build (2.60× → 1.14×) is historical only: later code kept its recorded
+managed init-plan shape serial until follow-up 8. Neither timing was remeasured
+with that restriction.
+[Receipt](modules/fixtures/serial-managed-scan-beside-parallel.md).
+
+2026-12-18 UTC · [Fewer catalog requests per statement (#421, #425)](23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18).
+A plan asks its catalog for the configuration once, and a backend keeps a
+configuration for ten minutes while it carries no storage keys and its
+loads succeed ([#421](https://github.com/anvai-labs/pgdatalake/pull/421)).
+The first statement to run a plan, in the client message that planned it,
+takes the planner's load-table answers instead of loading each table again
+([#425](https://github.com/anvai-labs/pgdatalake/pull/425)). Over 21
+executions of 7 TPC-DS queries, 4 at SF10 and 3 at SF1, configuration
+requests went from 153 to 0 and load-table requests from 264 to 132;
+planning made 44 load-table requests throughout, and 2 configuration
+requests after #421. Every result matched.
+[Receipts](modules/fixtures/catalog-request-budget-2026-12-17.json)
+([2026-12-18](modules/fixtures/catalog-request-budget-2026-12-18.json)).
+No time or cost is claimed (RULES §10.1): the 2026-12-18 run shared the
+workstation with other sessions' work, the 2026-12-17 times were not
+tested for a change, and neither run had a billed or modeled launch. A
+later change the same day made a count through a subquery or a view plan
+no statistics walk, as the direct count does, so the two count cursors
+agree
+([#438](https://github.com/anvai-labs/pgdatalake/pull/438)). Bounds: a
+managed table's count is rewritten only in its direct shape; through a
+pulled-up subquery it is an ordinary scan, sized and handed the planner's
+answer as any scan.
+
+2026-12-18 UTC · [One read-planning model for both table faces](22-managed-vs-fdw-shapes.md#read-planning-one-model-two-owners-2026-12-17).
+Managed tables and their foreign twins are now sized and costed by one
+shared model. On the SF10 rig, the plans of q60, q68 and q72 now match the
+foreign face's; before, 14, 88 and 60 plan lines differed. Managed q60 went
+from 2.6× to 1.4× the foreign time and q72 from 2.9× to 1.2×, because
+their Gathers now launch workers. q22, q30 and q68 keep their gaps:
+execution-side causes with their own slices.
+[Rig receipt](modules/fixtures/read-planning-faces.md).
+
+2026-12-15 UTC · [Correlated-aggregate pullup through query wrappers (#356)](https://github.com/anvai-labs/pgdatalake/pull/356).
+After a statement-wide volatility check, the rewrite descends through
+wrappers with one subquery in `FROM` and no `WHERE` clause of their own.
+On the #356 SF10 `smoke10` build, count-wrapped q1 returned 100 in
+1.10–1.78 s with grouped hash joins. A separate 103-query count-wrapped
+sweep on that build timed out on q4 and q11.
+[SF10 receipt](https://github.com/anvai-labs/pgdatalake/pull/356#issuecomment-7741573750).
+[#359](https://github.com/anvai-labs/pgdatalake/pull/359) later preserved
+pivots under bare count wrappers and completed plain and wrapped q4 and q11
+on local Iceberg fixtures using a different data population.
+
+2026-12-15 UTC · [Shared CTE predicate pruning on conversion-exact scans (#338)](https://github.com/anvai-labs/pgdatalake/pull/338).
+With dynamic statistics, one typed integer equality or membership may
+prune row groups in an eligible single-relation lakehouse producer. The
+reader checks the schema once and validates physical types and field IDs
+per file. PostgreSQL evaluates the shared restriction on retained rows.
+Multi-relation producers such as q42 and q43 retain the producer fence.
+[Fork and stock PG19 review receipts](https://github.com/anvai-labs/pgdatalake/pull/338#issuecomment-7724412894).
+
+2026-12-13 UTC · [Catalog and object isolation](modules/fixtures/instance-cache/README.md#catalog-and-object-isolation)
+checks PostgreSQL private and instance ownership, same-length replacement,
+independent recovery and native Glue resolver identity on AWS Emulator.
+
+2026-12-13 UTC · [Instance range owner](modules/21a-instance-ranges.md)
+on fork and stock PG19, plus explicit recorded-run handles. [Local receipts](modules/fixtures/instance-cache/README.md)
+cover new workers, sessions, FDW to managed reuse, mapping rotation,
+spill pressure and four-client cold contention. Live service timing remains open.
+
+2026-12-13 UTC · [Automatic reader policy](23-reader-reuse.md#automatic-policy-2026-12-13)
+supersedes the disabled trial. [Identical serial cache controls on fork and stock](modules/fixtures/automatic-reader-20261213.jsonl)
+and [parallel join control on both packages](modules/fixtures/automatic-joins-20261213.jsonl).
+Synthetic loopback only. Distributed and SF10 receipts remain open.
+
+2026-12-13 UTC · [Integer membership in grouped CTEs](modules/fixtures/cte-integer-membership-20261213.md).
+The shipped query78 folds on the fork and opted-in PG19 FDW. Synthetic
+ordered results agree with DuckDB. SF10 timing remains open.
+
+2026-12-13 UTC · [Shared bulk windows](modules/02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13) and [same-session Gather probes](modules/fixtures/parallel-window-20261213.md) with repeated HTTP and cache measurements.
+
+2026-12-13 UTC · [Validated data ranges](21-cache-performance-plan.md#backend-local-qualification-of-65)
+and [serial PostgreSQL receipt](modules/fixtures/validated-ranges-20261213.jsonl).
+Historical loopback trial with the then-disabled default.
+
+2026-12-13 UTC · [Shared bulk windows](modules/02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13) and [same-session Gather probes](modules/fixtures/parallel-window-20261213.md) with repeated HTTP and cache measurements, including the [live capacity and rollback check](modules/fixtures/parallel-window-20261213.md#cache-capacity-and-small-decoder-controls).
+
+2026-12-13 UTC · [Lakehouse scan budget](06-execution.md#lakehouse-scan-budget--2026-12-13) and [worker launch matrix](modules/fixtures/scan-parallelism-20261213.md) on the fork and stock extension.
 
 The dynamic planner statistics provider landed (module 06d). Under
 `lakehouse.stats_source = dynamic` a lakehouse foreign table's statistics
@@ -21,35 +632,27 @@ count capped at the values; a file committed
 after `ANALYZE` moves the estimate to 105,000 where the recording stays at
 100,000. [Module](modules/06d-planner-statistics-sources.md)
 
-The `ANALYZE` sampler samples across the whole table (spec 19 §6.5). The
-first sampler streamed whole files in random order and stopped after four
-times the target, so on a table of large date-ordered files its sample
-was the head of one file. On the TPC-DS SF10 rig that recorded 10
-distinct sale days for the 1,836 in `catalog_sales` and 13,300 distinct
-order numbers for its 1,600,000. Within `lakehouse.analyze_budget_mb`
-(new, default 64) the sample is now `targrows` positions drawn one per
-stratum of rows, each at an independent random point, so the whole table
-is covered in proportion to its rows, converting only those rows; beyond
-the
-budget, whole files spread across the table are read and sampled by
-reservoir. A table read to the end of every file with rows records its
-surviving row count exactly. Fixtures: twelve files of one day each record
-twelve days within the budget, an alternating column at half and half,
-and four days from both ends of the table
-under a budget of 40% of its bytes; a 1,500-row pinned table sampled at
-300 positions records its 1,499 surviving rows.
+The FDW `ANALYZE` sampler uses a single reservoir across surviving
+rows of the selected files. Within the budget it reads all files.
+Above the budget it selects files independently by byte stratum.
+The [sampling regression](../../src/test/lakehouse/fixtures/fdw-sampling-check.py)
+covers repeated keys, position deletes, NULLs, correlation and
+permission-sensitive scoped planning on both PostgreSQL hosts.
+See [maintenance](08-maintenance.md#4-statistics-analyze) for the
+limits of partial coverage.
 
 The composed-manifest-bounds core export landed. The reader composes
 each field's manifest metrics over the pinned snapshot's data files and
-exports them with no data I/O (`pg_datalake_scan_rows`,
-`pg_datalake_scan_column_stats_v2`): counts with their coverage, and
+exports them with no data I/O (`pg_datalake_scan_column_stats_v2`; a second
+export, `pg_datalake_scan_rows`, had no C caller and was deleted on
+2026-12-22): counts with their coverage, and
 table-wide lower/upper bounds decoded per the Iceberg encodings with
 promotion by byte length. It passed 13 new Rust tests (decode, promotion
 factors written out as literals, either-bound detection, symmetric bound
 ordering, coverage, inverted bounds, the ABI struct and the accessor
 against a real scan session) inside a 446/446 Rust suite, and the generated
 C header
-carries the struct, the type enum and both functions. It is not read by
+carries the struct, the type enum and the function. It is not read by
 the planner yet: the provider, its GUC and the `ANALYZE` sampler fix are
 the next slices. [Contract](19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector)
 
@@ -131,7 +734,8 @@ cancellation, backend exit and rescan at the original pin. Its versioned
 and storage requests. The paired q35 receipt tooling is merged too (#142, on
 2026-12-07). Its named SF1 and SF10 measurements were taken on 2026-12-11 on
 both host profiles, five samples per arm (spec 19 §6.4). The counted origin
-operations are the same either way; it cuts the median at SF10 from 570.8 s
+operations were the same either way at that commit (a 2026-12-17 rerun
+differs in range GETs; spec 19 §2); it cuts the median at SF10 from 570.8 s
 to 35.7 s on `wsl2-dev` and from 1,418.7 s to 72.1 s on `dataserver3`.
 [File-open receipt](modules/fixtures/file-open-benchmark.json) ·
 [Paired q35 receipt tooling](https://github.com/anvai-labs/pgdatalake/pull/142) ·
@@ -155,7 +759,40 @@ and retention receipt. Fit the selector once the labeled sweep is complete.
 [Host gates](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) ·
 [Selector gates](19-query-shape-taxonomy-and-cost-model.md#4c-slice-interdependencies-binding-order)
 
+2026-12-13 UTC · [Q35 layout controls](modules/fixtures/q35-layout-controls-20261213.md)
+passed the local synthetic publication and offline checks. Two-host
+SF10 qualification remains open.
+
 ## Published reader and current dependency order
+
+2026-12-15 · [Local batch transcript](modules/fixtures/join-batch-20261215.txt)
+compares one child per assignment with a single child per bounded job.
+[08h](modules/08h-published-join-controls.md#bounded-process-reuse--2026-12-15)
+keeps grants live and each SQL engine private. No routing default changed.
+
+2026-12-15 · [Individual assignment logs](modules/fixtures/join-owner-logs-20261215.txt)
+cover serial and engine execution plus a compacted input with an idle
+lane. [08h](modules/08h-published-join-controls.md#individual-assignment-accounting--2026-12-15)
+still requires evidence from every assigned owner.
+
+2026-12-15 · [01k local worker loss](modules/fixtures/join-worker-loss-20261215.txt)
+covers child termination with live spill, fresh execution and disk
+reservation on cleanup error. [08h](modules/08h-published-join-controls.md#worker-loss-under-admission--2026-12-15)
+keeps coordinator loss and distributed recovery open.
+
+2026-12-15 · [01k host admission](modules/fixtures/join-admission-20261215.txt)
+exercised concurrent local job reservations, scratch contention, drain
+and child overrun refusal. [08h](modules/08h-published-join-controls.md#host-admission--2026-12-15)
+separates the reservation checks from physical memory enforcement.
+
+2026-12-15 · [01k scratch enforcement](modules/fixtures/join-pressure-20261215.txt)
+corrects the earlier configured-only limit. The [local recovery log](modules/fixtures/join-resources-20261215.txt)
+covers engine file traffic, process peaks and one ordinary replay after
+summary refusal. Remote exchange and durable recovery remain open.
+
+2026-12-14 · [01k local pressure controls](modules/08h-published-join-controls.md#compaction-under-a-shared-budget--2026-12-14)
+compare independent buffer limits with a shared engine across the same
+Parquet rewrites. The ordinary join remains the reference for unique keys.
 
 The [source recovery release](retro/v0.1.0-reader.1.md) is tagged on `lakehouse-dev`
 at `163090b98b1b`. #119 banked the bounded reader and growth-mode page-header
@@ -267,7 +904,7 @@ and its own value-lifetime test. [Parquet delivery runbook](modules/02c-parquet-
 | Stock reader, 01/02/06 | #53 supplies execution-time FDW COUNT and same-pin fallback. #54/#58/#61 cover effective mapping, enrolled root, real SQL logins, rotation and revocation. #70 runs the [TLS smoke](../../src/test/lakehouse/fixtures/stock-scoped-tls.sh) for those reads and reconnect on verified PG-wire with SCRAM. | The scoped reader now bounds catalog and metadata reads and reuses the approved observation for exact-pin planning. The ordinary external pilot needs a deployed client-network, login and grant-generation test. Governed provider identity follows its own gate. Preserve ordinary/pinned count and denied-sibling controls. [External client handoff](modules/10-downstream-handoff.md#external-postgresql-client-handoff) |
 | Governed tables, 01/02/06/08 | #67–69 define BI reuse, provider scope and a verifier for 12 positive SQL executions and six refusals. Current governed results come from synthetic evidence. | Implement and run one provider's protected plan on a real enrolled table. Require exact source pin, actual consumption, masks and distinct effective scopes. Only then qualify reuse and multiple readers. [Verifier](modules/06c-governed-published-read.md) |
 | Managed send and recovery, 01/04 | #75–79 qualified discovery, scoped credentials, bounded ledger loads, stale-work refusal and native lookup/finalize after WAL restart. #80 qualified a native WAL authorization hold with zero provider requests and a lookup-only receipt. #81 rejects assigned launcher XIDs, bounds ledger-lock waits and qualifies a process-local Rust prepare handle that can be dropped without a catalog POST. #83 adds the [C preparation ABI](modules/04b-scoped-send-admission.md#process-local-native-preparation-abi), which exposes the exact bounded proposal. #85’s opt-in native 1.14 diagnostic joins role-bound static Send credentials to it after closing the ledger transaction, then discards the proposal. Opt-in 1.16 [dispatches once](modules/04b-scoped-send-admission.md#native-one-shot-dispatch) through the live handle after durable authorization and proves both reply-loss barriers with the static mapping fixture. Opt-in 1.17 supplies separate purpose-checked native session credentials and rejects mapping rotation during preparation. | Qualify actual provider issuance, renewal and revocation, hard-disable fencing, bounded polling and primary promotion. Keep recovered attempts lookup-only. [Publisher handoff](modules/04b-scoped-send-admission.md#native-worker-integration) |
-| Managed read visibility, 01/03 | #80 qualified the compatible-pin selector under three PostgreSQL snapshots. #81 certifies bounded Iceberg v2 explicit-`main` parent links with real Lakekeeper metadata. #84 rewinds retained cursors and fixes a missing staged rescan result. Opt-in 1.15 persists a pristine enrollment anchor and reads finalized membership separately from the statement-visible segment IDs. At the lost-reply barrier the independent read-only verifier can now prove the unfinalized child from one observed catalog head, exact WAL proposal, bounded manifest digest and sealed membership. Opt-in 1.18 reads pending facts and original-snapshot overlay bytes through separate private scoped ledger accessors. The Rust/C ABI owns one scoped observation with certified pins and a consuming exact-pin plan. Integration commit `510a6dc94d5` (1.18→1.19) joins the cut into ordinary bound TableAM SQL: scan_begin admission, demand-time install with dual scope preflight, fresh-frame grant recheck (direct grant-row query under an explicit fresh snapshot — a VOLATILE SQL function body cannot honor a pushed snapshot), rescan retention, mid-window revocation refusal and the rotated-scope consistency error; all five drill cases green. The managed COUNT red case is landed (#95/#96, two slices) and the RC statement-isolation campaign (rc-statement-campaign case: fresh cut per statement, stable conservative fallback under external publications, portal-suspended self-join stall with M[v]² join parity and zero re-resolutions) plus the RR held-transaction counterpart (held-snapshot trio + rescan-retained-cut) are landed in the lost-reply drill — which now RUNS IN CI (build-and-test, #101: first CI run caught the count fast-path use-after-free, #100, on its maiden run); retained object lease / provider proof and distinct refusal/timeout telemetry remain gated bands. [Visibility contract](modules/03-managed-visibility.md#certified-retained-ancestry) |
+| Managed read visibility, 01/03 | #80 qualified the compatible-pin selector under three PostgreSQL snapshots. #81 certifies bounded Iceberg v2 explicit-`main` parent links with real Lakekeeper metadata. #84 rewinds retained cursors and fixes a missing staged rescan result. Opt-in 1.15 persists a pristine enrollment anchor and reads finalized membership separately from the statement-visible segment IDs. At the lost-reply barrier the independent read-only verifier can now prove the unfinalized child from one observed catalog head, exact WAL proposal, bounded manifest digest and sealed membership. Opt-in 1.18 reads pending facts and original-snapshot overlay bytes through separate private scoped ledger accessors. The Rust/C ABI owns one scoped observation with certified pins and a consuming exact-pin plan. Integration commit `510a6dc94d5` (1.18→1.19) joins the cut into ordinary bound TableAM SQL: scan_begin admission, demand-time install with dual scope preflight, fresh-frame grant recheck (direct grant-row query under an explicit fresh snapshot — a VOLATILE SQL function body cannot honor a pushed snapshot), rescan retention, mid-window revocation refusal and the rotated-scope consistency error; all five drill cases green. The managed COUNT red case is landed (#95/#96, two slices) and the RC statement-isolation campaign (rc-statement-campaign case: fresh cut per statement, stable conservative fallback under external publications, portal-suspended self-join stall with M[v]² join parity and zero re-resolutions) plus the RR held-transaction counterpart (held-snapshot trio + rescan-retained-cut) are landed in the lost-reply drill — which now RUNS IN CI (build-and-test, #101: first CI run caught the count fast-path use-after-free, #100, on its maiden run); retained object lease / provider proof and distinct refusal/timeout telemetry remain gated bands. [Visibility contract](modules/03-managed-visibility.md#certified-retained-ancestry) | |
 | Cost and expansion, 02/08/09 | #60 defines per-catalog profiles. #62 qualifies pinned benchmark digests. #66 reduces one projected canary from 4,719 to 16 data range GETs. `scripts/perf/lakehouse_perf.py` (branch `feat/perf-harness`) now carries tpcds (with scale variants), tpch, scan and write suites. **Baseline receipts, release build @ #93 content**: TPC-H SF=1 q1–q10 medians 20.9/355.7/13.7/20.9/21.0/18.7/167.1/29.7/49.9/39.4 s (q2/q7 are the row-transport canaries); write suite: staged INSERT 464k rows/s (1M wide rows), publisher drain 4–10 s, direct-mode hot-path INSERT commit 484k rows/s, COW UPDATE ≈124 rows/s at 10k rows (the measured fragmentation trade of spec 18 §3b). | **SF10 q1 timeout DIAGNOSED 2026-11-24 (corrected)**: reproduces at SF=1. NOT an inlining problem — upstream never inlines multi-ref CTEs (A/B verified: a materialize-always barrier changed no plan). The cost driver is the correlated avg-subplan re-scanning the materialized CTE tuplestore per outer row (O(outer x ctr)); SF1 receipts with the barrier: q4 timeout, q5 8.8s, q6 timeout, q7 6.0s, q8 2.2s, q9 128.6s, q10 3.6s. Remedies are executor-side (memoized/hashed correlated subplans) or a query-shape rewrite. Measure cold/warm dashboard completeness and spend on a qualified profile before selecting an elastic floor or enabling persistent reuse. [Cost evidence](modules/08b-io-cost.md) |
 | COW mutation boundary, 05/18 | Spec 18 §3a–3c pin the routing contract (half-routed UPDATE, assert-ref commit, zero-row no-op, mixed-transaction identity, 0A000/55000/40001/40003 table), the fragmentation/maintenance caveat and the FDW write-refusal contract. `cow-boundary-check.py` pins all seven boundary cases green against the existing slice-28 implementation; the 55000-vs-0A000 unaddressable-row correction came from code reading. | DV write (V3), FDW external writes and M4 compaction remain the gated follow-up bands. [Boundary contracts](modules/05-iceberg-mutations.md#boundary-contracts-qualified-cow-profile--implemented) |
 | Correlated-agg pullup, 03 | **q1 FIXED 2026-11-24**: `pullup_cte_agg_sublinks` (planner hook, managed_count.c) rewrites the q1 shape — `c1.t > (SELECT avg(t)*k FROM ctr c2 WHERE c1.key = c2.key)` over a foreign-table CTE — into a grouped subquery joined INNER on the correlation keys (one grouped pass + hash probes = O(N+M) instead of O(outer×ctr) tuplestore rescans). Matcher declines fail-safe (SubPlan kept): volatile, non-equality correlation, group/having/limit/window/distinct/setops in the subselect, non-CTE or local-heap CTEs, parallel mode. Receipts (release build): **TPC-DS q1 SF=1 82.3s → 5.0s, SF=10 timeout (>1200s) → 4.2s**; EXPLAIN shows the `agg_pullup` grouped hash join with no SubPlan; `agg-pullup-check.py` pins the shape + decline control green; regress 11/11; PREPARE×7 identical across the custom→generic plan switch with the pullup retained. The second pullup accepts the direct foreign-table correlated shape in q6. q4 still needs repeated-scan and materialization work. | Diagnose each declined shape before extending rewrites. Rebaseline q1 and q6 with exact pins after the cache and estimate changes. |
@@ -448,8 +1085,11 @@ Base `8ed4cbab0b0`. On upstream PG19.0 (`5c839a2a08b`), the original planner fai
 
 ## Milestone status
 
-The [current milestone matrix and Gantt/PERT schedule](20-foundation-audit.md#milestones-and-specification-conformance)
-track implementation, acceptance and ETA ranges from M0 through M5.
+The [milestone status tables](12-roadmap.md#milestone-status) give each
+roadmap item's state from M0 through M5, with the record behind it. The
+[2026-11-27 audit](20-foundation-audit.md#milestones-and-specification-conformance)
+is the review they were measured against. Each section above is the dated
+record of its work stream.
 
 ## Historical milestone evidence and work queue
 
@@ -467,16 +1107,19 @@ track implementation, acceptance and ETA ranges from M0 through M5.
 - **Reader-performance handoff and its fourth reconciliation (#139, corrected by #210), merged 2026-12-08 as `19f3db9b54` and `17ba371fb8`.** The handoff of 2026-12-03 proposed an in-statement reuse lane on the strength of a q35 re-scan regression it attributed to lost reuse. Its fourth reconciliation closes that claim as false (spec 21 §1 attributes the amplification to plan placement), records the reuse as implemented and on by default, and names what is still not measured: whether the reuse itself moves q35. #139 merged with three statements that #208's landing had made stale; #210 corrects them and records the flag-matrix receipt, q35 at 128 range GETs with window growth on a commit that carries the defaults, which is not a paired run of the defaults. [Handoff](handoffs/reader-perf-2026-12-03.md)
 - **Managed `COUNT` for a grantee (#197), merged 2026-12-07 as `f0b51671b8b`.** The COUNT rewrite resolved `lakehouse.managed_count` by a name resolution that checks schema `USAGE` as the current role, so a grantee with `SELECT` on a managed table was refused for the extension's schema (the fixtures had been granting `USAGE ON SCHEMA lakehouse` to readers to get past it). The functions are resolved from the catalog, cached per backend and re-resolved on `pg_proc` invalidation. Regress `managed_count_grantee`; one review round.
 - **The FDW's trivial `count(*)` beside the parallel twin (#182), merged 2026-12-07 as `022e9d4d5c9`.** With the parallel twin offered and parallel costs tuned low, `count(*)` planned `Aggregate → Gather → Parallel Foreign Scan` and read every file — at default costs too on an analyzed 240,000-row table — because the upper-path hook required the cheapest total path to be a foreign scan. No twin is offered when the statement's FROM is exactly this table; the count path is parallel-unsafe; the count path is offered from any foreign path as belt-and-braces. `fdw-parallel-check.py` pins it on fork and stock; seven review rounds.
-- **Legacy publish durable claim (#150, design #195), merged 2026-12-07 as `48b7d01623b` (#196).** A legacy publish stamps a content-derived, ledger-scoped operation marker on every commit, reconciles against the catalog's snapshot log before emitting, checks its own freshly loaded base on every attempt, and verifies the carrier before the flip: the crash between `commitTable` and the flip, an ambiguous commit outcome, two publishers of one table, a set that grows between attempts, the no-Conflict window a lost reply opens, and two ledgers on one remote table each commit no segment twice (spec 15 §4.3.1; [the fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py), nine scenarios (A–I and C2; there is no F), on its own CI server). Extension 1.32: the ledger identity is a configuration sequence, carried by `pg_upgrade` and dump/restore; a database below 1.32 keeps the pre-protocol path under a server-log line. Three xhigh review rounds and a CI round, every finding real and fixed. Its remaining gap, the claim-identity questions on bound relations (#201), is the next row.
+- **Legacy publish durable claim (#150, design #195), merged 2026-12-07 as `48b7d01623b` (#196).** A legacy publish stamps a content-derived, ledger-scoped operation marker on every commit, reconciles against the catalog's snapshot log before emitting, checks its own freshly loaded base on every attempt, and verifies the carrier before the flip: the crash between `commitTable` and the flip, an ambiguous commit outcome, two publishers of one table, a set that grows between attempts, the no-Conflict window a lost reply opens, and two ledgers on one remote table each commit no segment twice (spec 15 §4.3.1; [the fixture](../../src/test/lakehouse/fixtures/legacy-publish-marker-check.py), nine scenarios (A–I and C2; there is no F), on its own CI server). Extension 1.32: the ledger identity is a configuration sequence, carried by `pg_upgrade` and dump/restore; a database below 1.32 kept the pre-protocol path under a server-log line until the 0.1 collapse (#418). Three xhigh review rounds and a CI round, every finding real and fixed. Its remaining gap, the claim-identity questions on bound relations (#201), is the next row.
 
 - **Legacy segments beside bound relations (#201, design #209), merged 2026-12-08 as `4547dd48266` (#212).** The design review retired the tempting fix — stepping over legacy carriers in the certified walk would have served uncertified rows as certified reads, because a certified pin is the full cumulative table state — and recorded that the freeze such a carrier causes is the enrollment contract failing closed. Decided and landed (extension 1.33): the legacy publisher refuses a certified publication target with `0A000` before emitting, and again on every commit attempt's fresh base (the rule-3 closure, as a dedicated commit failure), so a bound publish landing mid-emission is caught too (reproduced end to end in review); the worker's discovery skips capture-bound relations (`lakehouse.legacy_publish_pending(regclass)` is its predicate); `lakehouse.ledger_drop_legacy_segments(regclass)` removes the stranded ledger rows of a bound relation. `reclaim` is deferred until a restore procedure needs it. Recorded consequence: a legacy-only relation pointing at a table another relation certified-writes to still fails each cycle by design (spec 15 §4.3.2). Review rounds from the design (#209) through the last delta review, the first a BLOCKER in the design itself; a delta review found the race path surfacing as `08006`, fixed with a dedicated failure, and the last reproduced the race end to end (PR #212 records the driver and its receipts).
 
 - **Spec 22's P1 rows and the DROP TABLE P2 from the #199 reviews (2026-12-08), merged as `ea28808caf0` (#214, extension 1.35).** "ATTACH PARTITION of a staged table crashes" was never about partitions: `VALIDATE CONSTRAINT` crashed the same way. Both read the table through `ATRewriteTable`'s validation loop, in the per-tuple context core resets every row; the scan formed each row's heap tuple in that context and the slot freed it again at its next clear — a double free that corrupts a release allocator silently (the next statement, anywhere, segfaults) and trips `pfree called with invalid pointer` under assertions. Rows are formed in the slot's context now; ATTACH, routing through the parent, DETACH and VALIDATE all work. Two guards in the #199 hook: the identity keys (`table`, `endpoint`, `warehouse`, `s3_endpoint`) cannot be re-pointed once the table has an identity or any legacy segment, and `write_mode` cannot flip while unpublished staged rows exist (`SET (write_mode = 'staged')` pins the mode and is allowed; the session GUC still resolves a table without an option, so pin such a table). `DROP TABLE` takes its legacy ledger rows with it (1.35 composes #140's tombstone collector with that). The review found a BLOCKER in the guard itself — a bare number as the option's value crashed the backend cluster-wide (`strVal` on a non-String node); the omitted-value variant (a NULL arg, which `IsA` does not guard) surfaced while fixing it — both closed and pinned with the exact statements. Green on the release-type build and under assertions + ASAN (the `lakehouse` suite, no report); the fixture battery on the final build, 36 runs, 0 failures, 0 crashes (PR #214 records the count and the runs). `count_elision` had relied on the hazardous flip to fake a cow table; calibrated to a real one.
 - **Files written before an added column (#224), merged 2026-12-09 as `f02a215572f` (#226).** Probing the last open row of #199's reviews (spec 22 §2.2) found the unscoped reader refusing a whole scan when one live file predated a projected column (`column "extra" not in parquet schema`): any attached or staged table whose remote schema had grown was unreadable. A column a file provably lacks reads NULL now, as an all-NULL array of the column's own type — optional in the table's current schema, without an initial default, and every root field of the file carrying a positive Iceberg field ID, none the column's; among the fields spelled like a column the one carrying its ID is it, so a dropped column's reused name never stands for the new column (the format: a column is its field ID). The absence of a name alone stays the schema-drift error (a file without field IDs, a rename — reported with the spelling the file carries — a required or defaulted column). An equality delete keyed on the absent column meets NULL in every row: a NULL key deletes them all, any other value none. The bound path is unchanged; its admission refuses changed field IDs before any file opens. Seven Rust tests and the CI fixture `schema-evolution-read-check.py` pin it — two local tables on one remote table across REST schema commits, an added column then a drop and a re-add under a new ID, files that lack the column and files that carry it, predicates over both — and two mutants fail at their steps. Review: a clean-context round found the reused name (MINOR) and two advisories, a second was clean with four advisories, a delta round found a wrong clause in the spec text (MINOR) and one advisory, and a second delta round was clean with three advisories; all taken.
-- **Adopting the published base (module 03), merged 2026-12-10 as `5708c95cbad` (#243, extension 1.38).** A staged table read nothing until it published a row of its own, and a publish with nothing staged was a no-op, so a table attached to an existing remote table — or re-attached after a logical restore (#240) — showed none of its published rows. `lakehouse.adopt_base(t)` adopts the remote head with a zero-row published marker and the table reads at once: for the owner, refused with unpublished staged rows, for a pinned table, without an identity, and while the table's history carries a segment of this database's ledger ahead of the ledger's highest (`lakehouse.ledger_max_segment()`) — the sign of a ledger restored without a rotation. Regress `managed_adopt_base` (every offline refusal with its SQLSTATE, message, DETAIL and HINT — a NULL target, a heap table, a table without identity, one with capture state, one pinned to another write mode, the dead endpoint, unpublished staged rows, a time-travel pin, the owner check — and that nothing is recorded), the capture-binding fixture (the enrolled table's refusal, no request), and the dump/restore fixture (refused before the rotation and `1,2` at once after it; a fresh table `<none>`, then `1,1,2,2,3`). The staged base is an explicit pointer, `managed_tables.base_snapshot_id`, which the publisher sets to the snapshot it committed — no longer the numerically largest published snapshot id, which is not the newest when an adopted base or another engine's snapshot outnumbers a later publish (this stack mints ids from the clock, the bound transports and other engines at random), and no rule over the ledger's segments either, since segment ids are minted at staging and need not commit in order: a relation whose pointer says 100 with a published segment at 900 pins the scan at 100, and one without a pointer falls back to 900 (regress `managed_adopt_base`); after a reconciliation-only cycle the publisher orders the carriers and the current base by ancestry.
+- **Adopting the published base (module 03), merged 2026-12-10 as `5708c95cbad` (#243, extension 1.38).** A staged table read nothing until it published a row of its own, and a publish with nothing staged was a no-op, so a table attached to an existing remote table — or re-attached after a logical restore (#240) — showed none of its published rows. `lakehouse.adopt_base(t)` adopts the remote head with a zero-row published marker and the table reads at once: for the owner, refused with unpublished staged rows, for a pinned table, without an identity, and while the table's history carries a segment of this database's ledger ahead of the ledger's highest (`lakehouse.ledger_max_segment()`) — the sign of a ledger restored without a rotation. Regress `managed_adopt_base` (every offline refusal with its SQLSTATE, message, DETAIL and HINT — a NULL target, a heap table, a table without identity, one with capture state, one pinned to another write mode, the dead endpoint, unpublished staged rows, a time-travel pin, the owner check — and that nothing is recorded), the capture-binding fixture (the enrolled table's refusal, no request), and the dump/restore fixture at that merge (refused before the rotation and `1,2` at once after it; a fresh table `<none>`, then `1,1,2,2,3`). The staged base is an explicit pointer, `managed_tables.base_snapshot_id`, which the publisher sets to the snapshot it committed — no longer the numerically largest published snapshot id, which is not the newest when an adopted base or another engine's snapshot outnumbers a later publish (this stack mints ids from the clock, the bound transports and other engines at random), and no rule over the ledger's segments either, since segment ids are minted at staging and need not commit in order: a relation whose pointer says 100 with a published segment at 900 pins the scan at 100, and one without a pointer falls back to 900 (regress `managed_adopt_base`); after a reconciliation-only cycle the publisher orders the carriers and the current base by ancestry.
 - **The table identity travels with the table (module 03), merged 2026-12-10 as `909640ebf81` (#247, extension 1.39).** A managed table's identity is a row keyed by the table's OID, which no logical dump carries, so after a restore the table had none and it was re-made by hand (#240). `attach_table` now writes the same facts by name into `managed_table_attachments`, a configuration table `pg_dump` carries; `lakehouse.reattach_dumped_tables()` rebuilds the attach rows from it for the tables the caller owns (a missing table, a non-managed one or one not the caller's is skipped with a WARNING; a record whose server is missing refuses the call as a whole) and rotates the carried ledger identity itself while the ledger has produced no segment; the record follows a RENAME, a SET SCHEMA and a renamed schema — a stale record already under the new name is replaced — and dies with the table; a temporary table takes none. The record table is heap whatever the session's default access method. Regress `managed_reattach` (a hand-made restore, every skip, the renames of a table, a schema and a table moved to its own schema, a partitioned parent, a quoted name off the search path, a temporary table, the drop), the dump/restore fixture's second restore (the records in the dump under a renamed table's new name, one call returning 2, the identity differing from the source's, `adopt_base` with no refusal) and the delete-guard fixture's upgrade under `default_table_access_method = lakehouse` (the record table heap).
 - **Identity hygiene, admission and the owed pins (module 03), merged 2026-12-10 and 2026-12-11 as `8f53b1a5789` (#257, extension 1.40), `1f2a60b00e4` (#260, extension 1.41) and `1e25e9f1986` (#263, extension 1.42); the pins as `daab1fdd90b` (#258).** The advisories of the #247 reviews, of the reviews they earned, a refusal CI met and a probe, in three slices, and pins earlier reviews had asked for. A dropped schema takes the by-name records that name it, and the record keeps the server's catalog name. `attach_table` refuses a temporary table — its attach row and the rows staged for it outlived the session that created it — a relation that is not a table (`42809`), a NULL target (`22023`) and a relation the caller's `regclass` no longer names (`42P01`), and reads the catalog under its own `search_path`. The writer refuses an identity on a temporary table at the first write, whichever way it was named — an identity in `WITH` options left a staged row in the ledger after the session — and `reattach_dumped_tables()` skips a record naming one, so no path gives a temporary table an identity. Every table the extension's scripts create is heap, whatever the session's default access method: an upgrade script that named no access method created a managed table under `default_table_access_method = lakehouse`, and a managed table refuses the indexes they build. Pinned: regress `managed_reattach` (the identity refusals of the three slices by SQLSTATE through one helper; each reverted alone turns its pin red, and the writer's shows the leak it prevents), `version` (PUBLIC's privilege on the record table, the function's `search_path`), the capture-binding fixture (a read after `ADD COLUMN` on a capture-bound table is refused `55000`), the dump/restore fixture (`adopt_base`'s two catalog refusals by SQLSTATE, and the reconcile-only publish's base pointer — a lost flip made by hand is repaired by the next publish, which emits nothing), and the install-and-upgrade fixture, in CI's job: the extension installed at 1.0 and upgraded to the top under `default_table_access_method = lakehouse`, every extension table heap.
-- **Bound reads across additive schema evolution (module 06b, spec 05 §4), PR #269, 2026-12-11.** A bound (pinned) read refused a table whose retained schemas differed in any field — `0A000`, "evolved bound reads require identical field IDs, types and requiredness" — and its file rule refused any Parquet file lacking an expected ID, so one optional column added to a table made every bound read of it fail, while spec 05 §4 lists the addition as transparent and the unscoped path reads it as NULL (#224). The admission reads schema order: a field an earlier schema lacks was added by the snapshot's time — admitted when optional and without an initial default, the files written before it reading NULL for it and only those (the admission names the IDs a file may lack; every other missing ID stays the file-open refusal); a field only a later schema has does not concern an earlier snapshot; a snapshot whose schema dropped a field, and a field two schemas disagree on in type or requiredness, are refused. Pinned: unit tests `bound_reads_admit_a_table_that_added_optional_fields` and `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`; the scoped-read fixture's `historical-schema-add-column` case — Trino adds a column, the bound foreign table reads the earlier rows with NULL for it and Trino's counts for predicates on the column — and each of the three parts reverted alone turns that case red.
+- **`attach_table` names its argument refusals (module 03), merged 2026-12-11 as `58053e245cb` (#267, extension 1.43).** The second batch of review advisories around `attach_table`: a NULL `identity` failed on the attach row's own constraint — `23502`, the constraint's message, nothing written — and a NULL `server` was reported as `server "<NULL>" does not exist`; both are `22023` now, "an identity must be named" and "a server must be named", before any row is written — the message changes, not the outcome. No reader or writer change: one function is replaced by an upgrade script and one C comment is extended. With it, two test-hygiene notes of #258: the dump/restore fixture's `refusal()` helper joins its fields with ASCII SOH instead of `|` (a message or a hint may contain a pipe, and the separator must not be whitespace, which the fixture's `q()` strips from the ends), and the re-attach's temporary-table gate says in its comment that a record may name another session's temporary table by its `pg_temp_N` schema — the catalog lookup finds it by name, and the gate skips it alike. Pinned: the regress case `managed_reattach` (each check removed alone returns `23502` and the constraint's message, or `42704`, where the pin expects `22023`), and `version` at 1.43. Review: a clean-context round was NOT CLEAN (a C comment taken from an advisory without a probe of the author's own was false, and the helper's unit-separator join broke on a refusal without a HINT); the second was clean.
+- **Bound reads across additive schema evolution (module 06b, spec 05 §4), merged 2026-12-11 as `e8ea795faeb` (#269).** A bound (pinned) read refused a table whose retained schemas differed in any field — `0A000`, "evolved bound reads require identical field IDs, types and requiredness" — and its file rule refused any Parquet file lacking an expected ID, so one optional column added to a table made every bound read of it fail, while spec 05 §4 lists the addition as transparent and the unscoped path reads it as NULL (#224). The admission reads schema order: a field an earlier schema lacks was added by the snapshot's time — admitted when optional and without an initial default, the files written before it reading NULL for it and only those (the admission names the IDs a file may lack; every other missing ID stays the file-open refusal); a field only a later schema has does not concern an earlier snapshot; a snapshot whose schema dropped a field, and a field two schemas disagree on in type or requiredness, are refused. Pinned: unit tests `bound_reads_admit_a_table_that_added_optional_fields` and `a_scoped_read_reads_null_only_for_the_fields_the_admission_named`; the scoped-read fixture's `historical-schema-add-column` case — Trino adds a column, the bound foreign table reads the earlier rows with NULL for it and Trino's counts for predicates on the column — and each of the three parts reverted alone turns that case red.
+- **Bound reads across a dropped column (module 06b, spec 05 §4), 2026-12-12.** A pinned reader resolves retained equality deletes by historical field ID even when a catalog restores an older schema ID. Dropped fields remain private to the delete evaluator. The scoped-read fixture covers drop, name reuse and the same delete before and after a drop. Rust tests cover a NULL key, rejected schema changes, lineage, projection and worker export.
+- **Initial defaults on the unscoped read path (spec 05 §4), merged 2026-12-12 as `36b32b87898` (#273).** Spec 05 §4 listed "add column with initial default" as transparent and recorded that it was not read yet: the column map gave a defaulted column a file lacks no absence, so a table another engine evolved with `ADD COLUMN … DEFAULT` could not be scanned with that column projected. The unscoped path now reads the schema's `initial-default` from the files written before the column — a constant column, never NULL, for boolean, int, long, float, double and string defaults in either spelling the writers use; an equality delete keyed on the column meets the default in every row of such a file. A file that spells a dropped column under the column's name lends no row-group statistics to a predicate on the column: on unscoped reads the pruning resolves a column only through the field that carries the column's field ID — a field under the column's own ID still prunes, projected or not, and a file without field IDs is pruned by name — where `grade = 8` against such a file's bounds `9..9` had lost rows that all read 8. A default of a type the reader does not carry stays the schema-drift error, and the bound path still refuses a defaulted addition at admission (spec 14 row 8). The Iceberg format defines column defaults for format version 3 (the REST catalog refuses a non-null default on a version-2 table) and the managed writer emits version 2. Pinned: unit tests `a_defaulted_column_added_after_a_file_reads_the_default`, `an_int_and_a_float_default_read_as_their_own_column_types`, `a_constant_column_carries_a_carried_default_and_refuses_any_other`, `the_column_map_names_what_a_file_lacking_a_column_reads` and `an_initial_default_becomes_the_value_of_the_rows_that_predate_it`; the new fixture `initial-default-read-check.py` — Trino writes a version-3 table, the REST API adds the defaulted column, an unscoped foreign table reads Trino's rows and counts, the column is dropped and re-added under a new ID over a file that spells the dropped column — with the default's materialization reverted alone failing on the old error and the pruning fix reverted alone returning two of the four rows.
 - **Local baseline.** 118 Rust tests passed and one manual benchmark was ignored. A clean assertion-enabled native build passed 243 upstream regression subtests and all 11 lakehouse SQL groups. Fork CI passed on PRs #27 and #28. See the [review receipts](16-release-reassessment-and-scale.md#evidence).
 - **First mutation and catalog dependencies.** The [Trino and PostgreSQL smoke](../../src/test/lakehouse/fixtures/cow-delete-guard.sh) starts with rows 10, 20, 30. On parent `839fca8c668`, the managed DELETE accepted a rewrite after Trino had removed row 20. Both managed UPDATE and DELETE now refuse that snapshot with `0A000`. In a separate transaction, a concurrent Trino position delete causes PostgreSQL COMMIT to return `40001`, and Trino sees exactly 10 and 30. A Rust catalog fixture applies an append, returns a gateway timeout and verifies one POST plus a subsequent read of snapshot 101.
 - **M2 local claim provider (1.4).** On parent `c6884a1df59` the new SQL test stopped at missing bound-segment storage (`42703`). The [implementation and cutover contract](modules/04a-publisher-recovery.md#local-claim-provider-in-extension-14) and [live smoke](../../src/test/lakehouse/fixtures/publication-claim-check.py) cover fresh install and upgrade, competing claimants, rollback, exact replay, late staging, a second target and legacy publisher isolation. An assertion build passed all 243 upstream and 11 lakehouse SQL groups. On the local fixture, a 1024-member claim over 8 MiB of previously sealed input took 40.1 ms on fresh install and 34.3 ms after upgrade, one client-side sample each including psql startup. An immediate PostgreSQL restart took 1.52 s and recovered the exact two-member claim. Trino read row 42 in the one newly introduced snapshot while the bound row remained pending. The foreground TableAM still writes through the existing protocol. Remote recovery and a publication latency SLO remain open.
@@ -492,3 +1135,12 @@ track implementation, acceptance and ETA ranges from M0 through M5.
 - **Milestone completion.** Follow the [TDD and smoke protocol](10-testing.md#milestone-tdd-and-smoke-receipts) and record PASS, FAIL, or NOT RUN against each named gate.
 
 Historical slice notes and receipts are in the [handoff](HANDOFF.md) and [takeover notes](HANDOFF-TAKEOVER.md). Dates, commit IDs, limitations and raw measurements belong with the receipt.
+
+### 2026-12-20 · bounded file summary qualification
+
+[08h](modules/08h-published-join-controls.md#reproduce-the-local-controls)
+adds local controls for immutable inventory reuse and private FJQ1 pipes.
+[Lookup tests](../../scripts/qualification/test_pinned_catalog.py) exercise
+revocation, TTL, contention and bypass. [Exchange tests](../../scripts/qualification/test_published_join_exchange.py)
+exercise malformed replies, replay, cleanup, timeouts and separate credits.
+These are local correctness checks only. Hosted placement remains open.

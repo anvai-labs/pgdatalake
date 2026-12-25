@@ -1,8 +1,21 @@
 # Preference-driven Parquet read windows
 
+**2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
+The shared selector generates legal page, column, group and file alternatives.
+
 ## PostgreSQL default and measurement evidence
 
-PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. The embedded Rust request starts at `Off` and lets its host choose a policy. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+PostgreSQL packages built from `lakehouse-dev` default to `lakehouse.read_window_growth=budgeted`. The earlier tagged reader prerelease predates that change. The Rust reader grows eligible windows after the consumer requests another physical batch. It limits retained growth-window payloads to 4 MiB per open file. `ReadWindowGrowth::default()` in the shared pgdatalake reader owns the inherited policy and is `Budgeted` at this revision. Direct Rust requests, recorded runs, Python calls that omit the option or pass `None`, and PostgreSQL boot and RESET values all use it. Work on a preference-driven selector builds on this policy. [PostgreSQL setting](../../../src/backend/access/lakehouse/fdw_plan.c) · [Embedded request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+
+With `lakehouse.memory_budget=on`, growth uses a separate
+[admission policy](21a-instance-ranges.md#memory-budget--2026-12-15).
+Only a continued file can grow a single funded range covering its entire
+projection. Multiple chunks must touch and require `read_coalescing=on`.
+The range and its tier byte must fit both 256 KiB and the mode's
+per-slot limit. The first file always starts and stays on demand reads.
+Setting `read_window_growth=off` disables growth while preserving
+reuse of header bytes already read. Other adaptive paths remain disabled
+under admission. The measurements below describe the ordinary reader.
 
 The December 7 serial Garage/Lakekeeper sweep archives **10 configurations with 102 query IDs each**, one timing per ID per configuration. Across the standalone `off`, `auto` and `budgeted` cells, 98 IDs have identical recorded SHA-256 result digests. The following sums use those same 98 IDs in each column. Compute the illustrative request charge by applying the receipt's recorded rate of $0.00043 per 1,000 GETs to range and whole GETs together. All three cells report zero HEADs. The matrix omits transferred bytes, LIST counts and an independent result oracle. [Per-query flag-matrix receipt](fixtures/flag-matrix-receipts.json)
 
@@ -21,9 +34,180 @@ The signed runs give independent checks on the policy's mechanism and results.
 - The signed six-field aggregate reduced range GETs from 1,267 to 279 on SF1 and 12,530 to 2,555 on SF10. Within each scale the two completed arms had identical typed digests and examined the same row groups. Each scale's `LIMIT 1` pair also matched on requests and bytes. [Signed first-pull and full-drain pairs](fixtures/tpcds-join-cardinality/budgeted-window-qualification.json)
 - SF10 q7 completed under budgeted with native parity. SF10 q28 matched native on a separate budgeted retry after the first attempt returned `08000` before any object request. Both extended AUTO runs reached the 240-second cap. Use the observed prefix for cost through cancellation and leave AUTO's completion cost unknown. The ranked trials used the earlier 5–8-leaf budgeted policy. The 9–64-leaf extension, concurrent service and other hosts have separate qualification scopes. [SF10 q7](fixtures/tpcds-join-cardinality/ranked-read-window-screen.zip) · [SF10 q28](fixtures/tpcds-join-cardinality/read-window-rollout-diagnostic.zip)
 
+## Physical read preferences (2026-12-21)
+
+[Anvai Lake I/O](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_policy.rs)
+resolves the same seven preferences for a prepared PostgreSQL scan, a
+direct Rust plan and a recorded run, including Python local and Glue reads.
+These are per-file settings. They grant neither memory nor permission to
+open files.
+
+```text
+PostgreSQL GUC snapshot       Direct plan       Recorded run / Python
+         |                         |                     |
+         +-------------------------+---------------------+
+                                   |
+                        ReadPreferences (intent)
+                                   |
+          actual interrupt path -> resolve at each file open
+                                   |
+                 ReadPolicy -> footer and data readers
+                                   |
+       demand, projection, admission and outstanding request limits
+```
+
+| Setting | Reader default | PostgreSQL after registration |
+|---|---|---|
+| Window growth | Budgeted | Inherit |
+| Decode target | 1,024 rows | Inherit |
+| Coalesce touching ranges | Bulk mode only | On |
+| Parallel small ranges | Off | Off |
+| Range prefetch width per file | 1 | 4 |
+| Continued group gap | 0 bytes | 16 KiB |
+| Whole group threshold | 10,000 basis points (disabled) | Inherit |
+
+Apply [the shared override order](06e-lake-io-transition.md#control-ownership-across-hosts)
+with `ReadPreferences::with_overrides`. Omitted fields inherit. Resolve
+implicit coalescing from the final window mode. Explicit false, zero and
+`Off` override an earlier preference. The last builder for a field wins.
+`PublishedReadPlan` and `RunReadOptions` accept `with_read_preferences`
+and expose `read_policy()` for an interruptible open. The request in this
+preview reflects the typed input, including values already supplied by
+a constructor or host. Stream setters still apply to subsequent tasks.
+
+Compare requested and effective fields to explain a limit. Width clamps
+to 1–16. A gap outside 0–65,536 bytes falls back to zero. A threshold
+outside 0–10,000 disables whole-group reads. Without an interrupt path,
+`interruptible` is false. Growth, coalescing, overlap and group expansion
+are disabled and width is one. The decode target survives, subject to
+the existing schema and byte limits. Actual work still depends on demand,
+including whether the scan has delivered a batch. Lookahead alone never
+establishes that fact.
+
+PostgreSQL resolves GUC permissions, scope and rollback before taking a
+scan snapshot. The adapter supplies its compatibility defaults to both
+packages through the generated header. Helper tasks share that snapshot.
+The per-file width also bounds the existing shared helper request pool,
+whose permits remain independent of file-open scheduling. This change
+leaves SQL helper activation, budgeted plan eligibility and recorded
+benchmark pins unchanged.
+
+### Resolver regression matrix
+
+The [reader policy tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_policy_tests.rs)
+run in the workspace and standalone Reader builds. Run
+`cargo test -p pgdatalake-core --no-default-features --lib read_policy_matrix`
+from the Rust workspace to reproduce the 16,200 combinations in the
+[review of #475](https://github.com/anvai-labs/pgdatalake/pull/475#pullrequestreview-6436031555).
+
+| Input | Cases |
+|---|---|
+| Window override | Off, On, Auto, Budgeted, Bulk |
+| Coalescing and parallel small ranges, independently | Inherit, false, true |
+| Range width | 0, 1, 2, 16, 17, maximum `usize` |
+| Gap in bytes | −1, 0, 1, 65,536, 65,537 |
+| Coverage in basis points | −1, 0, 1, 9,999, 10,000, 10,001 |
+| Interrupt path | Available, unavailable |
+
+The matrix overrides a Bulk profile and inherits its 8,192-row target.
+It checks requested and effective values. Separate tests exercise omitted
+window growth, schema limits and physical requests.
+
+## Shared default and caller overrides (2026-12-17)
+
+`ReadWindowGrowth::DEFAULT` is the sole host-facing policy default. It is
+`Budgeted` at this revision, so first-pull behavior remains conservative and
+later continuation can use bounded growth. Only public host requests inherit
+that value. `StorageIo` keeps `Off` for raw internal handles, including
+copy-on-write and `rewrite_data_files`. Those paths do not consume the
+PostgreSQL scan GUC and need separate interrupt, memory and I/O qualification
+before enabling growth. A read without a cancellation or interrupt hook still
+forces `Off` before speculative I/O. An invalid C policy code fails closed
+to `Off`.
+
+| Caller | Inherited default | Explicit override |
+|---|---|---|
+| Direct visible Rust request or recorded run | `ReadWindowGrowth::default()` | `VisibleScanRequest::read_window_growth` or `RunReadOptions::with_read_window_growth` |
+| Embedded Python local and Glue | Omit `read_preferences` or its `window_growth` field | Set `ReadPreferences(window_growth=mode)` with `off`, `on`, `auto`, `budgeted` or `bulk` |
+| Stock FDW and fork PostgreSQL | Boot value from the shared C function | `lakehouse.read_window_growth`, including `SET LOCAL` and `RESET` |
+| ProximaDB native adapter | Omit the adapter preference | `AnvaiReaderScan::with_read_window_growth` before execution |
+| Raw StorageIo, copy-on-write and rewrite | Internal `Off`, outside the PostgreSQL scan GUC | Host builder only after separate interrupt, memory and I/O qualification |
+
+The qualification host's `PROXIMADB_ANVAI_WINDOW_GROWTH` is an enrollment
+boundary for that executable, not a new SQL session setting. A pin made before
+this section has its historical `Off` default and needs a deliberate reader pin
+update. Policy names share semantics only where the pinned reader is shared;
+file layout, projection, concurrency, coalescing and validation still determine
+requests and bytes. Growth-window retention is separate from owned-output
+`max_bytes` and `ReaderAdmission`; it can add up to 4 MiB per open file.
+Size host memory for both budgets. `lakehouse.memory_budget` is a separate
+admission policy.
+
+## Explicit bulk consumption (2026-12-13)
+
+A task queue describes available files. An atomic claim can give a participant
+one file, many files or none. A cursor, LIMIT, join or cancellation can stop
+before the second batch even with thousands of tasks. A worker starts a fresh
+scan session on import. It has no evidence that a sibling reached visible EOF.
+Keep the existing participant policy and first-pull guarantee for budgeted
+and auto. A host expecting to consume the full input can choose `bulk` per
+attempt. Choosing it accepts possible overread on early exit. It has no effect
+on the run identity, grant, projection, snapshot, predicate or result.
+
+```text
+PG session / worker         Rust visible stream        recorded run (local, S3)
+         |                          |                            |
+         +--------------------------+----------------------------+
+                         interruptible task open
+                                   |
+                     Parquet window policy per file
+                    /              |                \
+       validated footer      projected chunks       existing 4 MiB budget
+                    \              |                /
+                     handle-local signed range reads
+```
+
+* Use the budgeted slot calculation, including hidden leaves. Bulk permits a
+  suffix on the first declared file under the same 128 KiB minimum and 16 KiB
+  tail cap. Direct and queued opens use one decision. The tail can include
+  extra bytes and precedes knowledge of the row groups. Validate object length
+  and fetch only missing metadata. Unknown lengths retain the HEAD path.
+* Admit immediate data filling and touching runs on the first bulk file only
+  under the existing single-group, unfiltered or pruning-only, delete-free
+  rules. Preserve the page-index, geometry, coalescing switch and total
+  retention checks. Otherwise follow budgeted demand. The existing explicit
+  on mode has narrow windows and no first-file touching run. Bulk also covers
+  5–64 projected leaves. Wider or ambiguous projections retain the decoder
+  fallback. Cap applies per file, independently of concurrency.
+* Embedded streams with a growth policy carry visible completion between
+  files like the PostgreSQL cursor. Only a nonempty delivered batch followed
+  by EOF qualifies. Opening, empty output, early close, cancellation and
+  rewind cannot manufacture it. A prepared footer can retain the policy at
+  preparation. Never pass a completion flag, handle or cached bytes via DSM.
+* PostgreSQL uses `SET LOCAL lakehouse.read_window_growth = bulk` (ABI 4).
+  Rust uses `ReadWindowGrowth::Bulk` on a visible request or recorded-run
+  options. Python local and Glue callbacks can set `read_preferences=ReadPreferences(window_growth="bulk")`.
+  All hosts inherit the shared default unless the caller selects a policy.
+  A host with unknown demand keeps that adaptive default. `off` remains an
+  explicit request to disable growth.
+  Grant checks, cancellation, file queue width and per-handle eviction remain
+  independent. A non-interruptible open cannot enable speculative reads.
+
+### Operation accounting
+
+Separate planning from execution and count the server origin once. The leader
+and beyond-backend counters are components. Manifest lists are named objects
+read with GET. The reader follows snapshot references and does no bucket walk.
+Catalog LIST is a REST operation. Missing S3 LIST instrumentation cannot prove a
+zero. HEAD suppression already uses the declared length and checks the range
+response (spec 23 §5), including the Puffin trailer. Keep explicit stat checks
+for unknown lengths and rewrite validation. Avoid generalizing statement and
+pin scoped metadata reuse to other grants. Unchanged whole GET counts leave
+metadata deduplication a separate experiment.
+
 ## Deterministic auto mode
 
-PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, and `budgeted`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. Embedded callers may override their request default of `Off`. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
+PostgreSQL exposes `lakehouse.read_window_growth` with `off`, `on`, `auto`, `budgeted` and `bulk`. The PostgreSQL packages default to `budgeted` with `lakehouse.read_coalescing=on`. The generated C function `pg_datalake_core_read_window_growth_default()` supplies their boot and RESET value from the same reader constant. Python omission and new direct or recorded Rust requests inherit it too. Explicit `on` allows bounded growth immediately on observed continuation within an eligible projected chunk. Explicit `auto` starts each file with the ordinary reader. A request for another physical batch after a successful first physical batch can enable the same bounded growth for that file. A new file or new open starts over. The row and batch consumers share this decision in the Rust decoder. The PostgreSQL adapter snapshots the mode once per scan session and requires its existing interrupt callback for speculative IO.
 
 The `budgeted` mode uses the same continuation signal. For five through
 eight projected physical leaves, including hidden columns, the leaf count
@@ -501,6 +685,25 @@ executable arms at both scales. These runs hold the historical
 
 ## Superseded
 
+2026-12-21 · Python callers could pass `read_window_growth` and
+`decode_batch_rows` as standalone keywords. A single `read_preferences`
+object now carries both fields and the other five hints. This removes
+duplicate validation and conflicting sources before release.
+PostgreSQL workers formerly sampled
+their process defaults on import. Transferring the complete leader
+snapshot prevents drift when the host and worker defaults differ.
+
+2026-12-17 · Host-facing embedded Rust and Python requests moved their
+inherited default from `Off` to `ReadWindowGrowth::DEFAULT` (`Budgeted`) to
+align direct, recorded, local Python, Glue, stock/fork PostgreSQL and the
+downstream ProximaDB adapter. PostgreSQL's existing `budgeted` GUC is
+unchanged; its boot and RESET values now come from the shared C function.
+Python omission and `None` inherit the same policy. Raw `StorageIo`,
+`ReadTaskOptions`, copy-on-write, rewrite and non-interruptible paths remain
+`Off`. The recorded terminal fixture explicitly keeps its historical `Off`
+policy so its cancellation proof stays unchanged. Historical tables above
+retain their original pinned settings.
+
 PR #169 merged on 2026-12-06 and changed the PostgreSQL packages’ built-in growth
 default from `off` to `budgeted` and enabled zero-gap coalescing. The
 [bounded range contract](02c-parquet-range-delivery.md#touching-columns-in-a-later-file)
@@ -516,3 +719,106 @@ declined projections wider than eight physical leaves and fell back to the
 splitting the same 4 MiB per-open-file retained budget across 9–64 leaves
 (448 KiB down to the 64 KiB growth-probe floor, aligned to 8 KiB multiples);
 only projections wider than 64 leaves are now declined.
+
+## Which control wins (2026-12-21)
+
+Use the [seven physical preferences](#physical-read-preferences-2026-12-21)
+and [portable group selection](06f-portable-planning.md#continued-group-planning-2026-12-21)
+for [adaptive planning](02h-parquet-fetch-planning.md#control-precedence-and-the-first-implementation-2026-12-21).
+The names below omit the PostgreSQL `lakehouse.` prefix. PostgreSQL
+owns permissions and SQL semantics. Anvai Lake I/O owns the decision at
+open and delivery. Keep the existing override order within a preference.
+Across preferences apply intersecting constraints before comparing costs.
+
+```text
+        caller intent and host limits
+                       |
+      authorize, pin, map physical leaves
+                       |
+          prove exclusions or keep rows     <- predicate evidence
+                       |
+          observe actual demand             <- first pull / continued
+                       |
+      +----------------+----------------+
+      |                |                |
+  exact / funded   bounded unions   growing windows
+      |                |                |
+      +----------------+----------------+
+                       |
+        schedule within granted limits      <- width, byte credits
+                       |
+          validate and deliver              <- current grant
+                       |
+             optional reuse                 <- cache policy
+```
+
+### Independent controls
+
+| Question | Controls and defaults | Intersection |
+|---|---|---|
+| Which rows can disappear? | `rowgroup_pruning` on, `join_key_pruning` on for eligible builds. Rust typed filters and Python `integer_pruning` supply evidence. | [02g](02g-predicate-evidence.md) keeps unknowns, delete inputs, original positions and exact residual evaluation. Optional Bloom evidence has no separate switch. A completed build can contribute runtime evidence. An incomplete build cannot. |
+| How far ahead? | `read_window_growth` defaults to budgeted. Off disables growth. On permits narrow growth at open. Auto promotes on continuation. Budgeted also splits the allowance across wider projections. Bulk allows earlier eligible work. | Ordinary growth uses up to four 1 MiB slots. Budgeted and bulk can divide 4 MiB among up to 64 leaves. No ordinary growth past the qualified width. A queued file or another worker does not prove consumption. |
+| How many rows? | `decode_batch_rows` defaults to 1,024 and accepts up to 131,072. | Byte and schema caps still apply. A short first group must not force an early boundary. More rows grant no extra I/O. |
+| Which spans may join? | `read_coalescing` enables touching runs. `parquet_range_gap_bytes` independently permits up to 65,536 bytes per gap on continued groups. `parquet_whole_group_threshold_bps` independently permits a whole span above the threshold. | Zero gap still allows touching if enabled. Exact threshold equality declines. A value of 10,000 disables whole-group expansion. The 64 KiB cumulative extra and 1 MiB group limits both apply. |
+| How many concurrent requests? | `range_prefetch_concurrency` is 1 to 16 per open file for continued groups, touching runs and window prefetch. `parallel_small_ranges` defaults off. | The separate small-batch opt-in can overlap at most four windows for a single selected group of at most 1,024 rows and 64 KiB projected bytes. It requires matching decoder demand and can combine touching chunks even when ordinary coalescing is off. |
+| What can be retained? | `cache_enabled`, `cache_max_bytes`, `cross_execution_cache`, `disk_cache_max_bytes`, `instance_cache`, `instance_cache_memory`, `instance_cache_dirs` | Handle-local, private reusable and [instance](21a-instance-ranges.md) budgets are separate. A hit never grants access. Retention does not expand the scan horizon. |
+| Can a call be avoided? | `skip_file_head` on, `reuse_metadata` auto, `manifest_validation_concurrency` one, `range_validation_prefix` off, `validation_max_age` 300 seconds | [23](../23-reader-reuse.md) governs trusted sizes and validation. The age applies only with a qualifying grant. Zero requires independent validation. `validation_age_shadow` observes. `reuse_scope` and `reuse_max_bytes` bound separate metadata reuse. |
+| Which catalog information persists? | `cache_catalog_config` and `catalog_config_ttl` govern REST configuration. `transport_pool` concerns connections. | Neither a cached configuration nor an open connection proves table freshness. A pinned direct inventory needs no name lookup. Keep table and inventory validation separate. |
+| How much work may run? | `scan_parallelism`, `scan_helpers`, `scan_helper_server_limit`, `file_open_concurrency` and `file_open_server_limit` govern participants, helpers and opens. `memory_budget`, `memory_total` and `memory_execution_reserve` govern tracked memory. | File-open width defaults to one, instance open limit to four. A per-file width is no global allocation. An attached read budget excludes ordinary speculative paths and may fund a single charged window. Growth mode Budgeted alone does not attach that ledger. |
+
+PostgreSQL's `grouped_membership`, `cte_predicate_pushdown`, planner
+statistics and estimates affect the plan or evidence offered to the
+reader. Keep those decisions in the host. Do not infer permission for
+physical I/O from a plan estimate. `read_profile` measures paths. It must
+never determine the number of futures in flight.
+
+### Conflict checks
+
+* **Off plus a positive gap.** Growth stops. A later demanded group can
+  still merge under its independent gap policy. To disable optional range
+  expansion and overlap together, use Off, coalescing false, small ranges
+  false, gap zero, threshold 10,000 and width one. Keep pruning enabled
+  when testing delivery. This leaves ordinary decoder and validation
+  traffic intact. Registered PostgreSQL gap and threshold changes require
+  the applicable administrator privileges.
+* **Bulk plus missing cancellation.** Resolve growth to Off, overlap and
+  coalescing to false, width to one and continued-group expansion to
+  disabled. The decode target survives. No caller can override admission
+  through a later bulk hint.
+* **Many disjoint windows plus width two.** The continued-group queue
+  admits at most two at once. A metric category shared with a first
+  batch cannot widen it. Preserve order and cancellation. Width one is
+  serial on these paths. The explicitly enabled small first batch has
+  its own bound.
+* **Narrow predicate plus a dense file.** Prove surviving groups first.
+  The current continued-group path declines a predicate or deletes.
+  Preserve the ordinary eligible reader. Quoting its hypothetical
+  replacement cannot issue a GET. Digest-only standalone input still
+  needs whole-object verification.
+* **Cached data plus a changed grant.** Validate before reuse. An
+  unexpired catalog configuration or a hot file cannot restore a
+  revoked grant. A new version needs its own verified coverage.
+
+### Caller parity and evidence
+
+The two Rust builders accept all seven physical fields. The PostgreSQL
+adapter snapshots them once per prepared scan and passes all seven
+to parallel workers. The local and Glue Python hosts expose the
+[checked profile](06l-scan-controls.md#first-boundary--physical-preferences-v1)
+alongside integer pruning and admission. Only Glue takes the optional
+reader and inventory cache owners.
+ProximaDB's pinned adapter can pass growth and decode rows, a scan filter,
+admission and reusable state. Neither wrapper gets a copy of the range
+algorithm. Qualify additional settings by forwarding typed partial
+preferences and testing omission, explicit false and zero at the pinned
+dependency. Never imply a new library revision is running in an older
+binary. Keep observation of logical quotes separate from actual signed
+origin requests and validated reuse.
+
+The [Parquet page index](https://parquet.apache.org/docs/file-format/pageindex/)
+separates page statistics from offsets. [Arrow's range example](https://arrow.apache.org/blog/2022/12/26/querying-parquet-with-millisecond-latency/)
+illustrates selective decoding. [Polars' cloud read study](https://pola.rs/posts/fast-object-store-reads/)
+motivates measuring delivered throughput and bytes in flight under
+backpressure. [LayoutBench](https://arxiv.org/abs/2607.28880) supplies
+a contrasting multimedia workload. Use these as test design inputs.
+They establish no transferable cutover, window width or speedup.

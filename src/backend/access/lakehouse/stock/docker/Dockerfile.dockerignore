@@ -1,0 +1,10 @@
+# Build context for stock/docker/Dockerfile (read by BuildKit): the
+# lakehouse sources only, without build outputs.
+*
+!src/backend/access/lakehouse
+**/target
+**/.pgdatalake-build
+**/*.o
+**/*.so
+**/*.bc
+**/*.a

@@ -8,10 +8,13 @@
 #define LAKEHOUSE_TABLEAM_H
 
 #include "postgres.h"
+#include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/primnodes.h"
 #include "port/atomics.h"
 #include "utils/relcache.h"
 #include "utils/uuid.h"
+#include "helper_source.h"
 #include "lakehouse.h"
 #include "lakehouse_rowcodec.h"
 
@@ -33,6 +36,12 @@ extern char *lakehouse_publish_database;
 
 /* publisher scope: true only for a lakehouse relation WITH (auto_publish = on) */
 extern bool lakehouse_publisher_scoped(Oid relid);
+struct LakehousePublishPolicy;
+extern bool lakehouse_publisher_table(Oid relid, bool *auto_publish,
+									  struct LakehousePublishPolicy *policy);
+extern bool lakehouse_stored_reloptions(Oid relid, Datum *reloptions);
+extern const char *lakehouse_reloptions_option(Datum reloptions, const char *name);
+extern Oid	lakehouse_attached_server(Oid relid);
 
 /*
  * LakehouseWriteEntry — per-transaction per-relation write state.
@@ -77,6 +86,7 @@ typedef struct LakehouseWriteEntry
 	 * code must not touch it.
 	 */
 	Oid			relid;
+	SubTransactionId created_subid; /* owns cached destination and layout */
 
 	/*
 	 * The relation's name as it was in the statement that created this entry,
@@ -156,28 +166,19 @@ lakehouse_commit_errcode(LakehouseWriteEntry *entry)
 extern Oid	lakehouse_am_oid(void);
 extern void install_lakehouse_count_exec(void);
 struct RowsHandle;
-extern void lakehouse_telemetry_managed_file_open(struct RowsHandle *rows);
+struct LakehouseBatchOpens;
+extern void lakehouse_telemetry_managed_file_open(const struct LakehouseBatchOpens *added);
 extern void install_lakehouse_telemetry(void);
+extern Oid	lakehouse_stats_destination_owner(Oid oid, const char *name, Oid extid);
 extern MemoryContext lakehouse_executor_context(void);
 extern void install_lakehouse_scan_stats(void);
-extern void lakehouse_scan_stats_record(Oid relid, const char *endpoint,
-										const char *ns_table,
-										int64 snapshot_id, int64 row_count,
-										int files_total, int files_pruned,
-										int scan_tasks, int64 total_bytes,
-										bool has_deletes);
 struct ScanSession;
-extern void lakehouse_column_stats_record(Oid relid, const char *ns_table,
-										  int64 snapshot_id, int64 rows,
-										  struct ScanSession *session,
-										  Relation rel);
+extern void lakehouse_scan_stats_guc_init(void);
+extern void lakehouse_scan_stats_record(Relation rel, struct ScanSession *session,
+										uint64 tasks, const char *endpoint,
+										const char *nsp, const char *table);
 extern void lakehouse_telemetry_guc_init(void);
-extern void lakehouse_cte_stats_hook_init(void);
-extern void lakehouse_q4_pivot_guc_init(void);
 extern void lakehouse_join_guard_init(void);
-extern void lakehouse_cte_stats_hook_begin(List *entries,
-										   MemoryContext plan_ctx);
-extern void lakehouse_cte_stats_hook_end(void);
 extern void lakehouse_check_capture_read(Oid relid);
 extern bool lakehouse_rel_is_capture_bound(Oid relid);
 extern int64 lakehouse_managed_cut_count(Oid relid);
@@ -190,12 +191,14 @@ extern bool lakehouse_ddl_is_rebuild_target(Relation rel);
 extern LakehouseWriteEntry *get_write_entry(Relation rel);
 
 extern Oid	get_managed_tables_relid(void);
+extern void lakehouse_inventory_managed_options(Relation rel, LakehouseOptions *opts);
+extern int64 lakehouse_inventory_staged_base(Relation rel);
 
 /*
  * The relation's published-base pointer (managed_tables.base_snapshot_id,
  * extension 1.38): the snapshot a staged read pins; 0 when NULL. *present
- * is false when the installed SQL has no such column or the relation has
- * no attach row: the ledger's own record decides then.
+ * is false when the relation has no attach row: the ledger's own record
+ * decides then.
  */
 extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
 
@@ -206,11 +209,17 @@ extern int64 lakehouse_managed_base_pointer(Oid relid, bool *present);
  */
 extern int	lakehouse_internal_exec(const char *table, const char *sql,
 									bool read_only);
+extern int	lakehouse_internal_exec_count(const char *table, const char *sql,
+										  bool read_only, uint64 *processed);
 extern void open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
+extern void lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing);
+extern void open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
-extern Oid	capture_table_owner(const char *name, bool missing_ok);
+extern Oid	capture_table_owner(const char *name);
 extern void install_lakehouse_managed_scan(void);
 extern Oid	lakehouse_am_oid_if_exists(void);
+extern bool lakehouse_rel_is_managed(Oid relid);
+extern bool lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts);
 extern void install_lakehouse_managed_ddl(void);
 extern int	lakehouse_rel_write_mode(Relation rel);
 extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
@@ -219,19 +228,49 @@ extern TableScanDesc lakehouse_begin_managed_worker_scan(Relation rel,
 														 const char *pred_json,
 														 List *projection_attrs,
 														 const char *plan_json,
+														 CommandId attach_cid,
 														 pg_atomic_uint32 *claim_next);
+extern CommandId lakehouse_scan_attach_cid(TableScanDesc scan);
 extern char *lakehouse_export_scan_plan(TableScanDesc scan, bool *has_session,
 										char *errbuf, size_t errlen);
 extern bool lakehouse_scan_parallel_capable(TableScanDesc scan);
 extern bool lakehouse_table_needs_serial_read(Oid relid);
+
+/* managed_scan.c: the managed face's sizing strategy (read_planning.h) */
+extern void lakehouse_managed_rel_size(PlannerInfo *root, RelOptInfo *rel,
+									   RangeTblEntry *rte);
 extern void lakehouse_scan_set_claim(TableScanDesc scan, pg_atomic_uint32 *claim_next);
+
+/* join_filter.h: the runtime join filter a managed CustomScan's scan asks */
+struct LakehouseJoinFilter;
+
+/*
+ * Let CPU helpers read this scan's files (helper_source.h). Before a rescan
+ * or anything else that changes what they read, stop them.
+ */
+extern void lakehouse_scan_offer_helpers(TableScanDesc scan, LakehouseHelperPlan plan);
+extern void lakehouse_scan_stop_helpers(TableScanDesc scan);
+extern const LakehouseHelperSource *lakehouse_scan_helper_source(TableScanDesc scan);
+
+/* NULL clears it */
+extern void lakehouse_scan_set_join_filter(TableScanDesc scan,
+										   struct LakehouseJoinFilter *filter);
+extern ScanSession *lakehouse_scan_session(TableScanDesc scan);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,
 														 List *projection_attrs, bool cut_candidate);
-extern bool lakehouse_managed_scan_explain_stats(TableScanDesc scan,
-												 uint64 *tasks_out,
-												 uint64 *files_examined_out,
-												 uint64 *files_pruned_out, int *projected_out);
+extern bool lakehouse_managed_scan_cut_stats(TableScanDesc scan, int *projected_out);
+
+/*
+ * Fill the report of a scan of a managed table. False when it opened no
+ * published files' session, so that there is nothing to report.  at_start is
+ * the settings at executor start, or NULL when the caller kept none.
+ */
+struct LakehouseReadPolicy;
+struct LakehouseScanReport;
+extern bool lakehouse_managed_scan_report(TableScanDesc scan, const struct LakehouseReadPolicy *at_start,
+										  struct LakehouseScanReport *report);
+extern bool lakehouse_managed_node_report(PlanState *node, struct LakehouseScanReport *report);
 
 #endif							/* LAKEHOUSE_TABLEAM_H */

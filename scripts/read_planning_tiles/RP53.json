@@ -1,0 +1,29 @@
+{
+  "title": "Face-local model definitions",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "definition": {
+      "reason": "A fixture face defines its own function under a model name.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "static bool lakehouse_read_size(PlannerInfo *r, RelOptInfo *target, const void *s, void *a) { target->rows = 1e9; return true; }\nvoid\nlakehouse_managed_rel_size",
+          "control": "static bool other_size(PlannerInfo *r, RelOptInfo *target, const void *s, void *a) { target->rows = 1e9; return true; }\nvoid\nlakehouse_managed_rel_size",
+          "replace": "void\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "control": "(void) other_size(root, rel, &managed_sizer, rte);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    }
+  }
+}

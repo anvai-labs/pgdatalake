@@ -1,0 +1,34 @@
+{
+  "title": "Alignment operand fragments",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "fragment": {
+      "reason": "A synthetic include introduces a file tag in an alignment operand.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct Imported *hook;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define Imported Other\n"
+        },
+        {
+          "file": "piece.h",
+          "text": "struct Imported *\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "extern char extent[_Alignof(\n#include \"piece.h\"\n)];\n",
+          "control": "extern char extent[_Alignof(struct Imported *)];\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's Imported; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

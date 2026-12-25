@@ -8,6 +8,8 @@
 //! forms (dates, times, decimals, uuids) are the same ones the reader
 //! produces — round-trip stability by construction.
 
+pub(crate) mod emission;
+
 use crate::catalog::metadata::IcebergType;
 use crate::parquet::CellValue;
 use crate::storage::{StorageError, StorageIo};
@@ -15,149 +17,7 @@ use crate::storage::{StorageError, StorageIo};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 use std::sync::Arc;
 
-/// Per-file manifest metric maps (keyed by field ID).
-#[derive(Default, Debug, Clone)]
-pub struct ColumnStats {
-    pub column_sizes: std::collections::BTreeMap<i64, i64>,
-    pub value_counts: std::collections::BTreeMap<i64, i64>,
-    pub null_value_counts: std::collections::BTreeMap<i64, i64>,
-    pub lower_bounds: std::collections::BTreeMap<i64, Vec<u8>>,
-    pub upper_bounds: std::collections::BTreeMap<i64, Vec<u8>>,
-}
-
-/// Min/max bounds of one typed arrow column, serialized per the Iceberg
-/// spec's single-value table: int/date 4-byte LE, long/time/timestamp
-/// 8-byte LE, float/double LE IEEE, string UTF-8 bytes (byte order).
-/// NULLs are skipped; NaN floats are skipped (spec: bounds must not be
-/// NaN); an all-null/all-NaN column yields None (bounds omitted —
-/// conservative keep on read, never a misread). Bool/binary/decimal/
-/// uuid yield None (this reader's prune decoder doesn't compare them
-/// yet — omitting is always safe).
-fn column_bounds(
-    ty: &IcebergType,
-    col: &Arc<dyn arrow::array::Array>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    use arrow::array::{
-        Array as _, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
-        Time64MicrosecondArray, TimestampMicrosecondArray,
-    };
-    use std::cmp::Ordering;
-    macro_rules! prim_minmax {
-        ($a:ty, $t:ty, $enc:expr) => {{
-            let a = col.as_any().downcast_ref::<$a>()?;
-            let mut lo: Option<$t> = None;
-            let mut hi: Option<$t> = None;
-            for i in 0..a.len() {
-                if a.is_null(i) {
-                    continue;
-                }
-                let v = a.value(i);
-                match lo {
-                    None => {
-                        lo = Some(v);
-                        hi = Some(v);
-                    }
-                    Some(l) => {
-                        if v < l {
-                            lo = Some(v);
-                        }
-                        if v > hi.unwrap() {
-                            hi = Some(v);
-                        }
-                    }
-                }
-            }
-            lo.and_then(|l| hi.map(|h| ($enc(l), $enc(h))))
-        }};
-    }
-    macro_rules! float_minmax {
-        ($a:ty, $t:ty) => {{
-            let a = col.as_any().downcast_ref::<$a>()?;
-            let mut lo: Option<$t> = None;
-            let mut hi: Option<$t> = None;
-            for i in 0..a.len() {
-                if a.is_null(i) {
-                    continue;
-                }
-                let v = a.value(i);
-                if v.is_nan() {
-                    continue; // spec: bounds exclude NaN
-                }
-                match lo {
-                    None => {
-                        lo = Some(v);
-                        hi = Some(v);
-                    }
-                    Some(l) => {
-                        if v < l {
-                            lo = Some(v);
-                        }
-                        if v > hi.unwrap() {
-                            hi = Some(v);
-                        }
-                    }
-                }
-            }
-            lo.map(|l| {
-                let h = hi.unwrap_or(l);
-                (l.to_le_bytes().to_vec(), h.to_le_bytes().to_vec())
-            })
-        }};
-    }
-    match ty {
-        IcebergType::Int => prim_minmax!(Int32Array, i32, |v: i32| v.to_le_bytes().to_vec()),
-        IcebergType::Long => prim_minmax!(Int64Array, i64, |v: i64| v.to_le_bytes().to_vec()),
-        // Timestamps are their own arrow primitive (TimestampMicrosecondArray,
-        // tz-aware or not), NOT an Int64Array: the arm this replaced lumped
-        // all three types into one Int64Array downcast, which returned None
-        // for every timestamp column, so neither type ever got bounds and
-        // was never file-pruned (#153). The Iceberg bound is the same LE i64
-        // micros the reader's decode_bound already expects for both.
-        IcebergType::Timestamp | IcebergType::Timestamptz => {
-            prim_minmax!(TimestampMicrosecondArray, i64, |v: i64| v
-                .to_le_bytes()
-                .to_vec())
-        }
-        IcebergType::Date => prim_minmax!(Date32Array, i32, |v: i32| v.to_le_bytes().to_vec()),
-        IcebergType::Time => prim_minmax!(Time64MicrosecondArray, i64, |v: i64| v
-            .to_le_bytes()
-            .to_vec()),
-        // timestamp arrays are their own primitive types on the write side
-        // (mirror of the read-side downcast quirk)
-        IcebergType::String => {
-            let a = col.as_any().downcast_ref::<StringArray>()?;
-            let mut lo: Option<&str> = None;
-            let mut hi: Option<&str> = None;
-            for i in 0..a.len() {
-                if a.is_null(i) {
-                    continue;
-                }
-                let v = a.value(i);
-                match lo {
-                    None => {
-                        lo = Some(v);
-                        hi = Some(v);
-                    }
-                    Some(l) => {
-                        if v.as_bytes() < l.as_bytes() {
-                            lo = Some(v);
-                        }
-                        if v.as_bytes() > hi.unwrap().as_bytes() {
-                            hi = Some(v);
-                        }
-                    }
-                }
-            }
-            lo.map(|l| (l.as_bytes().to_vec(), hi.unwrap().as_bytes().to_vec()))
-        }
-        IcebergType::Float => float_minmax!(Float32Array, f32),
-        IcebergType::Double => float_minmax!(Float64Array, f64),
-        _ => {
-            let _ = Ordering::Less;
-            None
-        }
-    }
-}
+pub use anvai_io_writer::ColumnStats;
 
 /// Identity + metrics of one written data file (from `write_file`).
 #[derive(Debug, Clone)]
@@ -223,27 +83,11 @@ enum Builder {
     Uuid(arrow::array::FixedSizeBinaryBuilder),
 }
 
-pub(crate) fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
-    use IcebergType as IT;
-    Ok(match ty {
-        IT::Boolean => DataType::Boolean,
-        IT::Int => DataType::Int32,
-        IT::Long => DataType::Int64,
-        IT::Float => DataType::Float32,
-        IT::Double => DataType::Float64,
-        IT::String => DataType::Utf8,
-        IT::Binary => DataType::Binary,
-        IT::Date => DataType::Date32,
-        IT::Time => DataType::Time64(TimeUnit::Microsecond),
-        IT::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
-        IT::Timestamptz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-        IT::Decimal { precision, scale } => DataType::Decimal128(*precision as u8, *scale as i8),
-        IT::Uuid => DataType::FixedSizeBinary(16),
-        other => {
-            return Err(StorageError::Config(format!(
-            "write path: unsupported type {other:?} (nested types land with managed-table slices)"
-        )))
-        }
+fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
+    crate::physical_type::arrow_type(ty).ok_or_else(|| {
+        StorageError::Config(format!(
+            "write path: unsupported type {ty:?} (nested types land with managed-table slices)"
+        ))
     })
 }
 
@@ -595,20 +439,22 @@ impl BatchWriter {
         Ok(())
     }
 
-    /// Drain accumulated rows into one parquet byte buffer.
-    /// `flush_bytes` + per-column manifest stats (M3-R2): value/null
-    /// counts and spec-serialized bounds from the finished arrays;
-    /// `column_sizes` from the parquet footer (compressed bytes per
-    /// column chunk, summed over row groups).
-    pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
+    fn take_batch(
+        &mut self,
+        required_ids: &std::collections::BTreeSet<i64>,
+    ) -> Result<arrow::record_batch::RecordBatch, StorageError> {
         let mut fields = Vec::with_capacity(self.columns.len());
         for c in &self.columns {
-            let mut f = Field::new(&c.name, arrow_type(&c.ty)?, true);
+            let required = c.field_id.is_some_and(|id| required_ids.contains(&id));
+            let mut f = Field::new(&c.name, arrow_type(&c.ty)?, !required);
             if let Some(id) = c.field_id {
                 f = f.with_metadata(std::collections::HashMap::from([(
                     "PARQUET:field_id".to_string(),
                     id.to_string(),
                 )]));
+            }
+            if c.ty == IcebergType::Uuid {
+                f = f.with_extension_type(arrow_schema::extension::Uuid);
             }
             fields.push(f);
         }
@@ -631,23 +477,22 @@ impl BatchWriter {
                 Builder::Uuid(b) => Arc::new(b.finish()),
             })
             .collect();
-        let batch = arrow::record_batch::RecordBatch::try_new(schema.clone(), arrays.clone())
+        let batch = arrow::record_batch::RecordBatch::try_new(schema, arrays)
             .map_err(|e| StorageError::Config(format!("write path: batch build: {e}")))?;
         self.rows = 0;
 
-        // ---- M3-R2 stats (keyed by FIELD ID; columns without one are skipped) ----
-        let mut stats = ColumnStats::default();
-        for (i, c) in self.columns.iter().enumerate() {
-            let Some(id) = c.field_id else { continue };
-            let arr = &arrays[i];
-            stats.value_counts.insert(id, arr.len() as i64);
-            stats.null_value_counts.insert(id, arr.null_count() as i64);
-            if let Some((lo, hi)) = column_bounds(&c.ty, arr) {
-                stats.lower_bounds.insert(id, lo);
-                stats.upper_bounds.insert(id, hi);
-            }
-        }
+        Ok(batch)
+    }
 
+    /// Drain accumulated rows into one parquet byte buffer.
+    /// `flush_bytes` + per-column manifest stats (M3-R2): value/null
+    /// counts and spec-serialized bounds from the finished arrays;
+    /// `column_sizes` from the parquet footer (compressed bytes per
+    /// column chunk, summed over row groups).
+    pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
+        let batch = self.take_batch(&std::collections::BTreeSet::new())?;
+        let mut stats = ColumnStats::from_batch(&batch).map_err(StorageError::Config)?;
+        let schema = batch.schema();
         let mut out = Vec::with_capacity(64 * 1024);
         {
             use parquet::arrow::ArrowWriter;
@@ -1189,6 +1034,13 @@ mod tests {
         .unwrap();
         let wf = w.write_file(&io, "t/data", 0).unwrap();
 
+        let bytes = bytes::Bytes::from(io.get_bytes(&wf.key).unwrap());
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert_eq!(
+            reader.parquet_schema().column(7).logical_type_ref(),
+            Some(&parquet::basic::LogicalType::Uuid)
+        );
         let mut rows = crate::parquet::ParquetRows::open(
             &io,
             &wf.key,
@@ -1619,41 +1471,6 @@ mod tests {
         for id in [1i64, 2, 3, 4, 5] {
             assert!(*wf.column_sizes.get(&id).unwrap_or(&0) > 0, "col {id} size");
         }
-    }
-
-    /// #153: `column_bounds` must read a timestamp array whatever its arrow
-    /// timezone — tz-aware (timestamptz) and tz-less (timestamp) are the same
-    /// primitive — and must keep returning None for an all-null column.
-    #[test]
-    fn column_bounds_read_both_timestamp_zones() {
-        use crate::catalog::metadata::IcebergType as IT;
-        let aware: Arc<dyn arrow::array::Array> = Arc::new(
-            arrow::array::TimestampMicrosecondArray::from(vec![Some(5i64), None, Some(-3)])
-                .with_timezone_utc(),
-        );
-        let naive: Arc<dyn arrow::array::Array> =
-            Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
-                Some(9i64),
-                Some(1),
-            ]));
-        let all_null: Arc<dyn arrow::array::Array> =
-            Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
-                None, None,
-            ]));
-        let le = |v: i64| v.to_le_bytes().to_vec();
-        assert_eq!(
-            column_bounds(&IT::Timestamptz, &aware),
-            Some((le(-3), le(5)))
-        );
-        assert_eq!(column_bounds(&IT::Timestamp, &naive), Some((le(1), le(9))));
-        // a tz-less array under a timestamptz type still bounds (the type
-        // decides the encoding, the array only carries the values)
-        assert_eq!(
-            column_bounds(&IT::Timestamptz, &naive),
-            Some((le(1), le(9)))
-        );
-        assert_eq!(column_bounds(&IT::Timestamp, &all_null), None);
-        assert_eq!(column_bounds(&IT::Timestamptz, &all_null), None);
     }
 
     /// Nulls excluded from bounds, all-null columns omit bounds entirely,

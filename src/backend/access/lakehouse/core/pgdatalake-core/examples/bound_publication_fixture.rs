@@ -11,10 +11,10 @@ use std::{
 
 use pgdatalake_core::{
     catalog::{
-        commit::PreparedPublication,
         metadata::{IcebergType, TableMetadata},
         publication::{
-            AuthorizedPublication, PublicationIdentity, PublicationLookup, PublicationStorage,
+            AuthorizedPublication, LookupPublication as _, PublicationIdentity, PublicationLookup,
+            PublicationStorage,
         },
         rest::{RestCatalog, RestError, StaticToken},
     },
@@ -32,9 +32,10 @@ use pgdatalake_core::{
     },
     publication_worker::{
         dispatch_publication_lookup, dispatch_publication_send, drive_publication,
-        reconcile_publication, CapturedMember, ClaimState, LedgerResult, PendingReason,
-        PublicationBindingIdentity, PublicationCatalog, PublicationClaim, PublicationDispatchHint,
-        PublicationDispatchMode, PublicationLedger, RetainedAttempt, WorkerOutcome,
+        reconcile_publication, CapturedMember, CarrierAdopted, ClaimState, LedgerResult,
+        PendingReason, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
+        PublicationClaim, PublicationDispatchHint, PublicationDispatchMode, PublicationLedger,
+        RetainedAttempt, SendPreparation, WorkerOutcome,
     },
     session::{CatalogClient, S3ClientOptions},
     snapshot_write::NewDataFile,
@@ -222,6 +223,31 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The ledger's knowledge of `main` for an admitted operation.
+    fn chain(&self, operation: Uuid) -> LedgerResult<PublicationChain> {
+        let row = self.sql(&format!(
+            "SELECT coalesce(anchor_snapshot::text, '') || '|' || verified_snapshots::text
+             FROM lakehouse.load_managed_publication_chain('{operation}')"
+        ))?;
+        let (anchor, verified) = row.split_once('|').ok_or("chain row has no divider")?;
+        Ok(PublicationChain {
+            anchor: if anchor.is_empty() {
+                None
+            } else {
+                Some(anchor.parse()?)
+            },
+            verified: verified
+                .trim_matches('{')
+                .trim_matches('}')
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::parse)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
 impl PublicationLedger for Fixture {
     fn load(&self, operation: Uuid) -> LedgerResult<PublicationClaim> {
         let source = if self.admitted_transport {
@@ -254,6 +280,22 @@ impl PublicationLedger for Fixture {
              FROM ({source}) j;"
         ))?)?;
         if self.admitted_transport {
+            // 04b, "A lost tail on a bound table", stage 2: the native
+            // dispatcher records a carrier refusal as a hold on the claim.
+            // This ledger honours it and does not drive the claim; the
+            // library reports a refusal and records nothing itself. Read
+            // through to_jsonb, so a database below extension 0.3, which has
+            // no such column, loads as before.
+            let held = self.sql(&format!(
+                "SELECT coalesce(to_jsonb(c) ->> 'refused_snapshot_id', '') \
+                 FROM lakehouse.publication_claims c WHERE c.operation_id = '{operation}'"
+            ))?;
+            if !held.is_empty() {
+                return Err(format!(
+                    "the ledger does not drive a held publication: snapshot {held} on main refused its send"
+                )
+                .into());
+            }
             let scope = claim
                 .binding
                 .as_ref()
@@ -288,6 +330,38 @@ impl PublicationLedger for Fixture {
             binding: claim.binding.map(Into::into),
             generation: claim.owner_generation,
             state,
+            chain: if self.admitted_transport {
+                Some(self.chain(operation)?)
+            } else {
+                None
+            },
+            // 04b stage 2: the bound transport stamps each member under the
+            // ledger's identity, as the native job does from 0.3.
+            // The same rule the native job uses from 0.3: only a claim of 1
+            // to 256 members names the ledger, so a wider one is sent
+            // unstamped instead of being refused. Below 0.3 the function does
+            // not exist and no claim names a ledger. The probe is its own
+            // statement: a call guarded inside one statement is still resolved
+            // at parse analysis, and would fail there.
+            ledger_id: if self.admitted_transport {
+                let named = if self.sql(
+                    "SELECT to_regprocedure('lakehouse.publication_stamp_ledger(uuid)') IS NOT NULL",
+                )? == "t"
+                {
+                    self.sql(&format!(
+                        "SELECT coalesce(lakehouse.publication_stamp_ledger('{operation}'), '')"
+                    ))?
+                } else {
+                    String::new()
+                };
+                if named.is_empty() {
+                    None
+                } else {
+                    Some(named)
+                }
+            } else {
+                None
+            },
         })
     }
 
@@ -424,7 +498,7 @@ impl PublicationCatalog for FixtureCatalog<'_> {
         &self,
         claim: &PublicationClaim,
         members: &[CapturedMember],
-    ) -> Result<PreparedPublication, StorageError> {
+    ) -> Result<SendPreparation, StorageError> {
         if self.target.admitted_transport {
             let catalog = self
                 .admitted_publisher(
@@ -486,19 +560,21 @@ impl PublicationCatalog for FixtureCatalog<'_> {
             writer.push(&[CellValue::Int64(value)])?;
         }
         let file = writer.write_file(&store, &format!("{key}/data"), 0)?;
-        writer_client.prepare_staged_append(
-            &pin,
-            namespace,
-            "events",
-            &[NewDataFile {
-                file_path: format!("s3://{bucket}/{}", file.key),
-                record_count: file.record_count,
-                file_size_in_bytes: file.file_size_in_bytes,
-                ..NewDataFile::default()
-            }],
-            claim.identity,
-            MANIFEST_BUDGET,
-        )
+        writer_client
+            .prepare_staged_append(
+                &pin,
+                namespace,
+                "events",
+                &[NewDataFile {
+                    file_path: format!("s3://{bucket}/{}", file.key),
+                    record_count: file.record_count,
+                    file_size_in_bytes: file.file_size_in_bytes,
+                    ..NewDataFile::default()
+                }],
+                claim.identity,
+                MANIFEST_BUDGET,
+            )
+            .map(SendPreparation::Ready)
     }
 
     fn lookup(
@@ -819,7 +895,61 @@ fn main() -> FixtureResult<()> {
             return Err("invalid scheduled publication fixture request".into());
         }
         let outcome = match hint.mode {
-            PublicationDispatchMode::Send => dispatch_publication_send(&fixture, &catalog, hint)?,
+            PublicationDispatchMode::Send => {
+                match dispatch_publication_send(&fixture, &catalog, hint) {
+                    Ok(outcome) => outcome,
+                    Err(failure) => {
+                        // 04b, "A lost tail on a bound table", stage 3: the
+                        // library reports the members a carrier of this
+                        // ledger already holds and sends nothing. The ledger
+                        // adopts them there and releases the claim, so the
+                        // remainder is claimed again. The failure carries
+                        // the generation the dispatch acquired the claim at,
+                        // the one the native dispatcher passes: the ledger
+                        // declines a claim another owner advanced meanwhile.
+                        let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() else {
+                            return Err(failure.into());
+                        };
+                        // The adoption is recorded by the ledger, through the
+                        // SQL the native dispatcher calls. A database below 0.4
+                        // has no such function. The probe is its own statement:
+                        // a call guarded inside one statement is still resolved
+                        // at parse analysis, and would fail there.
+                        if fixture.sql(
+                            "SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL",
+                        )? != "t"
+                        {
+                            return Err(
+                                "managed publication adoption requires extension 0.4".into(),
+                            );
+                        }
+                        let adopted_here = fixture.sql(&format!(
+                            "SELECT lakehouse.adopt_carried_members('{}', {}, {}, ARRAY[{}]::bigint[])",
+                            hint.operation_id,
+                            adopted.generation,
+                            adopted.snapshot,
+                            adopted
+                                .carried
+                                .iter()
+                                .map(i64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ))? == "t";
+                        if !adopted_here {
+                            // The ledger declined: the operation moved on
+                            // since the dispatch began, or the caller's
+                            // grant no longer stands. Nothing was adopted,
+                            // so the dispatch is a failure the scheduler
+                            // retries.
+                            let declined =
+                                "managed publication adoption was declined: nothing was adopted";
+                            return Err(declined.into());
+                        }
+                        println!("adopted {} {}", adopted.snapshot, adopted.carried.len());
+                        return Ok(());
+                    }
+                }
+            }
             PublicationDispatchMode::Lookup => {
                 dispatch_publication_lookup(&fixture, hint, |claim, intent| {
                     catalog.lookup(claim, intent)

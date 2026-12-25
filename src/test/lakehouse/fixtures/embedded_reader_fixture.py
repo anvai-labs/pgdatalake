@@ -2,8 +2,10 @@
 """Materialize portable Iceberg reader fixtures."""
 
 import argparse
+from collections import Counter
 from copy import deepcopy
 import json
+import operator
 from pathlib import Path
 from struct import pack
 from urllib.parse import quote
@@ -19,7 +21,8 @@ VECTOR_PATH = (
     Path(__file__).resolve().parents[4]
     / "specs/lakehouse/modules/fixtures/embedded-reader-v1.json"
 )
-ARROW_TYPES = {"long": pa.int64(), "string": pa.string()}
+ARROW_TYPES = {"date": pa.date32(), "int": pa.int32(), "long": pa.int64(), "double": pa.float64(), "string": pa.string(),
+               "decimal(7, 2)": pa.decimal128(7, 2)}
 POSITION_FIELDS = [
     {"id": 2147483546, "name": "file_path", "type": "string", "required": True},
     {"id": 2147483545, "name": "pos", "type": "long", "required": True},
@@ -102,6 +105,214 @@ V3_PARTITION_SPEC = [
 ]
 
 
+def exact_score_receipt(run, batches):
+    """Describe the assignment verified by the worker and the actual Arrow output."""
+    item = json.loads(run.record)["inputs"][run.alias]
+    assert item["field_ids"] == [7]
+    rows = []
+    for batch in batches:
+        assert batch.num_columns == 1, batch.schema
+        field = batch.schema.field(0)
+        assert field.metadata[b"PARQUET:field_id"] == b"7", field
+        assert field.type == pa.int64() and field.nullable, field
+        rows.extend(batch.column(0).to_pylist())
+    assert Counter(rows) == Counter([10, 12, 20, 20, 30, None]), rows
+    field = batches[0].schema.field(0)
+    return {"profile": item["profile"], "table_uuid": item["table_uuid"],
+            "schema_id": item["schema_id"], "snapshot": item["snapshot_id"],
+            "metadata_identity": item["metadata_identity"], "field_ids": item["field_ids"],
+            "type": str(field.type), "nullable": field.nullable, "rows": rows}
+
+
+def alternate_generation(canonical):
+    """A wrong-generation delete can hide behind the two identical scores."""
+    control = deepcopy(canonical)
+    control["table"]["table_uuid"] = "ddfdf603-c421-4103-a738-a71fa031d4d7"
+    control["table"]["snapshot_id"] = "9007199254740995"
+    old, = (file for file in control["data_files"] if file["id"] == "old.parquet")
+    erase, = (row for row in old["rows"] if row == ["erase", 12])
+    erase[1] = 120
+    return control
+
+
+def check_installed_rows(vector, scan):
+    """Check the portable v2 row cases using only the installed host API."""
+    from pgdatalake_embedded import ReaderAdmission
+
+    schema = {item["id"]: item for item in vector["schema"]}
+    counts = {}
+    for case in vector["cases"]:
+        projection = case["projection"]
+        transport = case.get("transport_projection", projection)
+        expected = case["expected"]
+        assert expected["schema_field_ids"] == projection
+        owner = ReaderAdmission(1, 1, 4096 if transport else 0)
+        rows = []
+        count = 0
+
+        def consume(batch):
+            nonlocal count
+            assert owner.active_streams == owner.retained_batches == 1
+            ids = [int(field.metadata[b"PARQUET:field_id"]) for field in batch.schema]
+            assert ids == transport, (case["id"], ids)
+            for field, ident in zip(batch.schema, ids):
+                spec = schema[ident]
+                assert field.name == spec["name"] and field.type == ARROW_TYPES[spec["type"]], field
+                assert field.nullable == (not spec["required"]), field
+            if not transport:
+                assert owner.retained_bytes == 0 and "residual" not in case
+                count += batch.num_rows
+                return
+            for row in batch.to_pylist():
+                residual = case.get("residual")
+                if residual:
+                    value = row[schema[residual["field_id"]]["name"]]
+                    test = {"ge": operator.ge, "eq": operator.eq}[residual["op"]]
+                    if value is None or not test(value, residual["value"]):
+                        continue
+                rows.append(tuple(row[schema[i]["name"]] for i in projection))
+                count += 1
+
+        # A new pin changes the intent. Do not reuse a committed run ID.
+        pin = vector["table"]
+        run_id = f"{case['id']}-{pin['table_uuid']}-{pin['snapshot_id']}"
+        report = scan(run_id, transport, consume, owner)
+        assert report["scan"]["groups"] == {"examined": 2, "pruned": 0}, report
+        assert owner.active_streams == owner.retained_batches == owner.retained_bytes == 0
+        if projection:
+            assert Counter(rows) == Counter(map(tuple, expected["rows_unordered"])), (case["id"], rows)
+        assert count == expected["row_count"], (case["id"], count)
+        counts[case["id"]] = count
+    assert len(counts) == len(vector["cases"]) == 4
+    return counts
+
+
+def decode_fixture():
+    """One fixed-width group with a short tail, plus a variable-width projection."""
+    from uuid import uuid4
+
+    vector = json.loads(VECTOR_PATH.read_bytes())
+    vector["table"]["table_uuid"] = str(uuid4())
+    data = vector["data_files"][-1]
+    data["rows"] = [[None if i == 1024 else i, "keep"] for i in range(2051)]
+    vector.update(data_files=[data], position_deletes=[], equality_deletes=[])
+    return vector
+
+
+def check_decode_batches(vector, host, source, kind, witness, scan, **route):
+    from unittest import TestCase
+    from pgdatalake_embedded import RecordedRun
+
+    pin = vector["table"]
+    values = [row[0] for row in vector["data_files"][0]["rows"]]
+
+    def sizes(fields, authorize=lambda: host.generation, **options):
+        run = RecordedRun.exact(host, run_id="sizes", alias="orders", source=source,
+                                snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"],
+                                field_ids=fields, witness_kind=kind, witness=witness)
+        batches = []
+        scan(host, run, **route, authorize=authorize, on_batch=batches.append, **options)
+        assert [v for b in batches for v in b.column(0).to_pylist()] == values
+        return [b.num_rows for b in batches]
+
+    def unexpected():
+        raise AssertionError("invalid batch request reached authorization")
+
+    from pgdatalake_embedded import ReadPreferences, read_capabilities
+    for invalid in (True, 1024.0, "2048", -1, 1023, 131073, 2**65):
+        with TestCase().assertRaises(ValueError):
+            sizes([7], unexpected, read_preferences=ReadPreferences(decode_batch_rows=invalid))
+    assert sizes([7], read_preferences=ReadPreferences(decode_batch_rows=2048)) == [2048, 3]
+    assert sizes([7], read_preferences=ReadPreferences(decode_batch_rows=131072)) == [2051]
+    assert sizes([7, 11], read_preferences=ReadPreferences(decode_batch_rows=2048)) == [1024, 1024, 3]
+    assert sizes([7]) == sizes([7], read_preferences=ReadPreferences(decode_batch_rows=1024)) == [1024, 1024, 3]
+
+    profile = ReadPreferences(window_growth="bulk", decode_batch_rows=2048, coalescing=False,
+                              parallel_small_ranges=True, range_prefetch_concurrency=3,
+                              group_gap_bytes=0, whole_group_threshold_bps=9500)
+    assert read_capabilities()["version"] == 1
+    assert profile.resolved() == dict(window_growth="bulk", decode_batch_rows=2048, coalescing=False,
+                                      parallel_small_ranges=True, range_prefetch_concurrency=3,
+                                      group_gap_bytes=0, whole_group_threshold_bps=9500)
+    assert ReadPreferences(window_growth="bulk").resolved()["coalescing"] is True
+    assert sizes([7], read_preferences=profile) == [2048, 3]
+    for invalid in (dict(group_gap_bytes=65537), dict(range_prefetch_concurrency=0),
+                    dict(parallel_small_ranges=1), dict(whole_group_threshold_bps=-1),
+                    dict(window_growth="unknown"), dict(decode_batch_rows=True)):
+        with TestCase().assertRaises(ValueError):
+            sizes([7], unexpected, read_preferences=ReadPreferences(**invalid))
+    with TestCase().assertRaises(TypeError):
+        sizes([7], unexpected, read_preferences={})
+    with TestCase().assertRaises(ValueError):
+        sizes([7], unexpected, read_preferences=ReadPreferences(window_growth={"bulk": None}))
+    for old in (dict(read_window_growth="bulk"), dict(decode_batch_rows=1024)):
+        with TestCase().assertRaises(TypeError):
+            sizes([7], unexpected, read_preferences=profile, **old)
+
+    from pgdatalake_embedded import ReaderAdmission
+    for limits in ({"max_range_requests": 2}, {"max_range_bytes": 1024},
+                   {"max_range_requests": True, "max_range_bytes": 2},
+                   {"max_range_requests": 0, "max_range_bytes": 1}):
+        with TestCase().assertRaises(ValueError):
+            ReaderAdmission(1, 4, 1 << 20, **limits)
+    owner = ReaderAdmission(1, 4, 1 << 20, max_range_requests=1, max_range_bytes=1 << 20)
+    assert sizes([7], admission=owner, read_preferences=profile) == [2048, 3]
+    assert owner.range_requests_admitted > 0 and owner.peak_range_requests == 1
+    assert 0 < owner.peak_range_bytes <= 1 << 20 and owner.active_streams == 0
+
+
+def check_recorded_coverage(scan, generation, full):
+    """Use identical predicates and residuals on the installed local and Glue routes."""
+    from pgdatalake_embedded import IntegerComparison, IntegerIn
+
+    def check(terms, bound, pruned, candidates):
+        values = []
+        def receive(batch):
+            values.extend(batch.column(0).to_pylist())
+        report = scan(lambda: generation, receive, integer_pruning=terms, observe=True)
+        assert report["scan"]["groups"] == {"examined": 2, "pruned": pruned}, report
+        # Neither data file has manifest bounds. Only group statistics can exclude rows.
+        expected = None if not terms else {"bound": bound, "files_considered": 2, "files_selected": 2}
+        assert report["filter"] == expected, report
+        assert values == candidates, values
+        return values
+
+    check([], None, 0, full)
+    above = IntegerComparison(7, "gt", 20)
+    rows = check([above], True, 1, [12, 20, 30])
+    assert [n for n in rows if n is not None and n > 20] == [30]
+    check([IntegerComparison(7, "gt", 30)], True, 2, [])
+    check([above, IntegerComparison(11, "eq", 1)], False, 0, full)
+
+    # The enclosing range spans both groups. Only the second contains
+    # a possible key. Mutating the caller's list must not change the offer.
+    keys = [30, -1, 30]
+    sparse = IntegerIn(7, keys)
+    keys.clear()
+    rows = check([sparse], True, 1, [12, 20, 30])
+    assert [n for n in rows if n in sparse.values] == [30]
+    check([IntegerIn(7, (-(2**63), 2**63 - 1))], True, 2, [])
+    # Each conjunct rules out a different group.
+    check([above, IntegerIn(7, (10, 11))], True, 2, [])
+    check([sparse, IntegerIn(11, [1])], False, 0, full)
+    # The old file has a renamed column, deleted 11 and 12, and a NULL.
+    rows = check([IntegerIn(7, [10, 11])], True, 1, [10, 20, None])
+    assert [n for n in rows if n in (10, 11)] == [10]
+    rows = check([IntegerIn(7, [20] * 64)], True, 0, full)
+    assert [n for n in rows if n == 20] == [20, 20]
+
+
+def manifest_with_bounds():
+    manifest_schema = deepcopy(MANIFEST_SCHEMA)
+    data_field = next(f for f in manifest_schema["fields"] if f["name"] == "data_file")
+    for name, field_id in (("lower_bounds", 125), ("upper_bounds", 128)):
+        entries = avro_record(name + "_entry", [avro_field("key", field_id + 1, "int"),
+                                                avro_field("value", field_id + 2, "bytes")])
+        data_field["type"]["fields"].append(avro_field(name, field_id,
+            {"type": "array", "logicalType": "map", "items": entries}, optional=True))
+    return manifest_schema
+
+
 def write_avro(path, schema, metadata, records):
     with DataFileWriter(path.open("xb"), DatumWriter(), parse(json.dumps(schema))) as writer:
         for key, value in metadata.items():
@@ -131,14 +342,36 @@ def write_parquet(path, fields, rows, *, row_group_size=None):
     pq.write_table(table, path, compression="NONE", store_schema=False, row_group_size=row_group_size)
 
 
+def stream_groups(stream):
+    for group in stream["row_groups"]:
+        values = group["values"]
+        yield list(range(values["start_inclusive"], values["stop_exclusive"], values["step"]))
+
+
+def stream_table(vector):
+    """Enroll the two-group stream independently of the delete fixture."""
+    stream = vector["stream_fixture"]
+    groups = list(stream_groups(stream))
+    assert len(groups) == 2 and all(len(g) == stream["batch_size"] for g in groups)
+    assert not stream["data_read_ahead"] and stream["max_in_flight_pulls"] == 1
+    return {
+        "table": dict(vector["table"], table_uuid="42e81455-d45f-47f4-b037-71674a46bb87",
+                      snapshot_id="9007199254740999"),
+        "schema": stream["schema"],
+        "data_files": [{"id": stream["data_file"], "data_sequence_number": 1,
+                        "physical_fields": stream["schema"], "row_group_size": stream["batch_size"],
+                        "rows": [[n] for group in groups for n in group]}],
+        "position_deletes": stream["position_deletes"],
+        "equality_deletes": stream["equality_deletes"],
+    }
+
+
 def write_stream(root, stream):
     schema = parquet_schema(stream["schema"])
     path = root / stream["data_file"]
     with pq.ParquetWriter(path, schema, compression="NONE", store_schema=False) as writer:
-        for group in stream["row_groups"]:
-            values = group["values"]
-            rows = range(values["start_inclusive"], values["stop_exclusive"], values["step"])
-            writer.write_table(pa.Table.from_arrays([list(rows)], schema=schema))
+        for rows in stream_groups(stream):
+            writer.write_table(pa.Table.from_arrays([rows], schema=schema))
 
 
 def materialize(vector, root, location=None):
@@ -175,8 +408,8 @@ def materialize(vector, root, location=None):
         for file in vector[kind]
     )
 
-    def write_entry(path, content, fields, rows, data_sequence, equality_ids=None):
-        write_parquet(path, fields, rows)
+    def write_entry(path, content, fields, rows, data_sequence, equality_ids=None, *, row_group_size=None):
+        write_parquet(path, fields, rows, row_group_size=row_group_size)
         return {
             "status": 1,  # ADDED
             "snapshot_id": snapshot_id,
@@ -202,18 +435,13 @@ def materialize(vector, root, location=None):
             physical_fields(file),
             file["rows"],
             file["data_sequence_number"],
+            row_group_size=file.get("row_group_size"),
         )
         for file in vector["data_files"]
     ]
     manifest_schema = MANIFEST_SCHEMA
     if any("bounds" in file for file in vector["data_files"]):
-        manifest_schema = deepcopy(MANIFEST_SCHEMA)
-        data_field = next(f for f in manifest_schema["fields"] if f["name"] == "data_file")
-        for name, field_id in (("lower_bounds", 125), ("upper_bounds", 128)):
-            entries = avro_record(name + "_entry", [avro_field("key", field_id + 1, "int"),
-                                                    avro_field("value", field_id + 2, "bytes")])
-            data_field["type"]["fields"].append(avro_field(name, field_id,
-                {"type": "array", "logicalType": "map", "items": entries}, optional=True))
+        manifest_schema = manifest_with_bounds()
         for file, entry in zip(vector["data_files"], data_entries):
             entry["data_file"].update(file.get("bounds", {}))
     delete_entries = [
@@ -242,6 +470,8 @@ def materialize(vector, root, location=None):
     manifest_list = metadata_dir / f"snap-{snapshot_id}.avro"
     manifests = []
     for content, name, entries in [(0, "data", data_entries), (1, "deletes", delete_entries)]:
+        if not entries:
+            continue
         path = metadata_dir / f"{name}.avro"
         write_avro(
             path,
@@ -324,11 +554,12 @@ def materialize(vector, root, location=None):
         )
         + "\n"
     )
-    write_stream(root, vector["stream_fixture"])
+    if "stream_fixture" in vector:
+        write_stream(root, vector["stream_fixture"])
     return metadata_path
 
 
-def materialize_v3(root, location, *, partitioned=False):
+def materialize_v3(root, location, *, partitioned=False, side=None):
     """Write the first two pins and return a builder for the fixture's replacement manifest."""
     data_dir, metadata_dir = root / "data", root / "metadata"
     data_dir.mkdir()
@@ -338,8 +569,13 @@ def materialize_v3(root, location, *, partitioned=False):
         return f"{location}/{path.relative_to(root).as_posix()}"
 
     a, b = data_dir / "a.parquet", data_dir / "b.parquet"
-    write_parquet(a, V3_SCHEMA, [(10,), (10 if partitioned else 20,)])
-    write_parquet(b, V3_SCHEMA, [(20,), (20 if partitioned else 30,)], row_group_size=1)
+    fields, suffix = V3_SCHEMA, ()
+    if side is not None:
+        kind, value = side
+        fields = fields + [{"id": 8, "name": "side", "type": kind, "required": False}]
+        suffix = (value,)
+    write_parquet(a, fields, [(10,) + suffix, (10 if partitioned else 20,) + suffix])
+    write_parquet(b, fields, [(20,) + suffix, (20 if partitioned else 30,) + suffix], row_group_size=1)
     partition_spec = V3_PARTITION_SPEC if partitioned else []
     score_by_path = {uri(a): 10, uri(b): 20}
 
@@ -357,7 +593,7 @@ def materialize_v3(root, location, *, partitioned=False):
     ]}).encode()
     puffin.write_bytes(b"PFA1" + blob * 2 + b"PFA1" + footer + pack("<II", len(footer), 0) + b"PFA1")
 
-    schema = {"type": "struct", "schema-id": 0, "fields": V3_SCHEMA}
+    schema = {"type": "struct", "schema-id": 0, "fields": fields}
     manifest_schema = deepcopy(MANIFEST_SCHEMA)
     manifest_schema["fields"][-1]["type"]["fields"].extend([
         avro_field("first_row_id", 142, "long", optional=True),
@@ -443,7 +679,7 @@ def materialize_v3(root, location, *, partitioned=False):
     pointer.write_text(json.dumps({
         "format-version": 3, "table-uuid": V3_PARTITIONED_UUID if partitioned else V3_UUID,
         "location": location,
-        "last-sequence-number": 2, "last-updated-ms": timestamp + 2, "last-column-id": 7,
+        "last-sequence-number": 2, "last-updated-ms": timestamp + 2, "last-column-id": fields[-1]["id"],
         "schemas": [schema], "current-schema-id": 0,
         "partition-specs": [{"spec-id": 0, "fields": partition_spec}],
         "default-spec-id": 0, "last-partition-id": 1001 if partitioned else 999,

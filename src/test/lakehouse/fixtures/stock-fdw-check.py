@@ -1,4 +1,4 @@
-"""Exercise the read-only package on a disposable stock PostgreSQL 19 cluster."""
+"""Exercise the read-only package on a disposable stock PostgreSQL 17, 18 or 19 cluster."""
 
 import argparse
 import hashlib
@@ -122,6 +122,43 @@ def plan_scan(plan):
         return plan["Plans"][0]
     return plan
 
+def check_read_window_default(db):
+    values = sql(db, """
+        LOAD 'anvai_lake_fdw';
+        SELECT setting || '|' || source FROM pg_settings
+        WHERE name = 'lakehouse.read_window_growth';
+        SET lakehouse.read_window_growth = off;
+        SET lakehouse.read_window_growth TO DEFAULT;
+        SHOW lakehouse.read_window_growth;
+        BEGIN;
+        SET lakehouse.read_window_growth = bulk;
+        SHOW lakehouse.read_window_growth;
+        ROLLBACK;
+        SHOW lakehouse.read_window_growth;
+        SET lakehouse.read_window_growth = auto;
+        RESET lakehouse.read_window_growth;
+        SHOW lakehouse.read_window_growth;
+    """)
+    assert values.splitlines() == ["budgeted|default", "budgeted", "bulk", "budgeted", "budgeted"], values
+
+
+def check_decode_batch_rows(db):
+    values = sql(db, """
+        LOAD 'anvai_lake_fdw';
+        SET lakehouse.decode_batch_rows = 8192;
+        BEGIN;
+        SET LOCAL lakehouse.decode_batch_rows = 131072;
+        SHOW lakehouse.decode_batch_rows;
+        ROLLBACK;
+        SHOW lakehouse.decode_batch_rows;
+        RESET lakehouse.decode_batch_rows;
+        SHOW lakehouse.decode_batch_rows;
+    """)
+    assert values.splitlines() == ["131072", "8192", "1024"], values
+    for invalid in (1023, 131073):
+        sql(db, f"LOAD 'anvai_lake_fdw'; SET lakehouse.decode_batch_rows={invalid}", error="22023")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, help="write evidence from this successful run")
@@ -135,12 +172,16 @@ def main():
     restored = db + "_restore"
     table = f"iceberg.{db}.events"
     server_version = int(sql("postgres", "SHOW server_version_num"))
-    assert server_version // 10000 == 19
+    assert server_version // 10000 in (17, 18, 19)
+    # the receipt contract (v1) names the PostgreSQL 19 profile alone
+    assert output is None or server_version // 10000 == 19, "--receipt needs PostgreSQL 19"
     sql("postgres", f"CREATE DATABASE {db}")
     try:
         sql(db, "CREATE EXTENSION lakehouse")
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
-        assert extension_version == "1.1-fdw"
+        assert extension_version == "0.1-fdw"
+        check_read_window_default(db)
+        check_decode_batch_rows(db)
         assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
         assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"
         sql("postgres", f"CREATE DATABASE {restored}")
@@ -160,8 +201,13 @@ def main():
                 CREATE FOREIGN TABLE live_rows(id bigint) SERVER lake OPTIONS (table '{db}.events');
             """)
             # Keep the PG session and generic plan alive across a real external commit.
+            # Another engine's commit is seen at once only with no table
+            # answers kept (spec 23 §4); within lakehouse.table_max_age it is not.
+            # The module is loaded in this session first: it defines the setting.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""
+                LOAD 'anvai_lake_fdw';
+                SET lakehouse.table_max_age = 0;
                 SET plan_cache_mode = force_generic_plan;
                 PREPARE live AS SELECT array_agg(id ORDER BY id) FROM live_rows;
                 EXECUTE live;

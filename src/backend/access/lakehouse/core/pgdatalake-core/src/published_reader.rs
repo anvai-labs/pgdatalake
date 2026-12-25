@@ -3,6 +3,20 @@
 //! of its own, or through a clone of the scan's one handle under the statement scope (spec
 //! 23 §4). Hosts supply their transport fields and evaluate residual predicates.
 
+mod admission;
+pub mod catalog_run;
+mod join_build;
+pub(crate) mod pruning;
+pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
+pub(crate) use pruning::IntegerBuildDomain;
+pub use pruning::{IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet};
+pub mod finite;
+#[cfg(target_os = "linux")]
+pub mod local_run;
+pub mod run;
+pub mod s3_run;
+pub mod workers;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -14,26 +28,36 @@ use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
-pub use crate::parquet::ReadWindowGrowth;
-use crate::parquet::{GroupReadPolicy, ParquetRows};
+use crate::parquet::ParquetRows;
+pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
+pub use crate::range_admission::{RangeAdmission, RangeStats};
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
 };
+pub use crate::read_controls::ReadProfileV1;
 use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::FileOpenStats;
+pub use crate::read_policy::{ReadPolicy, ReadPreferences};
 pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
+pub use crate::retained_batch::port::{Credit, CreditClass, CreditUnavailable, HostGrant};
 use crate::retained_batch::RetainedBatchBudget;
-pub use crate::retained_batch::{RetainedBatch, RetainedBatchError, VisibleBatchStats};
-use crate::session::S3ClientOptions;
-pub use crate::storage::{ReadCancellation, S3RequestMeter, S3RequestMetrics};
-use crate::storage::{ReadInterrupt, StorageError};
+pub use crate::retained_batch::{
+    ReaderAdmission, RetainedBatch, RetainedBatchError, VisibleBatchStats,
+};
+use crate::storage::S3ClientOptions;
+use crate::storage::{BoundedReadErrors, ReadInterrupt, StorageError};
+pub use crate::storage::{
+    ReadCancellation, ReaderIoRuntime, S3Operation, S3RequestAttempt, S3RequestMeter,
+    S3RequestMetrics, S3ResponseBytes,
+};
 
 /// Locally trusted binding. The host authenticates its caller and chooses the enrolled
 /// routes, root and credentials applicable to that caller.
 pub struct PublishedTable {
     binding: ReadBinding,
     storage_endpoint: String,
+    catalog_identity: [u8; 32],
 }
 
 /// Enrollment supplied by the operator. The catalog and object endpoints are fixed together.
@@ -78,7 +102,7 @@ impl<'a> VisibleScanRequest<'a> {
             max_outstanding_batches,
             max_retained_bytes,
             cancellation: ReadCancellation::default(),
-            read_window_growth: ReadWindowGrowth::Off,
+            read_window_growth: ReadWindowGrowth::default(),
         }
     }
 }
@@ -128,7 +152,14 @@ impl From<ReadError> for VisibleReadError {
             Status::ReadPinUnavailable => Self::PinUnavailable(error.1),
             Status::ReadCatalogNotFound => Self::CatalogNotFound(error.1),
             Status::ReadUnsupported => Self::Unsupported(error.1),
-            Status::ReadOk | Status::ReadUnavailable => Self::Unavailable(error.1),
+            // The published reader keeps its own error surface; these three
+            // stay distinguishable on the ReadError path that crosses the
+            // ABI, and collapse to Unavailable only here.
+            Status::ReadObservationFailed
+            | Status::ReadObjectAbsent
+            | Status::ReadObjectVersionMismatch
+            | Status::ReadOk
+            | Status::ReadUnavailable => Self::Unavailable(error.1),
         }
     }
 }
@@ -139,7 +170,10 @@ impl From<StorageError> for VisibleReadError {
 }
 impl From<RetainedBatchError> for VisibleReadError {
     fn from(error: RetainedBatchError) -> Self {
-        Self::Resource(error)
+        match error {
+            RetainedBatchError::HostUnavailable => Self::Unavailable(error.to_string()),
+            _ => Self::Resource(error),
+        }
     }
 }
 
@@ -160,6 +194,7 @@ impl PublishedTable {
         Self {
             binding: self.binding.clone().with_request_meter(meter),
             storage_endpoint: self.storage_endpoint.clone(),
+            catalog_identity: self.catalog_identity,
         }
     }
 
@@ -170,6 +205,15 @@ impl PublishedTable {
         catalog_token: String,
     ) -> Result<Self, VisibleReadError> {
         let storage_endpoint = checked_endpoint(&config.storage_endpoint, true)?;
+        let mut identity = ring::digest::Context::new(&ring::digest::SHA256);
+        run::hash_fields(
+            &mut identity,
+            &[
+                &config.catalog_endpoint,
+                &config.catalog_prefix,
+                &catalog_token,
+            ],
+        );
         let binding = ReadBinding::new(
             &config.table_uuid,
             config.storage_root,
@@ -181,6 +225,7 @@ impl PublishedTable {
         Ok(Self {
             binding,
             storage_endpoint,
+            catalog_identity: identity.finish().as_ref().try_into().unwrap(),
         })
     }
 
@@ -190,6 +235,25 @@ impl PublishedTable {
         table: &str,
         credentials: StorageCredentials,
         token: &ReadCancellation,
+    ) -> Result<crate::read_binding::BoundReadObservation, VisibleReadError> {
+        self.observe_with_errors(
+            namespace,
+            table,
+            credentials,
+            token,
+            BoundedReadErrors::Transport,
+            false,
+        )
+    }
+
+    fn observe_with_errors(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        token: &ReadCancellation,
+        errors: BoundedReadErrors,
+        retain_identity: bool,
     ) -> Result<crate::read_binding::BoundReadObservation, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
@@ -204,6 +268,8 @@ impl PublishedTable {
             table,
             storage,
             Some(ReadInterrupt::Token(token.clone())),
+            errors,
+            retain_identity,
         );
         token.check()?;
         Ok(observed?)
@@ -235,6 +301,38 @@ impl PublishedTable {
         probe_field_id: i64,
         build: impl IntoIterator<Item = Result<Int64Array, VisibleReadError>>,
     ) -> Result<PublishedReadPlan, VisibleReadError> {
+        // Adapt a trusted single producer lazily, after probe admission.
+        let events = std::iter::once(build)
+            .flatten()
+            .map(|batch| batch.map(|keys| IntegerBuildEvent::Batch { partition: 0, keys }))
+            .chain(std::iter::once(Ok(IntegerBuildEvent::Complete(0))));
+        self.prepare_partitioned_integer_join(
+            namespace,
+            table,
+            credentials,
+            request,
+            PartitionedIntegerBuild {
+                probe_field_id,
+                partitions: std::num::NonZeroU16::MIN,
+                events,
+            },
+        )
+    }
+
+    /// Prepare one pinned probe using a complete set of authorized partitions.
+    /// Only a successful end of the entire event stream can admit a bound.
+    /// The host still evaluates the exact join and owns the producer queues.
+    pub fn prepare_partitioned_integer_join(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        request: VisibleScanRequest<'_>,
+        build: PartitionedIntegerBuild<
+            impl IntoIterator<Item = Result<IntegerBuildEvent, VisibleReadError>>,
+        >,
+    ) -> Result<PublishedReadPlan, VisibleReadError> {
+        let probe_field_id = build.probe_field_id;
         require_blocking_thread()?;
         if !request.field_ids.contains(&probe_field_id) {
             return Err(VisibleReadError::Unsupported(
@@ -250,21 +348,18 @@ impl PublishedTable {
         }
         let observed = self.observe(namespace, table, credentials, &token)?;
         let plan = observed.plan_for_host(request.snapshot_id, &token)?;
-        let mut domain = IntegerBuildRange::default();
-        for batch in build {
-            token.check()?;
-            for key in batch?.iter().flatten() {
-                domain.include(key);
-            }
-        }
+        let domain = build.reduce(&token)?;
         token.check()?;
         plan.prepare_visible(
             request.field_ids,
             request.max_outstanding_batches,
             request.max_retained_bytes,
             &token,
-            request.read_window_growth,
-            Some((probe_field_id, domain)),
+            ReadPreferences {
+                window_growth: Some(request.read_window_growth),
+                ..Default::default()
+            },
+            Some(pruning::Coverage::Join(probe_field_id, &domain)),
         )
     }
 
@@ -276,6 +371,20 @@ impl PublishedTable {
         table: &str,
         credentials: StorageCredentials,
         request: VisibleScanRequest<'_>,
+    ) -> Result<PublishedReadPlan, VisibleReadError> {
+        self.prepare_pruned(namespace, table, credentials, request, &[])
+    }
+
+    /// Prepare one admitted scan with optional conjunctive coverage hints.
+    /// Keep every referenced field in the transport projection. The host
+    /// must recheck the full original predicate on every returned batch.
+    pub fn prepare_pruned(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        credentials: StorageCredentials,
+        request: VisibleScanRequest<'_>,
+        hints: &[IntegerPredicate],
     ) -> Result<PublishedReadPlan, VisibleReadError> {
         require_blocking_thread()?;
         let token = request.cancellation;
@@ -293,42 +402,12 @@ impl PublishedTable {
                 request.max_outstanding_batches,
                 request.max_retained_bytes,
                 &token,
-                request.read_window_growth,
-                None,
+                ReadPreferences {
+                    window_growth: Some(request.read_window_growth),
+                    ..Default::default()
+                },
+                Some(pruning::Coverage::Filter(hints)),
             )
-    }
-}
-
-/// Constant-space summary. Only a host that reached successful build EOF may
-/// install it. NULLs do not match a strict equality.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct IntegerBuildRange {
-    pub(crate) bounds: Option<(i64, i64)>,
-    pub(crate) keys: u64,
-}
-
-impl IntegerBuildRange {
-    pub(crate) fn pruning_predicate(self, name: &str) -> Option<crate::scan::ScanPredicate> {
-        use crate::scan::ScanPredicate::{And, Ge, Le, PruningOnly};
-        let (lo, hi) = self.bounds?;
-        Some(PruningOnly(Box::new(And(vec![
-            Ge {
-                field: name.to_owned(),
-                value: lo.into(),
-            },
-            Le {
-                field: name.to_owned(),
-                value: hi.into(),
-            },
-        ]))))
-    }
-
-    pub(crate) fn include(&mut self, key: i64) {
-        self.bounds = Some(
-            self.bounds
-                .map_or((key, key), |(lo, hi)| (lo.min(key), hi.max(key))),
-        );
-        self.keys = self.keys.saturating_add(1);
     }
 }
 
@@ -341,38 +420,82 @@ pub struct JoinPruningStats {
     pub files_selected: usize,
 }
 
+/// Data tasks before and after a nonempty integer filter offer. A bound
+/// predicate can select every file. A declined offer always keeps them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FilterPruningStats {
+    pub bound: bool,
+    pub files_considered: usize,
+    pub files_selected: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CoverageStats {
+    None,
+    Join(JoinPruningStats),
+    Filter(FilterPruningStats),
+}
+
 /// An admitted snapshot, projection and retained-output budget for one host query.
 /// Re-admit the table when starting a new query or when the grant changes.
 #[derive(Clone)]
 pub struct PublishedReadPlan {
+    ranges: Option<RangeAdmission>,
     plan: Arc<PreparedReadPlan>,
     format_version: FormatVersion,
     schema: SchemaRef,
     budget: Arc<RetainedBatchBudget>,
-    growth: ReadWindowGrowth,
+    preferences: ReadPreferences,
     file_open_concurrency: usize,
-    group_read_policy: GroupReadPolicy,
-    join_stats: Option<JoinPruningStats>,
+    coverage: CoverageStats,
 }
 
 impl PublishedReadPlan {
+    /// Share a process-local range ceiling across this plan and its future
+    /// file tiles. The host supplies the same owner to other participating plans.
+    #[must_use]
+    pub fn with_range_admission(mut self, owner: &RangeAdmission) -> Self {
+        self.ranges = Some(owner.clone());
+        self
+    }
+
+    /// Overlay only the specified preferences for this read.
+    #[must_use]
+    pub fn with_read_preferences(mut self, values: ReadPreferences) -> Self {
+        self.preferences = self.preferences.with_overrides(values);
+        self
+    }
+
+    /// Per-file settings for this interruptible read, before demand and admission checks.
+    #[must_use]
+    pub fn read_policy(&self) -> ReadPolicy {
+        self.preferences.resolve(true)
+    }
+
+    /// Select the physical batch target before splitting a plan into scan tiles.
+    #[must_use]
+    pub fn with_decode_batch_rows(mut self, rows: DecodeBatchRows) -> Self {
+        self.preferences.decode_batch_rows = Some(rows);
+        self
+    }
+
     pub(crate) fn new(
         plan: PreparedReadPlan,
         format_version: FormatVersion,
         schema: SchemaRef,
         budget: RetainedBatchBudget,
-        growth: ReadWindowGrowth,
-        join_stats: Option<JoinPruningStats>,
+        preferences: ReadPreferences,
+        coverage: CoverageStats,
     ) -> Self {
         Self {
             plan: Arc::new(plan),
+            ranges: None,
             format_version,
             schema,
             budget: Arc::new(budget),
-            growth,
+            preferences,
             file_open_concurrency: 1,
-            group_read_policy: GroupReadPolicy::default(),
-            join_stats,
+            coverage,
         }
     }
 
@@ -405,7 +528,20 @@ impl PublishedReadPlan {
     /// Counts from a completed join build and its admitted probe inventory.
     #[must_use]
     pub fn join_pruning_stats(&self) -> Option<JoinPruningStats> {
-        self.join_stats
+        match self.coverage {
+            CoverageStats::Join(stats) => Some(stats),
+            _ => None,
+        }
+    }
+
+    /// Count once per plan, even when opening multiple tiles. No report
+    /// for an empty filter or a join probe.
+    #[must_use]
+    pub fn filter_pruning_stats(&self) -> Option<FilterPruningStats> {
+        match self.coverage {
+            CoverageStats::Filter(stats) => Some(stats),
+            _ => None,
+        }
     }
 
     /// Request concurrent file opens on continued demand within a tile.
@@ -419,7 +555,8 @@ impl PublishedReadPlan {
     /// Configure continued row-group reads for all streams opened from this plan.
     #[must_use]
     pub fn with_group_reads(mut self, gap_bytes: i32, threshold_bps: i32) -> Self {
-        self.group_read_policy = GroupReadPolicy::from_settings(gap_bytes, threshold_bps);
+        self.preferences.group_gap_bytes = Some(gap_bytes);
+        self.preferences.whole_group_threshold_bps = Some(threshold_bps);
         self
     }
 
@@ -452,6 +589,10 @@ impl PublishedReadPlan {
     ) -> Result<VisibleBatchStream, VisibleReadError> {
         require_blocking_thread()?;
         cancellation.check()?;
+        let cancellation = match &self.ranges {
+            Some(owner) => cancellation.with_range_admission(owner),
+            None => cancellation,
+        };
         Ok(VisibleBatchStream::new(self, tasks, cancellation))
     }
 }
@@ -505,6 +646,13 @@ pub(crate) fn transport_schema(
             IcebergType::Int => DataType::Int32,
             IcebergType::Long => DataType::Int64,
             IcebergType::String => DataType::Utf8,
+            IcebergType::Date => DataType::Date32,
+            // Validate the original u32 values before narrowing either one.
+            IcebergType::Decimal { precision, scale }
+                if (1..=38).contains(&precision) && scale <= precision =>
+            {
+                DataType::Decimal128(precision as u8, scale as i8)
+            }
             _ => {
                 return Err(VisibleReadError::Unsupported(format!(
                     "unsupported owned transport type for field ID {id}"
@@ -521,14 +669,64 @@ pub(crate) fn transport_schema(
     Ok(Arc::new(Schema::new(fields)))
 }
 
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema(decimal: &str) -> IcebergSchema {
+        serde_json::from_value(json!({
+            "type":"struct", "schema-id": 3, "fields":[
+                {"id":7, "name":"amount", "type":decimal, "required":false},
+                {"id":19, "name":"sold", "type":"date", "required":true}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn visible_date_decimal_follow_snapshot_field_ids_and_projected_order() {
+        let fields = transport_schema(&schema("decimal(38, 9)"), &[19, 7]).unwrap();
+        assert_eq!(fields.field(0).data_type(), &DataType::Date32);
+        assert!(!fields.field(0).is_nullable());
+        assert_eq!(fields.field(1).data_type(), &DataType::Decimal128(38, 9));
+        assert!(fields.field(1).is_nullable());
+        assert_eq!(fields.field(1).metadata()["PARQUET:field_id"], "7");
+        for (text, p, s) in [("decimal(1,0)", 1, 0), ("decimal(38,38)", 38, 38)] {
+            let sch = transport_schema(&schema(text), &[7]).unwrap();
+            assert_eq!(sch.field(0).data_type(), &DataType::Decimal128(p, s));
+        }
+    }
+
+    #[test]
+    fn visible_date_decimal_refuse_invalid_widths_before_decode() {
+        for text in [
+            "decimal(0,0)",
+            "decimal(2,3)",
+            "decimal(39,0)",
+            "decimal(257,256)",
+            "decimal(4294967295,0)",
+            "timestamp",
+        ] {
+            assert!(
+                matches!(
+                    transport_schema(&schema(text), &[7]),
+                    Err(VisibleReadError::Unsupported(_))
+                ),
+                "accepted {text}"
+            );
+        }
+    }
+}
+
 struct Scan {
     plan: Arc<PreparedReadPlan>,
     tasks: Range<usize>,
-    growth: ReadWindowGrowth,
-    parallel_small_ranges: bool,
-    range_prefetch_concurrency: usize,
-    group_read_policy: GroupReadPolicy,
+    preferences: ReadPreferences,
     opened_task: bool,
+    // Consulted only at the next open, which requires EOF of the current
+    // file. An empty file can enable lookahead but never proves consumption.
+    delivered_batch: bool,
     file: Option<ParquetRows>,
 }
 
@@ -570,11 +768,9 @@ impl VisibleBatchStream {
                 plan: read.plan,
                 tasks,
                 file: None,
-                growth: read.growth,
-                parallel_small_ranges: false,
-                range_prefetch_concurrency: 1,
-                group_read_policy: read.group_read_policy,
+                preferences: read.preferences,
                 opened_task: false,
+                delivered_batch: false,
             }),
             terminal_error: None,
             budget: read.budget,
@@ -589,7 +785,7 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn with_parallel_small_ranges(mut self, enabled: bool) -> Self {
         if let Some(scan) = &mut self.scan {
-            scan.parallel_small_ranges = enabled;
+            scan.preferences.parallel_small_ranges = Some(enabled);
         }
         self
     }
@@ -599,8 +795,7 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn with_range_prefetch_concurrency(mut self, concurrency: usize) -> Self {
         if let Some(scan) = &mut self.scan {
-            scan.range_prefetch_concurrency =
-                concurrency.clamp(1, crate::parquet::PG_DATALAKE_RANGE_PREFETCH_MAX);
+            scan.preferences.range_prefetch_concurrency = Some(concurrency);
         }
         self
     }
@@ -688,7 +883,9 @@ impl VisibleBatchStream {
                 match file.next_visible_batch(schema)? {
                     Some(batch) if batch.num_rows() > 0 => {
                         token.check()?;
-                        return Ok(Some(budget.retain(batch)?));
+                        let retained = budget.retain(batch)?;
+                        scan.delivered_batch = true;
+                        return Ok(Some(retained));
                     }
                     Some(_) => continue,
                     None => scan.file = None,
@@ -705,10 +902,8 @@ impl VisibleBatchStream {
                     &names,
                     ReadTaskOptions {
                         cancellation: Some(token),
-                        window_growth: scan.growth,
-                        parallel_small_ranges: scan.parallel_small_ranges,
-                        range_prefetch_concurrency: scan.range_prefetch_concurrency,
-                        group_read_policy: scan.group_read_policy,
+                        preferences: scan.preferences,
+                        continued_file: scan.delivered_batch,
                         ..Default::default()
                     },
                     scan.opened_task

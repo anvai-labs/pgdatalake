@@ -5,9 +5,9 @@
  * flushed per transaction into lakehouse.query_stats — an
  * EXTENSION-INTERNAL table (REVOKE ALL FROM PUBLIC; inserts run as the
  * table owner via the RI-trigger user-context switch, so capture works
- * for every invoker without granting anything to anyone). Retention is
- * bounded by lakehouse.telemetry_retention (0 disables pruning, i.e.
- * unbounded retention).
+ * for every invoker without granting anything to anyone). Each backend
+ * triggers periodic pruning at lakehouse.telemetry_max_rows (0 disables
+ * pruning). Concurrent or short-lived backends can exceed the target.
  *
  * The admin-only exports (flush_query_stats,
  * share_query_stats_with_operator, grant/revoke_operator_telemetry)
@@ -15,7 +15,8 @@
  * and an operator share without a granted consent row fails closed
  * (55000).
  *
- * Capture must never break a user query, in any error path:
+ * Optional storage errors drop the sample. Honor query cancellation.
+ * Skip capture in read-only transactions and skip busy destinations.
  *
  * - Top-level cursors have separate estate-owned records. Nested executor
  *   calls count toward their caller only while that caller is executing.
@@ -38,6 +39,7 @@
 #include "catalog/dependency.h"
 #include "access/table.h"
 #include "utils/resowner.h"
+#include "storage/lmgr.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
@@ -59,13 +61,14 @@
 
 #include "lakehouse_tableam.h"
 #include "lakehouse_fdw.h"
+#include "scan_report.h"
 #include "portability/instr_time.h"
 
 extern bool lakehouse_telemetry_enabled;
-extern int	lakehouse_telemetry_retention;
+extern int	lakehouse_telemetry_max_rows;
 
-bool		lakehouse_telemetry_enabled = true;
-int			lakehouse_telemetry_retention = 100000;
+bool		lakehouse_telemetry_enabled = false;
+int			lakehouse_telemetry_max_rows = 100000;
 static bool lakehouse_telemetry_plan_rows = false;
 static bool lakehouse_telemetry_storage_attempts = false;
 
@@ -92,9 +95,8 @@ static bool in_telemetry_flush = false;
 #define TELEMETRY_BUFFER_MAX 1000
 
 /*
- * rows inserted since the last retention prune: prune only when the
- * table can plausibly exceed the cap (a top-N sort on every commit is
- * not acceptable on the commit path)
+ * This backend's inserts since its last prune. Avoid a top-N sort on
+ * every commit. The counter does not track table cardinality.
  */
 static int64 inserts_since_prune = 0;
 
@@ -201,13 +203,13 @@ static ManagedGroupCoverage managed_lifetime;
 static unsigned int managed_capture_depth;
 
 void
-lakehouse_telemetry_managed_file_open(RowsHandle *rows)
+lakehouse_telemetry_managed_file_open(const LakehouseBatchOpens *added)
 {
 	if (managed_capture_depth == 0)
 		return;
-	managed_lifetime.file_opens++;
-	managed_lifetime.groups += pg_datalake_rows_row_groups_total(rows);
-	managed_lifetime.pruned += pg_datalake_rows_row_groups_pruned(rows);
+	managed_lifetime.file_opens += added->files;
+	managed_lifetime.groups += added->groups;
+	managed_lifetime.pruned += added->groups_pruned;
 }
 
 /*
@@ -350,7 +352,10 @@ end_interval(ReaderExecution *execution, ReaderInterval *sample)
 		execution->storage_intervals_complete = false;
 }
 
-/* A bounded list describes individual scans. Totals cover the entire tree. */
+/*
+ * A bounded list describes individual scans of either face.  The scan and
+ * row-group totals cover every foreign scan of the tree, listed or not.
+ */
 typedef struct ReaderGeometry
 {
 	StringInfoData scans;
@@ -360,6 +365,7 @@ typedef struct ReaderGeometry
 	bool		plan_rows_truncated;
 	int			foreign_scans,
 				our_scans,
+				reported_scans,
 				hash_joins,
 				merge_joins,
 				nested_loops,
@@ -483,6 +489,17 @@ measure_plan_rows(PlanState *node, ReaderGeometry *geometry)
 	appendStringInfoChar(&geometry->plan_rows, '}');
 }
 
+/* Describe the first 32 scans of either face. */
+static void
+append_scan(ReaderGeometry *g, const LakehouseScanReport *report, const Plan *plan)
+{
+	if (++g->reported_scans > 32)
+		return;
+	if (g->scans.len)
+		appendStringInfoChar(&g->scans, ',');
+	lakehouse_scan_report_json(report, plan, &g->scans);
+}
+
 static bool
 count_foreign_scan_walker(PlanState *node, void *context)
 {
@@ -522,74 +539,25 @@ count_foreign_scan_walker(PlanState *node, void *context)
 		case T_ForeignScanState:
 			{
 				ForeignScanState *fs = (ForeignScanState *) node;
-				LakehouseExecState *scan;
+				LakehouseScanReport report = {0};
 
 				g->foreign_scans++;
 				if (!fs->fdwroutine || fs->fdwroutine->IterateForeignScan != lakehouse_IterateForeignScan ||
-					!(scan = fs->fdw_state) || !scan->session || scan->count_exec)
+					!lakehouse_foreign_scan_report(fs, &report))
 					break;
 				g->our_scans++;
-				g->groups += scan->groups_considered;
-				g->pruned += scan->groups_pruned;
-				if (g->our_scans <= 32)
-				{
-					char		bound[192] = "null";
-					int			fixed = 0;
-					int			variable = 0;
-					int			nullable = 0;
-					TupleDesc	desc = RelationGetDescr(fs->ss.ss_currentRelation);
-					FileOpenStats queue = pg_datalake_scan_file_open_stats(scan->session);
+				g->groups += report.row_groups_examined;
+				g->pruned += report.row_groups_pruned;
+				append_scan(g, &report, node->plan);
+				break;
+			}
+		case T_CustomScanState:
+		case T_SeqScanState:
+			{
+				LakehouseScanReport report = {0};
 
-					for (int i = 0; i < desc->natts; i++)
-					{
-						Form_pg_attribute attr = TupleDescAttr(desc, i);
-
-						if (scan->slot_index[i] < 0)
-							continue;
-						if (attr->attlen > 0)
-							fixed++;
-						else
-							variable++;
-						if (!attr->attnotnull)
-							nullable++;
-					}
-					if (scan->probe_dependency)
-						snprintf(bound, sizeof(bound),
-								 "{\"complete\":%s,\"active\":%s,\"before_first_pull\":%s,\"empty_probe_retried\":%s,\"observed_nonnull_keys\":" UINT64_FORMAT "}",
-								 scan->build_completed ? "true" : "false", scan->join_bound_active ? "true" : "false",
-								 !scan->build_completed ? "null" : scan->bound_before_probe ? "true" : "false",
-								 scan->empty_probe_retried ? "true" : "false", scan->observed_build_keys);
-					if (g->scans.len)
-						appendStringInfoChar(&g->scans, ',');
-					appendStringInfo(&g->scans,
-									 "{\"node\":%d,\"projected_fields\":%d,\"estimated_width_bytes\":%d,"
-									 "\"estimated_rows_per_scan\":%.17g,\"rescan_calls\":" UINT64_FORMAT ","
-									 "\"file_open_queue\":{\"waves\":" UINT64_FORMAT ",\"peak_wave_files\":" UINT64_FORMAT
-									 ",\"lookahead_started\":" UINT64_FORMAT ",\"lookahead_reused\":" UINT64_FORMAT
-									 ",\"lookahead_deferred\":" UINT64_FORMAT ",\"lookahead_discarded\":" UINT64_FORMAT
-									 ",\"lookahead_buffered\":" UINT64_FORMAT "},"
-									 "\"projection\":{\"fixed_width_fields\":%d,\"variable_width_fields\":%d,\"nullable_fields\":%d},"
-									 "\"policy\":{\"read_window\":\"%s\",\"parallel_small_ranges\":%s,"
-									 "\"cache\":%s,\"join_key_pruning\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s},"
-									 "\"files\":{\"opened_manifest_bytes\":" UINT64_FORMAT ",\"tasks\":" UINT64_FORMAT ",\"opened\":" UINT64_FORMAT ",\"join_skipped\":" UINT64_FORMAT "},"
-									 "\"groups\":{\"examined\":" UINT64_FORMAT ",\"pruned\":" UINT64_FORMAT "},"
-									 "\"file_open\":{\"requested\":%d,\"peak_grant\":%d,\"waits\":" UINT64_FORMAT "},"
-									 "\"join_bound\":%s}",
-									 node->plan->plan_node_id, scan->projected_fields, node->plan->plan_width,
-									 node->plan->plan_rows, scan->rescan_calls, queue.waves, queue.peak_wave_files,
-									 queue.lookahead_started, queue.lookahead_reused, queue.lookahead_deferred,
-									 queue.lookahead_discarded, queue.lookahead_buffered,
-									 fixed, variable, nullable,
-									 scan->window_mode == PG_DATALAKE_WINDOW_BUDGETED ? "budgeted" :
-									 scan->window_mode == PG_DATALAKE_WINDOW_AUTO ? "auto" :
-									 scan->window_mode == PG_DATALAKE_WINDOW_ON ? "on" : "off",
-									 scan->parallel_ranges ? "true" : "false", scan->cache_enabled ? "true" : "false",
-									 scan->join_pruning_enabled ? "true" : "false", scan->rowgroup_pruning_enabled ? "true" : "false",
-									 scan->read_coalescing ? "true" : "false", scan->opened_manifest_bytes, scan->task_count, scan->files_opened, scan->join_files_skipped,
-									 scan->groups_considered, scan->groups_pruned,
-									 scan->file_open.requested, scan->file_open.peak_grant, scan->file_open.waits,
-									 bound);
-				}
+				if (lakehouse_managed_node_report(node, &report))
+					append_scan(g, &report, node->plan);
 				break;
 			}
 		default:
@@ -669,7 +637,7 @@ reader_event(const ReaderGeometry *g, const ReaderExecution *execution, bool par
 					execution->active_ns, io->head_gets, io->whole_gets, io->range_gets, io->stream_gets,
 					io->whole_bytes, io->range_bytes, io->stream_bytes,
 					g->hash_joins, g->merge_joins, g->nested_loops, g->semi_joins, g->anti_joins, g->subplans, g->aggregates, g->limits,
-					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, managed, g->our_scans > 32 ? "true" : "false",
+					parallel_plan ? "true" : "false", execution->managed_relations, g->our_scans, g->groups, g->pruned, managed, g->reported_scans > 32 ? "true" : "false",
 					g->scans.data, plan_rows, storage_event(execution));
 }
 
@@ -744,7 +712,7 @@ lakehouse_telemetry_exec_start(QueryDesc *queryDesc, int eflags)
 	ReaderInterval sample = {0};
 	QueryDesc  *saved = executing_desc;
 	int			managed = 0;
-	bool		capture = saved == NULL && lakehouse_telemetry_enabled &&
+	bool		capture = saved == NULL && lakehouse_telemetry_enabled && !XactReadOnly &&
 		!IsParallelWorker() && !in_telemetry_flush && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) &&
 		queryDesc->plannedstmt && has_reader_relation(queryDesc->plannedstmt, &managed);
 	bool		plan_rows = capture && lakehouse_telemetry_plan_rows &&
@@ -891,6 +859,8 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 			 * caller's context
 			 */
 			MemoryContextSwitchTo(ccxt);
+			if (geterrcode() == ERRCODE_QUERY_CANCELED)
+				PG_RE_THROW();
 			FlushErrorState();
 		}
 		PG_END_TRY();
@@ -911,12 +881,30 @@ lakehouse_telemetry_exec_end(QueryDesc *queryDesc)
 	PG_END_TRY();
 }
 
+/* Do not wait behind DDL or follow a name to a replacement destination. */
+Oid
+lakehouse_stats_destination_owner(Oid oid, const char *name, Oid extid)
+{
+	Relation	rel;
+	Oid			owner;
+
+	if (!OidIsValid(oid) || !OidIsValid(extid) ||
+		!ConditionalLockRelationOid(oid, RowExclusiveLock) ||
+		get_relname_relid(name, get_namespace_oid("lakehouse", true)) != oid ||
+		getExtensionOfObject(RelationRelationId, oid) != extid)
+		return InvalidOid;
+	rel = table_open(oid, NoLock);
+	owner = rel->rd_rel->relowner;
+	table_close(rel, NoLock);
+	return owner;
+}
+
 /*
  * flush the buffered records into lakehouse.query_stats as the table
  * owner (SECURITY_LOCAL_USERID_CHANGE — the RI-trigger pattern).
  * Runs at XACT_EVENT_PRE_COMMIT; the multi-row INSERT is one
  * statement (atomic — no phantom partial rows), and failures cost the
- * buffer, never the user's transaction.
+ * buffer. Cancellation always reaches the caller.
  */
 static void
 telemetry_flush(void)
@@ -929,11 +917,11 @@ telemetry_flush(void)
 	ResourceOwner oldowner = CurrentResourceOwner;
 	MemoryContext oldcxt;
 
-	if (telemetry_buffer == NIL || !lakehouse_telemetry_enabled ||
-		in_telemetry_flush)
+	if (telemetry_buffer == NIL || in_telemetry_flush)
+		return;
+	if (!lakehouse_telemetry_enabled || XactReadOnly)
 	{
-		if (!lakehouse_telemetry_enabled)
-			telemetry_drop_buffer();
+		telemetry_drop_buffer();
 		return;
 	}
 
@@ -943,36 +931,30 @@ telemetry_flush(void)
 	PG_TRY();
 	{
 		bool		first = true;
-		bool		enriched;
 		Oid			extid;
 		Oid			destination;
-		Relation	relation;
+		Oid			owner;
 
 		in_telemetry_flush = true;
 		PushActiveSnapshot(GetTransactionSnapshot());
 		extid = get_extension_oid("lakehouse", true);
 		destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
-		relation = OidIsValid(destination) && OidIsValid(extid) &&
-			getExtensionOfObject(RelationRelationId, destination) == extid ?
-			try_table_open(destination, RowExclusiveLock) : NULL;
-		if (!relation ||
-			destination != get_relname_relid("query_stats", get_namespace_oid("lakehouse", true)) ||
-			getExtensionOfObject(RelationRelationId, destination) != extid)
+		owner = lakehouse_stats_destination_owner(destination, "query_stats", extid);
+		if (!OidIsValid(owner))
 			goto finish_flush;
 
 		guc_level = NewGUCNestLevel();
-		SetUserIdAndSecContext(relation->rd_rel->relowner, save_sec_context |
+		SetUserIdAndSecContext(owner, save_sec_context |
 							   SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
 		RestrictSearchPath();
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "telemetry flush: SPI_connect failed");
-		enriched = get_attnum(destination, "reader_event") != InvalidAttrNumber;
 		initStringInfo(&buf);
 		appendStringInfoString(&buf,
 							   "INSERT INTO lakehouse.query_stats "
 							   "(dbid, userid, queryid, rows, total_ms, "
 							   "foreign_scans, captured_at");
-		appendStringInfoString(&buf, enriched ? ", reader_event) VALUES " : ") VALUES ");
+		appendStringInfoString(&buf, ", reader_event) VALUES ");
 		foreach(lc, telemetry_buffer)
 		{
 			TelemetryRecord *rec = lfirst(lc);
@@ -994,13 +976,10 @@ telemetry_flush(void)
 							 rec->dbid, rec->userid, (int64) rec->queryid,
 							 rowsbuf, total_ms, rec->foreign_scans,
 							 quote_literal_cstr(timestamptz_to_str(rec->started_at)));
-			if (enriched)
-			{
-				if (rec->event[0])
-					appendStringInfo(&buf, ",%s::pg_catalog.jsonb", quote_literal_cstr(rec->event));
-				else
-					appendStringInfoString(&buf, ",NULL");
-			}
+			if (rec->event[0])
+				appendStringInfo(&buf, ",%s::pg_catalog.jsonb", quote_literal_cstr(rec->event));
+			else
+				appendStringInfoString(&buf, ",NULL");
 			appendStringInfoChar(&buf, ')');
 		}
 
@@ -1009,12 +988,11 @@ telemetry_flush(void)
 		inserts_since_prune += list_length(telemetry_buffer);
 
 		/*
-		 * bounded retention: prune only when the table can plausibly exceed
-		 * the cap (a top-N sort on every commit is not acceptable on the
-		 * commit path); retention = 0 disables pruning entirely (unbounded)
+		 * Prune periodically against the visible rows. A zero target disables
+		 * automatic pruning.
 		 */
-		if (lakehouse_telemetry_retention > 0 &&
-			inserts_since_prune >= lakehouse_telemetry_retention)
+		if (lakehouse_telemetry_max_rows > 0 &&
+			inserts_since_prune >= lakehouse_telemetry_max_rows)
 		{
 			char		prune[512];
 
@@ -1022,7 +1000,7 @@ telemetry_flush(void)
 					 "DELETE FROM lakehouse.query_stats WHERE ctid IN "
 					 "(SELECT ctid FROM lakehouse.query_stats "
 					 "ORDER BY captured_at DESC OFFSET %d)",
-					 lakehouse_telemetry_retention);
+					 lakehouse_telemetry_max_rows);
 			if (SPI_execute(prune, false, 0) != SPI_OK_DELETE)
 				elog(ERROR, "telemetry flush: prune failed");
 			inserts_since_prune = 0;
@@ -1032,8 +1010,6 @@ telemetry_flush(void)
 		AtEOXact_GUC(false, guc_level);
 		SetUserIdAndSecContext(save_uid, save_sec_context);
 finish_flush:
-		if (relation)
-			table_close(relation, NoLock);
 		PopActiveSnapshot();
 		ReleaseCurrentSubTransaction();
 	}
@@ -1046,6 +1022,10 @@ finish_flush:
 		FlushErrorState();
 		RollbackAndReleaseCurrentSubTransaction();
 		SetUserIdAndSecContext(save_uid, save_sec_context);
+		CurrentResourceOwner = oldowner;
+		in_telemetry_flush = false;
+		if (err->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			ReThrowError(err);
 		elog(WARNING, "telemetry flush failed: %s", err->message);
 		FreeErrorData(err);
 	}
@@ -1104,7 +1084,7 @@ lakehouse_telemetry_guc_init(void)
 							 "Capture per-statement lakehouse query telemetry into lakehouse.query_stats.",
 							 NULL,
 							 &lakehouse_telemetry_enabled,
-							 true,
+							 false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.telemetry_plan_rows",
 							 "Include estimated and actual rows and loops for joins and foreign scans.",
@@ -1114,10 +1094,10 @@ lakehouse_telemetry_guc_init(void)
 							 "Include scoped S3 HTTP attempts in lakehouse query telemetry.",
 							 NULL, &lakehouse_telemetry_storage_attempts, false,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
-	DefineCustomIntVariable("lakehouse.telemetry_retention",
-							"Rows retained in the lakehouse.query_stats internal table (0 disables pruning).",
-							NULL,
-							&lakehouse_telemetry_retention,
+	DefineCustomIntVariable("lakehouse.telemetry_max_rows",
+							"Row target for periodic pruning of lakehouse.query_stats (0 disables pruning).",
+							"Each backend counts its own inserts. The table can exceed the target.",
+							&lakehouse_telemetry_max_rows,
 							100000, 0, INT_MAX,
 							PGC_SUSET, 0, NULL, NULL, NULL);
 }

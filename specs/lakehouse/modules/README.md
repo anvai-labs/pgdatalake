@@ -16,16 +16,33 @@ Start with the module you are implementing and [the shared contracts](00-integra
 | Qualification | [08-qualification](08-qualification.md) | Fixtures, milestone smoke, CI orchestration and performance runner | Shared fixtures and a result/measurement receipt |
 
 Cross-cutting module specs (owned by their work package, indexed here for
-discoverability): [BI reuse](02a-bi-reuse.md) (02),
+discoverability): [catalog definition and admission](01a-catalog-contract.md) (01/06),
+[serverless filesystem and object-store attachment](01b-serverless-catalog-attach.md) (01/02/08),
+[embedded workload experiments and choice of resolver](01c-embedded-workload-experiments.md) (01/02/06/08),
+[run input, conformance smokes and implementation order](01d-run-input-foundation.md) (00/01/02/06/08/10),
+[catalog sources and adapter qualification](09b-catalog-integration-profiles.md) (01/08/09),
+[BI reuse](02a-bi-reuse.md) (02),
 [physical file readers and planner dependencies](02f-file-reader-dispatch.md) (01/02/03/06/08),
 [Parquet range delivery](02c-parquet-range-delivery.md) (02/08),
 [embedded published reader and host adapters](02d-embedded-published-reader.md) (01/02/03/06/08),
+[predicate evidence and optional indexes](02g-predicate-evidence.md) (02/03/06),
+[execution choices and conformance cases](01k-execution-decision.md) (01/02/06/08),
 [capture binding](03b-managed-capture-binding.md) (03),
 [client receipts](03a-client-receipts.md) (03),
 [scoped send admission](04b-scoped-send-admission.md) (04),
 [publisher recovery](04a-publisher-recovery.md) (04),
+[publication scheduler](04c-publication-scheduler.md) (04),
 [FDW direct writes — opt-in append band](05b-fdw-direct-writes.md) (05/06),
 [FDW bounded staging — implemented](05c-fdw-bounded-staging.md) (05/07),
+[Anvai Lake I/O transition and switch gates](06e-lake-io-transition.md) (01/02/06/08),
+[portable planning and embedded comparison](06f-portable-planning.md) (02/06/08),
+[scan controls and disjoint tile ownership](06l-scan-controls.md) (01/02/06/08/21/23),
+[Arrow transformations and host responsibilities](06g-arrow-transforms.md) (01/02/05/06/08),
+[Lake I/O layering, Arrow contract and partition transforms](06h-lake-io-frame.md) (01/02/05/06/08),
+[lake compute topology: writer, readers and fan-out](06i-lake-compute-topology.md) (03/04/06),
+[elastic warehouse execution: cache scope, affinity and the process boundary](06j-elastic-warehouse-execution.md) (01/02/06/08),
+[scan helpers: Rust decoder threads in one backend](06m-scan-helpers.md) (02/06/08/21),
+[stock package on more than one PostgreSQL major](06n-pg-compat.md) (06),
 [release contract](06a-release-contract.md) (06),
 [scoped read handoff](06b-scoped-read-handoff.md) (06),
 [governed published read](06c-governed-published-read.md) (06),
@@ -36,11 +53,16 @@ discoverability): [BI reuse](02a-bi-reuse.md) (02),
 [tiled Iceberg joins in native plans](08e-iceberg-join-tiles.md) (02/03/06/08),
 [cloud profiles](09-cloud-profiles.md) (01),
 [BI marketplace](09a-bi-marketplace.md) (02),
-[downstream handoff](10-downstream-handoff.md) (00).
+[downstream handoff](10-downstream-handoff.md) (00),
+[retained object leases](retention.md) (03/01/04/08).
 
 ## Delivery order and dependencies
 
 Start with [catalog selection and restartable embedded reads](01e-catalog-run-design.md) for the proposed order from discovery and single-host replay through authenticated releases, shared assignments and worker recovery.
+
+For a new Reader distribution use the [transition dependency graph](06e-lake-io-transition.md#delivery-order).
+Package qualification joins the object-generation and portability work.
+Optional transport experiments and 01k execution work have independent exits.
 
 ### Reader performance and planner dependencies
 
@@ -99,7 +121,7 @@ For every milestone run the prior smoke plus the new failure case. Record the ex
 | File or surface | Integration order |
 |---|---|
 | `session.rs` | Catalog/storage owns resolution and CAS entry points. Reader and writer develop private task/encoding logic in their own files and wire into session entry points after the provider tests land. |
-| `ffi.rs`, generated header, `cbindgen.toml` | Reader and writer develop private Rust signatures independently. Integrate public handle/status definitions, export list and C callers in one coherent slice per ABI change. |
+| `ffi.rs`, generated header, `cbindgen.toml` | Reader and writer develop private Rust signatures independently. Integrate handle/status definitions, exports and their C callers in one coherent slice per ABI change; CI requires a caller for each export ([01](../01-architecture.md), decision D2). |
 | `tableam.c`, `lakehouse_tableam.h` | Visibility owns snapshot/capture and COUNT. Mutation work first adds the fail-closed guard or a scoped direct-write helper with a tested seam. Schedule any shared callback rewiring in a single integration change. |
 | Extension SQL, Meson, workflow files | Ledger and SQL owners supply one upgrade/install sequence. Qualification owns the shared CI entry point. Module PRs can test privately without bumping a version in parallel. |
 

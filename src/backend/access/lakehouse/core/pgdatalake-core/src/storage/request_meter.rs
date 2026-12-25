@@ -1,7 +1,11 @@
 //! Optional measurements at the S3 HTTP service boundary.
 //!
 //! Object-store retries call this service again. Retries within the HTTP
-//! client and consumption of response bodies are outside this observation.
+//! client are outside this observation. Only explicit event forwarding
+//! tracks data frames on responses without a usable length.
+mod events;
+use events::Events;
+pub use events::{S3Operation, S3RequestAttempt, S3ResponseBytes};
 
 use std::{
     cell::RefCell,
@@ -25,6 +29,16 @@ pub struct RequestOutcomes {
 }
 
 impl RequestOutcomes {
+    fn record(&mut self, status: Option<u16>) {
+        match status {
+            Some(200..=299) => self.http_2xx += 1,
+            Some(300..=399) => self.http_3xx += 1,
+            Some(400..=499) => self.http_4xx += 1,
+            Some(500..=599) => self.http_5xx += 1,
+            _ => self.unknown += 1,
+        }
+    }
+
     #[must_use]
     pub fn attempts(self) -> u64 {
         self.in_flight
@@ -46,10 +60,21 @@ pub struct S3RequestMetrics {
     pub other: RequestOutcomes,
 }
 
+impl S3RequestMetrics {
+    /// Fold one received event into a separate diagnostic snapshot for
+    /// reconciliation. Never add this total to the service's counters.
+    pub fn record_attempt(&mut self, event: S3RequestAttempt) {
+        event.operation.outcomes(self).record(event.status);
+    }
+}
+
 /// Host-owned counter for one enrolled read or an intentional group of reads.
 /// Share a handle across tiles and retain it when a read fails or is cancelled.
 #[derive(Clone, Debug, Default)]
-pub struct S3RequestMeter(Arc<Mutex<S3RequestMetrics>>);
+pub struct S3RequestMeter {
+    metrics: Arc<Mutex<S3RequestMetrics>>,
+    events: Option<Arc<Events>>,
+}
 
 thread_local! {
     // A synchronous host activates the meter only while it drives the reader.
@@ -57,6 +82,7 @@ thread_local! {
     static ACTIVE_CAPTURE: RefCell<Option<S3RequestMeter>> = const { RefCell::new(None) };
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn begin_request_capture() -> bool {
     ACTIVE_CAPTURE.with_borrow_mut(|current| {
         if current.is_some() {
@@ -67,22 +93,53 @@ pub(crate) fn begin_request_capture() -> bool {
     })
 }
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn end_request_capture() -> Option<S3RequestMetrics> {
     ACTIVE_CAPTURE
         .with_borrow_mut(Option::take)
         .map(|meter| meter.snapshot())
 }
 
-type Operation = fn(&mut S3RequestMetrics) -> &mut RequestOutcomes;
+impl S3Operation {
+    fn outcomes(self, metrics: &mut S3RequestMetrics) -> &mut RequestOutcomes {
+        match self {
+            Self::WholeGet => &mut metrics.whole_get,
+            Self::RangeGet => &mut metrics.range_get,
+            Self::Head => &mut metrics.head,
+            Self::List => &mut metrics.list,
+            Self::Other => &mut metrics.other,
+        }
+    }
+}
 
 impl S3RequestMeter {
+    /// Use a dedicated bounded channel per trace. Drain concurrently for
+    /// large reads. Snapshot counters and events describe the same traffic.
     #[must_use]
-    pub fn snapshot(&self) -> S3RequestMetrics {
-        *self.0.lock().unwrap()
+    pub fn forwarding(tx: std::sync::mpsc::SyncSender<S3RequestAttempt>) -> Self {
+        Self {
+            events: Some(Arc::new(Events::new(tx))),
+            ..Self::default()
+        }
     }
 
-    fn start(&self, operation: Operation) -> Attempt<'_> {
-        operation(&mut self.0.lock().unwrap()).in_flight += 1;
+    /// Sticky across clones on full or disconnected queues. Reconcile only
+    /// after all bodies have finished or dropped and the queue has drained.
+    /// Zero in-flight attempts can still have open response bodies.
+    #[must_use]
+    pub fn attempts_lost(&self) -> bool {
+        self.events.as_ref().is_some_and(|events| events.lost())
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> S3RequestMetrics {
+        *crate::lock::lock(&self.metrics)
+    }
+
+    fn start(&self, operation: S3Operation) -> Attempt<'_> {
+        operation
+            .outcomes(&mut crate::lock::lock(&self.metrics))
+            .in_flight += 1;
         Attempt {
             meter: self,
             operation,
@@ -93,39 +150,56 @@ impl S3RequestMeter {
 
 struct Attempt<'a> {
     meter: &'a S3RequestMeter,
-    operation: Operation,
+    operation: S3Operation,
     status: Option<u16>,
 }
 
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        let mut metrics = self.meter.0.lock().unwrap();
-        let outcomes = (self.operation)(&mut metrics);
-        outcomes.in_flight -= 1;
-        match self.status {
-            Some(200..=299) => outcomes.http_2xx += 1,
-            Some(300..=399) => outcomes.http_3xx += 1,
-            Some(400..=499) => outcomes.http_4xx += 1,
-            Some(500..=599) => outcomes.http_5xx += 1,
-            _ => outcomes.unknown += 1,
+impl Attempt<'_> {
+    fn received(mut self, response: HttpResponse) -> HttpResponse {
+        self.status = Some(response.status().as_u16());
+        let operation = self.operation;
+        let meter = self.meter;
+        drop(self);
+        match &meter.events {
+            Some(events) => events.response(operation, response),
+            None => response,
         }
     }
 }
 
-fn classify(request: &HttpRequest) -> Operation {
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        let mut metrics = crate::lock::lock(&self.meter.metrics);
+        let outcomes = self.operation.outcomes(&mut metrics);
+        outcomes.in_flight -= 1;
+        outcomes.record(self.status);
+        drop(metrics);
+        if self.status.is_none() {
+            if let Some(events) = &self.meter.events {
+                events.send(S3RequestAttempt {
+                    operation: self.operation,
+                    status: None,
+                    response_bytes: S3ResponseBytes::NoResponse,
+                });
+            }
+        }
+    }
+}
+
+fn classify(request: &HttpRequest) -> S3Operation {
     match request.method().as_str() {
-        "HEAD" => |m| &mut m.head,
+        "HEAD" => S3Operation::Head,
         "GET"
             if request
                 .uri()
                 .query()
                 .is_some_and(|query| query.split('&').any(|part| part == "list-type=2")) =>
         {
-            |m| &mut m.list
+            S3Operation::List
         }
-        "GET" if request.headers().contains_key("range") => |m| &mut m.range_get,
-        "GET" => |m| &mut m.whole_get,
-        _ => |m| &mut m.other,
+        "GET" if request.headers().contains_key("range") => S3Operation::RangeGet,
+        "GET" => S3Operation::WholeGet,
+        _ => S3Operation::Other,
     }
 }
 
@@ -161,10 +235,12 @@ impl HttpService for MeteredService {
             return self.inner.call(request);
         };
         Box::pin(async move {
-            let mut attempt = meter.start(classify(&request));
-            let response = self.inner.call(request).await;
-            attempt.status = response.as_ref().ok().map(|res| res.status().as_u16());
-            response
+            let attempt = meter.start(classify(&request));
+            let response = self.inner.call(request).await?;
+            Ok(attempt.received(response))
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

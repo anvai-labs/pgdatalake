@@ -16,7 +16,7 @@ callbacks of `lakehouse_fdw` (`fdw_modify.c`, listed in the stock
 package's `SHARED_SOURCES` so both builds carry it), the `writable` table
 option and their fixtures. Do not modify the managed TableAM write path, the
 publisher or the Rust writer: this band reuses `pg_datalake_write_new`,
-`pg_datalake_write_push`, `pg_datalake_write_flush`, `pg_datalake_write_commit`,
+`pg_datalake_write_push`, `pg_datalake_write_commit`,
 `pg_datalake_write_commit_result_free` and `pg_datalake_write_free` unchanged.
 [Spec 17](../17-anvai-lake-product.md#3-visibility-contract-and-customer-workflow)
 keeps the product decision — direct writes, no publication coalescing; its
@@ -58,7 +58,7 @@ same independent-oracle discipline as the managed COW profile.
 | Credentials | The `USER MAPPING` of the role core checked for the relation (`checkAsUser`, else the session user) — the same identity the scan path uses. Storage credentials come from that mapping; nothing is stored in `reloptions` or foreign-table options, so `pg_dump` stays secret-free. |
 | Release | The write session is owned by the executor's query context with a memory-context callback plus a transaction callback: a cancelled statement, `statement_timeout`, ERROR or abort releases the native session. Objects uploaded by an aborted transaction are orphans under the table location and follow spec 07 §2's orphan rule; they are never referenced by a snapshot. *(Amended 2026-12-08, §7: the entry that owns the session lives under `TopTransactionContext`, beyond any executor context, and the transaction callback alone releases it on every end of the transaction.)* |
 | Batching | *(Added 2026-12-08, §7.)* `COPY` and batched `INSERT` stage 1000 rows per `ExecForeignBatchInsert`; the per-row path is used for a `RETURNING` list, a `WITH CHECK OPTION` and BEFORE/AFTER ROW INSERT triggers — the conditions `postgres_fdw` applies, because core's batched path projects no RETURNING rows. |
-| File size | *(Added 2026-12-08, §7.)* The fork honors `lakehouse.target_file_size` as the managed path does; the stock package has no such GUC and uses the writer's 128 MB default. |
+| File size | Local and Iceberg table options over backend defaults, both packages. See [05d](05d-parquet-emission.md). |
 
 ## 3. Refusals and errors
 
@@ -153,6 +153,9 @@ the amendment where it changes one.
 5. **Commit order is first-write order**, so a failing table leaves exactly
    the earlier ones committed and the error names them (F10); the hash that
    holds the entries does not decide.
+   The same error context covers a later buffered rollover, row rendering
+   or cancellation before the next catalog request. A lost commit reply
+   retains 40003. Do not retry earlier tables blindly. (2026-12-13)
 6. **The commit bound is pinned at 3 retries** (the managed path's number);
    `lakehouse.commit_retries` remains a GUC to add for both faces together.
    *(Landed 2026-12-09: the GUC exists — `lakehouse.commit_retries`, an
@@ -193,11 +196,9 @@ the amendment where it changes one.
    path for `RETURNING`, `WITH CHECK OPTION`, row triggers, a zero-column
    table), because core's batched insert projects no `RETURNING` rows —
    a batched `INSERT … RETURNING` would return nothing.
-10. **The file-size rollover needs 32 MB of the writer's estimate.** A fresh
-    session estimates 64 bytes per row until its first file teaches it the
-    real average, so one COPY crosses the boundary only with more than
-    `lakehouse.target_file_size / 64` rows at the GUC's minimum (524288 at
-    32 MB); F3 pins that (530000 rows → two files in one snapshot).
+10. **2026-12-13.** [05d](05d-parquet-emission.md) sizes encoded output.
+    F3 checks compressible COPY data on both packages. Section 8 type
+    equality and the checked role remain mandatory.
 11. **Cell values the shared codec refuses** (an infinite date or timestamp,
     NaN floats, a type outside the primitive mapping) are refused at the
     commit, with the managed path's messages — the codec is shared verbatim,
@@ -222,12 +223,9 @@ the amendment where it changes one.
     round 2: the earlier wording claimed a hash-ordered commit "cannot pass
     by the luck of one OID draw", which overstated the same-bucket case.)*
 
-15. **Above `lakehouse.direct_stage_max_size` the rows stream into the
-    writer** (module 05c): one file per subtransaction run, discarded by
-    subtransaction id on abort, so F2's pruning stays exact and memory is
-    bounded by `lakehouse.target_file_size` to within a small constant
-    instead of the row count. Below the threshold everything above is
-    unchanged.
+15. Above `lakehouse.direct_stage_max_size` an owner can span several files.
+    Discard every file for an aborted subtransaction. [05d](05d-parquet-emission.md)
+    describes separate encoder, spool and upload budgets.
 
 ## 8. Follow-ups
 
@@ -269,3 +267,26 @@ amended text stays in place with its dated note.
 | §7 item 14: a hash-ordered commit "cannot pass by the luck of one OID draw" | 2026-12-09, #225 | Same-bucket pairs iterate in insertion order and catch nothing; about 7/8 per pair, (1/8)^6 for six pairs. |
 | §7 item 6: the commit bound pinned at 3, no GUC | 2026-12-09 | `lakehouse.commit_retries` (default 3) read at every append commit on both faces and by the publisher. |
 | §7 item 7: `AssertCurrentSchemaId` only on overwrites | 2026-12-09 | Every commit asserts the fresh base's current schema id and the default spec id (§7 item 7's landed note). |
+
+## Superseded
+
+**2026-12-13.** The fresh-session estimate was input-independent and could overfill or fragment files.
+
+10. **The file-size rollover needs 32 MB of the writer's estimate.** A fresh
+    session estimates 64 bytes per row until its first file teaches it the
+    real average, so one COPY crosses the boundary only with more than
+    `lakehouse.target_file_size / 64` rows at the GUC's minimum (524288 at
+    32 MB); F3 pins that (530000 rows → two files in one snapshot).
+
+**2026-12-13.** The original cost and acceptance assumptions below
+used a file target as a memory budget. Group and upload limits now
+control the writer independently on both packages.
+
+| File size | *(Added 2026-12-08, §7.)* The fork honors `lakehouse.target_file_size` as the managed path does; the stock package has no such GUC and uses the writer's 128 MB default. |
+
+15. **Above `lakehouse.direct_stage_max_size` the rows stream into the
+    writer** (module 05c): one file per subtransaction run, discarded by
+    subtransaction id on abort, so F2's pruning stays exact and memory is
+    bounded by `lakehouse.target_file_size` to within a small constant
+    instead of the row count. Below the threshold everything above is
+    unchanged.

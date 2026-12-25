@@ -1,6 +1,40 @@
-# Stock PostgreSQL 19 FDW
+# Stock PostgreSQL FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19 installation with PGXS and server headers. It registers the `lakehouse` extension (version `1.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19, 18 (18.4 or later) or 17 (17.6 or later) installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard, the join-count estimates and the table answers kept across statements; PostgreSQL 17 also omits the CTE pivot, the CTE predicate pushdown, grouped membership and the distinct refresh; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The release artifacts and the container quickstart below are PostgreSQL 19 only. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+
+## Quickstart with containers
+
+With Docker and its compose plugin on an amd64 machine, from the repository root:
+
+```sh
+docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait
+docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml exec postgres psql -U postgres
+```
+
+The first command builds [the image](docker/Dockerfile) (the official `postgres:19` image plus this extension; the Rust build takes several minutes) and starts it beside a Lakekeeper REST catalog and a SeaweedFS S3-compatible store. It leaves one empty Iceberg table, `demo.events`, attached as the foreign table `events`:
+
+```sql
+INSERT INTO events SELECT g, now() FROM generate_series(1, 1000) g;
+SELECT count(*), min(at) FROM events;
+```
+
+Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens on `127.0.0.1:55432`; set `QUICKSTART_PGPORT` to use another port. If the port is taken, `up` fails at the `postgres` service: choose a free port and run `up` again with `--force-recreate`. The stack's network is `10.213.83.0/24`; if that range is in use on your network, export `QUICKSTART_SUBNET` with another one, and keep it exported with the same value for every later command on the stack: a command that sees another value replaces the network under the running containers. Every credential in that stack is a demo value: use it for a trial on one machine, never against a real store or catalog. `docker compose -f … down --volumes` removes it.
+
+## Package artifacts
+
+`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry, and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same on pull requests that touch the package or its sources:
+
+| Artifact | Content |
+|---|---|
+| `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode), as built against the PostgreSQL 19 packages of the official image on Debian 13. The module needs that release's C library: it does not load on Debian 12. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL 19 from the PostgreSQL apt repository. |
+| `anvai-lake-fdw-<label>-source.zip` | The committed sources this package builds from. |
+| `SHA256SUMS` | Checksums of both. |
+
+`scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres:19` container that way and creates the extension.
+
+Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically, and neither the image nor the tarball carries their licence notices yet, so these artifacts are for testing a build, not for redistribution. Publishing waits for those notices and for a release rule in [RULES](../../../../../specs/lakehouse/RULES.md).
+
+## Build from source
 
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
 
@@ -23,10 +57,109 @@ CREATE FOREIGN TABLE events_at_snapshot (id bigint) SERVER analytics
 SELECT id FROM events_at_snapshot ORDER BY id;
 ```
 
-Direct appends are opt-in per foreign table (`OPTIONS (writable 'true')`) and append-only: `INSERT` and `COPY FROM` stage their rows for the transaction and commit one Iceberg append snapshot per table at PostgreSQL's pre-commit, through the same writer the managed distribution uses. `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused, as does every write to a table without the option. The commit unit is the transaction, so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot; every transaction pays its own object-store round trips and produces its own files ([module 05b](../../../../../specs/lakehouse/modules/05b-fdw-direct-writes.md)). The `fdw-direct-write-check.py --stock` fixture qualifies the band on this package; this package has no `lakehouse.target_file_size` setting and rolls data files at the managed distribution's default; `lakehouse.commit_retries` (default 3) bounds the attempts an append commit makes after a requirement conflict, and `lakehouse.direct_stage_max_size` (default 256 MB) the memory a direct append stages before streaming rows into the writer, as on the managed distribution.
+Direct appends are opt-in per foreign table (`OPTIONS (writable 'true')`) and append-only: `INSERT` and `COPY FROM` stage their rows for the transaction and commit one Iceberg append snapshot per table at PostgreSQL's pre-commit, through the same writer the managed distribution uses. `UPDATE`, `DELETE`, `TRUNCATE` and `MERGE` stay refused, as does every write to a table without the option. The commit unit is the transaction, so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` leave no snapshot; every transaction pays its own object-store round trips and produces its own files ([module 05b](../../../../../specs/lakehouse/modules/05b-fdw-direct-writes.md)). The `fdw-direct-write-check.py --stock` fixture qualifies the band on this package; the [writer options](../../../../../specs/lakehouse/modules/05d-parquet-emission.md) include `lakehouse.target_file_size`; `lakehouse.commit_retries` (default 3) bounds the attempts an append commit makes after a requirement conflict, and `lakehouse.direct_stage_max_size` (default 256 MB) the memory a direct append stages before streaming rows into the writer, as on the managed distribution.
 
-Omit `snapshot_id` to resolve the current table state at execution. A stock read uses foreign table options. Native `FOR ... AS OF` grammar belongs to the fork. The package exposes serial foreign scans. Parallel workers require a separate proof of shared table UUID and snapshot identity across ref movement, including an empty ref. Existing stock 1.0-fdw installations can run `ALTER EXTENSION lakehouse UPDATE` after installing the package. Cross-flavor in-place upgrades remain unsupported. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
+The package also ships [explicit distinct maintenance](../../../../../specs/lakehouse/08-maintenance.md#41-refresh-clustered-integer-keys)
+for UUID-bound, snapshot-pinned foreign tables, the privileged, read-only
+`lakehouse.cache_delivery_stats(boolean)` counters for backend or server
+range delivery, [pinned file repair](../../../../../specs/lakehouse/08-maintenance.md#21-pinned-replacement)
+for writable foreign tables (a standalone SELECT with an explicit snapshot;
+the default is a dry run) and [owner file inventory and health](../../../../../specs/lakehouse/modules/08-file-inventory.md)
+(each call checks ownership and uses the caller's mapping). The
+administrator grants EXECUTE on each explicitly; the ordinary ANALYZE path
+is unchanged.
 
-For an ordinary serial scan PostgreSQL supplies the role whose privileges apply to the foreign table. An owner-rights view uses the owner mapping, while a security-invoker view uses the caller mapping. The FDW resolves the mapping at execution, including when a generic prepared plan is reused. Plan sizing uses local statistics if available and PostgreSQL’s foreign-table estimate otherwise. This trades remote cardinality estimates for local planning. EXPLAIN can still start a scan to produce its execution diagnostics.
+Omit `snapshot_id` to resolve the current table state at execution. A stock read uses foreign table options. Native `FOR ... AS OF` grammar belongs to the fork.
+
+PostgreSQL can choose a serial or parallel foreign scan. For a parallel scan, the leader shares its [pinned task list](../../../../../specs/lakehouse/modules/02-iceberg-reader.md#fdw-scan-ownership) with the workers. Workers use that plan even if the catalog ref moves. A plan with no snapshot returns zero rows.
+
+The pre-release versions 1.0-fdw through 1.5-fdw collapsed into 0.1-fdw (2026-12-17): an installation at 1.5-fdw runs `ALTER EXTENSION lakehouse UPDATE` after installing the package; an earlier one updates to 1.5-fdw with its own package first, or drops and re-creates the extension. Cross-flavor in-place upgrades remain unsupported. The first live fixture covers a Lakekeeper REST catalog, S3-compatible storage, v2 position deletes and a schema-only dump/restore. See the [release gates](../../../../../specs/lakehouse/modules/08a-core-release-gates.md) for the remaining qualification work.
+
+For an ordinary serial scan PostgreSQL supplies the role whose privileges apply to the foreign table. An owner-rights view uses the owner mapping, while a security-invoker view uses the caller mapping. The FDW resolves the mapping at execution, including when a generic prepared plan is reused.
+
+With the planner hooks loaded, `lakehouse.stats_source` defaults to `dynamic`. Even plain `EXPLAIN` can fetch catalog and manifest metadata for eligible tables during planning. It skips scan execution. For local estimates, set `lakehouse.stats_source` to `recorded` and keep `lakehouse.plan_rows_mode` at `default`. See [planner statistics sources](../../../../../specs/lakehouse/modules/06d-planner-statistics-sources.md) for fallback behavior.
 
 The additive v1 smoke check `view_mapping_roles` exercises both view modes and dropping the owner mapping between executions at one explicit pin. The positive result covers SQL mapping selection. Storage-root isolation, shared cache authorization, and hosted routing require their own evidence.
+
+## Correlated aggregate rewrite (on by default)
+
+Since 2026-12-17, stock PG19 enables `lakehouse.agg_pullup` by default, as
+the fork does. PostgreSQL runs a correlated aggregate subquery once per
+outer row, and over a lakehouse foreign table each run re-reads and
+re-decodes the inner table's files. The rewrite replaces those runs with one grouped scan
+([why](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#why-object-storage-needs-the-rewrite)).
+It applies only to this extension's foreign tables. Another handler's
+tables, and parents whose scans may expand to inheritance children, keep
+their ordinary plans. A CTE keeps its plan too when it reads either
+one, a partitioned table, another CTE or a function in `FROM`, and so
+does a CTE that reads no lakehouse table. Local tables may join a
+lakehouse table in the CTE. The rewrite changes only the correlated
+subquery; other tables in the outer query keep their scans. The same setting also controls the count-existence
+rewrite.
+
+The default takes effect only once the module is loaded **before
+planning**. The first statement that loads the FDW lazily is planned
+without the hook and keeps its per-row subquery. Preload the module with
+`session_preload_libraries = 'anvai_lake_fdw'` (or `shared_preload_libraries`)
+so every statement gets the rewrite. `SET lakehouse.agg_pullup = off`
+restores PostgreSQL's plan.
+
+## Opt-in CTE pivot
+
+Stock PG19 and PG18 leave `lakehouse.cte_pivot` off by default; PG17 does not have it, and a `SET` there is accepted as a placeholder that nothing reads. To try the shared
+rewrite on eligible grouped CTE self-joins, load the module in the backend
+**before planning**. An administrator can use a session preload or run
+
+```sql
+LOAD 'anvai_lake_fdw';
+SET lakehouse.cte_pivot = on;
+```
+
+When upgrading from `lakehouse.q4_pivot`, update session defaults and
+[verify the registered name in pg_settings](../../../../../specs/lakehouse/modules/06-sql-and-packaging.md#renamed-settings).
+Stock PostgreSQL can accept and display the old name as an inert placeholder.
+
+The first statement that causes PostgreSQL to load the FDW can already be
+in planning. A custom setting alone cannot install the hook. Check
+`EXPLAIN (VERBOSE, COSTS OFF)` for filtered aggregates and, when the
+branches merge, `any_value`. Local dimensions can join a lakehouse fact
+table. Heap-only CTEs and CTEs that name another FDW handler keep their
+ordinary plans. Parent scans that may expand to partitions or inheritance
+children also keep the ordinary plan, even when every child is local.
+An explicit `ONLY` scan avoids that expansion.
+
+The planner checks the switch and handler identity when it builds a plan.
+After switching settings, renaming the handler or changing its extension
+membership, run `DISCARD PLANS` in each affected session or reconnect.
+Otherwise an existing generic plan can retain the old choice.
+
+Review [entry 3](../../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#5-remedy-registry-l1)
+before enabling the rewrite. Grouping can change floating-point addition
+order and a default CTE can skip unrequested years. Use exact decimal
+inputs for reproducible totals and `AS MATERIALIZED` to retain an explicit
+evaluation fence. The [stock fixture](../../../../test/lakehouse/fixtures/stock-pivot-check.py)
+checks the shipped q4, q11 and query78 SQL against DuckDB on a disposable database.
+
+## Choosing the Parquet decode batch size
+
+A server administrator can set `lakehouse.decode_batch_rows` in PostgreSQL
+configuration or override it for a session. Load the module first to validate
+the value immediately. For a transaction-scoped experiment use
+
+```sql
+LOAD 'anvai_lake_fdw';
+BEGIN;
+SET LOCAL lakehouse.decode_batch_rows = 131072;
+SHOW lakehouse.decode_batch_rows;
+-- Run the foreign scan here.
+ROLLBACK;
+SHOW lakehouse.decode_batch_rows;
+```
+
+The default and minimum are 1,024 rows. The maximum is 131,072. Use
+`RESET lakehouse.decode_batch_rows` after a session override. The setting is
+privileged (PGC_SUSET). It applies when a scan opens. Larger batches can
+delay first output and cancellation. If a target exceeds the first row
+group, range requests and bytes read can increase. A projection containing a
+Boolean, variable-width, nested or missing field retains the default.
+Measure memory, I/O and latency per worker before raising the server default. See the [shared reader policy](../../../../../specs/lakehouse/23-reader-reuse.md#parquet-decode-batches).

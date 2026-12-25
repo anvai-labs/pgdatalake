@@ -21,6 +21,7 @@ extern const char *lakehouse_iceberg_type_name(Form_pg_attribute attr);
 extern char *lakehouse_build_schema_json(TupleDesc tupdesc);
 
 /* one cell of the typed row-JSON (values the FFI parses, slice 27b-i) */
+extern void lakehouse_row_to_utf8(StringInfo row);
 extern void lakehouse_append_cell_json(StringInfoData *buf, Form_pg_attribute attr,
 									   Datum v, bool isnull);
 

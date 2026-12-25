@@ -7,13 +7,14 @@
 
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_type_d.h"
+#include "commands/extension.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
-#include "optimizer/planner.h"
 #include "parser/parse_oper.h"
 #include "parser/parsetree.h"
 #include "utils/date.h"
@@ -26,20 +27,22 @@
 #include "utils/typcache.h"
 
 #include "lakehouse_fdw.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
+#endif
 
 /*
  * operator gate for the correlated-aggregate pullup rewrite (spec 19 §5
- * remedy registry): ON by default; OFF restores the per-row SubPlan for
- * the q1/q6 shapes so A/B receipts (pullup x relsize, §6.5) can attribute
- * wins and an operator has an escape hatch if a shape misbehaves. This is
- * an OPERATOR gate only — it never participates in admission decisions
- * (the L2 doctrine: estimates and models never enable or disable rewrites).
+ * remedy registry): ON by default in the fork and the stock package alike.
+ * PostgreSQL has no decorrelated plan for a correlated scalar aggregate, so
+ * the gap is the same on stock PG19 (spec 19, "Why object storage needs the
+ * rewrite"). OFF restores the per-row SubPlan for A/B receipts and is an
+ * operator escape hatch if a shape misbehaves. This is an OPERATOR gate
+ * only — it never participates in admission decisions (the L2 doctrine:
+ * estimates and models never enable or disable rewrites).
  */
-#ifdef LAKEHOUSE_STOCK_FDW
-static bool lakehouse_agg_pullup_enabled = false;
-#else
 static bool lakehouse_agg_pullup_enabled = true;
-#endif
 
 void
 lakehouse_agg_pullup_guc_init(void)
@@ -58,7 +61,8 @@ lakehouse_agg_pullup_guc_init(void)
  * Correlated-aggregate pullup (TPC-DS q1, q6 and q35)
  * ---------------------------------------------------------------------------
  * Shape: c1.t > (SELECT avg(c2.x) * k FROM cte c2 WHERE c2.key = c1.key)
- * where cte is a CTE of THIS query whose body scans a foreign table,
+ * where cte is a CTE of THIS query whose body scans one of this
+ * extension's tables (see pullup_source and cte_body_in_scope),
  * referenced multiply (c1 is a CTE Scan of the same CTE), correlated by
  * btree-equality conjuncts only. The subplan re-scans the materialized
  * CTE tuplestore per outer row — O(outer x ctr). Rewrite: pull the
@@ -71,9 +75,11 @@ lakehouse_agg_pullup_guc_init(void)
  * or multi-level correlation, subselects with group/having/limit/
  * window/DML/TargetSRF, correlated targetlist Vars or sublinks,
  * non-strict outer comparison, OR/NOT-wrapped sublinks, correlated
- * alias off the top-level fromlist, parallel mode. Gate: only CTEs
- * whose body scans a foreign table (the per-row cost is catastrophic
- * there; local heap CTEs keep stock planning).
+ * alias off the top-level fromlist, parallel mode. Gate: only CTEs whose
+ * body reads one of this extension's tables (foreign, or managed in the
+ * fork) and no other handler's foreign table, inheritance or partition
+ * parent, other CTE, or function in FROM (the per-row cost is high there;
+ * local-only CTEs keep stock planning).
  */
 typedef struct AggPullupContext
 {
@@ -105,9 +111,69 @@ static bool match_agg_sublink_shape(SubLink *sl, Query *parse,
 static Node *fix_corr_eq_vars(Node *node, void *context);
 static Node *replace_sublink_mutator(Node *node, void *context);
 
+/*
+ * A foreign table this extension reads. A loaded library plans every
+ * statement in the backend, so another handler's foreign table keeps
+ * PostgreSQL's plan, as in the count-existence and pivot rewrites. A scan
+ * that may expand to inheritance children declines too, as there: a child
+ * can belong to another handler.
+ */
+static bool
+lakehouse_foreign_rte(RangeTblEntry *rte)
+{
+	Oid			extid;
+
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_FOREIGN_TABLE)
+		return false;
+	if (rte->inh && has_subclass(rte->relid))
+		return false;
+	extid = get_extension_oid("lakehouse", true);
+	return OidIsValid(extid) && lakehouse_is_fdw_relation(rte->relid, extid);
+}
+
+/*
+ * A relation the rewrite reads: one of this extension's foreign tables and,
+ * on the fork, a table of its lakehouse access method. A managed table's
+ * data is Iceberg too, and the rewrite is a logical one: both reads of the
+ * grouped input see the statement's one snapshot, whatever stores the rows.
+ * A scan that may expand to inheritance children declines, as for a foreign
+ * table.
+ */
+static bool
+pullup_source(RangeTblEntry *rte)
+{
+	if (rte == NULL || rte->rtekind != RTE_RELATION)
+		return false;
+	if (lakehouse_foreign_rte(rte))
+		return true;
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (rte->relkind == RELKIND_RELATION)
+		return !(rte->inh && has_subclass(rte->relid)) &&
+			lakehouse_rel_is_managed(rte->relid);
+#endif
+	return false;
+}
+
+/*
+ * What a CTE body reads. The body qualifies when it reads at least one of
+ * this extension's tables (pullup_source) and nothing the rewrite must leave
+ * alone: another handler's foreign table, a scan that may expand to
+ * inheritance or partition children, a reference to another CTE (whose
+ * body this walk does not see), or a function in FROM (which can read any
+ * table, and an inlined SQL function plans its body), as in the pivot
+ * rewrite. Local tables may join it.
+ */
+typedef struct CteBodyScope
+{
+	bool		lakehouse;		/* reads one of this extension's tables */
+	bool		ineligible;		/* reads a relation that must keep its plan */
+} CteBodyScope;
+
 static bool
 foreign_rte_walker(Node *node, void *context)
 {
+	CteBodyScope *scope = (CteBodyScope *) context;
+
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
@@ -119,13 +185,39 @@ foreign_rte_walker(Node *node, void *context)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-			if (rte->rtekind == RTE_RELATION &&
-				rte->relkind == RELKIND_FOREIGN_TABLE)
+			if (rte->rtekind == RTE_CTE || rte->rtekind == RTE_FUNCTION)
+			{
+				/*
+				 * stop: another CTE's body is not walked, and a function can
+				 * read any table (an inlined SQL function plans its body)
+				 */
+				scope->ineligible = true;
 				return true;
+			}
+			if (rte->rtekind != RTE_RELATION)
+				continue;
+			if (pullup_source(rte))
+				scope->lakehouse = true;
+			else if (rte->relkind == RELKIND_FOREIGN_TABLE ||
+					 (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
+								   has_subclass(rte->relid))))
+			{
+				scope->ineligible = true;
+				return true;	/* stop: the body keeps its plan */
+			}
 		}
 		return query_tree_walker(q, foreign_rte_walker, context, 0);
 	}
 	return expression_tree_walker(node, foreign_rte_walker, context);
+}
+
+static bool
+cte_body_in_scope(Query *body)
+{
+	CteBodyScope scope = {false, false};
+
+	(void) foreign_rte_walker((Node *) body, &scope);
+	return scope.lakehouse && !scope.ineligible;
 }
 
 typedef struct SublReplaceCtx
@@ -238,7 +330,8 @@ is_corr_equality(OpExpr *op, int outer_rtindex, int inner_rtindex,
 
 /*
  * Subselect shape gate: CMD_SELECT, single RTE_CTE from item resolving
- * to a CTE of this (top-level) query whose body scans a foreign table,
+ * to a CTE of this (top-level) query whose body is in scope (see
+ * cte_body_in_scope),
  * no group/having/limit/window/distinct/setops/TargetSRF, no volatile
  * functions, single targetlist entry holding an aggregate with no
  * outer-level Vars and no sublinks inside it, WHERE = conjuncts of
@@ -322,12 +415,14 @@ joined_input_operand(Node *node)
 	return false;
 }
 
-static bool
-joined_input_local_qual(Node *node)
+bool
+lakehouse_joined_input_qual(Node *node)
 {
 	OpExpr	   *op;
 	Node	   *left;
 	Node	   *right;
+
+	check_stack_depth();
 
 	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR)
 	{
@@ -335,7 +430,7 @@ joined_input_local_qual(Node *node)
 
 		foreach(lc, ((BoolExpr *) node)->args)
 		{
-			if (!joined_input_local_qual(lfirst(lc)))
+			if (!lakehouse_joined_input_qual(lfirst(lc)))
 				return false;
 		}
 		return true;
@@ -446,7 +541,7 @@ match_joined_agg_quals(Query *sq, AggPullupContext *ctx, Node *expr)
 
 		if (!tle_has_outer_var_or_sublink_walker(qual, NULL))
 		{
-			if (!joined_input_local_qual(qual))
+			if (!lakehouse_joined_input_qual(qual))
 			{
 				elog(DEBUG1, "agg-pullup: joined input has an unsupported local predicate");
 				return false;
@@ -576,8 +671,7 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			if (!IsA(lfirst(fc), RangeTblRef))
 				return decl(__LINE__);
 			source = rt_fetch(lfirst_node(RangeTblRef, fc)->rtindex, sq->rtable);
-			if (source->rtekind != RTE_RELATION ||
-				source->relkind != RELKIND_FOREIGN_TABLE ||
+			if (!pullup_source(source) ||
 				source->lateral || source->securityQuals)
 				return decl(__LINE__);
 		}
@@ -593,9 +687,10 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * v2: the subselect source is either a CTE of this query (q1 family) or a
-	 * bare FOREIGN TABLE (the q6 family: item is a foreign table, not a CTE).
-	 * Local heap sources keep stock planning. An inner WITH in the subselect
-	 * declines (name-shadowing ambiguity, M2/13-review).
+	 * bare table of this extension, foreign or managed (the q6 family: item
+	 * is such a table, not a CTE). Local heap sources keep stock planning. An
+	 * inner WITH in the subselect declines (name-shadowing ambiguity,
+	 * M2/13-review).
 	 */
 	if (!ctx->joined_input && rte->rtekind == RTE_CTE)
 	{
@@ -622,10 +717,11 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			return decl(__LINE__);
 
 		/*
-		 * the CTE body must scan a foreign table: the per-row rescans are
-		 * catastrophic there; local CTEs keep stock planning
+		 * the CTE body must scan one of this extension's tables (the per-row
+		 * rescans are expensive there) and nothing the rewrite must leave
+		 * alone; local-only CTEs keep stock planning
 		 */
-		if (!foreign_rte_walker((Node *) cte->ctequery, NULL))
+		if (!cte_body_in_scope(castNode(Query, cte->ctequery)))
 			return decl(__LINE__);
 
 		/* locate the outer CTE alias among the outer rtable entries */
@@ -644,15 +740,14 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 		if (!found_outer_rte)
 			return decl(__LINE__);
 	}
-	else if (rte->rtekind == RTE_RELATION &&
-			 rte->relkind == RELKIND_FOREIGN_TABLE)
+	else if (pullup_source(rte))
 	{
 		/*
-		 * bare foreign table (q6 family): the outer reference is whichever
-		 * rtable entry the correlation equalities point at, derived from the
-		 * WHERE conjuncts below. No same-table requirement: the equivalence
-		 * holds for any outer table joined on the correlation keys (the
-		 * aggregate reads the inner table only).
+		 * bare foreign or managed table (q6 family): the outer reference is
+		 * whichever rtable entry the correlation equalities point at, derived
+		 * from the WHERE conjuncts below. No same-table requirement: the
+		 * equivalence holds for any outer table joined on the correlation
+		 * keys (the aggregate reads the inner table only).
 		 */
 	}
 	else
@@ -683,11 +778,11 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 
 	/*
 	 * WHERE: conjuncts of correlated equalities only (>= 1). For the
-	 * bare-foreign-table path the outer alias is not known yet — derive it
-	 * from the level-1 Vars in the conjuncts first: all outer references must
-	 * name ONE rtable entry, whose RTE must itself be a foreign table (the
-	 * correlation keys join the outer rows to the inner aggregate; the
-	 * subselect reads the inner table only).
+	 * bare-table path the outer alias is not known yet — derive it from the
+	 * level-1 Vars in the conjuncts first: all outer references must name ONE
+	 * rtable entry, whose RTE must itself be one of this extension's tables,
+	 * foreign or managed (the correlation keys join the outer rows to the
+	 * inner aggregate; the subselect reads the inner table only).
 	 */
 	if (sq->jointree->quals == NULL)
 		return decl(__LINE__);
@@ -761,10 +856,9 @@ match_agg_sublink_shape(SubLink *sl, Query *parse, AggPullupContext *ctx)
 			 */
 			RangeTblEntry *r = rt_fetch(outer_varno, parse->rtable);
 
-			if (r == NULL || r->rtekind != RTE_RELATION ||
-				r->relkind != RELKIND_FOREIGN_TABLE)
+			if (!pullup_source(r))
 			{
-				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not foreign (kind=%d rel=%c)",
+				elog(DEBUG1, "agg-pullup: foreign-path outer RTE %d not a lakehouse source (kind=%d rel=%c)",
 					 outer_varno, r ? (int) r->rtekind : -1,
 					 r ? r->relkind : '?');
 				return decl(__LINE__);
@@ -1112,18 +1206,47 @@ apply_agg_pullup(Query *parse, const AggPullupMatch *match)
 }
 
 
-void
-lakehouse_agg_pullup(Query *parse)
+/*
+ * One query level: the match, the count/EXISTS rewrite, or the descent
+ * through a wrapper.  The gate and the statement-wide volatility check
+ * were taken at the root (lakehouse_agg_pullup).
+ */
+static void
+agg_pullup_query(Query *parse)
 {
 	AggPullupMatch match = {0};
+	RangeTblEntry *rte;
 
-	if (!lakehouse_agg_pullup_enabled || IsInParallelMode())
-		return;
 	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
-		parse->hasModifyingCTE || !parse->hasSubLinks || parse->jointree == NULL ||
-		parse->jointree->quals == NULL || parse->jointree->fromlist == NIL)
+		parse->hasModifyingCTE || parse->jointree == NULL ||
+		parse->jointree->fromlist == NIL)
 		return;
-	if (contain_volatile_functions((Node *) parse))
+
+	/*
+	 * A wrapper that adds nothing of its own (`SELECT count(*) FROM (<query>)
+	 * query`, the shape every harness and report uses) plans the inner query
+	 * on its own: the planner hook never sees it.  Take the rewrite down
+	 * through such wrappers, as deep as they nest.
+	 */
+	if (parse->jointree->quals == NULL)
+	{
+		if (list_length(parse->jointree->fromlist) == 1 &&
+			IsA(linitial(parse->jointree->fromlist), RangeTblRef))
+		{
+			rte = rt_fetch(linitial_node(RangeTblRef, parse->jointree->fromlist)->rtindex,
+						   parse->rtable);
+
+			if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+				IsA(rte->subquery, Query))
+			{
+				check_stack_depth();
+				agg_pullup_query(rte->subquery);
+			}
+		}
+		return;
+	}
+
+	if (!parse->hasSubLinks)
 		return;
 
 	/*
@@ -1136,23 +1259,23 @@ lakehouse_agg_pullup(Query *parse)
 		lakehouse_rewrite_count_exists(parse);
 }
 
-#ifdef LAKEHOUSE_STOCK_FDW
-static planner_hook_type previous_planner_hook;
-
-static PlannedStmt *
-lakehouse_fdw_planner(Query *parse, const char *query_string,
-					  int cursor_options, ParamListInfo params, ExplainState *es)
-{
-	lakehouse_agg_pullup(parse);
-	if (previous_planner_hook)
-		return previous_planner_hook(parse, query_string, cursor_options, params, es);
-	return standard_planner(parse, query_string, cursor_options, params, es);
-}
-
 void
-lakehouse_fdw_install_planner_hook(void)
+lakehouse_agg_pullup(Query *parse)
 {
-	previous_planner_hook = planner_hook;
-	planner_hook = lakehouse_fdw_planner;
+	if (!lakehouse_agg_pullup_enabled || IsInParallelMode())
+		return;
+	if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
+		parse->hasModifyingCTE || parse->jointree == NULL)
+		return;
+
+	/*
+	 * Volatility is a property of the whole statement (spec 19): a volatile
+	 * expression anywhere in it, a wrapper's target list or HAVING included,
+	 * keeps every SubPlan it holds.  Checked once here, before any descendant
+	 * is touched.
+	 */
+	if (contain_volatile_functions((Node *) parse))
+		return;
+
+	agg_pullup_query(parse);
 }
-#endif

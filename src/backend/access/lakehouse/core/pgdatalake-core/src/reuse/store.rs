@@ -3,10 +3,10 @@
 //! Iceberg writes a manifest, a manifest list and each metadata version
 //! under a name it never uses again; only the catalog pointer moves. The
 //! store keeps the bytes of such an object with the `ETag` the provider sent
-//! them with, so a later statement can ask the provider, for one byte,
-//! whether they are still the object's. Nothing here decides that: the
-//! validator (`reuse::validate`) asks, and serves what it holds only after
-//! the provider's 304 (R3).
+//! them with, so a later statement can ask the provider
+//! whether they are still the object's. The validator requires a matching
+//! prefix in automatic modes, or a qualified 304 in explicit
+//! validate mode (R3).
 //!
 //! An entry belongs to one principal, the storage authority a handle was
 //! opened for (endpoint, region, access key and secret, as a digest), its
@@ -18,8 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::reuse::scope::fingerprint;
-use crate::storage::S3Options;
+pub(crate) use crate::storage::identity::Authority;
 
 /// What a statement may reuse from earlier statements (spec 23 §6). `root`,
 /// which would serve the objects a validated `metadata.json` names without
@@ -30,7 +29,13 @@ pub(crate) enum ReuseMetadata {
     /// Nothing: every handle fetches every metadata object whole.
     Off,
     /// A handle's first read of a stored object asks the provider first.
+    #[cfg(feature = "host-integration")]
     Validate,
+    /// Verify actual one-byte body access and the returned identity.
+    Auto,
+    /// Require a checked If-Match prefix for automatic validation.
+    #[cfg(feature = "host-integration")]
+    AutoPrefix,
 }
 
 thread_local! {
@@ -39,52 +44,59 @@ thread_local! {
 
 /// Set what a statement may reuse across statements. Read at each read of a
 /// metadata object, as `lakehouse.cache_enabled` is.
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_mode(mode: ReuseMetadata) {
     MODE.with(|cell| cell.set(mode));
 }
 
 pub(crate) fn enabled() -> bool {
-    MODE.with(Cell::get) == ReuseMetadata::Validate
+    MODE.with(Cell::get) != ReuseMetadata::Off
+}
+
+pub(crate) fn automatic() -> bool {
+    MODE.with(Cell::get) == ReuseMetadata::Auto || prefix_enabled()
+}
+
+pub(super) fn prefix_enabled() -> bool {
+    #[cfg(feature = "host-integration")]
+    return MODE.with(Cell::get) == ReuseMetadata::AutoPrefix;
+    #[cfg(not(feature = "host-integration"))]
+    false
+}
+
+/// Eligibility filter, never a replacement for provider access or version checks.
+pub(crate) fn s3_validator(tag: &str) -> bool {
+    let Some(inner) = tag.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return false;
+    };
+    let (digest, parts) = inner
+        .split_once('-')
+        .map_or((inner, None), |(d, p)| (d, Some(p)));
+    digest.len() == 32
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && parts.is_none_or(|p| {
+            (1..=5).contains(&p.len())
+                && !p.starts_with('0')
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| (1..=10_000).contains(&n))
+        })
 }
 
 /// Tests share one process and run in parallel, so a test forces the mode
 /// on its own thread and never writes another test's.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_mode(mode: ReuseMetadata) -> ModeOverride {
     ModeOverride(MODE.with(|cell| cell.replace(mode)))
 }
 
 /// Restores the mode that `test_mode` replaced.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) struct ModeOverride(ReuseMetadata);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 impl Drop for ModeOverride {
     fn drop(&mut self) {
         MODE.with(|cell| cell.set(self.0));
-    }
-}
-
-/// The principal an entry belongs to: the storage connection identity as a
-/// digest, and the bucket. The digest covers the endpoint, the region, the
-/// access key and the secret; the parts can hold secrets and are not kept.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Authority {
-    pub(crate) fingerprint: [u8; 32],
-    pub(crate) bucket: Arc<str>,
-}
-
-impl Authority {
-    pub(crate) fn s3(bucket: &str, s3: &S3Options) -> Self {
-        Self {
-            fingerprint: fingerprint(&[
-                s3.endpoint.as_deref().unwrap_or(""),
-                s3.region.as_deref().unwrap_or(""),
-                s3.access_key_id.as_deref().unwrap_or(""),
-                s3.secret_access_key.as_deref().unwrap_or(""),
-            ]),
-            bucket: Arc::from(bucket),
-        }
     }
 }
 
@@ -104,9 +116,52 @@ impl EntryKey {
     }
 }
 
+/// A stored payload with the credit that funds it under the tracked
+/// budget (memory plan M1). Clones share the payload, as readers do; the
+/// credit goes back when the last of them is gone, never while a validated
+/// reader still holds the bytes.
+#[derive(Clone)]
+pub(crate) struct Funded(Arc<FundedPayload>);
+
+struct FundedPayload {
+    data: Arc<[u8]>,
+    budget: Option<crate::memory::front::ReleaseOnDrop>,
+}
+
+impl std::fmt::Debug for Funded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Funded")
+            .field("bytes", &self.0.data.len())
+            .field("funded", &self.0.budget.is_some())
+            .finish()
+    }
+}
+
+impl Funded {
+    fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
+        Self(Arc::new(FundedPayload {
+            data,
+            budget: budget.map(crate::memory::front::ReleaseOnDrop::new),
+        }))
+    }
+
+    /// Holders of this payload, the store's own included.
+    fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+}
+
+impl std::ops::Deref for Funded {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0.data
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
-    bytes: Arc<[u8]>,
+    bytes: Funded,
     e_tag: Arc<str>,
     tick: u64,
 }
@@ -125,6 +180,12 @@ struct Inner {
     /// would: never filled again, and never probed.
     unqualified: HashSet<EntryKey>,
     unqualified_order: VecDeque<EntryKey>,
+    // Tracked memory (memory plan M0): cumulative since start.
+    served: u64,
+    copied: u64,
+    evicted: u64,
+    released: u64,
+    rejected: u64,
 }
 
 /// What the store holds for an object.
@@ -136,8 +197,9 @@ pub(crate) enum Held {
     /// The provider showed it unqualified for the one-byte probe. A plain
     /// fetch, and never a fill.
     Unqualified,
-    /// The bytes, and the strong `ETag` they were served with.
-    Stored { bytes: Arc<[u8]>, e_tag: Arc<str> },
+    /// The bytes, and the strong `ETag` they were served with. The credit
+    /// that funds them goes back when the last holder lets go.
+    Stored { bytes: Funded, e_tag: Arc<str> },
 }
 
 /// A bounded per-backend store of metadata objects, evicting the entry used
@@ -167,6 +229,7 @@ impl Store {
 
     /// Lower or raise the byte cap, evicting what no longer fits, longest
     /// unused first.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
@@ -186,16 +249,22 @@ impl Store {
             return Held::Unqualified;
         }
         let tick = next_tick(&mut inner);
-        match inner.map.get_mut(&entry_key) {
+        let mut served = None;
+        let found = match inner.map.get_mut(&entry_key) {
             Some(entry) => {
                 entry.tick = tick;
+                served = Some(entry.bytes.len() as u64);
                 Held::Stored {
-                    bytes: Arc::clone(&entry.bytes),
+                    bytes: entry.bytes.clone(),
                     e_tag: Arc::clone(&entry.e_tag),
                 }
             }
             None => Held::Absent,
+        };
+        if let Some(len) = served {
+            inner.served += len;
         }
+        found
     }
 
     /// Keep `bytes` as `key`'s content, served with the strong `ETag`
@@ -208,22 +277,57 @@ impl Store {
         bytes: Arc<[u8]>,
         e_tag: Arc<str>,
     ) {
+        use crate::memory::front::Credit;
         let entry_key = EntryKey::new(authority, key);
         let cost = bytes.len() as u64;
+        if cost == 0 || cost > self.lock().max_bytes {
+            if cost > 0 {
+                self.lock().rejected += cost;
+            }
+            return;
+        }
+        // Credit before the allocation, asked outside the lock: the owner's
+        // answer is a socket round trip.
+        let credit = crate::memory::front::acquire(cost);
         let mut inner = self.lock();
-        if cost == 0 || cost > inner.max_bytes || inner.unqualified.contains(&entry_key) {
+        if inner.unqualified.contains(&entry_key) {
+            drop(inner);
+            if let Credit::Granted(reservation) = credit {
+                crate::memory::front::release(reservation);
+            }
             return;
         }
         if let Some(old) = inner.map.remove(&entry_key) {
             inner.used -= old.bytes.len() as u64;
+            inner.released += old.bytes.len() as u64;
+            // The old payload's credit stays with it until its last reader
+            // lets go.
+            drop(old);
         }
+        // A refusal keeps the fresh object out of the store; the stale
+        // entry is gone either way.
+        let budget = match credit {
+            Credit::Granted(reservation) => Some(reservation),
+            Credit::Refused => {
+                inner.rejected += cost;
+                return;
+            }
+            Credit::Unbudgeted => None,
+        };
         while cost > inner.max_bytes - inner.used {
             if !evict_longest_unused(&mut inner) {
                 break;
             }
         }
         let tick = next_tick(&mut inner);
-        inner.map.insert(entry_key, Entry { bytes, e_tag, tick });
+        inner.map.insert(
+            entry_key,
+            Entry {
+                bytes: Funded::new(bytes, budget),
+                e_tag,
+                tick,
+            },
+        );
         inner.used += cost;
     }
 
@@ -234,16 +338,57 @@ impl Store {
         match inner.map.remove(&EntryKey::new(authority, key)) {
             Some(entry) => {
                 inner.used -= entry.bytes.len() as u64;
+                inner.released += entry.bytes.len() as u64;
                 true
             }
             None => false,
         }
     }
 
+    /// Tracked memory of the store (memory plan M0). `served` counts candidate
+    /// lookups that returned a stored buffer, before validation; `copied`
+    /// counts the bytes a validated read copied out to a caller; `held` is
+    /// resident sharing only: the bytes of entries still in the store weighted
+    /// by their outside references (a payload removed while a reader still
+    /// holds it is not counted; the ledger of M1 charges through its last
+    /// reference). Diagnostics only.
+    #[must_use]
+    pub(crate) fn memory_stats(&self) -> crate::memory::MemoryStats {
+        let inner = self.lock();
+        let held = inner
+            .map
+            .values()
+            .map(|entry| entry.bytes.holders().saturating_sub(1) as u64 * entry.bytes.len() as u64)
+            .sum();
+        crate::memory::MemoryStats {
+            charged: inner.used,
+            entries: inner.map.len(),
+            served: inner.served,
+            copied: inner.copied,
+            evicted: inner.evicted,
+            released: inner.released,
+            rejected: inner.rejected,
+            held,
+            ..Default::default()
+        }
+    }
+
+    /// A validated read copied `bytes` out of a stored buffer to its caller.
+    pub(crate) fn copied(&self, bytes: u64) {
+        self.lock().copied += bytes;
+        // A test attributes the process-wide counter to its own thread.
+        #[cfg(all(test, feature = "host-integration"))]
+        COPIED.with(|capture| {
+            if let Some(total) = capture.get() {
+                capture.set(Some(total + bytes));
+            }
+        });
+    }
+
     /// Remember that the provider answered `key`'s one-byte probe with
     /// something that is not a validator's answer. Its reads are plain
     /// fetches from now on, and never fill the store; what is held for it
-    /// is dropped.
+    /// is dropped and counted as released.
     pub(crate) fn mark_unqualified(&self, authority: &Authority, key: &str) {
         let entry_key = EntryKey::new(authority, key);
         let mut inner = self.lock();
@@ -256,12 +401,14 @@ impl Store {
             }
         }
         if let Some(entry) = inner.map.remove(&entry_key) {
-            inner.used -= entry.bytes.len() as u64;
+            let bytes = entry.bytes.len() as u64;
+            inner.used -= bytes;
+            inner.released += bytes;
         }
     }
 
     /// (entries, payload bytes held).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn stats(&self) -> (usize, u64) {
         let inner = self.lock();
         (inner.map.len(), inner.used)
@@ -286,16 +433,19 @@ fn evict_longest_unused(inner: &mut Inner) -> bool {
     match inner.map.remove(&victim) {
         Some(entry) => {
             inner.used -= entry.bytes.len() as u64;
+            inner.evicted += entry.bytes.len() as u64;
             true
         }
         None => false,
     }
 }
 
+/// Initial metadata store limit before host configuration.
+pub const PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT: i32 = 64 * 1024 * 1024;
+
 /// The per-backend store. Its cap is `lakehouse.reuse_max_bytes`.
-static GLOBAL: LazyLock<Store> = LazyLock::new(|| {
-    Store::new(u64::try_from(crate::ffi::PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT).unwrap_or(0))
-});
+static GLOBAL: LazyLock<Store> =
+    LazyLock::new(|| Store::new(u64::try_from(PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT).unwrap_or(0)));
 
 pub(crate) fn global() -> &'static Store {
     &GLOBAL
@@ -308,9 +458,9 @@ pub(crate) fn global() -> &'static Store {
 /// probe and the plain fetch alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// One-byte conditional GETs sent to validate a stored object.
+    /// GETs sent to validate retained metadata or Parquet data, independent of prefix size.
     pub validate_gets: u64,
-    /// Probes answered 304, whose stored bytes were then served.
+    /// Matching 206 responses in automatic mode or 304 in validate mode.
     pub validated_reuses: u64,
     /// Entries dropped because the provider showed them changed, gone,
     /// replaced after validation or unqualified.
@@ -329,6 +479,7 @@ impl Counters {
         }
     }
 
+    #[cfg(feature = "host-integration")]
     fn since(self, reset_at: Self) -> Self {
         Self {
             validate_gets: self.validate_gets.saturating_sub(reset_at.validate_gets),
@@ -355,6 +506,7 @@ pub(crate) enum Event {
 #[derive(Default)]
 struct Ledger {
     total: Counters,
+    #[cfg(feature = "host-integration")]
     reset_at: Counters,
 }
 
@@ -382,12 +534,14 @@ pub(crate) fn record(event: Event) {
 }
 
 /// The validator's counters since the last diagnostic reset.
+#[cfg(feature = "host-integration")]
 pub fn snapshot() -> Counters {
     let ledger = ledger();
     ledger.total.since(ledger.reset_at)
 }
 
 /// Move the diagnostic reset baseline to the current totals.
+#[cfg(feature = "host-integration")]
 pub fn reset() {
     let mut ledger = ledger();
     ledger.reset_at = ledger.total;
@@ -396,18 +550,40 @@ pub fn reset() {
 /// Count this thread's events until the matching `end_capture`. The ledger
 /// is process-global and the test harness runs tests in parallel, so an
 /// exact assertion needs attribution to one thread.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn begin_capture() {
     CAPTURE.with(|capture| *capture.borrow_mut() = Some(Counters::default()));
 }
 
 /// Stop the capture started by `begin_capture` and return its counters.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn end_capture() -> Counters {
     CAPTURE.with(|capture| {
         capture
             .borrow_mut()
             .take()
             .expect("end_capture without a begin_capture")
+    })
+}
+
+#[cfg(all(test, feature = "host-integration"))]
+thread_local! {
+    static COPIED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Count the bytes this thread copies out of the store until the matching
+/// `end_copied_capture`: the counter is process-wide and tests run in
+/// parallel, so an exact comparison needs one thread's share.
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn begin_copied_capture() {
+    COPIED.with(|capture| capture.set(Some(0)));
+}
+
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn end_copied_capture() -> u64 {
+    COPIED.with(|capture| {
+        capture
+            .take()
+            .expect("end_copied_capture without a begin_copied_capture")
     })
 }

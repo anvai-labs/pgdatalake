@@ -14,8 +14,6 @@
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
-#include "commands/explain_state.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
@@ -41,8 +39,10 @@
 #include "port/atomics.h"
 
 #include "lakehouse_fdw.h"
+#include "scan_report.h"
 
 #ifndef LAKEHOUSE_STOCK_FDW
+#include "helper_source.h"
 #include "lakehouse_tableam.h"
 #endif
 #include "batch_fill.h"
@@ -111,9 +111,7 @@ pg_lakehouse_parquet_range_profile(PG_FUNCTION_ARGS)
 static void
 lakehouse_release_foreign_scan(LakehouseExecState *state)
 {
-	pg_datalake_rows_close(state->rows);
-	state->rows = NULL;
-	state->batch_valid = false;
+	lakehouse_batch_source_close(&state->source);
 	pg_datalake_scan_free(state->session);
 	state->session = NULL;
 }
@@ -123,13 +121,32 @@ lakehouse_reset_foreign_scan(void *arg)
 {
 	LakehouseExecState *state = arg;
 	bool		had_session = state->session != NULL;
-	bool		had_rows = state->rows != NULL;
+	bool		had_rows = state->source.rows != NULL;
 
 	lakehouse_release_foreign_scan(state);
 	if (had_session && had_rows)
 		elog(DEBUG1, "lakehouse: released FDW scan session and row reader during context reset");
 	else if (had_session)
 		elog(DEBUG1, "lakehouse: released FDW scan session during context reset");
+}
+
+static uint64
+lakehouse_claim_task(void *shared)
+{
+	return pg_atomic_fetch_add_u64(&((LakehouseShared *) shared)->next_task, 1);
+}
+
+/*
+ * Join the participants of a parallel scan, or read every task with NULL.
+ * A participant opens one file at a time.
+ */
+static void
+lakehouse_share_tasks(LakehouseExecState *state, LakehouseShared *shared)
+{
+	state->shared = shared;
+	state->source.claim = shared != NULL ? lakehouse_claim_task : NULL;
+	state->source.claim_state = shared;
+	state->source.file_open = shared != NULL ? NULL : &state->file_open;
 }
 
 /* The executor can discard this context without calling EndForeignScan. */
@@ -143,6 +160,9 @@ lakehouse_create_foreign_scan_state(ForeignScanState *node)
 	state->cleanup.arg = state;
 	MemoryContextRegisterResetCallback(context, &state->cleanup);
 	node->fdw_state = state;
+	lakehouse_join_bound_new_scan(&state->join, node);
+	state->source.join = &state->join;
+	lakehouse_share_tasks(state, NULL);
 	return state;
 }
 
@@ -160,6 +180,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	TupleDesc	tupdesc;
 	StringInfoData proj;
 	int			proj_col = 0;
+	uint64		before;
 
 	/* An upper COUNT scan has no base relation or input tuple. */
 	{
@@ -182,6 +203,14 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 			state->count_selector = pstrdup(sel);
 			state->count_ftid = (Oid) strtoul(strVal(lthird(fscan->fdw_private)),
 											  NULL, 10);
+
+			/*
+			 * The first demand may come after a SET ROLE in the portal's
+			 * transaction: the count reads as the statement's other scans do,
+			 * which take their user here.
+			 */
+			state->count_user = OidIsValid(fscan->checkAsUser) ?
+				fscan->checkAsUser : GetUserId();
 			return;
 		}
 	}
@@ -190,6 +219,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 
+	before = lakehouse_capture_generation();
 	tupdesc = RelationGetDescr(rel);
 
 	ExtractOptions(RelationGetRelid(rel),
@@ -200,17 +230,22 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	state->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
 	state->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
 	state->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
+	state->proj_attnos = (int *) palloc0(tupdesc->natts * sizeof(int));
 	state->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
-	state->row_values = (Datum *) palloc(tupdesc->natts * sizeof(Datum));
-	state->row_nulls = (bool *) palloc(tupdesc->natts * sizeof(bool));
-	state->batch_valid = false;
+	state->row_cxt = AllocSetContextCreate(node->ss.ps.state->es_query_cxt,
+										   "lakehouse scan row",
+										   ALLOCSET_SMALL_SIZES);
 
 	/*
 	 * Attribute positions are in relation order. Use a JSON array for column
 	 * names, including those containing commas.
 	 */
-	if (list_length(fscan->fdw_private) == 3)
+	if (list_length(fscan->fdw_private) >= 3)
 		projection_attrs = lthird(fscan->fdw_private);
+	if (list_length(fscan->fdw_private) >= 4)
+		state->exact_proof = pstrdup(strVal(lfourth(fscan->fdw_private)));
+	if (list_length(fscan->fdw_private) >= 5)
+		state->exact_rest = pstrdup(strVal(list_nth(fscan->fdw_private, 4)));
 	next_attr = list_head(projection_attrs);
 	initStringInfo(&proj);
 	appendStringInfoChar(&proj, '[');
@@ -232,6 +267,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 		if (proj_col > 0)
 			appendStringInfoChar(&proj, ',');
 		escape_json(&proj, NameStr(attr->attname));
+		state->proj_attnos[proj_col] = i;
 		state->slot_index[i] = proj_col++;
 		getTypeInputInfo(attr->atttypid,
 						 &state->in_funcs[i].fn_oid,
@@ -241,13 +277,9 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	appendStringInfoChar(&proj, ']');
 
 	state->projection_csv = proj.data;
+	state->source.projection = proj.data;
 	state->projected_fields = proj_col;
-	state->window_mode = lakehouse_read_window_growth;
-	state->parallel_ranges = lakehouse_parallel_small_ranges;
-	state->cache_enabled = lakehouse_cache_enabled;
-	state->join_pruning_enabled = lakehouse_join_key_pruning;
-	state->rowgroup_pruning_enabled = lakehouse_rowgroup_pruning;
-	state->read_coalescing = lakehouse_read_coalescing;
+	lakehouse_read_policy_capture(&state->policy);
 
 	/*
 	 * slice 15/19: translated-quals JSON + time travel selector ride in
@@ -293,6 +325,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
 	if (state->predicate_json != NULL)
 		state->opts.predicate_json = state->predicate_json;
+	state->opts.projection_json = state->projection_csv;
 
 	/*
 	 * A PARALLEL-AWARE foreign scan makes no catalog request in a worker: its
@@ -310,17 +343,29 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	if (IsParallelWorker() && fscan->scan.plan.parallel_aware)
 	{
 		state->session = NULL;
-		state->task_count = 0;
-		state->rows = NULL;
-		state->current_task = 0;
 		return;
 	}
 
 	CHECK_FOR_INTERRUPTS();
-	state->session = lakehouse_OpenSessionWithProbe(&state->opts, state->rte_selector,
-													lakehouse_read_interrupted);
+	{
+		PgDatalakeScanPredicateGuard guard;
+		const PgDatalakeScanPredicateGuard *scan_guard = NULL;
+
+		if (state->exact_proof != NULL && state->predicate_json != NULL)
+		{
+			guard.exact_fields = state->exact_proof;
+			guard.fallback_json = state->exact_rest;
+			guard.fallback_used = &state->exact_schema_changed;
+			scan_guard = &guard;
+		}
+		state->session = lakehouse_OpenSessionWithProbe(&state->opts,
+														state->rte_selector,
+														lakehouse_read_interrupted,
+														scan_guard);
+	}
 	CHECK_FOR_INTERRUPTS();
-	state->task_count = pg_datalake_scan_task_count(state->session);
+	lakehouse_instance_configure(state->session, &state->opts);
+	lakehouse_batch_source_bind(&state->source, state->session);
 	pg_datalake_scan_file_open_configure(state->session,
 										 state->file_open.requested);
 
@@ -330,6 +375,15 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	 * estimate and its initialization cannot disagree.
 	 */
 	state->plan_json = lakehouse_export_plan_json(state);
+#ifndef LAKEHOUSE_STOCK_FDW
+	state->helpers = MemoryContextAllocZero(GetMemoryChunkContext(state),
+											sizeof(*state->helpers));
+	state->helpers->owner = GetMemoryChunkContext(state);
+	state->helpers->plan = lakehouse_scan_helper_plan(node->ss.ps.state->es_plannedstmt,
+													  node->ss.ps.plan);
+	lakehouse_helper_source_attach(&state->source, state->helpers);
+#endif
+	lakehouse_capture_begin(node, state, before);
 }
 
 /*
@@ -359,7 +413,7 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 			CHECK_FOR_INTERRUPTS();
 			if (rows == NULL)
 				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
+						(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 						 errmsg("lakehouse: could not open COUNT task %llu: %s",
 								(unsigned long long) task, errbuf)));
 
@@ -376,7 +430,7 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 					break;
 				if (status != 0)
 					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
+							(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_DATA_EXCEPTION)),
 							 errmsg("lakehouse: could not count rows in task %llu: %s",
 									(unsigned long long) task, errbuf)));
 				rows_in_batch = batch.live_count;
@@ -417,7 +471,8 @@ lakehouse_count_pinned_rows(ScanSession *session, uint64 tasks,
 
 /* Borrow the caller's exact authorized scan. Only the caller owns its session. */
 int64
-lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, LakehouseFileOpen *file_open)
+lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest,
+							LakehouseFileOpen *file_open, const LakehouseOptions *opts)
 {
 	int64		total = 0;
 	uint64		tasks = pg_datalake_scan_task_count(session);
@@ -436,8 +491,13 @@ lakehouse_count_pinned_scan(ScanSession *session, bool *from_manifest, Lakehouse
 	}
 	if (from_manifest != NULL)
 		*from_manifest = proved;
-	return proved ? total : lakehouse_count_pinned_rows(session, tasks, file_open,
-														tasks, 0);
+	if (proved)
+		return total;
+
+	/* Only the fallback opens data files. Managed cuts have no mapping here. */
+	if (opts)
+		lakehouse_instance_configure(session, opts);
+	return lakehouse_count_pinned_rows(session, tasks, file_open, tasks, 0);
 }
 
 /* Local deletes require checking the absolute position in the live batch. */
@@ -452,19 +512,19 @@ lakehouse_count_pinned_scan_excluding(ScanSession *session, LakehouseFileOpen *f
 }
 
 static void
-lakehouse_count_exec_resolve(ForeignScanState *node, LakehouseExecState *state)
+lakehouse_count_exec_resolve(LakehouseExecState *state)
 {
-	ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
 	ScanSession *session;
 
-	ExtractOptions(state->count_ftid, fscan->checkAsUser, &state->opts);
+	ExtractOptions(state->count_ftid, state->count_user, &state->opts);
 	session = lakehouse_OpenSessionWithProbe(&state->opts,
 											 state->count_selector[0] != '\0'
 											 ? state->count_selector : NULL,
-											 lakehouse_read_interrupted);
+											 lakehouse_read_interrupted, NULL);
 	PG_TRY();
 	{
-		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest, &state->file_open);
+		state->count_value = lakehouse_count_pinned_scan(session, &state->count_from_manifest,
+														 &state->file_open, &state->opts);
 	}
 	PG_FINALLY();
 	{
@@ -477,8 +537,12 @@ TupleTableSlot *
 lakehouse_IterateForeignScan(ForeignScanState *node)
 {
 	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+	LakehouseBatchSource *source = &state->source;
 	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
 	TupleDesc	tupdesc;
+	MemoryContext oldcxt;
+	instr_time	slot_start;
+	uint32		row;
 
 	/* Resolve on first demand, then emit the single result. */
 	if (state->count_exec)
@@ -490,7 +554,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		}
 		if (!state->count_resolved)
 		{
-			lakehouse_count_exec_resolve(node, state);
+			lakehouse_count_exec_resolve(state);
 			state->count_resolved = true;
 		}
 		ExecClearTuple(slot);
@@ -501,203 +565,94 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		return slot;
 	}
 
-	state->probe_started = true;
 	tupdesc = node->ss.ss_currentRelation->rd_att;
+	lakehouse_join_filter_pull(&state->join, tupdesc);
+	state->join.probe_started = true;
 
-	for (;;)
+	if (!source->valid || state->batch_cursor >= source->batch.live_count)
 	{
-		if (state->rows == NULL)
+		if (!lakehouse_batch_source_next(source))
 		{
-			char		errbuf[1024];
-			const char *file;
-			int64		file_bytes;
-
-			if (state->shared != NULL)
-			{
-				/* parallel: atomically claim the next task (slice 17) */
-				uint64		claimed =
-					pg_atomic_fetch_add_u64(&state->shared->next_task,
-											1);
-
-				if (claimed >= state->task_count)
-					return ExecClearTuple(slot);
-				state->current_task = claimed;
-			}
-			else
-			{
-				if (state->join_bound_active)
-				{
-					uint64		end = state->current_task + Min(state->task_count - state->current_task, 128);
-					uint64		next = pg_datalake_join_next_task_before(state->session, state->current_task, end);
-
-					CHECK_FOR_INTERRUPTS();
-
-					state->join_files_skipped += next - state->current_task;
-					state->current_task = next;
-					if (next == end && end < state->task_count)
-						continue;
-				}
-				if (state->current_task >= state->task_count)
-				{
-					/*
-					 * A serial hash join may peek at this scan and skip its
-					 * entire sibling on EOF. If pruning hid every visible
-					 * slot, let the ordinary pinned scan decide emptiness.
-					 */
-					if (state->preserve_first_slot && state->join_bound_active &&
-						(state->join_files_skipped || state->groups_pruned))
-					{
-						state->empty_probe_retried = true;
-						state->preserve_first_slot = false;
-						state->join_bound_active = false;
-						pg_datalake_scan_file_open_rewind(state->session);
-						state->current_task = 0;
-						CHECK_FOR_INTERRUPTS();
-						continue;
-					}
-					return ExecClearTuple(slot);
-				}
-			}
-
-			errbuf[0] = '\0';
-			file = pg_datalake_scan_task_file(state->session,
-											  state->current_task);
-			state->rows = lakehouse_open_admitted_file(state->session, state->current_task,
-													   state->projection_csv, state->shared == NULL ? &state->file_open : NULL,
-													   errbuf, sizeof(errbuf));
-			CHECK_FOR_INTERRUPTS();
-			if (state->rows == NULL)
-				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
-						 errmsg("lakehouse: could not open task %llu (%s): %s",
-								(unsigned long long) state->current_task,
-								file, errbuf)));
-			state->files_opened++;
-			file_bytes = pg_datalake_scan_task_size(state->session, state->current_task);
-			state->opened_manifest_bytes += Max(file_bytes, 0);
-			state->groups_considered += pg_datalake_rows_row_groups_total(state->rows);
-			state->groups_pruned += pg_datalake_rows_row_groups_pruned(state->rows);
+			/* Only a scan that read every task itself saw the whole table. */
+			state->capture_eof = state->shared == NULL;
+			return ExecClearTuple(slot);
 		}
-
-		/*
-		 * Build Datums from batches with row candidates. EOF advances the
-		 * task and ERROR aborts the statement.
-		 */
+		state->join.preserve_first_slot = false;
+		state->batch_cursor = 0;
+		/* per-batch fast/fallback decision for every attribute */
+		for (int i = 0; i < tupdesc->natts; i++)
 		{
-			char		next_err[1024];
-			int			nst;
+			int			pcol = state->slot_index[i];
 
-			if (!state->batch_valid || state->batch_cursor >= state->batch.live_count)
-			{
-				next_err[0] = '\0';
-				nst = lakehouse_next_nonempty_batch(state->rows, &state->batch,
-													next_err, sizeof(next_err));
-				if (nst == 2)
-					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
-							 errmsg("lakehouse: row read failed in task %llu: %s",
-									(unsigned long long) state->current_task,
-									next_err[0] != '\0' ? next_err : "unknown error")));
-				if (nst == 1)
-				{
-					/* task exhausted: advance to the next one */
-					pg_datalake_rows_close(state->rows);
-					state->rows = NULL;
-					state->batch_valid = false;
-					state->current_task++;
-					continue;
-				}
-				state->preserve_first_slot = false;
-				state->batch_valid = true;
-				state->batch_cursor = 0;
-				/* per-batch fast/fallback decision for every attribute */
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = state->slot_index[i];
-
-					if (pcol < 0)
-						continue;
-					lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-											   &state->batch.cols[pcol],
-											   state->batch.rows,
-											   &state->in_funcs[i],
-											   state->typioparams[i],
-											   &state->maps[i]);
-				}
-			}
-
-			{
-				uint32		r = state->batch.live_idx[state->batch_cursor];
-				HeapTuple	tuple;
-				instr_time	slot_start = lakehouse_slot_profile_start();
-
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = state->slot_index[i];
-
-					if (pcol < 0)
-					{
-						state->row_values[i] = PointerGetDatum(NULL);
-						state->row_nulls[i] = true;
-						continue;
-					}
-					{
-						const PgDatalakeBatchColumn *col =
-							&state->batch.cols[pcol];
-
-						if (col->nulls[r])
-						{
-							state->row_values[i] = PointerGetDatum(NULL);
-							state->row_nulls[i] = true;
-							continue;
-						}
-						if (state->maps[i].target != LAKE_FAST_NONE)
-						{
-							state->row_values[i] =
-								lakehouse_batch_col_datum(&state->maps[i], col, r,
-														  TupleDescAttr(tupdesc, i)->attname.data);
-							state->row_nulls[i] = false;
-						}
-						else
-						{
-							char		cell_err[1024];
-							const char *text;
-
-							cell_err[0] = '\0';
-							text = pg_datalake_rows_batch_cell_text(state->rows,
-																	pcol, r,
-																	cell_err,
-																	sizeof(cell_err));
-
-							if (text == NULL)
-								ereport(ERROR,
-										(errcode(ERRCODE_DATA_EXCEPTION),
-										 errmsg("lakehouse: row read failed in task %llu: %s",
-												(unsigned long long) state->current_task,
-												cell_err[0] != '\0' ? cell_err : "unknown error")));
-							/* PG19 input functions take writable strings. */
-							state->row_values[i] =
-								InputFunctionCall(&state->in_funcs[i],
-#if PG_VERSION_NUM < 200000
-												  pstrdup(text),
-#else
-												  text,
-#endif
-												  state->typioparams[i],
-												  TupleDescAttr(tupdesc, i)->atttypmod);
-							state->row_nulls[i] = false;
-						}
-					}
-				}
-				state->batch_cursor++;
-				tuple = heap_form_tuple(tupdesc, state->row_values, state->row_nulls);
-				ExecStoreHeapTuple(tuple, slot, false);
-				lakehouse_slot_profile_record(&state->slot_profile, slot_start);
-				return slot;
-			}
+			if (pcol < 0)
+				continue;
+			lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
+									   &source->batch.cols[pcol],
+									   source->batch.rows,
+									   &state->in_funcs[i],
+									   state->typioparams[i],
+									   &state->maps[i]);
 		}
-
+		if (state->capture)
+			lakehouse_capture_batch(state);
 	}
+
+	slot_start = lakehouse_slot_profile_start();
+	row = source->batch.live_idx[state->batch_cursor];
+	ExecClearTuple(slot);
+	MemoryContextReset(state->row_cxt);
+	oldcxt = MemoryContextSwitchTo(state->row_cxt);
+	memset(slot->tts_isnull, true, tupdesc->natts * sizeof(bool));
+
+	for (int p = 0; p < state->projected_fields; p++)
+	{
+		int			i = state->proj_attnos[p];
+		int			pcol = state->slot_index[i];
+		const PgDatalakeBatchColumn *col = &source->batch.cols[pcol];
+
+		if (col->nulls[row])
+			continue;
+		if (state->maps[i].target != LAKE_FAST_NONE)
+			slot->tts_values[i] =
+				lakehouse_batch_col_datum(&state->maps[i], col, row,
+										  TupleDescAttr(tupdesc, i)->attname.data);
+		else
+			/* PG19 input functions take writable strings. */
+			slot->tts_values[i] =
+				lakehouse_input_utf8(&state->in_funcs[i],
+									 lakehouse_batch_source_cell_text(source, pcol, row),
+									 state->typioparams[i],
+									 TupleDescAttr(tupdesc, i)->atttypmod);
+		slot->tts_isnull[i] = false;
+	}
+	MemoryContextSwitchTo(oldcxt);
+	state->batch_cursor++;
+	ExecStoreVirtualTuple(slot);
+	lakehouse_slot_profile_record(&state->slot_profile, slot_start);
+	return slot;
+}
+
+/* What this process's scan did, for EXPLAIN and telemetry. */
+bool
+lakehouse_foreign_scan_report(ForeignScanState *node, LakehouseScanReport *report)
+{
+	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+
+	if (state == NULL || state->count_exec || state->session == NULL)
+		return false;
+	report->face = "foreign";
+	report->policy = state->policy;
+	lakehouse_scan_report_columns(report, RelationGetDescr(node->ss.ss_currentRelation),
+								  state->slot_index);
+	report->counts_rescans = true;
+	report->rescan_calls = state->rescan_calls;
+	lakehouse_scan_report_source(report, &state->source);
+	report->counts_row_groups = true;
+	report->file_open = state->file_open;
+	lakehouse_scan_report_join(report, &state->join, state->source.retried);
+	report->counts_join_projection_checks = true;
+	report->join_projection_checks = state->join.join_projection_checks;
+	return true;
 }
 
 /*
@@ -708,21 +663,25 @@ void
 lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 {
 	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
+	ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
+	LakehouseScanReport report = {0};
 	uint64		rows = 0;
 
 	if (state == NULL)
 		return;
+#ifndef LAKEHOUSE_STOCK_FDW
+	if (es->analyze && state->helpers != NULL)
+		lakehouse_helper_source_explain(state->helpers, es);
+#endif
+	if (!state->count_exec)
+		lakehouse_foreign_scan_report(node, &report);
 	if (es->analyze && !state->count_exec)
 	{
-		ExplainPropertyUInteger("Iceberg rescan calls", NULL, state->rescan_calls, es);
-		ExplainPropertyUInteger("Iceberg row groups examined", NULL, state->groups_considered, es);
-		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, state->groups_pruned, es);
-		if (state->probe_dependency)
-		{
-			ExplainPropertyBool("Iceberg retried empty bound probe", state->empty_probe_retried, es);
-			ExplainPropertyBool("Iceberg completed join bound", state->join_bound_active, es);
-			ExplainPropertyUInteger("Iceberg files skipped by join", NULL, state->join_files_skipped, es);
-		}
+		/* The scan's own counts and the join filter's lines: one vocabulary. */
+		lakehouse_scan_report_explain_counts(&report, es);
+		if (state->exact_schema_changed)
+			ExplainPropertyBool("Lakehouse exact-scan schema changed", true, es);
+		lakehouse_scan_report_explain_join(&report, es);
 	}
 	if (es->analyze && state->file_open.peak_grant > 0 &&
 		(state->file_open.requested > 1 || state->file_open.waits > 0))
@@ -744,7 +703,7 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 							: "counted visible rows at the selected snapshot", es);
 		return;
 	}
-	for (uint64 i = 0; i < state->task_count; i++)
+	for (uint64 i = 0; i < state->source.tasks; i++)
 		rows += (uint64) pg_datalake_scan_task_rows(state->session, i);
 
 	ExplainPropertyText("Lakehouse table", state->opts.namespace[0]
@@ -752,19 +711,7 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 								   state->opts.table)
 						: state->opts.table, es);
 	ExplainPropertyText("Lakehouse endpoint", state->opts.endpoint, es);
-	{
-		uint64		before =
-			pg_datalake_scan_files_before_pruning(state->session);
-		uint64		after = pg_datalake_scan_files_after_pruning(state->session);
-
-		ExplainPropertyInteger("Iceberg files examined", NULL,
-							   (int64) before, es);
-		if (after < before)
-			ExplainPropertyInteger("Iceberg files pruned", NULL,
-								   (int64) (before - after), es);
-	}
-	ExplainPropertyInteger("Iceberg scan tasks", NULL,
-						   (int64) state->task_count, es);
+	lakehouse_scan_report_explain_plan(&report, es);
 	if (es->analyze)
 	{
 		FileOpenStats file_open = pg_datalake_scan_file_open_stats(state->session);
@@ -801,9 +748,12 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 							"Intervals may overlap.",
 							es);
 	}
-	ExplainPropertyText("Projection", state->projection_csv[0]
-						? state->projection_csv : "(all columns)", es);
-	ExplainPropertyText("Pushdown", "projection only; quals evaluated locally (M1)",
+	ExplainPropertyText("Lakehouse Projection",
+						lakehouse_scan_report_projection(RelationGetDescr(node->ss.ss_currentRelation),
+														 list_length(fscan->fdw_private) >= 3 ?
+														 lthird(fscan->fdw_private) : NIL),
+						es);
+	ExplainPropertyText("Lakehouse Pushdown", "projection only; quals evaluated locally (M1)",
 						es);
 }
 
@@ -845,7 +795,8 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 	}
 
 	state->rescan_calls++;
-	lakehouse_join_bound_rescan(state);
+	lakehouse_batch_source_close(&state->source);
+	lakehouse_join_filter_rescan(&state->join);
 
 	/*
 	 * Rewind only: the planned session is REUSED. Merge/NestLoop join inner
@@ -856,22 +807,16 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 	 * move underneath us in any visible way: the scan is pinned to the plan's
 	 * snapshot at open time.
 	 */
-	if (state->rows != NULL)
-	{
-		pg_datalake_rows_close(state->rows);
-		state->rows = NULL;
-	}
-	state->batch_valid = false;
 	if (state->session == NULL)
 	{
 		state->session = lakehouse_OpenSession(&state->opts, state->rte_selector);
-		state->task_count = pg_datalake_scan_task_count(state->session);
+		lakehouse_instance_configure(state->session, &state->opts);
+		lakehouse_batch_source_bind(&state->source, state->session);
 		pg_datalake_scan_file_open_configure(state->session,
 											 state->file_open.requested);
 		state->plan_json = lakehouse_export_plan_json(state);
 	}
-	pg_datalake_scan_file_open_rewind(state->session);
-	state->current_task = 0;
+	lakehouse_batch_source_rewind(&state->source);
 }
 
 bool
@@ -927,7 +872,8 @@ lakehouse_InitializeDSMForeignScan(ForeignScanState *node,
 	if (state == NULL)
 		return;
 
-	state->shared = shared;
+	lakehouse_share_tasks(state, shared);
+	lakehouse_join_filter_dsm_init(&state->join, &shared->join);
 
 	if (state->plan_json != NULL)
 	{
@@ -955,7 +901,8 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 	 */
 	if (state == NULL)
 		state = lakehouse_create_foreign_scan_state(node);
-	state->shared = shared;
+	lakehouse_share_tasks(state, shared);
+	lakehouse_join_filter_dsm_worker(&state->join, &shared->join);
 
 	/*
 	 * Import the leader's plan: zero catalog requests, the same task
@@ -973,29 +920,24 @@ lakehouse_InitializeWorkerForeignScan(ForeignScanState *node, shm_toc *toc,
 		 * process supplies its own, resolved above from the checked role's
 		 * USER MAPPING exactly as the leader resolved its own.
 		 */
-		session = pg_datalake_scan_import_plan(shared->plan,
-											   state->opts.s3_access_key,
-											   state->opts.s3_secret_key,
-											   errbuf, sizeof(errbuf));
+		session = lakehouse_import_session(shared->plan, &state->opts, errbuf, sizeof(errbuf));
 
 		if (session == NULL)
 			ereport(ERROR,
-					(errcode(ERRCODE_IO_ERROR),
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 					 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
 							errbuf[0] ? errbuf : "unknown error")));
 		if (state->session != NULL)
 			pg_datalake_scan_free(state->session);
 		state->session = session;
-		state->task_count = pg_datalake_scan_task_count(session);
+		lakehouse_batch_source_bind(&state->source, session);
 		pg_datalake_scan_file_open_configure(session, state->file_open.requested);
-		state->rows = NULL;
-		state->current_task = 0;
 	}
 	else if (state->session != NULL)
 	{
 		pg_datalake_scan_free(state->session);
 		state->session = NULL;
-		state->task_count = 0;
+		lakehouse_batch_source_bind(&state->source, NULL);
 	}
 }
 
@@ -1006,7 +948,10 @@ lakehouse_ShutdownForeignScan(ForeignScanState *node)
 	LakehouseExecState *state = (LakehouseExecState *) node->fdw_state;
 
 	if (state != NULL)
-		state->shared = NULL;
+	{
+		lakehouse_join_filter_dsm_shutdown(&state->join);
+		lakehouse_share_tasks(state, NULL);
+	}
 	lakehouse_origin_stats_flush();
 }
 
@@ -1024,54 +969,19 @@ lakehouse_EndForeignScan(ForeignScanState *node)
 	/*
 	 * spec 19 §4b (L0 physical stats): record the completed scan BEFORE the
 	 * session frees (all values come from the already-parsed manifests — no
-	 * origin requests). Failures swallowed inside. Managed-only: the stock
-	 * FDW has no internal stats tables.
+	 * origin requests). The stock FDW has no internal stats tables.
 	 */
 	if (state->session != NULL && !state->parallel && !state->count_exec &&
+		!node->ss.ps.plan->parallel_aware &&
+		node->ss.ss_currentRelation != NULL &&
 		(node->ss.ps.state->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0)
-	{
-		uint64		snap = (uint64) pg_datalake_scan_snapshot_id(state->session);
-		uint64		before = pg_datalake_scan_files_before_pruning(state->session);
-		uint64		after = pg_datalake_scan_files_after_pruning(state->session);
-		uint64		rows = 0;
-		uint64		bytes = 0;
-
-		for (uint64 i = 0; i < state->task_count; i++)
-		{
-			/*
-			 * negative manifest values are real (the count path guards them
-			 * identically): clamp to 0 so a corrupt record_count cannot wrap
-			 * the sum into garbage stats
-			 */
-			int64		task_rows = pg_datalake_scan_task_rows(state->session, i);
-			int64		task_size = pg_datalake_scan_task_size(state->session, i);
-
-			if (task_rows > 0)
-				rows += (uint64) task_rows;
-			if (task_size > 0)
-				bytes += (uint64) task_size;
-		}
-		if (snap != 0 && node->ss.ss_currentRelation != NULL)
-		{
-			char		ns_table[1024];
-
-			snprintf(ns_table, sizeof(ns_table), "%s.%s",
-					 state->opts.namespace, state->opts.table);
-			lakehouse_scan_stats_record(RelationGetRelid(node->ss.ss_currentRelation),
-										state->opts.endpoint, ns_table,
-										(int64) snap, (int64) rows,
-										(int) before, (int) (before - after),
-										(int) state->task_count,
-										(int64) bytes,
-										pg_datalake_scan_has_deletes(state->session));
-			lakehouse_column_stats_record(RelationGetRelid(node->ss.ss_currentRelation),
-										  ns_table, (int64) snap,
-										  (int64) rows, state->session,
-										  node->ss.ss_currentRelation);
-		}
-	}
+		lakehouse_scan_stats_record(node->ss.ss_currentRelation, state->session,
+									state->source.tasks, state->opts.endpoint,
+									state->opts.namespace, state->opts.table);
 #endif
 
+	if (state->capture)
+		lakehouse_capture_end(state);
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(state), &state->cleanup);
 	lakehouse_release_foreign_scan(state);
 	node->fdw_state = NULL;

@@ -6,7 +6,9 @@
 
 use std::error::Error;
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "host-integration")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -265,6 +267,7 @@ pub struct RestCatalog {
     pub(crate) inner: reqwest::blocking::Client,
     // Reads follow approved redirects. Commit POSTs may be sent only once.
     scoped: bool,
+    #[cfg(feature = "host-integration")]
     commit_client: Arc<OnceLock<Result<reqwest::blocking::Client, String>>>,
     /// Table-route prefix from the config response (`overrides.prefix` in
     /// the Iceberg REST spec); set via `with_prefix()` or `fetch_config()`.
@@ -352,6 +355,7 @@ impl RestCatalog {
         )
     }
 
+    #[cfg(feature = "host-integration")]
     pub(crate) fn new_scoped(
         endpoint: &str,
         tokens: Box<dyn TokenProvider>,
@@ -377,6 +381,7 @@ impl RestCatalog {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             tokens: tokens.into(),
             scoped,
+            #[cfg(feature = "host-integration")]
             commit_client: Arc::default(),
             inner: client
                 .timeout(CATALOG_REQUEST_TIMEOUT)
@@ -386,6 +391,7 @@ impl RestCatalog {
         })
     }
 
+    #[cfg(feature = "host-integration")]
     pub(super) fn commit_client(&self) -> Result<&reqwest::blocking::Client, RestError> {
         self.commit_client
             .get_or_init(|| {
@@ -406,11 +412,20 @@ impl RestCatalog {
             .map_err(|e| RestError::Http(e.clone()))
     }
 
+    /// The table-route prefix every clone of this client uses now.
+    pub(crate) fn current_prefix(&self) -> Option<String> {
+        crate::lock::lock(&self.prefix).clone()
+    }
+
+    fn set_prefix(&self, prefix: Option<String>) {
+        *crate::lock::lock(&self.prefix) = prefix;
+    }
+
     /// Set the table-route prefix explicitly (normally stored automatically
     /// by `fetch_config` from the response's `overrides.prefix`).
     #[must_use]
     pub fn with_prefix(self, prefix: &str) -> Self {
-        *self.prefix.lock().expect("prefix mutex poisoned") = Some(prefix.to_string());
+        self.set_prefix(Some(prefix.to_string()));
         self
     }
 
@@ -423,7 +438,7 @@ impl RestCatalog {
         namespace: &[&str],
         table: &str,
     ) -> Result<super::types::LoadTableResult, RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         self.load_table_at_prefix(namespace, table, prefix.as_deref())
     }
 
@@ -461,6 +476,55 @@ impl RestCatalog {
         Ok(resp)
     }
 
+    /// The asynchronous client a batch of concurrent table lookups shares
+    /// (`crate::catalog_batch`): the read policy of [`Self::new`], same-origin
+    /// redirects and the same request timeout. A scoped client has no batch.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn batch_client() -> Result<reqwest::Client, RestError> {
+        reqwest::Client::builder()
+            .redirect(same_origin_redirect_policy())
+            .timeout(CATALOG_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| RestError::Http(e.to_string()))
+    }
+
+    /// [`Self::load_table`] through the asynchronous `client`, so the lookups
+    /// of one statement can be in flight together. The route, prefix, bearer
+    /// token, status mapping and request count are the blocking request's:
+    /// one counted request per completed exchange.
+    #[cfg(feature = "host-integration")]
+    pub(crate) async fn load_table_async(
+        &self,
+        client: &reqwest::Client,
+        namespace: &[&str],
+        table: &str,
+    ) -> Result<super::types::LoadTableResult, RestError> {
+        let prefix = self.current_prefix();
+        let url = table_url(&self.endpoint, namespace, table, prefix.as_deref());
+        let token = self
+            .tokens
+            .token()
+            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| RestError::Http(e.to_string()))?;
+        meter::record(CatalogCall::LoadTable);
+        check_table_status(resp.status(), &url, self.scoped)?;
+        resp.json()
+            .await
+            .map_err(|e| RestError::Decode(e.to_string()))
+    }
+
+    /// Whether this client reads through the scoped policy (no redirects, no
+    /// retries, no proxy); such a client never joins a batch.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scoped
+    }
+
     /// `GET /v1/{prefix}/namespaces/{ns}/tables` — listTables in a namespace.
     /// Returns the table names (the `name` component of each identifier).
     /// Follows `next-page-token` to completion so paginated catalogs do not
@@ -484,7 +548,7 @@ impl RestCatalog {
             next_page_token: Option<String>,
         }
 
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let ns = namespace
             .iter()
             .map(|c| urlencoding::encode(c))
@@ -535,11 +599,14 @@ impl RestCatalog {
         }
         Ok(out)
     }
+}
 
+#[cfg(feature = "host-integration")]
+impl RestCatalog {
     /// `POST /v1/{prefix}/namespaces` — createNamespace; 409 (already
     /// exists) surfaces as Conflict so callers can upsert.
     pub fn create_namespace(&self, namespace: &[&str]) -> Result<(), RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let ns_json = namespace
             .iter()
             .map(|c| format!("\"{c}\""))
@@ -587,7 +654,7 @@ impl RestCatalog {
         table: &str,
         schema: &super::metadata::Schema,
     ) -> Result<super::types::LoadTableResult, RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let ns = namespace
             .iter()
             .map(|c| urlencoding::encode(c))
@@ -603,7 +670,7 @@ impl RestCatalog {
             "schema": schema,
             "properties": {},
         });
-        let resp = self
+        let sent = self
             .inner
             .post(&url)
             .bearer_auth(
@@ -613,8 +680,12 @@ impl RestCatalog {
             )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&payload).map_err(|e| RestError::Http(e.to_string()))?)
-            .send()
-            .map_err(|e| RestError::Http(e.to_string()))?;
+            .send();
+        // A table created by this instance: no backend uses an answer kept
+        // before (spec 23 §4, "Table answers across statements").
+        #[cfg(feature = "host-integration")]
+        crate::reuse::table_answers::moved();
+        let resp = sent.map_err(|e| RestError::Http(e.to_string()))?;
         let status = resp.status();
         // 409 (table already exists) surfaces as Conflict — typed, so the
         // create_remote caller reacts by error KIND, never by searching
@@ -639,7 +710,9 @@ impl RestCatalog {
             ))
         })
     }
+}
 
+impl RestCatalog {
     /// `GET /v1/config` — server capabilities and config defaults/overrides.
     ///
     /// `warehouse` is optional per the REST spec but some profiles (e.g.
@@ -696,9 +769,9 @@ impl RestCatalog {
         // table-route prefix resolves from the merged server view.
         let mut effective = cfg.defaults.clone();
         effective.extend(cfg.overrides.clone());
-        if let Some(prefix) = effective.get("prefix") {
-            *self.prefix.lock().expect("prefix mutex poisoned") = Some(prefix.clone());
-        }
+        // The response is the route's authority: a prefix it does not name
+        // is no longer the route, whatever the client used before.
+        self.set_prefix(effective.get("prefix").cloned());
         Ok(cfg)
     }
 }
@@ -706,6 +779,15 @@ impl RestCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poisoned_route_prefix_can_still_be_replaced() {
+        let catalog =
+            RestCatalog::new("http://127.0.0.1:9", Box::new(StaticToken("t".into()))).unwrap();
+        crate::test_poison::poison(|| catalog.prefix.lock());
+        let catalog = catalog.with_prefix("next");
+        assert_eq!(catalog.current_prefix().as_deref(), Some("next"));
+    }
 
     /// 13-review #6: credential-shaped URL parts never reach error
     /// messages — userinfo is stripped, query VALUES masked, scheme/host/

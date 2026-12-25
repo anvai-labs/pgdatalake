@@ -6,19 +6,21 @@ use std::{collections::HashSet, sync::Arc};
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use uuid::Uuid;
 
-use crate::catalog::commit::{validate_staged_base, PreparedPublication};
-use crate::catalog::metadata::{FormatVersion, IcebergType, TableMetadata};
+use crate::catalog::commit::{validate_staged_base, CommitCatalog as _};
+use crate::catalog::metadata::{FormatVersion, IcebergType, Snapshot, TableMetadata};
 use crate::catalog::publication::{
-    scoped_manifest_location, AuthorizedPublication, PublicationLookup,
+    hex_digest, main_ancestry, scoped_manifest_location, sha256, AuthorizedPublication,
+    BoundMemberStamps, PublicationIdentity, PublicationLookup, INPUT_DIGEST_KEY, LEDGER_ID_KEY,
+    OPERATION_ID_KEY,
 };
 use crate::catalog::rest::{RestCatalog, RestError, TokenProvider};
 use crate::catalog::types::LoadTableResult;
-use crate::publication_worker::{
-    CapturedMember, ClaimState, PublicationBindingIdentity, PublicationCatalog, PublicationClaim,
-    MAX_PUBLICATION_MEMBERS,
+use crate::publication_claim::{
+    CapturedMember, ClaimState, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
+    PublicationClaim, SendPreparation, MAX_PUBLICATION_MEMBERS,
 };
-use crate::read_binding::{checked_endpoint, valid_component, valid_path, S3ReadRoot};
-use crate::snapshot_write::{write_bounded_snapshot, NewDataFile, SnapshotParams};
+use crate::read_binding::{checked_endpoint, valid_component, valid_path, ScopedReadRoot};
+use crate::snapshot_write::{write_table_snapshot, NewDataFile, SnapshotParams};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 use crate::writer::{parse_row_json, BatchWriter, WriteColumn};
 
@@ -111,7 +113,7 @@ pub struct PublicationLimits {
 
 pub struct ScopedPublisher {
     target: PublicationTarget,
-    root: S3ReadRoot,
+    root: ScopedReadRoot,
     catalog: RestCatalog,
     objects: S3Options,
     s3_credentials: AwsCredentialProvider,
@@ -187,7 +189,7 @@ impl ScopedPublisher {
                 "invalid target, credentials or limits for scoped publication".into(),
             ));
         }
-        let root = S3ReadRoot::parse(target.table_root.clone())
+        let root = ScopedReadRoot::parse_s3(target.table_root.clone())
             .map_err(|_| StorageError::Config("publication requires a canonical S3 root".into()))?;
         let mut catalog = RestCatalog::new_scoped(
             &canonical_endpoint(&target.catalog_endpoint, false)?,
@@ -377,12 +379,96 @@ fn storage_error(error: RestError) -> StorageError {
     }
 }
 
+/// What `main`'s ancestry holds for an unsent claim
+/// (04b, "A lost tail on a bound table").
+#[derive(Debug, PartialEq, Eq)]
+enum CarrierOnMain {
+    /// Nothing above what the ledger knows needs judging.
+    Clear,
+    /// A carrier whose input digest is the claim's: it already holds exactly
+    /// these members.
+    Carried(Snapshot),
+    /// A carrier the bound transport stamped holds rows this ledger cannot
+    /// attribute.
+    Refused { snapshot: i64 },
+    /// A carrier this ledger stamped holds some or all of the claim's
+    /// members beside others: a cut a lost tail left (04b, stage 3). The
+    /// listed members are already in the lake at that carrier.
+    Adopted { snapshot: i64, carried: Vec<i64> },
+}
+
+/// Judge `main` for an unsent claim. The dispatcher's walk starts at the
+/// head and stops at the first snapshot this ledger verified in this
+/// lineage, or at the enrollment anchor, whichever it meets first. Only a
+/// carrier the bound transport stamped is judged, because that is what a
+/// lost tail orphans: one whose `pgdatalake.input-sha256` is the claim's
+/// input digest already holds exactly these members (the tail took the
+/// claim or its attempt), and any other holds rows this ledger cannot
+/// attribute. A carrier another writer left is passed over, as the send
+/// builds on it today.
+///
+/// Stage 3 judges a carrier of another input digest member by member when
+/// the job names the ledger and the carrier carries this ledger's stamps: a
+/// member the carrier lists with its own digest is already in the lake. A
+/// carrier holding none of the claim's members is passed over. One without
+/// the stamps, with another ledger's, or with malformed lists, is refused:
+/// there is nothing to judge it by.
+fn carrier_on_main(
+    identity: &PublicationIdentity,
+    md: &TableMetadata,
+    chain: &PublicationChain,
+    stamps: Option<&BoundMemberStamps>,
+) -> CarrierOnMain {
+    let digest = hex_digest(identity.input_digest);
+    for snapshot in main_ancestry(md) {
+        let id = snapshot.snapshot_id;
+        if chain.verified.contains(&id) || chain.anchor == Some(id) {
+            return CarrierOnMain::Clear;
+        }
+        let summary = &snapshot.summary;
+        if !summary.contains_key(OPERATION_ID_KEY)
+            || !summary.contains_key(INPUT_DIGEST_KEY)
+            || summary.contains_key(LEDGER_ID_KEY)
+        {
+            continue;
+        }
+        if summary.get(INPUT_DIGEST_KEY) == Some(&digest) {
+            return CarrierOnMain::Carried(snapshot.clone());
+        }
+        let refused = || CarrierOnMain::Refused { snapshot: id };
+        let Some(stamps) = stamps else {
+            return refused();
+        };
+        let Some(carrier) = BoundMemberStamps::parse(summary) else {
+            return refused();
+        };
+        if carrier.ledger_id != stamps.ledger_id {
+            return refused();
+        }
+        let carried: Vec<i64> = stamps
+            .segment_ids
+            .iter()
+            .zip(&stamps.segment_digests)
+            .filter(|(member, stamp)| carrier.carries(**member, stamp))
+            .map(|(member, _)| *member)
+            .collect();
+        if carried.is_empty() {
+            continue;
+        }
+        return CarrierOnMain::Adopted {
+            snapshot: id,
+            carried,
+        };
+    }
+    CarrierOnMain::Clear
+}
+
 impl PublicationCatalog for ScopedPublisher {
     fn prepare(
         &self,
         claim: &PublicationClaim,
         members: &[CapturedMember],
-    ) -> Result<PreparedPublication, StorageError> {
+    ) -> Result<SendPreparation, StorageError> {
         self.check_send_lease()?;
         if claim.generation <= 0
             || claim.identity.operation_id.is_nil()
@@ -394,6 +480,27 @@ impl PublicationCatalog for ScopedPublisher {
         }
         self.check_claim(claim).map_err(storage_error)?;
         self.check_member_budget(members)?;
+        // 04b stage 2: a job from 0.3 names its ledger, and the proposal
+        // carries one stamp per member. The members were matched to the
+        // claim's input digest before this call, so each stamp is bound to
+        // the claim. A stamped claim holds at most 256 members.
+        let stamps = match claim.ledger_id.as_deref() {
+            None => None,
+            Some(ledger) => {
+                let inputs: Vec<(i64, i32, [u8; 32])> = members
+                    .iter()
+                    .map(|member| (member.segment_id, member.row_count, sha256(&member.payload)))
+                    .collect();
+                Some(
+                    BoundMemberStamps::from_members(ledger, &inputs).ok_or_else(|| {
+                        StorageError::Conflict(
+                            "a stamped publication holds 1 to 256 ascending members".into(),
+                        )
+                    })?,
+                )
+            }
+        };
+
         let base = self
             .target_metadata(self.load().map_err(storage_error)?)
             .map_err(storage_error)?;
@@ -402,6 +509,34 @@ impl PublicationCatalog for ScopedPublisher {
             return Err(StorageError::Conflict(
                 "publication schema or spec changed".into(),
             ));
+        }
+
+        // 04b, "A lost tail on a bound table": judge what main already holds
+        // before any object is written. A job from an installation below 0.2
+        // carries no chain and is not judged.
+        if let Some(chain) = &claim.chain {
+            match carrier_on_main(&claim.identity, &base, chain, stamps.as_ref()) {
+                CarrierOnMain::Clear => {}
+                CarrierOnMain::Adopted { snapshot, carried } => {
+                    return Ok(SendPreparation::Adopted { snapshot, carried });
+                }
+                CarrierOnMain::Carried(carrier) => {
+                    return self
+                        .catalog
+                        .rebuild_staged_append(
+                            &self.namespace(),
+                            &self.target.table_name,
+                            &base,
+                            &carrier,
+                            claim.identity,
+                        )
+                        .map(SendPreparation::Carried)
+                        .map_err(storage_error);
+                }
+                CarrierOnMain::Refused { snapshot } => {
+                    return Ok(SendPreparation::Refused { snapshot });
+                }
+            }
         }
 
         let mut writer = self.writer(&base, members)?;
@@ -437,7 +572,7 @@ impl PublicationCatalog for ScopedPublisher {
         let io = self.open_object(&location)?;
         let file = writer.write_file(&io, &format!("{key}/data"), 0)?;
         let snapshot_id = ((Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
-        let written = write_bounded_snapshot(
+        let written = write_table_snapshot(
             &io,
             &self.target.table_root,
             &[NewDataFile {
@@ -462,18 +597,24 @@ impl PublicationCatalog for ScopedPublisher {
                 carried_manifests,
                 deleted_files: Vec::new(),
             },
-            self.limits.manifest_bytes,
+            &base,
+            Some(self.limits.manifest_bytes),
         )?;
         self.check_send_lease()?;
+        let mut snapshot = written.snapshot;
+        if let Some(stamps) = &stamps {
+            stamps.stamp(&mut snapshot);
+        }
         self.catalog
             .prepare_staged_append(
                 &self.namespace(),
                 &self.target.table_name,
                 &base,
-                written.snapshot,
+                snapshot,
                 claim.identity,
                 written.manifest_list_digest,
             )
+            .map(SendPreparation::Ready)
             .map_err(storage_error)
     }
 

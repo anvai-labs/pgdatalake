@@ -9,8 +9,10 @@ write path is not yet at the M4 bulk-load gate; when it is, the
 generator flips to pgdatalake INSERTs and this driver does not change.
 
 Protocol (matches the M1 gate + §5.1/§5.2 records): per query — 1
-warmup run (fills the BlockCache: cold timing measures fetch+compute,
-warm timing is cache-served), then 3 measured runs, median reported.
+warmup run, then 3 measured runs, median reported. Remote block-cache
+entries are keyed by open handle (spec 15 §6.2). Later statements open
+new handles. Local fixtures can reuse blocks by root. Unbound reads can
+also reuse metadata after validation (spec 15 §6.3).
 Runs against a RELEASE build; wall-clock on a debug build is not
 comparable to any recorded number.
 
@@ -477,7 +479,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=1200,
                     help="per-run statement timeout (s)")
     ap.add_argument("--no-warmup", dest="warmup", action="store_false",
-                    help="skip the warmup run (cache state is uncontrolled)")
+                    help="skip the warmup run")
     # scan-suite knobs
     ap.add_argument("--force-regen", action="store_true",
                     help="regenerate the scan fixture even if one exists "
@@ -515,7 +517,8 @@ def main():
     ap.add_argument("--source-sha", help="40-digit Git revision of the build under test")
     ap.add_argument("--package-sha256", help="64-digit digest of the package under test")
     ap.add_argument("--configuration", help="non-secret host, catalog and storage configuration label")
-    ap.add_argument("--samples", type=int, default=5, help="measured attempts per qualified canary")
+    ap.add_argument("--samples", type=int, default=3,
+                    help="timed attempts per query or arm for qualification receipts, 1-3 (RULES §10); the legacy suites run three")
     args = ap.parse_args()
 
     if args.oracle or args.receipt or args.qualification_set:
@@ -527,6 +530,8 @@ def main():
             ap.error("build IDs must be canonical lowercase hex")
         if args.samples < 1 or args.timeout < 1:
             ap.error("samples and timeout must be positive")
+        if args.samples > 3:
+            ap.error("at most three timed samples per arm (RULES §10)")
         if Path(args.oracle).resolve() == Path(args.receipt).resolve():
             ap.error("receipt must be separate from the oracle")
         if not args.profile_id:

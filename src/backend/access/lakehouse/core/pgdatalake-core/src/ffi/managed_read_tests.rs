@@ -12,6 +12,8 @@ const SIBLING: i64 = ANCHOR + 2;
 #[derive(Clone, Copy)]
 enum Case {
     Good,
+    StableV2,
+    MappedV2,
     MissingSchema,
     ChangedSchema,
     ChangedCurrentSchema,
@@ -105,6 +107,13 @@ fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
                  "sequence-number": 2, "manifest-list": format!("{root}/metadata/sibling.avro")}
             ]
         });
+        if matches!(case, Case::StableV2 | Case::MappedV2) {
+            metadata["default-spec-id"] = json!(7);
+            metadata["partition-specs"] = json!([{"spec-id":7, "fields":[]}]);
+            if matches!(case, Case::MappedV2) {
+                metadata["properties"] = json!({"schema.name-mapping.default":"[]"});
+            }
+        }
         if v3 {
             metadata["format-version"] = json!(3);
             if !matches!(case, Case::Advanced) {
@@ -181,7 +190,7 @@ fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
             )
             .unwrap();
 
-        if matches!(case, Case::Good) {
+        if matches!(case, Case::Good | Case::StableV2 | Case::MappedV2) {
             let manifest = recv();
             assert_eq!(
                 manifest.url(),
@@ -229,6 +238,84 @@ fn request(endpoint: &CStr) -> PgDatalakeManagedReadRequest {
 }
 
 #[test]
+fn v2_pruning_requires_the_selected_pin_and_matching_full_descriptor() {
+    let schema = c"[{\"name\":\"id\",\"type\":\"long\"}]";
+    let wrong = c"[{\"name\":\"id\",\"type\":\"int\"}]";
+    let hint = c"{\"and\":[{\"op\":\"eq\",\"field\":\"id\",\"type\":\"long\",\"value\":42}]}";
+    for (case, selected, descriptor, expect) in [
+        (Case::StableV2, Some(ANCHOR), schema, true),
+        (Case::StableV2, None, schema, false),
+        (Case::StableV2, Some(HEAD), schema, false),
+        (Case::StableV2, Some(ANCHOR), wrong, false),
+        (Case::StableV2, Some(ANCHOR), c"{", false),
+        (Case::StableV2, Some(ANCHOR), c"", false),
+        (Case::MappedV2, Some(ANCHOR), schema, false),
+        (Case::Good, Some(ANCHOR), schema, false), // no enrolled partition spec
+    ] {
+        let (endpoint, worker) = provider(case, false);
+        let request = request(&endpoint);
+        let mut status = PgDatalakeReadStatus::ReadUnavailable;
+        let mut owner = unsafe {
+            pg_datalake_managed_read_observe(
+                &raw const request,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+        if let Some(pin) = selected {
+            let candidate = PgDatalakeManagedCutCandidate {
+                pin,
+                membership: 1,
+                members: std::ptr::null(),
+                member_count: 0,
+            };
+            let mut chosen = 0;
+            let count = unsafe {
+                pg_datalake_managed_read_select_cut(
+                    owner,
+                    &raw const candidate,
+                    1,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    &raw mut chosen,
+                    std::ptr::null_mut(),
+                    0,
+                    &raw mut status,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(
+                (count, chosen, status),
+                (0, pin, PgDatalakeReadStatus::ReadOk)
+            );
+        }
+        let mut applied = !expect;
+        let session = unsafe {
+            pg_datalake_managed_read_plan_cut(
+                &raw mut owner,
+                ANCHOR,
+                hint.as_ptr(),
+                descriptor.as_ptr(),
+                &raw mut applied,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(owner.is_null());
+        assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+        assert!(!session.is_null());
+        unsafe { pg_datalake_scan_free(session) };
+        assert_eq!(applied, expect);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifests() {
     for case in [
         Case::Good,
@@ -267,9 +354,12 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
                 ANCHOR
             };
             let session = unsafe {
-                pg_datalake_managed_read_plan_exact(
+                pg_datalake_managed_read_plan_cut(
                     &raw mut owner,
                     pin,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     &raw mut status,
                     std::ptr::null_mut(),
                     0,
@@ -295,9 +385,12 @@ fn native_observation_abi_uses_one_load_and_refuses_unproved_pins_before_manifes
                 }
             }
             let retry = unsafe {
-                pg_datalake_managed_read_plan_exact(
+                pg_datalake_managed_read_plan_cut(
                     &raw mut owner,
                     ANCHOR,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     &raw mut status,
                     std::ptr::null_mut(),
                     0,
@@ -492,10 +585,11 @@ fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
         let hint = c"{\"and\":[{\"op\":\"eq\",\"field\":\"id\",\"type\":\"long\",\"value\":42}]}";
         let mut applied = true;
         let session = unsafe {
-            pg_datalake_managed_read_plan_exact_filtered(
+            pg_datalake_managed_read_plan_cut(
                 &raw mut owner,
                 ANCHOR,
                 hint.as_ptr(),
+                std::ptr::null(),
                 &raw mut applied,
                 &raw mut status,
                 std::ptr::null_mut(),

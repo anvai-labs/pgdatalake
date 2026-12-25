@@ -21,13 +21,16 @@
 #include "fmgr.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
 #include "access/table.h"
 #include "foreign/fdwapi.h"
 #include "nodes/primnodes.h"
 #include "foreign/foreign.h"
 #include "optimizer/planmain.h"
 #include "lakehouse_fdw.h"
+#include "pg_compat.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "publish_policy.h"
+#endif
 #include "optimizer/tlist.h"
 #include "nodes/makefuncs.h"
 #include "utils/fmgroids.h"
@@ -43,6 +46,8 @@
 #include "port/atomics.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
+#include "catalog/dependency.h"
+#include "catalog/pg_proc_d.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "utils/syscache.h"
@@ -54,6 +59,7 @@
 #include "catalog/pg_user_mapping.h"
 #include "access/reloptions.h"
 #include "utils/json.h"
+#include "utils/guc.h"
 #include "lib/stringinfo.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/nodes.h"
@@ -104,13 +110,189 @@ static const LakehouseOptSpec lakehouse_opt_specs[] = {
 	{"storage_root", LOPT_SERVER},
 	{"catalog_prefix", LOPT_SERVER},
 	{"s3_region", LOPT_SERVER},
+#ifndef LAKEHOUSE_STOCK_FDW
+	/* for the managed tables attached to the server (publish_policy.c) */
+	{LAKEHOUSE_PUBLISH_MAX_DELAY, LOPT_SERVER},
+	{LAKEHOUSE_PUBLISH_TARGET_BYTES, LOPT_SERVER},
+#endif
 	{"token", LOPT_MAPPING},
 	{"s3_access_key", LOPT_MAPPING},
 	{"s3_secret_key", LOPT_MAPPING},
 	{"table", LOPT_TABLE},
 	{"snapshot_id", LOPT_TABLE},
 	{"writable", LOPT_TABLE},
+	{"target_file_size", LOPT_TABLE},
+	{"parquet_compression", LOPT_TABLE},
+	{"parquet_row_group_size", LOPT_TABLE},
+	{"parquet_row_group_rows", LOPT_TABLE},
 };
+
+/*
+ * The two packages share the same SQL settings. A deferred publish has
+ * no originating session, so the v1 fallback is fixed independently of
+ * both the worker and the role invoking manual publication.
+ */
+#define WRITER_TARGET_KB (128 * 1024)
+#define WRITER_GROUP_KB (32 * 1024)
+#define WRITER_GROUP_ROWS 262144
+#define WRITER_MIN_TARGET_KB (32 * 1024)
+#define WRITER_MAX_TARGET_KB (4 * 1024 * 1024)
+#define WRITER_MAX_GROUP_KB (128 * 1024)
+
+static int	writer_target_kb;
+static int	writer_group_kb;
+static int	writer_group_rows;
+static int	writer_compression;
+
+static const struct config_enum_entry writer_codecs[] = {
+	{"zstd", 0, false},
+	{"snappy", 1, false},
+	{"uncompressed", 2, false},
+	{NULL, 0, false}
+};
+
+void
+lakehouse_writer_guc_init(void)
+{
+	DefineCustomIntVariable("lakehouse.target_file_size",
+							"Target size of one written data file.",
+							NULL, &writer_target_kb, WRITER_TARGET_KB,
+							WRITER_MIN_TARGET_KB, WRITER_MAX_TARGET_KB,
+							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
+	DefineCustomIntVariable("lakehouse.parquet_row_group_size",
+							"Uncompressed byte budget of one Parquet row group.",
+							NULL, &writer_group_kb, WRITER_GROUP_KB,
+							1, WRITER_MAX_GROUP_KB,
+							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
+	DefineCustomIntVariable("lakehouse.parquet_row_group_rows",
+							"Maximum rows in one Parquet row group.",
+							NULL, &writer_group_rows, WRITER_GROUP_ROWS,
+							1, 1048576, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomEnumVariable("lakehouse.parquet_compression",
+							 "Compression codec for Parquet data.",
+							 NULL, &writer_compression, 0, writer_codecs,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
+}
+
+/*
+ * Check at DDL and again at use, including for a wrapper created without
+ * our validator. Byte sizes use pg_size_bytes so that 4GB and 4294967296
+ * round-trip exactly, without a narrowing cast or kB rounding at the limit.
+ */
+bool
+lakehouse_write_option(const char *key, const char *value, StringInfo policy)
+{
+	int64		minval;
+	int64		maxval;
+	int64		n;
+	bool		rows = false;
+
+	if (strcmp(key, "parquet_compression") == 0)
+	{
+		for (int i = 0; writer_codecs[i].name != NULL; i++)
+		{
+			const char *codec = writer_codecs[i].name;
+
+			if (pg_strcasecmp(codec, value) == 0)
+			{
+				if (policy != NULL)
+					appendStringInfo(policy, ",\"parquet_compression\":\"%s\"", codec);
+				return true;
+			}
+		}
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid parquet_compression \"%s\"", value),
+				 errhint("Use zstd, snappy or uncompressed.")));
+	}
+	if (strcmp(key, "target_file_size") == 0)
+	{
+		minval = (int64) WRITER_MIN_TARGET_KB * 1024;
+		maxval = (int64) WRITER_MAX_TARGET_KB * 1024;
+	}
+	else if (strcmp(key, "parquet_row_group_size") == 0)
+	{
+		minval = 1024;
+		maxval = (int64) WRITER_MAX_GROUP_KB * 1024;
+	}
+	else if (strcmp(key, "parquet_row_group_rows") == 0)
+	{
+		minval = 1;
+		maxval = 1048576;
+		rows = true;
+	}
+	else
+		return false;
+
+	if (value[0] < '0' || value[0] > '9' ||
+		(rows && value[strspn(value, "0123456789")] != '\0'))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid %s \"%s\"", key, value)));
+	n = rows ? pg_strtoint64(value) :
+		DatumGetInt64(DirectFunctionCall1(pg_size_bytes, CStringGetTextDatum(value)));
+	if (n < minval || n > maxval)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("%s must be between " INT64_FORMAT " and " INT64_FORMAT " %s",
+						key, minval, maxval, rows ? "rows" : "bytes")));
+	if (policy != NULL)
+		appendStringInfo(policy, ",\"%s\":" INT64_FORMAT, key, n);
+	return true;
+}
+
+/*
+ * Caller holds the relation lock and has checked the access path. Read
+ * table options and apply a validated rewrite target (zero if omitted)
+ * before resolving properties or clamping groups. The writer uses this
+ * same policy at open, so an omitted field must remain absent.
+ */
+char *
+lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int64 target_override)
+{
+	StringInfoData policy;
+	List	   *options = NIL;
+	ListCell   *lc;
+
+	if (foreign_table)
+		options = GetForeignTable(relid)->options;
+	else
+	{
+		HeapTuple	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+		Datum		raw;
+		bool		isnull;
+
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for relation %u", relid);
+		raw = SysCacheGetAttr(RELOID, tup, Anum_pg_class_reloptions, &isnull);
+		if (!isnull)
+			options = untransformRelOptions(raw);
+		ReleaseSysCache(tup);
+	}
+
+	initStringInfo(&policy);
+	appendStringInfo(&policy,
+					 "{\"default_target_file_size\":" INT64_FORMAT
+					 ",\"default_parquet_row_group_size\":" INT64_FORMAT
+					 ",\"default_parquet_row_group_rows\":%d"
+					 ",\"default_parquet_compression\":\"%s\"",
+					 (int64) (publishing ? WRITER_TARGET_KB : writer_target_kb) * 1024,
+					 (int64) (publishing ? WRITER_GROUP_KB : writer_group_kb) * 1024,
+					 publishing ? WRITER_GROUP_ROWS : writer_group_rows,
+					 writer_codecs[publishing ? 0 : writer_compression].name);
+	if (target_override > 0)
+		appendStringInfo(&policy, ",\"target_file_size\":" INT64_FORMAT, target_override);
+	foreach(lc, options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (target_override > 0 && strcmp(def->defname, "target_file_size") == 0)
+			continue;
+		lakehouse_write_option(def->defname, defGetString(def), &policy);
+	}
+	appendStringInfoChar(&policy, '}');
+	return policy.data;
+}
 
 bool
 lakehouse_IsBoundServerOption(const char *name)
@@ -173,13 +355,38 @@ reject_misplaced_option(const char *defname, const char *object_kind,
 void
 _PG_init(void)
 {
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+
+	/*
+	 * First, for it may raise an error without preload (no shared memory to
+	 * be had): the server then runs this function again at the next use, and
+	 * a setting cannot be defined twice.
+	 */
+	lakehouse_catalog_epoch_init();
+#endif
+	lakehouse_writer_guc_init();
 	lakehouse_fdw_plan_guc_init();
+	lakehouse_cte_pivot_guc_init();
 	lakehouse_analyze_guc_init();
 	lakehouse_fdw_install_planner_hook();
 	lakehouse_stats_provider_init();
 	lakehouse_join_guard_init();
 }
 #endif
+
+/* Check the handler's extension identity without invoking foreign code. */
+bool
+lakehouse_is_fdw_relation(Oid relid, Oid extid)
+{
+	ForeignTable *table = GetForeignTable(relid);
+	ForeignServer *server = GetForeignServer(table->serverid);
+	Oid			handler = GetForeignDataWrapper(server->fdwid)->fdwhandler;
+
+	return OidIsValid(extid) && OidIsValid(handler) &&
+		get_func_namespace(handler) == get_namespace_oid("lakehouse", true) &&
+		getExtensionOfObject(ProcedureRelationId, handler) == extid &&
+		strcmp(get_func_name(handler), "lakehouse_fdw_handler") == 0;
+}
 
 PG_FUNCTION_INFO_V1(lakehouse_fdw_handler);
 
@@ -199,6 +406,10 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 	ListCell   *lc;
 	int			home_flag = 0;
 	const char *object_kind = "this object type";
+#ifndef LAKEHOUSE_STOCK_FDW
+	const char *max_delay = NULL;
+	const char *target_bytes = NULL;
+#endif
 
 	switch (catalog)
 	{
@@ -240,11 +451,10 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 							   def->defname,
 							   option_home_name(spec->homes))));
 
-		/*
-		 * The one option whose VALUE this wrapper constrains: writable is a
-		 * Boolean (module 05b). ExtractOptions refuses a bad value on use
-		 * too.
-		 */
+		/* Validate writable and the physical layout at DDL and on use. */
+		if (catalog == ForeignTableRelationId &&
+			lakehouse_write_option(def->defname, defGetString(def), NULL))
+			continue;
 		if (catalog == ForeignTableRelationId &&
 			strcmp(def->defname, "writable") == 0)
 		{
@@ -256,7 +466,16 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 						 errmsg("option \"writable\" requires a Boolean value")));
 		}
+#ifndef LAKEHOUSE_STOCK_FDW
+		if (strcmp(def->defname, LAKEHOUSE_PUBLISH_MAX_DELAY) == 0)
+			max_delay = defGetString(def);
+		else if (strcmp(def->defname, LAKEHOUSE_PUBLISH_TARGET_BYTES) == 0)
+			target_bytes = defGetString(def);
+#endif
 	}
+#ifndef LAKEHOUSE_STOCK_FDW
+	lakehouse_publish_policy_validate(max_delay, target_bytes);
+#endif
 
 	PG_RETURN_VOID();
 }
@@ -608,6 +827,14 @@ lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 void
 ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 {
+	ExtractOptionsForPolicy(foreigntableid, checkAsUser, opts, false);
+}
+
+/* Only explicit repair can override the relation's file size. */
+void
+ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts,
+						bool target_overridden)
+{
 	ForeignServer *server;
 	ForeignTable *table;
 	UserMapping *um;
@@ -637,6 +864,16 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 			opts->read_binding.catalog_prefix = defGetString(def);
 		else if (strcmp(def->defname, "s3_region") == 0)
 			opts->read_binding.s3_region = defGetString(def);
+#ifndef LAKEHOUSE_STOCK_FDW
+
+		/*
+		 * These two are for the managed tables attached to the server
+		 * (publish_policy.c).  A foreign table does not read them.
+		 */
+		else if (strcmp(def->defname, LAKEHOUSE_PUBLISH_MAX_DELAY) == 0 ||
+				 strcmp(def->defname, LAKEHOUSE_PUBLISH_TARGET_BYTES) == 0)
+			continue;
+#endif
 		else
 			reject_misplaced_option(def->defname, "servers", LOPT_SERVER);
 	}
@@ -658,7 +895,9 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 						 errmsg("option \"writable\" requires a Boolean value")));
 		}
-		else
+		else if (target_overridden && strcmp(def->defname, "target_file_size") == 0)
+			continue;
+		else if (!lakehouse_write_option(def->defname, defGetString(def), NULL))
 			reject_misplaced_option(def->defname, "foreign tables",
 									LOPT_TABLE);
 	}
@@ -666,6 +905,9 @@ ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts)
 	/* Core supplies the view owner where its privileges apply. */
 	um = GetUserMapping(OidIsValid(checkAsUser) ? checkAsUser : GetUserId(),
 						server->serverid);
+	opts->mapping_role = um->userid;
+	opts->mapping_server = um->serverid;
+	opts->mapping_oid = um->umid;
 	foreach(lc, um->options)
 	{
 		DefElem    *def = (DefElem *) lfirst(lc);
@@ -733,7 +975,8 @@ lakehouse_SelectorJson(const LakehouseOptions *opts, const char *rte_selector)
 
 static ScanSession *
 open_scan_session(LakehouseOptions *opts, const char *rte_selector,
-				  bool (*read_interrupt) (void), bool optional_estimate)
+				  bool (*read_interrupt) (void),
+				  const PgDatalakeScanPredicateGuard *guard, bool optional_estimate)
 {
 	char		errbuf[1024];
 	ScanSession *session;
@@ -748,30 +991,41 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 	if (optional_estimate && binding != NULL)
 		return NULL;
 	lakehouse_origin_stats_prepare();
+	lakehouse_memory_configure();
 
 	sel_json = lakehouse_SelectorJson(opts, rte_selector);
 
 	errbuf[0] = '\0';
-	session = pg_datalake_scan_new_bound_interruptible(opts->endpoint,
-													   opts->warehouse,
-													   opts->token ? opts->token : "",
-													   opts->namespace,
-													   opts->table,
-													   opts->s3_endpoint,
-													   opts->s3_access_key,
-													   opts->s3_secret_key,
-													   opts->predicate_json ? opts->predicate_json : "",
-													   sel_json,
-													   binding,
-													   read_interrupt,
-													   &status,
-													   errbuf,
-													   sizeof(errbuf));
+	session = pg_datalake_scan_new_guarded_interruptible(opts->endpoint,
+														 opts->warehouse,
+														 opts->token ? opts->token : "",
+														 opts->namespace,
+														 opts->table,
+														 opts->s3_endpoint,
+														 opts->s3_access_key,
+														 opts->s3_secret_key,
+														 opts->predicate_json ? opts->predicate_json : "",
+														 sel_json,
+														 opts->projection_json,
+														 binding,
+														 guard,
+														 read_interrupt,
+														 &status,
+														 errbuf,
+														 sizeof(errbuf));
 	if (session == NULL)
 	{
 		/* A cancelled read returned without a native handle to release. */
 		if (read_interrupt != NULL)
 			CHECK_FOR_INTERRUPTS();
+		if (lakehouse_rows_error_sqlstate(errbuf, 0) != 0)
+		{
+			if (optional_estimate)
+				return NULL;
+			ereport(ERROR,
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_CONNECTION_EXCEPTION)),
+					 errmsg("lakehouse: could not open the read session: %s", errbuf)));
+		}
 		/* An unfiltered estimate can need a codec the real scan prunes. */
 		if (optional_estimate && status == ReadUnsupported)
 		{
@@ -800,6 +1054,13 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 				case ReadUnsupported:
 					sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED;
 					break;
+				case ReadObservationFailed:
+					sqlstate = ERRCODE_FEATURE_NOT_SUPPORTED;
+					break;
+				case ReadObjectAbsent:
+				case ReadObjectVersionMismatch:
+					sqlstate = LAKEHOUSE_SQLSTATE_RETENTION_LOST;
+					break;
 				default:
 					break;
 			}
@@ -826,20 +1087,21 @@ open_scan_session(LakehouseOptions *opts, const char *rte_selector,
 ScanSession *
 lakehouse_OpenSession(LakehouseOptions *opts, const char *rte_selector)
 {
-	return open_scan_session(opts, rte_selector, NULL, false);
+	return open_scan_session(opts, rte_selector, NULL, NULL, false);
 }
 
 ScanSession *
 lakehouse_OpenSessionWithProbe(LakehouseOptions *opts, const char *rte_selector,
-							   bool (*read_interrupt) (void))
+							   bool (*read_interrupt) (void),
+							   const PgDatalakeScanPredicateGuard *guard)
 {
-	return open_scan_session(opts, rte_selector, read_interrupt, false);
+	return open_scan_session(opts, rte_selector, read_interrupt, guard, false);
 }
 
 ScanSession *
 lakehouse_TryOpenEstimateSession(LakehouseOptions *opts, const char *rte_selector)
 {
-	return open_scan_session(opts, rte_selector, lakehouse_read_interrupted, true);
+	return open_scan_session(opts, rte_selector, lakehouse_read_interrupted, NULL, true);
 }
 
 /*

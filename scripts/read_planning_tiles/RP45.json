@@ -1,0 +1,64 @@
+{
+  "title": "PostgreSQL annotation identity",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "return": {
+      "reason": "A return annotation must not hide a grouped function.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_attribute_returns_nonnull void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define model_ptr replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's model_ptr; a use of that name would not reach the model"
+      ]
+    },
+    "annotation": {
+      "reason": "A return annotation is not the declared object.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern pg_attribute_returns_nonnull void * (model_ptr)(void);\n",
+          "control": "extern void * (model_ptr)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define pg_attribute_returns_nonnull replacement\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's pg_attribute_returns_nonnull; a use of that name would not reach the model"
+      ],
+      "desired": []
+    },
+    "suffix": {
+      "reason": "An attribute spelling inside a GNU identifier is not an annotation.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern int model$pg_attribute_unused(void);\n",
+          "control": "extern int (model$pg_attribute_unused)(void);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define model$pg_attribute_unused replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's model$pg_attribute_unused; a use of that name would not reach the model"
+      ]
+    }
+  }
+}

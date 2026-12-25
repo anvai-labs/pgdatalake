@@ -181,14 +181,7 @@ impl PreparedPublication {
     /// Submit after the durable send fence authorizes this exact digest.
     /// Consumes the proposal and sends without retries or redirect handling.
     pub fn submit(self) -> Result<CommitTableResponse, RestError> {
-        if self
-            .catalog
-            .prefix
-            .lock()
-            .expect("prefix mutex poisoned")
-            .as_ref()
-            != self.prefix.as_ref()
-        {
+        if self.catalog.current_prefix() != self.prefix {
             return Err(RestError::Http(
                 "catalog route changed after append preparation".into(),
             ));
@@ -257,7 +250,9 @@ pub(crate) fn validate_staged_base(
         ));
     }
     let main = base.refs.get("main");
-    let expected_parent = base.current_snapshot_id;
+    let expected_parent = base
+        .write_head()
+        .map_err(|e| RestError::Conflict(e.into()))?;
     if main.map(|reference| reference.snapshot_id) != expected_parent
         || main.is_some_and(|reference| reference.kind != "branch")
         || expected_parent.is_some_and(|parent| parent <= 0 || base.snapshot(parent).is_none())
@@ -282,10 +277,111 @@ pub(crate) fn validate_staged_base(
     Ok(spec.spec_id)
 }
 
-impl RestCatalog {
+impl TableUpdate {
+    /// Moving main must preserve its retention policy from this attempt's
+    /// refreshed metadata, even if no new snapshot accompanied the change.
+    pub(crate) fn advance_main(base: &TableMetadata, snapshot_id: i64) -> Self {
+        let main = base.refs.get("main");
+        Self::SetSnapshotRef {
+            ref_name: "main".into(),
+            kind: RefKind::Branch,
+            snapshot_id,
+            min_snapshots_to_keep: main.and_then(|r| r.min_snapshots_to_keep).map(i64::from),
+            max_snapshot_age_ms: main.and_then(|r| r.max_snapshot_age_ms),
+        }
+    }
+}
+
+/// Commits through a REST catalog. A trait and not methods of
+/// [`RestCatalog`], because the client also serves embedded readers, which
+/// must stay free of commits (06h). Callers bring it into scope:
+///
+/// ```no_run
+/// use pgdatalake_core::catalog::commit::{CommitCatalog as _, TableRequirement, TableUpdate};
+/// use pgdatalake_core::catalog::rest::RestCatalog;
+///
+/// fn sends(
+///     catalog: &RestCatalog,
+///     requirements: &[TableRequirement],
+///     updates: &[TableUpdate],
+/// ) {
+///     let _ = catalog.commit_table(&["analytics"], "events", requirements, updates);
+/// }
+/// ```
+///
+/// Without the trait there is no such method:
+///
+/// ```compile_fail
+/// use pgdatalake_core::catalog::commit::{TableRequirement, TableUpdate};
+/// use pgdatalake_core::catalog::rest::RestCatalog;
+///
+/// fn sends(
+///     catalog: &RestCatalog,
+///     requirements: &[TableRequirement],
+///     updates: &[TableUpdate],
+/// ) {
+///     let _ = catalog.commit_table(&["analytics"], "events", requirements, updates);
+/// }
+/// ```
+pub trait CommitCatalog {
     /// Package the writer's immutable append snapshot for a bound v2 table
     /// on main. Preparation performs no network calls or catalog mutations.
-    pub fn prepare_staged_append(
+    fn prepare_staged_append(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        base: &TableMetadata,
+        snapshot: Snapshot,
+        identity: PublicationIdentity,
+        manifest_list_digest: [u8; 32],
+    ) -> Result<PreparedPublication, RestError>;
+
+    /// Rebuild the proposal that committed `carrier`, a bound append already
+    /// on `main` (04b, "A lost tail on a bound table"). The request has the
+    /// shape `prepare_staged_append` gives a proposal, with `carrier` as its
+    /// snapshot and the carrier's parent as the expected head. It is recorded
+    /// like any proposal and never submitted: a lookup confirms it against
+    /// the catalog and the carrier's manifest list.
+    fn rebuild_staged_append(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        base: &TableMetadata,
+        carrier: &Snapshot,
+        identity: PublicationIdentity,
+    ) -> Result<PreparedPublication, RestError>;
+
+    /// Send one commit proposal. Only a 409 carrying a catalog requirement
+    /// failure permits replanning. Ambiguous outcomes require reconciliation.
+    fn commit_table(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        requirements: &[TableRequirement],
+        updates: &[TableUpdate],
+    ) -> Result<CommitTableResponse, RestError>;
+
+    /// Commit with bounded re-plan retry (doc 07 §2 step 3). On each
+    /// conflict the table is RELOADED and `plan` is called again with the
+    /// fresh base — "409 -> re-plan delta" is a fresh commit, not a blind
+    /// replay of stale requirements. `max_retries` bounds total attempts
+    /// AFTER the first (SQL: `lakehouse.commit_retries`, default 3, for
+    /// append commits; the caller passes 0 for overwrites, which never retry);
+    /// `backoff` sleeps between attempts (tests pass ZERO).
+    fn commit_with_retry<F>(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        plan: F,
+        max_retries: u32,
+        backoff: Duration,
+    ) -> Result<CommitTableResponse, RestError>
+    where
+        F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>;
+}
+
+impl CommitCatalog for RestCatalog {
+    fn prepare_staged_append(
         &self,
         namespace: &[&str],
         table: &str,
@@ -295,8 +391,7 @@ impl RestCatalog {
         manifest_list_digest: [u8; 32],
     ) -> Result<PreparedPublication, RestError> {
         let spec_id = validate_staged_base(base, identity.table_uuid)?;
-        let main = base.refs.get("main");
-        let expected_parent = base.current_snapshot_id;
+        let expected_parent = base.scan_head();
         if !scoped_manifest_location(&base.location, &snapshot.manifest_list) {
             return Err(RestError::Decode(
                 "staged append manifest list is outside a valid table metadata location".into(),
@@ -345,15 +440,7 @@ impl RestCatalog {
         ];
         let updates = [
             TableUpdate::AddSnapshot { snapshot },
-            TableUpdate::SetSnapshotRef {
-                ref_name: "main".into(),
-                kind: RefKind::Branch,
-                snapshot_id,
-                min_snapshots_to_keep: main
-                    .and_then(|reference| reference.min_snapshots_to_keep)
-                    .map(i64::from),
-                max_snapshot_age_ms: main.and_then(|reference| reference.max_snapshot_age_ms),
-            },
+            TableUpdate::advance_main(base, snapshot_id),
         ];
         let payload = serialize_commit(&requirements, &updates)?;
         if payload.len() > MAX_STAGED_REQUEST_BYTES {
@@ -361,7 +448,7 @@ impl RestCatalog {
                 "staged append request exceeds 64 KiB".into(),
             ));
         }
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         Ok(PreparedPublication {
             catalog: self.clone(),
             url: self.commit_url(namespace, table, prefix.as_deref()),
@@ -372,20 +459,128 @@ impl RestCatalog {
         })
     }
 
-    /// Send one commit proposal. Only a 409 carrying a catalog requirement
-    /// failure permits replanning. Ambiguous outcomes require reconciliation.
-    pub fn commit_table(
+    fn rebuild_staged_append(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        base: &TableMetadata,
+        carrier: &Snapshot,
+        identity: PublicationIdentity,
+    ) -> Result<PreparedPublication, RestError> {
+        let spec_id = validate_staged_base(base, identity.table_uuid)?;
+        if carrier.schema_id != Some(base.current_schema_id)
+            || carrier.snapshot_id <= 0
+            || carrier.sequence_number.is_none()
+            || carrier.summary.get("operation").map(String::as_str) != Some("append")
+            || carrier.summary.get(INPUT_DIGEST_KEY) != Some(&hex_digest(identity.input_digest))
+            || !scoped_manifest_location(&base.location, &carrier.manifest_list)
+        {
+            return Err(RestError::Conflict(
+                "the carrier does not match the claim and the table".into(),
+            ));
+        }
+        let expected_parent = carrier.parent_snapshot_id;
+        let snapshot_id = carrier.snapshot_id;
+        let requirements = [
+            TableRequirement::AssertTableUUID {
+                uuid: identity.table_uuid,
+            },
+            TableRequirement::AssertRefSnapshotId {
+                r#ref: "main".into(),
+                snapshot_id: expected_parent,
+            },
+            TableRequirement::AssertCurrentSchemaId {
+                current_schema_id: base.current_schema_id,
+            },
+            TableRequirement::AssertDefaultSpecId {
+                default_spec_id: i64::from(spec_id),
+            },
+        ];
+        let updates = [
+            TableUpdate::AddSnapshot {
+                snapshot: carrier.clone(),
+            },
+            TableUpdate::advance_main(base, snapshot_id),
+        ];
+        let payload = serialize_commit(&requirements, &updates)?;
+        if payload.len() > MAX_STAGED_REQUEST_BYTES {
+            return Err(RestError::Decode(
+                "staged append request exceeds 64 KiB".into(),
+            ));
+        }
+        let prefix = self.current_prefix();
+        Ok(PreparedPublication {
+            catalog: self.clone(),
+            url: self.commit_url(namespace, table, prefix.as_deref()),
+            prefix,
+            expected_parent,
+            snapshot_id,
+            payload,
+        })
+    }
+
+    fn commit_table(
         &self,
         namespace: &[&str],
         table: &str,
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
     ) -> Result<CommitTableResponse, RestError> {
-        let prefix = self.prefix.lock().expect("prefix mutex poisoned").clone();
+        let prefix = self.current_prefix();
         let url = self.commit_url(namespace, table, prefix.as_deref());
         self.post_commit_payload(&url, serialize_commit(requirements, updates)?)
     }
 
+    fn commit_with_retry<F>(
+        &self,
+        namespace: &[&str],
+        table: &str,
+        mut plan: F,
+        max_retries: u32,
+        backoff: Duration,
+    ) -> Result<CommitTableResponse, RestError>
+    where
+        F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>,
+    {
+        let mut attempt = 0u32;
+        loop {
+            let loaded = self.load_table(namespace, table)?;
+            let (requirements, updates) = plan(&loaded)?;
+            match self.commit_table(namespace, table, &requirements, &updates) {
+                Ok(resp) => return Ok(resp),
+                Err(e @ RestError::Conflict(_)) if attempt < max_retries => {
+                    let _ = e;
+                    attempt += 1;
+                    if !backoff.is_zero() {
+                        std::thread::sleep(backoff);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The one place that sends a commit.
+trait PostCommit {
+    fn commit_url(&self, namespace: &[&str], table: &str, prefix: Option<&str>) -> String;
+
+    fn post_commit_payload(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError>;
+
+    /// The request itself, without what an unknown outcome means for kept
+    /// table answers.
+    fn post_commit_payload_once(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError>;
+}
+
+impl PostCommit for RestCatalog {
     fn commit_url(&self, namespace: &[&str], table: &str, prefix: Option<&str>) -> String {
         let ns = namespace
             .iter()
@@ -405,18 +600,37 @@ impl RestCatalog {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError> {
+        let result = self.post_commit_payload_once(url, payload);
+        // The catalog may still apply a commit whose outcome is unknown: no
+        // backend of the instance keeps or uses a table answer until it
+        // must have landed (spec 23 §4, "Table answers across statements").
+        if matches!(result, Err(RestError::CommitStateUnknown(_))) {
+            crate::reuse::table_answers::unsettled();
+        }
+        result
+    }
+
+    fn post_commit_payload_once(
+        &self,
+        url: &str,
+        payload: Vec<u8>,
+    ) -> Result<CommitTableResponse, RestError> {
         let token = self
             .tokens
             .token()
             .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
-        let resp = self
+        let sent = self
             .commit_client()?
             .post(url)
             .bearer_auth(token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload)
-            .send()
-            .map_err(|e| RestError::CommitStateUnknown(e.without_url().to_string()))?;
+            .send();
+        // Sent, whatever the outcome (a lost reply may still have
+        // committed): no backend of the instance uses a table answer kept
+        // before (spec 23 §4, "Table answers across statements").
+        crate::reuse::table_answers::moved();
+        let resp = sent.map_err(|e| RestError::CommitStateUnknown(e.without_url().to_string()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::CONFLICT {
             if let Ok(ErrorWire {
@@ -448,42 +662,6 @@ impl RestCatalog {
         resp.json()
             .map_err(|e| RestError::CommitStateUnknown(e.without_url().to_string()))
     }
-
-    /// Commit with bounded re-plan retry (doc 07 §2 step 3). On each
-    /// conflict the table is RELOADED and `plan` is called again with the
-    /// fresh base — "409 -> re-plan delta" is a fresh commit, not a blind
-    /// replay of stale requirements. `max_retries` bounds total attempts
-    /// AFTER the first (SQL: `lakehouse.commit_retries`, default 3, for
-    /// append commits; the caller passes 0 for overwrites, which never retry);
-    /// `backoff` sleeps between attempts (tests pass ZERO).
-    pub fn commit_with_retry<F>(
-        &self,
-        namespace: &[&str],
-        table: &str,
-        mut plan: F,
-        max_retries: u32,
-        backoff: Duration,
-    ) -> Result<CommitTableResponse, RestError>
-    where
-        F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>,
-    {
-        let mut attempt = 0u32;
-        loop {
-            let loaded = self.load_table(namespace, table)?;
-            let (requirements, updates) = plan(&loaded)?;
-            match self.commit_table(namespace, table, &requirements, &updates) {
-                Ok(resp) => return Ok(resp),
-                Err(e @ RestError::Conflict(_)) if attempt < max_retries => {
-                    let _ = e;
-                    attempt += 1;
-                    if !backoff.is_zero() {
-                        std::thread::sleep(backoff);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -492,6 +670,7 @@ mod tests {
     use crate::catalog::metadata::{
         FormatVersion, IcebergTypeMarker, Schema, SnapshotRef, TableMetadata,
     };
+    use crate::catalog::publication::LookupPublication as _;
     use crate::catalog::rest::StaticToken;
     use std::collections::VecDeque;
 
@@ -524,6 +703,7 @@ mod tests {
                 last_sequence_number: Some(1),
                 schemas: vec![Schema {
                     struct_type: IcebergTypeMarker::Struct,
+                    identifier_field_ids: Vec::new(),
                     schema_id: 0,
                     fields: vec![],
                 }],
@@ -749,8 +929,15 @@ mod tests {
             posts
         });
         let catalog = RestCatalog::new(&endpoint, Box::new(StaticToken(String::new()))).unwrap();
+        let before = crate::reuse::table_answers::epoch();
         let result =
             catalog.commit_with_retry(&["ns"], "t", |t| Ok(append_plan(t)), 3, Duration::ZERO);
+        // A commit sent moves the instance's catalog change count whatever
+        // comes back, a lost reply included (spec 23 §4).
+        // once for the send and once more for the unknown outcome
+        assert_eq!(crate::reuse::table_answers::epoch(), before + 2);
+        // and no table answer is kept or used while it may still land
+        assert!(crate::reuse::table_answers::held());
         let observed = catalog.load_table(&["ns"], "t").unwrap();
         server.unblock();
         assert_eq!(worker.join().unwrap(), 1);
@@ -896,11 +1083,14 @@ mod tests {
 
         // The original request can still arrive after an inconclusive lookup.
         assert_eq!(
-            catalog
-                .lookup_staged_append(&["ns"], "t", authorized, |_| panic!(
-                    "unexpected manifest read"
-                ))
-                .unwrap(),
+            super::super::publication::lookup_staged_append(
+                &catalog,
+                &["ns"],
+                "t",
+                authorized,
+                |_| panic!("unexpected manifest read")
+            )
+            .unwrap(),
             PublicationLookup::Unresolved
         );
         assert!(matches!(
@@ -940,6 +1130,128 @@ mod tests {
             result.unwrap(),
             PublicationLookup::Accepted { snapshot_id: 101 }
         );
+    }
+
+    /// 04b stage 2: 256 members at the widest ids `bigint` allows fit the
+    /// request cap with their stamps, and the stamps reach the body intact.
+    #[test]
+    fn the_widest_stamped_claim_fits_the_request_cap() {
+        use crate::catalog::publication::{
+            sha256, BoundMemberStamps, MAX_BOUND_MEMBERS, SEND_LEDGER_ID_KEY,
+            SEND_SEGMENT_DIGESTS_KEY, SEND_SEGMENT_IDS_KEY,
+        };
+
+        let mock = Mock::new(vec![]);
+        let catalog = mock.catalog();
+        let mut base = load_result(100).metadata.unwrap();
+        base.partition_specs
+            .push(crate::catalog::metadata::PartitionSpec {
+                spec_id: 0,
+                fields: vec![],
+            });
+        let members: Vec<(i64, i32, [u8; 32])> = (0..MAX_BOUND_MEMBERS as i64)
+            .map(|i| {
+                (
+                    i64::MAX - MAX_BOUND_MEMBERS as i64 + 1 + i,
+                    i32::MAX,
+                    [0xff; 32],
+                )
+            })
+            .collect();
+        let stamps = BoundMemberStamps::from_members(&i64::MAX.to_string(), &members).unwrap();
+        let mut snapshot = snap(101, Some(100));
+        snapshot.sequence_number = Some(2);
+        stamps.stamp(&mut snapshot);
+        let prepared = catalog
+            .prepare_staged_append(
+                &["ns"],
+                "t",
+                &base,
+                snapshot,
+                PublicationIdentity {
+                    operation_id: uuid::Uuid::from_u128(44),
+                    table_uuid: base.table_uuid,
+                    input_digest: [9; 32],
+                },
+                sha256(b"sealed manifest list"),
+            )
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(prepared.request_body()).unwrap();
+        let summary = &body["updates"][0]["snapshot"]["summary"];
+        assert_eq!(summary[SEND_LEDGER_ID_KEY], i64::MAX.to_string());
+        assert_eq!(
+            summary[SEND_SEGMENT_IDS_KEY]
+                .as_str()
+                .unwrap()
+                .split(',')
+                .count(),
+            MAX_BOUND_MEMBERS
+        );
+        assert_eq!(
+            summary[SEND_SEGMENT_DIGESTS_KEY].as_str().unwrap(),
+            stamps.segment_digests.join(",")
+        );
+        // The widest stamps leave more than half the 64 KiB cap free.
+        assert!(prepared.request_body().len() < 32 * 1024);
+        assert_eq!(mock.requests().len(), 0);
+    }
+
+    /// 04b, "A lost tail on a bound table": a proposal rebuilt from a carrier
+    /// may name the operation a lost tail took, so the operation id no longer
+    /// binds it to the claim. The input digest does, and alone: a claim of
+    /// another operation accepts the proposal with the same digest and refuses
+    /// it with any other.
+    #[test]
+    fn retained_proposal_binds_to_the_claim_by_input_digest() {
+        use crate::catalog::publication::{sha256, AuthorizedPublication};
+
+        let mock = Mock::new(vec![]);
+        let catalog = mock.catalog();
+        let mut base = load_result(100).metadata.unwrap();
+        base.partition_specs
+            .push(crate::catalog::metadata::PartitionSpec {
+                spec_id: 0,
+                fields: vec![],
+            });
+        let digest = [7; 32];
+        let carrier_operation = PublicationIdentity {
+            operation_id: uuid::Uuid::from_u128(43),
+            table_uuid: base.table_uuid,
+            input_digest: digest,
+        };
+        let mut snapshot = snap(101, Some(100));
+        snapshot.sequence_number = Some(2);
+        let prepared = catalog
+            .prepare_staged_append(
+                &["ns"],
+                "t",
+                &base,
+                snapshot,
+                carrier_operation,
+                sha256(b"sealed manifest list"),
+            )
+            .unwrap();
+        let claim = |input_digest: [u8; 32]| AuthorizedPublication {
+            identity: PublicationIdentity {
+                operation_id: uuid::Uuid::from_u128(44),
+                input_digest,
+                ..carrier_operation
+            },
+            expected_parent: Some(100),
+            snapshot_id: 101,
+            request_digest: prepared.request_digest(),
+            request_body: prepared.request_body(),
+        };
+        assert!(claim(digest).matches_retained_request());
+        assert!(claim(digest).decode().is_some());
+        for other in [[0; 32], [8; 32], {
+            let mut near = digest;
+            near[31] ^= 1;
+            near
+        }] {
+            assert!(!claim(other).matches_retained_request(), "{other:?}");
+            assert!(claim(other).decode().is_none(), "{other:?}");
+        }
     }
 
     #[test]
@@ -1029,17 +1341,17 @@ mod tests {
         );
         // A mismatched retained digest is rejected before the catalog lookup.
         assert_eq!(
-            catalog
-                .lookup_staged_append(
-                    &["ns"],
-                    "t",
-                    AuthorizedPublication {
-                        request_digest: [1; 32],
-                        ..authorized
-                    },
-                    |_| panic!("unexpected manifest read")
-                )
-                .unwrap(),
+            super::super::publication::lookup_staged_append(
+                &catalog,
+                &["ns"],
+                "t",
+                AuthorizedPublication {
+                    request_digest: [1; 32],
+                    ..authorized
+                },
+                |_| panic!("unexpected manifest read")
+            )
+            .unwrap(),
             PublicationLookup::Unresolved
         );
         mock.join();

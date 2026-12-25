@@ -11,7 +11,6 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from importlib import import_module
-from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -515,7 +514,9 @@ def qualify(scale, rounds, source_pin, profile_slots=False, split_files=None):
                     f.db, f.role, f.maintenance, f.admin, f.requests, predicate, expected, all_files,
                     info["samples"][0]["request_sha256"], rounds)
                 continue
-            for i, order in enumerate(permutations(ARMS)):
+            # RULES §10: at most three rounds, in the three cyclic orders,
+            # so each arm runs first, second and third once at three rounds.
+            for i, order in enumerate(ARMS[k:] + ARMS[:k] for k in range(len(ARMS))):
                 if i >= rounds:
                     break
                 for arm in order:
@@ -538,7 +539,8 @@ if __name__ == "__main__":
                       help="qualify whole-file forecasts and LIMIT after two independent appends")
     mode.add_argument("--profile-slots", action="store_true",
                         help="compare the two all-band readers with read_profile on/off")
-    parser.add_argument("--rounds", type=int, help="1–6 for pruning (default 6), 4 or 8 for profiling (default 8)")
+    parser.add_argument("--rounds", type=int,
+                        help="1–3 for pruning (default 3); 4 for profiling, one balanced block (RULES §10)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.split_files and args.rounds is not None:
@@ -549,8 +551,8 @@ if __name__ == "__main__":
             parser.error("--split-files requires the built forecast driver executable")
         args.rounds = 1
     if args.rounds is None:
-        args.rounds = 8 if args.profile_slots else 6
-    if args.rounds not in ((4, 8) if args.profile_slots else range(1, 7)):
+        args.rounds = 4 if args.profile_slots else 3
+    if args.rounds not in ((4,) if args.profile_slots else range(1, 4)):
         parser.error("choose a supported number of rounds for the selected comparison")
     if not __debug__:
         parser.error("qualification requires Python assertions")

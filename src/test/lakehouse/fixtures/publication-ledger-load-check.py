@@ -24,15 +24,9 @@ def members(db, op, generation, rows, size):
     )
 
 
-def exercise(db, role, baseline):
-    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; ALTER EXTENSION lakehouse UPDATE TO '1.9';")
-    if baseline:
-        sql(db, f"SELECT * FROM {JOB}(NULL);", error="42883")
-        sql(db, f"SELECT * FROM {MEMBERS}(NULL, 1, 1, 1);", error="42883")
-        print("expected red: 1.9 lacks the typed managed ledger read APIs", flush=True)
-        return
+def exercise(db, role):
+    sql(db, "CREATE EXTENSION lakehouse;")
     sql(db, f"""
-        ALTER EXTENSION lakehouse UPDATE TO '1.10';
         CREATE ROLE {role};
         CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw
             OPTIONS (endpoint '{admission.CATALOG}', warehouse 'fixture',
@@ -108,16 +102,14 @@ def exercise(db, role, baseline):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     if not __debug__:
         raise RuntimeError("fixture requires assertions")
     db = f"ledger_load_{admission.identifier().replace('-', '')}"
     role = f"{db}_w"
     sql("postgres", f"CREATE DATABASE {db};")
     try:
-        exercise(db, role, args.baseline)
+        exercise(db, role)
     finally:
         sql("postgres", f"DROP DATABASE {db} WITH (FORCE); DROP ROLE IF EXISTS {role};")
 

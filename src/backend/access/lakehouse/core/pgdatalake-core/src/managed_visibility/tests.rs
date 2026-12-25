@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::predicate_from_json;
 
 const BASE: i64 = i64::MAX;
 const HEAD: i64 = 9_007_199_254_740_993;
@@ -29,6 +30,7 @@ fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
         ("field", json!("absent")),
         ("type", json!("long")),
         ("op", json!("unknown")),
+        ("op", json!({"gt": null})),
         ("value", json!("3")),
         ("value", json!(3.5)),
         ("value", json!(null)),
@@ -37,6 +39,20 @@ fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
         let mut invalid = range.clone();
         invalid[key] = value;
         assert!(bind(json!({"and": [equality, invalid]})).is_none());
+    }
+    let membership = |keys: serde_json::Value| {
+        bind(json!({"and":[{"field":"grp","type":"int","op":"in","value":keys}]}))
+    };
+    assert!(membership(json!([30, 10, 10])).is_some());
+    for invalid in [
+        json!([]),
+        json!([null, 10]),
+        json!([20.5]),
+        json!(["10"]),
+        json!([i64::MAX]),
+        json!(vec![1; 65]),
+    ] {
+        assert!(membership(invalid).is_none());
     }
     assert!(bind(json!({"and": []})).is_none());
     assert!(bind_integer_pruning(&schema, "{").is_none());

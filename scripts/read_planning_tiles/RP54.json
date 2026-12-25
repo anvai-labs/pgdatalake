@@ -1,0 +1,60 @@
+{
+  "title": "Grouped prototypes read as wrapper calls",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "builtin": {
+      "reason": "A fixture groups a prototype with a built-in return type.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "bool (lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));",
+          "control": "bool lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "file": {
+      "reason": "A fixture groups a prototype whose typedef is at file scope.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "void\nlakehouse_managed_rel_size",
+          "text": "typedef bool Result;\nvoid\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "Result (lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));",
+          "control": "Result lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "adjacent": {
+      "reason": "A fixture groups a prototype with no space before the parenthesis.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "typedef bool Result; Result(lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));",
+          "control": "typedef bool Result; Result lakehouse_read_size(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    }
+  }
+}

@@ -1,5 +1,3 @@
-ALTER EXTENSION lakehouse UPDATE TO '1.7';
-
 CREATE FUNCTION capture_fixture.require_binding(target regclass)
 RETURNS void LANGUAGE sql
 RETURN lakehouse.require_managed_capture(target);

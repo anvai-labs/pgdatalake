@@ -1,0 +1,368 @@
+# Portable planning and embedded comparison
+
+*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
+**2026-12-16 · Decision under [06e stage B](06e-lake-io-transition.md).**
+Extract file grouping inside the existing workspace first. Keep the
+[02d public interface](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
+and one source of truth for both PostgreSQL paths and embedded plans.
+
+```text
+ FDW / managed published base        Rust plan.tiles (optional native host)
+              |                                       |
+              +--- pgdatalake-core: admitted tasks ---+
+                                |
+                 slice, start, size accessor, limits
+                                v
+                     anvai-io-plan (std only)
+                                |
+                  ordinal interval + known bytes
+                                v
+         existing host dispatch, live checks and per-file reads
+```
+
+The host authenticates and grants. The Reader validates the exact input,
+applies deletes and owns object leases. The planner accepts no credentials,
+catalog client, file paths or permission decisions. It cannot create a task
+or authorize a read. Python can drain a serial plan without scheduling tiles.
+Neither a faster serial scan nor new parallelism follows from this extraction.
+
+## Experiments and choices
+
+[Local extraction and mutation evidence](fixtures/portable-plan.md)
+
+| Thought experiment | Failure to prevent | Decision and check |
+|---|---|---|
+| A consumer builds both workspace members together | Cargo unifies host features, including mutation support | Keep separate locked invocations and the [installed API checks](reader-conformance.md). Check the selected graph. Splitting the policy out does not isolate the whole Reader. |
+| A 5-byte target receives 2, 3, 8, unknown, 1 | A draining iterator can consume and lose the first rejected file. A global bin pack can reorder tasks. | Borrow the slice. Return intervals `[0,2)`, `[2,3)`, `[3,4)`, `[4,5)`. Advance only by the accepted prefix. One lookahead is legal inside the file cap. |
+| Two files total more than u64, or an empty suffix is requested | A wrapped total admits more work. A zero-length tile can spin. | Stop before overflow. Unknown or nonpositive size and oversized files travel alone. Out-of-bounds starts return no tile. A zero byte target still advances. |
+| A grant changes after grouping or a deletion vector refers to absolute positions | Treating coverage as authorization or splitting a file changes visible rows | Keep [02f](02f-file-reader-dispatch.md) and [23](../23-reader-reuse.md) checks at open and delivery. Coverage carries neither grants nor row positions. |
+| A stock operator edits only the new crate | A stale static library survives an incremental build | Track the crate's manifest and Rust inputs in PGXS. Meson already invokes Cargo on each build. Check both detached source bundles. |
+
+A module-only split has no dependency check at the compiler boundary.
+A separate repository now would require simultaneous source, lockfile and
+packaging changes before a portable release has qualified. Use one private
+workspace member with no dependencies or optional host features. Preserve
+the public type paths through re-exports. Keep the current 32-file and
+64 MiB limits. Whole-file size guides assignment only. It cannot cap
+compressed ranges, decoded memory, worker count or spill.
+
+## Order and stop conditions
+
+1. Keep a baseline build from the exact parent, retain the existing snapshot
+   vectors, compare coverage, and check detached stock and workspace builds.
+   Stop on changed coverage, altered ABI, lost capability checks or missing
+   packaging inputs. Exercise both sides of an exact byte boundary.
+2. Run the installed wheel against the same local immutable input before
+   and after extraction. Separately exercise a caller that actually requests
+   tiles. Record the resolved features and artifact identity. Keep the
+   ProximaDB pin unchanged until its own locked adapter and host pass.
+3. After host admission stabilizes, separate a storage interface only when
+   two independent consumers can use it. Keep [21a](21a-instance-ranges.md)
+   owner lifecycle and PostgreSQL callbacks outside portable code. Preserve
+   per-open validation, cancellation, retained memory and spill accounting.
+   Test owner loss and revocation before moving range policy.
+4. Qualify Reader and Writer independently under [06a](06a-release-contract.md)
+   and [05d](05d-parquet-emission.md). The host retains commit and recovery.
+   Rehearse rollback before considering an origin move. Never install a new
+   Reader in a running comparison.
+
+### Parquet range planning after #381 · 2026-12-16
+
+**Decision.** Move only the deterministic grouping of touching projected
+chunks into the existing private planner. Both queued and synchronous
+opens can reach the same Parquet reader. Keep a single calculation for
+the PostgreSQL and standalone callers. This step leaves the storage
+interface in place. Crossing the process boundary to plan a handful of
+offsets would add a service dependency to every local job.
+
+```text
+ admitted open -> reader validates footer, projection, deletes, page indexes
+                         |
+                 eligible single row group
+                         |
+                 ranges + window allowance
+                         v
+              anvai-io-plan::parquet
+                         |
+                 runs + residual allowance
+                         v
+ reader retains bytes, checks grant and cancellation, issues requests
+```
+
+* Keep [02c](02c-parquet-range-delivery.md) eligibility and all reads
+  in the caller. In particular, an active #381 read budget bypasses this
+  speculative path. Moving the memory ledger or opening storage inside
+  the planner would bypass host admission or duplicate authority.
+* Accept at most 64 ordered, positive projected ranges from one object,
+  within the data interval after the four-byte magic and before the
+  footer. Reject malformed geometry or an invalid allowance atomically.
+  Declining the optimization leaves the reader's original windows intact.
+* Try each touching extension in order. Stop at the first gap or failed
+  extension, even if a later chunk could release more slots. Two or more
+  chunks may share at most 2 MiB. Reserve 256 KiB per remaining ordinary
+  slot when extending. Charge whole runs, including any suffix already
+  received with the footer. Never enlarge the remaining ordinary windows.
+  Total planned retention cannot exceed the offered budget or 4 MiB.
+* A one-byte gap can hide an unprojected value. Never bridge it to save
+  a GET. A footer prefix can save transfer but cannot be spent twice.
+  A rejected plan conveys no authority to fetch any offset. Keep the
+  validator, actual retained memory, prefetch queue and owner lifetime
+  in the reader. No new callback, format claim or read default.
+
+## Join projection across Lake I/O consumers
+
+For each scan, its host supplies the fields required by outputs, join keys,
+residual filters, rechecks and its conversion contract. It owns the exact
+join and result multiplicities. Carry the request under the existing pin,
+grant and field binding. The Rust reader owns safe physical projection,
+footer validation, deletes and bounded delivery. Its Parquet path calls
+`anvai-io-plan` for eligible range geometry. Keeping the PostgreSQL join
+recognizer in the PostgreSQL adapter avoids embedding a PostgreSQL planner,
+GUC or managed overlay model in the portable library.
+[Parquet planner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-cut)
+
+| Consumer | How fields reach the reader | Qualification boundary |
+| --- | --- | --- |
+| PostgreSQL managed cuts | A planner path records fields per relation. Execution revalidates the cut, descriptor and physical columns. The planner switch is `lakehouse.rowgroup_pruning`, default on. | Inspect candidate and applied column counts separately. Compare original SQL with matched rows and signed I/O at both scales. |
+| PostgreSQL FDW | Its foreign path already requests projected fields. PostgreSQL executes the join and rechecks residuals. | A matched FDW result controls correctness. Worker-count and I/O tradeoffs have their own [measurements](fixtures/sf10-gap/managed-join-qualification.md#sampled-scoped-fdw-worker-counts). |
+| Embedded Python | The host passes ordered Iceberg field IDs in an enrolled scan. Its ordinary reader inherits budgeted range growth. A caller performing a join supplies the needed fields for each input. | The [wheel projection controls](fixtures/python-decode.md#local-projection) used explicit growth off. They establish reads on that build and workload. Replaying an equivalent join is a separate performance gate. |
+| ProximaDB | The opt-in published reader adapter uses an enrolled run and validates Arrow output against the host schema. Adoption follows the adapter's own core dependency pin. | The [current adapter replay](fixtures/sf10-gap/managed-semi-qualification.md#reproduce) checks projected rows and deletes on its own pin. Requalify fields, authorization, duplicates, NULLs and physical I/O on each promoted pin. [Consumer qualification](fixtures/lake-io-switch/common-source.md) |
+
+The [transition and pin contract](06h-lake-io-frame.md) governs the
+AnvaiLake release. A PostgreSQL planner change can reduce the bytes it
+asks the same reader to fetch without changing any other host's request.
+The installed Python wheel also exercised the host-side positive membership
+case on a v2 snapshot with position and equality deletes. Assigning score
+alone or score plus customer key returned the same six visible scores with
+one NULL. A host build side containing two 20s, NULL and 99 returned two
+20s in each arm. This tests portable projection and result semantics; only
+the PostgreSQL rig measured SF1/SF10 I/O for this change.
+[Wheel smoke](../../../src/test/lakehouse/fixtures/embedded-package-check.py)
+
+Before recording a gain for another consumer, capture its selected fields,
+effective policy, reader revision, exact results, request classes and bytes.
+Collect alias-level measurements with their authorization and cache scope.
+[Join measurements](fixtures/sf10-gap/managed-semi-qualification.md)
+
+## Embedded demonstration contract
+
+Use the same immutable Iceberg snapshot, projected IDs, physical layout
+and complete predicate for the installed Python Reader and Python DuckDB.
+Include metadata opening in both timed arms and drain owned Arrow batches
+to the same consumer. Check typed results with an independent Iceberg and
+Arrow oracle outside timing. Reject wrong snapshots, missing rows,
+multiplicity or NULL changes, early stops and mismatched types. Predicate
+evidence permits skipping work. The host still evaluates the exact filter.
+Record any unsupported operation rather than falling back to raw Parquet.
+
+Start with local SF1 correctness and a nullable narrow projection. Then
+vary projection width and selectivity on SF10 and SF100. Compare one CPU
+first, then equal ceilings of four and sixteen with actual utilization and
+memory recorded. Separate a process restart, a warm process and a warm OS
+page cache. Fresh processes alone do not prove cold disk. Alternate paired
+order with at least five successful measured pairs per cell after warm-up.
+Retain all failures and individual samples. Report wall time through EOF,
+CPU time, peak RSS, time to first batch, bytes, requests by class, spill,
+cache state, build hashes and [cost coverage](../RULES.md#101-benchmark-cost-reporting-2026-12-15).
+Keep replay, rollout and comparison results distinct. Withhold performance
+and cost claims for correctness-only trials, contention, incomplete
+metering or unequal inputs. An embedded scan cannot establish SQL engine,
+distributed execution or service performance. PostgreSQL and ProximaDB
+each require a separate experiment with their own matching frontend.
+
+### First correctness control · 2026-12-16
+
+The [projection control](../../../scripts/perf/embedded_projection.py)
+opens a trusted, immutable local Iceberg v2 publication. Run separately
+in each installed wheel environment. Supply a JSON object keyed by
+`store_sales`, with the approved directory `root`, matching file URI
+`published_root`, `metadata_uri` below its metadata directory, lowercase
+`metadata_sha256`, `table_uuid`, decimal string `snapshot_id` and integer
+`schema_id`. Use the current snapshot and its current schema. This fixture
+expects an optional long column named `ss_sold_date_sk` of low cardinality.
+The binding, manifest hierarchy, file locations and content must be trusted
+and frozen by the operator. An in-process test grant and a metadata digest
+alone cannot establish that property. Never use untrusted tables as input.
+
+```sh
+python scripts/perf/embedded_projection.py "$bindings" --duckdb
+```
+
+Use PyIceberg and Arrow for the reference. DuckDB and its preinstalled
+Iceberg extension are optional. The two consumers drain the projected column
+and compare every value count, including NULL, against the reference.
+Memory for the histogram grows with distinct keys. This control cannot
+test row order, general joins, parallel scheduling or remote cache reuse.
+It reports elapsed time for the combined verification run including imports
+of the readers, hashing and the oracle. It cannot rank engines or establish
+a speedup. See [local records](fixtures/embedded-projection.json).
+
+### Paired Python jobs · 2026-12-16
+
+**Decision.** Measure the smallest shared workload first. Use the same
+trusted local binding and unfiltered projection as the correctness control.
+Compare a fresh Python process per arm under one Linux CPU affinity mask.
+Use the installed wheel and a DuckDB connection with preinstalled Iceberg,
+one thread and extension auto-installation disabled. Set Arrow CPU and I/O
+pools to one in each child. A CPU ceiling permits multiple software threads.
+It does not reserve a core or impose a memory limit.
+
+| What could mislead us | Control | What stays unresolved |
+| --- | --- | --- |
+| Counting rows from metadata bypasses decoding | Drain Arrow to the same typed value histogram, checked independently by PyIceberg | One low-cardinality column cannot predict join costs |
+| Running both libraries in one interpreter retains allocations and thread pools | Launch separate jobs and record process peak RSS | Shared library pages can appear in both peaks |
+| Always running second rewards a warmer page cache | Run the oracle and one warm-up pair, then six alternating pairs | Filesystem cache remains uncontrolled |
+| Different batch sizes shift Python overhead | Record batches and time in the common sink inside each scan | Subtracting sink time would not isolate engine CPU |
+| A missing slow arm improves the median | Keep completed and failed attempts, suppress both medians on any failure | Rerun the entire cell after correction |
+
+The primary interval starts after imports and binding validation. It includes
+enrollment or connection setup, extension loading, metadata open, the first
+nonempty batch, consumption through EOF and reader close. Measure first
+batch latency from that same start. Also report the parent interval from
+spawn through child exit, including imports, checks and result serialization.
+Use process CPU for the primary interval and Linux process I/O counters for
+physical read and write bytes. Neither represents logical Parquet bytes.
+Record a digest over the canonical histogram including NULL multiplicity.
+Recheck the binding after the trial. Keep the installed files immutable.
+
+Model the whole controller run as one reference launch under §10.1, including
+verification, warm-ups, failed attempts and child teardown. The local
+filesystem has no S3 meter. Withhold request, spill, cost-per-result and
+speedup claims until metering, resource isolation and cache controls match.
+This experiment cannot validate PostgreSQL host admission in #381. Keep
+memory admission with each host and the histogram in the harness.
+
+**Consumer sensitivity.** Compare per-batch counting with the same
+65,536-row and 1,000,000-row consumers on both engines. Keep source chunking unchanged.
+Copy each incoming slice into host memory so it cannot pin a Reader
+permit while waiting for the next pull. Flush the tail only at EOF.
+Charge copying, consolidation and histogram time to the sink. During
+consolidation two windows of int64 payload and validity bits can coexist,
+plus array headers, padding, the incoming batch and reduction state.
+These diagnostic sizes are independent of Reader defaults.
+
+See the [paired jobs and measurements](fixtures/embedded-pairs.md).
+Do not ship a new serializer based on this test. The bridge uses the
+Arrow C stream interface. The Rust Arrow conversion creates a one-batch
+stream per callback. Repeated callbacks and converting a value histogram
+to Python objects are separate costs. Measure both before changing ABI.
+
+**Configured pulls · 2026-12-16.** Use `--decode-batch-rows` to vary
+the [shared decoder request](../23-reader-reuse.md#parquet-decode-batches)
+in the embedded arm. Keep `--window-rows` fixed across both arms to
+separate decoder and consumer changes. Record the request (`null` for
+the Reader default), observed callbacks and installed artifact identities.
+The [one-wheel control](fixtures/python-decode.md#local-projection)
+replaces the disposable build for new runs. The original samples remain
+evidence for their original binaries.
+
+**Next experiment.** Preserve the small first pull for interactive jobs.
+For explicit full scans, test larger native batches with a byte ceiling
+and deterministic backoff on wide or variable-width projections. Respect
+host admission and leave memory for decoder scratch, deletes, retained
+output, concurrent streams and the consumer. A requested row count cannot
+reserve memory. Check early LIMIT, sparse deletes, first-batch latency,
+revocation with retained slices, concurrent slow consumers and memory
+refusal before adopting a new default. Compare a single long-lived Arrow
+stream and native typed reductions independently with this control.
+Preserve per-pull validation, prompt cancellation, error identity and
+successful EOF evidence across any change of delivery interface.
+
+## Superseded
+
+**2026-12-16 · Single-crate packaging.** The historical
+[detached Cargo probe](fixtures/reader-conformance/README.md) extracted
+only pgdatalake-core. That route no longer works. Cargo removes path
+dependencies when packaging a crate for a registry. A version string
+alone would refer to an unpublished planner. Use the [complete workspace
+ZIP](reader-conformance.md#verify-and-run) or the full pinned Git source.
+Preserve sibling paths and lock the actual consumer graph. Reconsider
+registry publication only at the 06a release gate. Moving the planner
+back into a second copy of the core would undermine the shared policy.
+
+## Continued group planning (2026-12-21)
+
+Extend the earlier touching-run extraction with the same ownership
+boundary for [continued groups](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/parquet/groups.rs).
+After footer checks, the reader supplies the group's physical span,
+ordered required leaves, footer start and resolved settings. The planner
+rejects malformed geometry, reports exact and merged logical range counts
+and bytes, explains whole-group selection or refusal and returns one
+window vector. The [reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/group_ranges.rs)
+retains the metadata and first-pull gates, verifies decoder demand,
+applies scheduling limits and handles cancellation. No new ABI, provider
+requests, tuning flag or downstream dependency pin is needed to compute
+a quote. An accepted plan can change request overlap only within the
+[delivery contract](02c-parquet-range-delivery.md#within-scan-range-prefetch).
+
+[Geometry checks](../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/groups.rs)
+exercise strict coverage, exact limits, invalid geometry and extreme
+offsets. The loopback test `continued_group_respects_configured_width`
+checks the actual three-window path. A pair of disjoint leaves alone
+would not qualify because it saves no requests.
+
+### Per-request ceilings (2026-12-21)
+
+The [range grant](06l-scan-controls.md#process-local-range-admission-2026-12-21)
+provides a static bound on each window. The pre-release
+`plan_touching` function takes that bound explicitly. Supply
+`u64::MAX` if the caller has no additional ceiling. The existing
+per-run and combined slot caps still apply. For continued groups,
+`GroupPolicy::bounded_by` intersects successive bounds and retains
+legal partial merges. An individual leaf over the bound declines
+group prefetch and returns to the ordinary decoder. The storage
+gate decides whether each actual miss fits. No provider call is
+needed to compute either plan.
+
+## Projection sizing before Reader extraction (2026-12-21)
+
+This part of [06h group 3](06h-lake-io-frame.md#revised-delivery-order)
+separates physical projection arithmetic from Arrow schema inspection.
+Use the existing standard-library planner. A host supplies the same
+[06l profile](06l-scan-controls.md) as before. The Reader resolves it
+against the live cancellation capability and checks the file.
+
+```text
+  Direct Parquet       Iceberg visible scan
+        |                |  include required hidden columns
+        +-------+--------+
+                v
+  Reader selects physical roots ------> primitive widths or unknown
+  ranged opens also select leaves ----> leaf count and range ceiling
+                |                                 |
+                |                      anvai-io-plan::parquet
+                |                                 |
+                +<---- decode rows and optional window geometry
+                v
+  Reader applies visibility, live admission, cancellation and delivery
+```
+
+Two projections with the same leaf count can have different decoded
+widths. One nested root can cover many leaves. Keep these inputs separate.
+
+* Decode a checked row request against physical **root** widths. Start
+  with four bytes per position. Add at least eight bytes per primitive
+  and one validity byte. Limit growth to the rows fitting an eight MiB
+  estimate, with a floor of 1,024. Missing or unknown widths keep the
+  floor. This estimate never reserves memory. The floor can itself
+  exceed the estimate on a very wide projection.
+* Size optional compressed windows by selected **leaves**. Preserve
+  the ordinary four slots and the [02e](02e-read-window-policy.md)
+  wide projection rules. Cap each slot by the static range ceiling
+  after sizing. Zero capacity declines optional windows. Transient
+  free credits do not change the plan. The Reader still decides
+  continuation, delete and predicate eligibility, and performs admission.
+* A resident direct file has no range operation to schedule. Compare
+  its physical batch boundaries and ordered values against the ranged
+  decoder on the same bytes without deletes. Exercise fixed and
+  variable-width projections with the same requested row count.
+  The [paired fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct_tests.rs)
+  and [portable boundary tests](../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/projection.rs)
+  gate this extraction. Keep the public Rust type, the C constants,
+  the wheel and the PostgreSQL settings stable.
+
+Plan classification and CPU helper permits remain in
+[06m](06m-scan-helpers.md). A projection cannot start a helper,
+mint a grant, change a pin or turn a manifest size into a GET count.
+This step alone qualifies no release, new default or downstream pin.

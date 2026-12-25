@@ -13,13 +13,26 @@ use crate::publication_transport::{
     PublicationLimits, PublicationPurpose, PublicationTarget, ScopedPublisher,
 };
 use crate::publication_worker::{
-    prepare_publication_send, CapturedMember, ClaimState, NativeSendAuthorization,
-    PreparedManagedSend, PublicationClaim, PublicationDispatchHint, MAX_PUBLICATION_MEMBERS,
+    prepare_publication_send, CapturedMember, CarrierAdopted, CarrierAhead, ClaimState,
+    NativeSendAuthorization, PreparedManagedSend, PublicationChain, PublicationClaim,
+    PublicationDispatchHint, WorkerFailure, MAX_PUBLICATION_MEMBERS,
 };
 
 pub const PG_DATALAKE_NATIVE_SEND_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const PG_DATALAKE_NATIVE_SEND_MAX_ROWS: usize = 65_536;
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
+/// The verified snapshots `lakehouse.load_managed_publication_chain` returns
+/// at most (its `LIMIT 512`).
+pub(crate) const MAX_CHAIN_ENTRIES: usize = 512;
+/// A full chain as jsonb renders it: every id at its widest, 20 characters,
+/// with its `", "` separator, the anchor, and the keys. 513 x 22 bytes is
+/// 11,286, so 12 KiB holds it with room.
+const MAX_CHAIN_BYTES: usize = 12 * 1024;
+/// The job embeds the target the grant approved, bounded on its own by
+/// `MAX_DESCRIPTOR_BYTES`, and the chain; its other fields (operation id,
+/// generation, input digest, observation) take a few hundred bytes. A full
+/// chain therefore never crowds out a target that passes its own bound.
+pub(crate) const MAX_JOB_BYTES: usize = MAX_DESCRIPTOR_BYTES + MAX_CHAIN_BYTES + 1024;
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 
 /// Purpose-specific material copied from an independently approved send grant.
@@ -51,6 +64,17 @@ pub struct PgDatalakeNativeSendInputs {
 }
 
 /// The exact immutable request bytes. Copy before dropping the owner.
+///
+/// With `carried` the proposal was rebuilt from a carrier on `main` that
+/// already holds the operation's members (04b, "A lost tail on a bound
+/// table"): the caller records it as it records any proposal, and the owner
+/// refuses to submit it. A lookup confirms it.
+/// With `refused` the owner is NULL and `snapshot` names a carrier this
+/// ledger cannot attribute: nothing is sent.
+/// With `adopted` the owner is NULL, `snapshot` names a carrier this ledger
+/// stamped, and `adopted_segments[..adopted_len]` the claim's members it
+/// already holds (04b, "A lost tail on a bound table", stage 3): nothing is
+/// sent, and the ledger adopts them there.
 #[repr(C)]
 pub struct PgDatalakeNativeSendProposal {
     pub parent_is_null: bool,
@@ -59,7 +83,16 @@ pub struct PgDatalakeNativeSendProposal {
     pub digest: [u8; 32],
     pub body: *const u8,
     pub body_len: usize,
+    pub carried: bool,
+    pub refused: bool,
+    pub adopted: bool,
+    pub adopted_len: usize,
+    pub adopted_segments: [i64; 256],
 }
+
+// The fixed array above is MAX_BOUND_MEMBERS wide. The literal is what the
+// generated C header can name; this ties the two at compile time.
+const _: () = assert!(crate::catalog::publication::MAX_BOUND_MEMBERS == 256);
 
 /// Opaque Rust-allocated owner. Keep in the preparing process.
 pub struct PgDatalakePreparedSend(PreparedManagedSend);
@@ -71,6 +104,14 @@ struct NativeSendRequest {
     owner_generation: i64,
     input_digest: String,
     observation: PublicationDispatchHint,
+    /// The ledger's knowledge of `main` (extension 0.2). A job from an
+    /// installation below 0.2 carries none: the walk is skipped.
+    #[serde(default)]
+    chain: Option<PublicationChain>,
+    /// The ledger's identity (extension 0.3). A job from an installation
+    /// below 0.3 carries none: the proposal is sent unstamped.
+    #[serde(default)]
+    ledger_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -92,9 +133,22 @@ unsafe fn bounded_json<T: serde::de::DeserializeOwned>(
 
 unsafe fn prepare_native_send(
     input: &PgDatalakeNativeSendInputs,
-) -> Option<PgDatalakePreparedSend> {
-    let request: NativeSendRequest =
-        bounded_json(input.request, input.request_len, MAX_DESCRIPTOR_BYTES)?;
+) -> Option<Result<PreparedManagedSend, WorkerFailure>> {
+    let request: NativeSendRequest = bounded_json(input.request, input.request_len, MAX_JOB_BYTES)?;
+    if request
+        .chain
+        .as_ref()
+        .is_some_and(|chain| chain.verified.len() > MAX_CHAIN_ENTRIES)
+    {
+        return None;
+    }
+    if request
+        .ledger_id
+        .as_deref()
+        .is_some_and(|ledger| !crate::catalog::publication::valid_ledger_id(ledger))
+    {
+        return None;
+    }
     let columns: Vec<NativeSendColumn> =
         bounded_json(input.schema, input.schema_len, MAX_SCHEMA_BYTES)?;
     let credentials = input.credentials.as_ref()?;
@@ -117,6 +171,8 @@ unsafe fn prepare_native_send(
         binding: Some(request.target.binding),
         generation: request.owner_generation,
         state: ClaimState::Unsent,
+        chain: request.chain,
+        ledger_id: request.ledger_id,
     };
     let purpose = PublicationPurpose::Send;
     let publisher = ScopedPublisher::new(
@@ -159,19 +215,21 @@ unsafe fn prepare_native_send(
 
     // A PostgreSQL worker checks cancellation before and after this FFI call.
     // No PostgreSQL callbacks run across Rust frames.
-    let prepared = prepare_publication_send(
+    Some(prepare_publication_send(
         &publisher,
         request.observation,
         &claim,
         &members,
         &AtomicBool::new(false),
-    )
-    .ok()?;
-    Some(PgDatalakePreparedSend(prepared))
+    ))
 }
 
 /// Prepare outside a PostgreSQL transaction, write an exact borrowed view,
-/// and return its unique owner. Failure returns NULL with an empty view.
+/// and return its unique owner. Failure returns NULL with an empty view,
+/// except for a refusal, which names its carrier, and for an adoption, which
+/// names the carrier and the members it holds through `adopted`,
+/// `adopted_len` and `adopted_segments` and has no owner. A proposal rebuilt
+/// from a carrier on `main` that already holds the members sets `carried`.
 /// An unconfirmed owner can be dropped without I/O. Preparation may finish
 /// immutable PUTs while the caller's cancellation is pending.
 ///
@@ -188,17 +246,37 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
     if view.is_null() {
         return ptr::null_mut();
     }
-    view.write(PgDatalakeNativeSendProposal {
-        parent_is_null: true,
-        parent: 0,
-        snapshot: 0,
-        digest: [0; 32],
-        body: ptr::null(),
-        body_len: 0,
-    });
+    view.write(empty_proposal());
 
     std::panic::catch_unwind(|| {
-        let prepared = Box::new(prepare_native_send(input.as_ref()?)?);
+        let prepared = match prepare_native_send(input.as_ref()?)? {
+            Ok(prepared) => prepared,
+            // A carrier this ledger cannot attribute names itself. Any other
+            // failure leaves the view empty.
+            Err(failure) => {
+                if let Some(ahead) = failure.source.downcast_ref::<CarrierAhead>() {
+                    view.write(PgDatalakeNativeSendProposal {
+                        snapshot: ahead.snapshot,
+                        refused: true,
+                        ..empty_proposal()
+                    });
+                } else if let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() {
+                    let mut adopted_segments = [0; crate::catalog::publication::MAX_BOUND_MEMBERS];
+                    for (slot, member) in adopted_segments.iter_mut().zip(&adopted.carried) {
+                        *slot = *member;
+                    }
+                    view.write(PgDatalakeNativeSendProposal {
+                        snapshot: adopted.snapshot,
+                        adopted: true,
+                        adopted_len: adopted.carried.len(),
+                        adopted_segments,
+                        ..empty_proposal()
+                    });
+                }
+                return None;
+            }
+        };
+        let prepared = Box::new(PgDatalakePreparedSend(prepared));
         let proposal = prepared.0.request();
         view.write(PgDatalakeNativeSendProposal {
             parent_is_null: proposal.expected_parent().is_none(),
@@ -207,12 +285,33 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
             digest: proposal.request_digest(),
             body: proposal.request_body().as_ptr(),
             body_len: proposal.request_body().len(),
+            carried: prepared.0.carried(),
+            refused: false,
+            adopted: false,
+            adopted_len: 0,
+            adopted_segments: [0; crate::catalog::publication::MAX_BOUND_MEMBERS],
         });
         Some(Box::into_raw(prepared))
     })
     .ok()
     .flatten()
     .unwrap_or(ptr::null_mut())
+}
+
+fn empty_proposal() -> PgDatalakeNativeSendProposal {
+    PgDatalakeNativeSendProposal {
+        parent_is_null: true,
+        parent: 0,
+        snapshot: 0,
+        digest: [0; 32],
+        body: ptr::null(),
+        body_len: 0,
+        carried: false,
+        refused: false,
+        adopted: false,
+        adopted_len: 0,
+        adopted_segments: [0; crate::catalog::publication::MAX_BOUND_MEMBERS],
+    }
 }
 
 /// Consume the caller's owner and clear its slot. This does no provider I/O.
@@ -308,4 +407,25 @@ pub unsafe extern "C" fn pg_datalake_submit_managed_send(
         }
     }))
     .unwrap_or(ManagedSendUnknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES};
+    use crate::publication_worker::PublicationChain;
+
+    /// The widest chain the SQL can return, rendered as jsonb renders it,
+    /// fits its stated bound and parses back whole.
+    #[test]
+    fn a_full_chain_of_the_widest_ids_fits_its_bound() {
+        let widest = i64::MIN.to_string();
+        let verified = vec![widest.as_str(); MAX_CHAIN_ENTRIES].join(", ");
+        let rendered = format!(r#"{{"anchor": {widest}, "verified": [{verified}]}}"#);
+        assert!(rendered.len() <= MAX_CHAIN_BYTES, "{}", rendered.len());
+        let chain: PublicationChain = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            (chain.anchor, chain.verified.len()),
+            (Some(i64::MIN), MAX_CHAIN_ENTRIES)
+        );
+    }
 }

@@ -48,6 +48,8 @@
 #include "catalog/storage_xlog.h"
 #include "catalog/storage.h"
 #include "commands/vacuum.h"
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "lib/ilist.h"
@@ -63,15 +65,19 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "tcop/tcopprot.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 #include "port/atomics.h"
+#include "join_filter.h"
 #include "lakehouse.h"
 
 #include "utils/json.h"
@@ -83,16 +89,23 @@
 #include "varatt.h"
 
 #include "batch_fill.h"
+#include "batch_source.h"
 #include "lakehouse_tableam.h"
+#include "publish_policy.h"
+#include "cte_stats_hook.h"
+#include "lakehouse_fdw.h"
+#include "lakehouse_slot.h"
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
+#include "read_planning.h"
+#include "scan_helper_admission.h"
 
 /*
- * The 1.7 tables are optional. When present, only the extension-owned,
- * permanent heap tables can supply capture policy or receive elevated writes.
+ * Only the extension-owned, permanent heap tables can supply capture policy
+ * or receive elevated writes.
  */
 Oid
-capture_table_owner(const char *name, bool missing_ok)
+capture_table_owner(const char *name)
 {
 	Oid			namespace_id = get_namespace_oid("lakehouse", false);
 	Oid			table_id = get_relname_relid(name, namespace_id);
@@ -100,9 +113,6 @@ capture_table_owner(const char *name, bool missing_ok)
 	HeapTuple	tuple;
 	Form_pg_class form;
 	Oid			owner;
-
-	if (missing_ok && !OidIsValid(table_id))
-		return InvalidOid;
 
 	extension_id = get_extension_oid("lakehouse", false);
 	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(table_id));
@@ -120,39 +130,69 @@ capture_table_owner(const char *name, bool missing_ok)
 }
 
 /*
+ * Does this table require a capture binding?  Presence of its policy row is the
+ * answer, whether or not the binding is active.
+ *
  * All callers hold a lock on the managed relation that conflicts with an
- * operator transition. Read current policy even under REPEATABLE READ.
- * Callers that don't need the active ID can also detect an inactive slot.
+ * operator transition.  The row is read as of NOW, never as of the statement
+ * snapshot: a transition that committed before this backend took the relation
+ * lock must be seen even under REPEATABLE READ.  A catalog snapshot is that
+ * current for a table without a syscache, and unlike a latest snapshot core
+ * grants one in parallel mode.  So the answer is the same wherever it is asked,
+ * a scan that opens inside a parallel section included.
+ */
+static bool
+capture_binding_required(Oid relid)
+{
+	Relation	state;
+	SysScanDesc scan;
+	ScanKeyData key;
+	bool		required;
+
+	/* Checks that the table is the extension's own. */
+	(void) capture_table_owner("managed_capture_state");
+	state = table_open(get_relname_relid("managed_capture_state",
+										 get_namespace_oid("lakehouse", false)),
+					   AccessShareLock);
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(state, RelationGetPrimaryKeyIndex(state, false), true,
+							  NULL, 1, &key);
+	required = HeapTupleIsValid(systable_getnext(scan));
+	systable_endscan(scan);
+	table_close(state, AccessShareLock);
+	return required;
+}
+
+/*
+ * The active binding of a table that requires one; false when it requires none.
+ * An inactive binding is an error.
  */
 static bool
 lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 {
-	Oid			owner = capture_table_owner("managed_capture_state", true);
+	Oid			owner;
 	Oid			user;
 	int			sec_context;
 	bool		required = false;
 
-	if (!OidIsValid(owner))
+	if (!capture_binding_required(relid))
 		return false;
 
-	GetUserIdAndSecContext(&user, &sec_context);
-
 	/*
-	 * The policy is read as of NOW, never as of the statement snapshot: a
-	 * transition that committed before this backend took the relation lock
-	 * must be seen even under REPEATABLE READ.  Core forbids taking a latest
-	 * snapshot once the executor is in parallel mode, so no managed scan may
-	 * BEGIN there — the ExecutorRun hook runs such a statement without
-	 * parallelism (managed_scan.c), and the leader of a parallel-aware
-	 * CustomScan opens its scan at executor start.  A caller that still gets
-	 * here in parallel mode (a write through a volatile function inside a
-	 * parallel SELECT) is refused rather than answered from a stale snapshot.
+	 * A bound table is served under admission, whose proofs are read under
+	 * snapshots fresher than the statement's.  Core refuses those in parallel
+	 * mode.  The ExecutorRun hook (managed_scan.c) keeps a statement that
+	 * reads such a table out of parallel mode; a statement nested in another
+	 * one's parallel section comes here and is refused.
 	 */
 	if (IsInParallelMode())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: capture binding policy cannot be read during a parallel statement"),
-				 errhint("Run the statement with max_parallel_workers_per_gather = 0.")));
+				 errmsg("lakehouse: a capture-bound managed table cannot be opened inside a parallel statement"),
+				 errhint("Run the statement without parallelism: SET max_parallel_workers_per_gather = 0.")));
+
+	owner = capture_table_owner("managed_capture_state");
+	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
 	PushActiveSnapshot(GetLatestSnapshot());
 	PG_TRY();
@@ -165,40 +205,33 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
 		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
 
-		if (binding_id == NULL)
-			sql = "SELECT 1 FROM lakehouse.managed_capture_state"
-				" WHERE relid OPERATOR(pg_catalog.=) $1";
-		else
-			sql = "SELECT b.binding_id,"
-				" b.source_columns OPERATOR(pg_catalog.=) lakehouse.capture_source_columns($1)"
-				" FROM lakehouse.managed_capture_state s"
-				" LEFT JOIN lakehouse.managed_capture_bindings b"
-				" ON b.binding_id OPERATOR(pg_catalog.=) s.active_binding_id"
-				" WHERE s.relid OPERATOR(pg_catalog.=) $1";
+		sql = "SELECT b.binding_id,"
+			" b.source_columns OPERATOR(pg_catalog.=) lakehouse.capture_source_columns($1)"
+			" FROM lakehouse.managed_capture_state s"
+			" LEFT JOIN lakehouse.managed_capture_bindings b"
+			" ON b.binding_id OPERATOR(pg_catalog.=) s.active_binding_id"
+			" WHERE s.relid OPERATOR(pg_catalog.=) $1";
 		ret = SPI_execute_with_args(sql, 1, &argtype, &arg, NULL, true, 1);
 		if (ret != SPI_OK_SELECT)
 			elog(ERROR, "could not read lakehouse capture binding");
 		if (SPI_processed == 1)
 		{
-			required = true;
-			if (binding_id != NULL)
-			{
-				bool		isnull;
-				Datum		id = SPI_getbinval(SPI_tuptable->vals[0],
-											   SPI_tuptable->tupdesc, 1, &isnull);
+			bool		isnull;
+			Datum		id = SPI_getbinval(SPI_tuptable->vals[0],
+										   SPI_tuptable->tupdesc, 1, &isnull);
 
-				if (isnull)
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("managed capture binding is inactive")));
-				memcpy(binding_id, DatumGetUUIDP(id), sizeof(*binding_id));
-				id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
-				if (isnull || !DatumGetBool(id))
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("managed capture source schema changed"),
-							 errhint("Re-enroll the table against a verified Iceberg schema.")));
-			}
+			required = true;
+			if (isnull)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed capture binding is inactive")));
+			memcpy(binding_id, DatumGetUUIDP(id), sizeof(*binding_id));
+			id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
+			if (isnull || !DatumGetBool(id))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("managed capture source schema changed"),
+						 errhint("Re-enroll the table against a verified Iceberg schema.")));
 		}
 	}
 	PG_FINALLY();
@@ -215,30 +248,30 @@ lookup_capture_binding(Oid relid, pg_uuid_t *binding_id)
  * Planner-hook predicate: a capture-bound relation must keep its ordinary
  * aggregate — the count rewrite cannot preserve the managed scan's
  * admission, snapshot and cut, and the executor's bound scan now serves
- * exactly that multiplicity. Runs SPI inside the planner the same way
- * scan_begin does.
+ * exactly that multiplicity.  Asked in parallel mode too, by a statement
+ * planned inside another one's parallel section.
  */
 bool
 lakehouse_rel_is_capture_bound(Oid relid)
 {
-	/*
-	 * Planning inside a parallel worker cannot take the latest snapshot
-	 * (snapmgr raises an internal error); decline the count rewrite and let
-	 * the executor's bound gate refuse parallel scans catalog-locally with
-	 * the ordinary 0A000.
-	 */
-	if (IsInParallelMode())
-		return false;
-	return lookup_capture_binding(relid, NULL);
+	return capture_binding_required(relid);
 }
 
+/*
+ * May managed_count() read this table here?  It counts from the ledger and from
+ * this transaction's write state, which a worker does not have.
+ */
 void
 lakehouse_check_capture_read(Oid relid)
 {
-	if (lookup_capture_binding(relid, NULL))
+	if (capture_binding_required(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support table scans")));
+	if (IsParallelWorker())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: a managed table cannot be counted in a parallel worker")));
 }
 
 /* ---------------- identity catalog lookup ---------------- */
@@ -299,12 +332,23 @@ get_managed_tables_relid(void)
 	}
 }
 
+static bool ExtractManagedIdentity(Oid relid, LakehouseOptions *opts,
+								   bool inventory);
+
 /*
  * Load the identity row for `relid` into `opts`. Returns false when the
  * table is un-attached (the caller reports a clean feature error).
+ * `mapping_role` names the role whose USER MAPPING supplies credentials;
+ * InvalidOid resolves it as admission does (the inventory's caller, else the
+ * role core checked for the executing statement). A named role is the
+ * planner's statistics path: a bound read server, which a scan refuses, or
+ * an attach row whose server is gone, sets *declined and returns false
+ * there instead of raising while planning.  The row is read as of command
+ * `attach_cid` of this transaction.
  */
 static bool
-ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
+ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
+						 Oid mapping_role, bool *declined, CommandId attach_cid)
 {
 	/*
 	 * merge mode: caller's opts (possibly from WITH-options) keeps its
@@ -319,12 +363,15 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	char	   *identity = NULL;
 	Oid			serverid = InvalidOid;
 
+	/* A named role is the planner's: it declines where admission raises. */
+	bool		planning = OidIsValid(mapping_role);
+
 	mt = table_open(get_managed_tables_relid(), AccessShareLock);
 
 	/*
 	 * Scan under a PRIVATE, registered copy of the current snapshot.
 	 * Registering the shared snapshot itself would decrement the executor's
-	 * registration inside a statement.  Refresh the command id so rows this
+	 * registration inside a statement.  Set the command id so rows this
 	 * transaction wrote earlier are visible to the copy.  (No snapshot is
 	 * active only outside a statement; the ON COMMIT path never reaches here,
 	 * because the same-transaction TRUNCATE refuses before resolving identity
@@ -334,17 +381,16 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 					   ? GetActiveSnapshot()
 					   : GetTransactionSnapshot());
 
-	/*
-	 * A parallel worker has no writes of its own and may not touch the active
-	 * snapshot's command id (core: "cannot modify commandid in active
-	 * snapshot during a parallel operation"); the ids differ there for a CTAS
-	 * or SELECT INTO, whose statement snapshot predates the target table's
-	 * creation.  The leader's serialized snapshot already carries this
-	 * statement's visibility.
-	 */
-	if (!IsInParallelMode())
-		UpdateActiveSnapshotCommandId();
 	ledger_snap = GetActiveSnapshot();
+
+	/*
+	 * Set directly, not by UpdateActiveSnapshotCommandId, which refuses a
+	 * change in parallel mode to protect the snapshot the workers share. This
+	 * copy is nobody else's.  The leader reads as of its current command, so
+	 * a scan that opens inside a parallel section finds the attachment a
+	 * serial run would; a worker reads as of the leader's open.
+	 */
+	ledger_snap->curcid = attach_cid;
 	owned_snap = true;
 	scan = table_beginscan(mt, ledger_snap, 0, NULL, 0);
 
@@ -396,6 +442,14 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 	if (owned_snap)
 		PopActiveSnapshot();
 
+	if (inventory)
+	{
+		if (!found || !OidIsValid(serverid) || identity == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse inventory requires an attached managed table")));
+		lakehouse_inventory_check_server(serverid);
+	}
 	if (found && serverid != InvalidOid)
 	{
 		/*
@@ -404,13 +458,26 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 		 * MAPPING of the effective user — never from table options or this
 		 * table (both are dumpable).
 		 */
-		ForeignServer *server = GetForeignServer(serverid);
+		ForeignServer *server;
 		ListCell   *lc;
 
+		/* No dependency ties the attach row to its server. */
+		server = planning ? GetForeignServerExtended(serverid, FSV_MISSING_OK)
+			: GetForeignServer(serverid);
+		if (server == NULL)
+		{
+			*declined = true;
+			return false;
+		}
 		foreach(lc, server->options)
 		{
 			DefElem    *def = (DefElem *) lfirst(lc);
 
+			if (lakehouse_IsBoundServerOption(def->defname) && planning)
+			{
+				*declined = true;
+				return false;
+			}
 			if (lakehouse_IsBoundServerOption(def->defname))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -426,8 +493,15 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 				opts->s3_endpoint = defGetString(def);
 		}
 		{
-			UserMapping *um = GetUserMapping(lakehouse_effective_role(relid), serverid);
+			UserMapping *um;
 
+			if (!OidIsValid(mapping_role))
+				mapping_role = inventory ? GetUserId() : lakehouse_effective_role(relid);
+			um = GetUserMapping(mapping_role, serverid);
+
+			opts->mapping_role = um->userid;
+			opts->mapping_server = um->serverid;
+			opts->mapping_oid = um->umid;
 			foreach(lc, um->options)
 			{
 				DefElem    *def = (DefElem *) lfirst(lc);
@@ -474,9 +548,7 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts)
 /*
  * The relation's published-base pointer, managed_tables.base_snapshot_id
  * (extension 1.38): the snapshot a staged read pins. *present is false
- * when the installed SQL has no such column (a binary newer than the
- * extension) or the relation has no attach row; the pointer is 0 when it
- * is NULL (a relation published before 1.38 and not since). Either way the
+ * when the relation has no attach row; the pointer is 0 when it is NULL (a relation published before 1.38 and not since). Either way the
  * caller falls back to the ledger's own record. A heap scan like
  * ExtractManagedIdentity: the attach table carries no privilege for the
  * table's owner.
@@ -495,11 +567,7 @@ lakehouse_managed_base_pointer(Oid relid, bool *present)
 	mt = table_open(get_managed_tables_relid(), AccessShareLock);
 	attnum = get_attnum(RelationGetRelid(mt), "base_snapshot_id");
 	if (!AttributeNumberIsValid(attnum))
-	{
-		/* an installed SQL without the column: the ledger's record decides */
-		table_close(mt, AccessShareLock);
-		return 0;
-	}
+		elog(ERROR, "lakehouse.managed_tables has no base_snapshot_id column");
 
 	/*
 	 * A private registered copy of the current snapshot, as
@@ -572,9 +640,7 @@ static void finish_scan_origins(void);
 
 /* lakehouse GUCs (defined + registered in _PG_init, spec 15 P2) */
 extern int	lakehouse_write_mode;	/* enum: 1 = cow, 2 = staged */
-extern int	lakehouse_target_file_size;
 extern int	lakehouse_publish_max_lag;
-extern int	lakehouse_cache_max_bytes;
 
 /* P4c publisher worker knobs (defined + registered in _PG_init) */
 extern bool lakehouse_publisher_enabled;
@@ -589,7 +655,7 @@ static void staged_capture_segment(LakehouseWriteEntry *entry);
 static void lakehouse_stage_truncate(Relation rel);
 static void lakehouse_repoint_published_base(Oid relid, Relation ledger, int64 from_base, int64 to_base);
 static void lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel);
-static int64 lakehouse_published_base(Relation rel);
+static int64 lakehouse_published_base(Relation rel, bool fresh);
 static bool lakehouse_remote_table_exists(LakehouseWriteEntry *entry);
 
 /*
@@ -610,6 +676,8 @@ typedef struct LakehouseTruncatePrepared
 	StringInfoData del;			/* deleted-file list JSON */
 } LakehouseTruncatePrepared;
 
+static void open_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
+
 static void
 lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 						   LakehouseWriteEntry *entry)
@@ -621,7 +689,9 @@ lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 	prep->expected_base = entry->truncate_base;
 	initStringInfo(&prep->del);
 
-	open_write_session(entry, entry->tupdesc);
+	/* No data files to encode. The relation may already be dropped. */
+	if (entry->ws == NULL)
+		open_session(entry, entry->tupdesc);
 
 	/*
 	 * Enumerate the base snapshot's live files.  cow: the scan resolves to
@@ -752,6 +822,54 @@ static void lakehouse_same_transaction_truncate(Relation rel);
 
 
 static HTAB *write_entries = NULL;
+
+/*
+ * Capture identity is a transaction invariant even if ROLLBACK TO frees
+ * the entire writer.  Remember only the binding, never its rolled-back
+ * descriptor, reloptions or session.  Allocate before staging, not during
+ * subtransaction abort.
+ */
+typedef struct CaptureFence
+{
+	Oid			relid;
+	bool		bound;
+	pg_uuid_t	binding_id;
+} CaptureFence;
+
+static HTAB *capture_fences = NULL;
+
+static void
+check_capture_fence(Oid relid, bool bound, const pg_uuid_t *binding_id, bool remember)
+{
+	CaptureFence *fence;
+	bool		found;
+
+	if (!remember && capture_fences == NULL)
+		return;
+	if (capture_fences == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(CaptureFence);
+		capture_fences = hash_create("lakehouse transaction capture bindings", 8,
+									 &ctl, HASH_ELEM | HASH_BLOBS);
+	}
+	fence = hash_search(capture_fences, &relid, remember ? HASH_ENTER : HASH_FIND, &found);
+	if (!remember && !found)
+		return;
+	if (!found)
+	{
+		fence->bound = bound;
+		if (bound)
+			fence->binding_id = *binding_id;
+	}
+	else if (fence->bound != bound ||
+			 (bound && memcmp(&fence->binding_id, binding_id, sizeof(*binding_id)) != 0))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("managed capture binding changed within the transaction")));
+}
 
 static LakehouseTombFile *tomb_file_get(LakehouseWriteEntry *entry,
 										const char *path, bool create);
@@ -907,7 +1025,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 														   errbuf, sizeof(errbuf));
 						if (rows == NULL)
 							ereport(ERROR,
-									(errcode(ERRCODE_IO_ERROR),
+									(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 									 errmsg("lakehouse: COW rewrite could not open %s: %s",
 											tf->path, errbuf)));
 						PG_TRY();
@@ -925,7 +1043,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 									break;
 								if (nst == 2)
 									ereport(ERROR,
-											(errcode(ERRCODE_DATA_EXCEPTION),
+											(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
 											 errmsg("lakehouse: COW rewrite read failed in %s: %s",
 													tf->path,
 													nst_err[0] != '\0' ? nst_err : "unknown error")));
@@ -960,10 +1078,10 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 										}
 										else
 										{
-											Datum		v = InputFunctionCall(&entry->in_funcs[k],
-																			  pg_datalake_rows_col_text(rows, pcol),
-																			  entry->typioparams[k],
-																			  attr->atttypmod);
+											Datum		v = lakehouse_input_utf8(&entry->in_funcs[k],
+																				 pg_datalake_rows_col_text(rows, pcol),
+																				 entry->typioparams[k],
+																				 attr->atttypmod);
 
 											if (!first_col)
 												appendStringInfoChar(&row, ',');
@@ -972,13 +1090,17 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 										first_col = false;
 									}
 									appendStringInfoChar(&row, ']');
+									lakehouse_row_to_utf8(&row);
 									errbuf[0] = '\0';
 									if (!pg_datalake_write_push(entry->ws, row.data,
 																errbuf, sizeof(errbuf)))
+									{
+										CHECK_FOR_INTERRUPTS();
 										ereport(ERROR,
 												(errcode(ERRCODE_DATA_EXCEPTION),
 												 errmsg("lakehouse: COW rewrite could not re-stage surviving row of %s: %s",
 														tf->path, errbuf)));
+									}
 									pfree(row.data);
 									survivors++;
 								}
@@ -1002,6 +1124,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 					for (i = 0; i < entry->staged_rows; i++)
 					{
 						int			k;
+						bool		first_col = true;
 
 						initStringInfo(&row);
 						appendStringInfoChar(&row, '[');
@@ -1014,22 +1137,27 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 							 */
 							if (TupleDescAttr(tupdesc, k)->attisdropped)
 								continue;
-							if (k > 0)
+							if (!first_col)
 								appendStringInfoChar(&row, ',');
+							first_col = false;
 							lakehouse_append_cell_json(&row,
 													   TupleDescAttr(tupdesc, k),
 													   entry->staged_values[(size_t) i * entry->natts + k],
 													   entry->staged_isnull[(size_t) i * entry->natts + k]);
 						}
 						appendStringInfoChar(&row, ']');
+						lakehouse_row_to_utf8(&row);
 
 						errbuf[0] = '\0';
 						if (!pg_datalake_write_push(entry->ws, row.data,
 													errbuf, sizeof(errbuf)))
+						{
+							CHECK_FOR_INTERRUPTS();
 							ereport(ERROR,
 									(errcode(ERRCODE_DATA_EXCEPTION),
 									 errmsg("lakehouse: could not stage row: %s",
 											errbuf)));
+						}
 						pfree(row.data);
 					}
 
@@ -1068,11 +1196,15 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 													   lakehouse_commit_retries,
 													   errbuf, sizeof(errbuf));
 					if (loc == NULL)
+					{
+						if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
+							CHECK_FOR_INTERRUPTS();
 						ereport(ERROR,
 								(errcode(lakehouse_commit_errcode(entry)),
 								 errmsg("lakehouse: managed commit failed for %s: %s",
 										get_rel_name(entry->relid) ? get_rel_name(entry->relid) : "?",
 										errbuf)));
+					}
 					pg_datalake_write_commit_result_free(loc);
 				}
 			}
@@ -1167,13 +1299,19 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 				pg_datalake_write_free(entry->ws);
 			MemoryContextDelete(entry->mcxt);
 		}
+		if (capture_fences != NULL)
+		{
+			hash_destroy(capture_fences);
+			capture_fences = NULL;
+		}
 		hash_destroy(write_entries);
 		write_entries = NULL;
+		pg_datalake_core_table_answers_ask(false);
 	}
 }
 
 /*
- * projection for pg_datalake_rows_open_path: counted JSON array of the
+ * projection for lakehouse_open_rewrite_file: counted JSON array of the
  * relation's visible attribute names (same shape as the scan projection).
  */
 static char *
@@ -1256,18 +1394,30 @@ typedef struct LakehouseRelOptions
 	/*
 	 * NUL-terminated slots in lakehouse_relopt_keys order, one slot per key
 	 * (empty slot = unset): "table\0endpoint\0warehouse\0s3_endpoint\0"
-	 * "write_mode\0auto_publish\0". Never persisted as this blob — rebuilt
-	 * from the pg_class.reloptions text[] at every relcache load, so a
-	 * shorter blob only exists inside a pre-1.30 binary.
+	 * "write_mode\0auto_publish\0" followed by writer options. Rebuilt from
+	 * the pg_class.reloptions text[] at every relcache load, so a shorter
+	 * blob only exists inside a pre-1.30 binary.
 	 */
 	char		blob[FLEXIBLE_ARRAY_MEMBER];
 } LakehouseRelOptions;
 
 static const char *lakehouse_relopt_keys[] = {
 	"table", "endpoint", "warehouse", "s3_endpoint", "write_mode",
-	"auto_publish",
+	"auto_publish", "target_file_size", "parquet_compression",
+	"parquet_row_group_size", "parquet_row_group_rows",
+	LAKEHOUSE_PUBLISH_MAX_DELAY, LAKEHOUSE_PUBLISH_TARGET_BYTES,
 };
-#define LAKEHOUSE_NUM_RELOPTS 6
+#define LAKEHOUSE_NUM_RELOPTS lengthof(lakehouse_relopt_keys)
+
+/* The value the raw list gives `name`, one of our keys; NULL when unset. */
+static const char *
+raw_relopt(char *const *values, const char *name)
+{
+	for (int i = 0; i < LAKEHOUSE_NUM_RELOPTS; i++)
+		if (strcmp(lakehouse_relopt_keys[i], name) == 0)
+			return values[i];
+	pg_unreachable();
+}
 
 /*
  * credentials (token, s3_access_key, s3_secret_key) are deliberately NOT
@@ -1318,6 +1468,11 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 			{
 				if (strcmp(key, lakehouse_relopt_keys[k]) == 0)
 				{
+					if (validate && lakehouse_write_option(key, val, NULL) &&
+						values[k] != NULL)
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								 errmsg("duplicate lakehouse option \"%s\"", key)));
 					values[k] = val;
 					known = true;
 					break;
@@ -1328,7 +1483,10 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						 errmsg("lakehouse: unrecognized option \"%s\"", key),
 						 errhint("Known options: table, endpoint, warehouse, "
-								 "s3_endpoint, write_mode, auto_publish "
+								 "s3_endpoint, write_mode, auto_publish, "
+								 "target_file_size, parquet_compression, "
+								 "parquet_row_group_size, parquet_row_group_rows, "
+								 "publish_max_delay, publish_target_bytes "
 								 "(credentials come from the attach row or "
 								 "secure settings, never table options).")));
 
@@ -1350,6 +1508,11 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 								val)));
 		}
 	}
+
+	/* Like auto_publish, checked when it is set. */
+	if (validate)
+		lakehouse_publish_policy_validate(raw_relopt(values, LAKEHOUSE_PUBLISH_MAX_DELAY),
+										  raw_relopt(values, LAKEHOUSE_PUBLISH_TARGET_BYTES));
 
 	/*
 	 * write_mode alone is legal (R2: mode can be set at CREATE, identity
@@ -1415,6 +1578,21 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 	out->blob_len = blob.len;
 	memcpy(out->blob, blob.data, blob.len);
 	return (bytea *) out;
+}
+
+/* auto_publish as every reader takes it: on, true or 1, else off, false or 0. */
+static bool
+auto_publish_value(const char *value)
+{
+	if (strcmp(value, "on") == 0 || strcmp(value, "true") == 0 ||
+		strcmp(value, "1") == 0)
+		return true;
+	if (strcmp(value, "off") == 0 || strcmp(value, "false") == 0 ||
+		strcmp(value, "0") == 0)
+		return false;
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("invalid auto_publish \"%s\" (on|off)", value)));
 }
 
 /*
@@ -1490,19 +1668,7 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 					break;
 				case 5:			/* auto_publish: bool, not a char* field */
 					if (p > start)
-					{
-						if (strcmp(start, "on") == 0 || strcmp(start, "true") == 0 ||
-							strcmp(start, "1") == 0)
-							opts->auto_publish = true;
-						else if (strcmp(start, "off") == 0 || strcmp(start, "false") == 0 ||
-								 strcmp(start, "0") == 0)
-							opts->auto_publish = false;
-						else
-							ereport(ERROR,
-									(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-									 errmsg("invalid auto_publish \"%s\" (on|off)",
-											start)));
-					}
+						opts->auto_publish = auto_publish_value(start);
 					break;
 				default:
 					break;
@@ -1532,6 +1698,104 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 }
 
 /*
+ * The options a managed table has in pg_class, as stored: a copy of its
+ * text[] of "key=value".  False for a relation that is gone or is not a
+ * managed table of this database.  Only the catalog is read: the table is
+ * neither opened nor locked, so a session that holds it is never waited for,
+ * and the answer is what the last ALTER TABLE committed.
+ */
+bool
+lakehouse_stored_reloptions(Oid relid, Datum *reloptions)
+{
+	HeapTuple	classtuple;
+	Form_pg_class form;
+	bool		isnull;
+
+	classtuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(classtuple))
+		return false;
+	form = (Form_pg_class) GETSTRUCT(classtuple);
+	if (form->relam != lakehouse_am_oid())
+	{
+		ReleaseSysCache(classtuple);
+		return false;
+	}
+	*reloptions = SysCacheGetAttr(RELOID, classtuple, Anum_pg_class_reloptions,
+								  &isnull);
+	/* it points into the cached tuple: copy it before the release */
+	if (isnull)
+		*reloptions = (Datum) 0;
+	else
+		*reloptions = datumCopy(*reloptions, false, -1);
+	ReleaseSysCache(classtuple);
+	return true;
+}
+
+/*
+ * The value of `name` among a table's stored options (lakehouse_stored_
+ * reloptions), or NULL when the table does not set it.  A copy, made in the
+ * current memory context.
+ */
+const char *
+lakehouse_reloptions_option(Datum reloptions, const char *name)
+{
+	ArrayType  *array;
+	Datum	   *elems;
+	int			nelems;
+	const char *value = NULL;
+
+	if (DatumGetPointer(reloptions) == NULL)
+		return NULL;
+	array = DatumGetArrayTypeP(reloptions);
+	deconstruct_array(array, TEXTOID, -1, false, TYPALIGN_INT,
+					  &elems, NULL, &nelems);
+	for (int i = 0; i < nelems && value == NULL; i++)
+	{
+		char	   *raw = TextDatumGetCString(elems[i]);
+		char	   *eq = strchr(raw, '=');
+
+		if (eq != NULL)
+		{
+			*eq = '\0';
+			if (strcmp(raw, name) == 0 && eq[1] != '\0')
+				value = pstrdup(eq + 1);
+		}
+	}
+	return value;
+}
+
+/*
+ * The foreign server a managed table is attached to, or InvalidOid.  The
+ * attach row is internal state: it is read directly, whoever asks, and only
+ * the server's OID leaves here.
+ */
+Oid
+lakehouse_attached_server(Oid relid)
+{
+	Relation	mt = table_open(get_managed_tables_relid(), AccessShareLock);
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tuple;
+	Oid			serverid = InvalidOid;
+
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(mt, RelationGetPrimaryKeyIndex(mt, false), true,
+							  NULL, 1, &key);
+	tuple = systable_getnext(scan);
+	if (HeapTupleIsValid(tuple))
+	{
+		bool		isnull;
+		Datum		server = heap_getattr(tuple, 3, RelationGetDescr(mt), &isnull);
+
+		if (!isnull)
+			serverid = DatumGetObjectId(server);
+	}
+	systable_endscan(scan);
+	table_close(mt, AccessShareLock);
+	return serverid;
+}
+
+/*
  * Publisher scope (spec 15 §4.1): may the background worker drain this
  * relation's unpublished legacy segments on its own cycle? Only an explicit
  * WITH (auto_publish = on) says yes — nothing is handed to the worker by
@@ -1543,69 +1807,101 @@ decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 bool
 lakehouse_publisher_scoped(Oid relid)
 {
-	volatile Relation rel = NULL;
-	volatile bool scoped = false;
+	bool		auto_publish;
+
+	return lakehouse_publisher_table(relid, &auto_publish, NULL) && auto_publish;
+}
+
+/*
+ * Did reading a table's options fail for a reason that is not the table's?
+ * Such an error ends the statement that asked: to go on would spend a timeout
+ * and then wait without one.  Judged by class, so that no member is missed: an
+ * intervention (a cancel, statement_timeout), a rollback (a deadlock, a
+ * conflict with recovery on a standby) and a lack of resources; and a lock
+ * timeout, whose class says less.  A damaged value raises none of these.
+ */
+static bool
+ends_the_statement(int sqlerrcode)
+{
+	int			category = ERRCODE_TO_CATEGORY(sqlerrcode);
+
+	return category == ERRCODE_OPERATOR_INTERVENTION ||
+		category == ERRCODE_TRANSACTION_ROLLBACK ||
+		category == ERRCODE_INSUFFICIENT_RESOURCES ||
+		sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE;
+}
+
+/*
+ * What the publisher needs of one table: whether it opted in, and its policy
+ * (publish_policy.c). Either output may be NULL. False, with nothing set, for
+ * a relation that is not a managed table of this database, and for one whose
+ * options cannot be read; the reason of the latter is logged, not raised.
+ *
+ * The options come from pg_class (lakehouse_stored_reloptions): the table is
+ * neither opened nor locked.  So the worker never waits for a session that
+ * holds a table, and the status view, which asks this of every row, takes no
+ * lock on any listed table.  A value that the table does not set itself is
+ * looked up on its server, through lakehouse.managed_tables: that read waits
+ * for a session that holds managed_tables itself, and a cancel or a timeout
+ * of the wait is raised (ends_the_statement).  Before 2026-12-23 the read
+ * opened the relation.
+ *
+ * A damaged pg_class.reloptions raises here too, so the read sits inside a
+ * PG_TRY: without the guard one bad table failed the worker's whole
+ * discovery at every cycle, for every table (review-reproduced), where a
+ * failure of one table leaves the others their turn.
+ *
+ * `readable` is volatile: assigned in the TRY, read after a CATCH, across a
+ * longjmp.
+ */
+bool
+lakehouse_publisher_table(Oid relid, bool *auto_publish,
+						  LakehousePublishPolicy *policy)
+{
+	volatile bool readable = false;
+	MemoryContext caller = CurrentMemoryContext;
 
 	if (!OidIsValid(relid))
 		return false;
 
-	/*
-	 * The OPEN sits inside the PG_TRY on purpose. Relcache load runs
-	 * lakehouse_relation_reloptions with validate = false, but two of its
-	 * checks are not gated on that — an unrecognized key, or endpoint/
-	 * warehouse/s3_endpoint without "table" — so a damaged
-	 * pg_class.reloptions throws inside try_relation_open itself. With the
-	 * open outside the guard that ERROR landed in the worker's outer CATCH
-	 * and aborted the whole discovery every cycle for EVERY table
-	 * (review-reproduced), which is the wedge this predicate exists to
-	 * prevent: base discovery never opened relations, so a bad table failed
-	 * per table inside publish_staged_core and the rest still published.
-	 *
-	 * The relam check comes first: a non-lakehouse relation's rd_options (a
-	 * heap's StdRdOptions) is not a LakehouseRelOptions blob, and the
-	 * decode's size check must never read a blob_len past that struct.
-	 *
-	 * Read the FLAG, not decode's return value: it reports whether the
-	 * identity "table" slot is set, and an attached table (identity from
-	 * lakehouse.attach_table) legitimately carries only auto_publish. Zero
-	 * the struct first — decode returns early without touching it for a
-	 * relation with no options or a legacy blob.
-	 *
-	 * Both `rel` and `scoped` are volatile: assigned in the TRY, read after a
-	 * CATCH, across a longjmp. A lock taken by a relation_open that then
-	 * errored before the entry existed is owned by the resource owner and
-	 * leaves with the discovery transaction.
-	 */
 	PG_TRY();
 	{
-		rel = try_relation_open(relid, AccessShareLock);
-		if (rel != NULL && rel->rd_rel->relam == lakehouse_am_oid() &&
-			rel->rd_options != NULL)
-		{
-			LakehouseOptions opts;
+		Datum		reloptions;
 
-			memset(&opts, 0, sizeof(opts));
-			decode_lakehouse_reloptions(rel, &opts);
-			scoped = opts.auto_publish;
+		if (lakehouse_stored_reloptions(relid, &reloptions))
+		{
+			const char *value = lakehouse_reloptions_option(reloptions, "auto_publish");
+			bool		opted_in = value != NULL && auto_publish_value(value);
+			LakehousePublishPolicy resolved;
+
+			if (policy != NULL)
+				lakehouse_publish_policy_resolve(relid, reloptions, &resolved);
+
+			/* everything was read: now set the outputs */
+			if (policy != NULL)
+				*policy = resolved;
+			if (auto_publish != NULL)
+				*auto_publish = opted_in;
+			readable = true;
 		}
 	}
 	PG_CATCH();
 	{
+		ErrorData  *cause;
+
+		if (ends_the_statement(geterrcode()))
+			PG_RE_THROW();
+		MemoryContextSwitchTo(caller);
+		cause = CopyErrorData();
 		FlushErrorState();
-		if (rel != NULL)
-		{
-			/* opened, then the decode failed: give the lock back now */
-			table_close((Relation) rel, AccessShareLock);
-			rel = NULL;
-		}
 		ereport(LOG,
-				(errmsg("lakehouse publisher: ignoring table %u: its lakehouse options cannot be loaded or decoded",
-						(unsigned) relid)));
+				(errmsg("lakehouse publisher: ignoring table %u: its lakehouse options cannot be read",
+						(unsigned) relid),
+				 errdetail("%s", cause->message)));
+		FreeErrorData(cause);
 	}
 	PG_END_TRY();
-	if (rel != NULL)
-		table_close((Relation) rel, AccessShareLock);
-	return scoped;
+	return readable;
 }
 
 /* A read must not create transaction-local write state. */
@@ -1633,7 +1929,7 @@ lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
 	volatile bool found = false;
 
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(owner_table, false),
+	SetUserIdAndSecContext(capture_table_owner(owner_table),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -1706,14 +2002,11 @@ lakehouse_ddl_layout_is_fixed(Relation rel)
  * "Experimental local DELETE at a v3 anchor")?  managed_ddl.c refuses, ahead
  * of the DDL, the column changes a capture-bound table could not recover
  * from while one is pending: they need a fresh enrollment, which the
- * tombstone's binding guard refuses.  The ledger exists from 1.34; where the
- * extension of this database is still older nothing can be pending.
+ * tombstone's binding guard refuses.
  */
 bool
 lakehouse_has_pending_v3_tombstone(Relation rel)
 {
-	if (!OidIsValid(capture_table_owner("managed_v3_tombstones", true)))
-		return false;
 	return lakehouse_ddl_probe(rel, "managed_v3_tombstones",
 							   "SELECT 1 FROM lakehouse.managed_v3_tombstones"
 							   " WHERE relid = %u LIMIT 1");
@@ -1734,18 +2027,10 @@ get_write_entry(Relation rel)
 	entry = lakehouse_find_write_entry(relid);
 	if (entry != NULL)
 	{
-		/*
-		 * An aborted savepoint can release the original relation lock and
-		 * discard its rows. Recheck before reusing the empty entry.
-		 */
 		if (entry->staged_rows == 0)
 		{
 			bound = lookup_capture_binding(relid, &binding_id);
-			if (entry->bound_capture != bound ||
-				(bound && memcmp(&entry->binding_id, &binding_id, sizeof(binding_id)) != 0))
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("managed capture binding changed within the transaction")));
+			check_capture_fence(relid, bound, &binding_id, true);
 		}
 		return entry;
 	}
@@ -1799,7 +2084,7 @@ get_write_entry(Relation rel)
 	}
 	if (bound)
 		write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
-	else if (ExtractManagedIdentity(relid, &opts))
+	else if (ExtractManagedIdentity(relid, &opts, false))
 		have_identity = true;
 	if (!bound && !have_identity)
 		ereport(ERROR,
@@ -1848,7 +2133,16 @@ get_write_entry(Relation rel)
 		ctl.entrysize = sizeof(LakehouseWriteEntry);
 		write_entries = hash_create("lakehouse managed write state", 8, &ctl,
 									HASH_ELEM | HASH_BLOBS);
+
+		/*
+		 * The tombstones name rows by their place in the files this write
+		 * reads. An answer kept under another token may name files rewritten
+		 * since, whose rows no tombstone hides: until the transaction ends,
+		 * every read asks the catalog (spec 23 section 4).
+		 */
+		pg_datalake_core_table_answers_ask(true);
 	}
+	check_capture_fence(relid, bound, &binding_id, true);
 	entry = (LakehouseWriteEntry *) hash_search(write_entries, &relid,
 												HASH_ENTER, &found);
 	if (!found)
@@ -1859,6 +2153,7 @@ get_write_entry(Relation rel)
 		 * aliasing warning on the struct.
 		 */
 		entry->ws = NULL;
+		entry->created_subid = GetCurrentSubTransactionId();
 		entry->mcxt = AllocSetContextCreate(TopTransactionContext,
 											"lakehouse managed write",
 
@@ -2117,27 +2412,29 @@ typedef struct ManagedReadAdmission
 	char	   *mapping_fingerprint;
 } ManagedReadAdmission;
 
-static bool experimental_v3_delete = false;
+static bool managed_v3_tombstone = false;
 
 typedef struct LakehouseTableScanDescData
 {
 	TableScanDescData rs_base;
 	LakehouseOptions opts;
 	ScanSession *session;
-	RowsHandle *rows;
+	/* Which file is read, its handle and the current batch. */
+	LakehouseBatchSource source;
+	LakehouseReadPolicy policy; /* the settings at scan begin */
+	CommandId	attach_cid;		/* the attach row is read as of this command */
+	uint64		rescan_calls;
+	LakehouseHelperSource helpers;	/* attached for a CustomScan only */
 	LakehouseFileOpen file_open;
 	MemoryContextCallback cleanup;
 	dlist_node	origin_node;
-	uint64		current_task;
-	uint64		task_count;
 
 	/*
-	 * Parallel scan (spec 22 follow-up Slice 2): the DSM counter that tasks
-	 * are claimed from, or NULL for a serial scan, which reads every task in
-	 * order.  A parallel scan claims the next unclaimed task index each time
-	 * it needs a file, so every task is read by exactly one process.
+	 * The runtime join filter of the CustomScan this descriptor serves
+	 * (managed_scan.c's plug for join_filter.c), or NULL for every other scan
+	 * of this access method. The source asks it at each task step.
 	 */
-	pg_atomic_uint32 *claim_next;
+	LakehouseJoinFilter *join;
 	char	   *projection_csv;
 	int			natts;
 	FmgrInfo   *in_funcs;
@@ -2151,18 +2448,7 @@ typedef struct LakehouseTableScanDescData
 	LakehouseWriteEntry *entry;
 	uint64		staged_pos;
 
-	/*
-	 * COW tids (slice 28): 0-based row index within the current task, and the
-	 * task's file path (session-owned CString pointer, stable) for tombstone
-	 * filtering. M3-R1: the identity is the file-absolute row index r from
-	 * the batch live list (equal to the live-row ordinal for managed tables,
-	 * which carry no delete files).
-	 */
-	uint64		row_in_task;
-	const char *cur_task_path;
-	/* M3-R1 typed batch cursor (no per-row renderer on this path) */
-	PgDatalakeRowBatch batch;
-	bool		batch_valid;
+	/* The next live row of source.batch (typed: no per-row renderer here). */
 	uint64		batch_cursor;
 	LakehouseBatchMap *maps;	/* per visible attribute */
 	LakehouseSlotProfile slot_profile;
@@ -2350,31 +2636,60 @@ static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
 static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
 /*
- * An omitted v2 attribute must represent its pinned Iceberg value domain.
- * For example, an Iceberg int can fit in int4 while overflowing int2.
- * Precise numeric types are matched to their decimal descriptor in the core.
+ * An omitted attribute is never converted. Keep every v2 or v3 attribute whose
+ * conversion can reject an Iceberg value (even unbounded text rejects NUL,
+ * and dates and timestamps have narrower ranges). The descriptor check
+ * fixes integer and float widths and decimal precision and scale. Retain
+ * the full read if no column can be omitted. Skipping a file omits every
+ * attribute, including those used in the SELECT or the residual.
  */
 static bool
-lakehouse_v2_can_omit_attrs(TupleDesc tupdesc, const Bitmapset *projection)
+lakehouse_cut_can_omit(Oid type)
+{
+	switch (type)
+	{
+		case BOOLOID:
+		case INT4OID:
+		case INT8OID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+lakehouse_v2_can_prune(TupleDesc tupdesc)
 {
 	for (int i = 0; i < tupdesc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
-		if (attr->attisdropped || bms_is_member(i + 1, projection))
-			continue;
-		switch (attr->atttypid)
-		{
-			case BOOLOID:
-			case INT4OID:
-			case INT8OID:
-			case NUMERICOID:
-				break;
-			default:
-				return false;
-		}
+		if (attr->attisdropped || !lakehouse_cut_can_omit(attr->atttypid))
+			return false;
 	}
 	return true;
+}
+
+static bool
+lakehouse_cut_prepare_projection(LakehouseTableScanDesc scan, TupleDesc tupdesc)
+{
+	bool		narrow = false;
+
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		if (attr->attisdropped || bms_is_member(i + 1, scan->projection_bms))
+			continue;
+		if (lakehouse_cut_can_omit(attr->atttypid))
+			narrow = true;
+		else
+			scan->projection_bms = bms_add_member(scan->projection_bms, i + 1);
+	}
+	return narrow;
 }
 
 static void
@@ -2389,7 +2704,7 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
 	scan->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
 	scan->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
-	scan->batch_valid = false;
+	scan->source.valid = false;
 
 	/*
 	 * projection: visible attribute names, in attribute order — a counted
@@ -2427,7 +2742,8 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				scan->slot_index[i] = proj_col++;
 	}
 	scan->projection_csv = proj.data;
-
+	scan->source.projection = proj.data;
+	scan->opts.projection_json = proj.data;
 }
 
 static void
@@ -2436,7 +2752,10 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 {
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 
+	lakehouse_read_policy_capture(&scan->policy);
 	scan->file_open.requested = lakehouse_file_open_concurrency;
+	scan->source.file_open = &scan->file_open;
+	scan->source.observe = lakehouse_telemetry_managed_file_open;
 	/* A candidate on a bound scan needs the selected pin before slot setup. */
 	if (!scan->capture_bound || scan->projection_bms == NULL)
 		lakehouse_scan_setup_columns(scan, tupdesc);
@@ -2449,8 +2768,6 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	if (worker)
 	{
 		scan->session = NULL;
-		scan->task_count = 0;
-		scan->rows = NULL;
 		return;
 	}
 
@@ -2482,7 +2799,6 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 			 */
 			scan->opts.write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
 			scan->session = NULL;
-			scan->task_count = 0;
 			return;
 		}
 
@@ -2490,63 +2806,13 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 		{
 			scan->staged_lazy = true;
 			scan->session = NULL;
-			scan->task_count = 0;
 			return;
 		}
 	}
 	scan->session = lakehouse_OpenSession(&scan->opts, rte_selector);
-	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	lakehouse_instance_configure(scan->session, &scan->opts);
+	lakehouse_batch_source_bind(&scan->source, scan->session);
 	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
-	scan->rows = NULL;
-	scan->current_task = 0;
-}
-
-/*
- * Publish a filled slot (tts_values/tts_isnull, tts_tid already set).
- *
- * Scan slots are heap-tuple slots (lakehouse_slot_callbacks): ANALYZE copies
- * sampled rows with ExecCopySlotHeapTuple and then sorts them by t_self
- * (compare_rows), which asserts on a virtual slot whose heap copy never
- * carries a tid.  Storing a formed HeapTuple keeps the managed synthetic
- * ctid intact through every copy.
- */
-static inline TupleTableSlot *
-lakehouse_store_slot(TupleTableSlot *slot, Relation rel)
-{
-	/*
-	 * Heap-tuple slots (table_slot_callbacks): ANALYZE copies sampled rows
-	 * with ExecCopySlotHeapTuple and then sorts them by t_self
-	 * (compare_rows), which asserts on a virtual slot whose heap copy never
-	 * carries a tid.  Storing a formed HeapTuple keeps the managed synthetic
-	 * ctid intact through every copy, and setting t_tableOid makes tableoid
-	 * resolve like a heap row (heap_form_tuple leaves it 0).  Slots allocated
-	 * by other paths (the executor's TTSOpsVirtual slots for positioned DML)
-	 * keep the virtual store.
-	 */
-	if (TTS_IS_HEAPTUPLE(slot))
-	{
-		MemoryContext oldcxt = MemoryContextSwitchTo(slot->tts_mcxt);
-		HeapTuple	tuple = heap_form_tuple(slot->tts_tupleDescriptor,
-											slot->tts_values, slot->tts_isnull);
-
-		/*
-		 * The tuple is formed in the SLOT's context, not the current one: the
-		 * slot owns it (shouldFree) and frees it at its next clear, so its
-		 * memory must live until then. A caller may run this scan in a
-		 * context it resets per row -- ATRewriteTable's validation loop
-		 * (VALIDATE CONSTRAINT, ATTACH PARTITION) evaluates in the per-tuple
-		 * expression context -- and a tuple formed there was freed under the
-		 * slot, then freed again by the next ExecClearTuple: a double free
-		 * that corrupts the allocator in release builds (a crash later,
-		 * elsewhere) and trips "pfree called with invalid pointer" under
-		 * assertions. tts_mcxt lives exactly as long as the slot.
-		 */
-		(void) MemoryContextSwitchTo(oldcxt);
-		tuple->t_self = slot->tts_tid;
-		tuple->t_tableOid = RelationGetRelid(rel);
-		return ExecStoreHeapTuple(tuple, slot, true);
-	}
-	return ExecStoreVirtualTuple(slot);
 }
 
 static const TupleTableSlotOps *
@@ -2571,17 +2837,19 @@ lakehouse_scan_release(void *arg)
 		dlist_delete_thoroughly(&scan->origin_node);
 	if (scan->read_observation != NULL)
 		pg_datalake_managed_read_observation_drop(&scan->read_observation);
-	pg_datalake_rows_close(scan->rows);
+	lakehouse_batch_source_close(&scan->source);
 	pg_datalake_scan_free(scan->session);
 	for (int i = 0; i < scan->n_delta; i++)
 		pg_datalake_delta_rows_close(scan->delta_rows[i]);
 }
 
+/* `leader_attach_cid` is for a plan importer, a parallel worker, alone. */
 static TableScanDesc
 lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 							ScanKey key, ParallelTableScanDesc pscan,
 							uint32 flags, const char *pred_json,
-							List *projection_attrs, bool plan_importer, bool cut_candidate)
+							List *projection_attrs, bool plan_importer, bool cut_candidate,
+							CommandId leader_attach_cid)
 {
 	LakehouseTableScanDesc scan;
 	ListCell   *lc;
@@ -2591,10 +2859,13 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	 * Parallel execution of a managed table exists only as the parallel-aware
 	 * CustomScan (managed_scan.c), whose workers are built by
 	 * lakehouse_begin_managed_worker_scan from the leader's exported plan.
-	 * The planner hook keeps every other managed path out of parallel
-	 * sections; should one ever reach a worker anyway, refuse — a worker
-	 * cannot see this transaction's staged rows, tombstones or truncate
-	 * intent, so a plain scan here would silently disagree with the leader.
+	 * The planner hook makes every other managed path it sees
+	 * parallel-unsafe. Core can still build one anew, parallel-safe, for a
+	 * member of a parameterized Append (reparameterize_path); the ExecutorRun
+	 * hook then keeps the run serial (lakehouse_managed_plan_needs_serial).
+	 * Should one ever reach a worker anyway, refuse — a worker cannot see
+	 * this transaction's staged rows, tombstones or truncate intent, so a
+	 * plain scan here would silently disagree with the leader.
 	 */
 	if (IsParallelWorker() && !plan_importer)
 		ereport(ERROR,
@@ -2612,6 +2883,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 						"(quals are pushed as predicates in slice 15 parity, M2)")));
 
 	scan = (LakehouseTableScanDesc) palloc0(sizeof(LakehouseTableScanDescData));
+	scan->attach_cid = worker ? leader_attach_cid : GetCurrentCommandId(false);
 	scan->cleanup.func = lakehouse_scan_release;
 	scan->cleanup.arg = scan;
 	MemoryContextRegisterResetCallback(GetMemoryChunkContext(scan), &scan->cleanup);
@@ -2659,18 +2931,6 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		 */
 		if (lookup_capture_binding(RelationGetRelid(rel), &binding))
 		{
-			/*
-			 * The cut's admission reads policy and proofs under snapshots
-			 * fresher than the statement's; a leader in parallel mode cannot
-			 * take them.  The ExecutorRun hook keeps such statements out of
-			 * parallel mode, so this is a guard: refuse with a remedy rather
-			 * than fail deeper down on the snapshot rule.
-			 */
-			if (IsInParallelMode())
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("lakehouse: a capture-bound managed scan cannot start inside a parallel statement"),
-						 errhint("Run the statement without parallelism: SET max_parallel_workers_per_gather = 0.")));
 			if (has_subclass(RelationGetRelid(rel)))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2688,7 +2948,8 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	{
 		bool		with_identity = decode_lakehouse_reloptions(rel, &scan->opts);
 		bool		attach_identity =
-			ExtractManagedIdentity(RelationGetRelid(rel), &scan->opts);
+			ExtractManagedIdentityAs(RelationGetRelid(rel), &scan->opts, false,
+									 InvalidOid, NULL, scan->attach_cid);
 
 		if (!with_identity && !attach_identity)
 		{
@@ -2738,13 +2999,11 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	lakehouse_scan_common_setup(scan, rel, NULL, worker);
 	if (worker)
 	{
-		/* claim_next is set by lakehouse_begin_managed_worker_scan */
+		/* lakehouse_begin_managed_worker_scan sets the session and the claim */
 		scan->delta_loaded = true;
 		return (TableScanDesc) scan;
 	}
 
-	scan->row_in_task = 0;
-	scan->cur_task_path = NULL;
 	/* A bound cursor must never acquire rows staged after its admission. */
 	if (!scan->capture_bound)
 		scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
@@ -2758,7 +3017,7 @@ lakehouse_scan_begin(Relation rel, Snapshot snapshot,
 					 ParallelTableScanDesc pscan, uint32 flags)
 {
 	return lakehouse_scan_begin_common(rel, snapshot, nkeys, key, pscan, flags,
-									   NULL, NIL, false, false);
+									   NULL, NIL, false, false, InvalidCommandId);
 }
 
 /*
@@ -2773,19 +3032,22 @@ lakehouse_begin_managed_custom_scan(Relation rel, Snapshot snapshot,
 {
 	return lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs, false, cut_candidate);
+									   projection_attrs, false, cut_candidate,
+									   InvalidCommandId);
 }
 
 /*
  * Build a managed scan in a PARALLEL WORKER for the CustomScan provider
  * (spec 22 follow-up Slice 2).  No catalog request and no SPI: the caller
- * hands the leader's exported plan, which becomes this worker's session.
+ * hands the leader's exported plan, which becomes this worker's session, and
+ * the command the leader's open read the attach row at.
  */
 TableScanDesc
 lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 									const char *pred_json,
 									List *projection_attrs,
 									const char *plan_json,
+									CommandId attach_cid,
 									pg_atomic_uint32 *claim_next)
 {
 	LakehouseTableScanDesc scan;
@@ -2799,7 +3061,7 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 				 errmsg("lakehouse: the leader's scan plan can only be imported by a parallel worker")));
 	base = lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
-									   projection_attrs, true, false);
+									   projection_attrs, true, false, attach_cid);
 	if (plan_json == NULL || plan_json[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2810,8 +3072,11 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * The plan carries no credentials — it lives in shared memory — so
 	 * this process supplies its own.  scan_begin_common resolved them for a
 	 * worker exactly as for the leader: the attach row's server, the checked
-	 * role's USER MAPPING.  (The capture-binding lookup is the one step a
-	 * worker skips; it is SPI, and a capture-bound read is never parallel.)
+	 * role's USER MAPPING.  The row is the one the leader's open read, even
+	 * if this transaction changed it before the workers started: the plan
+	 * names the storage of that server, and only its credentials belong
+	 * there.  (The capture-binding lookup is the one step a worker skips: a
+	 * capture-bound read is never parallel.)
 	 *
 	 * That skip is also why a worker never consults the v3 tombstone ledger
 	 * (load_managed_v3_tombstone runs from install_managed_cut, leader only)
@@ -2819,30 +3084,28 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	 * serve the tombstoned row.  Bound scans never run in parallel, and that
 	 * rests on these guards, in order: the planner hook declines the parallel
 	 * CustomScan twin for a capture-bound relation
-	 * (lakehouse_managed_set_rel_pathlist) and confines its plain paths to
-	 * serial (lakehouse_managed_confine_parallel); the ExecutorRun hook keeps
-	 * such a statement out of parallel mode altogether
+	 * (lakehouse_managed_set_rel_pathlist) and makes the plain paths it sees
+	 * parallel-unsafe (lakehouse_managed_confine_parallel), which core can
+	 * undo for a member of a parameterized Append; the ExecutorRun hook keeps
+	 * such a statement out of parallel mode altogether, that one included
 	 * (lakehouse_managed_plan_needs_serial,
 	 * lakehouse_table_needs_serial_read); the DSM guard
 	 * lakehouse_scan_parallel_capable refuses a capture-bound scan; and
-	 * lakehouse_scan_begin_common refuses a bound scan that starts inside a
-	 * parallel statement, or any plain managed scan begun by a worker.  A
-	 * worker cannot refuse this itself: it has no catalog or ledger access,
-	 * and the exported plan carries no marker.
+	 * lookup_capture_binding refuses a bound scan that starts inside a
+	 * parallel statement, and lakehouse_scan_begin_common any plain managed
+	 * scan begun by a worker.  A worker does not check this itself, and the
+	 * exported plan carries no marker.
 	 */
-	session = pg_datalake_scan_import_plan(plan_json,
-										   scan->opts.s3_access_key,
-										   scan->opts.s3_secret_key,
-										   errbuf, sizeof(errbuf));
+	session = lakehouse_import_session(plan_json, &scan->opts, errbuf, sizeof(errbuf));
 	if (session == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 				 errmsg("lakehouse: worker could not import the leader's scan plan: %s",
 						errbuf[0] ? errbuf : "unknown error")));
 	scan->session = session;
-	scan->task_count = pg_datalake_scan_task_count(session);
+	lakehouse_batch_source_bind(&scan->source, session);
 	pg_datalake_scan_file_open_configure(session, scan->file_open.requested);
-	scan->claim_next = claim_next;
+	lakehouse_scan_set_claim(base, claim_next);
 	/* The batch map/in_funcs are built lazily by the first batch. */
 	return base;
 }
@@ -2903,10 +3166,85 @@ lakehouse_scan_parallel_capable(TableScanDesc bscan)
 	return true;
 }
 
+static uint64
+claim_shared_task(void *claim_next)
+{
+	return pg_atomic_fetch_add_u32((pg_atomic_uint32 *) claim_next, 1);
+}
+
+/* Take tasks from a parallel scan's shared counter, or in order if NULL. */
 void
 lakehouse_scan_set_claim(TableScanDesc bscan, pg_atomic_uint32 *claim_next)
 {
-	((LakehouseTableScanDesc) bscan)->claim_next = claim_next;
+	LakehouseBatchSource *source = &((LakehouseTableScanDesc) bscan)->source;
+
+	source->claim = claim_next != NULL ? claim_shared_task : NULL;
+	source->claim_state = claim_next;
+}
+
+/*
+ * Rows that only this backend knows keep the scan in it: the rule of a
+ * parallel scan, asked again at every pass because a cursor can meet rows
+ * written after it opened.
+ */
+static const char *
+refuse_helpers(void *arg)
+{
+	LakehouseTableScanDesc scan = arg;
+
+	if (scan->capture_bound)
+		return "capture-bound table";
+	if (scan->staged_lazy)
+		return "staged table";
+	if (!lakehouse_scan_parallel_capable(&scan->rs_base))
+		return "uncommitted changes";
+	return NULL;
+}
+
+void
+lakehouse_scan_offer_helpers(TableScanDesc bscan, LakehouseHelperPlan plan)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	scan->helpers.plan = plan;
+	scan->helpers.owner = GetMemoryChunkContext(scan);
+	scan->helpers.refuse = refuse_helpers;
+	scan->helpers.refuse_state = scan;
+	lakehouse_helper_source_attach(&scan->source, &scan->helpers);
+}
+
+void
+lakehouse_scan_stop_helpers(TableScanDesc bscan)
+{
+	lakehouse_batch_source_stop_provider(&((LakehouseTableScanDesc) bscan)->source);
+}
+
+const LakehouseHelperSource *
+lakehouse_scan_helper_source(TableScanDesc bscan)
+{
+	return &((LakehouseTableScanDesc) bscan)->helpers;
+}
+
+void
+lakehouse_scan_set_join_filter(TableScanDesc bscan, LakehouseJoinFilter *filter)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	scan->join = filter;
+	scan->source.join = filter;
+}
+
+ScanSession *
+lakehouse_scan_session(TableScanDesc bscan)
+{
+	return bscan == NULL ? NULL : ((LakehouseTableScanDesc) bscan)->session;
+}
+
+/* The command at which this scan read its attach row, for its workers. */
+CommandId
+lakehouse_scan_attach_cid(TableScanDesc bscan)
+{
+	return ((LakehouseTableScanDesc) bscan)->attach_cid;
 }
 
 /*
@@ -2938,32 +3276,52 @@ lakehouse_export_scan_plan(TableScanDesc bscan, bool *has_session,
 	return copy;
 }
 
+/* How a cut was applied, for EXPLAIN: its pruning and the columns it reads. */
 bool
-lakehouse_managed_scan_explain_stats(TableScanDesc scan,
-									 uint64 *tasks_out,
-									 uint64 *files_examined_out,
-									 uint64 *files_pruned_out, int *projected_out)
+lakehouse_managed_scan_cut_stats(TableScanDesc scan, int *projected_out)
 {
 	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
 
-	*tasks_out = 0;
-	*files_examined_out = 0;
-	*files_pruned_out = 0;
-	*projected_out = 0;
-	if (lscan == NULL)
-		return false;
-	if (lscan->cut_installed && lscan->capture_bound)
-		*projected_out = bms_num_members(lscan->projection_bms);
-	*tasks_out = lscan->task_count;
-	if (lscan->session != NULL)
-	{
-		uint64		before = pg_datalake_scan_files_before_pruning(lscan->session);
-		uint64		after = pg_datalake_scan_files_after_pruning(lscan->session);
-
-		*files_examined_out = before;
-		*files_pruned_out = (after < before) ? (before - after) : 0;
-	}
+	*projected_out = lscan->cut_installed && lscan->capture_bound ?
+		bms_num_members(lscan->projection_bms) : 0;
 	return lscan->cut_pruning_applied;
+}
+
+/* What this process's scan did, for EXPLAIN and telemetry. */
+bool
+lakehouse_managed_scan_report(TableScanDesc bscan, const LakehouseReadPolicy *at_start,
+							  LakehouseScanReport *report)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	report->face = "managed";
+	report->policy = scan->policy;
+
+	/*
+	 * The join filter was attached, or not, under the settings at executor
+	 * start.  A bound scan plans its cut under those at its open.
+	 */
+	if (at_start != NULL)
+	{
+		report->policy.join_pruning = at_start->join_pruning;
+		if (!scan->capture_bound)
+			report->policy.rowgroup_pruning = at_start->rowgroup_pruning;
+	}
+
+	/* A pushed predicate prunes an ordinary scan whatever the setting says. */
+	if (!scan->capture_bound && scan->opts.predicate_json != NULL)
+		report->policy.rowgroup_pruning = true;
+	report->counts_rescans = true;
+	report->rescan_calls = scan->rescan_calls;
+	report->counts_row_groups = true;
+	lakehouse_scan_report_source(report, &scan->source);
+	report->file_open = scan->file_open;
+	if (scan->slot_index != NULL)
+		lakehouse_scan_report_columns(report, RelationGetDescr(scan->rs_base.rs_rd),
+									  scan->slot_index);
+	if (scan->join != NULL)
+		lakehouse_scan_report_join(report, scan->join, scan->join->join_retried_unpruned);
+	return scan->session != NULL;
 }
 
 static void
@@ -2991,13 +3349,8 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	 * Rewind the existing scan without resolving another Iceberg pin or
 	 * reloading the staged payloads from the ledger.
 	 */
-	pg_datalake_rows_close(scan->rows);
-	scan->rows = NULL;
-	pg_datalake_scan_file_open_rewind(scan->session);
-	scan->current_task = 0;
-	scan->row_in_task = 0;
-	scan->cur_task_path = NULL;
-	scan->batch_valid = false;
+	scan->rescan_calls++;
+	lakehouse_batch_source_rewind(&scan->source);
 	scan->batch_cursor = 0;
 	scan->staged_pos = 0;
 	scan->delta_pos = 0;
@@ -3025,7 +3378,7 @@ lakehouse_overlay_tid(LakehouseTableScanDesc scan, TupleTableSlot *slot)
 		 * t_self with a file row and the physical-order sort stays sane.
 		 */
 		{
-			BlockNumber base = (BlockNumber) Min((uint64) (scan->task_count + 1) * MaxOffsetNumber,
+			BlockNumber base = (BlockNumber) Min((uint64) (scan->source.tasks + 1) * MaxOffsetNumber,
 												 (uint64) MaxBlockNumber - MaxOffsetNumber);
 			uint64		n = scan->analyze_overlay_rows++;
 
@@ -3066,8 +3419,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	 */
 	if (scan->entry != NULL && scan->entry->truncate_pending)
 	{
-		scan->task_count = 0;
-		scan->current_task = 0;
+		scan->source.tasks = 0;
+		scan->source.task = 0;
 		scan->n_delta = 0;
 		scan->delta_pos = 0;
 		scan->delta_loaded = true;
@@ -3081,22 +3434,29 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			install_staged_read(scan, tupdesc);
 	}
 
+	/*
+	 * The join filter installs the bounds a completed build left: after the
+	 * demand-time installs, which make the session this scan reads, and
+	 * before the task loop asks about its tasks.
+	 */
+	if (scan->join != NULL)
+	{
+		/*
+		 * A cursor can acquire transaction-local rows or tombstones after
+		 * ExecutorStart. Check the descriptor before it produces build keys
+		 * or accepts a bound.
+		 */
+		if (!lakehouse_scan_parallel_capable(bscan))
+			lakehouse_join_filter_retire(scan->join);
+		else
+			lakehouse_join_filter_pull(scan->join, tupdesc);
+		scan->join->probe_started = true;
+	}
+
 	for (;;)
 	{
-		if (scan->rows == NULL)
+		if (!scan->source.valid || scan->batch_cursor >= scan->source.batch.live_count)
 		{
-			char		errbuf[1024];
-			const char *file;
-
-			/*
-			 * Parallel scan: claim the next task before testing for
-			 * exhaustion.  A claimed index past the last task means this
-			 * process is done; the leader resets the counter before any
-			 * process starts a new pass (rescan).
-			 */
-			if (scan->claim_next != NULL)
-				scan->current_task = pg_atomic_fetch_add_u32(scan->claim_next, 1);
-
 			/*
 			 * own-writes overlay (doc 07 §2): after the snapshot's files
 			 * drain, yield the rows this transaction staged but has not
@@ -3104,7 +3464,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 * tombstone skip can drain the last task mid-loop, and the staged
 			 * rows must still be served.
 			 */
-			if (scan->current_task >= scan->task_count)
+			if (!lakehouse_batch_source_next(&scan->source))
 			{
 				LakehouseWriteEntry *entry = scan->entry;
 
@@ -3187,10 +3547,10 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 									continue;
 								}
 								slot->tts_values[k2] =
-									InputFunctionCall(&scan->in_funcs[k2],
-													  pg_datalake_delta_rows_col_text(h, cur_dcol),
-													  scan->typioparams[k2],
-													  TupleDescAttr(tupdesc, k2)->atttypmod);
+									lakehouse_input_utf8(&scan->in_funcs[k2],
+														 pg_datalake_delta_rows_col_text(h, cur_dcol),
+														 scan->typioparams[k2],
+														 TupleDescAttr(tupdesc, k2)->atttypmod);
 								slot->tts_isnull[k2] = false;
 							}
 							lakehouse_store_slot(slot, rel);
@@ -3203,167 +3563,105 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				return false;
 			}
 
-			errbuf[0] = '\0';
-			file = pg_datalake_scan_task_file(scan->session,
-											  scan->current_task);
-			scan->rows = lakehouse_open_admitted_file(scan->session, scan->current_task, scan->projection_csv,
-													  &scan->file_open, errbuf, sizeof(errbuf));
-			CHECK_FOR_INTERRUPTS();
-			if (scan->rows == NULL)
-				ereport(ERROR,
-						(errcode(ERRCODE_IO_ERROR),
-						 errmsg("lakehouse: could not open task %llu (%s): %s",
-								(unsigned long long) scan->current_task,
-								file, errbuf)));
-			lakehouse_telemetry_managed_file_open(scan->rows);
-			scan->row_in_task = 0;
-			scan->cur_task_path = file;
-			scan->batch_valid = false;
+			scan->batch_cursor = 0;
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				int			pcol = scan->slot_index[i];
+
+				if (pcol < 0)
+					continue;
+				lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
+										   &scan->source.batch.cols[pcol],
+										   scan->source.batch.rows,
+										   &scan->in_funcs[i],
+										   scan->typioparams[i],
+										   &scan->maps[i]);
+			}
 		}
 
-		/*
-		 * Build Datums from batches with row candidates. EOF advances the
-		 * task and ERROR aborts the scan.
-		 */
 		{
-			char		next_err[1024];
-			int			nst;
+			/*
+			 * lr: batch-LOCAL index into the typed buffers; r: file-ABSOLUTE
+			 * row index — the tombstone/TID identity (slice 28). Conflating
+			 * the two silently retargeted tombstones at the wrong rows in
+			 * every batch after the first (caught by the M3-R1 live DML
+			 * verification).
+			 */
+			uint32		lr = scan->source.batch.live_idx[scan->batch_cursor];
+			uint64		r = scan->source.batch.start_abs + lr;
 
-			if (!scan->batch_valid || scan->batch_cursor >= scan->batch.live_count)
+			if (scan->v3_has_tombstone && scan->source.task == scan->v3_tombstone_task &&
+				r == scan->v3_tombstone_position)
 			{
-				next_err[0] = '\0';
-				nst = lakehouse_next_nonempty_batch(scan->rows, &scan->batch,
-													next_err, sizeof(next_err));
-				if (nst == 2)
-					ereport(ERROR,
-							(errcode(ERRCODE_DATA_EXCEPTION),
-							 errmsg("lakehouse: row read failed in task %llu: %s",
-									(unsigned long long) scan->current_task,
-									next_err[0] != '\0' ? next_err : "unknown error")));
-				if (nst == 1)
-				{
-					pg_datalake_rows_close(scan->rows);
-					scan->rows = NULL;
-					scan->batch_valid = false;
-
-					/*
-					 * a parallel scan takes its next index from the shared
-					 * counter at the top of the loop
-					 */
-					if (scan->claim_next == NULL)
-						scan->current_task++;
-					continue;
-				}
-				scan->batch_valid = true;
-				scan->batch_cursor = 0;
-				for (i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = scan->slot_index[i];
-
-					if (pcol < 0)
-						continue;
-					lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-											   &scan->batch.cols[pcol],
-											   scan->batch.rows,
-											   &scan->in_funcs[i],
-											   scan->typioparams[i],
-											   &scan->maps[i]);
-				}
+				scan->batch_cursor++;
+				continue;
 			}
 
+			/*
+			 * COW read-your-deletes: rows tombstoned earlier in THIS
+			 * transaction are filtered here, exactly like the rewrite pass
+			 * filters them at PRE-COMMIT. r is the file-absolute row index
+			 * (the tombstone/TID identity, slice 28).
+			 */
+			if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
+				scan->source.file != NULL)
 			{
-				/*
-				 * lr: batch-LOCAL index into the typed buffers; r:
-				 * file-ABSOLUTE row index — the tombstone/TID identity
-				 * (slice 28). Conflating the two silently retargeted
-				 * tombstones at the wrong rows in every batch after the first
-				 * (caught by the M3-R1 live DML verification).
-				 */
-				uint32		lr = scan->batch.live_idx[scan->batch_cursor];
-				uint64		r = scan->batch.start_abs + lr;
+				LakehouseTombFile *tf = tomb_file_get(scan->entry,
+													  scan->source.file,
+													  false);
 
-				if (scan->v3_has_tombstone && scan->current_task == scan->v3_tombstone_task &&
-					r == scan->v3_tombstone_position)
+				if (tf != NULL && tomb_file_has_row(tf, r))
 				{
 					scan->batch_cursor++;
 					continue;
 				}
-
-				/*
-				 * COW read-your-deletes: rows tombstoned earlier in THIS
-				 * transaction are filtered here, exactly like the rewrite
-				 * pass filters them at PRE-COMMIT. r is the file-absolute row
-				 * index (the tombstone/TID identity, slice 28).
-				 */
-				if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
-					scan->cur_task_path != NULL)
-				{
-					LakehouseTombFile *tf = tomb_file_get(scan->entry,
-														  scan->cur_task_path,
-														  false);
-
-					if (tf != NULL && tomb_file_has_row(tf, r))
-					{
-						scan->batch_cursor++;
-						continue;
-					}
-				}
-				ExecClearTuple(slot);
-
-				/*
-				 * COW tid (slice 28): (task, rowidx) — the identity
-				 * tuple_delete/tuple_update decode back into the base
-				 * snapshot's file + row position
-				 */
-				lakehouse_encode_tid(&slot->tts_tid, scan->current_task, r);
-				slot_start = lakehouse_slot_profile_start();
-				for (i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = scan->slot_index[i];
-
-					if (pcol < 0 || scan->batch.cols[pcol].nulls[lr])
-					{
-						slot->tts_values[i] = PointerGetDatum(NULL);
-						slot->tts_isnull[i] = true;
-						continue;
-					}
-					if (scan->maps[i].target != LAKE_FAST_NONE)
-					{
-						slot->tts_values[i] =
-							lakehouse_batch_col_datum(&scan->maps[i],
-													  &scan->batch.cols[pcol], lr,
-													  TupleDescAttr(tupdesc, i)->attname.data);
-					}
-					else
-					{
-						char		cell_err[1024];
-						const char *text;
-
-						cell_err[0] = '\0';
-						text = pg_datalake_rows_batch_cell_text(scan->rows,
-																pcol, lr,
-																cell_err,
-																sizeof(cell_err));
-
-						if (text == NULL)
-							ereport(ERROR,
-									(errcode(ERRCODE_DATA_EXCEPTION),
-									 errmsg("lakehouse: row read failed in task %llu: %s",
-											(unsigned long long) scan->current_task,
-											cell_err[0] != '\0' ? cell_err : "unknown error")));
-						slot->tts_values[i] =
-							InputFunctionCall(&scan->in_funcs[i], text,
-											  scan->typioparams[i],
-											  TupleDescAttr(tupdesc, i)->atttypmod);
-					}
-					slot->tts_isnull[i] = false;
-				}
-				lakehouse_store_slot(slot, rel);
-				lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
-				scan->batch_cursor++;
-				scan->row_in_task = r;
-				return true;
 			}
+			ExecClearTuple(slot);
+
+			/*
+			 * COW tid (slice 28): (task, rowidx) — the identity
+			 * tuple_delete/tuple_update decode back into the base snapshot's
+			 * file + row position
+			 */
+			lakehouse_encode_tid(&slot->tts_tid, scan->source.task, r);
+			slot_start = lakehouse_slot_profile_start();
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				int			pcol = scan->slot_index[i];
+
+				if (pcol < 0 || scan->source.batch.cols[pcol].nulls[lr])
+				{
+					slot->tts_values[i] = PointerGetDatum(NULL);
+					slot->tts_isnull[i] = true;
+					continue;
+				}
+				if (scan->maps[i].target != LAKE_FAST_NONE)
+				{
+					slot->tts_values[i] =
+						lakehouse_batch_col_datum(&scan->maps[i],
+												  &scan->source.batch.cols[pcol], lr,
+												  TupleDescAttr(tupdesc, i)->attname.data);
+				}
+				else
+				{
+					const char *text;
+
+					text = lakehouse_batch_source_cell_text(&scan->source, pcol, lr);
+
+					slot->tts_values[i] =
+						lakehouse_input_utf8(&scan->in_funcs[i], text,
+											 scan->typioparams[i],
+											 TupleDescAttr(tupdesc, i)->atttypmod);
+				}
+				slot->tts_isnull[i] = false;
+			}
+			lakehouse_store_slot(slot, rel);
+			lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
+			scan->batch_cursor++;
+			/* The batch may have contained only tombstoned rows. */
+			if (scan->join != NULL)
+				scan->join->preserve_first_slot = false;
+			return true;
 		}
 	}
 }
@@ -3385,8 +3683,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
  * Open the FFI write session lazily (first insert or first tombstone):
  * validates identity/credentials early, fail-fast per doc 03 §5.
  */
-void
-open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
+static void
+open_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 {
 	char		errbuf[1024];
 
@@ -3394,8 +3692,7 @@ open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture only supports staged inserts")));
-	if (entry->ws != NULL)
-		return;
+	Assert(entry->ws == NULL);
 	errbuf[0] = '\0';
 	entry->ws = pg_datalake_write_new(entry->opts.endpoint,
 									  entry->opts.warehouse
@@ -3413,15 +3710,41 @@ open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 				(errcode(ERRCODE_CONNECTION_EXCEPTION),
 				 errmsg("lakehouse: could not open write session: %s",
 						errbuf)));
-	if (!pg_datalake_write_set_target_file_size(
-												entry->ws,
-												(int64) lakehouse_target_file_size * 1024,
-												errbuf,
-												sizeof(errbuf)))
+}
+
+/* Rule 1 must work even when a later table policy prevents new writes. */
+void
+lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing)
+{
+	char		errbuf[1024] = {0};
+	char	   *policy = lakehouse_write_policy_json(entry->relid, false, publishing, 0);
+
+	if (!pg_datalake_write_set_policy(entry->ws, policy, lakehouse_read_interrupted, errbuf, sizeof(errbuf)))
+	{
+		/* A caught error must never leave an unconfigured session reusable. */
+		pg_datalake_write_free(entry->ws);
+		entry->ws = NULL;
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
-				 errmsg("lakehouse: could not set target file size: %s",
-						errbuf)));
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("lakehouse: could not set writer policy: %s", errbuf)));
+	}
+	pfree(policy);
+}
+
+void
+open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
+{
+	if (entry->ws != NULL)
+		return;
+	open_session(entry, tupdesc);
+	lakehouse_configure_writer(entry, false);
+}
+
+/* A publisher supplies an independent session for each attempt. */
+void
+open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
+{
+	open_session(entry, tupdesc);
 }
 
 /*
@@ -3475,7 +3798,7 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	save_userid = InvalidOid;
 	save_sec_context = 0;
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 
@@ -3606,7 +3929,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		 * grantee without lakehouse-schema privileges still reads.
 		 */
 		GetUserIdAndSecContext(&save_userid, &save_sec_context);
-		SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+		SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
 							   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
 		SPI_connect();
@@ -3617,8 +3940,8 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 			if (!present || base == 0)
 			{
 				/*
-				 * no pointer: an installed SQL without the column, or nothing
-				 * recorded yet -- the ledger's own record decides
+				 * no pointer: nothing recorded yet -- the ledger's own record
+				 * decides
 				 */
 				base = 0;
 				ret = SPI_execute(psprintf("SELECT max(published_snapshot_id)"
@@ -3651,7 +3974,6 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		{
 			/* nothing published: delta-only, zero catalog contact */
 			scan->session = NULL;
-			scan->task_count = 0;
 			return;
 		}
 
@@ -3673,10 +3995,9 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 
 	scan->session = lakehouse_OpenSession(&scan->opts, NULL);
-	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	lakehouse_instance_configure(scan->session, &scan->opts);
+	lakehouse_batch_source_bind(&scan->source, scan->session);
 	pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
-	scan->rows = NULL;
-	scan->current_task = 0;
 }
 
  /* ---------------- managed cut (03-managed-visibility) ---------------- */
@@ -3696,6 +4017,10 @@ managed_read_status_error(enum PgDatalakeReadStatus status, const char *errbuf,
 
 	if (status == ReadChangedBinding || status == ReadPinUnavailable)
 		errcode_val = ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE;
+	else if (status == ReadDenied)
+		errcode_val = ERRCODE_INSUFFICIENT_PRIVILEGE;
+	else if (status == ReadObjectAbsent || status == ReadObjectVersionMismatch)
+		errcode_val = LAKEHOUSE_SQLSTATE_RETENTION_LOST;
 	ereport(ERROR,
 			(errcode(errcode_val),
 			 errmsg("%s", summary),
@@ -3807,7 +4132,7 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
 	Oid			reader = lakehouse_effective_role(relid);
-	Oid			owner = capture_table_owner("managed_capture_state", true);
+	Oid			owner = capture_table_owner("managed_capture_state");
 	Oid			user;
 	int			sec_context;
 	MemoryContext scan_context = GetMemoryChunkContext(scan);
@@ -3831,39 +4156,23 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 	{
 		Oid			argtypes[2] = {OIDOID, OIDOID};
 		Datum		args[2] = {ObjectIdGetDatum(relid), ObjectIdGetDatum(reader)};
-		bool		isnull;
 		int			ret;
 
 		SetUserIdAndSecContext(owner, sec_context | SECURITY_LOCAL_USERID_CHANGE |
 							   SECURITY_RESTRICTED_OPERATION);
 
-		/*
-		 * Extensions below 1.19 have no admission function yet: an unadmitted
-		 * scan keeps the historical 0A000 baseline instead of failing on the
-		 * missing function (the capture-binding fixture runs the 1.6/1.7
-		 * chain).
-		 */
-		ret = SPI_execute("SELECT to_regprocedure('lakehouse.admit_managed_read(regclass,regrole)')"
-						  " IS NOT NULL", true, 1);
-		if (ret != SPI_OK_SELECT || SPI_processed != 1 ||
-			!DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1,
-										&isnull)))
-			admitted = false;
-		else
+		ret = SPI_execute_with_args("SELECT * FROM lakehouse.admit_managed_read($1, $2)",
+									2, argtypes, args, NULL, true, 1);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "could not read the managed read admission");
+		if (SPI_processed == 1)
 		{
-			ret = SPI_execute_with_args("SELECT * FROM lakehouse.admit_managed_read($1, $2)",
-										2, argtypes, args, NULL, true, 1);
-			if (ret != SPI_OK_SELECT)
-				elog(ERROR, "could not read the managed read admission");
-			if (SPI_processed == 1)
-			{
-				managed_read_admission_fill(&scan->admission,
-											SPI_tuptable->vals[0],
-											SPI_tuptable->tupdesc);
-				/* strings die with the SPI context; re-home them first */
-				managed_read_admission_copy_strings(&scan->admission, scan_context);
-				admitted = true;
-			}
+			managed_read_admission_fill(&scan->admission,
+										SPI_tuptable->vals[0],
+										SPI_tuptable->tupdesc);
+			/* strings die with the SPI context; re-home them first */
+			managed_read_admission_copy_strings(&scan->admission, scan_context);
+			admitted = true;
 		}
 	}
 	PG_FINALLY();
@@ -3878,11 +4187,8 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture does not support table scans")));
-	if (entry != NULL &&
-		memcmp(&entry->binding_id, &scan->admission.binding, sizeof(pg_uuid_t)) != 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("managed capture binding changed within the transaction")));
+	/* The writer can be gone after ROLLBACK TO. The fence survives it. */
+	check_capture_fence(relid, true, &scan->admission.binding, false);
 }
 
 /*
@@ -3899,14 +4205,12 @@ lakehouse_admit_managed_cut(LakehouseTableScanDesc scan)
 static void
 load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 {
-	Oid			owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			owner = capture_table_owner("managed_v3_tombstones");
 	Oid			user;
 	int			sec_context;
 	Oid			argtype = OIDOID;
 	Datum		arg = ObjectIdGetDatum(RelationGetRelid(scan->rs_base.rs_rd));
 
-	if (!OidIsValid(owner))
-		return;
 	GetUserIdAndSecContext(&user, &sec_context);
 	SPI_connect();
 	PushActiveSnapshot(scan->rs_base.rs_snapshot);
@@ -3957,7 +4261,7 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 			file = DatumGetByteaPP(values[4]);
 			sequence = DatumGetInt64(values[5]);
 			position = DatumGetInt64(values[6]);
-			for (uint64 task = 0; task < scan->task_count; task++)
+			for (uint64 task = 0; task < scan->source.tasks; task++)
 			{
 				PgDatalakePhysicalRow row;
 				const char *path = pg_datalake_scan_task_file(scan->session, task);
@@ -3997,6 +4301,63 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 }
 
 /*
+ * The key of a cut's hold (module retention, "The hold"): the first 64 bits,
+ * big-endian, of SHA-256(0x01 || table UUID || pin as 8 big-endian bytes).
+ */
+static int64
+retention_key(const pg_uuid_t *table_uuid, int64 pin)
+{
+	pg_cryptohash_ctx *ctx = pg_cryptohash_create(PG_SHA256);
+	uint8		input[1 + UUID_LEN + sizeof(int64)];
+	uint8		digest[PG_SHA256_DIGEST_LENGTH];
+	uint64		key = 0;
+
+	input[0] = 0x01;
+	memcpy(input + 1, table_uuid->data, UUID_LEN);
+	for (int i = 0; i < 8; i++)
+		input[1 + UUID_LEN + i] = (uint8) ((uint64) pin >> (56 - 8 * i));
+	if (ctx == NULL ||
+		pg_cryptohash_init(ctx) < 0 ||
+		pg_cryptohash_update(ctx, input, sizeof(input)) < 0 ||
+		pg_cryptohash_final(ctx, digest, sizeof(digest)) < 0)
+		elog(ERROR, "could not compute the retention key of a managed cut");
+	pg_cryptohash_free(ctx);
+	for (int i = 0; i < 8; i++)
+		key = (key << 8) | digest[i];
+	return (int64) key;
+}
+
+/*
+ * Hold the selected pin to the end of the transaction: a shared advisory
+ * lock on its key, as pg_advisory_xact_lock_shared(bigint) would take, so a
+ * removal that takes the key exclusively waits for this cut or is refused.
+ *
+ * The lock belongs to the top transaction whatever owner is current. Taken
+ * under the current owner it could end with the rollback of a subtransaction,
+ * while the module asks for the hold to the end of the transaction.
+ */
+static void
+hold_retention_key(const pg_uuid_t *table_uuid, int64 pin)
+{
+	int64		key = retention_key(table_uuid, pin);
+	ResourceOwner previous = CurrentResourceOwner;
+	LOCKTAG		tag;
+
+	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
+						 (uint32) ((uint64) key >> 32), (uint32) key, 1);
+	CurrentResourceOwner = TopTransactionResourceOwner;
+	PG_TRY();
+	{
+		(void) LockAcquire(&tag, ShareLock, false, false);
+	}
+	PG_FINALLY();
+	{
+		CurrentResourceOwner = previous;
+	}
+	PG_END_TRY();
+}
+
+/*
  * Demand-time managed cut (plan step 5), the joined scan:
  *
  * 1. observe the enrolled catalog (the ONLY catalog contact) under the
@@ -4029,6 +4390,8 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	char	   *namespace_name;
 	char	   *table_name;
 	char	   *schema_json;
+	const char *cut_hint;
+	const char *v2_descriptor = NULL;
 	char	   *dot;
 	int64	   *pins;
 	int64	  **pin_members;
@@ -4071,7 +4434,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	 * the observation makes a single request.
 	 */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state", true);
+		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			user;
 		int			sec_context;
 
@@ -4207,7 +4570,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 2. fresh-proof frame ---- */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state", true);
+		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			reader = lakehouse_effective_role(RelationGetRelid(scan->rs_base.rs_rd));
 		Oid			user;
 		int			sec_context;
@@ -4580,7 +4943,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/* ---- 3. statement frame: visible segments + retention ---- */
 	{
-		Oid			owner = capture_table_owner("managed_capture_state", true);
+		Oid			owner = capture_table_owner("managed_capture_state");
 		Oid			user;
 		int			sec_context;
 
@@ -4725,6 +5088,14 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		scan->n_cut_overlay = n_overlay;
 	}
 
+	/*
+	 * The hold, taken once the pin is selected and before the pin is planned:
+	 * step 6 opens its manifest list. One read of the pin can come before it:
+	 * when the pin is a pending head that step 2 proved, the proof read its
+	 * manifest list (module retention, "The hold").
+	 */
+	hold_retention_key(&scan->admission.table_uuid, scan->cut_pin);
+
 	/* ---- 5. verify + load the overlay payloads (statement snapshot) ---- */
 	schema_json = lakehouse_build_schema_json(tupdesc);
 	if (n_overlay > 0 && !scan->for_count)
@@ -4739,7 +5110,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						 errmsg("managed read overlay selection is unordered")));
 		{
-			Oid			owner = capture_table_owner("managed_capture_state", true);
+			Oid			owner = capture_table_owner("managed_capture_state");
 			Oid			user;
 			int			sec_context;
 
@@ -4846,27 +5217,30 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->delta_pos = 0;
 
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
+	lakehouse_memory_configure();
 	errbuf[0] = '\0';
-	scan->session = pg_datalake_managed_read_plan_exact_filtered(&scan->read_observation, scan->cut_pin,
-																 lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL,
-																 &scan->cut_pruning_applied, &status, errbuf, sizeof(errbuf));
+	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
+	if (cut_hint && !v3_anchor && !scan->for_count && n_overlay == 0 &&
+		lakehouse_v2_can_prune(tupdesc))
+		v2_descriptor = schema_json;
+	scan->session = pg_datalake_managed_read_plan_cut(&scan->read_observation, scan->cut_pin,
+													  cut_hint, v2_descriptor, &scan->cut_pruning_applied,
+													  &status, errbuf, sizeof(errbuf));
 	if (scan->session == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)),
 				 errmsg("managed read could not plan the selected pin"),
 				 errdetail("%s", errbuf[0] != '\0' ? errbuf :
 						   "the selected snapshot failed its schema proof")));
-	scan->task_count = pg_datalake_scan_task_count(scan->session);
+	lakehouse_batch_source_bind(&scan->source, scan->session);
 	if (!scan->for_count)
 		pg_datalake_scan_file_open_configure(scan->session, scan->file_open.requested);
-	scan->rows = NULL;
-	scan->current_task = 0;
 	load_managed_v3_tombstone(scan);
 	if (scan->projection_bms != NULL)
 	{
 		/* Overlay rows still require the complete slot map. */
 		if (n_overlay != 0 || scan->v3_has_tombstone ||
-			(!v3_anchor && !lakehouse_v2_can_omit_attrs(tupdesc, scan->projection_bms)) ||
+			!lakehouse_cut_prepare_projection(scan, tupdesc) ||
 			!pg_datalake_managed_read_enable_projection(scan->session, schema_json))
 		{
 			bms_free(scan->projection_bms);
@@ -4893,7 +5267,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 														  scan->v3_tombstone_task,
 														  scan->v3_tombstone_position);
 		else
-			total = lakehouse_count_pinned_scan(scan->session, NULL, &scan->file_open);
+			total = lakehouse_count_pinned_scan(scan->session, NULL, &scan->file_open, NULL);
 
 		/*
 		 * Only the cut's overlay members count: a segment outside the
@@ -5199,16 +5573,13 @@ staged_payload_bytes(StringInfo payload)
  * Capture directly into a WAL-logged heap table so command visibility and
  * subtransactions use PostgreSQL's own MVCC. The capture owns no publisher
  * credentials. One pending locator per relation is the current contract.
- * The setting that routes a delete here exists whatever the extension's SQL
- * version (_PG_init), but the ledger exists from 1.34: where the extension of
- * this database is still older, the refusal names that version rather than
- * the anchor.
+ * The ledger is an extension table, so every install carries it.
  */
 static void
 capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer tid)
 {
 	Oid			relid = RelationGetRelid(rel);
-	Oid			owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			owner = capture_table_owner("managed_v3_tombstones");
 	Oid			user;
 	int			sec_context;
 	uint64		task;
@@ -5219,12 +5590,6 @@ capture_managed_v3_delete(Relation rel, LakehouseTableScanDesc scan, ItemPointer
 	Datum		args[lengthof(types)];
 	int			path_len;
 
-	if (!OidIsValid(owner))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("managed v3 DELETE requires extension version 1.34 or later"),
-				 errdetail("The ledger lakehouse.managed_v3_tombstones does not exist in this database: its extension is still below the version that created it."),
-				 errhint("ALTER EXTENSION lakehouse UPDATE;")));
 	if (!scan->v3_local_delete_allowed || !scan->cut_installed ||
 		rel->trigdesc != NULL)
 		ereport(ERROR,
@@ -5341,8 +5706,8 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
 		Int32GetDatum((int32) entry->staged_rows),
 		UUIDPGetDatum(&entry->binding_id),
 	};
-	Oid			owner = capture_table_owner("lakehouse_delta_segments", false);
-	Oid			tombstone_owner = capture_table_owner("managed_v3_tombstones", true);
+	Oid			owner = capture_table_owner("lakehouse_delta_segments");
+	Oid			tombstone_owner = capture_table_owner("managed_v3_tombstones");
 	Oid			user;
 	int			sec_context;
 
@@ -5453,6 +5818,20 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 			first_col = false;
 		}
 		appendStringInfoChar(&row, ']');
+
+		if (!entry->bound_capture)
+			lakehouse_row_to_utf8(&row);
+
+		/*
+		 * A legacy member must be publishable after COMMIT. JSON bounds
+		 * variable-width content. Allow another 17 bytes per slot for the
+		 * widest fixed value and validity, even for dropped columns.
+		 */
+		if (!entry->bound_capture &&
+			row.len + 17 * tupdesc->natts > 128 * 1024 * 1024)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("lakehouse: staged row exceeds 128 MiB writer admission limit")));
 		appendBinaryStringInfo(&payload, row.data, row.len);
 		pfree(row.data);
 		first_row = false;
@@ -5485,7 +5864,7 @@ staged_capture_segment(LakehouseWriteEntry *entry)
 		Datum		values[2];
 		char		nulls[3] = {' ', ' ', '\0'};
 
-		values[0] = staged_payload_bytes(&payload);
+		values[0] = PointerGetDatum(cstring_to_text_with_len(payload.data, payload.len));
 		values[1] = Int32GetDatum((int32) entry->staged_rows);
 		ret = SPI_execute_with_args(psprintf("INSERT INTO"
 											 " lakehouse.lakehouse_delta_segments"
@@ -5556,12 +5935,20 @@ lakehouse_ledger_exec(Relation rel, const char *sql, bool read_only, bool legacy
 int
 lakehouse_internal_exec(const char *table, const char *sql, bool read_only)
 {
+	return lakehouse_internal_exec_count(table, sql, read_only, NULL);
+}
+
+/* Return the statement cardinality before SPI_finish restores outer SPI state. */
+int
+lakehouse_internal_exec_count(const char *table, const char *sql, bool read_only,
+							  uint64 *processed)
+{
 	Oid			save_userid;
 	int			save_sec_context;
 	volatile int ret_v = -1;
 
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(table, false),
+	SetUserIdAndSecContext(capture_table_owner(table),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
@@ -5578,6 +5965,8 @@ lakehouse_internal_exec(const char *table, const char *sql, bool read_only)
 							table)));
 		ret_v = SPI_execute_snapshot(plan, NULL, NULL, snap, InvalidSnapshot,
 									 read_only, true, 0);
+		if (processed != NULL)
+			*processed = SPI_processed;
 		SPI_finish();
 	}
 	PG_FINALLY();
@@ -5611,7 +6000,7 @@ lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel)
  * largest published snapshot id).  0 = nothing published.
  */
 static int64
-lakehouse_published_base(Relation rel)
+lakehouse_published_base(Relation rel, bool fresh)
 {
 	Oid			save_userid;
 	int			save_sec_context;
@@ -5620,6 +6009,7 @@ lakehouse_published_base(Relation rel)
 	volatile int ret_v = -1;
 	SPIPlanPtr	plan;
 	StringInfoData sql;
+	int			guc_level;
 
 	base = lakehouse_managed_base_pointer(RelationGetRelid(rel), &present);
 	if (present && base > 0)
@@ -5637,16 +6027,18 @@ lakehouse_published_base(Relation rel)
 	 * datum must be read while SPI is still connected — the tuple table is
 	 * gone after SPI_finish.
 	 */
+	guc_level = NewGUCNestLevel();
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments", false),
+	SetUserIdAndSecContext(capture_table_owner("lakehouse_delta_segments"),
 						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
 						   SECURITY_RESTRICTED_OPERATION);
 	PG_TRY();
 	{
-		Snapshot	snap = GetLatestSnapshot();
+		Snapshot	snap = fresh ? GetLatestSnapshot() : GetActiveSnapshot();
 
+		RestrictSearchPath();
 		SPI_connect();
-		/* Same fresh-snapshot discipline as lakehouse_ledger_exec. */
+		/* TRUNCATE uses a fresh ledger. Inventory uses statement visibility. */
 		plan = SPI_prepare(sql.data, 0, NULL);
 		if (plan == NULL)
 			ereport(ERROR,
@@ -5668,6 +6060,7 @@ lakehouse_published_base(Relation rel)
 	PG_FINALLY();
 	{
 		SetUserIdAndSecContext(save_userid, save_sec_context);
+		AtEOXact_GUC(false, guc_level);
 	}
 	PG_END_TRY();
 	pfree(sql.data);
@@ -5704,16 +6097,14 @@ lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: could not re-point the published base of relation %u",
 						(unsigned) relid)));
-	if (AttributeNumberIsValid(get_attnum(get_managed_tables_relid(),
-										  "base_snapshot_id")))
-		ret = lakehouse_ledger_exec(rel,
-									psprintf("UPDATE lakehouse.managed_tables"
-											 " SET base_snapshot_id = %lld"
-											 " WHERE relid = %u AND base_snapshot_id = %lld",
-											 (long long) to_base,
-											 (unsigned) relid,
-											 (long long) from_base),
-									false, false);
+	ret = lakehouse_ledger_exec(rel,
+								psprintf("UPDATE lakehouse.managed_tables"
+										 " SET base_snapshot_id = %lld"
+										 " WHERE relid = %u AND base_snapshot_id = %lld",
+										 (long long) to_base,
+										 (unsigned) relid,
+										 (long long) from_base),
+								false, false);
 
 	if (ret != SPI_OK_UPDATE)
 		ereport(ERROR,
@@ -5805,7 +6196,7 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 
 /*
  * DELETE.  Two kinds of tombstone meet here.  A capture-bound relation at an
- * enrolled v3 anchor (lakehouse.experimental_v3_delete) captures one row
+ * enrolled v3 anchor (lakehouse.managed_v3_tombstone) captures one row
  * into the WAL-logged ledger lakehouse.managed_v3_tombstones
  * (capture_managed_v3_delete); later scans hide it through the ledger read
  * in load_managed_v3_tombstone and the v3_ filter in scan_getnextslot.
@@ -5823,7 +6214,7 @@ lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 					   uint32 options, Snapshot snapshot, Snapshot crosscheck,
 					   bool wait, TM_FailureData *tmfd)
 {
-	if (experimental_v3_delete)
+	if (managed_v3_tombstone)
 	{
 		LakehouseTableScanDesc scan = lookup_scan_for_dml(RelationGetRelid(rel));
 
@@ -6019,7 +6410,7 @@ lakehouse_stage_truncate(Relation rel)
 	 * waited for the table lock.
 	 */
 	lakehouse_delete_unpublished_segments(entry, rel);
-	entry->truncate_base = lakehouse_published_base(rel);
+	entry->truncate_base = lakehouse_published_base(rel, true);
 
 	/*
 	 * Even with nothing to overwrite, the intent is recorded: it makes the
@@ -6103,7 +6494,7 @@ lakehouse_same_transaction_truncate(Relation rel)
 	 * there is no published base AND the catalog says the table does not
 	 * exist; an unreachable catalog is loud, as everywhere else.
 	 */
-	entry->truncate_base = lakehouse_published_base(rel);
+	entry->truncate_base = lakehouse_published_base(rel, true);
 	entry->truncate_pending = true;
 	entry->truncate_subid = GetCurrentSubTransactionId();
 }
@@ -6139,12 +6530,12 @@ lakehouse_relation_vacuum(Relation rel, const VacuumParams *params,
 {
 	/*
 	 * autovacuum skips zero-page relations; a manual VACUUM is a no-op
-	 * pointer to the real maintenance path (doc 08, lakehouse.optimize M4)
+	 * pointer to explicit file maintenance (doc 08 section 2)
 	 */
 	ereport(NOTICE,
 			(errmsg("lakehouse: VACUUM is not applicable to managed tables"),
-			 errdetail("Physical reorganization is lakehouse.optimize's job "
-					   "(M4; doc 08 §2).")));
+			 errhint("Use lakehouse.data_files to find the published snapshot, "
+					 "then preview lakehouse.rewrite_data_files with that snapshot.")));
 }
 
 /* ---------------- index callbacks ---------------- */
@@ -6225,7 +6616,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 										errbuf, sizeof(errbuf));
 	if (rows == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
 				 errmsg("lakehouse: row-version fetch could not open task %llu: %s",
 						(unsigned long long) task_idx,
 						errbuf[0] != '\0' ? errbuf : "unknown error")));
@@ -6243,7 +6634,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 				break;
 			if (nst == 2)
 				ereport(ERROR,
-						(errcode(ERRCODE_DATA_EXCEPTION),
+						(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
 						 errmsg("lakehouse: row-version fetch read failed: %s",
 								nst_err[0] != '\0' ? nst_err : "unknown error")));
 		}
@@ -6260,10 +6651,10 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 					slot->tts_isnull[k] = true;
 					continue;
 				}
-				slot->tts_values[k] = InputFunctionCall(&scan->in_funcs[k],
-														pg_datalake_rows_col_text(rows, pcol),
-														scan->typioparams[k],
-														TupleDescAttr(tupdesc, k)->atttypmod);
+				slot->tts_values[k] = lakehouse_input_utf8(&scan->in_funcs[k],
+														   pg_datalake_rows_col_text(rows, pcol),
+														   scan->typioparams[k],
+														   TupleDescAttr(tupdesc, k)->atttypmod);
 				slot->tts_isnull[k] = false;
 			}
 			lakehouse_store_slot(slot, rel);
@@ -6673,15 +7064,15 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 	 */
 	while (lscan->analyze_rows_to_skip > 0)
 	{
-		if (lscan->batch_valid && !lscan->v3_has_tombstone &&
+		if (lscan->source.valid && !lscan->v3_has_tombstone &&
 			(lscan->entry == NULL || lscan->entry->n_tomb_files == 0))
 		{
-			uint64		avail = lscan->batch.live_count - lscan->batch_cursor;
+			uint64		avail = lscan->source.batch.live_count - lscan->batch_cursor;
 
 			if (avail == 0)
 			{
 				/* batch exhausted: let getnextslot open the next one */
-				lscan->batch_valid = false;
+				lscan->source.valid = false;
 			}
 			else
 			{
@@ -6689,8 +7080,8 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 
 				lscan->batch_cursor += take;
 				lscan->analyze_rows_to_skip -= take;
-				if (lscan->batch_cursor >= lscan->batch.live_count)
-					lscan->batch_valid = false;
+				if (lscan->batch_cursor >= lscan->source.batch.live_count)
+					lscan->source.valid = false;
 				continue;
 			}
 		}
@@ -6859,6 +7250,22 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		int			i;
 
 		/*
+		 * The entire entry belongs to the aborted subtree. Its destination,
+		 * descriptor and options can all have been rolled back. Remove only
+		 * the current hash element, which hash_seq_search permits.
+		 */
+		if (entry->created_subid >= mySubid)
+		{
+			Oid			relid = entry->relid;
+
+			if (entry->ws != NULL)
+				pg_datalake_write_free(entry->ws);
+			MemoryContextDelete(entry->mcxt);
+			hash_search(write_entries, &relid, HASH_REMOVE, NULL);
+			continue;
+		}
+
+		/*
 		 * A TRUNCATE staged inside the aborted subtransaction is undone with
 		 * it (heap semantics): drop its pending intent.  The staged DELETE of
 		 * ledger rows is undone by the subtransaction itself.
@@ -6950,16 +7357,7 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
  */
 int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 
-/*
- * kB size-knob bounds (spec 15 P2): min 32MB, max 4GB; defaults 128MB
- * (target_file_size) / 256MB (cache)
- */
-#define LAKEHOUSE_MIN_SIZE_KB (32 * 1024)
-#define LAKEHOUSE_MAX_SIZE_KB (4 * 1024 * 1024)
-
-int			lakehouse_target_file_size = 128 * 1024;	/* kB; SHOWs as 128MB */
 int			lakehouse_publish_max_lag = 30; /* s */
-int			lakehouse_cache_max_bytes = 256 * 1024; /* kB; SHOWs as 256MB */
 bool		lakehouse_publisher_enabled = true;
 char	   *lakehouse_publish_database = NULL;	/* default: "postgres" */
 
@@ -6972,6 +7370,14 @@ static const struct config_enum_entry lakehouse_write_mode_options[] = {
 void
 _PG_init(void)
 {
+	/*
+	 * Every process that may commit moves the instance's catalog epoch.
+	 * First, for it may raise an error without preload (no shared memory to
+	 * be had): the server then runs this function again at the next use, and
+	 * a setting cannot be defined twice.
+	 */
+	lakehouse_catalog_epoch_init();
+
 	DefineCustomEnumVariable("lakehouse.write_mode",
 							 "Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15).",
 							 NULL,
@@ -6982,38 +7388,23 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
-	DefineCustomBoolVariable("lakehouse.experimental_v3_delete",
+	DefineCustomBoolVariable("lakehouse.managed_v3_tombstone",
 							 "Permit one local tombstone at a certified managed v3 anchor.",
-							 NULL, &experimental_v3_delete, false, PGC_SUSET, 0,
+							 NULL, &managed_v3_tombstone, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
-	DefineCustomIntVariable("lakehouse.target_file_size",
-							"Target size of one written data file; the writer rolls files at this threshold.",
-							NULL,
-							&lakehouse_target_file_size,
-							128 * 1024, LAKEHOUSE_MIN_SIZE_KB,
-							LAKEHOUSE_MAX_SIZE_KB,
-							PGC_USERSET,
-							GUC_UNIT_KB,
-							NULL, NULL, NULL);
+	lakehouse_writer_guc_init();
 
+	lakehouse_publish_policy_guc_init();
+
+	/* the worker waits the lag in milliseconds, in an int: hence the maximum */
 	DefineCustomIntVariable("lakehouse.publish_max_lag",
-							"Maximum age of unpublished staged deltas before the publisher must flush (spec 15 G5).",
-							NULL,
+							"Fallback scan interval of the staged-delta publisher.",
+							"A cycle starts at most this long after the one before, and at least one second after it ends. It starts earlier for a table's age deadline, and never later than publish_max_delay, the instance's or the shortest of a table with auto_publish. A configuration reload ends the wait and applies the new value.",
 							&lakehouse_publish_max_lag,
-							30, 0, PG_INT32_MAX / 2,
+							30, 0, PG_INT32_MAX / 1000,
 							PGC_SUSET,
 							GUC_UNIT_S,
-							NULL, NULL, NULL);
-
-	DefineCustomIntVariable("lakehouse.cache_max_bytes",
-							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
-							NULL,
-							&lakehouse_cache_max_bytes,
-							256 * 1024, LAKEHOUSE_MIN_SIZE_KB,
-							LAKEHOUSE_MAX_SIZE_KB,
-							PGC_USERSET,
-							GUC_UNIT_KB,
 							NULL, NULL, NULL);
 
 	/*
@@ -7045,9 +7436,11 @@ _PG_init(void)
 
 	/* spec 19 §4 (L0): telemetry GUCs — same "lakehouse." prefix */
 	lakehouse_telemetry_guc_init();
+	lakehouse_scan_stats_guc_init();
 
 	/* spec 19 §6.5 (family E): planner relsize GUCs */
 	lakehouse_fdw_plan_guc_init();
+	lakehouse_scan_helper_guc_init();
 
 	/* spec 19 §6.5 (stats tiering): ANALYZE sampling budget */
 	lakehouse_analyze_guc_init();
@@ -7055,20 +7448,14 @@ _PG_init(void)
 	/* spec 19 §6.5 (family C/E): CTE-output statistics hook */
 	lakehouse_cte_stats_hook_init();
 
-	/* spec 19 §5 entry 3: q4-pivot gate */
-	lakehouse_q4_pivot_guc_init();
+	/* spec 19 §5 entry 3: cte-pivot gate */
+	lakehouse_cte_pivot_guc_init();
 
 	/* spec 19 §6.5 (B6): guard against unmaterialized remote NestLoop inner */
 	lakehouse_join_guard_init();
 
 
 	MarkGUCPrefixReserved("lakehouse");
-
-	/*
-	 * per-backend immutable-object block cache, capped by GUC (spec 15 §6.2;
-	 * first call wins — process-lifetime capacity)
-	 */
-	pg_datalake_core_cache_init((int64) lakehouse_cache_max_bytes * 1024);
 
 	/*
 	 * P4c: the publisher worker registers STATICALLY under preload
@@ -7130,6 +7517,8 @@ lakehouse_am_oid(void)
  */
 static Oid	lakehouse_am_oid_cached = InvalidOid;
 static bool lakehouse_am_oid_resolved = false;
+static bool lakehouse_am_owned = false;
+static Oid	lakehouse_am_owned_for = InvalidOid;
 static bool lakehouse_am_oid_callback_registered = false;
 
 static void
@@ -7137,6 +7526,7 @@ lakehouse_am_oid_inval(Datum arg, int cacheid, uint32 hashvalue)
 {
 	/* Any pg_am change (CREATE/DROP ACCESS METHOD) re-resolves lazily. */
 	lakehouse_am_oid_resolved = false;
+	lakehouse_am_owned_for = InvalidOid;
 }
 
 Oid
@@ -7166,11 +7556,51 @@ lakehouse_am_oid_if_exists(void)
 }
 
 /*
+ * Is `relid` a table of this extension's lakehouse access method? An access
+ * method named lakehouse qualifies only when its handler returns this
+ * library's routine; the verdict is resolved once per AM OID from the pg_am
+ * row the AMNAME callback already invalidates (extension membership lives in
+ * pg_depend, which no relcache or syscache callback reports). The relation's
+ * own AM is compared first, so a database without such tables resolves
+ * nothing. Planner hooks call this in every database.
+ */
+bool
+lakehouse_rel_is_managed(Oid relid)
+{
+	Oid			amoid = lakehouse_am_oid_if_exists();
+
+	if (!OidIsValid(amoid) || get_rel_relam(relid) != amoid)
+		return false;
+	if (lakehouse_am_owned_for != amoid)
+	{
+		HeapTuple	tup = SearchSysCache1(AMOID, ObjectIdGetDatum(amoid));
+		bool		ours = false;
+
+		if (HeapTupleIsValid(tup))
+		{
+			Oid			handler = ((Form_pg_am) GETSTRUCT(tup))->amhandler;
+
+			ReleaseSysCache(tup);
+			ours = OidIsValid(handler) &&
+				GetTableAmRoutine(handler) == &lakehouse_tableam_methods;
+		}
+		lakehouse_am_owned = ours;
+		lakehouse_am_owned_for = amoid;
+	}
+	return lakehouse_am_owned;
+}
+
+/*
  * lakehouse.create_remote(regclass) -> text: create the remote Iceberg
  * table for an attached managed relation (managed CREATE, slice 27c).
  * The schema comes from the relation's own tupdesc — one definition, one
  * catalog, one visibility. Idempotent: a 409 (table exists) reports
  * 'exists' instead of erroring.
+ *
+ * Creating a catalog table writes published state (06i S1), so a
+ * read-only transaction refuses it first: every transaction on a hot
+ * standby is read-only, and a standby replicates the user mapping this
+ * call takes its credentials from.
  */
 PG_FUNCTION_INFO_V1(lakehouse_create_remote);
 
@@ -7185,6 +7615,7 @@ lakehouse_create_remote(PG_FUNCTION_ARGS)
 	char		errbuf[1024];
 	int			err_kind = 0;
 
+	PreventCommandIfReadOnly("lakehouse.create_remote");
 	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -7251,4 +7682,75 @@ Datum
 lakehouse_tableam_handler(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_POINTER(&lakehouse_tableam_methods);
+}
+
+/* Inventory names a regclass, independently of view RTEs in this statement. */
+void
+lakehouse_inventory_managed_options(Relation rel, LakehouseOptions *opts)
+{
+	if (lakehouse_rel_is_capture_bound(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse inventory does not support capture-bound tables")));
+	decode_lakehouse_reloptions(rel, opts);
+	if (opts->table || opts->endpoint || opts->warehouse || opts->s3_endpoint)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse inventory requires a server attachment without inline overrides")));
+	ExtractManagedIdentity(RelationGetRelid(rel), opts, true);
+}
+
+static bool
+ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
+{
+	return ExtractManagedIdentityAs(relid, opts, inventory, InvalidOid, NULL,
+									GetCurrentCommandId(false));
+}
+
+/*
+ * The options a managed table's dynamic statistics read with (spec 19 §6.5,
+ * stats tiering): the same identity, server and mapping its scan resolves,
+ * so the statistics describe the snapshot the scan will read. The mapping is
+ * the planning user's, as for a foreign table: the statistics hooks decline a
+ * relation core checks as another role, and planning never resolves the
+ * executing statement's checked role (nested planning would borrow another
+ * role's mapping, or raise for two). False when the
+ * snapshot is not the table's whole view, or names no snapshot the planner
+ * may read: a staged table (its unpublished delta is not in the snapshot),
+ * one without an identity, and one attached through a bound read server
+ * (which its scan refuses). Such a table keeps its recorded statistics. The
+ * caller declines a capture-bound table first.
+ */
+bool
+lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
+{
+	Relation	rel;
+	bool		staged;
+	bool		declined = false;
+
+	/* The caller has declined a capture-bound table. */
+	rel = table_open(relid, AccessShareLock);
+	staged = lakehouse_rel_is_staged_write_mode(rel);
+	memset(opts, 0, sizeof(*opts));
+	if (!staged)
+		(void) decode_lakehouse_reloptions(rel, opts);
+	table_close(rel, AccessShareLock);
+	if (staged)
+		return false;
+
+	/*
+	 * WITH-options merge with the attach row; a table that names no Iceberg
+	 * table after both (an unattached one) has no snapshot to read.
+	 */
+	if (!ExtractManagedIdentityAs(relid, opts, false, GetUserId(), &declined,
+								  GetCurrentCommandId(false)) &&
+		declined)
+		return false;
+	return opts->table != NULL && opts->endpoint != NULL;
+}
+
+int64
+lakehouse_inventory_staged_base(Relation rel)
+{
+	return lakehouse_published_base(rel, false);
 }

@@ -29,6 +29,12 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, Server};
 
+mod embedded_cache;
+mod integer_filter;
+mod optional_bloom;
+mod partitioned_join;
+pub(crate) mod scan_helpers;
+
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
 const ROOT: &str = "s3://warehouse/ns/events";
 const PIN: i64 = 9_007_199_254_740_993;
@@ -102,6 +108,15 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
             Arc::new(Int64Array::from(vec![20, 21, 22])),
         ),
     ]);
+    with_label_delete(first, later, "long", "long")
+}
+
+fn with_label_delete(
+    first: Vec<u8>,
+    later: Vec<u8>,
+    score_type: &str,
+    prefix_type: &str,
+) -> BTreeMap<&'static str, Vec<u8>> {
     let delete = parquet(vec![(
         "older_label",
         Some(11),
@@ -171,9 +186,9 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
     let metadata = json!({
         "format-version": 2, "table-uuid": UUID, "location": ROOT,
         "schemas": [{"type": "struct", "schema-id": 0, "fields": [
-            {"id": 7, "name": "score", "type": "long", "required": false},
+            {"id": 7, "name": "score", "type": score_type, "required": false},
             {"id": 11, "name": "label", "type": "string", "required": false},
-            {"id": 17, "name": "prefix", "type": "long", "required": false}
+            {"id": 17, "name": "prefix", "type": prefix_type, "required": false}
         ]}],
         "current-schema-id": 0, "current-snapshot-id": PIN,
         "snapshots": [{"snapshot-id": PIN, "schema-id": 0, "timestamp-ms": 1,
@@ -190,7 +205,125 @@ fn fixture_objects(first_score_id: Option<i32>) -> BTreeMap<&'static str, Vec<u8
     ])
 }
 
-fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static str, Vec<u8>> {
+/// The fixture with the column its equality delete is keyed on dropped:
+/// `label` (ID 11) was added in schema 1 and dropped again, and the catalog
+/// recorded the drop by setting the current schema back to schema 0 — so the
+/// pinned snapshot, written under schema 0, carries the LOWER schema ID while
+/// its parent's snapshot was written under schema 1, whose files carry the
+/// column. `later.parquet` is written without the column, from before it
+/// existed, at the first sequence: the delete applies to it by sequence and
+/// its non-NULL key does not match the missing value.
+fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(Some(7));
+    let later = parquet(vec![
+        (
+            "score",
+            Some(7),
+            Arc::new(Int64Array::from(vec![Some(99), Some(20), None])),
+        ),
+        (
+            "prefix",
+            Some(17),
+            Arc::new(Int64Array::from(vec![20, 21, 22])),
+        ),
+    ]);
+    let entry = |file, bytes: &[u8], content, sequence, rows, equality_ids| ManifestEntry {
+        status: ManifestEntryStatus::Added,
+        snapshot_id: PIN,
+        sequence_number: Some(sequence),
+        file_sequence_number: Some(sequence),
+        data_file: DataFile {
+            content,
+            file_path: format!("{ROOT}/{file}"),
+            file_format: "PARQUET".into(),
+            partition: None,
+            record_count: rows,
+            file_size_in_bytes: bytes.len() as i64,
+            column_sizes: BTreeMap::new(),
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+            nan_value_counts: BTreeMap::new(),
+            lower_bounds: BTreeMap::new(),
+            upper_bounds: BTreeMap::new(),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids,
+            sort_order_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    };
+    let mut first = entry(FIRST, &objects[FIRST], DataContent::Data, 1, 3, None);
+    first.data_file.lower_bounds.insert(11, b"erase".to_vec());
+    first.data_file.upper_bounds.insert(11, b"keep".to_vec());
+    let data_manifest =
+        build_manifest_bytes_entries(&[first, entry(LATER, &later, DataContent::Data, 1, 3, None)])
+            .unwrap();
+    let list = build_manifest_list_bytes(&[
+        ManifestListEntry {
+            manifest_path: format!("{ROOT}/data.avro"),
+            manifest_length: data_manifest.len() as i64,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: PIN,
+            added_files_count: Some(2),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(6),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(2),
+            min_sequence_number: Some(1),
+        },
+        ManifestListEntry {
+            manifest_path: format!("{ROOT}/deletes.avro"),
+            manifest_length: objects["deletes.avro"].len() as i64,
+            partition_spec_id: 0,
+            content: Some(1),
+            added_snapshot_id: PIN,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(1),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(2),
+            min_sequence_number: Some(2),
+        },
+    ])
+    .unwrap();
+    objects.insert(LATER, later);
+    objects.insert("data.avro", data_manifest);
+    objects.insert("list.avro", list);
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["schemas"] = json!([
+        {"type": "struct", "schema-id": 0, "fields": [
+            {"id": 7, "name": "score", "type": "long", "required": false},
+            {"id": 17, "name": "prefix", "type": "long", "required": false}
+        ]},
+        {"type": "struct", "schema-id": 1, "fields": [
+            {"id": 7, "name": "score", "type": "long", "required": false},
+            {"id": 11, "name": "label", "type": "string", "required": false},
+            {"id": 17, "name": "prefix", "type": "long", "required": false}
+        ]}
+    ]);
+    metadata["current-schema-id"] = json!(0);
+    metadata["snapshots"] = json!([
+        {"snapshot-id": PIN - 1, "schema-id": 1, "timestamp-ms": 1,
+         "manifest-list": format!("{ROOT}/list.avro")},
+        {"snapshot-id": PIN, "parent-snapshot-id": PIN - 1, "schema-id": 0, "timestamp-ms": 2,
+         "manifest-list": format!("{ROOT}/list.avro")}
+    ]);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    objects
+}
+
+fn partitioned_equality_objects(
+    partitioned_delete: bool,
+    integer_part: bool,
+) -> BTreeMap<&'static str, Vec<u8>> {
     use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
     use arrow::array::Decimal128Array;
 
@@ -212,6 +345,11 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
         objects.insert(
             name,
             parquet(vec![
+                (
+                    "old_prefix",
+                    Some(17),
+                    Arc::new(Int64Array::from(vec![i64::try_from(price).unwrap(); 3])),
+                ),
                 ("old_score", Some(7), Arc::new(Int64Array::from(scores))),
                 ("old_label", Some(11), Arc::new(StringArray::from(labels))),
                 (
@@ -227,7 +365,9 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
         );
     }
     let manifest = |partitioned: bool, content: i32, files: &[(&str, i64, i64, i32)]| {
-        let partition_fields = if partitioned {
+        let partition_fields = if partitioned && integer_part {
+            json!([{"name":"former_prefix","field-id":1000,"type":"long"}])
+        } else if partitioned {
             json!([{"name":"price_part","field-id":1000,"type":{
                 "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
             }}])
@@ -255,7 +395,9 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
             .add_user_metadata("format-version".into(), b"2")
             .unwrap();
         for &(name, sequence, rows, price) in files {
-            let partition = if partitioned {
+            let partition = if partitioned && integer_part {
+                vec![("former_prefix".into(), Value::Long(i64::from(price)))]
+            } else if partitioned {
                 vec![(
                     "price_part".into(),
                     Value::Decimal(Decimal::from(price.to_be_bytes())),
@@ -315,6 +457,11 @@ fn partitioned_equality_objects(partitioned_delete: bool) -> BTreeMap<&'static s
         {"spec-id":0,"fields":[]},
         {"spec-id":1,"fields":[{"source-id":23,"field-id":1000,"name":"price_part","transform":"identity"}]}
     ]);
+    if integer_part {
+        metadata["partition-specs"][1]["fields"] = json!([
+            {"source-id":17,"field-id":1000,"name":"current_prefix","transform":"identity"}
+        ]);
+    }
     metadata["default-spec-id"] = json!(1);
     objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
     objects
@@ -331,6 +478,7 @@ enum ProviderResponse {
     Available,
     DenyCatalog,
     DenyRange(&'static str),
+    DenyOffset(&'static str, usize),
     RetryRange(&'static str),
     Held {
         object: &'static str,
@@ -446,7 +594,8 @@ impl SignedFixture {
                     continue;
                 }
                 if range.is_some()
-                    && matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+                    && (matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+                        || matches!(provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
                 {
                     request.respond(Response::empty(403)).unwrap();
                     continue;
@@ -615,6 +764,106 @@ fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> Visible
     assert_eq!(tile.coverage().tasks, 0..4);
     assert!(tiles.next().is_none());
     tile.open(token).unwrap()
+}
+
+/// The first file has an equality delete. Only surviving output followed by
+/// EOF can authorize a suffix on the second file under the default PG policy.
+#[test]
+fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
+    let _turn = wave_test_turn();
+    let _forced = crate::read_parallel::test_skip_file_head(true);
+    for (mode, empty_first, suffix) in [
+        (ReadWindowGrowth::Budgeted, false, true),
+        (ReadWindowGrowth::Budgeted, true, false),
+        (ReadWindowGrowth::Bulk, true, true),
+        (ReadWindowGrowth::Off, false, false),
+    ] {
+        let mut objects = lookahead_objects();
+        let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+        if empty_first {
+            objects.insert(
+                FIRST,
+                parquet(vec![
+                    (
+                        "old_label",
+                        Some(11),
+                        Arc::new(StringArray::from(vec!["erase"; 3])),
+                    ),
+                    (
+                        "old_score",
+                        Some(7),
+                        Arc::new(Int64Array::from(vec![1, 2, 3])),
+                    ),
+                    (
+                        "old_prefix",
+                        Some(17),
+                        Arc::new(Int64Array::from(vec![1, 2, 3])),
+                    ),
+                ]),
+            );
+            entries[0].data_file.file_size_in_bytes = objects[FIRST].len() as i64;
+        }
+        // Unprojected payload makes the second file eligible for a suffix.
+        let later = parquet(vec![
+            ("score", Some(7), Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            (
+                "label",
+                Some(11),
+                Arc::new(StringArray::from(vec![
+                    "x".repeat(160 * 1024),
+                    "y".into(),
+                    "z".into(),
+                ])),
+            ),
+            (
+                "prefix",
+                Some(17),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ),
+        ]);
+        let len = later.len();
+        entries[1].data_file.file_size_in_bytes = len as i64;
+        objects.insert(LATER, later);
+        let bytes = build_manifest_bytes_entries(&entries).unwrap();
+        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+        list[0].manifest_length = bytes.len() as i64;
+        objects.insert("data.avro", bytes);
+        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let mut request = VisibleScanRequest::new(PIN, &[7], 1, BYTE_BUDGET);
+        request.read_window_growth = mode;
+        let plan = fixture
+            .published_table()
+            .prepare(&["ns"], "events", fixture_credentials(), request)
+            .unwrap()
+            .with_file_open_concurrency(3);
+        let mut stream = plan
+            .tiles(ReadTileLimits::default())
+            .next()
+            .unwrap()
+            .open(ReadCancellation::default())
+            .unwrap();
+        if !empty_first {
+            assert_eq!(
+                stream
+                    .next_batch()
+                    .unwrap()
+                    .unwrap()
+                    .record_batch()
+                    .num_rows(),
+                2
+            );
+            assert!(fixture.requests().iter().all(|r| r.name != LATER));
+        }
+        let batch = stream.next_batch().unwrap().unwrap();
+        assert_eq!(long_column(batch.record_batch(), 0).values(), &[1, 2, 3]);
+        let width = if suffix { 16 * 1024 } else { 8 };
+        assert_eq!(
+            object_requests(&fixture, 0, LATER)[0].range,
+            Some((len - width, len - 1)),
+            "{mode:?}, empty={empty_first}"
+        );
+    }
 }
 
 /// One file-open wave over the lookahead fixture. Each file ahead is read
@@ -968,11 +1217,7 @@ fn a_thread_that_never_ran_set_opens_without_a_head() {
     assert_eq!(heads, 0, "the initial value must be the GUC's default");
 }
 
-/// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
-/// position-delete and equality-delete files are read whole, one GET each,
-/// under either setting; a declared length removes the data file's HEAD.
-#[test]
-fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
+fn add_position_delete(objects: &mut BTreeMap<&'static str, Vec<u8>>, row: i64) {
     let position = parquet(vec![
         (
             "file_path",
@@ -982,26 +1227,35 @@ fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
         (
             "pos",
             Some(2_147_483_545),
-            Arc::new(Int64Array::from(vec![0])),
+            Arc::new(Int64Array::from(vec![row])),
         ),
     ]);
+    let length = position.len();
+    objects.insert(POSITION, position);
+    let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
+    let mut delete = entries[0].clone();
+    delete.data_file.file_path = format!("{ROOT}/{POSITION}");
+    delete.data_file.content = DataContent::PositionDeletes;
+    delete.data_file.file_size_in_bytes = length as i64;
+    delete.data_file.equality_ids = None;
+    entries.push(delete);
+    let bytes = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[1].manifest_length = bytes.len() as i64;
+    list[1].added_files_count = Some(2);
+    objects.insert("deletes.avro", bytes);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+}
+
+/// Which opens send a HEAD (spec 23 §5): only data files do. Parquet
+/// position-delete and equality-delete files are read whole, one GET each,
+/// under either setting; a declared length removes the data file's HEAD.
+#[test]
+fn parquet_delete_files_are_read_whole_and_never_sent_a_head() {
     for skip_file_head in [false, true] {
         let _forced = crate::read_parallel::test_skip_file_head(skip_file_head);
         let mut objects = fixture_objects(Some(7));
-        objects.insert(POSITION, position.clone());
-        let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
-        let mut delete = entries[0].clone();
-        delete.data_file.file_path = format!("{ROOT}/{POSITION}");
-        delete.data_file.content = DataContent::PositionDeletes;
-        delete.data_file.file_size_in_bytes = position.len() as i64;
-        delete.data_file.equality_ids = None;
-        entries.push(delete);
-        let bytes = build_manifest_bytes_entries(&entries).unwrap();
-        let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-        list[1].manifest_length = bytes.len() as i64;
-        list[1].added_files_count = Some(2);
-        objects.insert("deletes.avro", bytes);
-        objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+        add_position_delete(&mut objects, 0);
 
         let fixture = SignedFixture::new(objects, ProviderResponse::Available);
         let prepared = fixture.plan(None).prepare().unwrap();
@@ -1275,7 +1529,8 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
             if name == "label" {
                 assert_eq!(column.kind, BatchKind::Text);
                 assert_eq!(column.nulls[1..], [1, 0]);
-                assert_eq!(column.rendered[1..], ["", "keep"]);
+                assert_eq!([1, 2].map(|r| crate::ffi::text_at(column, r)), ["", "keep"]);
+                assert!(column.rendered.is_empty(), "text needs no copy");
             } else {
                 assert_eq!(column.kind, BatchKind::Int64);
                 assert_eq!(column.nulls[1..], [0, 0]);
@@ -1308,7 +1563,7 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
 #[test]
 fn scoped_v2_global_equality_deletes_apply_to_partitioned_files() {
     let fixture = SignedFixture::new(
-        partitioned_equality_objects(false),
+        partitioned_equality_objects(false, false),
         ProviderResponse::Available,
     );
     let mut stream = open_partitioned_equality_fixture(&fixture, &[7]).unwrap();
@@ -1329,9 +1584,39 @@ fn scoped_v2_global_equality_deletes_apply_to_partitioned_files() {
 }
 
 #[test]
+fn ordinary_partitioned_equality_delete_cannot_erase_unpartitioned_history() {
+    let mut objects = partitioned_equality_objects(true, false);
+    let original = fixture_objects(Some(7));
+    // Historical unpartitioned data and a newer partition-local delete.
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[0] = crate::manifest::parse_manifest_list(&original["list.avro"])
+        .unwrap()
+        .remove(0);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    for name in ["data.avro", FIRST, LATER] {
+        objects.insert(name, original[name].clone());
+    }
+    let md = serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let client = fixture.client();
+    let s3 = crate::storage::S3Options {
+        endpoint: client.endpoint,
+        region: Some("us-east-1".into()),
+        access_key_id: client.access_key_id,
+        secret_access_key: client.secret_access_key,
+        path_style: true,
+    };
+    let err = crate::scan::plan_scan(&md, None, Some(&s3), None).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("equality deletes require an unpartitioned delete spec"));
+    assert_eq!(object_requests(&fixture, 0, DELETE), []);
+}
+
+#[test]
 fn scoped_v2_refuses_partitioned_equality_deletes_with_opaque_values() {
     let fixture = SignedFixture::new(
-        partitioned_equality_objects(true),
+        partitioned_equality_objects(true, false),
         ProviderResponse::Available,
     );
     let Err(VisibleReadError::Unavailable(message)) =
@@ -1607,6 +1892,77 @@ fn scoped_parquet_profile_rejects_unsupported_live_content_before_file_reads() {
             .iter()
             .all(|r| !matches!(r.name, FIRST | LATER | DELETE)));
     }
+}
+
+#[test]
+fn owned_visible_stream_retains_projected_date_decimal_after_deletes() {
+    use arrow::array::{Date32Array, Decimal128Array};
+    let sales = parquet(vec![
+        (
+            "sold",
+            Some(17),
+            Arc::new(Date32Array::from(vec![Some(1), Some(-1), None])),
+        ),
+        (
+            "old_label",
+            Some(11),
+            Arc::new(StringArray::from(vec!["erase", "keep", "keep"])),
+        ),
+        (
+            "price",
+            Some(7),
+            Arc::new(
+                Decimal128Array::from(vec![Some(888), None, Some(-9_007_199_254_740_993)])
+                    .with_precision_and_scale(20, 2)
+                    .unwrap(),
+            ),
+        ),
+    ]);
+    let fixture = SignedFixture::new(
+        with_label_delete(sales.clone(), sales, "decimal(20,2)", "date"),
+        ProviderResponse::Available,
+    );
+    let open = |bytes| {
+        fixture
+            .plan(None)
+            .into_visible_stream(
+                &[7, 17, 7],
+                1,
+                bytes,
+                ReadCancellation::default(),
+                ReadWindowGrowth::Off,
+            )
+            .unwrap()
+    };
+    let mut stream = open(BYTE_BUDGET);
+    let first = stream.next_batch().unwrap().unwrap();
+    let view = first.record_batch();
+    assert_eq!(view.num_rows(), 2);
+    let price = view.column(0).clone();
+    assert!(Arc::ptr_eq(&price, view.column(2)));
+    let day = view.column(1).clone();
+    let cost = stream.stats().retained_bytes;
+    assert!(cost >= 2 * (16 + 4));
+    drop(first);
+    assert_eq!(stream.stats().retained_batches, 1);
+    drop(price);
+    assert_eq!(stream.stats().retained_bytes, cost);
+    let days = day.as_any().downcast_ref::<Date32Array>().unwrap();
+    assert_eq!(days.iter().collect::<Vec<_>>(), [Some(-1), None]);
+    drop(day);
+    assert_eq!(stream.stats().retained_bytes, 0);
+    let next = stream.next_batch().unwrap().unwrap();
+    let price = next.record_batch().column(0).clone();
+    drop(next);
+    drop(stream);
+    let amounts = price.as_any().downcast_ref::<Decimal128Array>().unwrap();
+    assert_eq!(
+        amounts.iter().collect::<Vec<_>>(),
+        [Some(888), None, Some(-9_007_199_254_740_993)]
+    );
+    let mut too_small = open(cost - 1);
+    assert!(too_small.next_batch().is_err());
+    assert_eq!(too_small.stats().retained_batches, 0);
 }
 
 #[test]
@@ -2165,10 +2521,71 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
         "the cursor's scan follows the cursor's start, not the later statement's"
     );
     scope::set_running(1, false);
-    assert_eq!(handles(), sharing, "the later statement shares again");
+    // The later statement shares again, and more: its second scan of the
+    // pinned table takes the handle its first one opened (2026-12-12), so
+    // only the observation is fetched.
+    assert_eq!(
+        handles(),
+        (1, sharing.1),
+        "the later statement shares again"
+    );
 
     scope::leave(2);
     scope::leave(1);
+}
+
+/// Spec 23 §4 and module 06b (2026-12-12): two bound scans of one pinned
+/// table inside one statement share the statement's storage handle. The first
+/// opens it; the second reads through a clone and costs the observation only.
+/// A later statement and a statement with the setting off open one each.
+#[test]
+fn two_bound_scans_of_one_pinned_table_share_the_statement_handle() {
+    use crate::reuse::scope::{self, ReuseScope};
+
+    let fixture = SignedFixture::ordinary();
+    let handles = || {
+        let before = crate::storage::test_remote_opens();
+        let read = fixture.plan(None).prepare().unwrap();
+        let mut rows_seen = 0;
+        for task in 0..2 {
+            let mut rows = read
+                .open_task(task, &["score"], ReadTaskOptions::default())
+                .unwrap();
+            while rows.next().unwrap() {
+                rows_seen += 1;
+            }
+        }
+        (crate::storage::test_remote_opens() - before, rows_seen)
+    };
+
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let first = handles();
+    assert_eq!(first.0, 2, "the observation, then the scan's one handle");
+    assert_eq!(
+        handles(),
+        (1, first.1),
+        "the statement's second scan of the table reads through its first one's handle"
+    );
+    scope::leave(1);
+
+    // Nothing survives the statement (R2).
+    scope::enter(2);
+    assert_eq!(
+        handles().0,
+        2,
+        "a later statement opens its own handle for the table"
+    );
+    scope::leave(2);
+
+    // With the setting off nothing is shared: the observation, then a handle
+    // for each metadata object and each data file, in both scans.
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(3);
+    assert_eq!(handles().0, 7);
+    assert_eq!(handles().0, 7);
+    scope::leave(3);
+    scope::set_mode(ReuseScope::Statement);
 }
 
 /// Spec 23 §4, seam: a published reader's footer lookahead opens its wave of
@@ -2491,6 +2908,8 @@ fn completed_integer_build_prunes_the_pinned_inventory_and_keeps_exact_rechecks(
         }
         for (keys, expected) in [
             (vec![Some(21), None, Some(21)], vec![21]),
+            // Key 9 puts the first file inside the envelope but outside the set.
+            (vec![Some(21), None, Some(9), Some(21)], vec![21]),
             (vec![Some(11), Some(21)], vec![11, 21]),
             (vec![None], vec![]),
         ] {
@@ -3084,4 +3503,298 @@ fn managed_cut_reads_its_manifests_through_the_scans_one_handle() {
     );
     assert_eq!(on.1, off.1);
     assert_eq!((on.2, off.2), (1, 1));
+}
+
+/// Module 06b, end to end through the admission, the catalog fetch, the
+/// manifest, the delete file and the reader: the pinned snapshot's schema
+/// dropped the column its equality delete is keyed on, and the catalog
+/// recorded the drop by setting the current schema back — so the dropped
+/// column's schema carries the HIGHER ID, and only the snapshot's lineage
+/// says its files carry the column. The read is admitted; the delete
+/// applies by sequence to both files. Its non-NULL key matches only
+/// rows of the file that carries the field.
+#[test]
+fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
+    let fixture = SignedFixture::new(dropped_key_objects(), ProviderResponse::Available);
+    let read = fixture.plan(None).prepare().unwrap();
+    assert_eq!(read.plan().tasks.len(), 2);
+    for (task, expected) in [
+        (0, vec![CellValue::Int64(20), CellValue::Int64(20)]),
+        (
+            1,
+            vec![CellValue::Int64(99), CellValue::Int64(20), CellValue::Null],
+        ),
+    ] {
+        let mut rows = read
+            .open_task(task, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        let mut values = Vec::new();
+        while rows.next().unwrap() {
+            values.push(rows.value(0));
+        }
+        assert_eq!(values, expected, "task {task}");
+    }
+    assert!(
+        read.open_task(0, &["label"], ReadTaskOptions::default())
+            .is_err(),
+        "an internal delete key must never be projected"
+    );
+    drop(read);
+    assert_eq!(
+        fixture
+            .requests()
+            .iter()
+            .filter(|request| request.name == DELETE)
+            .count(),
+        1,
+        "the delete file was read once"
+    );
+}
+
+/// Historical fields can be read to evaluate deletes, but supply no
+/// evidence for independent predicates on the selected snapshot.
+#[test]
+fn dropped_key_predicates_keep_files_and_row_groups() {
+    let fixture = SignedFixture::new(dropped_key_objects(), ProviderResponse::Available);
+    let hidden = ScanPredicate::Eq {
+        field: "label".into(),
+        value: json!("zzz"),
+    };
+    let visible = ScanPredicate::Eq {
+        field: "score".into(),
+        value: json!(20),
+    };
+    let nested = ScanPredicate::And(vec![
+        visible,
+        ScanPredicate::PruningOnly(Box::new(hidden.clone())),
+    ]);
+    // Suppressed columns use an empty name internally. It must not
+    // become a way to match an unprojected field's statistics.
+    let unnamed = ScanPredicate::Eq {
+        field: String::new(),
+        value: json!(999),
+    };
+    for (base, join) in [
+        (Some(&unnamed), None),
+        (Some(&hidden), None),
+        (Some(&nested), None),
+        (None, Some(&nested)),
+    ] {
+        let read = fixture.plan(base).prepare().unwrap();
+        let tasks = &read.plan().tasks;
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].entry.data_file.upper_bounds[&11], b"keep");
+        let options = ReadTaskOptions {
+            join_predicate: join,
+            ..Default::default()
+        };
+        let mut rows = read.open_task(0, &["score"], options).unwrap();
+        assert_eq!(scores(&mut rows), [20, 20], "{base:?}, {join:?}");
+        let exported = serde_json::to_vec(&read.to_export()).unwrap();
+        let mut worker =
+            PreparedReadPlan::from_export(serde_json::from_slice(&exported).unwrap()).unwrap();
+        worker.set_s3_credentials(Some("test-key".into()), Some("test-secret".into()));
+        let mut worker_rows = worker.open_task(0, &["score"], options).unwrap();
+        assert_eq!(scores(&mut worker_rows), [20, 20]);
+    }
+}
+
+/// The higher schema ID alone cannot prove that a file in this pin
+/// carried the delete key if the parent that recorded it has expired.
+#[test]
+fn dropped_key_without_history_is_unsupported_before_delete_io() {
+    let mut objects = dropped_key_objects();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["snapshots"].as_array_mut().unwrap().remove(0);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    // Put a valid delete ahead of the unresolved ID. Loading delete
+    // payloads as each key resolves would already read this file.
+    let mut entries = crate::manifest::parse_manifest(&objects["deletes.avro"]).unwrap();
+    let mut first = entries[0].clone();
+    let data = parquet(vec![(
+        "score",
+        Some(7),
+        Arc::new(Int64Array::from(vec![20])),
+    )]);
+    first.data_file.equality_ids = Some(vec![7]);
+    first.data_file.file_path = format!("{ROOT}/score-delete.parquet");
+    first.data_file.file_size_in_bytes = data.len() as i64;
+    objects.insert("score-delete.parquet", data);
+    entries.insert(0, first);
+    let manifest = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list[1].manifest_length = manifest.len() as i64;
+    list[1].added_files_count = Some(2);
+    list[1].added_rows_count = Some(2);
+    objects.insert("deletes.avro", manifest);
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let result = ReadBinding::new(
+        UUID,
+        ROOT.into(),
+        "site".into(),
+        "us-east-1".into(),
+        &fixture.endpoint,
+        "fixture".into(),
+    )
+    .unwrap()
+    .scan(
+        &["ns"],
+        "events",
+        fixture.client(),
+        None,
+        Some(&SnapshotSelector::Id { value: PIN }),
+        None,
+    );
+    let err = result
+        .and_then(BoundSnapshotPlan::prepare)
+        .err()
+        .expect("unresolved dropped key admitted");
+    let requests = fixture.requests();
+    assert!(requests
+        .iter()
+        .any(|request| request.name == "deletes.avro"));
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.name.ends_with(".parquet")),
+        "a delete payload opened before key admission"
+    );
+    assert_eq!(err.0, PgDatalakeReadStatus::ReadUnsupported);
+    assert!(err.1.contains("11"), "{err:?}");
+}
+
+#[test]
+fn vector_open_requires_an_admitted_puffin_task_before_io() {
+    let fixture = SignedFixture::ordinary();
+    let plan = fixture.plan(None);
+    let before = fixture.requests().len();
+    assert_ne!(plan.inventory().delete_tasks.len(), 0);
+    assert!(plan.open_delete_vector(0).is_err());
+    assert!(plan.open_delete_vector(usize::MAX).is_err());
+    assert_eq!(fixture.requests().len(), before);
+}
+
+#[test]
+fn read_policy_matches_across_direct_and_recorded_builders() {
+    use crate::published_reader::run::{RunReadLimits, RunReadOptions};
+    use crate::published_reader::{DecodeBatchRows, ReadPreferences};
+
+    let fixture = SignedFixture::ordinary();
+    let direct = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            VisibleScanRequest::new(PIN, &[7], 1, BYTE_BUDGET),
+        )
+        .unwrap();
+    let recorded = RunReadOptions::from(RunReadLimits {
+        max_outstanding_batches: 1,
+        max_retained_bytes: BYTE_BUDGET,
+        cancellation: ReadCancellation::default(),
+    });
+    let prefs = ReadPreferences {
+        window_growth: Some(ReadWindowGrowth::Bulk),
+        range_prefetch_concurrency: Some(99),
+        group_gap_bytes: Some(4096),
+        whole_group_threshold_bps: Some(3000),
+        ..Default::default()
+    };
+    let rows = DecodeBatchRows::new(8192).unwrap();
+    let plan = direct
+        .clone()
+        .with_read_preferences(prefs)
+        .with_group_reads(0, 3000)
+        .with_decode_batch_rows(rows);
+    let run = recorded
+        .with_read_preferences(prefs)
+        .with_decode_batch_rows(rows)
+        .with_read_preferences(ReadPreferences {
+            group_gap_bytes: Some(0),
+            ..Default::default()
+        });
+    let policy = plan.read_policy();
+    assert_eq!(run.read_policy(), policy);
+    assert_eq!(policy.group_gap_bytes(), 0);
+    assert_eq!(policy.decode_batch_rows, rows);
+    assert_eq!(policy.range_prefetch_concurrency, 16);
+    assert!(policy.coalescing);
+    assert!(!direct.read_policy().coalescing);
+    assert_eq!(direct.read_policy().range_prefetch_concurrency, 1);
+}
+
+#[test]
+fn read_task_default_keeps_speculative_io_off() {
+    let options = ReadTaskOptions::default();
+    let policy = options.preferences.resolve(true);
+    assert_eq!(policy.window_growth, ReadWindowGrowth::Off);
+    assert_eq!(
+        policy.decode_batch_rows,
+        crate::parquet::DecodeBatchRows::default()
+    );
+}
+
+#[test]
+fn range_parent_follows_file_tiles_and_rejects_oversize_before_dispatch() {
+    use crate::published_reader::RangeAdmission;
+    for (slots, bytes) in [(0, 1), (1, 0), (usize::MAX, 1), (1, usize::MAX)] {
+        assert!(RangeAdmission::new(slots, bytes).is_none());
+    }
+    let fixture = SignedFixture::new(fixture_objects(Some(7)), ProviderResponse::Available);
+    let plan = fixture
+        .published_table()
+        .prepare(
+            &["ns"],
+            "events",
+            fixture_credentials(),
+            // The tiles share this batch limit and are read in parallel. It
+            // leaves room for all of them, since only range admission is tested.
+            VisibleScanRequest::new(PIN, &[7], 16, BYTE_BUDGET),
+        )
+        .unwrap();
+    let limits = ReadTileLimits {
+        max_files: NonZeroUsize::MIN,
+        ..ReadTileLimits::default()
+    };
+    let tiny = RangeAdmission::new(1, 1).unwrap();
+    let before = fixture.requests().len();
+    for tile in plan.clone().with_range_admission(&tiny).tiles(limits) {
+        let mut stream = tile.open(ReadCancellation::default()).unwrap();
+        assert!(stream.next_batch().is_err());
+    }
+    assert_eq!(fixture.requests().len(), before);
+    assert_eq!(tiny.stats().admitted, 0);
+    let parent = RangeAdmission::new(1, 1 << 20).unwrap();
+    let plan = plan.with_range_admission(&parent);
+    let mut workers = vec![];
+    for tile in plan.tiles(limits) {
+        workers.push(std::thread::spawn(move || {
+            let mut stream = tile.open(ReadCancellation::default()).unwrap();
+            let result = stream.next_batch().unwrap().unwrap();
+            assert!(stream.next_batch().unwrap().is_none());
+            long_column(result.record_batch(), 0)
+                .iter()
+                .collect::<Vec<_>>()
+        }));
+    }
+    let values: Vec<_> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    assert_eq!(values, [Some(20), Some(20), Some(99), Some(20), None]);
+    let s = parent.stats();
+    assert_eq!(s.active_requests, 0);
+    assert_eq!(s.active_bytes, 0);
+    assert_eq!(s.peak_requests, 1);
+    assert!(s.peak_bytes > 0 && s.peak_bytes <= 1 << 20);
+    assert_eq!(
+        s.admitted,
+        fixture.requests()[before..]
+            .iter()
+            .filter(|r| r.range.is_some())
+            .count() as u64
+    );
 }

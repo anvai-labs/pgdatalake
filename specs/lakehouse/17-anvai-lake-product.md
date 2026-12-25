@@ -2,7 +2,10 @@
 
 The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The [in-process Rust reader](modules/02d-embedded-published-reader.md) exposes owned Arrow batches. Python and ProximaDB require their own host qualification. The [file-reader contract](modules/02f-file-reader-dispatch.md) defines the path from admitted physical formats to costed execution. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
 
-Anvai Lake has two public database packages. The stock PG19.0 pilot
+Anvai Lake has two public database packages. *(Amended 2026-12-22: the
+stock package is the primary product and no longer a pilot;
+[§2](#2-how-much-of-postgresql-is-forked) says what that changes.)* The
+stock PG19.0 pilot
 attaches existing published Iceberg tables through a read-only FDW.
 *(Amended 2026-12-08: it reads every attached table and directly appends to
 the ones that opt in — [module 05b](modules/05b-fdw-direct-writes.md).)*
@@ -21,7 +24,7 @@ The Rust crate owns catalog, file and batch operations. PostgreSQL C owns SQL pl
 
 | What a developer can rely on | Evidence at this revision | Gate still open |
 |---|---|---|
-| Published reads on stock PG19.0 | The Linux x86-64 PGXS smoke installs `lakehouse` version `1.0-fdw`. Trino inserts `[10,20,20,30]` and deletes one copy of 20. PostgreSQL and Trino agree on both pins, including after schema-only restore in PostgreSQL. An unpinned prepared query follows the changed ref. Foreign INSERT, UPDATE and DELETE are refused. [Live fixture](../../src/test/lakehouse/fixtures/stock-fdw-check.py) | One serial Lakekeeper / SeaweedFS / Iceberg v2 position-delete profile. Spark, equality deletes, v3 deletion vectors and real cloud stores each need their own package/profile evidence. |
+| Published reads on stock PG19.0 | The Linux x86-64 PGXS smoke installs `lakehouse` version `1.0-fdw`. Trino inserts `[10,20,20,30]` and deletes one copy of 20. PostgreSQL and Trino agree on both pins, including after schema-only restore in PostgreSQL. An unpinned prepared query follows the changed ref when no table answer is kept, as the smoke's `lakehouse.table_max_age` = 0 keeps none; for a longer age a backend reads at the answer it kept until the age has passed ([23 §4](23-reader-reuse.md)). *(Superseded 2026-12-22: an unpinned prepared query followed the changed ref at every execution, whatever the settings.)* Foreign INSERT, UPDATE and DELETE are refused. [Live fixture](../../src/test/lakehouse/fixtures/stock-fdw-check.py) | One serial Lakekeeper / SeaweedFS / Iceberg v2 position-delete profile. Spark, equality deletes, v3 deletion vectors and real cloud stores each need their own package/profile evidence. |
 | Reader features shared in source | Typed batches, file pruning, cached ranged reads and lazy projected decoding exist. Fork and Rust fixtures separately exercise v2 position/equality deletes and v3 Puffin deletion-vector reads. The fork has native time-travel syntax and stored-query deparse. The stock selector is the foreign-table option `snapshot_id`. [Reader](modules/02-iceberg-reader.md) · [V3 evidence](14-v3-conformance.md) | Full-column memory bounds, cross-worker pin identity under ref movement and latency distributions. A format fixture establishes the tested representation only. |
 | Fork correctness guards | Managed COUNT recomputes at execution, rechecks SELECT and can fall back for RLS, inheritance or published segments. SQL regression covers prepared reuse, permission denial, rollback and capture across 65 staged relations. The COW guard refuses UPDATE/DELETE of a delete-bearing source with `0A000`; the qualified direct COW profile (UPDATE/DELETE of published rows) is boundary-tested (#94). [COUNT regression](../../src/test/regress/lakehouse/sql/count_elision.sql) · [COW smoke](../../src/test/lakehouse/fixtures/cow-delete-guard.sh) · [Boundary fixture](../../src/test/lakehouse/fixtures/cow-boundary-check.py) | The [own-writes regression](modules/03-managed-visibility.md#first-red-case-for-managed-count) found a ledger-only count of 1 for two visible rows. The executor now uses the ordinary scan when the backend has write state for that relation. **Reconciled 2026-11-23:** managed base-plus-overlay reads are qualified through the lost-reply drill (exact pins/overlays under held snapshots, #93); bound COUNT still declines and the receipt-contract (03a) wait lane remains gated. #53 exercises the FDW shortcut at the authorized pin and #61 exercises scoped ordinary access across cached reads. General prepared-plan, privilege and planner-cost guarantees require their own tests. |
 
@@ -37,7 +40,7 @@ Blue boxes identify code or provider behavior. Green boxes identify a live fixtu
 
 **Integration order.** #63 and #65 exercise ordinary bound capture and the one-send recovery driver with a late segment. Connect that contract to the native worker and deployment credential resolution. #64 tests old, intermediate and new PostgreSQL snapshots with an injected certificate. The TableAM base-plus-overlay scan is **enabled** (2026-11-23, #93: admitted bound scans serve the compatible-pin cut with held-snapshot overlay evidence; unadmitted and unsupported shapes keep the 0A000 baseline) — the publication-certificate work continues for the staged INSERT receipt lane, not for the scan. [Recovery contract](modules/04b-scoped-send-admission.md) · [Visibility contract](modules/03-managed-visibility.md)
 
-Stock scoped-role checks and the shared-source guard run independently of managed recovery. The FDW COUNT successor is an optimization with an ordinary-scan oracle. It does not gate either managed recovery or stock serial reads. Performance qualification needs fixed pins, result digests, sample counts and p95/p99 before a latency claim. [Module owners and dependencies](modules/README.md) · [Measurement protocol](10-testing.md)
+Stock scoped-role checks and the shared-source guard run independently of managed recovery. The FDW COUNT successor is an optimization with an ordinary-scan oracle. It does not gate either managed recovery or stock serial reads. Performance qualification needs fixed pins, result digests and sample counts before a latency claim, and p95/p99 only for operational distributions ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)). [Module owners and dependencies](modules/README.md) · [Measurement protocol](10-testing.md)
 
 Edit the [package diagram](diagrams/core-surfaces.mmd) or [publication diagram](diagrams/managed-publication.mmd) alongside its evidence when a gate changes. From `specs/lakehouse/diagrams`, run the following with Mermaid CLI 11.6.0 for each changed basename.
 
@@ -51,6 +54,13 @@ mmdc -i "$name.mmd" -o "$name.png" -I "$name" -b white -w 1200 -s 2
 Use **Anvai Lake** for the product, **AnvaiOps** for the company and **pgdatalake** for the core repository. Preserve the `lakehouse` extension, SQL schema, AM, GUCs and `pg_datalake_*` ABI names. Self-hosting includes scoped cloud access, safe recovery and receipt verification. Operators consume the same [release contract](modules/06a-release-contract.md). [AWS, Azure and Google Cloud data-plane profiles](modules/09-cloud-profiles.md)
 
 ## 2. How much of PostgreSQL is forked?
+
+*(Amended 2026-12-22: the stock package is the primary product. Managed
+tables are to install on stock PostgreSQL 19 with identity and per-table
+options held by explicit attachment in place of table options, and the fork
+carries native syntax and the patches proposed upstream. The table below
+records the dependencies that work removes.
+[Release trains](12-roadmap.md#release-trains))*
 
 The original PR #30/#36 footprint below describes an **extension-first, source-patched PostgreSQL distribution**. At #45 the non-lakehouse production source/header delta remains 20 files and +609/−42 against the same upstream ancestor. Against the common base `207b5293b8d`, the implementation under `src/backend/access/lakehouse/` is 69 changed files and roughly 27.4k inserted lines, including dependency, build and test-fixture material. Outside it and outside `src/test/`, 20 production source/header/build files under `src/` change by **+609/−42** after excluding patch rejects. The whole diff also includes docs, workflows and related tooling. Four tracked `.rej` files are patch debris and should be removed in the branch cleanup after convergence. Count locked dependency lines and generated/fixture artifacts separately when measuring fork maintenance.
 
@@ -80,8 +90,8 @@ COW UPDATE/DELETE on the qualified profile, whose rewrite debt is an
 operator-managed fragmentation trade ([routing contract and
 caveat](18-anvai-lake-dml.md#3a-direct-cow-routing-contract-qualified-profile--implemented-boundary-tested));
 the FDW is reads-only today, and its future direct-write mode would commit
-**without** publication coalescing — simpler, not cheaper. *(Superseded
-2026-12-04, [module 05b](modules/05b-fdw-direct-writes.md): the commit unit
+**without** publication coalescing — simpler, not cheaper.
+*(Superseded 2026-12-04, [module 05b](modules/05b-fdw-direct-writes.md): the commit unit
 is one catalog commit per transaction per table at `PRE_COMMIT`, not "per
 statement" — a literal per-statement catalog commit could not honor
 `ROLLBACK`; "no publication coalescing" means there is no publisher to wait
@@ -91,7 +101,7 @@ Adopt one catalog as authority per physical table. Register aliases and consumer
 
 ## 4. Publication by size or age
 
-Retain the **32 MiB–4 GiB file target range, default 128 MiB**. A file target controls file rollover and layout. It is approximate when row-group boundaries or compression affect the result. Propose a separate effective per-table **`publish_max_delay`** with **5–300 seconds**, **60 seconds by default** and an **experimental 20-second profile**. Resolve per-table settings over administrator defaults within validated bounds. The current `lakehouse.publish_max_lag` defaults to 30 seconds and controls the worker's sleep between cycles. Its current implementation does not enforce an age deadline. Keep its compatibility semantics until a versioned upgrade establishes how old values migrate to a scheduler tick or a new target.
+Retain the **32 MiB–4 GiB file target range, default 128 MiB**. A file target controls file rollover and layout. It is approximate when row-group boundaries or compression affect the result. Propose a separate effective per-table **`publish_max_delay`** with **5–300 seconds**, **60 seconds by default** and an **experimental 20-second profile**. Resolve per-table settings over administrator defaults within validated bounds. The current `lakehouse.publish_max_lag` defaults to 30 seconds and controls the worker's sleep between cycles. Its current implementation does not enforce an age deadline. Keep its compatibility semantics until a versioned upgrade establishes how old values migrate to a scheduler tick or a new target. *(Superseded 2026-12-23: the [publication scheduler](modules/04c-publication-scheduler.md#the-rule) made `publish_max_lag` the fallback scan interval without a version step, because the setting is not stored in a table and its old values stay valid. What changed for a server that relied on a short lag is in that module.)* *(Superseded in part 2026-12-23: the delay is set per table, per foreign server or for the instance, from 5 seconds to 30 days or off, and defaults to one hour. The 5–300 second range and the 60-second default gave tables with little data many small files.)*
 
 **Schedule when either threshold is crossed.** Make a table eligible when its pending-work estimate reaches a configurable byte target or the oldest committed, unpublished segment reaches its effective max delay. Initially derive the byte target from the configured file target and measure the mapping from staged bytes to compressed output. Keep a separate cap on bytes, rows and segments in one claim. A timeout flush can produce a file smaller than 32 MiB. This makes low-volume latency independent of volume. Use maintenance compaction to control small-file debt.
 
@@ -116,3 +126,9 @@ Expose pending bytes and segment counts, oldest committed segment age, due-to-st
 | **Catalog pilots** | Per profile, prove external-engine append → PostgreSQL read and PostgreSQL append → external-engine read. Test auth expiry/rotation, append conflict, and explicit refresh. Run the same pinned workload and report catalog time separately from consumer refresh. |
 
 Store a receipt after each slice and milestone with candidate SHA, PostgreSQL version, catalog and engine versions, fixtures, configuration, observed consistency, and raw metrics. Run the [milestone TDD and smoke protocol](10-testing.md#milestone-tdd-and-smoke-receipts). Start with a qualified read pilot and publication correctness. Brand and marketplace copy should describe capabilities backed by those receipts.
+
+## Superseded
+
+2026-12-17 · A latency claim required p95/p99. RULES §10 caps timing runs at three samples per arm, which support no percentile; p95/p99 now apply to operational distributions only.
+
+2026-12-22 · The managed TableAM shipped only as a versioned PostgreSQL distribution, with a stock-compatible variant to prototype. The stock package is now the primary product and the managed TableAM is to install on stock PostgreSQL 19. The reason: a hosted PostgreSQL service will not run this fork and installs only the extensions it allows, and a managed table's identity already resolves through its attachment without a core patch, so only its per-table options keep it on the fork.

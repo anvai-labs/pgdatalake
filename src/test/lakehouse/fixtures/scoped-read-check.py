@@ -7,16 +7,19 @@ import http.server
 from importlib import import_module
 import json
 import os
+import pathlib
 import queue
 import re
 import secrets
 import select
+import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
-import uuid
 import urllib.request
+import uuid
 
 from publication_fixture import PSQL, sql
 
@@ -204,7 +207,10 @@ def exercise(db, parent, child, prefix, route, enrolled):
         "catalog-unavailable": (503, "08000"),
     }
     schema_refusals = ("ambiguous-schema", "unknown-pin-schema", "added-default-schema",
-                       "dropped-key-schema", "promoted-column-schema")
+                       "promoted-column-schema")
+    # a snapshot whose schema dropped a column, alone or with a newer column
+    # under the dropped name: read while no equality delete names the column
+    dropped_reads = ("dropped-key-schema", "dropped-name-reused-schema")
 
     with recorder(redirect_target) as forbidden:
         def catalog_response(method, path, _headers):
@@ -238,7 +244,7 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     return 307, [("Location", forbidden + metadata_path)], b""
                 if case in ("changed-uuid", "changed-root", "sibling-manifest-list", "oversized-gzip",
                             "parquet-rename", "parquet-wrong-id", "evolved-parquet-wrong-id", "duplicate-pin",
-                            *schema_refusals):
+                            *dropped_reads, *schema_refusals):
                     body = json.loads(json.dumps(metadata))
                     if case == "changed-uuid":
                         body["table-uuid"] = str(uuid.uuid4())
@@ -255,7 +261,8 @@ def exercise(db, parent, child, prefix, route, enrolled):
                             field["name"] = "renamed_id"
                         else:
                             field["id"] = body["last-column-id"] + 1
-                    elif case in (*schema_refusals, "evolved-parquet-wrong-id", "duplicate-pin"):
+                    elif case in (*schema_refusals, *dropped_reads, "evolved-parquet-wrong-id",
+                                  "duplicate-pin"):
                         old_id = body["current-schema-id"]
                         old_schema = next(schema for schema in body["schemas"]
                                           if schema["schema-id"] == old_id)
@@ -270,8 +277,16 @@ def exercise(db, parent, child, prefix, route, enrolled):
                             body["last-column-id"] += 1
                             fields.append({"name": "units", "id": body["last-column-id"],
                                            "required": False, "type": "long", "initial-default": 9})
-                        elif case == "dropped-key-schema":
+                        elif case in dropped_reads:
+                            # the snapshot's schema dropped the column its rows
+                            # were deleted by
                             fields = [field for field in fields if field["name"] != "seq"]
+                            if case == "dropped-name-reused-schema":
+                                # … and named a new column alike: a delete keyed
+                                # on the dropped one could not be told from it
+                                body["last-column-id"] += 1
+                                fields.append({"name": "seq", "id": body["last-column-id"],
+                                               "required": False, "type": "int"})
                         elif case == "promoted-column-schema":
                             fields = [field | {"type": "long"} if field["name"] == "seq" else field
                                       for field in fields]
@@ -341,6 +356,40 @@ def exercise(db, parent, child, prefix, route, enrolled):
                 assert object_requests.count(("GET", metadata_path)) == 1, object_requests
                 print(f"{name}: {len(object_requests)} scoped storage requests", flush=True)
 
+            # Two bound scans of one pinned table in one statement share the
+            # statement's handle (spec 23 §4; module 06b, 2026-12-12). A
+            # self-join admits each scan (two catalog requests and the
+            # metadata objects of each) and reads every data file once: its
+            # data requests are one scan's. With the setting off it reads them
+            # twice. A bare count(*) answers from the manifest, so both
+            # statements sum: the scans read.
+            parquet = lambda requests: sorted(request for request in requests
+                                              if request[1].endswith(".parquet"))
+            catalog_requests.clear()
+            object_requests.clear()
+            joined = sql(db, "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id")
+            # ids 10, 20, 20 and 30: 1 + 2 x 2 + 1 equal pairs, 10 + 4 x 20 + 30
+            assert joined == "120", joined
+            assert catalog_requests == [("GET", route)] * 2, catalog_requests
+            assert object_requests.count(("GET", metadata_path)) == 2, object_requests
+            join_parquet = parquet(object_requests)
+            catalog_requests.clear()
+            object_requests.clear()
+            single = sql(db, "SELECT sum(id) FROM parent_rows")
+            assert single == "80", single
+            single_parquet = parquet(object_requests)
+            catalog_requests.clear()
+            object_requests.clear()
+            off = sql(db, "SET lakehouse.reuse_scope = off; "
+                      "SELECT sum(a.id) FROM parent_rows a JOIN parent_rows b ON a.id = b.id; "
+                      "RESET lakehouse.reuse_scope")
+            assert off == joined, off
+            off_parquet = parquet(object_requests)
+            assert single_parquet and join_parquet == single_parquet, (join_parquet, single_parquet)
+            assert off_parquet == sorted(single_parquet * 2), (off_parquet, single_parquet)
+            print(f"two bound scans of one table: {len(join_parquet)} data requests in one "
+                  f"statement, {len(off_parquet)} with the setting off", flush=True)
+
             check_catalog_cancel(db, "headers", "SELECT array_agg(id ORDER BY id) FROM parent_rows",
                                  "{10,20,20,30}", state, catalog_requests, object_requests, route)
             explain = sql(db, "EXPLAIN (FORMAT JSON) SELECT count(*) FROM parent_rows")
@@ -408,6 +457,25 @@ def exercise(db, parent, child, prefix, route, enrolled):
                     print(json.dumps({"case": case, "sqlstate": sqlstate, "pins": [str(parent), str(child)],
                                       "catalog_calls": len(catalog_requests), "object_calls": len(object_requests)},
                                      sort_keys=True), flush=True)
+
+            # A snapshot whose schema dropped a column its files still carry
+            # is read (module 06b): the column is nobody's projection, and
+            # the rows are the pin's (the rewritten schema renames id as the
+            # other schema cases do, hence renamed_rows).  A newer column
+            # under the dropped name changes nothing: no equality delete
+            # names the dropped column, so nothing is carried for it.
+            for case in dropped_reads:
+                state["case"] = case
+                catalog_requests.clear()
+                object_requests.clear()
+                actual = sql(db, "SELECT renamed_id FROM renamed_rows ORDER BY renamed_id")
+                assert actual == "10\n20\n30", (case, actual)
+                assert catalog_requests == [("GET", route)], (case, catalog_requests)
+                assert object_requests.count(("GET", metadata_path)) == 1, (case, object_requests)
+                print(json.dumps({"case": case, "rows": actual.splitlines(),
+                                  "pins": [str(parent), str(child)],
+                                  "catalog_calls": len(catalog_requests),
+                                  "object_calls": len(object_requests)}, sort_keys=True), flush=True)
 
             state["case"] = "allowed"
             catalog_requests.clear()
@@ -803,6 +871,238 @@ def exercise_added_column(db, table, before, history):
                       "counts": counts}), flush=True)
 
 
+def exercise_dropped_column(db, table, before, history):
+    """Compare Trino's position deletes and rows after dropping and reusing a column name."""
+    trino(f"ALTER TABLE {table} ADD COLUMN tag varchar")
+    trino(f"INSERT INTO {table} VALUES (60,8,'sixty','x'),(70,9,'seventy','y')")
+    trino(f"DELETE FROM {table} WHERE tag = 'x'")
+    trino(f"ALTER TABLE {table} DROP COLUMN tag")
+    trino(f"INSERT INTO {table} VALUES (80,10,'eighty')")
+    dropped = int(trino(history))
+    assert dropped != before
+    _, _, enrolled = catalog_identity(db)
+    md = enrolled["metadata"]
+    by_pin = {snapshot["snapshot-id"]: snapshot for snapshot in md["snapshots"]}
+    schemas = [schema for schema in md["schemas"] if schema["schema-id"] == by_pin[dropped]["schema-id"]]
+    assert len(schemas) == 1 and not any(field["name"] == "tag" for field in schemas[0]["fields"]), schemas
+    old_tag_ids = {field["id"] for schema in md["schemas"] for field in schema["fields"]
+                   if field["name"] == "tag"}
+    assert len(old_tag_ids) == 1, old_tag_ids
+    files = trino(f'SELECT content, record_count FROM iceberg.{db}."events$files" ORDER BY content, record_count')
+    assert files, "the table has files"
+    sql(db, f"""
+        CREATE FOREIGN TABLE after_drop(renamed_id bigint, seq integer, note varchar) SERVER evolved
+            OPTIONS (table '{db}.events', snapshot_id '{dropped}');
+    """)
+    rows = ("20|2|<NULL>\n30|4|<NULL>\n20|5|<NULL>\n40|6|<NULL>\n50|7|fifty\n70|9|seventy"
+            "\n80|10|eighty")
+    projection = "renamed_id, seq, coalesce(note, '<NULL>')"
+    oracle = trino(f"SELECT {projection} FROM {table} FOR VERSION AS OF {dropped} "
+                   "WHERE renamed_id >= 20 ORDER BY seq")
+    assert oracle.replace("\t", "|") == rows, (dropped, oracle)
+    actual = sql(db, f"SELECT {projection} FROM after_drop WHERE renamed_id >= 20 ORDER BY seq")
+    assert actual == rows, actual
+    count = trino(f"SELECT count(*) FROM {table} FOR VERSION AS OF {dropped}")
+    assert sql(db, "SELECT count(*) FROM after_drop") == count == "8", count
+    print(json.dumps({"case": "historical-schema-drop-column", "pins": [str(dropped)],
+                      "counts": [int(count)], "files": files.splitlines()}), flush=True)
+
+    # Add another column first so Trino gives the new tag a distinct ID.
+    trino(f"ALTER TABLE {table} ADD COLUMN other varchar")
+    trino(f"ALTER TABLE {table} ADD COLUMN tag varchar")
+    # a schema change alone makes no snapshot here: the row makes the
+    # snapshot the newer schema is read at
+    trino(f"INSERT INTO {table} VALUES (90,11,'ninety','o','t')")
+    reused = int(trino(history))
+    assert reused != dropped
+    _, _, enrolled = catalog_identity(db)
+    snapshots = {snapshot["snapshot-id"]: snapshot for snapshot in enrolled["metadata"]["snapshots"]}
+    assert snapshots[reused]["schema-id"] != snapshots[dropped]["schema-id"]
+    newer = next(schema for schema in enrolled["metadata"]["schemas"]
+                 if schema["schema-id"] == snapshots[reused]["schema-id"])
+    tag_id = next(field["id"] for field in newer["fields"] if field["name"] == "tag")
+    assert tag_id not in old_tag_ids, (tag_id, old_tag_ids)
+    sql(db, f"""
+        CREATE FOREIGN TABLE reused_name(renamed_id bigint, seq integer, note varchar, other varchar,
+                                          tag varchar)
+            SERVER evolved OPTIONS (table '{db}.events', snapshot_id '{reused}');
+    """)
+    projection = ("renamed_id, seq, coalesce(note, '<NULL>'), coalesce(other, '<NULL>'), "
+                  "coalesce(tag, '<NULL>')")
+    oracle = trino(f"SELECT {projection} FROM {table} FOR VERSION AS OF {reused} "
+                   "WHERE renamed_id >= 50 ORDER BY seq")
+    actual = sql(db, f"SELECT {projection} FROM reused_name WHERE renamed_id >= 50 ORDER BY seq")
+    assert actual == oracle.replace("\t", "|"), (actual, oracle)
+    assert sql(db, "SELECT count(*) FROM after_drop") == "8"
+    print(json.dumps({"case": "historical-schema-drop-name-reused", "pin": str(reused),
+                      "rows": len(actual.splitlines())}), flush=True)
+
+
+def exercise_dropped_delete_key(db):
+    """Register a real equality delete and a drop that restores schema 0.
+
+    Trino writes position deletes in this profile. Build both snapshots here
+    and use Trino to check the common projection on the parent. The delete
+    applies by sequence to both files. Its non-NULL key matches rows only
+    in the file with field 3.
+    """
+    fixture = import_module("embedded_reader_fixture")
+    arrow_fs = import_module("pyarrow.fs")
+    from urllib.parse import urlsplit
+
+    namespace, name = f"{db}_dk", "droppedkey"
+    table = f"iceberg.{namespace}.{name}"
+    root = f"warehouse/droppedkey/{db}"
+    location = f"s3://{root}"
+    table_uuid = str(uuid.uuid4())
+    parent, child = 9_007_199_254_740_993, 9_007_199_254_740_994
+    data_snapshot = parent - 1
+    local = pathlib.Path(tempfile.mkdtemp(prefix="scoped-droppedkey-"))
+    data_dir, metadata_dir = local / "data", local / "metadata"
+    data_dir.mkdir()
+    metadata_dir.mkdir()
+
+    def uri(path):
+        return f"{location}/{path.relative_to(local).as_posix()}"
+
+    without = [{"id": 1, "name": "a", "type": "long", "required": False},
+               {"id": 2, "name": "b", "type": "long", "required": False}]
+    with_grade = without + [{"id": 3, "name": "grade", "type": "long", "required": False}]
+
+    def entry(path, content, fields, rows, sequence, equality_ids=None):
+        fixture.write_parquet(path, fields, rows)
+        return {"status": 1, "snapshot_id": parent if content else data_snapshot, "sequence_number": sequence,
+                "file_sequence_number": sequence,
+                "data_file": {"content": content, "file_path": uri(path), "file_format": "PARQUET",
+                              "partition": {}, "record_count": len(rows),
+                              "file_size_in_bytes": path.stat().st_size, "equality_ids": equality_ids}}
+
+    before = entry(data_dir / "before.parquet", 0, with_grade, [(1, 10, 9), (2, 20, 7), (3, 30, 9)], 1)
+    after = entry(data_dir / "after.parquet", 0, without, [(4, 40), (5, 50)], 1)
+    delete = entry(data_dir / "equality.parquet", 2, [with_grade[2]], [(9,)], 2, [3])
+    current_schema = {"type": "struct", "schema-id": 0, "fields": without}
+    parent_schema = {"type": "struct", "schema-id": 1, "fields": with_grade}
+    manifests = []
+    for content, kind, entries in ((0, "data", [before, after]), (1, "deletes", [delete])):
+        path = metadata_dir / f"{kind}.avro"
+        fixture.write_avro(path, fixture.MANIFEST_SCHEMA,
+                           {"schema": json.dumps(parent_schema), "schema-id": "1",
+                            "partition-spec": "[]", "partition-spec-id": "0", "format-version": "2",
+                            "content": kind}, entries)
+        manifests.append({"manifest_path": uri(path), "manifest_length": path.stat().st_size,
+                          "partition_spec_id": 0, "content": content, "sequence_number": content + 1,
+                          "min_sequence_number": min(item["sequence_number"] for item in entries),
+                          "added_snapshot_id": parent if content else data_snapshot, "added_files_count": len(entries),
+                          "existing_files_count": 0, "deleted_files_count": 0,
+                          "added_rows_count": sum(item["data_file"]["record_count"] for item in entries),
+                          "existing_rows_count": 0, "deleted_rows_count": 0})
+    def manifest_list(pin, previous, sequence):
+        path = metadata_dir / f"snap-{pin}.avro"
+        fixture.write_avro(path, fixture.MANIFEST_LIST_SCHEMA,
+                           {"snapshot-id": str(pin), "parent-snapshot-id": str(previous),
+                            "sequence-number": str(sequence), "format-version": "2"}, manifests)
+        return uri(path)
+
+    timestamp = 1735689600000  # 2025-01-01 UTC
+    metadata_path = metadata_dir / "v1.metadata.json"
+    metadata_path.write_text(json.dumps({
+        "format-version": 2, "table-uuid": table_uuid, "location": location,
+        "properties": {"write.format.default": "PARQUET"},
+        "last-sequence-number": 3, "last-updated-ms": timestamp + 1, "last-column-id": 3,
+        "schemas": [current_schema, parent_schema],
+        "current-schema-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}], "default-spec-id": 0,
+        "last-partition-id": 999, "sort-orders": [{"order-id": 0, "fields": []}],
+        "default-sort-order-id": 0, "current-snapshot-id": child,
+        "refs": {"main": {"type": "branch", "snapshot-id": child}},
+        "snapshots": [
+            {"snapshot-id": parent, "parent-snapshot-id": data_snapshot, "schema-id": 1,
+             "sequence-number": 2, "timestamp-ms": timestamp,
+             "manifest-list": manifest_list(parent, data_snapshot, 2), "summary": {"operation": "delete"}},
+            {"snapshot-id": child, "parent-snapshot-id": parent, "schema-id": 0, "sequence-number": 3,
+             "timestamp-ms": timestamp + 1, "manifest-list": manifest_list(child, parent, 3),
+             "summary": {"operation": "replace"}},
+        ],
+        "snapshot-log": [{"snapshot-id": parent, "timestamp-ms": timestamp},
+                         {"snapshot-id": child, "timestamp-ms": timestamp + 1}],
+    }, indent=2) + "\n")
+
+    catalog = os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/")
+
+    def rest(path, method="GET", body=None):
+        request = urllib.request.Request(catalog + path, method=method,
+                                         headers={"Content-Type": "application/json"},
+                                         data=json.dumps(body).encode() if body is not None else None)
+        with urllib.request.urlopen(request, timeout=15) as reply:
+            return reply.read()
+
+    endpoint = urlsplit(os.getenv("LH_S3", "http://127.0.0.1:9000"))
+    s3 = arrow_fs.S3FileSystem(endpoint_override=endpoint.netloc, scheme=endpoint.scheme,
+                              region="us-east-1", access_key="lakehouse-test",
+                              secret_key="lakehouse-test-password")
+    uploaded = []
+
+    def upload():
+        for directory in (data_dir, metadata_dir):
+            for file in sorted(directory.iterdir()):
+                key = f"{root}/{file.relative_to(local).as_posix()}"
+                if key not in uploaded:
+                    with s3.open_output_stream(key) as dest:
+                        dest.write(file.read_bytes())
+                    uploaded.append(key)
+
+    config = json.loads(rest("/v1/config?warehouse=smoke"))
+    prefix = (config.get("defaults", {}) | config.get("overrides", {}))["prefix"]
+    namespaces = f"/v1/{prefix}/namespaces"
+    route = f"{namespaces}/{namespace}/tables/{name}"
+    registered = False
+    try:
+        upload()
+        rest(namespaces, "POST", {"namespace": [namespace]})
+        try:
+            rest(f"{namespaces}/{namespace}/register", "POST",
+                 {"name": name, "metadata-location": uri(metadata_path)})
+            registered = True
+            # The parent has the key column and references the exact same
+            # data and delete files as the child. Use its visible rows as
+            # the independent oracle for the projection shared by both.
+            oracle = trino(f"SELECT a, b FROM {table} FOR VERSION AS OF {parent} ORDER BY a")
+            assert oracle.replace("\t", "|") == "2|20\n4|40\n5|50", oracle
+            sql(db, f"""
+                CREATE SERVER keyed FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                    (endpoint '{catalog}', warehouse 'smoke',
+                     s3_endpoint '{endpoint.geturl()}', s3_region 'us-east-1',
+                     catalog_prefix '{prefix}', expected_table_uuid '{table_uuid}',
+                     storage_root '{location}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER keyed OPTIONS
+                    (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+                CREATE FOREIGN TABLE keyed_rows(a bigint, b bigint) SERVER keyed
+                    OPTIONS (table '{namespace}.{name}', snapshot_id '{child}');
+                CREATE FOREIGN TABLE keyed_hidden(grade bigint) SERVER keyed
+                    OPTIONS (table '{namespace}.{name}', snapshot_id '{child}');
+                CREATE FOREIGN TABLE keyed_parent(a bigint, b bigint, grade bigint) SERVER keyed
+                    OPTIONS (table '{namespace}.{name}', snapshot_id '{parent}');
+            """)
+            actual = sql(db, "SELECT a, b FROM keyed_rows ORDER BY a")
+            assert actual == oracle.replace("\t", "|"), (actual, oracle)
+            assert sql(db, "SELECT count(*) FROM keyed_rows") == "3"
+            sql(db, "SELECT grade FROM keyed_hidden", error="58030")
+            # the parent snapshot, the column's own, reads Trino's rows as well
+            parent_rows = sql(db, "SELECT a, b, coalesce(grade::text, '<NULL>') FROM keyed_parent "
+                                  "ORDER BY a")
+            assert parent_rows == "2|20|7\n4|40|<NULL>\n5|50|<NULL>", parent_rows
+            print(json.dumps({"case": "dropped-delete-key", "pin": str(child), "parent": str(parent),
+                              "rows": actual.splitlines(), "oracle": oracle.splitlines()}), flush=True)
+        finally:
+            if registered:
+                rest(route + "?purgeRequested=false", "DELETE")
+            rest(f"{namespaces}/{namespace}", "DELETE")
+    finally:
+        for key in uploaded:
+            s3.delete_file(key)
+        shutil.rmtree(local, ignore_errors=True)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the smoke requires Python assertions")
@@ -848,6 +1148,8 @@ def main():
                              args.tls_root_cert)
             exercise_evolved(db, table, child, history)
             exercise_added_column(db, table, int(trino(history)), history)
+            exercise_dropped_column(db, table, int(trino(history)), history)
+            exercise_dropped_delete_key(db)
             if args.tls_root_cert:
                 print(json.dumps({"check": "scoped_tls_scram", "refusals": ["hostname", "password", "cleartext"]}), flush=True)
         finally:

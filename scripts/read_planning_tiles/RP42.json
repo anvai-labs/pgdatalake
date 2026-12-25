@@ -1,0 +1,49 @@
+{
+  "title": "Header operators and generic associations",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "probe": {
+      "reason": "A GNU macro name ending with a probe spelling is not an operator.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\n#define test$__has_include(x) 0\n#if test$__has_include(<cpu_tuple_cost>)\n#endif\n",
+          "control": "\n#define test_header(x) 0\n#if test_header(<cpu_tuple_cost>)\n#endif\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:37: names cpu_tuple_cost; read costs come from lakehouse_read_cost in read_planning.c"
+      ]
+    },
+    "association": {
+      "reason": "A generic association introduces a tag in the enclosing scope.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "#include \"helper.h\"\nextern struct Imported *model_hook;\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define Imported Replacement\n"
+        },
+        {
+          "file": "association.h",
+          "text": "struct Imported *: 1,\n"
+        },
+        {
+          "file": "helper.h",
+          "probe": "extern char extent[_Generic((void *)0,\n#include \"association.h\"\n default: 1)];\n",
+          "control": "extern char extent[_Generic((void *)0, struct Imported *: 1, default: 1)];\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's Imported; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

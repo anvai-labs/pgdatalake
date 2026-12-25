@@ -12,12 +12,13 @@ Binding rules for all work in this repository.
   of `upstream/master`, but the fork was created with a default `master` branch
   that already carried the specs commits. Renamed `master` → `main` instead of
   maintaining a separate mirror branch; HANDOFF.md delegated this decision.)*
-- `origin` = `anvai-labs/pgdatalake` (public open-core repository). `upstream` = `postgres/postgres`.
+- `origin` = `anvai-labs/pgdatalake` (public open-core repository).
+  `upstream` = `postgres/postgres`.
 - `lakehouse-dev` = integration branch. Carry each upstream sync from
   `main` into it before starting the next milestone.
 - Feature work: `feature/<milestone>-<topic>` off `lakehouse-dev`
-  (e.g. `feature/m1-rest-catalog`). Rebase onto `lakehouse-dev` before merge;
-  land it through a pull request, squash-merged (§1a).
+  (e.g. `feature/m1-rest-catalog`). Land through a squash PR (§1a).
+  Apply [§5](#reusing-green-ci-and-a-clean-review) when the target moves.
   *(Superseded 2026-11-21, corrected 2026-12-06: the merge was `--no-ff`,
   so integration commits were visible; pull requests are now the only way
   in, §1a.)*
@@ -57,9 +58,9 @@ gitGraph
 |---|---|
 | B1 | `upstream/master` merges ONLY into `main`. Never into feature branches. |
 | B2 | `main` merges into `lakehouse-dev` after each upstream sync and at milestone boundaries. |
-| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, it merges to `lakehouse-dev` first and both rebase. |
+| B3 | Feature branches (`cf5631-port`, `feature/*`) merge ONLY INTO `lakehouse-dev`, through a pull request. **Never cherry-pick or paste between feature branches** — if two branches need a shared fix, land it on `lakehouse-dev` first, then apply §5 to each PR. |
 | B4 | A feature branch lives until its slice lands in `lakehouse-dev`, then it is deleted. Long-lived parallel work streams are forbidden — they are how the CI gap (below) and merge rot happen. |
-| B5 | Promotion = merge, never rebase, across branch tiers. Rebase is only for a feature branch onto `lakehouse-dev` before ITS OWN merge. |
+| B5 | Promotion = merge, never rebase, across branch tiers. Only feature branches may rebase onto `lakehouse-dev`. Use §5 to decide whether a rebase is needed. |
 | B6 | Before landing an upstream sync on `main`, verify the latest integrated PR on `lakehouse-dev` passed `datalake-ci` and its post-merge contract smoke passed. Resolve outstanding failures first. |
 
 **GitHub enforcement (2026-12-13).** Both protected branches require PRs.
@@ -70,10 +71,18 @@ reserve merge commits for sync sources alone. The independent review in
 §5 applies even with zero required GitHub approvals.
 
 **CI validity.** First run `export GH_REPO=anvai-labs/pgdatalake` in
-the verification shell so all `gh` commands here target the fork. Require `sentinel` and all three `datalake-ci` jobs on
-the current PR head for both branches (doc 10 §1a). Verify the PR run,
-including the actual build for syncs, with `gh run list --workflow datalake-ci`. Upstream's
+the verification shell so all `gh` commands here target the fork. On both
+branches require `sentinel` and the `datalake-ci` checks `changes`,
+`rust-checks` and `build-and-test` on the current PR head. The last check
+requires success from `aws-storage-contract`, `fork-tests`,
+`stock-tests`, `stock-pg18-tests` and `stock-pg17-tests` when integration is selected (doc 10 §1a). Verify the PR
+run, including the actual build for syncs, with
+`gh run list --workflow datalake-ci`. Upstream's
 `CI for PostgreSQL` and push smoke tests cannot certify the integration.
+A job skipped by the successful path classifier is expected for unaffected
+paths. Check `sentinel` separately for documentation changes. For a
+previously qualified head, follow [§5](#reusing-green-ci-and-a-clean-review)
+before requesting another run.
 
 ## 2. Upstream sync cadence
 
@@ -105,27 +114,51 @@ ancestry alone misses squash imports. The initial baseline comes from
    A draft may test the projected tree in parallel. After the main squash,
    verify the actual parent, landed tree, pin and conflict resolutions
    against that projection before marking the companion ready.
-   Complete this pair before another sync or promotion. Rebase open feature
-   branches onto updated `lakehouse-dev`, never rewrite published tiers.
+   Complete this pair before another sync or promotion. Apply §5 to open feature
+   PRs against the updated target. Never rewrite published tiers.
 4. On failure stop promotion. If a landed sync must be undone, revert the
    change and its pin together through a tested PR on each affected branch.
 
-## 3. Core-allowlist (files outside the iceberg feature dirs)
+## 3. Core-allowlist (files outside the lakehouse directories)
 
-The ONLY core/upstream files we may modify. Each modification is its own commit
-prefixed `[core-allowlist]` with a rationale line and a `Spec: specs/lakehouse/…`
-reference.
+The only PostgreSQL files the fork may change. Each modification is its own
+commit prefixed `[core-allowlist]` with a rationale line and a `Spec:
+specs/lakehouse/…` reference.
 
-| Area | Files |
-|---|---|
-| bootstrap catalogs | `src/include/catalog/pg_am.dat` (+ catversion bump) |
-| grammar | `src/backend/parser/gram.y` (iceberg `FOR … AS OF` clause, `USING lakehouse FORMAT iceberg`), `src/backend/nodes/*` if a new node needed |
-| grammar plumbing | `src/include/parser/kwlist.h`, `src/backend/parser/parse_clause.c` (+ `.h`), `src/backend/parser/parse_relation.c`, `src/backend/parser/analyze.c`, `src/include/nodes/parsenodes.h` (one RTE field), `src/include/nodes/primnodes.h`, `src/include/catalog/catversion.h` (bump with parsed-tree changes) — lakehouse time travel `FOR … AS OF` resolution only (slice 19 amendment 2026-11-19); keep each touch to a small, commented hook |
-| reloptions | `src/backend/access/common/reloptions.c`, `src/include/utils/rel.h` |
-| GUCs | *(superseded 2026-11-20)*: extension-defined GUCs via `DefineCustom*Variable` in `_PG_init` are the sanctioned seam — no core edit exists or is permitted for lakehouse GUCs. The historical `guc_tables.c`/`postgresql.conf.sample` allowlist entry is RETIRED before first use (spec 15 P2). |
-| autovacuum dispatch | `src/backend/postmaster/autovacuum.c` |
-| storage hooks | `src/backend/catalog/storage.c` (relfilenode-less rels), `src/include/storage/smgr.h` |
-| meson/build | `meson.build`, `src/backend/access/meson.build`, `config/` |
+| Area | Files | What the change does |
+|---|---|---|
+| catalog version | `src/include/catalog/catversion.h` | The bump a parse-tree change requires. |
+| grammar | `src/backend/parser/gram.y`, `src/include/parser/kwlist.h` | `FOR TIMESTAMP`, `FOR VERSION` and `FOR TAG`, each `AS OF`, in the locking-clause position, and the keyword `TAG` ([spec 02 §4](02-sql-surface.md#4-time-travel--refs-both-table-kinds)). |
+| grammar plumbing | `src/backend/parser/parse_clause.c`, `src/include/parser/parse_clause.h`, `src/backend/parser/parse_relation.c`, `src/backend/parser/analyze.c`, `src/include/nodes/parsenodes.h`, `src/backend/nodes/outfuncs.c`, `src/backend/nodes/readfuncs.c`, `src/backend/utils/adt/ruleutils.c` | Resolve the time-travel clause to one snapshot pin on each foreign table of the query, carry the pin in the parse tree, and emit the clause again when a view definition is deparsed. |
+| table AM reloptions | `src/include/access/tableam.h`, `src/backend/access/common/reloptions.c`, `src/include/access/reloptions.h`, `src/include/utils/rel.h`, `src/backend/utils/cache/relcache.c`, `src/backend/commands/tablecmds.c`, `src/backend/catalog/index.c`, `src/backend/commands/vacuum.c` | A table access method parses its own `WITH (…)` options and may keep the standard options as a prefix ([upstream proposal](upstream/PROPOSAL-table-am-reloptions.md)). `tablecmds.c` validates a relation's options when it is created and when its access method changes; `index.c` and `vacuum.c` stop reading them as the standard struct without that check. |
+| table AM reloptions docs | `doc/src/sgml/tableam.sgml`, `doc/src/sgml/ref/alter_table.sgml` | Document the callbacks and the option check of `SET ACCESS METHOD`. |
+| table AM reloptions tests | `src/test/modules/dummy_table_am/`, `src/test/modules/Makefile`, `src/test/modules/meson.build` | A test table access method, and its registration. |
+| build | `Makefile`, `meson_options.txt`, `src/backend/access/meson.build` | The lakehouse make targets, the `datalake` build option and the lakehouse subdirectory. |
+| error codes | `src/backend/utils/errcodes.txt` | Register the Lakehouse retention class ([retention, "Proof and loss"](modules/retention.md#proof-and-loss)): `LD001` `retention_lost` for a required object that is absent, whose version differs, or whose version precondition the provider definitively refused, and `LD000` `retention_unproved` for an object a cut opens without the version proof it must give. |
+
+An entry is a file, or a directory ending in `/`, and the table must match
+the tree in both directions. The table keeps its plain form: the header line
+above, after a blank line, and the delimiter line straight after it, each at
+the start of its line, then one row per line up to a blank line. A row has three cells: the area, the
+backticked paths separated by commas, and what the change does; no cell holds
+a pipe, backslash, angle bracket or tab. The check refuses any other line
+with a pipe in this section, rather than read a shape GitHub might render
+differently. This section does not govern the lakehouse
+directories (`src/backend/access/lakehouse/`, `src/test/lakehouse/`,
+`src/test/regress/lakehouse/`) or this repository's own files (`specs/`,
+`scripts/`, `.github/`, `.githooks/`, `.gitignore`, `AGENTS.md`,
+`CLAUDE.md`, `GEMINI.md`), which are not PostgreSQL source. `docs-sentinel`
+diffs the tree with the commit in [postgres-base](../../.github/postgres-base)
+and fails when a changed PostgreSQL file has no entry, or an entry matches
+no changed file (`scripts/check_core_allowlist.py`). Add a file's entry and
+its rationale in the change that needs it, and remove an entry with its
+last change.
+
+*(Superseded 2026-11-20: the table allowed a core edit for GUCs
+(`guc_tables.c`, `postgresql.conf.sample`). Extension-defined GUCs via
+`DefineCustom*Variable` in `_PG_init` are the sanctioned seam; no core edit
+exists or is permitted for lakehouse GUCs (spec 15 P2). The entry was
+retired before first use.)*
 
 **Anything else must be solved with extension hooks** (TableAM, FDW API,
 `planner_hook`, `ProcessUtility_hook`, `ExecutorStart/Run/End_hook`,
@@ -152,7 +185,7 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   the caller-allocated arena.
 - Error discipline: core-side uses `ereport(ERROR, (errcode(ERRCODE_…),
   errmsg(…)))` with new SQLSTATE class `LD0` (lakehouse) — register via
-  `errcodes.txt` addition (allowlist: `src/backend/utils/errcodes.txt`).
+  an `errcodes.txt` addition, a core change that needs a §3 entry.
 - SQL-visible names: schema `lakehouse` (functions), `pg_lakehouse` (views),
   extension and TableAM `lakehouse` (`USING lakehouse FORMAT iceberg`), GUC
   prefix `lakehouse.`, SQLSTATE class `LD0`. Nothing else may add
@@ -174,16 +207,20 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   change that contradicts a spec must update the spec in the same commit.
 - CI must be green before merge into `lakehouse-dev` (fast tier, doc 10 §1) —
   verified via `gh run list --workflow datalake-ci` (§1a CI validity rule).
-- **Adversarial review gate (binding, amended 2026-11-23 and 2026-12-06).**
+- **Adversarial review gate (binding, amended 2026-12-20).**
   Every PR or merge candidate into `lakehouse-dev` gets an **adversarial
-  review by a clean-context subagent at xhigh effort** before it can
-  merge. The reviewer must attempt to falsify the diff's claims against
-  the code, run the affected fixtures/suites empirically, and report a
-  verdict ("CLEAN — merge approved" / "NOT CLEAN — findings") with
+  review by a clean-context subagent at high effort** before it can merge.
+  This effort level applies to all artifacts, including source code, tests,
+  workflows, contracts, agent instructions, documentation and receipts.
+  The reviewer must
+  attempt to falsify the diff's claims against the code, run the
+  affected fixtures/suites empirically, and report a verdict
+  ("CLEAN — merge approved" / "NOT CLEAN — findings") with
   numbered, file:line findings. **Merge only when the verdict is CLEAN
   and CI is green on the head. Otherwise address EVERY identified item —
   code, spec, or doc — rerun the affected verification, and repeat review
-  until both gates hold.** The author does not review their own diff;
+  until both gates hold.** The narrow fixture exception below defines when
+  a preventive guard finding counts as addressed. The author does not review their own diff;
   review context must not include the author's reasoning. Merge
   mechanics: a pull request into `lakehouse-dev`, squash-merged with the
   `(#NN)` title convention once both gates hold (§1a). *(Corrected
@@ -191,49 +228,179 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   disabled and merged by a local squash. §1a's settings date from
   2026-11-21; every landing since 2026-11-27 has come through a pull
   request of this repository.)*
-- **A CLEAN verdict outlives a rebase that changes no patch (amended
-  2026-12-06, by the owner's decision: a rebase that changes nothing gives
-  a reviewer nothing to exercise; a `git range-diff` test of that day gave
-  way to the tree test below).** A verdict is given to a change, not to a
-  commit hash. Before the merge, after `git fetch origin`, take
-  `<old-head>` as the head the latest CLEAN verdict named and `<new-head>`
-  as the branch's head. Let `<old-base>` be the output of
-  `git merge-base origin/lakehouse-dev <old-head>` and `<new-base>` that
-  of `git merge-base origin/lakehouse-dev <new-head>`. When `<new-base>`
-  is not `git rev-parse origin/lakehouse-dev`, the tip has moved from
-  under the branch, and the protection does not require an up-to-date
-  branch: rebase first, so that the `pull_request` run tests the tree
-  that lands, then take `<new-head>` and `<new-base>` again. If either
-  base is empty or equals its head, the verdict does not carry.
-  `git merge-tree --write-tree --merge-base=<old-base> <new-base>
-  <old-head>` (git 2.40 or later) must exit 0, and the first line of its
-  output must equal `git rev-parse <new-head>^{tree}`. The new head is
-  then exactly what git makes of the reviewed change on the new base,
-  and the verdict carries. Anything else gets a review, under this gate.
-  When the command exited 0 or 1, that review is of what differs:
-  `git diff <the tree it printed> <new-head>` shows it (read past the
-  conflict markers when it exited 1; a binary file is only named, so
-  read its blobs with `git cat-file -p`), and
-  `git range-diff <old-base>..<old-head> <new-base>..<new-head>` pairs
-  the patches but cannot see inside a binary file either. When the
-  command printed no tree, when the two trees are equal, or when a
-  reviewed patch is gone and nothing stands in its place, that review
-  covers the whole diff the merge will produce, `git diff <new-base>
-  <new-head>`. A NOT CLEAN verdict never carries: its findings stay
-  open, and once they are addressed the gate above applies again in
-  full. **CI does not carry.** `datalake-ci` must be green on the new
-  head: every run GitHub waits for, at least the `pull_request` run (a
-  dispatch when there is no PR). On a docs-only head its `build-and-test`
-  is skipped and the `sentinel` job of `docs-sentinel` is the test, which
-  `gh run list --workflow datalake-ci` does not show. This is needed
-  because that is the first tree holding the change and the new base
-  together, and that git could apply the change says only that no two
-  edits met: one change can alter a default, a function's signature or a
-  spec passage that another change relies on without touching the same
-  lines (on 2026-12-06 two merges, #169 and #184, each changed the
-  defaults of two settings under branches that were open on the same
-  base).
+- **The verdict on the pull request (2026-12-17).** The reviewer also
+  posts its verdict and findings on the pull request it reviewed. The
+  first line is exactly `VERDICT: CLEAN — merge approved` or
+  `VERDICT: NOT CLEAN — findings`; the body names the reviewed head and
+  diff base by full SHA and keeps every numbered `file:line` finding. Name
+  the repository on every command: a clone has an `upstream` remote for
+  postgres/postgres, which `gh` may pick otherwise. Read the pull
+  request's `headRefOid` just before posting. If it is the reviewed head,
+  post one comment review with
+  `gh pr review <n> -R anvai-labs/pgdatalake --comment --body-file <file>`,
+  which attaches it to the head at the moment of posting. If the head
+  has moved, post the body as a plain comment, which is tied to no
+  commit, with
+  `gh pr comment <n> -R anvai-labs/pgdatalake --body-file <file>`.
+  Authors and reviewers share one GitHub account here, and GitHub does
+  not let a pull request's author approve it, so the review is a
+  comment. The comment is a record, not a gate: the merge still follows
+  the gate above. It certifies only the head and base its body names,
+  whatever commit GitHub shows it against; its verdict reaches any other
+  head or base only through the proof under
+  [Reusing green CI and a CLEAN review](#reusing-green-ci-and-a-clean-review),
+  which takes `review_head` and `review_base` from the SHAs in the
+  verdict's body, never from the commit GitHub shows. Only a body that
+  begins with that line, posted by the reviewer or by the coordinator
+  below for it, records a verdict. A note that a verdict carries under
+  that proof is a plain comment (`gh pr comment`) whose first line begins
+  `Carry note:` and holds no verdict; it names the reviewed head and base
+  by full SHA and points at the verdict's comment, and it is never itself
+  the source of `review_head` or `review_base`. A later review round reads
+  earlier verdict comments as claims to check, never as evidence about
+  the code, and reads no carry note. The repository is public. Never
+  post a credential (§6); if the diff holds one, report it without
+  quoting it. Post no local paths, local or cloud user names, email
+  addresses, host names, IP addresses, account IDs, private resource
+  names or other private details beyond those the repository already
+  holds, and put `@` names in backticks. A reviewer that cannot post
+  says so with the error and hands the session that launched it (the
+  coordinator) the comment body as text fit for a public repository.
+  The coordinator checks it for private details and posts it as above,
+  reading `headRefOid` first, without changing its verdict or findings
+  and marking each removal; if the post was refused by the user or by a
+  permission check, it posts only with the user's consent. If nobody
+  posts, the merge still follows the gate, and the pull request's
+  description, or failing that the coordinator's report, says the
+  record is missing.
 - Never force-push `main` or `lakehouse-dev` after they're shared.
+
+### Read-planning guard ratchet (2026-12-19)
+
+For the preventive lexical guard in PR #423 only, a Medium or Low finding
+about a **synthetic C spelling** counts as addressed when independently
+verified and enrolled in the [fixture tiles](../../scripts/read_planning_tiles/).
+This is not a waiver for a failing real-tree check, an existing regression,
+a Critical or High finding, or a production correctness, security, data
+integrity, parity or performance issue. Those remain blocking at any
+severity. No diagnostic is suppressed in the guard itself.
+
+Each exception needs a stable ID, severity, reason, tracking issue and an
+executable reproducer paired with a passing control in
+[the ratchet tests](../../scripts/test_read_planning_ratchet.py). Reviewers
+must verify the classification, the exact current and desired diagnostics,
+and that neither real face depends on the limitation. A new finding is not
+automatically deferred. Before initial enrollment, additions require explicit
+triage and independent review. Once landed, PR CI compares to the base and
+permits only `deferred` → `promoted` for existing IDs. New categories and
+subcases must start promoted. No new exemptions, removals, fixture or
+expectation substitutions, or resets. A changed failure, unexpected pass
+or regression fails CI. Promote a fixed
+case in the same commit and retain it as a permanent test. Follow
+[issue #443](https://github.com/anvai-labs/pgdatalake/issues/443) through retirement.
+The independent exact-head CLEAN verdict and required green CI still apply.
+
+Each tile is a titled JSON map of related subcases. The file stem and subcase
+key form the stable ID, e.g. `RP06-member`. Each ordered edit appends to or
+creates a top-level C/header fixture, or replaces one exact fragment. Shared
+setup uses `text`; paired spellings use `control` and `probe`. `known` records
+the prior failure, `desired` the required result. The dispatcher rejects
+ambiguous keys and enumerates IDs in sorted order without loading plugins.
+The tiles run only in Python tests, never in the database. List them with
+`python3 -B scripts/check_read_planning_ratchet.py`; run one category with
+`python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -k RP06 -v`.
+Omit `-k RP06` to run the full suite, as CI does.
+
+### Reusing green CI and a CLEAN review
+
+**When only the target branch advances, keep the feature head unchanged.**
+For a PR into `lakehouse-dev`, reuse its successful CI run and independent
+CLEAN review if the merge is conflict-free and the change it would land
+is identical to the reviewed and tested change. Squash-merge the existing
+PR without rebasing, pushing an empty commit or rerunning CI solely for
+base movement. This rule leaves promotion and upstream sync gates intact.
+
+1. Verify the live PR head, target and checks under §1a. Record the green
+   PR run URL, its head SHA and the exact merge SHA checked out by
+   `actions/checkout` in that run's logs. The live PR merge ref and base
+   can change afterward. Record the independent CLEAN verdict with its
+   own diff base and head. A failed, pending, cancelled or missing required
+   check cannot be replaced by an older success. A NOT CLEAN verdict
+   never carries.
+2. Compare four changes with the commands below. The reviewed diff, the
+   PR diff, the change CI checked out relative to its **actual first
+   parent**, and the proposed change relative to today's target must
+   match. Identical means the same changed paths, modes and full
+   before/after object IDs, including binary files, additions and
+   deletions. Even a conflict-free edit elsewhere in the same file
+   changes its object ID and fails this conservative comparison.
+3. Record the target SHA, candidate tree and delta digest. Recheck the
+   remote target, PR head, required checks and mergeability immediately
+   before merging. If the target advances again, repeat the proof. Pin the
+   merge to the verified head with `--match-head-commit`. Respect explicit
+   holds and branch protections. Verify the squash parent and tree against
+   the recorded target and candidate, and check the push smoke after merge.
+   Investigate any mismatch before further promotion. Post a note that a
+   verdict carries only as a plain comment whose first line begins
+   `Carry note:`, as "The verdict on the pull request" above says.
+
+Use Bash and Git 2.40+ from the repository root. Supply full commit IDs.
+`head` comes from the live PR, `tested_head` and `ci_merge` from the
+successful run, and `review_head` and `review_base` from the CLEAN review.
+Fetch any missing commits by SHA (e.g. `git fetch origin "$ci_merge"`).
+Check each distinct checkout used by the required runs. Run the block
+as a standalone script. A nonzero exit stops reuse.
+
+```bash
+set -euo pipefail
+git fetch origin refs/heads/lakehouse-dev
+tip=$(git rev-parse FETCH_HEAD)
+test "$head" = "$tested_head"
+ci_target=$(git rev-parse "$ci_merge^1")
+test "$(git show -s --format=%P "$ci_merge")" = "$ci_target $head"
+git merge-base --is-ancestor "$ci_target" "$tip"
+tested_base=$(git merge-base --all "$ci_target" "$head")
+git cat-file -e "$tested_base^{commit}"
+test "$(git merge-base --all "$tip" "$head")" = "$tested_base"
+test "$tested_base" != "$head"
+git merge-base --is-ancestor "$review_base" "$review_head"
+git merge-base --is-ancestor "$review_base" "$tested_base"
+test "$review_base" != "$review_head"
+reviewed=$(git merge-tree --write-tree --merge-base="$review_base" "$tested_base" "$review_head")
+test "$reviewed" = "$(git rev-parse "$head^{tree}")"
+candidate=$(git merge-tree --write-tree "$tip" "$head")
+test "$candidate" != "$(git rev-parse "$tip^{tree}")"
+delta_digest() {
+    git diff-tree -r --raw --no-commit-id --no-renames --no-abbrev \
+        --ignore-submodules=none -z "$1" "$2" |
+        git hash-object --stdin
+}
+review_delta=$(delta_digest "$review_base" "$review_head")
+pr_delta=$(delta_digest "$tested_base" "$head")
+tested_delta=$(delta_digest "$ci_target" "$ci_merge")
+landing_delta=$(delta_digest "$tip" "$candidate")
+test "$review_delta" = "$pr_delta"
+test "$pr_delta" = "$tested_delta"
+test "$tested_delta" = "$landing_delta"
+printf 'head=%s ci_merge=%s target=%s tree=%s delta=%s\n' \
+    "$head" "$ci_merge" "$tip" "$candidate" "$landing_delta"
+```
+
+**When the proof fails.** Resolve conflicts or a changed delta on the
+feature branch and run CI on the new head. Every new head needs its own
+required checks. An earlier CLEAN review carries only if its delta stays
+identical and replaying it on the new diff base produces the new head
+tree exactly. Otherwise obtain fresh independent review of the changed
+portions, including binary
+contents and conflict resolutions. Review the full diff if the comparison
+is ambiguous, a reviewed change disappeared, or the prior verdict was
+NOT CLEAN. Missing evidence must be recovered or replaced before merge.
+
+Identical file changes do not test interactions with new dependencies,
+defaults or interfaces. Inspect the intervening commits for such changes
+and exercise affected paths when warranted. Report which head CI tested
+and which target was checked locally. Never label an untested combined
+tree as having passed CI.
 
 ## 6. Secrets & data
 
@@ -247,6 +414,49 @@ outside the table, stop and redesign — or raise it in a spec revision first.
 Material deviations from specs/lakehouse require: update the doc, note the old
 decision as superseded with date and reason in a `## Superseded` section (never
 delete history of a decision), reference in the commit message.
+
+A superseded section is one whose heading begins with `Superseded`, after an
+optional section number (`## Superseded`, `## 9. Superseded · 2026-12-13`); it
+runs to the next heading of the same or a higher level. An inline note opens
+with `*(Superseded` and its date on the same line (`*(Superseded 2026-12-17:
+…)*`) and closes with `)*`, before the next blank line, heading, code fence or
+HTML comment. All that stands between its marks is the note, whatever Markdown
+makes of it. A note does not open in a heading or a fenced code block.
+
+A spec cites a repository path only where the path exists in the tree, or in
+superseded text, which may name a former one. Each relative link must resolve
+everywhere, in superseded text too: when its target goes, keep the name and
+drop the link. This holds for the Markdown files under
+`specs/lakehouse/` except the session records (`retro/`, `handoffs/`,
+`HANDOFF-*.md`) and the upstream proposals and patches (`upstream/`), which
+describe their own moment or another repository.
+
+The check does not work out which links GitHub shows. It checks the target
+after every closing bracket that a `(` or a colon follows, wherever it stands
+outside fenced code, so no Markdown rule can hide a dead link from it.
+Write what it can read:
+
+- spaces and tabs as the only whitespace on a line, without control characters
+  or a byte order mark;
+- in a superseded section, no indented or HTML heading, and a blank line above a
+  run of hyphens or equals signs, which may otherwise be a heading's underline;
+- each link and each definition on one line, with a plain target: letters,
+  digits and the punctuation of a path or URL, without spaces, parentheses,
+  backslashes or angle brackets. A title stands in double quotes;
+- a link in Markdown, not as an HTML `href` or `src` attribute;
+- code that holds a bracket pair and then `(` or a colon in a fenced block;
+- no setext headings, carriage returns or HTML blocks
+  other than comments, and each heading, fence, comment and block quote at
+  column 0. The check refuses what it finds of these and names the line.
+
+Text in an HTML comment is checked too.
+
+The check lists the few exceptions, each with its reason: a planned path, a
+former name, a path in another repository, or a name that is not a path.
+Outside them, a former path appears only in text marked superseded.
+`docs-sentinel` checks this with
+[`scripts/check_spec_paths.py`](../../scripts/check_spec_paths.py); the
+[decision record](ADR-spec-path-tiles.md) says why it reads no Markdown.
 
 ## 8. TDD discipline (mandatory, every feature/bugfix — no exceptions)
 
@@ -262,6 +472,11 @@ The Red–Green–Clean loop is the unit of work. Religious observance:
 4. **Commit rule**: test and implementation live in the SAME commit. A commit
    that changes behavior without a test in the same diff does not get pushed to
    `lakehouse-dev`. Bug fixes get a test that reproduces the bug first.
+5. **Verification oracles**: avoid using Trino or DuckDB as reference oracles
+   for verification. Use Iceberg-provided mechanisms directly — Iceberg Java
+   reference implementations or PyIceberg combined with Arrow / DataFrames —
+   wherever feasible so tests and parity checks do not pull in unnecessary
+   external query-engine dependencies.
 
 Exceptions (documented, not silent): build/bootstrap scaffolding (M0 meson
 files, docker fixtures) may ship without tests, but each milestone gate (§9)
@@ -310,6 +525,17 @@ every tagged release.
 Skipping any step voids the checkpoint: the milestone is not done, the release
 does not ship, and the next milestone does not start.
 
+**Third-party notices (owner, 2026-12-24).** A release artifact and a
+container image carry one file of third-party notices: the licence text and
+attribution of every third-party crate the shipped module is built from,
+generated in CI from the locked dependency set (`Cargo.lock`) and never
+written by hand. A release that ships a built artifact or an image does not
+ship without it. This rule adds to the
+notices [module 06a](modules/06a-release-contract.md) asks an artifact to
+retain and replaces none of them. Neither the generator nor a check for it
+exists yet; both are owed before the next release that ships a built
+artifact or an image.
+
 ## 10. Cloud and runtime evidence
 
 Classify each claim in a test receipt by where the behavior was observed.
@@ -335,14 +561,119 @@ separately.
   milestone declares. Record, in addition to that milestone's own
   measurements, time to the first successful query, queue and completion
   counts, origin requests, drain outcomes and sample counts; report p95 and
-  p99 where samples support them. The receipt itself follows
+  p99 of those operational observations where their count supports them. The receipt itself follows
   [the milestone TDD and smoke receipt format](10-testing.md#milestone-tdd-and-smoke-receipts).
+- Record **at most three timed samples per arm** in a benchmark or
+  qualification run (2026-12-17). A sample is one timed execution of one
+  query or workload under one setting; an arm is one setting of a paired
+  comparison, and a canary with no pair counts as one arm per query.
+  Warmups and analyzed-plan executions are not samples. Three matched
+  samples report a median and a min–max range; per-arm timing samples
+  support no p95/p99 claim. Operational distributions, such as commit
+  latency or pending age over a sustained load, are observations rather
+  than samples and keep the percentile reporting of the bullet above; so
+  are the load waves of `scripts/perf/memory_budget/matrix.py`.
+  The runners in `scripts/perf`, `scripts/qualification` and the timing
+  fixtures in `src/test/lakehouse/fixtures` default to three or fewer;
+  `lakehouse_perf.py`, the `published_join*` runners, the reader-reuse
+  fixtures and `managed-cut-pruning-scale.py` refuse more, and
+  `scripts/perf/test_sample_caps.py` checks their refusals, acceptance
+  and defaults (`lakehouse_perf.py`'s are checked in
+  `test_pinned_receipt.py`). Three runners keep a larger count because
+  their order design needs it, and each is a named exception:
+
+  | Runner | Count per arm | Why |
+  | --- | --- | --- |
+  | `scripts/perf/embedded_pairs.py` | six alternating pairs after one warm-up pair | the two arms go first equally often; the 06f embedded comparison contract |
+  | `src/test/lakehouse/fixtures/managed-projection-latency.py` | twelve pairs | two full rotations of the six case-position-order combinations (three cases × two orders) |
+  | `src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --profile-slots` | one block of four rounds (slot and ANALYZE controls) | four conditions balanced by position and predecessor |
+
+  Paired runners alternate the first arm by attempt index; over an odd
+  count one arm goes first once more often, which the fixed order makes
+  reproducible. Three-arm runners use the three cyclic orders. A
+  comparison between receipts states each side's sample count; receipts
+  recorded earlier keep their counts, and their validators accept them.
+  Where a runner still accepts the original count, reproducing a
+  recorded receipt at that count (such as `--pairs 5` for the compaction
+  `measured.json`, or seven passes for the 2026-12-14 inventory record)
+  checks that record and is not a new benchmark run. Capped runners
+  refuse counts above three, so their older receipts are checked by
+  their validators, not by a replay.
 - The core supplies the data-plane conformance tests and versioned artifacts.
   Operators own deployment and live-provider qualification.
   [Cloud profile contract](modules/09-cloud-profiles.md) ·
   [Core release receipts](modules/08a-core-release-gates.md)
 
+### 10.1 Benchmark cost reporting (2026-12-15)
+
+Every new rig or harness comparison, including alternate engines, must
+publish elapsed time and an [execution cost receipt](../../scripts/perf/aws-cost.md)
+for the same scope, or name missing inputs and withhold the corresponding
+claim. Use the same dated, undiscounted regional rates and configured
+vCPU and memory shape. Record each actual or modeled launch separately.
+Apply the minimum once per start and charge the entire running interval,
+including idle, warm-up, failure, retry and teardown time. Never substitute
+a sum of medians, parallel worker durations or one minimum per SQL statement.
+Report Spot and On-Demand separately, GET, HEAD and LIST attempts by class,
+storage and network assumptions, and unpriced components. Preserve partial
+coverage and result failures. Compare cost per correct result only with
+the same workload, resource limits and verification criteria. Local timings
+at public prices remain a model under §10.
+
 ## Superseded
+
+2026-12-20 · §5 distinguished prose-only and recorded-receipt PRs that no
+code consumed (`high`) from all other changes (`xhigh`). All artifacts
+now use `high`, so the required effort does not depend on file type,
+workflow path filters, or whether code reads a document. The independent
+adversarial review, empirical verification, CLEAN verdict, and green CI
+requirements are unchanged.
+
+2026-12-19 · §5 previously required fixing every preventive lexical edge
+case before merge. For #423 only, the ratchet above replaces that requirement
+for tracked synthetic Medium/Low limitations: extending a lexical guard into
+a C compiler is not the acceptance criterion for shared read planning.
+
+2026-12-17 · §3's table listed patches that are not in the tree, and
+omitted the ones it carries. Of the 36 PostgreSQL files that then differed
+from `postgres-base` outside the lakehouse directories, 26 had no exact
+entry: 24 if the table's `src/backend/nodes/*` wildcard is counted. Removed:
+a bootstrap `lakehouse` row in `pg_am.dat`, a `primnodes.h` field,
+autovacuum dispatch in `autovacuum.c`, relfilenode-less relations in
+`storage.c` and `smgr.h`, the root `meson.build` and `config/`. None of
+those files differs from `postgres-base` on `lakehouse-dev`, and no commit
+in its history put lakehouse content into them; the access method is
+registered when the extension is installed, and the grammar never parsed
+`FORMAT iceberg` (spec 02). Added: the table AM reloptions patch with its
+docs, its test access module and the two files that register it,
+`ruleutils.c`, `parse_clause.h`, `reloptions.h`, `outfuncs.c` and
+`readfuncs.c` in place of the wildcard, the root `Makefile` and
+`meson_options.txt`. `docs-sentinel` now reads the table against the diff
+with `postgres-base` (`scripts/check_core_allowlist.py`), in both
+directions. The GUC entry retired on 2026-11-20 moved out of the table
+into a note.
+
+2026-12-17 · §5's review gate required xhigh effort for every PR. A PR
+whose every changed file is Markdown prose or a recorded receipt that no
+`datalake-ci` path filter matches and no test, script, kit builder or
+workflow opens now gets a high-effort review: its claims are checked
+against receipts, links and the tree, which does not need the deeper
+search a code change does. Every other change keeps the xhigh review.
+
+2026-12-17 · §10's scale bullet reported p95 and p99 "where samples support them". With timing samples capped at three per arm, it now reports them for operational observations only.
+
+2026-12-16 · §§1, 1a, 2 and 5 previously required a rebase and another
+CI run whenever the target moved, even if the reviewed change stayed
+identical. Repeated runs on busy branches cancelled successful work.
+Reuse both gates under §5 when the qualified head and exact delta survive
+a conflict-free merge. After an actual rebase, require the 2026-12-06
+tree proof and identical review delta for reuse of the CLEAN verdict.
+Changes to defaults under #169 and #184 illustrate
+why independent file changes can still interact.
+
+2026-12-14 · §1a specified “all three `datalake-ci` jobs” when the
+three protected checks were the entire workflow. Name them explicitly
+because two independent jobs now feed the same required build check.
 
 2026-12-13 · §§1–2 previously described `main` as upstream plus specs,
 prescribed `git merge upstream/master`, then rebasing `lakehouse-dev` and

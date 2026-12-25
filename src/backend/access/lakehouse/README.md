@@ -14,6 +14,47 @@ Design rationale and acceptance specs live in `specs/lakehouse/modules/`
 `modules/03-managed-visibility.md`). This file covers how the code actually
 behaves, how to run the tests, and how to debug when it misbehaves.
 
+## Enable capture for one diagnostic transaction
+
+**Both collectors default to off on the fork.** As a superuser or a role
+with the corresponding SET privileges, enable only what you need.
+
+```sql
+BEGIN;
+SET LOCAL lakehouse.telemetry = on;
+SET LOCAL lakehouse.scan_stats_sample_rate = 1;
+-- Run an Iceberg query here.
+COMMIT;
+```
+
+Commit restores the prior settings. A rollback discards the observations.
+Use a writable transaction. A rate of 1 requests a table row and one row
+per schema field for each eligible serial scan. These writes generate WAL
+and can increase commit latency. No automatic cleanup runs for scan rows.
+[Check build support, sample scans and manage retention](../../../../scripts/perf/capture-policy.md).
+
+## Refresh clustered integer keys after ANALYZE
+
+Use [`lakehouse.refresh_distinct`](../../../../specs/lakehouse/08-maintenance.md#41-refresh-clustered-integer-keys)
+on UUID-bound, snapshot-pinned foreign tables when file sampling misses
+key ranges. It reads the chosen columns across **every active file** and
+updates local planner statistics. Only an explicitly authorized owner
+can run it. A later ANALYZE can replace the estimates.
+
+## Test the grouped membership planner rule
+
+The rule defaults to **auto** on both hosts. On stock PG19, an administrator must
+[preload the module or run `LOAD 'anvai_lake_fdw'` in the session](stock/README.md#opt-in-cte-pivot)
+before planning the first statement. A setting alone cannot install the hook.
+Compare the default plan with a freshly planned control using
+`SET LOCAL lakehouse.grouped_membership = off` inside a transaction.
+Look for a grouped CTE with `count(DISTINCT …) > 1` in place of a pair-producing
+self-join. `client_min_messages = debug1` shows the cost comparison. Use
+`force` only to measure a legal alternative. Neither collector is required.
+Refresh recorded statistics after changing a snapshot pin. Skew or correlated
+values can make the estimate inaccurate.
+[Eligibility, estimates and limitations](../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+
 ## Source map
 
 ### C side (this directory)
@@ -22,14 +63,25 @@ behaves, how to run the tests, and how to debug when it misbehaves.
 |---|---|
 | `fdw_plan.c` | FDW plan path: importable foreign tables, COUNT elision hooks, `lakehouse` reloption parsing |
 | `fdw.c` | FDW handler, scan state lifetime, session open/close wiring |
-| `fdw_exec.c` | FDW execution: scan startup, batch iteration, explain-only handling, demand-time upper COUNT |
+| `fdw_exec.c` | FDW execution: scan startup, slots from the batch source, explain-only handling, demand-time upper COUNT |
+| `read_planning.c` | The read-planning model both table faces size and cost a read through (`read_planning.h`): one sizing template with a strategy per face, the one scan cost, the parallel shape |
+| `type_matrix.c` | Whether a PostgreSQL column receives every value of its Iceberg field (`type_matrix.h`): the conversion totality the foreign face proves an integer set and a pushed restriction against |
+| `join_filter.c` | The runtime join-key filter of lakehouse scans, for both table faces: eligibility, attach at `ExecutorStart`, merge at build end, the pull, rescan and DSM moments, the list of column types a pruning may hide nothing of (`lakehouse_join_filter_column_native`), and the task step the batch source asks for either face (`lakehouse_join_filter_keeps_task`, `_next_tasks`, `_retry_unpruned`). A face registers a `LakehouseJoinFilterFace` (`join_filter.h`), embeds the filter in its scan state and asks the module for each column it projects; `join_bound.c` is the foreign face's plug |
+| `batch_source.c` | The batches of one scan: claims or steps to the next task (asking the join filter), opens the file under the server's open limit, pulls nonempty batches, rewinds and closes, and words open and read failures. Keeps the totals both scans report. Names no face; the managed and the foreign scan use it, and the stock extension compiles it. `batch-source-check.c` is its scripted test |
+| `scan_report.c` | What one lakehouse scan reports about itself, in one vocabulary for both table faces (`scan_report.h`): the files examined before manifest pruning and those it dropped, the task count, the run's rescans and row groups, the runtime join filter's lines, and the text of the `Lakehouse Projection` line; a face fills a report, and EXPLAIN's lines and the scan's telemetry record are both written from it |
+| `helper_source.c` | A provider behind the batch source: reads a serial scan's files on CPU helper threads when `lakehouse.scan_helpers` asks, hands them join bounds that arrive late, names the reason when it declines, and counts what the helpers did for `EXPLAIN` |
 | `batch_fill.c` | FFI batch → TupleTableSlot conversion (physical ordinals, delete filtering) |
-| `tableam.c` | **The managed TableAM** (~4.6k lines): scan lifecycle, bound-table gate, executor admission, the demand-time managed-cut install, staged/delta row serving, rescan, DML staging, evidence function |
+| `tableam.c` | **The managed TableAM** (~4.6k lines): scan lifecycle, bound-table gate, executor admission, the demand-time managed-cut install, staged/delta row serving, rescan, DML staging, evidence function; its scan loop takes batches from `batch_source.c` and adds visibility, tombstones and TIDs |
+| `managed_scan.c` | The managed face's `CustomScan` (`LakehouseManagedScan`): the planner hook and its parallel twin, the `ExecutorRun` hook that decides whether a statement may use workers, and the managed plug for the runtime join filter |
 | `managed_credentials.c` | Loads credential material from a role's user mapping on the `lakehouse_publication_credentials` wrapper; purposes are exact-matched (`send` / `lookup` / `read`) — one purpose never serves another |
 | `managed_send.c` | Publication admission on the send side: claim intent, single-attempt submission helpers |
 | `managed_lookup.c` | Publication lookup/reconciliation after a lost catalog reply |
 | `agg_pullup.c`, `count_exists.c`, `reader_quals.c` | Correlated aggregate matching and application for both PostgreSQL builds. |
+| `cte_pivot.c` | Shared admission checks and query transformation for grouped CTE self-joins. |
+| `grouped_membership.c` | Prove key-only membership, estimate paired and grouped work and emit a grouped producer. |
+| `planner_rewrites.c` | CTE settings, cost comparison and scope, stock planner registration, hook chaining and prepared plan dependencies. |
 | `managed_count.c` | Managed COUNT and fork-specific planner hooks. Eligible bound counts use the managed cut and otherwise fall back to the ordinary scan. |
+| `publish_policy.c` | When a staged table publishes: the age and size rules, and their values from the table, its foreign server or the instance |
 | `publisher.c` | The staged publication worker entry points (claims → provider append → ledger transition) |
 | `lakehouse_sql.c` | SQL-callable C functions that are not tied to scans |
 | `core/` | **Rust core** (`pgdatalake-core`): catalog/storage clients, scan planning, Parquet, and the FFI surface below |
@@ -41,22 +93,55 @@ behaves, how to run the tests, and how to debug when it misbehaves.
 | `ffi/managed_read.rs` | `pg_datalake_managed_read_*`: observe (one bounded catalog observation, certifies main ancestry), pin accessors, `select_cut` (compatible-pin overlay selection), `plan_exact` (consumes the observation into a scan session), `prove_pending` (#88 head-only verifier) |
 | `ffi/native_send.rs` | Publication append proposal/submission FFI |
 | `managed_visibility/` | `ancestry.rs` (certified pin chain), `pending.rs` (`prove_pending_head`: verifies an authorized publication against fresh metadata; cumulative segment IDs **only** when the attempt equals the certified head) |
+| `catalog/segment_note.rs` | The note a published snapshot carries about its ledger segments: its two forms, its size and the batch that follows from it |
 | `scan.rs` / `session.rs` | Pin-scoped scan planning, delete resolution, catalog/storage session client |
 | `writer.rs` / `snapshot_write.rs` | Staged append payload assembly (sealed segments) and prepared snapshot proposals |
-| `publication_transport.rs` / `publication_worker.rs` | Single-attempt HTTP transport and the worker loop behind the reply-loss barrier |
+| `publication_claim.rs` / `publication_transport.rs` / `publication_worker.rs` | Claim records and their catalog trait, single-attempt HTTP transport, and the worker loop behind the reply-loss barrier |
 
-Header for the exported C ABI is generated by `cbindgen` (`cbindgen.toml`;
-`[export] include` lists the stable types/functions). Never hand-edit the
-generated header.
+The header of the C interface is generated by `cbindgen`. Exported
+functions, public constants and the types in a signature appear by
+themselves; `[export] include` in `cbindgen.toml` names only a type that C
+uses and no signature shows. The interface is private to this directory's C
+code, and each export needs a caller there
+([01](../../../../specs/lakehouse/01-architecture.md), decision D2). Never
+hand-edit the generated header.
 
 ### Extension SQL (migrations = behavior)
 
-`lakehouse--1.N--1.N+1.sql` files are authoritative for ledger schema and SQL
-functions. Key objects (as of 1.19):
+`lakehouse--0.1.sql` (the install script) and every later
+`lakehouse--<from>--<to>.sql` upgrade script are authoritative for ledger
+schema and SQL functions. The pre-release versions 1.0 through 1.48 collapsed
+into 0.1 on 2026-12-17: `lakehouse--0.1.sql` creates exactly what a fresh 1.48
+install did, `lakehouse--1.48--0.1.sql` moves a 1.48 database to 0.1 without
+changing an object, and an older installation updates to 1.48 with an older
+build first (or drops and re-creates the extension). Version 0.2
+(`lakehouse--0.1--0.2.sql`) confirms a bound carrier that a lost WAL tail
+orphaned, or refuses one it cannot attribute, and 0.3
+(`lakehouse--0.2--0.3.sql`) stamps each member of a new bound carrier, caps
+a bound claim at 256 members and holds a refused operation until the
+operator releases it, and 0.4 (`lakehouse--0.3--0.4.sql`) adopts the members
+a carrier of this ledger already holds and releases the claim for the
+remainder, and 0.5 (`lakehouse--0.4--0.5.sql`) enrols a drained table
+again as a new lineage anchored at the lake's head, so its reads leave the
+overlay (04b, "A lost tail on a bound table"), and 0.6
+(`lakehouse--0.5--0.6.sql`) adds the publisher worker's state table, its
+backoff rule and the `lakehouse.publication_status` view (04c), and 0.7
+(`lakehouse--0.6--0.7.sql`) shows each table's own publish policy there and in
+`lakehouse.publish_policy()`, and 0.8 (`lakehouse--0.7--0.8.sql`) adds the
+read-only `lakehouse.orphan_candidates()` report (module retention, step 2). A
+library older than 0.7 knows neither the two
+options nor the wider range of the instance's settings, and cannot open a table
+that sets one: before going back, reset them on the tables, the servers and the
+instance as module 04c lists
+([04c](../../../../specs/lakehouse/modules/04c-publication-scheduler.md#where-a-tables-values-come-from)).
+The next SQL change adds the
+next upgrade script and moves `default_version`, as before. The stock
+package did the same: `stock/lakehouse--0.1-fdw.sql` is what 1.5-fdw
+created, with the bridge `lakehouse--1.5-fdw--0.1-fdw.sql`. Key objects:
 
 - `managed_capture_state` / `managed_capture_bindings` / `managed_read_anchors` — enrollment ledger (active binding + generation, lineage, anchor snapshot)
 - `lakehouse_delta_segments` — staged, **sealed** segments awaiting publication (payload immutable)
-- `publication_attempts` / claims — durable publication state machine
+- `publication_attempts` / claims — durable publication state machine; from 0.2 a bound carrier that a lost WAL tail orphaned is confirmed by lookup instead of being sent again, and `load_managed_publication_chain` reads `publication_verified_recency` for the lineage's newest verified snapshots (04b, "A lost tail on a bound table")
 - `managed_read_grants` + `grant/revoke_managed_read` + `admit_managed_read(regclass, regrole)` — operator read grants and executor admission (SECURITY DEFINER; the `reader` argument is the CHECKED role, so a definer view cannot widen admission)
 - STABLE helper functions that are snapshot-exact under pushed snapshots: `get_managed_read_scope`, `get_managed_read_visible_segments`, `get_managed_read_additions`, `get_managed_read_pending_head`, `load_managed_read_overlay`, `get_managed_read_segment_retention`
 
@@ -208,7 +293,7 @@ Key drills: `managed-cut-sql-check.py` (the managed-cut drill: held-snapshot
 trio with exact pin/overlay evidence, rescan-retained-cut, mid-window
 revocation, nested SPI, rotated-scope 55000), `managed-capture-binding-check.py`
 (enrollment/rotation/WAL recovery; run with `--provider --restart-fixture "$PGHOST/data"`),
-`fdw-count-check.py` (stock-PG19 read-only package; needs a separate stock
+`fdw-count-check.py` (stock read-only package; needs a separate stock
 cluster), `publication-*-check.py` (send admission/claims/discovery/ledger),
 `catalog-reply-loss-check.py` (the lost-reply barrier).
 

@@ -48,12 +48,14 @@ The publisher/recovery worker binary must be built first:
 | `publication-admission-check.py` / `publication-claim-check.py` / `publication-discovery-check.py` / `publication-intent-check.py` / `publication-ledger-load-check.py` | Send-side admission: claims, intents, discovery, bounded ledger loads |
 | `native-managed-send-hold-check.py` / `native-managed-dispatch-check.py` / `native-managed-lookup-check.py` / `native-managed-prepare-check.py` | One-shot native dispatch: authorization hold, reply-loss barriers, lookup-only recovery, preparation ABI |
 | `catalog-reply-loss-check.py` | The lost-reply barrier around catalog acceptance |
-| `fdw-direct-write-check.py` | FDW direct append (module 05b F1–F11): commit, rollback and savepoint, COPY across the batch and file-size boundaries, a moved `main`, a cancel, permissions and the definer view, every refusal, a lost reply, `pg_dump`, two tables with a failing second commit, the fragmentation canary — against a commit-capturing fake origin (`--stock` for the stock PG19 package) |
+| `fdw-direct-write-check.py` | FDW direct append (module 05b F1–F11): commit, rollback and savepoint, COPY across the batch and file-size boundaries, a moved `main`, a cancel, permissions and the definer view, every refusal, a lost reply, `pg_dump`, two tables with a failing second commit, the fragmentation canary — against a commit-capturing fake origin (`--stock` for the stock package) |
 | `scoped-read-check.py` | Login runner semantics (`login()` returns lists of lines; `sqlstate=` kwarg) — imported by the SQL drills |
-| `fdw-count-check.py` | Stock-PG19 read-only package: COUNT elision + pinned reads (needs a **separate stock PG19 cluster**, `COUNT_FORK_SMOKE=1` for the fork variant) |
+| `fdw-count-check.py` | Stock read-only package: COUNT elision + pinned reads (needs a **separate stock PG19 or PG18 cluster**, `COUNT_FORK_SMOKE=1` for the fork variant) |
 | `pinned-reader-io-check.py` | Pinned reader request counts and bounded reads |
 | `stock-fdw-check.py` | Stock FDW package read path |
 | `publication_fixture.py` | Shared helpers: `sql()`, gateway/`HDR`/`SEG` constants |
+| `extension-script-hygiene-check.sh` | Every table the extension's scripts create is heap whatever the session's default access method: installs at the base version 0.1, runs every later upgrade script under `default_table_access_method = lakehouse`, and reads every script statically |
+| `extension_script_tables.py` | The hygiene check's statement reader (each `CREATE TABLE` names `USING heap`); `--self-test` pins its handling of comments, literals, quoted names and dollar bodies |
 
 ## Gotchas (each cost real debugging time)
 

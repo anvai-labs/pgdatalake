@@ -1,0 +1,10 @@
+[package]
+name = "anvai-io-plan"
+description = "Bounded file and range planning for Anvai Lake I/O"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,118 @@
+# Quickstart: stock PostgreSQL 19 with the lakehouse extension, a REST Iceberg
+# catalog (Lakekeeper) and an S3-compatible store (SeaweedFS), on one machine.
+#
+#   docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait
+#   docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml exec postgres psql -U postgres
+#
+# Every credential here is a demo value for a throwaway stack. Do not point
+# this file at a real store or catalog.
+#
+# The third-party images are pinned by digest; the comment beside each names
+# the tag it was taken from. Override one with its QUICKSTART_*_IMAGE variable.
+name: anvai-lake-quickstart
+
+services:
+  s3:
+    # chrislusf/seaweedfs:latest
+    image: ${QUICKSTART_S3_IMAGE:-chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15}
+    command: >-
+      server -dir /data -ip 0.0.0.0
+      -s3 -s3.port 9000 -s3.config /etc/seaweedfs/s3.config
+    volumes:
+      - s3-data:/data
+      - ./s3.config.json:/etc/seaweedfs/s3.config:ro
+    healthcheck:
+      # Healthy once the master can place a write. After a restart on kept
+      # volumes it reports status, and S3 answers reads, well before that.
+      # The probe names the warehouse bucket's collection: without one it
+      # would grow volumes in the default collection, which nothing here
+      # uses, and on a small disk take the slots the warehouse needs.
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:9333/dir/assign?collection=warehouse"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  lakekeeper-db:
+    # postgres:16-alpine
+    image: ${QUICKSTART_CATALOG_DB_IMAGE:-postgres@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857}
+    environment:
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: lakekeeper-password
+      POSTGRES_DB: catalog
+    volumes:
+      - lakekeeper-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lakekeeper -d catalog"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  lakekeeper-migrate:
+    # quay.io/lakekeeper/catalog:v0.15.3 (amd64). A release tag: the
+    # registry expires main-branch builds after a few weeks.
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:89f2cdf50c6f3640f725d62d746c9b799790e50c8c8198bbb8a53b247411c77b}
+    command: migrate
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:lakekeeper-password@lakekeeper-db:5432/catalog
+    depends_on:
+      lakekeeper-db:
+        condition: service_healthy
+
+  lakekeeper:
+    image: ${QUICKSTART_LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog@sha256:89f2cdf50c6f3640f725d62d746c9b799790e50c8c8198bbb8a53b247411c77b}
+    command: serve
+    environment: *lakekeeper-env
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+
+  catalog-setup:
+    # curlimages/curl:latest
+    image: ${QUICKSTART_CURL_IMAGE:-curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93}
+    depends_on:
+      lakekeeper:
+        condition: service_started
+      s3:
+        condition: service_healthy
+    volumes:
+      - ./catalog-setup.sh:/catalog-setup.sh:ro
+    entrypoint: ["sh", "/catalog-setup.sh"]
+
+  postgres:
+    build:
+      context: ../../../../../..
+      dockerfile: src/backend/access/lakehouse/stock/docker/Dockerfile
+    image: anvai-lake:quickstart
+    depends_on:
+      catalog-setup:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_PASSWORD: quickstart-password
+    ports:
+      - "127.0.0.1:${QUICKSTART_PGPORT:-55432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql
+      - ./quickstart.sql:/docker-entrypoint-initdb.d/10-lakehouse.sql:ro
+    healthcheck:
+      # Over TCP: the socket also answers during the entrypoint's init
+      # phase, before the published port does.
+      test: ["CMD-SHELL", "PGPASSWORD=quickstart-password psql -h 127.0.0.1 -U postgres -Atc 'SELECT count(*) FROM pg_foreign_table' | grep -qx 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+# An explicit subnet. Left to itself Docker takes the next free range of its
+# address pools, and once the 172.x ones are in use that is a 192.168.x range:
+# on a home or office network in that range the host then loses its route to
+# the machines there for as long as the stack is up.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${QUICKSTART_SUBNET:-10.213.83.0/24}
+
+volumes:
+  s3-data:
+  lakekeeper-db-data:
+  pg-data:

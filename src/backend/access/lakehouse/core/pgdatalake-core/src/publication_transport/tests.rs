@@ -9,10 +9,33 @@ use tiny_http::{Header, Method, Response, Server};
 
 use super::*;
 use crate::catalog::publication::{sha256, PublicationIdentity};
+use crate::ffi::{MAX_CHAIN_ENTRIES, MAX_JOB_BYTES};
 use crate::publication_worker::{
-    prepare_publication_send, ClaimState, PublicationDispatchHint, PublicationDispatchMode,
+    prepare_publication_send, CarrierAhead, ClaimState, NativeSendAuthorization,
+    PreparedManagedSend, PublicationChain, PublicationDispatchHint, PublicationDispatchMode,
     RetainedAttempt,
 };
+
+/// The proposal of a preparation that must not have found a carrier.
+fn proposal(prepared: PreparedManagedSend) -> PreparedManagedSend {
+    assert!(
+        !prepared.carried(),
+        "the fixture's carrier is not this claim's"
+    );
+    prepared
+}
+
+/// The request of a preparation that must not have found a carrier.
+fn ready(preparation: SendPreparation) -> crate::catalog::commit::PreparedPublication {
+    match preparation {
+        SendPreparation::Ready(preparation) => preparation,
+        SendPreparation::Carried(_)
+        | SendPreparation::Refused { .. }
+        | SendPreparation::Adopted { .. } => {
+            panic!("the fixture's head is not a carrier of this claim")
+        }
+    }
+}
 
 const ROUTE: &str = "/catalog/v1/enrolled/namespaces/nested%1Forders/tables/events";
 const ROOT: &str = "s3://fixture/warehouse/events";
@@ -177,6 +200,8 @@ fn claim() -> PublicationClaim {
         binding: Some(target.binding),
         generation: 9,
         state: ClaimState::Unsent,
+        chain: None,
+        ledger_id: None,
     }
 }
 
@@ -549,14 +574,16 @@ fn dropping_owned_preparation_keeps_only_create_only_objects() {
     let (hint, claim) = acquired_send();
     let prepared = {
         let publisher = publisher(target(&remote.endpoint())).unwrap();
-        prepare_publication_send(
-            &publisher,
-            hint,
-            &claim,
-            &[member()],
-            &AtomicBool::new(false),
+        proposal(
+            prepare_publication_send(
+                &publisher,
+                hint,
+                &claim,
+                &[member()],
+                &AtomicBool::new(false),
+            )
+            .unwrap(),
         )
-        .unwrap()
     };
     // The proposal outlives the transport, and its view is read-only.
     let request = prepared.request();
@@ -626,6 +653,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         "operation_id": claim.identity.operation_id,
         "owner_generation": claim.generation,
         "input_digest": input_digest,
+        "ledger_id": "77",
         "observation": {
             "mode": "send", "operation_id": hint.operation_id, "binding_id": hint.binding_id,
             "owner_generation": hint.owner_generation,
@@ -691,7 +719,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     credentials.target = target_bytes.as_ptr();
     credentials.target_len = target_bytes.len();
 
-    let mut stale = request;
+    let mut stale = request.clone();
     stale["observation"]["owner_generation"] = json!(hint.owner_generation - 1);
     let stale = serde_json::to_vec(&stale).unwrap();
     input.request = stale.as_ptr();
@@ -711,6 +739,30 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     credentials.material.catalog_token = span(&oversized_token);
     assert!(prepare(&input, &credentials).0.is_null());
     credentials.material.catalog_token = approved_token;
+    for ledger in ["", "0", "042", "-7", "18446744073709551615", "4 2"] {
+        let mut malformed = request.clone();
+        malformed["ledger_id"] = json!(ledger);
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        input.request = malformed.as_ptr();
+        input.request_len = malformed.len();
+        assert!(prepare(&input, &credentials).0.is_null(), "{ledger:?}");
+    }
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
+    // The ledger names at most the 512 most recent snapshots its lineage
+    // verified; a job naming more is refused. The widest 513 still fit the
+    // job's byte bound, so the count is what refuses.
+    let mut oversized_chain = request.clone();
+    oversized_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
+    });
+    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
+    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
+    input.request = oversized_chain.as_ptr();
+    input.request_len = oversized_chain.len();
+    assert!(prepare(&input, &credentials).0.is_null());
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
     {
         let state = remote.state.lock().unwrap();
         assert!(state.reads.is_empty() && state.object_reads.is_empty());
@@ -730,6 +782,11 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         request_body: &exact_body,
     };
     assert!(exact.matches_retained_request());
+    // The job names its ledger (0.3), so the proposal carries the stamps.
+    let body: Value = serde_json::from_slice(&exact_body).unwrap();
+    let summary = &body["updates"][0]["snapshot"]["summary"];
+    assert_eq!(summary["pgdatalake.send-ledger-id"], "77");
+    assert_eq!(summary["pgdatalake.send-segment-ids"], "11");
     unsafe {
         pg_datalake_drop_managed_send(&raw mut handle);
         pg_datalake_drop_managed_send(&raw mut handle);
@@ -762,6 +819,22 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert_eq!(refused, PgDatalakeNativeSendStatus::ManagedSendRefused);
     assert!(mismatched.is_null());
     assert_eq!(remote.state.lock().unwrap().posts, [] as [Value; 0]);
+
+    // Control for the chain bound: the same job with 512 prepares, because
+    // none of those snapshots is on main and nothing the ledger verified or
+    // its anchor stops the walk.
+    let mut bounded_chain = request.clone();
+    bounded_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES],
+    });
+    let bounded_chain = serde_json::to_vec(&bounded_chain).unwrap();
+    input.request = bounded_chain.as_ptr();
+    input.request_len = bounded_chain.len();
+    let (mut control, _) = prepare(&input, &credentials);
+    assert!(!control.is_null());
+    unsafe { pg_datalake_drop_managed_send(&raw mut control) };
+    input.request = request_bytes.as_ptr();
+    input.request_len = request_bytes.len();
 
     let (mut owner, exact) = prepare(&input, &credentials);
     assert!(!owner.is_null());
@@ -828,7 +901,7 @@ fn refuses_route_changes_and_redirects() {
         state.post_redirect = true;
         assert_eq!(state.object_writes.len(), 0);
     }
-    let prepared = publisher.prepare(&claim(), &[member()]).unwrap();
+    let prepared = ready(publisher.prepare(&claim(), &[member()]).unwrap());
     assert!(matches!(
         prepared.submit(),
         Err(RestError::CommitStateUnknown(_))
@@ -845,7 +918,7 @@ fn one_pinned_post_and_read_only_exact_recovery() {
     let publisher = publisher(target(&remote.endpoint())).unwrap();
     let verifier = publisher_for(target(&remote.endpoint()), PublicationPurpose::Lookup).unwrap();
     let mut claim = claim();
-    let prepared = publisher.prepare(&claim, &[member()]).unwrap();
+    let prepared = ready(publisher.prepare(&claim, &[member()]).unwrap());
     let body = prepared.request_body().to_vec();
     let snapshot = prepared.snapshot_id();
     assert_eq!(prepared.expected_parent(), Some(100));
@@ -923,4 +996,619 @@ fn one_pinned_post_and_read_only_exact_recovery() {
         state.object_reads[1],
         format!("/{}", manifest.strip_prefix("s3://").unwrap())
     );
+}
+
+/// 04b stage 2: a job that names its ledger stamps every member onto the
+/// proposal, with the digests the claim's own inputs give; a job that does
+/// not (below 0.3) proposes exactly what it did before.
+#[test]
+fn a_claim_naming_its_ledger_stamps_each_member_on_the_proposal() {
+    use crate::catalog::publication::{
+        BoundMemberStamps, LEDGER_ID_KEY, SEND_LEDGER_ID_KEY, SEND_SEGMENT_DIGESTS_KEY,
+        SEND_SEGMENT_IDS_KEY,
+    };
+    let remote = FakeProviders::start();
+    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let second = CapturedMember {
+        segment_id: 12,
+        row_count: 2,
+        payload: b"[[21],[22]]".to_vec(),
+    };
+    let members = [member(), second];
+    let summary = |claim: &PublicationClaim| -> BTreeMap<String, String> {
+        let prepared = ready(publisher.prepare(claim, &members).unwrap());
+        let body: Value = serde_json::from_slice(prepared.request_body()).unwrap();
+        serde_json::from_value(body["updates"][0]["snapshot"]["summary"].clone()).unwrap()
+    };
+
+    let mut stamped = claim();
+    stamped.ledger_id = Some("4611686018427387903".into());
+    let with = summary(&stamped);
+    assert_eq!(with[SEND_LEDGER_ID_KEY], "4611686018427387903");
+    assert_eq!(with[SEND_SEGMENT_IDS_KEY], "11,12");
+    assert_eq!(
+        with[SEND_SEGMENT_DIGESTS_KEY],
+        format!(
+            "{},{}",
+            BoundMemberStamps::member_digest(11, 1, &sha256(b"[[20]]")),
+            BoundMemberStamps::member_digest(12, 2, &sha256(b"[[21],[22]]"))
+        )
+    );
+    assert!(!with.contains_key(LEDGER_ID_KEY));
+
+    let without = summary(&claim());
+    for key in [
+        SEND_LEDGER_ID_KEY,
+        SEND_SEGMENT_IDS_KEY,
+        SEND_SEGMENT_DIGESTS_KEY,
+    ] {
+        assert!(!without.contains_key(key), "{key}");
+    }
+    let mut stripped = with.clone();
+    for key in [
+        SEND_LEDGER_ID_KEY,
+        SEND_SEGMENT_IDS_KEY,
+        SEND_SEGMENT_DIGESTS_KEY,
+    ] {
+        stripped.remove(key);
+    }
+    assert_eq!(
+        stripped.keys().collect::<Vec<_>>(),
+        without.keys().collect::<Vec<_>>()
+    );
+}
+
+/// A stamped claim holds 1 to 256 ascending members; anything else is
+/// refused before the catalog is read or an object written.
+#[test]
+fn a_stamped_claim_beyond_256_members_is_refused_before_any_io() {
+    let remote = FakeProviders::start();
+    let mut publisher = publisher(target(&remote.endpoint())).unwrap();
+    // Room for 257 one-row members, so only the stamp cap can refuse.
+    publisher.limits.captured_rows = 4096;
+    publisher.limits.captured_bytes = 64 * 1024;
+    let mut claim = claim();
+    claim.ledger_id = Some("42".into());
+    let members = |count: i64| -> Vec<CapturedMember> {
+        (1..=count)
+            .map(|segment_id| CapturedMember {
+                segment_id,
+                row_count: 1,
+                payload: b"[[1]]".to_vec(),
+            })
+            .collect()
+    };
+    let over = members(257);
+    assert!(matches!(
+        publisher.prepare(&claim, &over),
+        Err(StorageError::Conflict(message)) if message.contains("1 to 256")
+    ));
+    let mut unordered = members(2);
+    unordered.reverse();
+    assert!(matches!(
+        publisher.prepare(&claim, &unordered),
+        Err(StorageError::Conflict(message)) if message.contains("1 to 256")
+    ));
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [] as [String; 0]);
+    assert_eq!(state.object_writes, [] as [String; 0]);
+    assert_eq!(state.posts, [] as [Value; 0]);
+}
+
+/// Stamp the fixture's head, snapshot 100, as a bound carrier of operation
+/// 77, with the true digest of its manifest list.
+fn stamp_head(remote: &FakeProviders, digest: &str) {
+    let mut state = remote.state.lock().unwrap();
+    let manifest_list = hex_digest(sha256(&state.objects[PARENT_PATH]));
+    state.catalog["metadata"]["snapshots"][0]["summary"] = json!({
+        "operation": "append",
+        "pgdatalake.operation-id": Uuid::from_u128(77).to_string(),
+        "pgdatalake.input-sha256": digest,
+        "pgdatalake.manifest-list-sha256": manifest_list,
+    });
+}
+
+/// As `stamp_head`, with the carrier's manifest list a copy of the parent's
+/// under its own name, which the fake serves to the lookup role.
+fn stamp_head_for_lookup(remote: &FakeProviders, digest: &str) {
+    let mut state = remote.state.lock().unwrap();
+    let list = state.objects[PARENT_PATH].clone();
+    let manifest_list = hex_digest(sha256(&list));
+    state.objects.insert(CARRIER_PATH.into(), list);
+    let head = &mut state.catalog["metadata"]["snapshots"][0];
+    head["manifest-list"] = json!(format!("{ROOT}/metadata/carrier.avro"));
+    head["summary"] = json!({
+        "operation": "append",
+        "pgdatalake.operation-id": Uuid::from_u128(77).to_string(),
+        "pgdatalake.input-sha256": digest,
+        "pgdatalake.manifest-list-sha256": manifest_list,
+    });
+}
+
+const CARRIER_PATH: &str = "/fixture/warehouse/events/metadata/carrier.avro";
+
+/// 04b, "A lost tail on a bound table": a carrier on main whose input digest
+/// is the claim's already holds these members, here under another operation
+/// (the tail took the claim). Preparation rebuilds the proposal from it after
+/// the one load, writes no object, and makes no POST. The proposal cannot be
+/// submitted. The lookup role then confirms it against the catalog and the
+/// carrier's manifest list, as it confirms an attempt whose reply was lost.
+#[test]
+fn a_carrier_holding_the_members_is_recorded_and_confirmed_by_lookup() {
+    let remote = FakeProviders::start();
+    let (hint, mut claim) = acquired_send();
+    stamp_head_for_lookup(&remote, &hex_digest(claim.identity.input_digest));
+    claim.chain = Some(PublicationChain::default());
+    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let carried = prepare_publication_send(
+        &publisher,
+        hint,
+        &claim,
+        &[member()],
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(carried.carried());
+    let request = carried.request();
+    assert_eq!(
+        (request.expected_parent(), request.snapshot_id()),
+        (None, 100)
+    );
+    let intent = AuthorizedPublication {
+        identity: carried.identity(),
+        expected_parent: request.expected_parent(),
+        snapshot_id: request.snapshot_id(),
+        request_digest: request.request_digest(),
+        request_body: request.request_body(),
+    };
+    assert!(intent.matches_retained_request());
+    {
+        let state = remote.state.lock().unwrap();
+        assert_eq!(state.reads, [ROUTE]);
+        assert_eq!(state.object_reads, [] as [String; 0]);
+        assert_eq!(state.object_writes, [] as [String; 0]);
+    }
+
+    // The lookup role, with its own credentials, confirms the carrier.
+    let verifier = publisher_for(target(&remote.endpoint()), PublicationPurpose::Lookup).unwrap();
+    let body = request.request_body().to_vec();
+    let digest = request.request_digest();
+    let mut reserved = claim;
+    reserved.state = ClaimState::Reserved(RetainedAttempt {
+        expected_parent: None,
+        snapshot_id: 100,
+        request_digest: digest,
+        request_body: Some(body.clone()),
+    });
+    let confirmed = verifier
+        .lookup(
+            &reserved,
+            AuthorizedPublication {
+                request_body: &body,
+                ..intent
+            },
+        )
+        .unwrap();
+    assert_eq!(confirmed, PublicationLookup::Accepted { snapshot_id: 100 });
+
+    // It is never submitted.
+    let authorization = NativeSendAuthorization {
+        operation_id: intent.identity.operation_id,
+        owner_generation: carried.owner_generation(),
+        input_digest: intent.identity.input_digest,
+        parent: None,
+        snapshot: 100,
+        proposal_digest: digest,
+    };
+    assert!(carried.into_authorized_request(&authorization).is_none());
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.object_reads, [CARRIER_PATH]);
+    assert_eq!(state.posts, [] as [Value; 0]);
+}
+
+/// A carrier this ledger can neither verify nor attribute refuses the send
+/// before any object is written, and the refusal names it.
+#[test]
+fn a_carrier_this_ledger_cannot_attribute_refuses_before_any_write() {
+    let remote = FakeProviders::start();
+    let (hint, mut claim) = acquired_send();
+    stamp_head(&remote, &"11".repeat(32));
+    claim.chain = Some(PublicationChain::default());
+    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let failure = prepare_publication_send(
+        &publisher,
+        hint,
+        &claim,
+        &[member()],
+        &AtomicBool::new(false),
+    )
+    .expect_err("nothing is known, so the head is judged and refused");
+    assert_eq!(failure.stage, "carrier_ahead");
+    let ahead = failure
+        .source
+        .downcast_ref::<CarrierAhead>()
+        .expect("the refusal names the carrier");
+    assert_eq!(ahead.snapshot, 100);
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [ROUTE]);
+    assert_eq!(state.object_reads, [] as [String; 0]);
+    assert_eq!(state.object_writes, [] as [String; 0]);
+    assert_eq!(state.posts, [] as [Value; 0]);
+}
+
+/// In ordinary operation the head is this ledger's own last publication, the
+/// anchor of a fresh enrollment, or a carrier another writer left. None
+/// refuses: the proposal is prepared exactly as without the walk.
+#[test]
+fn a_verified_head_the_anchor_or_another_writers_carrier_never_refuses() {
+    for (chain, stamped) in [
+        (
+            PublicationChain {
+                anchor: None,
+                verified: vec![100],
+            },
+            true,
+        ),
+        (
+            PublicationChain {
+                anchor: Some(100),
+                verified: Vec::new(),
+            },
+            true,
+        ),
+        (PublicationChain::default(), false),
+    ] {
+        let remote = FakeProviders::start();
+        let (hint, mut claim) = acquired_send();
+        if stamped {
+            stamp_head(&remote, &"11".repeat(32));
+        }
+        claim.chain = Some(chain.clone());
+        let publisher = publisher(target(&remote.endpoint())).unwrap();
+        let prepared = proposal(
+            prepare_publication_send(
+                &publisher,
+                hint,
+                &claim,
+                &[member()],
+                &AtomicBool::new(false),
+            )
+            .unwrap(),
+        );
+        assert_eq!(prepared.request().expected_parent(), Some(100));
+        let state = remote.state.lock().unwrap();
+        assert_eq!(state.reads, [ROUTE]);
+        assert_eq!(state.object_writes.len(), 3);
+        assert_eq!(state.posts, [] as [Value; 0]);
+    }
+}
+
+/// main holds 44, whose parent is 43, whose parent is 42. Each snapshot's
+/// summary is given per test.
+fn chained(summaries: &[Option<Value>; 3]) -> TableMetadata {
+    serde_json::from_value(json!({
+        "format-version": 2, "table-uuid": Uuid::from_u128(1),
+        "location": "s3://w/t", "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+        "last-sequence-number": 3, "current-snapshot-id": 44,
+        "snapshots": (0..3).map(|index| {
+            let mut snapshot = json!({
+                "snapshot-id": 44 - index as i64, "timestamp-ms": index, "sequence-number": 3 - index,
+                "manifest-list": format!("s3://w/t/metadata/snap-{}.avro", 44 - index as i64),
+            });
+            if index < 2 {
+                snapshot["parent-snapshot-id"] = json!(43 - index as i64);
+            }
+            if let Some(summary) = &summaries[index] {
+                snapshot["summary"] = summary.clone();
+            }
+            snapshot
+        }).collect::<Vec<_>>()
+    }))
+    .unwrap()
+}
+
+fn bound_carrier(operation: u128, digest: [u8; 32]) -> Value {
+    json!({"operation": "append", "pgdatalake.operation-id": Uuid::from_u128(operation).to_string(),
+           "pgdatalake.input-sha256": hex_digest(digest), "pgdatalake.manifest-list-sha256": "00"})
+}
+
+/// The carrier a walk found, as its snapshot id and parent.
+fn carried_at(outcome: CarrierOnMain) -> Option<(i64, Option<i64>)> {
+    match outcome {
+        CarrierOnMain::Carried(snapshot) => {
+            Some((snapshot.snapshot_id, snapshot.parent_snapshot_id))
+        }
+        _ => None,
+    }
+}
+
+/// 04b, "A lost tail on a bound table": the dispatcher's walk starts at the
+/// head and stops at the first snapshot verified in this lineage or at the
+/// anchor, whichever it meets first. Only a carrier the bound transport
+/// stamped is judged; another writer's is passed over.
+#[test]
+fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
+    let identity = PublicationIdentity {
+        operation_id: Uuid::from_u128(6),
+        table_uuid: Uuid::from_u128(5),
+        input_digest: [3; 32],
+    };
+    let foreign = || bound_carrier(77, [7; 32]);
+    let mine = || bound_carrier(6, [3; 32]);
+    let chain = |anchor: Option<i64>, verified: &[i64]| PublicationChain {
+        anchor,
+        verified: verified.to_vec(),
+    };
+    let clear = CarrierOnMain::Clear;
+
+    // Nothing is known: a bound carrier at the head is judged.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), None, None]),
+            &chain(None, &[]),
+            None,
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // The head is this ledger's: clear, whatever lies below it.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), Some(foreign()), Some(foreign())]),
+            &chain(None, &[44]),
+            None,
+        ),
+        clear
+    );
+    // So is the anchor of a fresh enrollment.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), None, None]),
+            &chain(Some(44), &[]),
+            None,
+        ),
+        clear
+    );
+    // A verified snapshot below a foreign head does not save the head.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(foreign()), None, Some(foreign())]),
+            &chain(None, &[42]),
+            None,
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // The lost carrier is the head: adopted, also under a new anchor below it.
+    for chain in [chain(None, &[]), chain(Some(43), &[42])] {
+        assert_eq!(
+            carried_at(carrier_on_main(
+                &identity,
+                &chained(&[Some(mine()), None, None]),
+                &chain,
+                None,
+            )),
+            Some((44, Some(43)))
+        );
+    }
+    // The tail took the claim as well: the carrier names another operation.
+    assert_eq!(
+        carried_at(carrier_on_main(
+            &identity,
+            &chained(&[Some(bound_carrier(99, [3; 32])), None, None]),
+            &chain(None, &[]),
+            None,
+        )),
+        Some((44, Some(43)))
+    );
+    // Naming the operation is not evidence: the digest must match.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(bound_carrier(6, [9; 32])), None, None]),
+            &chain(None, &[]),
+            None,
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // A legacy carrier is not the bound transport's: passed over, as the
+    // send builds on it today.
+    let mut legacy = bound_carrier(77, [3; 32]);
+    legacy["pgdatalake.ledger-id"] = json!("L");
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(legacy), None, None]),
+            &chain(None, &[]),
+            None,
+        ),
+        clear
+    );
+    // Neither is a snapshot another writer left, even above a lost carrier
+    // of this ledger: the walk passes it over and finds the carrier below.
+    for other in [json!({"operation": "append"}), json!({})] {
+        let unstamped: TableMetadata = serde_json::from_value(json!({
+            "format-version": 2, "table-uuid": Uuid::from_u128(1),
+            "location": "s3://w/t", "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "last-sequence-number": 3, "current-snapshot-id": 44,
+            "snapshots": [
+                {"snapshot-id": 44, "timestamp-ms": 0, "sequence-number": 3,
+                 "manifest-list": "s3://w/t/metadata/snap-44.avro",
+                 "parent-snapshot-id": 43, "summary": other},
+                {"snapshot-id": 43, "timestamp-ms": 1, "sequence-number": 2,
+                 "manifest-list": "s3://w/t/metadata/snap-43.avro",
+                 "parent-snapshot-id": 42, "summary": mine()},
+                {"snapshot-id": 42, "timestamp-ms": 2, "sequence-number": 1,
+                 "manifest-list": "s3://w/t/metadata/snap-42.avro"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            carried_at(carrier_on_main(
+                &identity,
+                &unstamped,
+                &chain(None, &[]),
+                None
+            )),
+            Some((43, Some(42)))
+        );
+        assert_eq!(
+            carrier_on_main(&identity, &unstamped, &chain(None, &[43]), None),
+            clear,
+            "a lost carrier this lineage verified ends the walk"
+        );
+    }
+    // An empty table has nothing to judge.
+    let empty: TableMetadata = serde_json::from_value(json!({
+        "format-version": 2, "table-uuid": Uuid::from_u128(1),
+        "location": "s3://w/t", "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+        "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
+    }))
+    .unwrap();
+    assert_eq!(
+        carrier_on_main(&identity, &empty, &chain(None, &[]), None),
+        clear
+    );
+}
+
+/// 04b, "A lost tail on a bound table", stage 3: a carrier this ledger
+/// stamped is judged member by member. A member it lists with that member's
+/// own digest is already in the lake and is adopted there; one it does not
+/// list still has to be sent. A carrier without this ledger's well-formed
+/// stamps is refused, as before, because there is nothing to judge it by.
+#[test]
+fn a_carrier_of_this_ledger_is_judged_member_by_member() {
+    use crate::catalog::publication::{
+        sha256, BoundMemberStamps, SEND_LEDGER_ID_KEY, SEND_SEGMENT_DIGESTS_KEY,
+        SEND_SEGMENT_IDS_KEY,
+    };
+
+    let identity = PublicationIdentity {
+        operation_id: Uuid::from_u128(6),
+        table_uuid: Uuid::from_u128(5),
+        input_digest: [3; 32],
+    };
+    let chain = PublicationChain {
+        anchor: None,
+        verified: vec![],
+    };
+    let first = sha256(b"[[20]]");
+    let second = sha256(b"[[21],[22]]");
+    let stamps = BoundMemberStamps::from_members("42", &[(11, 1, first), (12, 2, second)]).unwrap();
+    let d11 = BoundMemberStamps::member_digest(11, 1, &first);
+    let d12 = BoundMemberStamps::member_digest(12, 2, &second);
+    let zeros = "0".repeat(16);
+
+    // A carrier summary of this ledger, listing the given ids and digests.
+    let carrier = |ledger: &str, ids: &str, digests: String| {
+        let mut summary = bound_carrier(77, [7; 32]);
+        summary[SEND_LEDGER_ID_KEY] = json!(ledger);
+        summary[SEND_SEGMENT_IDS_KEY] = json!(ids);
+        summary[SEND_SEGMENT_DIGESTS_KEY] = json!(digests);
+        summary
+    };
+    let judge = |head: Value, below: Option<Value>| {
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(head), below, None]),
+            &chain,
+            Some(&stamps),
+        )
+    };
+
+    // One of the two members is already in the lake, beside a segment this
+    // claim does not name: that member is adopted, the other still goes.
+    assert_eq!(
+        judge(carrier("42", "11,99", format!("{d11},{zeros}")), None),
+        CarrierOnMain::Adopted {
+            snapshot: 44,
+            carried: vec![11]
+        }
+    );
+    // Both members, under a whole-list digest that is not this claim's: the
+    // cut took a member's row, so the claim is smaller than the carrier.
+    assert_eq!(
+        judge(carrier("42", "11,12", format!("{d11},{d12}")), None),
+        CarrierOnMain::Adopted {
+            snapshot: 44,
+            carried: vec![11, 12]
+        }
+    );
+    // None of this claim's members: the carrier is passed over, and with
+    // nothing below it the send proceeds.
+    assert_eq!(
+        judge(carrier("42", "99,100", format!("{zeros},{zeros}")), None),
+        CarrierOnMain::Clear
+    );
+    // Passing over is not stopping: a carrier below it is still judged.
+    assert_eq!(
+        judge(
+            carrier("42", "99,100", format!("{zeros},{zeros}")),
+            Some(carrier("42", "12", d12.clone()))
+        ),
+        CarrierOnMain::Adopted {
+            snapshot: 43,
+            carried: vec![12]
+        }
+    );
+    // The right id with the wrong digest is not this member's row.
+    assert_eq!(
+        judge(carrier("42", "11", zeros.clone()), None),
+        CarrierOnMain::Clear
+    );
+    // Another ledger's carrier, an unstamped one, and malformed lists are
+    // refused: none of them can be judged member by member.
+    for head in [
+        carrier("43", "11", d11.clone()),
+        bound_carrier(77, [7; 32]),
+        carrier("42", "11,11", format!("{d11},{d11}")),
+        carrier("42", "12,11", format!("{d12},{d11}")),
+        carrier("42", "11", d11.to_uppercase()),
+        carrier("42", "11,12", d11.clone()),
+        carrier("42", "011", d11.clone()),
+        carrier("0", "11", d11.clone()),
+    ] {
+        assert_eq!(
+            judge(head, None),
+            CarrierOnMain::Refused { snapshot: 44 },
+            "a carrier that cannot be judged member by member is refused"
+        );
+    }
+    // A job that names no ledger is not judged member by member at all.
+    assert_eq!(
+        carrier_on_main(
+            &identity,
+            &chained(&[Some(carrier("42", "11", d11.clone())), None, None]),
+            &chain,
+            None
+        ),
+        CarrierOnMain::Refused { snapshot: 44 }
+    );
+    // What the ledger already verified, and its anchor, still stop the walk
+    // before any carrier is judged.
+    for known in [
+        PublicationChain {
+            anchor: None,
+            verified: vec![44],
+        },
+        PublicationChain {
+            anchor: Some(44),
+            verified: vec![],
+        },
+    ] {
+        assert_eq!(
+            carrier_on_main(
+                &identity,
+                &chained(&[Some(carrier("43", "11", d11.clone())), None, None]),
+                &known,
+                Some(&stamps)
+            ),
+            CarrierOnMain::Clear
+        );
+    }
 }

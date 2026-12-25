@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Published run input, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "installation", "run_id", "intent_sha256", "selection", "inputs"],
+  "properties": {
+    "version": {"const": 1},
+    "installation": {"$ref": "#/$defs/text"},
+    "run_id": {"$ref": "#/$defs/text"},
+    "intent_sha256": {"$ref": "#/$defs/digest"},
+    "selection": {
+      "oneOf": [
+        {"$ref": "#/$defs/exact_or_current"},
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "publisher", "name", "revision"],
+          "properties": {
+            "kind": {"const": "release"}, "publisher": {"$ref": "#/$defs/text"},
+            "name": {"$ref": "#/$defs/text"}, "revision": {"$ref": "#/$defs/text"}
+          }
+        }
+      ]
+    },
+    "inputs": {
+      "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"},
+      "additionalProperties": {"$ref": "#/$defs/input"}
+    }
+  },
+  "$defs": {
+    "exact_or_current": {
+      "type": "object", "additionalProperties": false, "required": ["kind"],
+      "properties": {"kind": {"enum": ["exact", "current"]}}
+    },
+    "current_source": {
+      "if": {"properties": {"selection": {"properties": {"kind": {"const": "current"}}}}},
+      "then": {"properties": {"inputs": {"additionalProperties": {"properties": {"resolved_by": {"const": "catalog"}}}}}}
+    },
+    "request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "selection", "inputs"],
+      "properties": {
+        "version": {"const": 1},
+        "selection": {
+          "oneOf": [
+            {"$ref": "#/$defs/exact_or_current"},
+            {
+              "type": "object", "additionalProperties": false, "required": ["kind", "publisher", "name"],
+              "properties": {
+                "kind": {"const": "release"}, "publisher": {"$ref": "#/$defs/text"},
+                "name": {"$ref": "#/$defs/text"}, "revision": {"$ref": "#/$defs/text"}
+              }
+            }
+          ]
+        },
+        "inputs": {
+          "type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"},
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false,
+            "required": ["resolved_by", "authority", "profile", "binding_id", "generation", "table_uuid", "ref", "field_ids"],
+            "properties": {
+              "resolved_by": {"$ref": "#/$defs/input/properties/resolved_by"},
+              "authority": {"$ref": "#/$defs/text"}, "profile": {"$ref": "#/$defs/text"},
+              "binding_id": {"$ref": "#/$defs/text"}, "generation": {"$ref": "#/$defs/input/properties/generation"},
+              "table_uuid": {"$ref": "#/$defs/input/properties/table_uuid"}, "ref": {"$ref": "#/$defs/text"},
+              "field_ids": {"$ref": "#/$defs/input/properties/field_ids"},
+              "snapshot_id": {"$ref": "#/$defs/input/properties/snapshot_id"},
+              "metadata_identity": {"$ref": "#/$defs/input/properties/metadata_identity"}
+            },
+            "allOf": [{"$ref": "#/$defs/input/allOf/0"}, {"$ref": "#/$defs/input/allOf/1"}]
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"selection": {"properties": {"kind": {"const": "exact"}}}}},
+          "then": {"properties": {"inputs": {"additionalProperties": {
+            "required": ["snapshot_id"],
+            "if": {"properties": {"resolved_by": {"const": "static_metadata"}}},
+            "then": {"required": ["metadata_identity"]}
+          }}}},
+          "else": {"properties": {"inputs": {"additionalProperties": {
+            "not": {"anyOf": [{"required": ["snapshot_id"]}, {"required": ["metadata_identity"]}]}
+          }}}}
+        },
+        {"$ref": "#/$defs/current_source"}
+      ]
+    },
+    "text": {"type": "string", "pattern": "\\S", "not": {"pattern": "[\\uD800-\\uDFFF]"}},
+    "digest": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
+    "input": {
+      "type": "object", "additionalProperties": false,
+      "required": ["resolved_by", "authority", "profile", "binding_id", "generation", "table_uuid",
+                   "ref", "snapshot_id", "schema_id", "field_ids", "metadata_identity"],
+      "properties": {
+        "resolved_by": {"enum": ["catalog", "static_metadata"]},
+        "authority": {"$ref": "#/$defs/text"}, "profile": {"$ref": "#/$defs/text"},
+        "binding_id": {"$ref": "#/$defs/text"}, "generation": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+        "table_uuid": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f-]{36}$"},
+        "ref": {"$ref": "#/$defs/text"},
+        "snapshot_id": {"type": ["null", "string"], "pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+        "schema_id": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+        "field_ids": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
+        "metadata_identity": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "value"],
+          "properties": {
+            "kind": {"enum": ["sha256", "manifest_list_sha256", "provider_revision"]},
+            "value": {"$ref": "#/$defs/text"}
+          },
+          "if": {"properties": {"kind": {"enum": ["sha256", "manifest_list_sha256"]}}},
+          "then": {"properties": {"value": {"$ref": "#/$defs/digest"}}}
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"resolved_by": {"const": "static_metadata"}}},
+          "then": {"properties": {"metadata_identity": {"properties": {"kind": {"const": "sha256"}}}}}
+        },
+        {
+          "if": {"properties": {"snapshot_id": {"type": "null"}}},
+          "then": {"properties": {"metadata_identity": {"properties": {"kind": {"enum": ["sha256", "provider_revision"]}}}}}
+        }
+      ]
+    }
+  },
+  "allOf": [{"$ref": "#/$defs/current_source"}]
+}

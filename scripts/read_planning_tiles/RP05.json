@@ -1,0 +1,38 @@
+{
+  "title": "Identifier continuations",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "setting": {
+      "reason": "A combining mark in a fixture macro creates a spurious cost setting.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\n#define PROBE_RATE q\u0301cpu_tuple_cost\n",
+          "control": "\n#define PROBE_RATE qxcpu_tuple_cost\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:36: a macro names a core cost setting (cpu_tuple_cost); read costs come from lakehouse_read_cost in read_planning.c"
+      ],
+      "desired": []
+    },
+    "call": {
+      "reason": "A combining mark in a fixture identifier mimics a call; the real entry point calls the model.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "lakehouse_read_size(",
+          "probe": "q\u0301lakehouse_read_size(",
+          "control": "qxlakehouse_read_size("
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    }
+  }
+}

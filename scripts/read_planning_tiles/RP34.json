@@ -1,0 +1,45 @@
+{
+  "title": "Identifier spelling in model headers",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "mark": {
+      "reason": "A combining mark in the fixture array name hides its bound tag.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "probe": "extern int (model_q\u0301[sizeof(struct ExtentTag *)]);\n",
+          "control": "extern int (model_qx[sizeof(struct ExtentTag *)]);\n"
+        },
+        {
+          "file": "other.h",
+          "text": "#define ExtentTag replacement\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "other.h:1: a macro is named like the model's ExtentTag; a use of that name would not reach the model"
+      ]
+    },
+    "suffix": {
+      "reason": "A GNU dollar suffix forms a distinct macro identifier.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "read_planning.h",
+          "text": "extern int model_knob;\n"
+        },
+        {
+          "file": "other.h",
+          "probe": "#define model_knob$probe 1\n",
+          "control": "#define model_knob_probe 1\n"
+        }
+      ],
+      "known": [
+        "other.h:1: a macro is named like the model's model_knob; a use of that name would not reach the model"
+      ],
+      "desired": []
+    }
+  }
+}

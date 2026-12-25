@@ -1,0 +1,8 @@
+# Python 3.12. Optional DuckDB generator is used only to build the input.
+boto3==1.41.5
+botocore==1.41.5
+duckdb==1.4.4
+numpy==1.26.4
+pyarrow==20.0.0
+pyiceberg[sql-sqlite]==0.10.0
+SQLAlchemy==2.1.10

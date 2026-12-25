@@ -13,10 +13,37 @@ The default-off four-slot reader reached the local 1,000-request gate on
 SF10 guarded q9. The first bounded continuation finishes a projected chunk
 when its remaining tail fits the 256 KiB and 1 MiB limits. This saved 110
 further requests against the 64 KiB prototype, with the same bytes on
-both the full q9 and short LIMIT control. Independent phase measurements
-point to PostgreSQL row materialization for full-coverage scans. R4 owns
-that experiment. On selective joins like q35, a complete date-key bound
-removes most scan and slot work before byte scheduling. R5 owns that path.
+both the full q9 and short LIMIT control. Independent phase measurements point to PostgreSQL row materialization for
+full-coverage scans. R4 owns that work (landed 2026-12-12, Gap 2c): the typed
+batch ABI adds `BatchKind::Decimal64 = 9`, an `int64` unscaled value per row
+with the column's `decimal_scale >= 0`, delivered when every non-null value in
+the batch's live rows, those the reader's row filter and the deletes leave,
+fits in `int64`. The scan turns such a column into a `numeric`
+through `int64_div_fast_to_numeric` when the attribute is an unconstrained
+`numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the
+column's scale and every value in the live rows below `10^P` in absolute value;
+anything else (a value outside `int64`, a declared precision above 18, another
+scale, a value the precision excludes) is rendered and goes through
+`numeric_in`, so rounding and the `22003` error stay those of the text path.
+*(Superseded 2026-12-23: every row of the batch counted, live or not.)*
+For unscoped reads an Arrow `Date64` hint yields raw milliseconds in both
+row and batch decoding, including equality-delete matching. A hint on a
+physical INT64 remains insufficient to bind an Iceberg date by field ID.
+
+The reader hoists Arrow array downcasts out of per-row loops, and the scan
+fills its slot with `ExecStoreVirtualTuple` over the compact projected-column
+list (`proj_attnos`) in a per-row `row_cxt` arena instead of forming a heap
+tuple across all table attributes. Datums live until the executor's next
+fetch, as they did before. Two things a virtual slot changes for a lakehouse
+foreign table: reading a transaction system column (`xmin`, `cmin`, `xmax`,
+`cmax`) now fails with `0A000`, `ctid` resolves to the invalid tid
+`(4294967295,0)` and `tableoid` still resolves — matching `file_fdw` for all
+of them — where the heap slot returned meaningless transaction-ID values; and
+`pg_column_size` reports the in-memory datum (a 4-byte header), not the short
+header a stored tuple would use, three bytes more per packable (short-able,
+≤127-byte) varlena value. On selective joins like q35, a
+complete date-key bound removes most scan and slot work before byte scheduling.
+R5 owns that path.
 Sequence production batch-consumer changes after [E1](02d-embedded-published-reader.md#work-packages-and-integration-order) so both changes preserve empty selections and interrupts. [Evidence and scope](../21-cache-performance-plan.md#finishing-a-nearly-consumed-projected-chunk)
 
 ```mermaid
@@ -42,6 +69,12 @@ the receipt location. Label each item as measured, proposed, or pending.
 Include the first unmet stop condition when handing off a blocked package.
 
 ## Within-scan range prefetch
+
+**2026-12-21.** The [control precedence](02e-read-window-policy.md#which-control-wins-2026-12-21)
+applies at dispatch. Earlier code let a shared profiling label admit
+every coalesced window together on a continued group when width exceeded
+one. Bound those requests by the resolved width. Preserve the separately
+admitted small first batch and its independent maximum of four windows.
 
 The shared Rust Parquet reader can overlap bounded range-window GETs inside a
 single open file once continuation is observed (`lakehouse.range_prefetch_concurrency` (the gap-closure program previously called this `range_prefetch_depth`; the shipped name is authoritative),
@@ -71,6 +104,14 @@ lookahead windows, and touching pairs stay strictly within the existing 4 MiB
 per-open-file budget. First-pull (`LIMIT 1`) wire parity is preserved under
 `auto` and `budgeted` modes, and revocation (`401`/`403`) or cancellation
 (`57014`) fails closed across the entire wave.
+
+**Measured on the shipped q35 (2026-12-12).** With 4 the default, 1 was
+slower on all four cells on dataserver3: by 7.7% to 8.7% on three, with no
+overlap between the five samples' ranges (the bound SF10 statement 46.5 s
+against 50.2 s), and by 4.2% on the unbound SF10 statement, with overlap;
+16 was within 1.6% of 4 on every cell ([matrix record](fixtures/q35-request-geometry-matrix.json)). At the earlier commit
+`19e99e08f5d`, where 1 was the default, 4 cut the bound SF10 median by
+29.7% and the range GETs by 22% at the same bytes.
 
 ## Bounded range overlap
 
@@ -213,8 +254,8 @@ tests for this experiment. Preserve the existing coalescer admission.
    controlled fixture.
 4. Reconcile the range profile with the recorder and save the result
    digest, module digest, active pins, flags, PID, request/status counts,
-   bytes, sample count, median and min/max. Use five alternating pairs
-   per query and a consistent cache and profiler mode. Don't compute
+   bytes, sample count, median and min/max. Use three alternating pairs
+   per query ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)) and a consistent cache and profiler mode. Don't compute
    p95 or p99 from this sample count.
 
 Run from a configured clean worktree:
@@ -263,7 +304,7 @@ this work package.
    the relevant shape. Run the R1 controls with the candidate on/off
    using the same pins and module. Require `<= 1,000` total ranged
    attempts and `<= 1.05x` total ranged bytes on SF10 q9, identical
-   digests, and a lower five-pair median. Keep SF1 q1 full-scan bytes
+   digests, and a lower three-sample median ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Keep SF1 q1 full-scan bytes
    at or below baseline and report the cold `LIMIT 1` byte delta.
    A first continuation may fetch at most its explicit tail budget.
 4. If no candidate passes, retain the 64 KiB default-off prototype and
@@ -293,6 +334,15 @@ and the existing retained-window cap. This experiment used an opt-in server buil
 [Matched qualification receipt](fixtures/parquet-budgeted-continuation.json)
 
 ### Touching columns in a later file
+
+**2026-12-13 amendment.** [Bulk](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13)
+can use these runs on the first demanded file. For any eligible touching run,
+intersect its validated span with the data prefix of this open's footer tail.
+Only bytes inside that run survive admission. Fetch its missing prefix once,
+or skip the GET when fully covered. Charge the entire run to the existing
+window budget. A queued tail occupies its original footer slot until parsing.
+Never take bytes from a different open, bridge gaps or retain unrelated
+payloads. A cold default first pull still gets the exact footer.
 
 The initial batch of a wide scan already reads prefixes of the projected
 chunks. Joining their full spans after that batch can download the prefixes
@@ -463,7 +513,7 @@ The existing Arrow batch ABI supplies values and live indices.
    requests. Test a cursor across suspension, rescan and cancellation.
    Verify stock and fork rows, multiplicities, permissions and digest.
 4. Keep storage and planner settings fixed. The proposed go/no-go gate
-   is smaller per-row slot work and a lower five-pair q9 median, with
+   is smaller per-row slot work and a lower three-sample q9 median, with
    995 ranged requests, the same byte totals, no added spill and no
    regression in the q1 and LIMIT controls. A failed slot or lifetime
    test keeps the heap path. Repeat at the approved provider and scale
@@ -527,8 +577,11 @@ deletes need a separate same-cut identity and multiplicity comparison.
    partition. Exercise duplicates, NULLs, empty partitions, out-of-order
    completion, early close, unknown statistics and changed parameters.
    Compare the result bag against an exhaustive scan. Every surviving task
-   appears once per scan and an incomplete domain retains the ordinary
-   coverage. When a file-level predicate reaches the Parquet cursor, use its
+   appears once per scan. Choose ordinary coverage when the host lacks a
+   complete producer. Once the host commits to the [partitioned build
+   protocol](02d-embedded-published-reader.md#physical-tile-selection), missing
+   or repeated completions and late producer failures abort preparation.
+   When a file-level predicate reaches the Parquet cursor, use its
    original-position contract for position deletes and deletion vectors. Any
    host path exposing tuple identities still needs its own admission and tests.
 2. **Deliver a real build dependency.** Start with one backend on the stock
@@ -575,6 +628,8 @@ and granted concurrency under the telemetry policy. Keep key values and
 object identities out of user-facing optimization diagnostics.
 
 ## Superseded
+
+2026-12-17 · R1 step 4 used five alternating pairs per query, and the range-delivery and slot-work gates compared five-pair medians. RULES §10 now caps a run at three timed samples per arm.
 
 On 2026-12-04 the physical-range contract that admitted only touching
 projected chunks was narrowed to the existing small first-batch coalescer.

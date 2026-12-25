@@ -1,0 +1,54 @@
+{
+  "title": "Model declaration and call lookalikes",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "attributed": {
+      "reason": "A valid attributed fixture price causes spurious diagnostics at its uses.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\tLakehouseReadCost __attribute__((unused)) cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "control": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:12: sets startup_cost from 'cost.startup_cost', but cost is no LakehouseReadCost this function takes from the model",
+        "managed_scan.c:13: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+      ],
+      "desired": []
+    },
+    "partial": {
+      "reason": "An unrelated Unicode fixture call resembles partial costing.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(void) { q\u0301lakehouse_read_cost_partial(0, 0, 0, 0); }\n",
+          "control": "\nvoid f(void) { qxlakehouse_read_cost_partial(0, 0, 0, 0); }\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:36: passes lakehouse_read_cost_partial the cost ['0'], not a LakehouseReadCost its function takes from the model"
+      ],
+      "desired": []
+    },
+    "type": {
+      "reason": "An unrelated Unicode fixture typedef resembles a model alias.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\ntypedef int q\u0301LakehouseReadCost; typedef q\u0301LakehouseReadCost Probe;\n",
+          "control": "\ntypedef int qxLakehouseReadCost; typedef qxLakehouseReadCost Probe;\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:36: may not alias the LakehouseReadCost type"
+      ],
+      "desired": []
+    }
+  }
+}

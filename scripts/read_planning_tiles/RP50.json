@@ -1,0 +1,24 @@
+{
+  "title": "Embed probes in conditionals",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "header": {
+      "reason": "A __has_embed operand is a header-name, not a comment opener.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void probe(Path *p) {\n#if __has_embed(</*>)\n#endif\np->total_cost = cpu_tuple_cost; (void) create_seqscan_path(0, 0, 0, 0);\n/* note */ }\n",
+          "control": "\nstatic void probe(Path *p) {\n#if __has_include(</*>)\n#endif\np->total_cost = cpu_tuple_cost; (void) create_seqscan_path(0, 0, 0, 0);\n/* note */ }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:39: names cpu_tuple_cost; read costs come from lakehouse_read_cost in read_planning.c",
+        "managed_scan.c:39: builds a path core prices (create_seqscan_path); a read's cost comes from lakehouse_read_cost",
+        "managed_scan.c:39: sets total_cost from 'cpu_tuple_cost', not from the model's cost"
+      ]
+    }
+  }
+}

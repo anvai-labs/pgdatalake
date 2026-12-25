@@ -1,3 +1,5 @@
+from copy import deepcopy
+import csv
 import hashlib
 import io
 import json
@@ -11,6 +13,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
+from zipfile import ZipFile
 
 from pinned_receipt import (
     TPCDS_IO_TABLES,
@@ -25,8 +28,10 @@ from pinned_receipt import (
     summarize_samples,
     verify_attachments,
     write_receipt,
+    WARMUP_TAKEN,
 )
 
+import q35_delivery as delivery
 from sweep99 import query_files, summarize
 
 
@@ -190,12 +195,14 @@ class PinnedReceiptTest(unittest.TestCase):
                                workload="shipped_tpcds_q35_pullup", timeout=1, samples=1,
                                oracle="unused", queries="unused", profile_id="fixture")
         oracle = {"tables": {}, "queries": {"query35": {}}}
-        for file_open_settings in ({}, {"lakehouse.file_open_concurrency": "3",
-                                        "lakehouse.file_open_server_limit": "6"}):
-            with self.subTest(file_open_settings=file_open_settings):
+        for file_open_settings, cache_state in (({}, "absent"),
+                                                ({"lakehouse.file_open_concurrency": "3",
+                                                  "lakehouse.file_open_server_limit": "6"}, "exposed")):
+            with self.subTest(file_open_settings=file_open_settings, cache_state=cache_state):
                 conn = MagicMock()
                 cur = conn.cursor.return_value.__enter__.return_value
-                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "0", "off"), (False,)]
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "0", "off"), (cache_state,), (False,)]
+                cache_captured = []
 
                 def settings_rows():
                     query, (requested,) = cur.execute.call_args.args
@@ -205,7 +212,9 @@ class PinnedReceiptTest(unittest.TestCase):
 
                 cur.fetchall.side_effect = settings_rows
 
-                def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin):
+                def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin,
+                                capture_cache):
+                    cache_captured.append(capture_cache)
                     record["status"] = "PASS"
 
                 output = StringIO()
@@ -214,7 +223,13 @@ class PinnedReceiptTest(unittest.TestCase):
                       patch("pinned_receipt.collect_pullup_statistics", return_value={}),
                       patch("pinned_receipt.collect_pullup_samples", side_effect=finish_pair)):
                     self.assertTrue(write_receipt(lambda: conn, args, ("query35",), RuntimeError, output))
-                observed = json.loads(output.getvalue())["observed_settings"]
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["block_cache"], cache_state)
+                self.assertEqual(cache_captured, [cache_state == "exposed"])
+                # the receipt says whether a warmup ran, not what it did to a cache
+                self.assertEqual(receipt["warmup"], "none")
+                self.assertNotIn("cache_state", receipt)
+                observed = receipt["observed_settings"]
                 admitted = {name: value for name, value in observed.items()
                             if name.startswith("lakehouse.file_open_")}
                 self.assertEqual(admitted, file_open_settings)
@@ -238,6 +253,7 @@ class PinnedReceiptTest(unittest.TestCase):
 
     def test_pullup_measurement_alternates_modes_and_requires_distinct_plans(self):
         class Cursor:
+            connection = SimpleNamespace(closed=False)
             def __init__(self, same_plan=False, late_mismatch=False, missing_join=None,
                          initplan=None, cartesian=None, quoted=False, scalar_threshold=False):
                 self.same_plan = same_plan
@@ -358,7 +374,12 @@ class PinnedReceiptTest(unittest.TestCase):
         def samples(n):
             return [{"status": "PASS", "elapsed_seconds": i} for i in range(1, n + 1)]
 
-        self.assertIsNone(summarize_samples(samples(4))["median_seconds"])
+        # RULES §10: three matched samples report a median and a range
+        self.assertIsNone(summarize_samples(samples(2))["median_seconds"])
+        self.assertIsNone(summarize_samples(samples(2))["min_seconds"])
+        three = summarize_samples(samples(3))
+        self.assertEqual((three["median_seconds"], three["min_seconds"], three["max_seconds"]),
+                         (2, 1, 3))
         self.assertEqual(summarize_samples(samples(5))["median_seconds"], 3)
         self.assertIsNone(summarize_samples(samples(99))["p99_seconds"])
         self.assertEqual(summarize_samples(samples(100))["p95_seconds"], 95)
@@ -397,10 +418,15 @@ class ReuseCursor:
     plan other than the shared one, `origin` and `requests` what the nth
     attempt of an arm reads from its ledgers."""
 
-    def __init__(self, effective=None, plans=None, origin=None, requests=None, pid=42):
+    def __init__(self, effective=None, plans=None, origin=None, requests=None, pid=42, cache=None):
+        self.connection = SimpleNamespace(closed=False)
         self.effective, self.plans = effective or {}, plans or {}
         self.origin = origin or (lambda arm, number: ORIGIN[arm])
         self.requests = requests or (lambda arm, number: REQUESTS)
+        # the block cache's counters on the nth read of `cache_stats()`
+        self.cache = cache or (lambda number: (number * 10, number * 2, number * 1000))
+        self.cache_reads = 0
+        self.kinds = []
         self.pid = pid
         self.sets, self.resets, self.explains = [], [], []
         self.reads = {}
@@ -408,6 +434,9 @@ class ReuseCursor:
 
     def execute(self, query, params=None):
         self.query = query
+        for kind in ("origin_stats_reset()", "request_stats_reset()"):
+            if kind in query:
+                self.kinds.append(kind)
         if query.startswith("SET LOCAL lakehouse."):
             self.sets.append(query)
             self.values = {name: value.strip("'") for name, value in
@@ -429,10 +458,16 @@ class ReuseCursor:
             names = re.findall(r"current_setting\('([^']+)'\)", self.query)
             return (self.pid, *(self.effective.get(name, self.values[name]) for name in names))
         if "origin_stats()" in self.query:
+            self.kinds.append("origin_stats()")
             self.reads[self.arm] = self.reads.get(self.arm, 0) + 1
             return (dict(self.origin(self.arm, self.reads[self.arm])),)
         if "request_stats()" in self.query:
+            self.kinds.append("request_stats()")
             return (dict(self.requests(self.arm, self.reads[self.arm])),)
+        if "cache_stats()" in self.query:
+            self.cache_reads += 1
+            self.kinds.append("cache_stats()")
+            return tuple(self.cache(self.cache_reads))
         raise AssertionError(self.query)
 
 
@@ -445,7 +480,7 @@ class ReusePairReceiptTest(unittest.TestCase):
             argv = ["lakehouse_perf.py", "--suite", "tpcds", "--qualification-set", selected,
                     "--fixture-schema", "pinned_bench", "--oracle", "oracle.json", "--receipt", "pair.json",
                     "--source-sha", "0" * 40, "--package-sha256", "0" * 64, "--configuration", "fixture",
-                    "--profile-id", "fixture", "--samples", "5"]
+                    "--profile-id", "fixture", "--samples", "3"]
             with (self.subTest(set=selected), patch.object(sys, "argv", argv),
                   patch("sys.stdout", new_callable=io.StringIO),
                   patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
@@ -456,18 +491,42 @@ class ReusePairReceiptTest(unittest.TestCase):
                 self.assertEqual((args.workload, args.queries),
                                  (workload, str(lakehouse_perf.DEFAULT_SWEEP_QUERIES)))
 
+    def test_cli_defaults_to_three_samples(self):
+        # RULES §10: benchmark and qualification runs record at most three
+        # timed samples per arm, so the runner's default is three.
+        with patch.dict("sys.modules", psycopg2=MagicMock()):
+            import lakehouse_perf
+        argv = ["lakehouse_perf.py", "--suite", "tpcds", "--qualification-set", "q35-pullup",
+                "--fixture-schema", "pinned_bench", "--oracle", "oracle.json", "--receipt", "pair.json",
+                "--source-sha", "0" * 40, "--package-sha256", "0" * 64, "--configuration", "fixture",
+                "--profile-id", "fixture"]
+        with (patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO),
+              patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
+            with self.assertRaises(SystemExit) as stop:
+                lakehouse_perf.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual(run.call_args.args[1].samples, 3)
+        with (patch.object(sys, "argv", argv + ["--samples", "4"]),
+              patch("sys.stderr", new_callable=io.StringIO) as err,
+              patch.object(lakehouse_perf, "run_pinned", return_value=True) as run):
+            with self.assertRaises(SystemExit) as stop:
+                lakehouse_perf.main()
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("at most three timed samples per arm", err.getvalue())
+            run.assert_not_called()
+
     def test_reuse_pair_alternates_arms_and_records_each_attempts_ledgers(self):
         sample = {"status": "PASS", "elapsed_seconds": 1}
         with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()) as run:
             cur = ReuseCursor()
             record = {}
-            collect_reuse_samples(cur, "SELECT 1", {}, 5, True, record,
+            collect_reuse_samples(cur, "SELECT 1", {}, 3, True, record,
                                   capture_origin=True, capture_requests=True)
             self.assertEqual(record["status"], "PASS")
-            self.assertEqual(run.call_count, 12)
+            self.assertEqual(run.call_count, 8)
         # both arms are recorded, then the warmup, each pair and the analyzed plans alternate
         order = [re.search(r"reuse_scope = '(\w+)'", statement)[1] for statement in cur.sets]
-        attempts = [arm for index in range(-1, 5)
+        attempts = [arm for index in range(-1, 3)
                     for arm in (("off", "defaults") if index % 2 == 0 else ("defaults", "off"))]
         self.assertEqual(order[:2] + order[-2:], ["off", "statement"] * 2)
         self.assertEqual([("statement" if arm == "defaults" else arm) for arm in attempts],
@@ -476,15 +535,16 @@ class ReusePairReceiptTest(unittest.TestCase):
             self.assertEqual(dict.fromkeys(re.findall(r"SET LOCAL (\S+) = ", statement)),
                              dict.fromkeys(["lakehouse.reuse_scope", "lakehouse.skip_file_head",
                                             "lakehouse.reuse_metadata", "max_parallel_workers_per_gather"]))
-        self.assertEqual(cur.resets, ["origin_stats_reset()", "request_stats_reset()"] * 12)
+        self.assertEqual(cur.resets, ["origin_stats_reset()", "request_stats_reset()"] * 8)
         self.assertEqual(cur.explains, ["off", "defaults", "off", "defaults"])
         self.assertEqual(record["backend_pid"], 42)
         self.assertEqual(record["origin_counters"], "storage_operations")
         self.assertEqual(record["request_ledger"], "catalog_requests")
         self.assertIs(record["plans_identical"], True)
         for mode, arm in record["arms"].items():
-            # the median follows five matched samples; p95 and p99 need 100
-            self.assertEqual(arm["summary"], {"attempts": 5, "matches": 5, "median_seconds": 1,
+            # three matched samples give a median and a range; p95 and p99 need 100
+            self.assertEqual(arm["summary"], {"attempts": 3, "matches": 3, "median_seconds": 1,
+                                              "min_seconds": 1, "max_seconds": 1,
                                               "p95_seconds": None, "p99_seconds": None})
             self.assertIn("analyzed_plan", arm)
             self.assertEqual(arm["warmup"]["settings"], dict(REUSE_SETS[mode], **REUSE_PINNED))
@@ -497,7 +557,7 @@ class ReusePairReceiptTest(unittest.TestCase):
         self.assertEqual(record["head_predicate"]["arms"],
                          {"defaults": ["head_gets == 0", "range_gets >= 2"],
                           "off": ["head_gets >= 1", "range_gets >= 2"]})
-        self.assertEqual(record["head_predicate"]["attempts_checked"], {"off": 6, "defaults": 6})
+        self.assertEqual(record["head_predicate"]["attempts_checked"], {"off": 4, "defaults": 4})
         self.assertNotIn("failure", record)
 
     def test_reuse_arm_fails_when_a_setting_does_not_take(self):
@@ -627,13 +687,13 @@ class ReusePairReceiptTest(unittest.TestCase):
         before = [("lakehouse.reuse_metadata", "off", "default"),
                   ("lakehouse.reuse_scope", "statement", "default"),
                   ("lakehouse.skip_file_head", "on", "default")]
-        for ledgers, capture in ((("exposed", "exposed"), (True, True)),
-                                 (("exposed", "not granted"), (True, False)),
-                                 (("absent", "exposed"), (False, True))):
-            with self.subTest(ledgers=ledgers):
+        for ledgers, cache_state, capture in ((("exposed", "exposed"), "exposed", (True, True, True)),
+                                              (("exposed", "not granted"), "not granted", (True, False, False)),
+                                              (("absent", "exposed"), "absent", (False, True, False))):
+            with self.subTest(ledgers=ledgers, cache_state=cache_state):
                 conn = MagicMock()
                 cur = conn.cursor.return_value.__enter__.return_value
-                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ledgers]
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), (cache_state,), ledgers]
 
                 def settings_rows():
                     query, (requested,) = cur.execute.call_args.args
@@ -645,8 +705,8 @@ class ReusePairReceiptTest(unittest.TestCase):
                 calls = []
 
                 def finish_pair(cur, query, expected, samples, warmup, record, *, capture_origin,
-                                capture_requests):
-                    calls.append((capture_origin, capture_requests))
+                                capture_requests, capture_cache):
+                    calls.append((capture_origin, capture_requests, capture_cache))
                     record["status"] = "PASS"
 
                 output = StringIO()
@@ -665,12 +725,17 @@ class ReusePairReceiptTest(unittest.TestCase):
                                  {name: {"setting": setting, "source": source} for name, setting, source in before})
                 self.assertEqual(receipt["ledgers"], {"lakehouse.origin_stats()": ledgers[0],
                                                       "lakehouse.request_stats()": ledgers[1]})
+                self.assertEqual(receipt["block_cache"], cache_state)
+                # the receipt says a warmup ran, not that a cache was filled by it
+                self.assertEqual(receipt["warmup"], WARMUP_TAKEN)
+                self.assertNotIn("cache_state", receipt)
                 self.assertEqual(receipt["observed_settings"]["lakehouse.agg_pullup"], "on")
 
         # a server whose pg_settings lacks a reuse setting would echo a placeholder
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
-        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed", "exposed")]
+        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed",),
+                                    ("exposed", "exposed")]
         cur.fetchall.side_effect = [[], before[1:]]
         output = StringIO()
         with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query35": "SELECT 1"})),
@@ -685,6 +750,515 @@ class ReusePairReceiptTest(unittest.TestCase):
                 "SELECT name, setting, source FROM pg_settings WHERE name = ANY(%s) ORDER BY name",
                 (["lakehouse.reuse_metadata", "lakehouse.reuse_scope", "lakehouse.skip_file_head"],))])
         self.assertIn("does not expose the reader reuse settings", json.loads(output.getvalue())["validation_error"])
+
+    def test_failed_attempt_records_available_counters_before_stopping(self):
+        for warmup, status, closed, cleanup in (
+            (True, "RESULT_MISMATCH", False, False),
+            (False, "TIMEOUT", False, False),
+            (False, "ERROR", True, False),
+            (True, "CLEANUP_ERROR", False, True),
+        ):
+            with self.subTest(status=status):
+                cur = ReuseCursor()
+                sample = {"status": status, "elapsed_seconds": 1}
+                if cleanup:
+                    sample["cleanup_error"] = {"sqlstate": "XX000"}
+
+                def fail(*args):
+                    cur.connection.closed = closed
+                    return sample
+
+                record = {}
+                with patch("pinned_receipt.attempt", side_effect=fail):
+                    collect_reuse_samples(cur, "SELECT 1", {}, 1, warmup, record,
+                                          capture_origin=True, capture_requests=True, capture_cache=True)
+                self.assertEqual(record["status"], "FAIL")
+                self.assertIn(status, record["failure"])
+                self.assertNotIn("summary", record["arms"]["off"])
+                if closed or cleanup:
+                    self.assertEqual(cur.cache_reads, 1)
+                    self.assertNotIn("cache", sample)
+                else:
+                    self.assertEqual(sample["cache"], {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+                    self.assertIn("origin", sample)
+                    self.assertIn("requests", sample)
+
+    def test_each_attempt_carries_the_block_cache_counters_when_captured(self):
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 2, True, record,
+                                  capture_origin=True, capture_requests=True, capture_cache=True)
+        self.assertEqual(record["status"], "PASS")
+        # the counters are read just before each attempt and again after its ledgers
+        self.assertEqual(cur.cache_reads, 12)
+        one_attempt = ["cache_stats()", "origin_stats_reset()", "request_stats_reset()", "origin_stats()",
+                       "request_stats()", "cache_stats()"]
+        self.assertEqual(cur.kinds, one_attempt * 6)
+        for mode, arm in record["arms"].items():
+            for observed in [arm["warmup"], *arm["samples"]]:
+                self.assertEqual(observed["cache"], {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+        with patch("pinned_receipt.attempt", return_value=sample):
+            cur = ReuseCursor()
+            record = {}
+            collect_reuse_samples(cur, "SELECT 1", {}, 1, False, record,
+                                  capture_origin=True, capture_requests=True)
+            self.assertEqual(cur.cache_reads, 0)
+            self.assertNotIn("cache", record["arms"]["off"]["samples"][0])
+        # the planner pair captures them too: one backend, the two plans, no catalog ledger
+        with patch("pinned_receipt.attempt", side_effect=lambda *args: sample.copy()):
+            class PullupCacheCursor(ReuseCursor):
+                def __init__(self):
+                    super().__init__()
+                    self.mode = None
+
+                def execute(self, query, params=None):
+                    self.query = query
+                    if query.startswith("SET LOCAL lakehouse.agg_pullup"):
+                        (self.mode,) = params
+                    if "origin_stats_reset()" in query:
+                        self.kinds.append("origin_stats_reset()")
+
+                def fetchone(self):
+                    if self.query.startswith("EXPLAIN"):
+                        sales = {"Node Type": "Foreign Scan", "Relation Name": "catalog_sales",
+                                 "Alias": "sales_inner", "Parent Relationship": "Outer"}
+                        date = {"Node Type": "Foreign Scan", "Relation Name": "date_dim",
+                                "Alias": "date_inner", "Parent Relationship": "Inner"}
+                        join = {"Node Type": "Merge Join", "Join Type": "Inner", "Parent Relationship": "Outer",
+                                "Merge Cond": "(sales_inner.cs_sold_date_sk = date_inner.d_date_sk)",
+                                "Plans": [sales, date]}
+                        node = {"Node Type": "Aggregate", "Plans": [join],
+                                "Output": ["(1.3 * avg(sales_inner.cs_ext_discount_amt))"]}
+                        if self.mode == "on":
+                            node["Group Key"] = ["sales_inner.cs_item_sk"]
+                        else:
+                            node["Parent Relationship"] = "SubPlan"
+                        return ([{"Plan": {"Plans": [date, node]}}],)
+                    if "pg_backend_pid()" in self.query:
+                        return (42, self.mode)
+                    if "origin_stats()" in self.query:
+                        self.kinds.append("origin_stats()")
+                        return ({"range_gets": 1},)
+                    return super().fetchone()
+
+            cur = PullupCacheCursor()
+            record = {}
+            collect_pullup_samples(cur, "SELECT 1", {}, 1, True, record, capture_origin=True,
+                                   capture_cache=True)
+            self.assertEqual(record["status"], "PASS")
+            # a warmup and a sample in each of the two arms
+            self.assertEqual(cur.cache_reads, 8)
+            self.assertEqual(cur.kinds, ["cache_stats()", "origin_stats_reset()", "origin_stats()",
+                                         "cache_stats()"] * 4)
+            self.assertEqual(record["arms"]["on"]["samples"][0]["cache"],
+                             {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+            self.assertEqual(record["arms"]["off"]["warmup"]["cache"],
+                             {"hits": 10, "misses": 2, "fetched_bytes": 1000})
+
+    def test_plain_sample_survives_a_failed_final_counter_read(self):
+        class CounterError(Exception):
+            pgcode = "57014"
+
+        args = SimpleNamespace(source_sha="0"*40, package_sha256="0"*64, configuration="fixture",
+                               warmup=False, fixture_schema="fixture", workload="custom_exploratory",
+                               timeout=1, samples=1, oracle="unused", queries="unused")
+        oracle = {"tables": {}, "queries": {"query1": {"row_count": 1, "sha256": "0"*64}}}
+        conn = MagicMock()
+        conn.closed = False
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), ("exposed",),
+                                    (0, 0, 0), CounterError()]
+        sample = {"status": "PASS", "elapsed_seconds": 1}
+        output = StringIO()
+        with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query1": "SELECT 1"})),
+              patch("pinned_receipt.preflight"), patch("pinned_receipt.attempt", return_value=sample)):
+            self.assertFalse(write_receipt(lambda: conn, args, ("query1",), CounterError, output))
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["database_error"]["sqlstate"], "57014")
+        self.assertEqual(receipt["queries"]["query1"]["samples"], [sample])
+
+    def test_plain_canaries_carry_the_block_cache_counters_when_exposed(self):
+        args = SimpleNamespace(source_sha="0" * 40, package_sha256="0" * 64,
+                               configuration="fixture", warmup=True, fixture_schema="fixture",
+                               workload="custom_exploratory", timeout=1, samples=2, oracle="unused",
+                               queries="unused")
+        oracle = {"tables": {}, "queries": {"query1": {"row_count": 1, "sha256": "0" * 64}}}
+        for cache_state, counters in (("exposed", [(0, 0, 0), (3, 5, 1000), (10, 20, 2000), (13, 25, 3000),
+                                    (20, 30, 4000), (23, 35, 5000)]),
+                                      ("absent", [])):
+            with self.subTest(cache_state=cache_state):
+                conn = MagicMock()
+                conn.closed = False
+                cur = conn.cursor.return_value.__enter__.return_value
+                cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "2", "off"), (cache_state,)] + counters
+                output = StringIO()
+                with (patch("pinned_receipt.load_oracle", return_value=(oracle, {"query1": "SELECT 1"})),
+                      patch("pinned_receipt.preflight"),
+                      patch("pinned_receipt.attempt", return_value={"status": "PASS", "elapsed_seconds": 1})):
+                    self.assertTrue(write_receipt(lambda: conn, args, ("query1",), RuntimeError, output))
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["block_cache"], cache_state)
+                self.assertEqual(receipt["warmup"], WARMUP_TAKEN)
+                canary = receipt["queries"]["query1"]
+                if cache_state == "exposed":
+                    for observed in [canary["warmup"], *canary["samples"]]:
+                        self.assertEqual(observed["cache"], {"hits": 3, "misses": 5, "fetched_bytes": 1000})
+                else:
+                    for observed in [canary["warmup"], *canary["samples"]]:
+                        self.assertNotIn("cache", observed)
+                    self.assertEqual(cur.fetchone.call_count, 2)
+
+
+class Q35DeliveryEvidence(unittest.TestCase):
+    def setUp(self):
+        # The same object is opened independently twice. A partial hit
+        # leaves a conditional origin miss under the first open.
+        self.plan = dict(profile=delivery.PROFILE, run="a"*64, owner="b"*64, configuration="c"*64,
+                         opens=[dict(object="d"*64, generation="e"*64, length=32,
+                                     spans=[[8, 5], [16, 8]], retained=[[8, 5]]),
+                                dict(object="d"*64, generation="e"*64, length=32,
+                                     spans=[[8, 5]], retained=[[8, 5]])])
+        self.sample = dict(profile=delivery.PROFILE, run="a"*64, owner="b"*64, configuration="c"*64,
+                           result=delivery.oracle(), tiers=[["disk", "origin"], ["memory"]],
+                           origin=dict(range_gets=3, range_bytes=10),
+                           delivery_v1=dict(handle_hits=0, handle_bytes=0, memory_hits=1, memory_bytes=5,
+                                            disk_hits=1, disk_bytes=5, validation_probes=2, validated_objects=2))
+
+        def get(handle, start, size):
+            return dict(handle=handle, method="GET", object="d"*64, condition="e"*64, generation="e"*64,
+                        status=206, start=start, size=size, total=32, body_bytes=size)
+
+        self.provider = dict(profile=delivery.PROFILE, run="a"*64, attempts=[get(0, 0, 1), get(0, 16, 8), get(1, 0, 1)])
+        self.capture_demand()
+
+    def capture_demand(self):
+        self.sample["observed"] = [{key: deepcopy(opened[key]) for key in ("object", "generation", "length", "spans")}
+                                   for opened in self.plan["opens"]]
+
+    def test_receipt_requires_the_frozen_plan_and_unambiguous_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = [Path(folder) / key for key in ("plan", "sample", "provider")]
+            for path, data in zip(files, (self.plan, self.sample, self.provider)):
+                path.write_text(json.dumps(data))
+            frozen = hashlib.sha256(files[0].read_bytes()).hexdigest()
+            argv = ["q35_delivery", "--profile", delivery.PROFILE, "--plan-sha256", frozen, *map(str, files)]
+            with patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=StringIO) as output:
+                delivery.main()
+                self.assertEqual(json.loads(output.getvalue())["cache_served_bytes"], 10)
+            for path, content in [(files[0], " " + files[0].read_text()),
+                                  (files[2], '{"attempts":[],' + files[2].read_text()[1:])]:
+                original = path.read_text()
+                path.write_text(content)
+                with patch.object(sys, "argv", argv), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as error:
+                    delivery.main()
+                self.assertEqual(error.exception.code, 2)
+                path.write_text(original)
+
+    def test_two_opens_promotion_and_miss(self):
+        result = delivery.verify(self.plan, self.sample, self.provider)
+        self.assertEqual(result["cache_served_bytes"], 10)
+        self.assertEqual(result["range_bytes"], 10)
+        self.assertEqual(result["demand_bytes"], 18)
+        self.assertEqual(result["probes"], 2)
+        # Reading a range strictly inside the retained block is valid.
+        for opened in self.plan["opens"]:
+            opened["retained"] = [[0, 2], [7, 6]]
+        self.assertEqual(delivery.verify(self.plan, self.sample, self.provider), result)
+
+    def test_reject_a_second_open_dropping_the_same_objects_probe(self):
+        self.plan["opens"][1]["retained"] = []
+        self.sample["tiers"][1] = ["origin"]
+        self.provider["attempts"][2].update(start=8, size=5, body_bytes=5)
+        self.sample["delivery_v1"].update(validation_probes=1, validated_objects=1, memory_hits=0, memory_bytes=0)
+        self.sample["origin"].update(range_bytes=14)
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+    def test_reject_consistent_but_unrepresentable_counters(self):
+        maximum = 2**63 - 1
+        for opened in self.plan["opens"]:
+            opened.update(length=maximum, retained=[[0, 1]], spans=[[0, 1]])
+        for event in self.provider["attempts"]:
+            event.update(total=maximum)
+        self.plan["opens"][0]["spans"].append([1, maximum - 1])
+        self.provider["attempts"][1].update(start=1, size=maximum - 1, body_bytes=maximum - 1)
+        self.sample["delivery_v1"].update(disk_bytes=1, memory_bytes=1)
+        self.sample["origin"].update(range_bytes=maximum+1)
+        self.capture_demand()
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+        for opened in self.plan["opens"]:
+            opened.update(retained=[[0, maximum]], spans=[[0, maximum]]*2)
+        self.provider["attempts"].pop(1)
+        self.sample.update(tiers=[["memory", "memory"]]*2)
+        self.sample["delivery_v1"].update(memory_hits=4, memory_bytes=4*maximum, disk_hits=0, disk_bytes=0)
+        self.sample["origin"].update(range_gets=2, range_bytes=2)
+        self.capture_demand()
+        with self.assertRaises(ValueError):
+            delivery.verify(self.plan, self.sample, self.provider)
+
+    def test_reject_wrong_profile_missing_probe_replacement_and_invented_delivery(self):
+        for change in (
+            lambda p, s, w: p.update(profile="statement-local"),
+            lambda p, s, w: s.update(owner="f"*64),
+            lambda p, s, w: s["result"].update(row_count=2),
+            lambda p, s, w: w.update(run="f"*64),
+            lambda p, s, w: w["attempts"].pop(),
+            lambda p, s, w: w["attempts"].reverse(),
+            lambda p, s, w: w["attempts"][0].update(status=403),
+            lambda p, s, w: w["attempts"][0].update(method="HEAD"),
+            lambda p, s, w: w["attempts"][1].update(generation="f"*64),
+            lambda p, s, w: w["attempts"][1].update(condition=None),
+            lambda p, s, w: w["attempts"][1].update(body_bytes=7),
+            lambda p, s, w: w["attempts"][2].update(handle=0),
+            lambda p, s, w: w["attempts"][0].update(size=True),
+            lambda p, s, w: s["observed"][1].update(spans=[[9, 5]]),
+            lambda p, s, w: s["observed"][0].update(object="f"*64),
+            lambda p, s, w: s["tiers"][0].append("memory"),
+            lambda p, s, w: s["tiers"][0].__setitem__(1, "disk"),
+            lambda p, s, w: s["delivery_v1"].update(memory_hits=2, memory_bytes=10),
+            lambda p, s, w: s["origin"].update(range_bytes=8),
+            lambda p, s, w: p["opens"][0].update(length=18),
+            lambda p, s, w: p["opens"][0].update(retained=[[8, 4]]),
+            lambda p, s, w: p["opens"][1].update(retained=[[9, 5]]),
+            lambda p, s, w: p["opens"][1].update(generation="f"*64),
+            lambda p, s, w: w["attempts"].append(w["attempts"][0]),
+            lambda p, s, w: w.update(denials=1),
+            lambda p, s, w: p["opens"][0].update(retained=[[8, 5], [8, 5]]),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                records = deepcopy((self.plan, self.sample, self.provider))
+                change(*records)
+                with self.assertRaises(ValueError):
+                    delivery.verify(*records)
+
+
+class PinnedPlanControlArchive(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+
+    def load_run(self, archive, name):
+        run = json.loads(archive.read(name))
+        self.assertEqual(name, f"{run['experiment']}-{run['scale']}.json")
+        census = json.loads((self.fixtures / "tpcds-hotspots" /
+                             f"managed-projection-screen-{run['scale']}.json").read_text())
+        tables = {"store_sales", "catalog_sales"}
+        if name.startswith("statistics-"):
+            tables.update(("date_dim", "item", "web_sales"))
+        self.assertEqual(set(run["pins"]), tables)
+        for table, binding in run["pins"].items():
+            self.assertEqual(binding, {k: census["pins"][table][k] for k in ("uuid", "pin")})
+        return run
+
+    def test_managed_projection_at_fixed_coverage(self):
+        with ZipFile(self.fixtures / "sf10-gap/pinned-plan-controls.zip") as archive:
+            for scale in ("sf1", "sf10"):
+                run = self.load_run(archive, f"projection-{scale}.json")
+                self.assertEqual(set(run["results"]), {"store_sales", "catalog_sales"})
+                for table, arms in run["results"].items():
+                    with self.subTest(scale=scale, table=table):
+                        reference, single, join = (arms[k] for k in ("reference", "single", "join"))
+                        for arm in (single, join):
+                            self.assertEqual(arm["status"], "matched")
+                            for key in ("rows", "sha256", "type_oids"):
+                                self.assertEqual(arm[key], reference[key])
+                        coverage = [arm["reader_events"][0]["coverage"]["managed_published"]
+                                    for arm in (single, join)]
+                        self.assertEqual(coverage[0], coverage[1])
+                        self.assertGreater(coverage[0]["file_opens"], 0)
+                        self.assertEqual(coverage[0]["row_groups_pruned"], 0)
+                        self.assertEqual(single["observed_io"], reference["observed_io"])
+                        for metric in ("gets", "response_bytes"):
+                            self.assertLess(single["observed_io"]["statement"][metric],
+                                            join["observed_io"]["statement"][metric])
+
+    def test_scoped_analyze_ranking_uses_pinned_results(self):
+        with ZipFile(self.fixtures / "sf10-gap/pinned-plan-controls.zip") as archive:
+            run = self.load_run(archive, "statistics-sf10.json")
+        with (self.fixtures / "sf10-gap/cohorts.csv").open() as stream:
+            oracle = {row["q"]: row for row in csv.DictReader(stream)}
+        results = run["results"]
+        self.assertEqual(set(results["maintenance"]), set(run["pins"]))
+        self.assertEqual(set(results["runs"]), {"15", "35"})
+        census = json.loads((self.fixtures / "tpcds-hotspots" /
+                             "managed-projection-screen-sf10.json").read_text())
+        for q, runs in results["runs"].items():
+            self.assertEqual([r["schema"] for r in runs],
+                             ["source", "sampled", "sampled", "source", "source", "sampled"])
+            for r in runs:
+                self.assertEqual(r["status"], "matched")
+                self.assertEqual(r["sql_sha256"], census["queries"][q]["sql_sha256"])
+                self.assertEqual((r["rows"], r["sha256"]),
+                                 (int(oracle[q]["pg_rows"]), oracle[q]["pg_digest"]))
+
+
+class ManagedJoinQualification(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+
+    def setUp(self):
+        with ZipFile(self.fixtures / "sf10-gap/managed-join-qualification.zip") as archive:
+            self.receipts = {Path(name).stem: json.loads(archive.read(name)) for name in archive.namelist()}
+
+    def check_matched(self, before, after):
+        for arm in (before, after):
+            self.assertEqual(arm["status"], "matched")
+        for key in ("rows", "type_oids", "sha256", "sql_sha256"):
+            self.assertEqual(before[key], after[key], key)
+
+    @staticmethod
+    def fact_scans(node, table):
+        if node.get("Relation Name") == table:
+            yield node
+        for child in node.get("Plans", []):
+            yield from ManagedJoinQualification.fact_scans(child, table)
+
+    def test_identical_inner_join_with_fixed_controls(self):
+        for scale in ("sf1", "sf10"):
+            old, new = (self.receipts[f"{build}-{scale}"] for build in ("base", "after"))
+            census = json.loads((self.fixtures / "tpcds-hotspots" /
+                                 f"managed-projection-screen-{scale}.json").read_text())
+            self.assertNotEqual(old["module_sha256"], new["module_sha256"])
+            self.assertEqual(old["pins"], new["pins"])
+            self.assertEqual(set(old["pins"]), {"store_sales", "catalog_sales"})
+            for table, pin in old["pins"].items():
+                self.assertEqual(pin, {key: census["pins"][table][key] for key in ("pin", "uuid")})
+                before, after = old["results"][table], new["results"][table]
+                for name in ("reference", "single", "join"):
+                    self.check_matched(before[name], after[name])
+                    if name != "join":
+                        self.assertEqual(before[name]["observed_io"], after[name]["observed_io"])
+                a, b = before["join"], after["join"]
+                self.assertEqual(a["settings"], b["settings"])
+                coverage_before, coverage_after = (
+                    arm["reader_events"][0]["coverage"]["managed_published"] for arm in (a, b)
+                )
+                self.assertEqual(coverage_before, coverage_after)
+                self.assertGreater(coverage_after["row_groups_examined"], 0)
+                self.assertEqual(coverage_after["row_groups_pruned"], 0)
+                for key in ("rows", "type_oids", "sha256"):
+                    self.assertEqual(b[key], after["reference"][key])
+                fact_a, = self.fact_scans(a["explain"]["Plan"], table)
+                fact_b, = self.fact_scans(b["explain"]["Plan"], table)
+                self.assertEqual(fact_a["Node Type"], "Seq Scan")
+                self.assertEqual(fact_b["Lakehouse Cut Projection Candidate Columns"], 2)
+                self.assertEqual(fact_b["Lakehouse Cut Projected Columns Applied"], 2)
+                self.assertEqual(fact_a["Actual Loops"], fact_b["Actual Loops"])
+                self.assertEqual(fact_a["Actual Rows"], fact_b["Actual Rows"])
+                self.assertEqual(b["observed_io"], after["single"]["observed_io"])
+                for metric in ("gets", "response_bytes"):
+                    self.assertLess(b["observed_io"]["statement"][metric],
+                                    a["observed_io"]["statement"][metric])
+
+    def test_original_q15_and_sampled_worker_rotation(self):
+        before, after = (self.receipts[f"{build}-q15"] for build in ("base", "after"))
+        self.check_matched(before, after)
+        census = json.loads((self.fixtures / "tpcds-hotspots/managed-projection-screen-sf10.json").read_text())
+        self.assertEqual(after["sql_sha256"], census["queries"]["15"]["sql_sha256"])
+        with (self.fixtures / "sf10-gap/cohorts.csv").open() as stream:
+            oracle, = [row for row in csv.DictReader(stream) if row["q"] == "15"]
+        self.assertEqual((after["rows"], after["sha256"]), (int(oracle["pg_rows"]), oracle["pg_digest"]))
+        for name, record in (("base", before), ("after", after)):
+            for scale in ("sf1", "sf10"):
+                self.assertEqual(record["module_sha256"], self.receipts[f"{name}-{scale}"]["module_sha256"])
+        for table, pin in after["pins"].items():
+            self.assertEqual(pin, {k: census["pins"][table][k] for k in ("uuid", "pin")})
+        self.assertEqual(before["pins"], after["pins"])
+        self.assertEqual(before["settings"], after["settings"])
+        study = self.receipts["workers"]
+        self.assertEqual(study["module_sha256"], after["module_sha256"])
+        self.assertEqual(study["pins"], after["pins"])
+        runs = study["results"]["runs"]["15"]
+        self.assertEqual([int(r["settings"]["max_parallel_workers_per_gather"]) for r in runs],
+                         [0, 1, 2, 1, 2, 0, 2, 0, 1])
+        common = dict(runs[0]["settings"])
+        for run in runs:
+            self.check_matched(after, run)
+            expected = dict(common, max_parallel_workers_per_gather=run["settings"]["max_parallel_workers_per_gather"])
+            self.assertEqual(run["settings"], expected)
+            self.assertEqual(run["schema"], "sampled")
+            self.assertEqual(set(run["parquet_ranges"]), set(study["pins"]))
+            for table, metrics in run["parquet_ranges"].items():
+                self.assertEqual(metrics["delivered_bytes"],
+                                 run["observed_io"]["tables"][table]["parquet"]["response_bytes"])
+                self.assertEqual(metrics["delivered_bytes"], metrics["unique_bytes"] + metrics["repeated_bytes"])
+                self.assertGreater(metrics["unique_bytes"], 0)
+                self.assertGreaterEqual(metrics["repeated_bytes"], 0)
+
+
+class ManagedSemiQualification(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+
+    @classmethod
+    def setUpClass(cls):
+        with ZipFile(cls.fixtures / "sf10-gap/managed-semi-qualification.zip") as archive:
+            cls.arms = {Path(name).stem: json.loads(archive.read(name)) for name in archive.namelist()}
+
+    def test_default_semijoin_and_off_on_exact_q15(self):
+        for scale, old in (("sf1", "base-sf1"), ("sf10", "original")):
+            baseline, candidate, off = (self.arms[k] for k in (old, "new-" + scale, "off-" + scale))
+            census = json.loads((self.fixtures / "tpcds-hotspots" /
+                                 f"managed-projection-screen-{scale}.json").read_text())
+            self.assertEqual(candidate["sql_sha256"], census["queries"]["15"]["sql_sha256"])
+            self.assertNotEqual(baseline["module_sha256"], candidate["module_sha256"])
+            self.assertEqual(off["module_sha256"], candidate["module_sha256"])
+            self.assertEqual((candidate["pruning_source"], off["pruning_source"]), ("default", "session"))
+            self.assertEqual(candidate["settings"]["lakehouse.rowgroup_pruning"], "on")
+            self.assertEqual(off["settings"]["lakehouse.rowgroup_pruning"], "off")
+            baseline_coverage = baseline["reader_events"][0]["coverage"]["managed_published"]
+            self.assertEqual(candidate["reader_events"][0]["coverage"]["managed_published"], baseline_coverage)
+            for arm in (baseline, candidate, off):
+                self.assertEqual(arm["status"], "matched")
+                observed = arm["observed_io"]["statement"]
+                event, = arm["reader_events"]
+                self.assertFalse(event["coverage"]["parallel_plan"])
+                self.assertEqual(event["storage"]["scoped_s3"]["attempts"], observed["gets"] + observed["heads"])
+                for key in ("sql_sha256", "pins", "rows", "sha256", "type_oids"):
+                    self.assertEqual(arm[key], candidate[key])
+                if scale == "sf1":
+                    for key in ("rows", "sha256", "type_oids"):
+                        self.assertEqual(arm[key], arm["scoped_fdw_reference"][key])
+                else:
+                    with (self.fixtures / "sf10-gap/cohorts.csv").open() as stream:
+                        oracle, = [r for r in csv.DictReader(stream) if r["q"] == "15"]
+                    self.assertEqual((arm["rows"], arm["sha256"]), (int(oracle["pg_rows"]), oracle["pg_digest"]))
+            for table, pin in candidate["pins"].items():
+                self.assertEqual(pin, {k: census["pins"][table][k] for k in ("uuid", "pin")})
+            for arm, widths in ((baseline, [0, 0, 2, 3]), (candidate, [2, 3, 4, 4]), (off, [0]*4)):
+                scans = ManagedJoinQualification.fact_scans(arm["explain"]["Plan"], "store_sales")
+                self.assertEqual(sorted(n.get("Lakehouse Cut Projected Columns Applied", 0) for n in scans), widths)
+            for other in (baseline, off):
+                for metric in ("gets", "response_bytes"):
+                    self.assertLess(candidate["observed_io"]["statement"][metric], other["observed_io"]["statement"][metric])
+
+    def test_scope_and_switch_receipts(self):
+        for label, baseline in (("attributed", "original"), ("new-attributed", "new-sf10")):
+            tagged, control = self.arms[label], self.arms[baseline]
+            for key in ("pins", "module_sha256", "rows", "sha256", "type_oids", "settings"):
+                self.assertEqual(tagged[key], control[key])
+            self.assertEqual(tagged["control_sql_sha256"], control["sql_sha256"])
+            self.assertNotEqual(tagged["instrumented_sql_sha256"], control["sql_sha256"])
+            self.assertEqual(tagged["matches_control_io"], tagged["observed_io"] == control["observed_io"])
+            scans = tagged["sales_scans"]
+            self.assertEqual(set(scans), {"sales_cross_items", "sales_average", "sales_this_year", "sales_last_year"})
+            for metric in ("gets", "heads", "response_bytes"):
+                self.assertEqual(sum(s["io"]["all"][metric] for s in scans.values()),
+                                 tagged["observed_io"]["tables"]["store_sales"]["all"][metric])
+        for scale in ("sf1", "sf10"):
+            switch = self.arms["switch-" + scale]
+            self.assertEqual(switch["module_sha256"], self.arms["new-" + scale]["module_sha256"])
+            self.assertEqual(set(switch["results"]), {"catalog_sales", "store_sales"})
+            for table, arms in switch["results"].items():
+                self.assertEqual(switch["pins"][table], self.arms["new-" + scale]["pins"][table])
+                default, off = arms["default"], arms["off"]
+                self.assertEqual(default["sql_sha256"], off["sql_sha256"])
+                self.assertEqual((default["pruning_source"], off["pruning_source"]), ("default", "session"))
+                for key in ("rows", "sha256", "type_oids"):
+                    self.assertEqual(default[key], off[key])
+                    self.assertEqual(default[key], arms["reference"][key])
+                for metric in ("gets", "response_bytes"):
+                    self.assertLess(default["observed_io"]["statement"][metric], off["observed_io"]["statement"][metric])
 
 
 if __name__ == "__main__":

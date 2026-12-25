@@ -53,6 +53,12 @@ class SharedSourceTest(unittest.TestCase):
         self.source.write_text('#include "helper.h"\nint v = LEDGER(rte);\n')
         self.check(1, "lakehouse_snapshot")
 
+    def test_undefined_feature_macro(self):
+        self.source.write_text("#if LAKEHOUSE_PG_HAS_NOTHING\nint x;\n#endif\n")
+        self.check(1, "tests LAKEHOUSE_PG_HAS_NOTHING before it is defined")
+        self.source.write_text("#define LAKEHOUSE_PG_HAS_NOTHING 0\n#if LAKEHOUSE_PG_HAS_NOTHING\nint x;\n#endif\n")
+        self.check(0, "1 shared C sources checked")
+
     def test_managed_header(self):
         (self.lake / "lakehouse_tableam.h").write_text("/* empty */\n")
         self.source.write_text('#include "lakehouse_tableam.h"\n')

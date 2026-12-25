@@ -1,0 +1,342 @@
+# 05d · Parquet file emission
+
+**2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
+Physical layout and index evidence inform reads across table formats.
+
+**Boundary · 2026-12-13.** This emission contract is the starting point
+for the proposed [Anvai Lake I/O Writer](06a-release-contract.md). Keep
+one implementation across host write paths. The Reader kit cannot qualify
+file emission, mutation, commit or repair.
+
+**2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**
+Writer is a sibling of Reader. The same file receipt must support a
+direct publication or a protocol-specific commit without requiring a
+Reader dependency. Keep publication and recovery outside the encoder.
+
+2026-12-13 UTC · Delivery contract for 05b, 05c, 07, 08, 15 and 22.
+Qualification belongs to the receipts in PROGRESS. Unqualified limits below
+are design choices. This contract adds no new write authority.
+
+```text
+ legacy locked segments       COW       FDW survivors / streamed subxact
+          |                    |                     |
+          +--------------------+---------------------+
+                               v
+   table + local options -> frozen policy -> ordered typed rows
+                                                    |
+                                     bounded Arrow row groups
+                                                    |
+                                        one Parquet encoder
+                                             /           \
+                                  count only          private spool
+                                                           |
+                                                 create-only upload
+                                                           |
+                                        file metrics + descriptors
+                                                           |
+                              caller owns marker, CAS, ledger and cleanup
+```
+
+## Policy
+
+Resolve at open, field by field. Explicit repair target wins over relation
+options, then Iceberg table properties, then local defaults. Invalid selected
+values fail before upload. See [02](../02-sql-surface.md) for the SQL grammar.
+A staged table may be published by a different backend. Both manual and worker
+publication use the same versioned defaults below when neither table source
+supplies a field. A session SET affects direct writes only. No remote I/O at
+staged capture and no credentials in options, dumps or diagnostics.
+
+| Local name | Iceberg property | v1 fallback | Domain |
+|---|---|---|---|
+| target_file_size | write.target-file-size-bytes | 128 MiB | 32 MiB through 4 GiB |
+| parquet_compression | write.parquet.compression-codec | zstd | zstd, snappy, uncompressed |
+| parquet_row_group_size | write.parquet.row-group-size-bytes | 32 MiB | 1 KiB through 128 MiB |
+| parquet_row_group_rows | local only | 262144 | 1 through 1048576 |
+
+Keep matching [Iceberg properties](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
+in decimal bytes. Local overrides never rewrite a remote table's properties.
+The proposed group sizes require narrow and wide measurements before tuning.
+
+## Group and file boundaries
+
+Pack in input order to preserve clustering and require one open file. Cut a
+group at its row or uncompressed buffer limit. Account for variable-length
+data, fixed-width values, offsets and validity. Reject a row larger than the
+hard input limit. Cap the group budget at the target for small files.
+
+Use the first **real** row group as the probe. Flush it to the private spool
+and observe encoded bytes without replaying rows, encoding twice or making
+a tiny probe file. Each completed group gives a measured output and row
+count. Estimate another group at that rate, using the last completed file's
+encoded bytes per row as at most one group of prior observations. Include a
+closing metadata allowance of 256 bytes plus 128 bytes per column chunk.
+Close before another whole group would exceed 32,768 column chunks, even if the file remains small. Close when the target has been reached or the
+next predicted group would leave a larger absolute error. Close a nonempty
+tail at commit, mandatory ownership change or explicit flush. No empty files.
+Clear learning on aborted ownership. The target is soft because dictionaries,
+footer lengths and group compression vary. Exact ceiling counts are meaningful
+on aligned fixtures only. The authoritative size comes from the closed file.
+
+Preserve field IDs, null and value counts, compressed column sizes and typed
+extrema across every group. Equal ordered input, writer version, schema,
+policy and hard boundaries yield the same size vector through every adapter.
+A savepoint boundary can force an extra file. Discard all provisional files
+and buffered rows of an aborted owner, including a caught publication failure.
+
+### Failure boundaries · 2026-12-13
+
+A cross-owner flush may consume the earlier owner's spool before upload
+completes. Keep the accepted row count and block further writes, PREPARE
+and COMMIT until that owner rolls back. A younger rollback cannot clear
+the failure. Propagate a pending PostgreSQL cancellation before classifying
+a failed upload as a data error. Once a catalog request might have landed,
+preserve SQLSTATE 40003 even when cancellation arrives at the same time.
+A deferred TRUNCATE needs no encoder or live relation options. A failed switch from staging can discard
+the entire attempted switch because the original input still exists.
+
+Check a legacy staged row **before** local ledger commit. Reserve its JSON
+length plus 17 bytes per PostgreSQL attribute against the 128 MiB Arrow
+row limit. This conservative bound covers escaped variable data and fixed
+slots with validity. Bound capture uses its own transport. An older oversized
+member remains visible and blocks publication. Preserve its ledger. The worker retries every eligible cycle.
+Operators should disable the worker for this relation with
+`ALTER TABLE sales.orders SET (auto_publish=off)` until a compatible
+writer or a verified migration can publish it. Never delete, acknowledge or skip the member to unblock the queue.
+
+Resolve codec and geometry only when an unreconciled member remains.
+A flip-only recovery after a lost response must succeed even if the catalog
+now requests an unsupported codec. Freeze the resolved policy through any
+subsequent chunks and restarts of the same session.
+
+## Publication and resources
+
+Keep [15 §4.3.1](../15-staged-writes-and-caching.md) unchanged. One marker
+covers as many whole legacy segments as its note has room for (256 until
+2026-12-23). Carry rows across members and split
+a large member only across files of that same marker. For 1,000 tiny segments
+that fit, expect one snapshot and one file. Budget 256 data files per
+marker and 4,096 attempted data files per relation per invocation. A batch
+sized by its note alone can need more than those 256 files: it is refused
+before its own commit, and batches of the same publish before it stay
+committed (2026-12-23; [15 §4.3.1](../15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)). Refuse
+overflow before committing a partial marker. Reconcile prior successes on
+retry. Limit new captures and implement safe resegmentation before admitting
+larger legacy workloads. Never reuse the certified transport's identity or
+weaken its append-only ancestry rule.
+
+Bound incremental live memory by the sum of staging, member and manifest
+working sets, plus per active writer the input window, maximum row, Arrow
+buffers, Parquet scratch and dictionaries, footer and metrics, descriptors
+and in-flight upload buffers. Charge actual capacities. A private spool
+consumes local disk, with a hard 5 GiB single-upload cap including footer. A spill or upload error
+aborts the attempt. Create new UUID objects conditionally. On cancellation
+release native state and local files, retaining uncertain remote outcomes
+for reconciliation. No raw credential material in receipts.
+
+An encoder bound alone cannot establish process RSS. Measure SPI, legacy
+detoast and hashing, capture, COW and manifest allocation separately. Do not
+claim an end-to-end bound until each is controlled. No retention or
+destructive orphan cleanup is enabled here.
+
+### Encoding boundary · 2026-12-13
+
+Convert complete server-encoded JSON rows to UTF-8 before sizing a legacy
+capture or pushing a new COW or FDW row. Conversion can expand the row.
+Keep the bound ledger conversion unchanged. Deferred TRUNCATE uses the
+saved descriptor and requires no lookup of the relation at PRE_COMMIT.
+
+### Readback safety · 2026-12-13
+
+On a non-UTF8 database, convert incoming UTF-8 rows to server encoding
+before SQL input functions, including unpublished staged rows, COW survivors
+and ANALYZE. Keep text predicates local and bypass the raw UTF-8 text slot
+path there. This avoids comparing encoded bytes under the wrong ordering
+and re-encoding an untouched value on UPDATE. Build JSON separators from
+the visible column sequence, even after the first physical column drops.
+
+### Matched Q35 layout controls · 2026-12-13
+
+Use the [two-host qualification procedure](../../../scripts/perf/q35_layouts.md)
+for a file-count comparison. Materialize the pinned SF10 source once,
+then feed the same ordinal ranges to each width. Within a width hold
+the codec, values, row groups, reader settings and bound dimensions
+fixed. Change the publication boundary only. Compare the original
+three-column projection and all 34 columns separately. Preserve each
+attempt's counters and verify digests, including a separate all-column
+check. Report timing as provisional unless host conditions are known.
+
+Require a complete emission log and both host receipts for a cross-host
+comparison. The offline comparison rejects mismatched settings, package
+source commit, file fingerprints, row groups, pins or incomplete samples.
+This control does not attribute the reader's remaining requests to file
+count, isolate CPU costs or determine a production size default.
+
+## Manifest replacement and repeated COW · 2026-12-13
+
+Follow the [Iceberg manifest rules](https://iceberg.apache.org/spec/#manifest-schema).
+Stamp newly added files with the snapshot sequence. Resolve inherited
+snapshot IDs from the containing list, and materialize inherited file
+and data sequences before changing an ADDED entry to EXISTING or DELETED.
+Untouched manifests retain their identity. In a touched manifest, drop
+historical deletions and record the new snapshot ID for each newly removed
+file. Count deleted rows per manifest and rewritten manifests per snapshot.
+The legacy mask guard in [08](08-file-inventory.md) runs before replacement.
+Two deletes against different files of one original manifest must leave
+only the surviving rows, including rows already carried by the first
+overwrite. Never edit the old snapshot in place.
+
+### Restored files in a touched manifest · 2026-12-13
+
+When an ADDED entry becomes EXISTING or DELETED, use the adding
+manifest's sequence as the file sequence whenever present, including
+when the legacy entry carries an explicit ordinal. This is the same
+ordering rule used to recognize a restore during a scan. Keep the data
+sequence independent. Otherwise a rewrite of a sibling could make a
+restored path appear older than its original deletion.
+
+### Snapshot and capture identity · 2026-12-13
+
+At open and on every fresh commit base, require unique snapshot IDs
+throughout the history. Require a resolvable current snapshot when the
+history is nonempty and agreement with the main branch when supplied.
+On an empty legacy table, translate the sentinel -1 to no parent and
+assert a null main snapshot. Check the history before using a marker or
+choosing a manifest. For floating-point metrics ignore NaNs and order
+negative zero below positive zero both within and across groups.
+
+A savepoint abort discards a newly created managed writer, including
+its options and descriptor. Retain the original capture status and
+binding UUID per relation for the transaction. If a concurrent
+re-enrollment changed that identity, refuse the retry with 55000.
+Otherwise rebuild the writer using the current table settings.
+
+### Reconciliation and legacy input · 2026-12-13
+
+Check each refreshed catalog view, including an inline response or a
+metadata object, against the open table UUID and location. Require an
+unambiguous history before looking for carriers, verifying a marker or
+adopting a published base. A failed check leaves the ledger unchanged.
+A consistent retry may reconcile an existing carrier without uploading.
+
+When a v2 rewrite carries a v1 manifest, missing data and file sequences
+inherit zero even on EXISTING entries. Preserve those values explicitly
+when writing a manifest at a higher sequence. An omitted v1 list sequence
+has the same effect as sequence zero on an upgraded list.
+
+The shared JSON codec refuses non-finite floats and decimals with 0A000.
+Reject them before committing staged data. Infinity is not a JSON number
+and a decimal NaN has no unscaled integer representation. This applies
+to new rows and leaves existing segments unchanged.
+
+### Float fidelity · 2026-12-13
+
+Render finite float4 and float8 cells with PostgreSQL's shortest
+round-trip routines at their own width. Use round-trip JSON number
+parsing for the staged reader and writer. Display precision is a
+session preference and must never determine a persisted value.
+Compare the binary representation with heap input before publication,
+after publication and independently in Parquet. Include signed zero,
+subnormals and finite extrema. This protects new writes. A previous
+loss of precision cannot be recovered from rounded text alone.
+
+### Capture identity on readback · 2026-12-13
+
+A bound scan and its COUNT path must also check an existing transaction
+capture fence at admission, even if rollback discarded the entire writer.
+Reads only consult that record. Opening a read never creates write state.
+Reject a changed binding with 55000 before fetching any remote object.
+
+### Interoperable v2 files · 2026-12-13 UTC
+
+Preserve the [Iceberg Parquet UUID annotation](https://iceberg.apache.org/spec/#parquet)
+through the canonical Arrow UUID extension on the 16-byte field. Keep
+its Iceberg field ID. A reader without table metadata can then distinguish
+UUIDs from generic binary values.
+
+The table commit paths supply the current schema and unpartitioned spec
+ID to the shared [v2 manifest serializer](https://iceberg.apache.org/spec/#manifest-file-format).
+For both added and rewritten data manifests, record schema, schema-id,
+the empty partition-spec array, partition-spec-id, format-version 2 and
+content data. A rewritten manifest retains its own spec ID. Standalone
+encoders for fixtures lacking a table definition do not synthesize one.
+
+## Arrow input · 2026-12-21
+
+The proposed [06k sink](06k-arrow-table-writes.md) consumes batches under
+the same emission policy. Parallel lanes share the operation's byte and
+file limits. Only the host can commit the resulting file set.
+
+### In-tree Writer boundary · 2026-12-21
+
+The internal [anvai-io-writer crate](../../../src/backend/access/lakehouse/core/anvai-io-writer/src/lib.rs)
+owns policy resolution, group validation, encoding, rolling, the private
+spool and Iceberg metrics. Two entry points feed the same encoder.
+
+* PostgreSQL adapts typed cells to complete groups. `GroupWriter` checks
+  their limits before accepting them. A successful ownership flush keeps
+  the previous file estimate. Discarding an aborted owner clears it.
+  Failure invalidates the writer.
+* [emit_batches](../../../src/backend/access/lakehouse/core/anvai-io-writer/src/stream.rs)
+  pulls a fallible stream of flat Arrow batches. The host supplies a frozen
+  output schema, including field IDs, and performs casts and assignments.
+  Reject missing, nonpositive or repeated IDs and schema drift, even on an
+  empty batch. A valid empty stream emits no file. Check decimal values
+  against the declared precision on both entry points before Parquet can
+  narrow the physical type.
+
+Present a complete group to Parquet in one call. The encoder makes page
+and dictionary decisions at write boundaries. Sending partial batches
+through separately can change encoded sizes and thus rollover. Forward
+an aligned group as a slice. For fragmented groups append column spans
+to bounded Arrow builders so old source batches can be released on the
+next pull. This costs a copy for those fragments. Parquet still encodes
+values.
+
+The sink charges logical bytes using the row adapter's slot sizes and
+enforces the same 128 MiB single-row admission limit. For variable-width
+nulls also cover the actual offset span copied by Arrow if it exceeds the
+null allowance. Each lane keeps one current input batch, at most one
+group in assembly, an encoder and one open spool. A slice can retain its
+whole backing allocation. Host admission must cover that allocation,
+builder capacities, encoder scratch, metrics, spool space and any
+retained or queued outputs.
+The group limit alone does not bound resident memory.
+
+Deliver each closed spool at offset zero with rows, encoded length and
+metrics. A synchronous receiver can stop the stream before another pull.
+An input, encoding or receiver error invalidates the entire attempt,
+including previously delivered files. The host tracks these objects for
+reconciliation. A spool proves neither upload nor authority to commit.
+
+## Direct Parquet output · 2026-12-21
+
+The explicit direct sink accepts flat Arrow schemas without field IDs.
+If supplied, require complete unique positive IDs and preserve them.
+Do not infer a table or invent IDs. Keep the existing Iceberg entry
+points strict, even on empty input. Reuse schema checks, group
+assembly, page geometry, compression, rollover and backpressure.
+A direct consumer receives a rewound file, length and row count.
+Only the table path needs Iceberg metric maps. A successful empty
+stream emits no files. Failure invalidates every provisional file.
+Publication and table visibility follow the [06e](06e-lake-io-transition.md)
+adapter contract.
+
+### Standalone set emission · 2026-12-21
+
+The optional set sink wraps direct emission. Supply a sequential reader
+of each closed spool and its exact length to the authorized host. Hash
+the bytes as the host drains them. Require full consumption and a distinct
+canonical object identity from each successful write. Return the ordered
+[06e inventory](06e-lake-io-transition.md) only after clean source EOF
+and all acknowledgments. Short reads, limits, duplicate identities and
+late errors yield no inventory. No second encoder or table commit.
+
+### Native spool sink · 2026-12-21
+
+For [direct publication](06e-lake-io-transition.md), a trusted native
+sink may take exclusive ownership of a completed spool and return the
+digest used for its immutable upload. Keep one ordered set builder for
+this sink and the sequential reader callback. Reuse the existing
+create-only storage path and S3 payload digest. No change to Iceberg
+metrics, authorization, publication markers or commit behavior.

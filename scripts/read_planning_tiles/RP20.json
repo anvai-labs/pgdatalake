@@ -1,0 +1,41 @@
+{
+  "title": "Interrupted assignments and selected receivers",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "fragment": {
+      "reason": "An empty include synthetically separates an lvalue from its assignment. Checked-in pricing code does not use include fragments.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "empty.h",
+          "text": "/* empty */\n"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(Path *p) { p->total_cost\n#include \"empty.h\"\n= 0; }\n",
+          "control": "\nvoid f(Path *p) { p->total_cost\n#\n= 0; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: sets total_cost from '0', not from the model's cost"
+      ]
+    },
+    "selection": {
+      "reason": "The conditional receiver is a synthetic prefix write, absent from both faces.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nvoid f(int flag, Path *p, Path *q) { ++(flag ? p : q)->total_cost; }\n",
+          "control": "\nvoid f(int flag, Path *p, Path *q) { ++p->total_cost; }\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:36: changes total_cost with '++'; a path cost is set once, from the model's cost"
+      ]
+    }
+  }
+}

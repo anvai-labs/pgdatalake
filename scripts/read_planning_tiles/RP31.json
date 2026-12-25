@@ -1,0 +1,60 @@
+{
+  "title": "Typedef and sibling scope bindings",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "callback": {
+      "reason": "A synthetic typedef pointer shadows a required call.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "void\nlakehouse_managed_rel_size",
+          "text": "static bool other_size(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "typedef bool (*SizeFn)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *);\nSizeFn lakehouse_read_size = other_size;\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "control": "bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = other_size;\n(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "price": {
+      "reason": "A fixture typedef shadows the price in an inner block.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "typedef struct { Cost total_cost; } DummyCost; { static const DummyCost cost; path->total_cost = cost.total_cost; }\n",
+          "control": "{ static const struct { Cost total_cost; } cost; path->total_cost = cost.total_cost; }\n",
+          "replace": "\tpath->total_cost = cost.total_cost;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:13: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+      ]
+    },
+    "sibling": {
+      "reason": "Disjoint fixture blocks reuse the same local name for unrelated values.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstatic void\nprobe(RelOptInfo *rel)\n{\n{ const LakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages); (void) cost; }\n{ int cost = 0; ++cost; }\n}\n",
+          "control": "\nstatic void\nprobe(RelOptInfo *rel)\n{\n{ const LakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages); (void) cost; }\n{ int count = 0; ++count; }\n}\n"
+        }
+      ],
+      "known": [
+        "probe: writes cost ('cost ='), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)",
+        "probe: writes cost ('++cost'), and a LakehouseReadCost is assigned only by = lakehouse_read_cost(...)"
+      ],
+      "desired": []
+    }
+  }
+}

@@ -1,0 +1,569 @@
+{
+ "receipt": "catalog-request-budget",
+ "date": "2026-12-18",
+ "spec": "specs/lakehouse/23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18",
+ "runner": "scripts/perf/catalog_request_budget.py",
+ "method": "One private cluster on the workstation, the SF1 and SF10 TPC-DS tables of the qualification rig attached as unbound foreign tables (29 each), default settings. Each arm is one release build serving that cluster; per database one backend, the queries in the order listed, per query EXPLAIN alone, then three timed executions (RULES §10) with the request ledger reset before each window. Before is lakehouse-dev with the catalog configuration kept per backend (#421); after adds the planner-to-executor load handover. The branch arm ran first, the tip arm second. Other sessions' builds and tests ran meanwhile: one-minute load average 3.8 to 4.6 during both arms, so the times are not comparable and no time claim is made. Each query's result_check says whether the equal digests compared rows with values ('rows') or rows that are all NULL ('vacuous'); every query here returned rows. The after build is the parent of the commit that records this receipt, which changes only this file and spec text.",
+ "cost": "No execution cost receipt (RULES §10.1): a local workstation run with no billed or modeled launch, so its vCPU and memory shape, rates and running interval are missing inputs and no cost is claimed. The record is the request counts; the times were taken under other sessions' load and support no claim.",
+ "arm_order": [
+  "branch",
+  "tip"
+ ],
+ "before": {
+  "arm": "tip",
+  "build": "090723ddedb41a8fa9c6e02060b68d73b133f1a5",
+  "settings": {
+   "sf10": {
+    "lakehouse.cache_catalog_config": "on",
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   },
+   "sf1": {
+    "lakehouse.cache_catalog_config": "on",
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   }
+  }
+ },
+ "after": {
+  "arm": "branch",
+  "build": "e4030f1b3b0b79e1e8e957f30c5297b1897d3df1",
+  "settings": {
+   "sf10": {
+    "lakehouse.cache_catalog_config": "on",
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   },
+   "sf1": {
+    "lakehouse.cache_catalog_config": "on",
+    "lakehouse.reuse_scope": "statement",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "statement_timeout": "600000",
+    "work_mem": "4096"
+   }
+  }
+ },
+ "totals": {
+  "before": {
+   "plan": {
+    "catalog_config_gets": 2,
+    "catalog_load_table_gets": 44,
+    "catalog_list_gets": 0
+   },
+   "statement": {
+    "catalog_config_gets": 0,
+    "catalog_load_table_gets": 264,
+    "catalog_list_gets": 0
+   },
+   "statements": 21
+  },
+  "after": {
+   "plan": {
+    "catalog_config_gets": 2,
+    "catalog_load_table_gets": 44,
+    "catalog_list_gets": 0
+   },
+   "statement": {
+    "catalog_config_gets": 0,
+    "catalog_load_table_gets": 132,
+    "catalog_list_gets": 0
+   },
+   "statements": 21
+  }
+ },
+ "queries": [
+  {
+   "database": "sf10",
+   "query": 4,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 11.413,
+    "range_s": [
+     11.368,
+     11.924
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 11.77,
+    "range_s": [
+     11.547,
+     19.827
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92"
+   ],
+   "result_check": "rows"
+  },
+  {
+   "database": "sf10",
+   "query": 14,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 10.166,
+    "range_s": [
+     9.928,
+     10.822
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 10.484,
+    "range_s": [
+     10.083,
+     11.222
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "fb7b4f3e2e3d86a1f263fad94af1dced939a287a7ce2fbebf842eae90bd3375d"
+   ],
+   "result_check": "rows"
+  },
+  {
+   "database": "sf10",
+   "query": 72,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 6,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 12,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.54,
+    "range_s": [
+     2.516,
+     4.039
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 6,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.65,
+    "range_s": [
+     2.47,
+     4.134
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "56d0f6235ed65cca6163948e08888c7eb6c0f562c968cbff2eb0dc44e8bf0925"
+   ],
+   "result_check": "rows"
+  },
+  {
+   "database": "sf10",
+   "query": 96,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 3,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 6,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 1.047,
+    "range_s": [
+     1.039,
+     1.102
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 3,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 3,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 3,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 3,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 1.048,
+    "range_s": [
+     0.986,
+     1.107
+    ],
+    "samples": 3
+   },
+   "digest": [
+    1,
+    "73625a6226fa73e16234ec1cd2ba15156bd0598767085fa0669b426bae40c78a"
+   ],
+   "result_check": "rows"
+  },
+  {
+   "database": "sf1",
+   "query": 4,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 10,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.914,
+    "range_s": [
+     2.903,
+     5.076
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 1,
+     "catalog_load_table_gets": 5,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 5,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.817,
+    "range_s": [
+     2.804,
+     4.898
+    ],
+    "samples": 3
+   },
+   "digest": [
+    7,
+    "60ed8db1691b0d5f0ffe493cecac2cc37f073f8d41f15157ff44e9c6da5bc6f1"
+   ],
+   "result_check": "rows"
+  },
+  {
+   "database": "sf1",
+   "query": 68,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 13,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 26,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 26,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 26,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.672,
+    "range_s": [
+     2.59,
+     4.651
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 13,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 13,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 13,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 13,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 2.436,
+    "range_s": [
+     2.342,
+     4.565
+    ],
+    "samples": 3
+   },
+   "digest": [
+    23,
+    "6a635c91a2b657dc1429798a6d9dff580ce77bf7b30d70f922466dc87ce8f2ef"
+   ],
+   "result_check": "rows"
+  },
+  {
+   "database": "sf1",
+   "query": 73,
+   "before": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 7,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 14,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 14,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 14,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 1.459,
+    "range_s": [
+     1.414,
+     1.622
+    ],
+    "samples": 3
+   },
+   "after": {
+    "plan": {
+     "catalog_config_gets": 0,
+     "catalog_load_table_gets": 7,
+     "catalog_list_gets": 0
+    },
+    "statement": [
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 7,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 7,
+      "catalog_list_gets": 0
+     },
+     {
+      "catalog_config_gets": 0,
+      "catalog_load_table_gets": 7,
+      "catalog_list_gets": 0
+     }
+    ],
+    "median_s": 1.418,
+    "range_s": [
+     1.212,
+     2.225
+    ],
+    "samples": 3
+   },
+   "digest": [
+    100,
+    "f3a25b167792a5bfd1f395daa3685c8c3404507fb6bf51bb485cc2121e665090"
+   ],
+   "result_check": "rows"
+  }
+ ]
+}

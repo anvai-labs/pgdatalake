@@ -1,0 +1,534 @@
+{
+ "label": "m0-probe",
+ "settings": [
+  "lakehouse.instance_cache_memory=512kB"
+ ],
+ "pg": "/home/vsingh/scratch/cache-budgets/build/tmp_install/usr/local/pgsql",
+ "pss": [
+  {
+   "t": 1797402356.3737204,
+   "roles": {
+    "postmaster": {
+     "count": 1,
+     "pss": 22505472,
+     "private": 16654336,
+     "rss": 42070016
+    },
+    "background": {
+     "count": 7,
+     "pss": 21137408,
+     "private": 11497472,
+     "rss": 75747328
+    },
+    "owner": {
+     "count": 1,
+     "pss": 6501376,
+     "private": 4411392,
+     "rss": 15724544
+    }
+   },
+   "pss_total": 50144256,
+   "processes": [
+    {
+     "pid": 1402241,
+     "role": "postmaster",
+     "start_ticks": 58117484,
+     "pss": 22505472,
+     "rss": 42070016
+    },
+    {
+     "pid": 1402242,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 1006592,
+     "rss": 7569408
+    },
+    {
+     "pid": 1402243,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 9237504,
+     "rss": 15917056
+    },
+    {
+     "pid": 1402244,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 2349056,
+     "rss": 11173888
+    },
+    {
+     "pid": 1402245,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 1191936,
+     "rss": 7905280
+    },
+    {
+     "pid": 1402247,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 3064832,
+     "rss": 11526144
+    },
+    {
+     "pid": 1402248,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 2306048,
+     "rss": 11255808
+    },
+    {
+     "pid": 1402249,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 1981440,
+     "rss": 10399744
+    },
+    {
+     "pid": 1402334,
+     "role": "owner",
+     "start_ticks": 58117568,
+     "pss": 6501376,
+     "rss": 15724544
+    }
+   ]
+  },
+  {
+   "t": 1797402357.3917637,
+   "roles": {
+    "postmaster": {
+     "count": 1,
+     "pss": 22505472,
+     "private": 16654336,
+     "rss": 42070016
+    },
+    "background": {
+     "count": 7,
+     "pss": 21137408,
+     "private": 11497472,
+     "rss": 75747328
+    },
+    "owner": {
+     "count": 1,
+     "pss": 6501376,
+     "private": 4411392,
+     "rss": 15724544
+    }
+   },
+   "pss_total": 50144256,
+   "processes": [
+    {
+     "pid": 1402241,
+     "role": "postmaster",
+     "start_ticks": 58117484,
+     "pss": 22505472,
+     "rss": 42070016
+    },
+    {
+     "pid": 1402242,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 1006592,
+     "rss": 7569408
+    },
+    {
+     "pid": 1402243,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 9237504,
+     "rss": 15917056
+    },
+    {
+     "pid": 1402244,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 2349056,
+     "rss": 11173888
+    },
+    {
+     "pid": 1402245,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 1191936,
+     "rss": 7905280
+    },
+    {
+     "pid": 1402247,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 3064832,
+     "rss": 11526144
+    },
+    {
+     "pid": 1402248,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 2306048,
+     "rss": 11255808
+    },
+    {
+     "pid": 1402249,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 1981440,
+     "rss": 10399744
+    },
+    {
+     "pid": 1402334,
+     "role": "owner",
+     "start_ticks": 58117568,
+     "pss": 6501376,
+     "rss": 15724544
+    }
+   ]
+  },
+  {
+   "t": 1797402358.412107,
+   "roles": {
+    "postmaster": {
+     "count": 1,
+     "pss": 22505472,
+     "private": 16654336,
+     "rss": 42070016
+    },
+    "background": {
+     "count": 7,
+     "pss": 21137408,
+     "private": 11497472,
+     "rss": 75747328
+    },
+    "owner": {
+     "count": 1,
+     "pss": 6501376,
+     "private": 4411392,
+     "rss": 15724544
+    }
+   },
+   "pss_total": 50144256,
+   "processes": [
+    {
+     "pid": 1402241,
+     "role": "postmaster",
+     "start_ticks": 58117484,
+     "pss": 22505472,
+     "rss": 42070016
+    },
+    {
+     "pid": 1402242,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 1006592,
+     "rss": 7569408
+    },
+    {
+     "pid": 1402243,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 9237504,
+     "rss": 15917056
+    },
+    {
+     "pid": 1402244,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 2349056,
+     "rss": 11173888
+    },
+    {
+     "pid": 1402245,
+     "role": "background",
+     "start_ticks": 58117489,
+     "pss": 1191936,
+     "rss": 7905280
+    },
+    {
+     "pid": 1402247,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 3064832,
+     "rss": 11526144
+    },
+    {
+     "pid": 1402248,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 2306048,
+     "rss": 11255808
+    },
+    {
+     "pid": 1402249,
+     "role": "background",
+     "start_ticks": 58117490,
+     "pss": 1981440,
+     "rss": 10399744
+    },
+    {
+     "pid": 1402334,
+     "role": "owner",
+     "start_ticks": 58117568,
+     "pss": 6501376,
+     "rss": 15724544
+    }
+   ]
+  }
+ ],
+ "cg": [
+  {
+   "t": 1797402352.6462102,
+   "memory_current": 32763904,
+   "memory_peak": 32763904,
+   "anon": 7815168,
+   "file": 21274624,
+   "kernel": 2207744,
+   "shmem": 21057536,
+   "slab": 587120,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 42083
+  },
+  {
+   "t": 1797402352.646889,
+   "memory_current": 30736384,
+   "memory_peak": 32763904,
+   "anon": 5996544,
+   "file": 21274624,
+   "kernel": 2207744,
+   "shmem": 21057536,
+   "slab": 582992,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 43469
+  },
+  {
+   "t": 1797402353.147381,
+   "memory_current": 49385472,
+   "memory_peak": 52256768,
+   "anon": 6057984,
+   "file": 38981632,
+   "kernel": 2760704,
+   "shmem": 36732928,
+   "slab": 1313632,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 102036
+  },
+  {
+   "t": 1797402353.648188,
+   "memory_current": 87027712,
+   "memory_peak": 88268800,
+   "anon": 23851008,
+   "file": 56274944,
+   "kernel": 4907008,
+   "shmem": 39321600,
+   "slab": 2279808,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 702131
+  },
+  {
+   "t": 1797402354.148705,
+   "memory_current": 69480448,
+   "memory_peak": 88268800,
+   "anon": 16289792,
+   "file": 45985792,
+   "kernel": 4292608,
+   "shmem": 39174144,
+   "slab": 1992368,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 1400710
+  },
+  {
+   "t": 1797402354.6492002,
+   "memory_current": 91750400,
+   "memory_peak": 92237824,
+   "anon": 28438528,
+   "file": 56111104,
+   "kernel": 4947968,
+   "shmem": 39174144,
+   "slab": 2321456,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 1868727
+  },
+  {
+   "t": 1797402355.1496868,
+   "memory_current": 77312000,
+   "memory_peak": 99680256,
+   "anon": 17350656,
+   "file": 53854208,
+   "kernel": 4173824,
+   "shmem": 39174144,
+   "slab": 2167224,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 2429879
+  },
+  {
+   "t": 1797402355.6501305,
+   "memory_current": 84791296,
+   "memory_peak": 99680256,
+   "anon": 25554944,
+   "file": 52150272,
+   "kernel": 4521984,
+   "shmem": 39178240,
+   "slab": 2197712,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 2903050
+  },
+  {
+   "t": 1797402356.1505988,
+   "memory_current": 59871232,
+   "memory_peak": 99680256,
+   "anon": 7852032,
+   "file": 47837184,
+   "kernel": 3563520,
+   "shmem": 37928960,
+   "slab": 1908608,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 3052009
+  },
+  {
+   "t": 1797402356.3552945,
+   "memory_current": 73494528,
+   "memory_peak": 99680256,
+   "anon": 7929856,
+   "file": 61161472,
+   "kernel": 3174400,
+   "shmem": 37965824,
+   "slab": 1488712,
+   "events": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+   },
+   "cpu_usage_usec": 3074564
+  }
+ ],
+ "pss_phase": "after_workload",
+ "note": "cgroup `file` includes `shmem`; the two overlap.",
+ "postmaster": 1402241,
+ "cg_baseline": {
+  "t": 1797402352.6462102,
+  "memory_current": 32763904,
+  "memory_peak": 32763904,
+  "anon": 7815168,
+  "file": 21274624,
+  "kernel": 2207744,
+  "shmem": 21057536,
+  "slab": 587120,
+  "events": {
+   "low": 0,
+   "high": 0,
+   "max": 0,
+   "oom": 0,
+   "oom_kill": 0,
+   "oom_group_kill": 0
+  },
+  "cpu_usage_usec": 42083
+ },
+ "workload_rc": 0,
+ "workload_seconds": 3.708,
+ "workload_stdout_tail": "ytes\": 0, \"served_disk_bytes\": 0}, \"private_ranges\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}}}\n{\"step\": \"mapping_repeat\", \"ranges\": 12, \"probes\": 12, \"data_bytes\": 12, \"delivery\": {\"disk_hits\": 29, \"disk_bytes\": 2887776, \"handle_hits\": 0, \"memory_hits\": 0, \"handle_bytes\": 0, \"memory_bytes\": 0, \"validated_objects\": 12, \"validation_probes\": 12}, \"memory\": {\"owner\": {\"charged\": 487440, \"entries\": 2, \"held_bytes\": 0, \"cold_budget\": 1081101176832, \"cold_charged\": 6125760, \"copied_bytes\": 0, \"served_bytes\": 240653, \"evicted_bytes\": 31765520, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 25989984}, \"version\": 1, \"block_cache\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 31059, \"served_disk_bytes\": 0}, \"private_spool\": {\"budget\": 4294967296, \"charged\": 0}, \"metadata_store\": {\"charged\": 4437, \"entries\": 3, \"held_bytes\": 0, \"copied_bytes\": 26622, \"served_bytes\": 26622, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}, \"private_ranges\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}}}\n{\"step\": \"fresh_session_first_scan\", \"ranges\": 12, \"probes\": 12, \"data_bytes\": 12, \"delivery\": {\"disk_hits\": 29, \"disk_bytes\": 2887776, \"handle_hits\": 0, \"memory_hits\": 0, \"handle_bytes\": 0, \"memory_bytes\": 0, \"validated_objects\": 12, \"validation_probes\": 12}, \"memory\": {\"owner\": {\"charged\": 487440, \"entries\": 2, \"held_bytes\": 0, \"cold_budget\": 1081101176832, \"cold_charged\": 6125760, \"copied_bytes\": 0, \"served_bytes\": 240653, \"evicted_bytes\": 34695280, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 28877760}, \"version\": 1, \"block_cache\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 4437, \"served_disk_bytes\": 0}, \"private_spool\": {\"budget\": 4294967296, \"charged\": 0}, \"metadata_store\": {\"charged\": 4437, \"entries\": 3, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}, \"private_ranges\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}}}\n{\"step\": \"long_session_after\", \"ranges\": 12, \"probes\": 12, \"data_bytes\": 12, \"delivery\": {\"disk_hits\": 29, \"disk_bytes\": 2887776, \"handle_hits\": 0, \"memory_hits\": 0, \"handle_bytes\": 0, \"memory_bytes\": 0, \"validated_objects\": 12, \"validation_probes\": 12}, \"memory\": {\"owner\": {\"charged\": 487440, \"entries\": 2, \"held_bytes\": 0, \"cold_budget\": 1081101176832, \"cold_charged\": 6125760, \"copied_bytes\": 0, \"served_bytes\": 240653, \"evicted_bytes\": 37625040, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 31765536}, \"version\": 1, \"block_cache\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 35496, \"served_disk_bytes\": 0}, \"private_spool\": {\"budget\": 4294967296, \"charged\": 0}, \"metadata_store\": {\"charged\": 4437, \"entries\": 3, \"held_bytes\": 0, \"copied_bytes\": 31059, \"served_bytes\": 31059, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}, \"private_ranges\": {\"charged\": 0, \"entries\": 0, \"held_bytes\": 0, \"copied_bytes\": 0, \"served_bytes\": 0, \"evicted_bytes\": 0, \"pending_bytes\": 0, \"rejected_bytes\": 0, \"released_bytes\": 0, \"served_disk_bytes\": 0}}}\n",
+ "workload_stderr_tail": "",
+ "cg_final": {
+  "t": 1797402356.3552945,
+  "memory_current": 73494528,
+  "memory_peak": 99680256,
+  "anon": 7929856,
+  "file": 61161472,
+  "kernel": 3174400,
+  "shmem": 37965824,
+  "slab": 1488712,
+  "events": {
+   "low": 0,
+   "high": 0,
+   "max": 0,
+   "oom": 0,
+   "oom_kill": 0,
+   "oom_group_kill": 0
+  },
+  "cpu_usage_usec": 3074564
+ },
+ "cg_summary": {
+  "samples": 10,
+  "seconds": 3.71,
+  "memory_peak": 99680256,
+  "memory_current_end": 73494528,
+  "anon_end": 7929856,
+  "file_end": 61161472,
+  "kernel_end": 3174400,
+  "shmem_end": 37965824,
+  "cpu_usec": 3032481,
+  "events": {
+   "low": 0,
+   "high": 0,
+   "max": 0,
+   "oom": 0,
+   "oom_kill": 0,
+   "oom_group_kill": 0
+  }
+ },
+ "stopped": true,
+ "server_log_tail": "2026-12-16 00:25:52.574 CST [1402241] LOG:  starting PostgreSQL 20devel on x86_64-linux, compiled by gcc-14.2.0, 64-bit\n2026-12-16 00:25:52.577 CST [1402241] LOG:  listening on Unix socket \"/home/vsingh/scratch/lh-memory-m0-probe/.s.PGSQL.5595\"\n2026-12-16 00:25:52.591 CST [1402246] LOG:  database system was shut down at 2026-12-16 00:25:51 CST\n2026-12-16 00:25:52.597 CST [1402241] LOG:  database system is ready to accept connections\n2026-12-16 00:25:53.386 CST [1402334] LOG:  lakehouse instance cache: mount /home/vsingh/scratch/lh-memory-m0-probe/cache/7719784317894231352: limit 1081101176832 bytes (whole volume)\n2026-12-16 00:25:54.730 CST [1402490] ERROR:  lakehouse: could not open task 1 (s3://warehouse/reuse_5a8dfcee618846fcb7d477c4145f8f38/f1.parquet): storage read denied: object provider denied access\n2026-12-16 00:25:54.730 CST [1402490] STATEMENT:  SELECT count(*) AS n, sum(score), count(DISTINCT label) AS labels FROM events\n2026-12-16 00:25:56.224 CST [1402244] LOG:  checkpoint starting: fast force wait\n2026-12-16 00:25:56.271 CST [1402244] LOG:  checkpoint complete: fast force wait: wrote 3 buffers (0.0%), wrote 3 SLRU buffers; 1 WAL file(s) added, 0 removed, 0 recycled; write=0.009 s, sync=0.008 s, total=0.047 s; sync files=5, longest=0.004 s, average=0.002 s; distance=6639 kB, estimate=6639 kB; lsn=0/01DD8F60, redo lsn=0/01DD8F00\n2026-12-16 00:25:59.357 CST [1402241] LOG:  received fast shutdown request\n2026-12-16 00:25:59.361 CST [1402241] LOG:  aborting any active transactions\n2026-12-16 00:25:59.362 CST [1402241] LOG:  background worker \"logical replication launcher\" (PID 1402249) exited with exit code 1\n2026-12-16 00:25:59.362 CST [1402244] LOG:  shutting down\n2026-12-16 00:25:59.365 CST [1402244] LOG:  checkpoint starting: shutdown fast\n2026-12-16 00:25:59.382 CST [1402244] LOG:  checkpoint complete: shutdown fast: wrote 0 buffers (0.0%), wrote 1 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write=0.004 s, sync=0.002 s, total=0.021 s; sync files=1, longest=0.002 s, average=0.002 s; distance=0 kB, estimate=5975 kB; lsn=0/01DD9078, redo lsn=0/01DD9078\n2026-12-16 00:25:59.398 CST [1402241] LOG:  database system is shut down\n"
+}

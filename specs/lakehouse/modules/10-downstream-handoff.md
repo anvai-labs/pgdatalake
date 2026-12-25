@@ -4,6 +4,8 @@ The first independently usable boundary is a stock reader on PostgreSQL 19. Core
 
 ## Who implements each side
 
+For a marketplace catalog or embedded job, the operator can replay the public run-selection fixtures, then qualify the tenant grant and exact rows on its live profile. The adoption gate identifies which public artifacts and independent operator observations to retain. [Run-input implementation and promotion](01d-run-input-foundation.md#implementation-order-and-promotion)
+
 | Seam and state | Core producer and durable state | Operator consumer and independent work | Exchange and joint exit test |
 |---|---|---|---|
 | **Build selection** — source smoke available | Packaging 06 produces the stock module. Qualification 08 runs the exact-row smoke and emits a v1 receipt. Preserve source SHA, module digest and test run. | Release engineering supplies the expected source, independently obtained module digest, platform, profile and required checks. Develop candidate selection against the public cases below. | A matching receipt schedules a disposable hosted test. A wrong digest or missing check leaves the current route untouched. Full artifact provenance, control/SQL payloads and install compatibility belong to the [release manifest](06a-release-contract.md). |
@@ -29,6 +31,11 @@ The ordinary reference profile uses a PostgreSQL driver over hostname-verified T
 Remote PG-wire qualification is profile-specific. Record driver/version and OS, transport and TLS mode, login method, artifact identity, effective roles and independent pin evidence. A source-build or loopback receipt qualifies its own profile. An HTTPS endpoint or a driver tunnel has a separate contract for transaction scope, bounded results, cancellation and retry. Use the [release gates](08a-core-release-gates.md) to track those separately from stock FDW install and scan correctness.
 
 ## Stock reader smoke receipt v1
+
+2026-12-13 · The example follows the stock control file's default extension
+version. The [contract test](../../../src/test/lakehouse/test_contract_vectors.py)
+checks this on feature pushes, before the live dump and restore test.
+Changing the installed package version alone preserves the receipt schema.
 
 Run the stock smoke with `--receipt PATH` on a clean candidate checkout and a disposable stock installation. It writes JSON after the live checks and cleanup succeed. Fork CI retains `stock-reader-receipt` and a separate `stock-reader-test-package` for seven days. The package contains the installed module, control file and SQL install script. For a joined test choose the successful public run by source SHA, download both artifacts from that run, and hash the module independently. These test artifacts have no production release attestation. The checkout SHA on a PR can describe a synthetic merge. Use the post-merge run when pinning the branch revision. An absent receipt supplies no positive evidence. The synthetic example and consumer cases have no deployment authority. [Versioned fixture](fixtures/stock-reader-v1.json) · [Producer](../../../src/test/lakehouse/fixtures/stock-fdw-check.py)
 

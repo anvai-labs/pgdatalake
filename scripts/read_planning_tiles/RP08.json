@@ -1,0 +1,29 @@
+{
+  "title": "Model object visibility",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "block": {
+      "reason": "A fixture references a different object after an inner declaration expires.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "void\nlakehouse_managed_rel_size",
+          "text": "static const struct LocalCost { Cost startup_cost; Cost total_cost; } cost = {0, 42};\nvoid\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "probe": "{\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n}\n",
+          "control": "{\n\tLakehouseReadCost inner = lakehouse_read_cost(rel->rows, rel->pages);\n}\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:15: sets startup_cost from 'cost.startup_cost', but cost is no LakehouseReadCost this function takes from the model",
+        "managed_scan.c:16: sets total_cost from 'cost.total_cost', but cost is no LakehouseReadCost this function takes from the model"
+      ]
+    }
+  }
+}

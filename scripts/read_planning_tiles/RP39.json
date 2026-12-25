@@ -1,0 +1,61 @@
+{
+  "title": "Loop declarations and input receivers",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "loop": {
+      "reason": "A synthetic loop initializer binds a local function pointer.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "replace": "void\nlakehouse_managed_rel_size",
+          "text": "static bool fallback(PlannerInfo *r, RelOptInfo *l, const LakehouseReadSizer *s, void *v) { return false; }\nvoid\nlakehouse_managed_rel_size"
+        },
+        {
+          "file": "managed_scan.c",
+          "probe": "for (bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = fallback; lakehouse_read_size(root, rel, &managed_sizer, rte);) break;",
+          "control": "for (bool (*other_size_fn)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *) = fallback; other_size_fn(root, rel, &managed_sizer, rte);) break;",
+          "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    },
+    "input": {
+      "reason": "An explicit dereference hides a synthetic input modification.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "(*rel).rows *= 2;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "control": "rel->rows *= 2;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate",
+        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate"
+      ]
+    },
+    "member": {
+      "reason": "A fixture member shares the input name after whitespace.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\nstruct Counter { long rows; }; struct Holder { struct Counter *rel; };\nvoid\nprobe(struct Holder *p)\n{\n\tp-> rel->rows++;\n}\n",
+          "control": "\nstruct Counter { long rows; }; struct Holder { struct Counter *rel; };\nvoid\nprobe(struct Holder *p)\n{\n\tp->rel->rows++;\n}\n"
+        }
+      ],
+      "known": [
+        "managed_scan.c:40: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate",
+        "managed_scan.c:40: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate"
+      ],
+      "desired": []
+    }
+  }
+}

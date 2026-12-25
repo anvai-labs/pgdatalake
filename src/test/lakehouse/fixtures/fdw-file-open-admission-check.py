@@ -17,7 +17,11 @@ from embedded_reader_fixture import VECTOR_PATH, materialize
 recorder = import_module("scoped-read-check").recorder
 root = "s3://warehouse/ns/events"
 catalog_route = "/v1/site/namespaces/ns/tables/events"
-fdw_sql = (Path(__file__).resolve().parents[3] / "backend/access/lakehouse/stock/lakehouse--1.0-fdw.sql").read_text()
+# the stock install script, run by hand in a schema of its own (without its
+# psql guard, which stops a script run outside CREATE EXTENSION)
+fdw_sql = "".join(line for line in (Path(__file__).resolve().parents[3]
+                                    / "backend/access/lakehouse/stock/lakehouse--0.1-fdw.sql")
+                  .read_text().splitlines(keepends=True) if not line.startswith("\\echo "))
 
 
 @contextmanager
@@ -38,15 +42,17 @@ def cluster(bindir, module, limit):
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]
         subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
         try:
-            def sql(statement, *, app="monitor", user="postgres", error=None):
+            def sql(statement, *, app="monitor", user="postgres", error=None, no_warnings=False, messages=None):
                 env = os.environ | dict(PGHOST=tmp, PGPORT="5432", PGDATABASE="postgres",
                                         PGUSER=user, PGAPPNAME=app, PGOPTIONS="")
                 result = subprocess.run([bindir / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
                                          "-v", "VERBOSITY=verbose"], input=statement, env=env,
                                         capture_output=True, text=True, timeout=25)
+                if messages is not None:
+                    messages.extend(result.stderr.splitlines())
                 if error:
                     assert result.returncode and error in result.stderr, result
-                elif result.returncode:
+                elif result.returncode or (no_warnings and "WARNING:" in result.stderr):
                     raise RuntimeError(result.stderr)
                 return result.stdout.strip()
             yield sql
@@ -63,6 +69,83 @@ def wait_for_backend(sql, app):
             return int(pid)
         sleep(0.02)
     raise AssertionError(f"{app} did not wait for file admission")
+
+
+def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
+    # The enrolled server uses a scoped grant. Only the separate, static
+    # attachment qualifies for retained Parquet ranges in this fixture.
+    conditional = []
+
+    def static_catalog(method, path, headers):
+        if method == "GET" and path.split("?")[0] == "/v1/config":
+            return 200, [("Content-Length", "2")], b"{}"
+        if path == "/v1/namespaces/ns/tables/events":
+            return catalog(method, catalog_route, headers)
+        return 404, [], b""
+
+    def static_objects(method, path, headers):
+        status, response, body = objects(method, path, headers)
+        if status in (200, 206):
+            tag = '"123456789abcdef0123456789abcdef0"'
+            response = [(key, tag if key == "ETag" else value) for key, value in response]
+            if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
+                if headers.get("Range") == "bytes=0-0" and status == 206:
+                    conditional.append(path)
+        return status, response, body
+
+    with recorder(static_catalog) as endpoint, recorder(static_objects) as storage:
+        sql(f"""
+            CREATE SERVER age_source FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
+            CREATE USER MAPPING FOR batch SERVER age_source OPTIONS
+                (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+            GRANT USAGE ON FOREIGN SERVER age_source TO batch;
+            CREATE FOREIGN TABLE age_events(score bigint, customer_key text, disjoint_key bigint)
+                SERVER age_source OPTIONS (table 'ns.events', snapshot_id '{pin}');
+            ALTER FOREIGN TABLE age_events OWNER TO batch;
+        """)
+        turn = ("SET ROLE batch; SELECT json_agg(score ORDER BY score) FROM age_events; "
+                "RESET ROLE; SHOW lakehouse.validation_age_stats; ")
+        lines = sql("SET max_parallel_workers_per_gather=0; SET lakehouse.instance_cache=off; "
+                    "SET lakehouse.skip_file_head=on; SET lakehouse.cross_execution_cache=256000; "
+                    "SET lakehouse.file_open_concurrency=1; SET lakehouse.stats_source=dynamic; "
+                    "SET lakehouse.validation_age_shadow=on; " + turn * 3 +
+                    "SET lakehouse.validation_age_shadow=on; SHOW lakehouse.validation_age_stats; "
+                    "SET lakehouse.validation_age_shadow=off; SHOW lakehouse.validation_age_stats;").splitlines()
+        assert len(lines) == 8 and all(json.loads(row) == expected for row in lines[:6:2]), lines
+        cold, first, repeat, reset, disabled = map(json.loads, lines[1:6:2] + lines[-2:])
+        assert cold["probes"] == 0 and first["probes"] == len(data_paths), (cold, first)
+        assert first["hits_300s"] == first["hits_600s"] == 0, first
+        assert repeat["hits_configured"] == repeat["hits_300s"] == repeat["hits_600s"] == first["probes"], repeat
+        assert repeat["probes"] == 2 * first["probes"] == len(conditional), (repeat, conditional)
+        assert set(conditional) == data_paths and repeat["failures"] == 0, repeat
+        assert reset == cold and disabled == {}, (reset, disabled)
+
+
+# What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,
+# and where the telemetry record of the same run holds it.
+RECORDED = {
+    "Iceberg file open requested width": ("file_open", "requested"),
+    "Iceberg file open peak grant": ("file_open", "peak_grant"),
+    "Iceberg file open waits": ("file_open", "waits"),
+    "Iceberg file open waves": ("file_open_queue", "waves"),
+    "Iceberg file open peak wave size": ("file_open_queue", "peak_wave_files"),
+    "Iceberg footer lookahead started": ("file_open_queue", "lookahead_started"),
+    "Iceberg footer lookahead reused": ("file_open_queue", "lookahead_reused"),
+    "Iceberg footer lookahead deferred": ("file_open_queue", "lookahead_deferred"),
+    "Iceberg footer lookahead discarded": ("file_open_queue", "lookahead_discarded"),
+    "Iceberg footer lookahead buffered": ("file_open_queue", "lookahead_buffered"),
+}
+
+
+def assert_recorded(sql, plan):
+    """One telemetry event holds exactly the counts this EXPLAIN printed."""
+    events = sql("SELECT reader_event->'scans' FROM lakehouse.query_stats "
+                 "ORDER BY captured_at DESC LIMIT 20").splitlines()
+    printed = {where: plan[line] for line, where in RECORDED.items()}
+    records = [{where: scans[0][where[0]][where[1]] for where in RECORDED.values()}
+               for scans in map(json.loads, events) if len(scans) == 1]
+    assert printed in records, (printed, records)
 
 
 def check(args, directory):
@@ -150,11 +233,24 @@ def check(args, directory):
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
+        check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected)
+        age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.validation_max_age';"
+        assert sql(age_setting + "SET lakehouse.validation_max_age='10min';" + age_setting +
+                   "BEGIN; SET LOCAL lakehouse.validation_max_age=0;" + age_setting +
+                   "COMMIT;" + age_setting + "RESET lakehouse.validation_max_age;" + age_setting,
+                   user="batch").splitlines() == ["300","600","0","600","300"]
+        assert sql("SHOW lakehouse.validation_age_shadow") == "off"
+        assert sql("SHOW lakehouse.validation_age_stats") == "{}"
+        sql("SET lakehouse.validation_age_shadow=on", user="batch", error="42501")
+        study = json.loads(sql("SET lakehouse.validation_age_shadow=on; SHOW lakehouse.validation_age_stats"))
+        assert study["version"] == 1 and all(n == 0 for k, n in study.items() if k != "version")
         sql("SET lakehouse.file_open_server_limit=128", user="batch", error="55P02")
         assert sql("SHOW lakehouse.file_open_concurrency; BEGIN; SET LOCAL lakehouse.file_open_concurrency=1;"
                    "SHOW lakehouse.file_open_concurrency; COMMIT; SHOW lakehouse.file_open_concurrency;",
                    user="batch").splitlines() == ["32", "1", "32"]
         if managed:
+            assert sql("SHOW lakehouse.telemetry") == "off"
+            sql("ALTER DATABASE postgres SET lakehouse.telemetry = on")
             pin = vector["table"]["snapshot_id"]
             binding = uuid4()
             sql(f"""
@@ -193,7 +289,26 @@ def check(args, directory):
                   AND row_groups_examined IS NULL
                 ORDER BY captured_at DESC LIMIT 1
             """))
-            assert event["coverage"]["fdw_scans"] == 0 and not event["scans"], event
+            assert event["coverage"]["fdw_scans"] == 0, event
+            assert [scan["face"] for scan in event["scans"]] == ["managed"], event
+            # Its files opened together: the record holds the queue and the grant.
+            queue, grant = event["scans"][0]["file_open_queue"], event["scans"][0]["file_open"]
+            assert queue["waves"] > 0 and queue["peak_wave_files"] > 1, event
+            assert grant["requested"] == 32 and grant["peak_grant"] >= queue["peak_wave_files"], event
+            # A cut plans its read under the settings at its open, and its record
+            # names those: the setting changes between the plan, or the cursor's
+            # DECLARE, and the first fetch.
+            by_key = "SELECT score FROM cut_events WHERE score = 12"
+            for late in (f"SET plan_cache_mode = force_generic_plan; PREPARE by_key AS {by_key}; "
+                         "EXPLAIN (COSTS OFF) EXECUTE by_key; SET lakehouse.rowgroup_pruning = off; EXECUTE by_key;",
+                         f"BEGIN; DECLARE by_key CURSOR FOR {by_key}; SET LOCAL lakehouse.rowgroup_pruning = off; "
+                         "FETCH ALL FROM by_key; CLOSE by_key; COMMIT;"):
+                shown = sql("SET lakehouse.rowgroup_pruning = on; SET ROLE batch; " + late)
+                assert shown.splitlines()[-1] == "12", shown
+                record = json.loads(sql("SELECT reader_event FROM lakehouse.query_stats "
+                                        "ORDER BY captured_at DESC LIMIT 1"))["scans"]
+                assert [scan["face"] for scan in record] == ["managed"], record
+                assert record[0]["policy"]["rowgroup_pruning"] is False, (late, record)
             # Exercise the same relational rule through a managed cut with
             # both published duplicates and a transaction-visible overlay.
             membership = ("SELECT a.score FROM cut_events a WHERE (SELECT count(*) "
@@ -377,9 +492,14 @@ def check(args, directory):
                 assert owner.result()
             plan = json.loads(survivor.result())[0]["Plan"]
             assert plan["Iceberg file open waits"] >= 1 and plan["Actual Rows"] == len(expected), plan
+            if managed:
+                assert_recorded(sql, plan)
         # Check that every permit is available again after cancellation and exit.
         plan = json.loads(sql(explain + "SELECT score FROM events", user="batch"))[0]["Plan"]
         assert plan["Iceberg file open peak wave size"] == limit and plan["Iceberg file open waits"] == 0, plan
+        if managed:
+            assert plan["Iceberg footer lookahead started"] > 0, plan
+            assert_recorded(sql, plan)
         print(json.dumps(dict(server=sql("SHOW server_version"), requested=32, limit=limit,
                               idle_wave=plan["Iceberg file open peak wave size"], rows=len(expected), managed_cut=managed, overlay_rows=1 if managed else 0,
                               canceled_waiter="COUNT", terminated_waiter="ANALYZE", canceled_active=True, terminated_active=True)))

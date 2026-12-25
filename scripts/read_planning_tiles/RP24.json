@@ -1,0 +1,17 @@
+{
+  "title": "PostgreSQL annotation names",
+  "severity": "Low",
+  "issue": 443,
+  "cases": {
+    "prefix": {
+      "reason": "An ordinary function with a PostgreSQL attribute prefix still reserves its model name.",
+      "status": "promoted",
+      "edits": [
+        {"file": "read_planning.h", "probe": "extern int pg_attribute_review(void);\n", "control": "extern int (pg_attribute_review)(void);\n"},
+        {"file": "other.h", "text": "#define pg_attribute_review replacement\n#include \"read_planning.h\"\n"}
+      ],
+      "known": [],
+      "desired": ["other.h:1: a macro is named like the model's pg_attribute_review; a use of that name would not reach the model"]
+    }
+  }
+}

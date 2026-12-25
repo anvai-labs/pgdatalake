@@ -3,7 +3,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import http.client
 import json
 import os
 import subprocess
@@ -13,6 +12,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from publication_inventory import catalog_request, enrolled_metadata, observe, snapshot_ids
 from publication_fixture import HDR, MEM, SEG, claim, sql
 
 
@@ -21,27 +21,6 @@ def trino(statement):
         ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
          "trino", "--output-format", "TSV", "--execute", statement],
         text=True, timeout=90).strip()
-
-
-def catalog_request(method, path, body=b"", headers=None):
-    upstream = http.client.HTTPConnection("127.0.0.1", 8181, timeout=15)
-    try:
-        upstream.request(method, path, body, headers or {})
-        reply = upstream.getresponse()
-        return reply.status, reply.read()
-    finally:
-        upstream.close()
-
-
-def enrolled_metadata(namespace):
-    status, body = catalog_request("GET", "/catalog/v1/config?warehouse=smoke")
-    assert status == 200, (status, body)
-    config = json.loads(body)
-    prefix = (config["defaults"] | config["overrides"])["prefix"]
-    route = f"/catalog/v1/{prefix}/namespaces/{namespace}/tables/events"
-    status, body = catalog_request("GET", route)
-    assert status == 200, (status, body)
-    return route, body, json.loads(body)["metadata"]
 
 
 def approved_target(namespace, endpoint, prefix, authority, table, root, binding, incarnation):
@@ -104,11 +83,9 @@ def retained_intent(db, operation, first, start):
 NATIVE_LOOKUP = "lakehouse.reconcile_managed_publication_lookup"
 
 
-def install_native_lookup_role(db, role, *, upgrade=True):
+def install_native_lookup_role(db, role):
     # A dedicated operator-owned credential mapping. The role has no server
     # USAGE or ownership. It is trusted internal code, never a tenant role.
-    if upgrade:
-        sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.12'")
     sql(db, f"""
         CREATE ROLE {role} LOGIN;
         GRANT USAGE ON SCHEMA lakehouse TO {role};
@@ -146,15 +123,14 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
     route, old_reply, metadata = enrolled_metadata(namespace)
     parent = int(metadata["current-snapshot-id"])
     authority, remote, operation = str(uuid.uuid4()), metadata["table-uuid"], str(uuid.uuid4())
-    snaps = f'SELECT snapshot_id FROM iceberg.{namespace}."events$snapshots"'
-    initial_snapshots = set(trino(snaps).splitlines())
-    assert str(parent) in initial_snapshots
+    initial_snapshots = snapshot_ids(metadata, remote)
+    assert parent in initial_snapshots
 
     binding, incarnation = str(uuid.uuid4()), str(uuid.uuid4())
     role = f"{db}_writer"
     lookup_role = f"{db}_lookup"
     root = metadata["location"].rstrip("/")
-    sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'; CREATE EXTENSION pg_walinspect;")
+    sql(db, "CREATE EXTENSION lakehouse; CREATE EXTENSION pg_walinspect;")
     assert Path(sql(db, "SHOW data_directory")).resolve() == data
     assert sql(db, "SHOW fsync") == "on"
     assert sql(db, "SHOW listen_addresses") == "", "fixture requires a socket-only cluster"
@@ -281,7 +257,6 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 if admitted_transport:
                     prefix = route.split("/namespaces/", 1)[0].removeprefix("/catalog/v1").lstrip("/")
                     sql(db, f"""
-                        ALTER EXTENSION lakehouse UPDATE TO '1.10';
                         SELECT lakehouse.grant_publication_send('{binding}', '{prefix}', 'us-east-1');
                     """)
 
@@ -457,9 +432,7 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                 sql(db, managed_claim(next_operation, late), error="40001")
                 assert not posts and set(requests) == {route}
                 assert catalog_auth[restart_requests:] == [("GET", "Bearer fixture-lookup")] * 3
-                assert set(trino(snaps).splitlines()) == initial_snapshots
-                _, _, head = enrolled_metadata(namespace)
-                assert head["current-snapshot-id"] == parent
+                assert observe(route, remote, parent) == initial_snapshots
                 rows = trino(f"SELECT id FROM {table} FOR VERSION AS OF {parent} ORDER BY id")
                 assert rows == "10"
                 print(json.dumps({
@@ -525,12 +498,156 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                                f"WHERE operation_id='{next_operation}'") == "0"
             else:
                 assert claim_member(next_operation, late), "late row was not claimable"
-            assert set(trino(snaps).splitlines()) == initial_snapshots | {str(proposed_snapshot)}
+            assert observe(route, remote, proposed_snapshot) == initial_snapshots | {proposed_snapshot}
             assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {parent} ORDER BY id") == "10"
             assert trino(f"SELECT id FROM {table} FOR VERSION AS OF {proposed_snapshot} ORDER BY id") == "10\n20"
             if admitted_transport:
                 assert set(requests) == {route}, requests
                 assert catalog_auth[restart_requests:] == [("GET", "Bearer fixture-lookup")] * (3 + raced)
+            carried = admitted_transport and reply_loss == "crash"
+            if carried:
+                # 04b, "A lost tail on a bound table", with the Rust worker:
+                # recovery loses the attempt and the verification while the
+                # catalog keeps the carrier. The worker records the carrier's
+                # proposal, sends nothing, and verifies it by lookup.
+                sql(db, f"""
+                    DELETE FROM {MEM} WHERE operation_id = '{next_operation}';
+                    DELETE FROM {HDR} WHERE operation_id = '{next_operation}';
+                    ALTER TABLE lakehouse.publication_attempts DISABLE TRIGGER guard_publication_attempt;
+                    DELETE FROM lakehouse.publication_attempts WHERE operation_id = '{operation}';
+                    ALTER TABLE lakehouse.publication_attempts ENABLE TRIGGER guard_publication_attempt;
+                    UPDATE {HDR} SET verified_snapshot_id = NULL WHERE operation_id = '{operation}';
+                    UPDATE {SEG} SET published = false, published_snapshot_id = NULL WHERE seg_id = {first};
+                """)
+                before = (len(posts), len(requests))
+                outcome = subprocess.check_output([worker], input=wake("send"), text=True, timeout=30).strip()
+                assert outcome == f"verified {proposed_snapshot} 1", outcome
+                assert len(posts) == before[0] == 1, posts
+                assert len(requests) > before[1]
+                assert sql(db, f"SELECT expected_parent || '|' || proposed_snapshot_id FROM "
+                               f"lakehouse.publication_attempts WHERE operation_id='{operation}'") == (
+                    f"{parent}|{proposed_snapshot}")
+                assert sql(db, f"SELECT verified_snapshot_id FROM {HDR} "
+                               f"WHERE operation_id='{operation}'") == str(proposed_snapshot)
+                assert sql(db, f"SELECT published_snapshot_id FROM {SEG} "
+                               f"WHERE seg_id={first}") == str(proposed_snapshot)
+                assert observe(route, remote, proposed_snapshot) == initial_snapshots | {proposed_snapshot}
+                # The reference ledger honours a recorded hold (04b, stage 2).
+                # The tail took the late member's claim with it, so claim the
+                # member again. With a hold recorded on that claim, the worker
+                # refuses to drive it and makes no catalog request. The hold
+                # is set directly: this fixture has no native dispatcher to
+                # record it.
+                assert claim_member(next_operation, late), "late row was not claimable"
+                mode = (f"SELECT mode FROM lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                        f"WHERE c.operation_id = '{next_operation}'")
+                assert sql(db, mode) == "send"
+                hint = json.loads(sql(db, "SELECT row_to_json(c) FROM "
+                                          "lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                                          f"WHERE c.operation_id = '{next_operation}'"))
+                sql(db, f"UPDATE {HDR} SET refused_snapshot_id = {proposed_snapshot} "
+                        f"WHERE operation_id = '{next_operation}'")
+                assert sql(db, mode) == "hold"
+                before = (len(posts), len(requests))
+                held = subprocess.run([worker], text=True, capture_output=True, timeout=30,
+                                      input=json.dumps(worker_input | {
+                                          "operation_id": next_operation, "dispatch_hint": hint}))
+                assert held.returncode, held
+                # The ledger's own refusal, before any catalog request: the
+                # authorization procedure refuses a held claim too, but only
+                # after a prepare, which is the wrong place for it.
+                assert "the ledger does not drive a held publication" in held.stderr, held.stderr
+                assert "authorization" not in held.stderr, held.stderr
+                assert (len(posts), len(requests)) == before, (before, len(posts), len(requests))
+                # 04b stage 3, with the Rust worker. The tail now takes the
+                # claim of both members as well, while the catalog keeps a
+                # carrier this ledger stamped that holds one of them. The
+                # worker reports the cut and sends nothing; the reference
+                # ledger adopts that member at the carrier, releases the
+                # claim and writes no attempt, so the remainder is offered
+                # unclaimed for a new claim to send above the carrier.
+                sql(db, f"""
+                    DELETE FROM {MEM} WHERE operation_id = '{next_operation}';
+                    DELETE FROM {HDR} WHERE operation_id = '{next_operation}';
+                    ALTER TABLE lakehouse.publication_attempts DISABLE TRIGGER guard_publication_attempt;
+                    DELETE FROM lakehouse.publication_attempts WHERE operation_id = '{operation}';
+                    ALTER TABLE lakehouse.publication_attempts ENABLE TRIGGER guard_publication_attempt;
+                    DELETE FROM {MEM} WHERE operation_id = '{operation}';
+                    DELETE FROM {HDR} WHERE operation_id = '{operation}';
+                    UPDATE {SEG} SET published = false, published_snapshot_id = NULL WHERE seg_id = {first};
+                """)
+                cut_operation = str(uuid.uuid4())
+                sql(db, managed_claim(cut_operation, f"{first},{late}"))
+
+                def hint_of(operation):
+                    return json.loads(sql(db, "SELECT row_to_json(c) FROM "
+                                              "lakehouse.discover_managed_publication_claims(NULL, 16) c "
+                                              f"WHERE c.operation_id = '{operation}'"))
+
+                cut_hint = hint_of(cut_operation)
+                assert cut_hint["mode"] == "send", cut_hint
+
+                def cut_dispatch():
+                    return subprocess.run([worker], text=True, capture_output=True, timeout=30,
+                                          input=json.dumps(worker_input | {
+                                            "operation_id": cut_operation, "dispatch_hint": cut_hint}))
+
+                cut_state = (f"SELECT (SELECT count(*) FROM {HDR} WHERE operation_id = '{cut_operation}') || '|' || "
+                             f"(SELECT count(*) FROM {MEM} WHERE operation_id = '{cut_operation}') || '|' || "
+                             f"(SELECT owner_generation FROM {HDR} WHERE operation_id = '{cut_operation}') || '|' || "
+                             f"(SELECT count(*) FROM lakehouse.publication_attempts "
+                             f"WHERE operation_id = '{cut_operation}')")
+
+                # The ledger takes the generation the dispatch acquired the
+                # claim at, as the native dispatcher passes its own. Another
+                # owner advances the claim while the judge's catalog read is
+                # paused: the ledger declines the adoption, the worker fails
+                # the dispatch, and nothing is adopted or sent.
+                adopt_gate, adopt_release = threading.Event(), threading.Event()
+                forward = catalog_request
+
+                def paused(method, path, body=b"", headers=None):
+                    if method == "GET" and not adopt_gate.is_set():
+                        adopt_gate.set()
+                        assert adopt_release.wait(15)
+                    return forward(method, path, body, headers)
+
+                before = (len(posts), len(requests))
+                globals()["catalog_request"] = paused
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        launch = pool.submit(cut_dispatch)
+                        assert adopt_gate.wait(10), "the adoption dispatch did not reach the catalog"
+                        assert sql(db, f"SELECT lakehouse.advance_publication_generation("
+                                       f"'{cut_operation}', 1)") == "2"
+                        adopt_release.set()
+                        raced_adoption = launch.result(timeout=20)
+                finally:
+                    globals()["catalog_request"] = forward
+                assert raced_adoption.returncode, raced_adoption.stdout
+                assert ("managed publication adoption was declined: nothing was adopted"
+                        in raced_adoption.stderr), raced_adoption.stderr
+                assert sql(db, cut_state) == "1|2|2|0", sql(db, cut_state)
+                assert (len(posts), len(requests)) == (before[0], before[1] + 1), (before, posts, requests)
+
+                # The claim is at its second generation. A dispatch that
+                # acquires it there adopts with one metadata read: the worker
+                # sends nothing, and the reference ledger adopts that member
+                # at the carrier, releases the claim and writes no attempt.
+                cut_hint = hint_of(cut_operation)
+                before = (len(posts), len(requests))
+                adopted = cut_dispatch()
+                assert (adopted.returncode, adopted.stdout.strip()) == (
+                    0, f"adopted {proposed_snapshot} 1"), (adopted.stdout, adopted.stderr)
+                assert (len(posts), len(requests)) == (before[0], before[1] + 1), (before, posts, requests)
+                assert sql(db, f"SELECT published::text || ':' || published_snapshot_id FROM {SEG} "
+                               f"WHERE seg_id = {first}") == f"true:{proposed_snapshot}"
+                assert sql(db, f"SELECT published::text || ':' || coalesce(published_snapshot_id::text, '-') "
+                               f"FROM {SEG} WHERE seg_id = {late}") == "false:-"
+                for ledger in (HDR, MEM, "lakehouse.publication_attempts"):
+                    assert sql(db, f"SELECT count(*) FROM {ledger} WHERE operation_id = '{cut_operation}'") == "0"
+                assert sql(db, f"SELECT eligible::text FROM lakehouse.discover_managed_publication_segments"
+                               f"(NULL, 1024) WHERE segment_id = {late}") == "true"
             capture_source = "seeded" if capture_adapter is None else "ordinary_sql"
             transport = "admitted" if admitted_transport else "legacy_fixture"
             driver = "native" if native_lookup else "rust-fixture"
@@ -541,6 +658,10 @@ def run(db, namespace, data, worker, reply_loss, capture_adapter, admitted_trans
                   f"catalog_posts={len(posts)} catalog_gets={len(requests)-len(posts)} "
                   f"wal_intent_commit_flushed=true completed_members=[{first}] late_members_pending=[{late}] "
                   f"send_grant_revoked={str(revoke_after_acceptance).lower()} "
+                  f"lost_tail_carried_by_rust_worker={str(carried).lower()} "
+                  f"held_claim_not_driven={str(carried).lower()} "
+                  f"cut_adopted_by_rust_worker={str(carried).lower()} "
+                  f"stale_adoption_declined={str(carried).lower()} "
                   f"restart_ms={restart_ms:.1f} verify_and_finalize_ms={recovery_ms:.1f} samples=1")
         finally:
             release.set()

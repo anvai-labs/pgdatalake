@@ -13,6 +13,43 @@ SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
 SHOW lakehouse.cache_max_bytes;
+-- Scan helper requests default off. Only preload can set the host limit.
+DO $$ BEGIN
+    IF current_setting('lakehouse.scan_helpers') <> '0'
+        OR current_setting('lakehouse.scan_helper_server_limit')::int < 2
+        OR (SELECT context FROM pg_settings WHERE name = 'lakehouse.scan_helper_server_limit') <> 'internal' THEN
+        RAISE EXCEPTION 'unexpected scan helper defaults';
+    END IF;
+END $$;
+SET lakehouse.scan_helpers = 3;
+SHOW lakehouse.scan_helpers;
+RESET lakehouse.scan_helpers;
+SHOW lakehouse.scan_helpers;
+-- a backend's memory of each catalog's configuration (spec 23 §4)
+SHOW lakehouse.cache_catalog_config;
+SET lakehouse.cache_catalog_config = off;
+SHOW lakehouse.cache_catalog_config;
+RESET lakehouse.cache_catalog_config;
+SHOW lakehouse.cache_catalog_config;
+-- how long a backend uses a table's catalog answer (spec 23 §4); 0 asks on
+-- every statement
+SHOW lakehouse.table_max_age;
+SET lakehouse.table_max_age = 0;
+SHOW lakehouse.table_max_age;
+SET lakehouse.table_max_age = '10min';
+SHOW lakehouse.table_max_age;
+SET lakehouse.table_max_age = '601s';
+RESET lakehouse.table_max_age;
+SHOW lakehouse.table_max_age;
+-- table lookups one statement has in flight at once (spec 23 §4); 1 asks one
+-- after another
+SHOW lakehouse.catalog_concurrency;
+SET lakehouse.catalog_concurrency = 1;
+SHOW lakehouse.catalog_concurrency;
+SET lakehouse.catalog_concurrency = 0;
+SET lakehouse.catalog_concurrency = 33;
+RESET lakehouse.catalog_concurrency;
+SHOW lakehouse.catalog_concurrency;
 -- the append commit's retry bound (module 05b §8): attempts after the first
 SHOW lakehouse.commit_retries;
 SET lakehouse.commit_retries = 0;
@@ -46,6 +83,17 @@ RESET lakehouse.target_file_size;
 SET lakehouse.publish_max_lag = 120;
 SHOW lakehouse.publish_max_lag;
 RESET lakehouse.publish_max_lag;
+-- the worker waits the lag in milliseconds: the range keeps that in an int
+SET lakehouse.publish_max_lag = 2147483;
+SET lakehouse.publish_max_lag = 2147484;
+RESET lakehouse.publish_max_lag;
+-- the scheduler's two settings as module 04c states them
+SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
+    WHERE name IN ('lakehouse.publish_max_delay', 'lakehouse.publish_target_bytes')
+    ORDER BY name;
+-- -1 is off; nothing lies between it and the minimum
+ALTER SYSTEM SET lakehouse.publish_max_delay = 4;
+ALTER SYSTEM SET lakehouse.publish_target_bytes = '1000kB';
 
 SET lakehouse.cache_max_bytes = '512MB';
 SHOW lakehouse.cache_max_bytes;
@@ -98,14 +146,111 @@ SHOW lakehouse.skip_file_head;
 RESET lakehouse.skip_file_head;
 SHOW lakehouse.skip_file_head;
 
--- validated cross-statement reuse of metadata (spec 23 §6): off unless the
--- session opts in; "root" is not offered, it would amend invariant I1
+-- validated cross-statement reuse of metadata (spec 23 §6): auto by default;
+-- "root" is not offered, it would amend invariant I1
 SHOW lakehouse.reuse_metadata;
 SET lakehouse.reuse_metadata = 'validate';
 SHOW lakehouse.reuse_metadata;
+BEGIN;
+SET LOCAL lakehouse.reuse_metadata = 'auto_prefix';
+SET LOCAL lakehouse.manifest_validation_concurrency = 8;
+DO $$ BEGIN
+    IF current_setting('lakehouse.reuse_metadata') <> 'auto_prefix'
+        OR current_setting('lakehouse.manifest_validation_concurrency') <> '8' THEN
+        RAISE EXCEPTION 'metadata probe mode was not applied';
+    END IF;
+END $$;
+ROLLBACK;
+DO $$ BEGIN
+    IF current_setting('lakehouse.manifest_validation_concurrency') <> '1' THEN
+        RAISE EXCEPTION 'manifest window did not reset to serial';
+    END IF;
+END $$;
+SET lakehouse.manifest_validation_concurrency = 0;
+SET lakehouse.manifest_validation_concurrency = 9;
 SET lakehouse.reuse_metadata = 'root';
 RESET lakehouse.reuse_metadata;
 SHOW lakehouse.reuse_metadata;
+
+SELECT current_setting('lakehouse.join_key_pruning') = 'on'
+   AND current_setting('lakehouse.rowgroup_pruning') = 'on'
+   AND pg_size_bytes(current_setting('lakehouse.cross_execution_cache')) = 67108864
+   AND pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')) = 4294967296
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.cross_execution_cache') = 4194304
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.disk_cache_max_bytes') = 4194304 AS smart_defaults;
+-- instance cache budgets (module 21a): 512 MiB resident by default, settable
+-- up to 1 TiB; the private per-backend budgets above keep 64 MiB, 4 GiB and a
+-- 4 GiB maximum because they multiply by the backend count. The cold tier's
+-- directories (2026-12-15) replace the fixed disk budget: empty selects
+-- $TMPDIR/lakehouse-cache under the automatic rule, and the cache worker
+-- applies a change on reload. Without a preload the setting is fixed at
+-- load, like the other instance budgets.
+SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory')) = 536870912
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_memory') = 1073741824
+   AND current_setting('lakehouse.instance_cache_dirs') = ''
+   AND NOT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'lakehouse.instance_cache_disk') AS instance_cache_defaults;
+SHOW lakehouse.instance_cache_dirs;
+SELECT boot_val, reset_val, source FROM pg_settings WHERE name = 'lakehouse.instance_cache_dirs';
+SET lakehouse.instance_cache_dirs = 'none';
+-- the tracked memory budget (module 21a, memory plan M1): opt-in and off
+-- by default, and one cluster configuration authority, so never a session
+-- setting. Preloaded, enabling it is a restart and a positive cap and its
+-- reserve are reload targets (the preloaded fixture pins that); without a
+-- preload the three are fixed at load, like the budgets above.
+SELECT current_setting('lakehouse.memory_budget') = 'off'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_budget') = 'internal'
+   AND pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
+   AND current_setting('lakehouse.memory_execution_reserve') = '0.25'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'internal'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = 'internal'
+   AND (SELECT unit FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'kB'
+   AND (SELECT source FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'default'
+   AND (SELECT min_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 0
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 2147483647
+   AND (SELECT max_val FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = '0.9' AS budget_defaults;
+SHOW lakehouse.memory_budget;
+SHOW lakehouse.memory_total;
+SHOW lakehouse.memory_execution_reserve;
+SET lakehouse.memory_budget = on;
+SET lakehouse.memory_total = '1GB';
+SET lakehouse.memory_execution_reserve = 0.5;
+-- tracked memory of this backend's caches (memory plan M0): one jsonb
+-- document naming every component; the owner reports from its own process
+SELECT array_agg(k ORDER BY k) FROM (SELECT jsonb_object_keys(lakehouse.cache_memory_stats()) k) s;
+-- the counters belong to the backend that answers: this session has not
+-- scanned, so every cache reads zero; the private spool's budget is its
+-- setting (disk_cache_max_bytes), read live, and is a budget, not a use
+SELECT lakehouse.cache_memory_stats()->'block_cache'->>'charged' AS block,
+       lakehouse.cache_memory_stats()->'metadata_store'->>'charged' AS store,
+       lakehouse.cache_memory_stats()->'private_ranges'->>'charged' AS ranges,
+       lakehouse.cache_memory_stats()->'private_spool' AS spool;
+SET lakehouse.disk_cache_max_bytes = '16MB';
+SELECT lakehouse.cache_memory_stats()->'private_spool' AS spool;
+RESET lakehouse.disk_cache_max_bytes;
+-- the owner's figures are shared: schema USAGE alone does not reach the
+-- document, an explicit EXECUTE grant does (as for cache_delivery_stats(true))
+CREATE ROLE memory_reader NOLOGIN;
+GRANT USAGE ON SCHEMA lakehouse TO memory_reader;
+SET ROLE memory_reader;
+DO $$
+BEGIN
+    BEGIN
+        PERFORM lakehouse.cache_memory_stats();
+        RAISE EXCEPTION 'schema usage alone reached the owner document';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+END $$;
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION lakehouse.cache_memory_stats() TO memory_reader;
+SET ROLE memory_reader;
+SELECT lakehouse.cache_memory_stats() IS NOT NULL AS reader;
+RESET ROLE;
+REVOKE ALL ON FUNCTION lakehouse.cache_memory_stats() FROM memory_reader;
+REVOKE USAGE ON SCHEMA lakehouse FROM memory_reader;
+DROP ROLE memory_reader;
+SELECT jsonb_typeof(lakehouse.cache_memory_stats()->'owner') AS owner,
+       jsonb_typeof(lakehouse.cache_memory_stats()->'block_cache'->'charged') AS charged,
+       jsonb_typeof(lakehouse.cache_memory_stats()->'block_cache'->'entries') AS entries;
 
 -- planner statistics source (module 06d): dynamic by default; the two
 -- sources are the only spellings
@@ -156,3 +301,84 @@ ROLLBACK;
 SHOW lakehouse.nestloop_guard;
 RESET lakehouse.nestloop_guard;
 SHOW lakehouse.nestloop_guard;
+-- Writer layout belongs to the table, independent of its write authority.
+DO $$
+BEGIN
+    IF current_setting('lakehouse.target_file_size') <> '128MB'
+       OR current_setting('lakehouse.parquet_row_group_size') <> '32MB'
+       OR current_setting('lakehouse.parquet_row_group_rows') <> '262144'
+       OR current_setting('lakehouse.parquet_compression') <> 'zstd' THEN
+        RAISE EXCEPTION 'unexpected writer defaults';
+    END IF;
+END $$;
+SET lakehouse.parquet_compression = 'snappy';
+SET lakehouse.parquet_row_group_size = '128MB';
+SET lakehouse.parquet_row_group_rows = 1048576;
+RESET lakehouse.parquet_compression;
+RESET lakehouse.parquet_row_group_size;
+RESET lakehouse.parquet_row_group_rows;
+CREATE SERVER writer_srv FOREIGN DATA WRAPPER lakehouse_fdw;
+CREATE FOREIGN TABLE writer_ft (n bigint) SERVER writer_srv
+    OPTIONS (table 'ns.ft', target_file_size '4GB', parquet_row_group_size '1kB',
+             parquet_row_group_rows '1', parquet_compression 'uncompressed');
+ALTER FOREIGN TABLE writer_ft OPTIONS (SET parquet_compression 'snappy');
+DO $$
+BEGIN
+    IF NOT (SELECT ftoptions @> ARRAY['target_file_size=4GB', 'parquet_row_group_size=1kB',
+                                      'parquet_row_group_rows=1', 'parquet_compression=snappy']
+            FROM pg_foreign_table WHERE ftrelid = 'writer_ft'::regclass) THEN
+        RAISE EXCEPTION 'foreign layout missing';
+    END IF;
+    BEGIN
+        ALTER SERVER writer_srv OPTIONS (ADD target_file_size '128MB');
+        RAISE EXCEPTION 'server supplied a table layout';
+    EXCEPTION WHEN SQLSTATE 'HV00D' THEN NULL;
+    END;
+    BEGIN
+        ALTER FOREIGN TABLE writer_ft OPTIONS (SET parquet_compression 'gzip');
+        RAISE EXCEPTION 'invalid codec accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER FOREIGN TABLE writer_ft OPTIONS (SET target_file_size '4294967297');
+        RAISE EXCEPTION 'overlarge target accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $$;
+CREATE TABLE writer_mt (n bigint) USING lakehouse
+    WITH (write_mode = staged, target_file_size = '32MB', parquet_row_group_size = '1024',
+          parquet_row_group_rows = 1, parquet_compression = zstd);
+ALTER TABLE writer_mt SET (target_file_size = '4294967296');
+ALTER TABLE writer_mt RESET (parquet_compression);
+DO $$
+BEGIN
+    IF NOT (SELECT reloptions @> ARRAY['target_file_size=4294967296', 'parquet_row_group_size=1024',
+                                       'parquet_row_group_rows=1', 'write_mode=staged']
+            AND NOT reloptions && ARRAY['parquet_compression=zstd']
+            FROM pg_class WHERE oid = 'writer_mt'::regclass) THEN
+        RAISE EXCEPTION 'managed layout missing';
+    END IF;
+    BEGIN
+        ALTER TABLE writer_mt SET (target_file_size = '32MB', target_file_size = '64MB');
+        RAISE EXCEPTION 'duplicate target accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER TABLE writer_mt SET (target_file_size = '-32MB');
+        RAISE EXCEPTION 'negative target accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER TABLE writer_mt SET (parquet_row_group_size = '1023');
+        RAISE EXCEPTION 'undersized group accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        ALTER TABLE writer_mt SET (parquet_row_group_rows = 1048577);
+        RAISE EXCEPTION 'excess row limit accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $$;
+DROP TABLE writer_mt;
+DROP FOREIGN TABLE writer_ft;
+DROP SERVER writer_srv;

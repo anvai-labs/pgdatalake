@@ -10,7 +10,7 @@ faces: a foreign table and an attached managed table.
     python3 reader-reuse-smoke.py --arm on             # CI: exact assertions, reuse on
     python3 reader-reuse-smoke.py --arm validate       # CI: exact assertions, validated reuse
     python3 reader-reuse-smoke.py --arm default        # CI: the defaults, set by nothing
-    python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 7 --latency-ms 10
+    python3 reader-reuse-smoke.py --arm paired --receipt out.json --pairs 3 --latency-ms 10
 
 `--arm off` asserts the request shape before reuse and `--arm on` the shape
 the reuse settings are specified to produce: no HEAD on a file open (spec 23
@@ -64,8 +64,16 @@ METADATA = ("metadata_whole", "manifest_list", "manifest")
 VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_list_validate",
             "manifest": "manifest_validate"}
 # Read-path policy is pinned so the request shape does not move with a default.
+# A backend's memory of a catalog's configuration (spec 23 §4) is off for the
+# workloads and the probes: their shape is "each walk that shares no scope
+# asks the catalog for its configuration and its table". `probe_config_memory`
+# turns it on and pins what it saves. Kept table answers (spec 23 §4,
+# lakehouse.table_max_age) are off for the same reason: each walk asks the
+# catalog for its table.
 SETTINGS = {
     "lakehouse.cache_enabled": "on",
+    "lakehouse.cache_catalog_config": "off",
+    "lakehouse.table_max_age": "0",
     "lakehouse.read_coalescing": "off",
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
@@ -104,7 +112,7 @@ SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
 # settings, so none may come from a role, a database or the configuration
 # file. The way back (w13) leaves `lakehouse.reuse_metadata` as its arm set
 # it, so it keeps the two of DEFAULTS.
-ARM_DEFAULTS = dict(DEFAULTS, **{"lakehouse.reuse_metadata": "off"})
+ARM_DEFAULTS = dict(DEFAULTS, **{"lakehouse.reuse_metadata": "auto"})
 ARM_SETTINGS_ROWS = ("SELECT name, setting, source FROM pg_settings WHERE name = "
                      "ANY(ARRAY[" + ", ".join(f"'{name}'" for name in sorted(ARM_DEFAULTS)) +
                      "]) ORDER BY name;")
@@ -113,8 +121,8 @@ LEDGERS = ("SELECT lakehouse.request_stats()::text; "
            "SELECT head_gets, whole_gets, range_gets, whole_bytes, range_bytes "
            "FROM lakehouse.origin_stats();")
 # The ledgers here are the reader's. A plan reads the snapshot's manifest
-# metrics by default (module 06d), which would add two catalog requests per
-# table to every statement and, on a backend's first look, one walk: so every
+# metrics by default (module 06d), which would add a load-table request per
+# table, and a configuration request when nothing kept one, to every statement and, on a backend's first look, one walk: so every
 # backend of this fixture plans on the recorded source, in every arm. The
 # `default` arm's premise is about the three reuse settings, which it still
 # sets nowhere.
@@ -666,6 +674,27 @@ def check_arm_premise(backend):
     return rows
 
 
+def check_read_window_default(backend):
+    """The GUC starts at the shared reader default and returns to it."""
+    assert backend.must("SHOW lakehouse.read_window_growth") == "budgeted"
+    assert backend.must("SELECT setting || '|' || source FROM pg_settings "
+                        "WHERE name = 'lakehouse.read_window_growth'") == "budgeted|default"
+    values = backend.must("""
+        SET lakehouse.read_window_growth = off;
+        SET lakehouse.read_window_growth TO DEFAULT;
+        SHOW lakehouse.read_window_growth;
+        BEGIN;
+        SET lakehouse.read_window_growth = bulk;
+        SHOW lakehouse.read_window_growth;
+        ROLLBACK;
+        SHOW lakehouse.read_window_growth;
+        SET lakehouse.read_window_growth = auto;
+        RESET lakehouse.read_window_growth;
+        SHOW lakehouse.read_window_growth;
+    """)
+    assert values.splitlines() == ["budgeted", "bulk", "budgeted", "budgeted"], values
+
+
 def check_defaults(backend):
     """The two settings of spec 23 §9 are at their default, and the default is
     where they got it (`pg_settings`' `source`): the premise of every way
@@ -1096,6 +1125,56 @@ def probe_failed_planner_estimate(backend, origin, objects, gone, missing):
             "unknown_table": unknown["requests"], "scopes_after": 0}
 
 
+def probe_config_memory(backend, origin, objects, relation, other, elsewhere, arm):
+    """The backend's memory of a catalog's configuration (spec 23 §4), with
+    the statement scope off so that nothing else shares. The first statement
+    of a backend asks the catalog for its configuration and its table; the
+    statement after it asks for the table only, and two tables of one
+    warehouse in one statement are two loads. A table of another warehouse
+    asks for that warehouse's configuration, once. With the memory off every
+    walk asks again: one configuration per walk. The ledgers equal the wire
+    record throughout."""
+    def shape(sample):
+        check_ledgers(sample)
+        return (sample["requests"]["catalog_config"], sample["requests"]["catalog_load_table"])
+
+    backend.must("SET lakehouse.cache_catalog_config = on; SET lakehouse.reuse_scope = off;")
+    try:
+        one = f"SELECT count(*) FROM {relation}"
+        two = one + f" UNION ALL SELECT count(*) FROM {other}"
+        first = measure(backend, origin, objects, one)
+        second = measure(backend, origin, objects, one)
+        pair = measure(backend, origin, objects, two)
+        away = f"SELECT count(*) FROM {elsewhere}"
+        other_warehouse = measure(backend, origin, objects, away)
+        other_again = measure(backend, origin, objects, away)
+        assert shape(first) == (1, 1), first["requests"]
+        assert shape(second) == (0, 1), second["requests"]
+        assert shape(pair) == (0, 2), pair["requests"]
+        assert shape(other_warehouse) == (1, 1), other_warehouse["requests"]
+        assert shape(other_again) == (0, 1), other_again["requests"]
+        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_ttl = 0;")
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        backend.must("ROLLBACK;")
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        assert shape(measure(backend, origin, objects, one)) == (0, 1)
+        backend.must("SET lakehouse.cache_catalog_config = off;")
+        single = measure(backend, origin, objects, one)
+        pair_off = measure(backend, origin, objects, two)
+        assert shape(single) == (1, 1), single["requests"]
+        assert shape(pair_off) == (2, 2), pair_off["requests"]
+    finally:
+        # the fixture's own settings again: the memory off, and the scope as
+        # the arm means it (the default arm sets none, from the default)
+        backend.must("SET lakehouse.cache_catalog_config = off; RESET lakehouse.reuse_scope;")
+        set_arm(backend, arm)
+    return {"first_statement": shape(first), "second_statement": shape(second),
+            "two_tables": shape(pair), "another_warehouse": shape(other_warehouse),
+            "another_warehouse_again": shape(other_again), "memory_off_one_table": shape(single),
+            "memory_off_two_tables": shape(pair_off)}
+
+
 def probe_byte_cap(backend, origin, objects, relation, tag, store):
     """`lakehouse.reuse_max_bytes` reaches the store (spec 23 §6): in validate
     mode, the store warm, one statement each, the table's three objects read
@@ -1500,6 +1579,9 @@ def run_probes(backend, origin, objects, tag, samples, arm, store):
         fresh = (f"{tag}_fdw_wide", f"{tag}_fdw_beta_small") if face == "fdw" else ()
         found[f"w5_cursor_and_scans_outside_the_executor/{face}"] = probe_cursor(
             backend, origin, objects, f"{tag}_{face}_small", tag, probe_arm, store, fresh)
+    found["config_memory"] = probe_config_memory(backend, origin, objects,
+                                                 f"{tag}_fdw_small", f"{tag}_fdw_wide",
+                                                 f"{tag}_fdw_beta_small", probe_arm)
     found["w10_many_cursors"] = probe_many_cursors(backend, origin, objects,
                                                    f"{tag}_fdw_small", tag, probe_arm, store)
     found["w11_failed_planner_estimate"] = probe_failed_planner_estimate(
@@ -1522,9 +1604,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--arm", choices=sorted(ARMS) + ["paired"], default="off")
     parser.add_argument("--receipt", help="write every workload's samples to this JSON file")
-    parser.add_argument("--samples", type=int, default=1, help="samples per arm")
-    parser.add_argument("--pairs", type=int, default=5,
-                        help="pairs of samples in --arm paired (which arm goes first alternates)")
+    parser.add_argument("--samples", type=int, default=1, choices=range(1, 4),
+                        help="samples per arm, 1-3 (RULES §10)")
+    parser.add_argument("--pairs", type=int, default=3, choices=range(1, 4),
+                        help="pairs of samples in --arm paired, 1-3 (RULES §10; which arm goes first alternates)")
     parser.add_argument("--latency-ms", type=float, default=0.0,
                         help="emulated origin latency per request")
     args = parser.parse_args()
@@ -1546,6 +1629,7 @@ def main():
         with origin.serve() as endpoint:
             backend = Backend(os.environ.get("PGDATABASE", "postgres"))
             try:
+                check_read_window_default(backend)
                 create_objects(backend, endpoint, tag, settings)
                 # The default arm sets none of the three reuse settings, and
                 # nothing else may have: its premise is checked before

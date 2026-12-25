@@ -11,6 +11,12 @@ Start with external reads and staged append. Qualify direct copy-on-write (COW) 
 
 ## Superseded
 
+2026-12-17 · The local DELETE section said the `lakehouse.managed_v3_tombstone`
+setting existed whatever the extension's version while a database below
+1.34 had no ledger and refused a matched DELETE with `0A000`. The
+pre-release versions collapsed to 0.1, so every install carries the ledger
+and that refusal has no installable version left.
+
 2026-12-04. Section 3c described direct external writes as "per-statement
 Iceberg COW/DV commits" in a future band. [Module 05b](modules/05b-fdw-direct-writes.md)
 now specifies the first band differently: opt-in append only, one catalog
@@ -26,14 +32,14 @@ Opt-in enrollment binds ordinary staged INSERT to its authority and table. For t
 
 | Capability | Current implementation | Release posture |
 |---|---|---|
-| External FDW | Read-only scan of a published Iceberg snapshot. | Qualify snapshot, schema, and delete profiles. A second FDW registration gives a published-view check, with no local overlay. |
+| External FDW | Scan of a published Iceberg snapshot, and append to a foreign table that opts in with `writable 'true'` ([module 05b](modules/05b-fdw-direct-writes.md), #223). `UPDATE` and `DELETE` are refused. *(Corrected 2026-12-22: this cell said read-only.)* | Qualify snapshot, schema, and delete profiles. A second FDW registration gives a published-view check, with no local overlay. |
 | Managed staged INSERT | Captures into a WAL-backed PostgreSQL heap ledger. Admitted, enrolled v2 reads combine a compatible remote pin with visible append segments. Unbound staged scans read locally unpublished segments. | Qualify the supported enrollment, schema and reader shapes. The managed overlay currently carries insert rows. |
 | Managed v3 anchor read | Ordinary TableAM SELECT and COUNT read an explicitly enrolled unpartitioned `main` snapshot with empty local membership. An applicable Puffin DV filters the base. | A moved head or visible local append requires a new visibility proof. Experimental DELETE can capture one local tombstone. v3 publication and UPDATE remain open. |
 | Managed direct COW | In-memory tombstones identify physical file/row positions. UPDATE adds a replacement row. PRE-COMMIT builds an overwrite snapshot. Rows inserted in the same transaction lack an addressable mutation identity. | Restrict to a qualified single-table, delete-safe profile. File path liveness alone cannot prove correctness when another writer adds deletes to a still-live file. |
 | Publisher | Scoped v2 append dispatch retains operation identity and send intent in WAL. Lookup can verify an accepted append after reply loss and restart. The legacy worker handles unbound work. | Qualify promoted-primary recovery and introduce mutation-specific target and membership proof before enabling deferred deletes. |
 | Merge-on-read (MoR) | Iceberg read-side support includes position/equality delete cases and v3 DV fixtures. | A supported reader/format matrix is required. Writing DVs or reconstructing PostgreSQL MVCC from them remains separate work. |
 
-The COW rewrite opens a physical file via `pg_datalake_rows_open_path`, which uses `ParquetRows::open` without a snapshot delete set. It filters the transaction's tombstones from that stream. A file with an already deleted row can therefore have that row copied into a replacement file. The existing old-file delete might no longer apply. This risk also exists when another writer introduces a new applicable delete while the target path remains live. Gate COW on a proven delete-free supported input and revalidate it on every attempt until rewrite reads include all applicable snapshot deletes and concurrent delete changes are handled. A delete-bearing table should fail closed when the required proof is unavailable. [TableAM scan and rewrite](../../src/backend/access/lakehouse/tableam.c) · [File-opening ABI](../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs) · [Commit retry](../../src/backend/access/lakehouse/core/pgdatalake-core/src/session.rs)
+The COW rewrite opens a physical file via `pg_datalake_rows_open_path_interruptible`, which uses `ParquetRows::open` without a snapshot delete set. It filters the transaction's tombstones from that stream. A file with an already deleted row can therefore have that row copied into a replacement file. The existing old-file delete might no longer apply. This risk also exists when another writer introduces a new applicable delete while the target path remains live. Gate COW on a proven delete-free supported input and revalidate it on every attempt until rewrite reads include all applicable snapshot deletes and concurrent delete changes are handled. A delete-bearing table should fail closed when the required proof is unavailable. [TableAM scan and rewrite](../../src/backend/access/lakehouse/tableam.c) · [File-opening ABI](../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs) · [Commit retry](../../src/backend/access/lakehouse/core/pgdatalake-core/src/session.rs)
 
 ### Promotion test for one managed v3 delete
 
@@ -88,10 +94,11 @@ A file path and row ordinal identify an immutable physical row only for a specif
 
 Extension 1.34 adds a WAL-logged ledger for one pending DELETE per
 managed relation. A superuser can enable capture with
-`lakehouse.experimental_v3_delete` in a disposable session. It defaults
-to off. The setting exists whatever the extension's version; in a
-database whose extension is still below 1.34 the ledger does not, and a
-matched DELETE is refused with `0A000` naming that version. The writer
+`lakehouse.managed_v3_tombstone` in a disposable session. It defaults
+to off. Every install carries the ledger (the pre-release versions
+collapsed to 0.1 on 2026-12-17). Before that, a database below 1.34 had the
+setting and not the ledger, and a matched DELETE was refused with `0A000`
+naming that version. The writer
 needs an admitted read mapping and ordinary PostgreSQL DELETE
 privileges. The supported target is one already-published row at the
 enrolled v3 main anchor with a single unpartitioned spec. Managed SELECT

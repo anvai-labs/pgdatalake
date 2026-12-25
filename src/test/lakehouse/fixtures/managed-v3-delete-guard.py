@@ -7,6 +7,7 @@ catalog service is required.
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 from importlib import import_module
 import json
 import os
@@ -22,10 +23,14 @@ from publication_fixture import HDR, PSQL, SEG, sql
 
 
 @contextmanager
-def origins(objects, route=None, pointer=None, headers=None):
+def origins(objects, route=None, pointer=None, headers=None, *, responses=None, digests=False):
     """Fake catalog + object store. `calls` records (method, path); with
     `headers` (a list) every request also appends (method, path,
-    Authorization) so a fixture can see which storage credential signed it."""
+    Authorization) so a fixture can see which storage credential signed it.
+    An optional responses list captures (method, path, payload bytes) for
+    accepted requests, including a zero-length payload for HEAD.
+    With `digests` each object has the tag S3 gives it, and If-Match is
+    honored: without that the reader never keeps data ranges."""
     calls = []
 
     class Origin(BaseHTTPRequestHandler):
@@ -40,8 +45,16 @@ def origins(objects, route=None, pointer=None, headers=None):
                 data = json.dumps({"metadata-location": pointer}).encode()
             elif self.path in objects:
                 data = objects[self.path]
+                # A cancellation fixture can hold a request until the client
+                # disconnects, then signal that no reply should be sent.
+                if data is None:
+                    return
             else:
                 self.send_error(404)
+                return
+            tag = f'"{hashlib.md5(data).hexdigest()}"' if digests else '"fixture"'
+            if digests and self.headers.get("If-Match", tag) != tag:
+                self.send_error(412)
                 return
             size = len(data)
             byte_range = self.headers.get("Range")
@@ -57,9 +70,11 @@ def origins(objects, route=None, pointer=None, headers=None):
                 data = data[start:end]
             else:
                 self.send_response(200)
-            self.send_header("ETag", '"fixture"')
+            self.send_header("ETag", tag)
             self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
             self.send_header("Content-Length", str(len(data)))
+            if responses is not None:
+                responses.append((self.command, self.path, len(data) if self.command == "GET" else 0))
             self.end_headers()
             if self.command == "GET":
                 self.wfile.write(data)
@@ -97,18 +112,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     count_query = "SELECT count(*) FROM managed"
     target = f"({int(sql(db, 'SHOW block_size')) // 4},1)"
     delete = f"DELETE FROM managed WHERE score=20 AND ctid::text='{target}'"
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.33'")
-    # The setting exists whatever the extension's SQL version; the ledger it
-    # writes does not before 1.34.  That refusal names the version, not the
-    # anchor, and leaves the table as it was.
-    message = refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}",
-                      "0A000", "1.34")
-    assert "no triggers" not in message, message
-    assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(base)
-    assert sql(db, "SELECT to_regclass('lakehouse.managed_v3_tombstones')") == ""
+    # the tombstone ledger and the attachment records are heap tables
     assert sql(db, """
-        SET default_table_access_method = lakehouse;
-        ALTER EXTENSION lakehouse UPDATE;
         SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
         WHERE c.oid IN ('lakehouse.managed_v3_tombstones'::regclass,
                         'lakehouse.managed_table_attachments'::regclass)
@@ -116,8 +121,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
     """) == "heap\nheap"
     with login(db, "postgres") as writer, login(db, "postgres") as old, \
             login(db, "postgres") as stale:
-        writer("SET lakehouse.experimental_v3_delete = on")
-        old("SET lakehouse.experimental_v3_delete = on")
+        writer("SET lakehouse.managed_v3_tombstone = on")
+        old("SET lakehouse.managed_v3_tombstone = on")
         writer(f"SET ROLE {reader}")
         old(f"SET ROLE {reader}")
         # The old-row-version gate stays closed for any trigger on the table,
@@ -127,7 +132,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                 " AS $$ BEGIN RETURN NULL; END $$;"
                 " CREATE TRIGGER v3_guard_after AFTER INSERT ON managed FOR EACH ROW"
                 " EXECUTE FUNCTION v3_guard_noop()")
-        refused(db, f"SET lakehouse.experimental_v3_delete = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
+        refused(db, f"SET lakehouse.managed_v3_tombstone = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
         sql(db, "DROP TRIGGER v3_guard_after ON managed; DROP FUNCTION v3_guard_noop()")
         assert writer(row_query) == base
         old("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -167,7 +172,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         # ends: other writers and ANALYZE wait on it, a reader does not and
         # sees the bag before the delete.
         with login(db, "postgres") as competitor, login(db, "postgres") as analyzer:
-            competitor("SET lakehouse.experimental_v3_delete = on")
+            competitor("SET lakehouse.managed_v3_tombstone = on")
             competitor(f"SET ROLE {reader}")
             competitor("SET lock_timeout = '250ms'")
             competitor(delete, "55P03")
@@ -238,7 +243,7 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                        check=True, timeout=45, capture_output=True)
         assert ledger() == expected
         assert sql(db, "SELECT pg_current_wal_lsn() >= '" + horizon + "'::pg_lsn") == "t"
-    assert sql(db, "SHOW lakehouse.experimental_v3_delete") == "off"
+    assert sql(db, "SHOW lakehouse.managed_v3_tombstone") == "off"
     assert sql(db, f"SET ROLE {reader}; {row_query}") == "\n".join(deleted)
     assert sql(db, "SELECT score FROM published ORDER BY score") == "\n".join(base)
     assert sql(db, f"SET ROLE {reader}; {count_query}") == "2"
@@ -306,10 +311,8 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
                       "origin_writes": 0, "dropped_with_pending_tombstone": True}))
 
 
-def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
-    location = f"s3://warehouse/{db}"
-    route = f"/v1/enrolled/namespaces/{db}/tables/events"
-    materialize_v3(directory, location)
+def anchor_objects(directory, location, anchor, *, side=None):
+    materialize_v3(directory, location, side=side)
     metadata = json.loads((directory / "metadata/v3.metadata.json").read_bytes())
     child_metadata = json.dumps(metadata).encode()
     parent, = (s for s in metadata["snapshots"] if s["snapshot-id"] == V3_PARENT)
@@ -321,16 +324,24 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
     })
     pointer = f"{location}/metadata/anchor.metadata.json"
     path = "/" + pointer.removeprefix("s3://")
-    objects = {f"/warehouse/{db}/{f.relative_to(directory).as_posix()}": f.read_bytes()
+    prefix = "/" + location.removeprefix("s3://")
+    objects = {f"{prefix}/{f.relative_to(directory).as_posix()}": f.read_bytes()
                for f in directory.rglob("*") if f.is_file()}
     parent_metadata = json.dumps(metadata).encode()
     objects[path] = parent_metadata if anchor == V3_PARENT else child_metadata
+    return objects, pointer, parent_metadata, child_metadata
+
+
+def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
+    location = f"s3://warehouse/{db}"
+    route = f"/v1/enrolled/namespaces/{db}/tables/events"
+    objects, pointer, parent_metadata, child_metadata = anchor_objects(directory, location, anchor)
+    path = "/" + pointer.removeprefix("s3://")
     binding = uuid4()
 
     with origins(objects, route, pointer) as (endpoint, calls):
         sql(db, f"""
-            CREATE EXTENSION lakehouse VERSION '1.6';
-            ALTER EXTENSION lakehouse UPDATE TO '1.20';
+            CREATE EXTENSION lakehouse;
             CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
                 endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
                 catalog_prefix 'enrolled', s3_region 'us-east-1',
@@ -476,7 +487,7 @@ def exercise(db, reader, directory, anchor, local_delete=False, restart=None):
                 COMMIT;
             """)
             mark = len(calls)
-            for statement in (row_query, count_query):
+            for statement in (row_query, count_query, "INSERT INTO managed VALUES (96)"):
                 run(statement, "55000")
                 run("ROLLBACK TO rebind")
             assert calls[mark:] == []

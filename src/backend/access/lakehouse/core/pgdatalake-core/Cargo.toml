@@ -1,8 +1,14 @@
 [package]
 name = "pgdatalake-core"
+description = "Rust core for pgdatalake table scans, Parquet writes and PostgreSQL integration"
+repository = "https://github.com/anvai-labs/pgdatalake"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+default = ["host-integration"]
+host-integration = ["rustix/net", "dep:libc", "dep:anvai-io-writer"]
 
 [lints]
 workspace = true
@@ -14,24 +20,64 @@ name = "pgdatalake_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+anvai-io-contracts = { path = "../anvai-io-contracts" }
+anvai-io-plan = { path = "../anvai-io-plan" }
+anvai-io-writer = { path = "../anvai-io-writer", optional = true }
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The staged row codec must round-trip every finite float bit pattern.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
 object_store = { version = "0.14", default-features = false, features = ["aws", "http", "fs", "ring"] }
 bytes = "1"
+http-body = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 apache-avro = { version = "0.17", default-features = false }
-parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "arrow_canonical_extension_types"] }
 arrow = { version = "60", default-features = false }
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }
+arrow-schema = { version = "60", features = ["canonical_extension_types"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-reqwest-s3 = { package = "reqwest", version = "0.13", default-features = false }
+reqwest-s3 = { package = "reqwest", version = "0.13", default-features = false, features = ["stream"] }
 ring = "0.17"
 roaring = { version = "0.12.0", features = ["serde"] }
+ctrlstep-graph = "=0.0.3"
+
+# reuse/segments.rs opens, creates and unlinks segment files through rustix
+# under cfg(unix), so every unix target needs it. The Linux-only uses stay
+# behind cfg(target_os = "linux") in the code: storage::local_file (openat2),
+# statfs in reuse/segments.rs, fstatfs in reuse/spill.rs, and the local
+# owner in reuse/instance.rs (rustix::net, with host-integration).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 tiny_http = "0.12"
-tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+arrow = { version = "60", default-features = false, features = ["ffi"] }
+
+[[example]]
+name = "local_run_arrow_fixture"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bound_publication_fixture"
+required-features = ["host-integration"]
+
+[[example]]
+name = "file_pass_forecast"
+required-features = ["host-integration"]
+
+[[example]]
+name = "managed_deletion_vector_fixture"
+required-features = ["host-integration"]
+
+[[example]]
+name = "projected_range_forecast"
+required-features = ["host-integration"]

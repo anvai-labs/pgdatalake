@@ -160,7 +160,7 @@ def check_aggregate_projection(db, pin):
     plan = json.loads(sql(db, f"EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {query}"))[0]["Plan"]
     scan = plan["Plans"][0]
     assert scan["Node Type"] == "Foreign Scan" and scan["Actual Rows"] == 3, scan
-    assert json.loads(scan["Projection"]) == ["id"], scan
+    assert json.loads(scan["Lakehouse Projection"].rsplit(" (", 1)[0]) == ["id"], scan
     rows = sql(db, f"""
         {query};
         SELECT sum(id) FROM wide_rows WHERE seq IN (2, 4);
@@ -332,10 +332,34 @@ def checked_parquet_ranges(requests):
     return coverage, count, byte_count, sorted(whole)
 
 
+def check_read_profile(db):
+    # Run on both the stock package and the fork. Each pair is boot, override.
+    settings = {
+        "read_window_growth": ("budgeted", "off"),
+        "decode_batch_rows": ("1024", "8192"),
+        "read_coalescing": ("on", "off"),
+        "parallel_small_ranges": ("off", "on"),
+        "range_prefetch_concurrency": ("4", "16"),
+        "parquet_range_gap_bytes": ("16384", "0"),
+        "parquet_whole_group_threshold_bps": ("10000", "0"),
+    }
+    show = [f"SHOW lakehouse.{name}" for name in settings]
+    boot, override = zip(*settings.values())
+    statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$", *show, "BEGIN"]
+    statements.extend(f"SET LOCAL lakehouse.{name} = '{value}'" for name, (_, value) in settings.items())
+    statements.extend([*show, "ROLLBACK", *show])
+    statements.extend(f"SET lakehouse.{name} = '{value}'" for name, (_, value) in settings.items())
+    statements.extend(show)
+    statements.extend(f"RESET lakehouse.{name}" for name in settings)
+    statements.extend(show)
+    actual = sql(db, ";\n".join(statements) + ";").splitlines()
+    assert actual == [*boot, *override, *boot, *override, *boot], actual
+
+
 def check_window_growth_setting(db):
     setting = "lakehouse.read_window_growth"
     gap = "lakehouse.parquet_range_gap_bytes"
-    aliases = {"on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
+    aliases = {"bulk": ["bulk"], "on": ["1", "T", "tr", "tru", "true", "y", "ye", "yes"],
                "off": ["0", "f", "fa", "fal", "fals", "false", "n", "no", "of"]}
     statements = ["DO $$ BEGIN PERFORM lakehouse.version(); END $$",
                   f"SHOW {setting}", "SHOW lakehouse.read_coalescing", f"SHOW {gap}", "BEGIN",
@@ -389,6 +413,9 @@ def check_pruning_results(db):
             "DATE '1999-06-22' <= ts",
             "ts = TIMESTAMPTZ '1999-06-22 07:00:00+00'",
             "ts > TIMESTAMP '1999-06-22 00:00:00.000001'",
+            "ts = TIMESTAMP '1999-06-22 12:00:00'",
+            "TIMESTAMP '1999-06-22 23:59:59.600001' = ts",
+            "TIMESTAMP '1999-06-22 12:00:00' >= ts",
             "d < 'infinity'::date",
             "ts < 'infinity'::timestamp",
             "ts < TIMESTAMP '294276-12-31'",
@@ -970,15 +997,16 @@ def main():
     table = f"iceberg.{db}.events"
     server_version = int(sql("postgres", "SHOW server_version_num"))
     fork = os.environ.get("COUNT_FORK_SMOKE") == "1"
-    assert server_version // 10000 == (20 if fork else 19)
+    assert server_version // 10000 in ((20,) if fork else (17, 18, 19))
+    # the receipt names the PostgreSQL 19 profile alone
+    assert output is None or server_version // 10000 >= 19, "--receipt is not for PostgreSQL 17 or 18"
     sql("postgres", f"CREATE DATABASE {db}")
     try:
-        # fork leg pins the 1.6 baseline this drill asserts; the stock package
-        # uses its current FDW-only default, so take the plain create
-        sql(db, "CREATE EXTENSION lakehouse VERSION '1.6'" if fork else "CREATE EXTENSION lakehouse")
+        sql(db, "CREATE EXTENSION lakehouse")
+        check_read_profile(db)
         check_window_growth_setting(db)
         extension_version = sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'")
-        assert extension_version == ("1.6" if fork else "1.1-fdw")
+        assert extension_version == ("0.8" if fork else "0.1-fdw")
         if not fork:
             assert sql(db, "SELECT count(*) FROM pg_am WHERE amname='lakehouse'") == "0"
             assert sql(db, "SELECT to_regclass('lakehouse.lakehouse_delta_segments') IS NULL") == "t"
@@ -1020,8 +1048,11 @@ def main():
             for interrupt in ("statement-timeout", "terminate", "transaction-timeout"):
                 check_inflight_object_cancel(db, parent, "HEAD", "on", interrupt=interrupt)
             # Keep the PG session and generic plan alive across a real external commit.
+            # Another engine's commit is seen at once only with no table
+            # answers kept (spec 23 §4); within lakehouse.table_max_age it is not.
             delete = shlex.join(trino_command(f"DELETE FROM {table} WHERE seq=3"))
             reads = sql(db, rf"""
+                SET lakehouse.table_max_age = 0;
                 SET plan_cache_mode = force_generic_plan;
                 PREPARE live AS SELECT array_agg(id ORDER BY id) FROM live_rows;
                 PREPARE live_count AS SELECT count(*) FROM live_rows;

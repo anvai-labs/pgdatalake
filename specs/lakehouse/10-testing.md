@@ -8,13 +8,37 @@ The [core release gates](modules/08a-core-release-gates.md) define the current m
 
 | Tier | Stores | Catalogs | Runs where |
 |---|---|---|---|
-| **CI-fast** (affected PRs, target < 20 min) | SeaweedFS S3 (docker; see Superseded note below), file:// | REST (in-process Lakekeeper container), Hadoop on local FS | GitHub Actions |
-| **CI-matrix** (nightly) | SeaweedFS S3 + Azurite + fake-gcs-server | REST × profiles (generic, Nessie REST, Polaris-style auth mock), Glue (emulated via moto), Hadoop | GitHub Actions nightly |
+| **CI-fast** (affected PRs, target < 20 min) | AWS Emulator, SeaweedFS S3, Azurite, fake-gcs-server, file:// | REST (Lakekeeper), AWS Emulator Glue, Hadoop on local FS | GitHub Actions |
+| **CI-matrix** (planned nightly) | S3, Azure and GCS fixtures as selected by the matrix | REST × profiles (generic, Nessie REST, Polaris-style auth mock), AWS Emulator Glue, Hadoop | Planned GitHub Actions nightly |
 | **CI-cloud** (weekly / pre-release) | real S3, ADLS Gen2, GCS | real Glue, real Nessie, Polaris sandbox, S3 Tables | org cloud account, secrets via OIDC federation |
 
 Azurite and fake-gcs-server are mandatory parity targets — cloud-only code paths
 (auth, listing semantics, checksum headers) must be exercised in CI-fast, not
 just in cloud runs.
+
+The Docker-independent `aws-storage-contract` job exercises the pinned
+official AWS Emulator. It checks an exact conditional byte range, stale ETags,
+create-only writes, concurrent creates, and conditional updates. The stock
+lane uses the same emulator package for its native Glue/S3 adapter and runs
+Lakekeeper interoperability checks against SeaweedFS.
+
+The current Azurite and fake-gcs smoke checks are API-level object
+roundtrips. For broader row-level parity, reuse the generated Parquet
+payloads and expected rows across the three protocols. Materialize each
+test's Iceberg metadata with its provider's root and verify it with the
+native client. Garage is an S3-compatible deployment
+profile and performance candidate. Garage 1.1.0 passed conditional byte
+ranges and the read-only principal control but accepted a repeated
+create-only PUT in the qualification probe. Require the entire storage
+contract before using another S3 provider as the publisher fixture.
+
+Create-only writes express Iceberg's immutable file contract. A provider's
+WORM contract also includes retention, versioned deletion and legal holds.
+Qualify those behaviors on the actual provider before enabling a
+retention-dependent deployment. Emulated permissions and retention features
+provide development coverage. Use pinned storage builds, data scale, storage
+placement and cold or warm state for throughput and latency measurements.
+Report emulator timings as fixture runtime separately.
 
 *(Superseded 2026-11-19: the CI fixture S3 store was originally MinIO. MinIO
 deleted its Docker Hub images in Sept 2026 and quay.io now requires auth for
@@ -29,27 +53,101 @@ fixture* swapped. Revisit if Iceberg workloads hit SeaweedFS-specific gaps
 
 The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.py -v` on pushes and PRs, including specification-only changes. It checks the internal consistency of the versioned examples. Provider, SQL and live-catalog tests exercise their implementation at the corresponding milestone.
 
-**Pipeline map (2026-12-13)**
+**Pipeline map (2026-12-14)**
 
 ```text
 push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
-PR to either tier   -> sentinel + changes -> affected Rust and native jobs
-manual datalake-ci  -> both jobs
+PR to either tier   -> sentinel
+                    -> changes -> rust-checks
+                               -> macos-core
+                               -> aws-storage-contract -+
+                               -> fork-tests -----------+-> build-and-test
+                               -> stock-tests ----------+
+                               -> stock-pg18-tests -----+
+                               -> stock-pg17-tests -----+
+manual datalake-ci  -> all qualification jobs and their required checks
+PR touching lakehouse sources or the package
+                    -> stock-package quickstart (not a required check)
 daily on main       -> read-only PostgreSQL drift and conflict report
 ```
 
-A PR that changes the PostgreSQL baseline or CI policy runs both jobs,
+A PR that changes the PostgreSQL baseline or CI policy runs all qualification jobs,
 even for an upstream change outside src/. Require the classifier, Rust,
 build and sentinel checks on both tiers. Skipping an unaffected job is
-expected. A failed classifier blocks the PR. On a new base rerun the
-PR checks. Use manual dispatch for the full suite before opening a PR
-when necessary. The scheduled drift report never advances the baseline.
+expected. A failed classifier blocks the PR. When only the target moves,
+reuse the green checks and CLEAN review under
+[RULES §5](RULES.md#reusing-green-ci-and-a-clean-review) if the unchanged
+head merges cleanly with an identical delta. A new head needs fresh CI.
+Use manual dispatch for the full suite before opening a PR when necessary.
+The scheduled drift report never advances the baseline.
+
+The `stock-package` workflow builds the stock package image with the
+image's own toolchain, runs the container quickstart, restarts it on its
+kept volumes, and installs the collected tarball on a plain PostgreSQL
+image. It publishes nothing and its third-party images are pinned by
+digest in the compose file.
+
+Include both sides of the C and Rust interface in the Rust inputs.
+Select C sources and headers under `src/backend/access/lakehouse` and
+`src/test/lakehouse`, including test doubles. Also select the backend
+directory's `meson.build`, `rust_build.py` and the stock `Makefile` and
+`SHARED_SOURCES`. A change to a C caller can alter how it passes a
+buffer or retains a handle while the Rust signatures stay the same.
+
+Run the native suites as well. They compile against the generated
+header and exercise the linked extension. Rust tests alone cannot
+validate the caller. Keep the instrumented run for changes to the
+ABI, buffers or handle lifetime.
+
+The separate `macos-core` job follows the Linux `rust-checks` selection
+for Rust inputs, workflow changes and manual runs. It runs the locked
+release tests for `pgdatalake-core` with the pinned toolchain and default
+features on macOS. Keeping host integration enabled exercises Unix code
+whose dependencies can be missing outside Linux, as in #407. Nextest runs
+each test in its own process with at most two tests at once. This
+releases fixture threads between tests after thread creation failed on
+hosted macOS. Each local store fixture must opt in within its own
+process. Run doctests separately with Cargo.
+The four required checks stay unchanged. Linux retains Clippy and the
+standalone Reader checks.
+
+**Parallel qualification (2026-12-14).** One decision selects both integration
+jobs for Rust and native changes, including live Reader vectors, CTE
+parity queries, integration probes and changes to the setup action. Meson
+also enters `config`, `contrib` and `doc/src/sgml` during setup. Keep
+these build inputs in scope and leave specification prose and archived
+performance receipts on the lightweight contract path. The
+fork runs Meson, regression and managed publication tests. Stock builds
+PG19, PGXS, the embedded wheel and its own Reader examples. Both runners
+start independent stores, Lakekeeper and Trino, and calibrate scan capacity
+locally. This trades a second setup and Rust compilation for overlap and
+keeps the stock package independent of the fork installation.
+
+Keep the four required check names. Only a successful classifier identifying
+an unaffected PR may skip integration. On a selected run, the required
+`build-and-test` checks the AWS storage contract and both integration results
+(2026-12-24: and the stock lanes for the older majors, `stock-pg18-tests`
+and `stock-pg17-tests`, [module 06n](modules/06n-pg-compat.md); each builds
+that major at a release tag and the package, and runs 22 stock fixtures
+with the same setup and registry access as the stock job)
+even after a dependency fails. A skipped, cancelled or failed lane cannot pass. Rust remains separately
+required. Keep stock artifact names stable for downstream consumers.
+Compare elapsed time and summed runner time separately on full runs.
+
+Provision cached fixture images from a registry that GitHub-hosted PR
+runners can read. The fork and stock jobs authenticate to a configured GHCR
+mirror with a job token scoped to package reads. Keep the default digest
+manifest in the source tree so PRs from forks can resolve it without
+repository variables. Provision stores before installing build dependencies
+so a registry failure surfaces early. The manifest and seeding commands
+are documented in the
+[fixture README](../../src/test/lakehouse/README.md#fixture-registry).
 
 | Tier | Trigger | Contents | Blocking? |
 |---|---|---|---|
 | **quality** | Rust, sync and workflow PRs | fmt, clippy, tests and audit | yes |
 | **CI-fast** | native, Rust, sync and workflow PRs | build, upstream regress and lakehouse regress | yes |
-| **CI-matrix** | nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
+| **CI-matrix** | planned nightly on `lakehouse-dev` | full store/auth matrix (§1) | no (alert + fix-next-day contract) |
 | **CI-cloud** | weekly + pre-release | real cloud stores (§1) | yes for releases |
 | **coverage** | nightly on `lakehouse-dev` | Rust `llvm-cov` on pgdatalake-core, C `gcov` on lakehouse dirs, scoped to the lakehouse suites | **no** — trend artifact, threshold alarms only (see below) |
 | **sanitizers** | nightly on `lakehouse-dev` | ASAN/UBSAN build of the lakehouse suites; valgrind one-shard sampling | no, but any sanitizer finding is a **P1 defect** (this class of bug = silent corruption, see 13-review incident) |
@@ -76,11 +174,11 @@ when necessary. The scheduled drift report never advances the baseline.
   check the PR run and the separate required `sentinel` on the same head.
   Upstream "CI for PostgreSQL" runs are no-ops here.
 
-  ```sh
-  export GH_REPO=anvai-labs/pgdatalake
-  gh run list --workflow datalake-ci --event pull_request --commit "$(git rev-parse HEAD)"
-  gh pr checks --required
-  ```
+```sh
+export GH_REPO=anvai-labs/pgdatalake
+gh run list --workflow datalake-ci --event pull_request --commit "$(git rev-parse HEAD)"
+gh pr checks --required
+```
 
 ## 2. Conformance suite (the acceptance bar)
 
@@ -130,6 +228,10 @@ codec matrix, "Trino reads a table we wrote" (M2).)*
 - isolation tests (`src/test/isolation/lakehouse/`) — concurrent DML commit races
   (AssertRefSnapshotId retry paths), RR pinning, overlay visibility, compaction
   vs DML.
+  *(Not in the tree as of 2026-12-17. Related interleavings are exercised by
+  the fixture drills under `src/test/lakehouse/fixtures/`, for example
+  `legacy-publish-marker-check.py`: a lost catalog reply, a set that grows
+  between attempts, and a commit that lands after a later attempt's lookup.)*
 - `TAP` tests for bgworker maintenance, crash recovery (kill -9 between commit
   stages from doc 07 §2, verify orphan/reconcile outcomes).
 
@@ -148,9 +250,25 @@ codec matrix, "Trino reads a table we wrote" (M2).)*
 
 ## 5. Performance gates (block release)
 
+**2026-12-15** · Apply [RULES §10.1](RULES.md#101-benchmark-cost-reporting-2026-12-15)
+to every new comparison. Keep [full-launch cost](../../scripts/perf/aws-cost.md)
+in the receipt alongside the existing timing and request measurements.
+Separate actual cloud invoices from local timings priced at published rates.
+Keep logical storage operations separate from scoped or proxy HTTP
+attempts. Preserve the coverage of each meter and record missing inputs
+when a plan fails, telemetry is unavailable or a pass has no observations.
+Measure configured RAM and disk capacity separately from actual usage.
+A RAM-backed temporary directory cannot qualify the shared disk tier.
+
+**2026-12-22** · These are the M4 performance gates. The
+[bounded performance gate](12-roadmap.md#the-bounded-performance-gate)
+replaces the first row: results must equal native PostgreSQL tables, and a
+DuckDB timing is a comparison. The other five rows stay gates and are
+measured after the R2 train.
+
 | Metric | Gate |
 |---|---|
-| Scan throughput 1-column predicate, 10GB table, fixture S3 local | ≥ 60% of DuckDB-on-S3 single-node baseline |
+| Scan throughput 1-column predicate, 10GB table, fixture S3 local | Reported beside a DuckDB-on-S3 single-node baseline, and not a gate. *(Superseded 2026-12-22: the gate was ≥ 60% of that baseline.)* |
 | Point INSERT commit latency (1 row, warm catalog) | < 150ms p50 against the fixture S3 |
 | 1000-batch bulk load (10M rows) | ≥ 50 MB/s/backend into the fixture S3 |
 | Compaction 500 small files → 50 | < 5 min, 8 workers |
@@ -233,7 +351,7 @@ behind a feature gate while the milestone awaits qualification.
 2. **Green.** Run the new test and the closest existing suites. For an optimization, run the same fixed inputs with the optimization enabled and disabled, including a negative control that forces the fallback. For a crash test, verify logical rows and the physical or ledger state after restart. Keep the test and fix in the same change.
 3. **Clean.** Run formatting and lint, the locked Rust suite, the assertion-enabled SQL regressions and the relevant integration suite. Include an instrumented run for changes to ABI, buffers or handle lifetime. Exercise fresh extension install and upgrades when touching extension SQL.
 4. **Smoke after each milestone.** Use a new database and disposable catalog at the candidate SHA. Build and install into an isolated directory. Run the previously accepted smoke cases plus the new milestone's positive and failure cases. Check actual rows and SQLSTATEs, remote state where applicable, and the absence of test processes after cancellation or restart. Run the full cold-room ceremony before promoting a milestone.
-5. **Measure on a separate release build.** Pin inputs by snapshot and result digest. Use the same machine, fixture, settings and cache state for before and after runs. Keep instrumented and release timings separate. Record failed runs and server-side timeouts. Warm measurements need at least five comparable repetitions for a median and range. Report tail quantiles only with enough samples and a documented method. Each claim names the path it measured.
+5. **Measure on a separate release build.** Pin inputs by snapshot and result digest. Use the same machine, fixture, settings and cache state for before and after runs. Keep instrumented and release timings separate. Record failed runs and server-side timeouts. Warm measurements record three comparable repetitions per arm and report their median and range ([RULES §10](RULES.md#10-cloud-and-runtime-evidence)). Report tail quantiles only for operational distributions with a documented method, never from per-arm timing samples. Each claim names the path it measured.
 
 | Milestone | Required new smoke case | Measurements to retain |
 |---|---|---|
@@ -339,6 +457,30 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-22 · §5 gated scan throughput at 60% or more of a DuckDB-on-S3
+single-node baseline. A review of what one developer can ship found the
+PostgreSQL executor cannot be held to a columnar engine's scan rate. Local
+replays on regenerated data traced the SF10 disagreements they reproduced to
+DuckDB's result types and integer division; the pinned rerun that would
+attribute the archived differences is still owed
+([hotspots](modules/08c-tpcds-hotspots.md)). The row now reports the comparison, and the gate is equality with
+native PostgreSQL results ([roadmap](12-roadmap.md#the-bounded-performance-gate)).
+
+2026-12-21 · §1a formerly let changes confined to Lakehouse C callers
+skip both Rust jobs. Include those paths and their build inputs so the
+core suites run alongside the cross-language integration checks.
+
+2026-12-17 · Step 5 asked for at least five comparable warm repetitions. RULES §10 now caps a benchmark or qualification run at three timed samples per arm; receipts recorded earlier keep their counts.
+
+2026-12-16 · §1a required new checks after every base change. The
+[RULES §5](RULES.md#reusing-green-ci-and-a-clean-review) proof now lets
+an unchanged PR retain its evidence when the target advances.
+
+2026-12-14 · §1a previously ran stock and embedded qualification after the
+fork in one build-and-test job. The stock tests need their own examples and
+fixture services but have no dependency on fork test outcomes. Running them
+independently removes the wait and exposes failures in either suite.
 
 2026-12-13 · §1a formerly required heavy path-filtered jobs on every
 branch push as well as PRs. A feature push could compare against main

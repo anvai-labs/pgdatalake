@@ -1,0 +1,63 @@
+{
+  "title": "Object-like macros that alias tracked names",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "write": {
+      "reason": "A fixture macro renames a struct to the tracked cost name.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "\tstruct { Cost startup_cost; Cost total_cost; } fake = {0, 0};\n#define cost fake\n\tcpath->path.startup_cost = cost.startup_cost;\n\tcpath->path.total_cost = cost.total_cost;\n",
+          "control": "\tstruct { Cost startup_cost; Cost total_cost; } fake = {0, 0};\n\tcpath->path.startup_cost = fake.startup_cost;\n\tcpath->path.total_cost = fake.total_cost;\n",
+          "replace": "\tcpath->path.startup_cost = cost.startup_cost;\n\tcpath->path.total_cost = cost.total_cost;\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:32: sets startup_cost from 'fake.startup_cost', but fake is no LakehouseReadCost this function takes from the model",
+        "managed_scan.c:33: sets total_cost from 'fake.total_cost', but fake is no LakehouseReadCost this function takes from the model"
+      ]
+    },
+    "foreign": {
+      "reason": "A fixture macro renames the foreign-path cost source.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "fdw_plan.c",
+          "probe": "\tstruct { Cost startup_cost; Cost total_cost; } fake = {0, 0};\n#define cost fake\n\tpath = create_foreignscan_path(",
+          "control": "\tstruct { Cost startup_cost; Cost total_cost; } fake = {0, 0};\n\tpath = create_foreignscan_path(",
+          "replace": "\tpath = create_foreignscan_path("
+        },
+        {
+          "file": "fdw_plan.c",
+          "probe": "cost.startup_cost, cost.total_cost,",
+          "control": "fake.startup_cost, fake.total_cost,",
+          "replace": "cost.startup_cost, cost.total_cost,"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "fdw_plan.c:18: passes create_foreignscan_path costs ['fake.startup_cost', 'fake.total_cost'], not the model's cost"
+      ]
+    },
+    "input": {
+      "reason": "A fixture macro aliases a model input member.",
+      "status": "deferred",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "#define est rows\n\trel->est *= 2;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "control": "\trel->rows *= 2;\n\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n",
+          "replace": "\tLakehouseReadCost cost = lakehouse_read_cost(rel->rows, rel->pages);\n"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate",
+        "managed_scan.c:10: writes rel->rows, an input of lakehouse_read_cost; the model reads the relation's own estimate"
+      ]
+    }
+  }
+}

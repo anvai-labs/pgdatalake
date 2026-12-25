@@ -10,7 +10,7 @@ A completed FDW run can faithfully record a wrong answer. In the signed SF1 repl
 
 Use the original SQL on native PostgreSQL tables over the same typed, pinned data as the result reference for PostgreSQL optimizations. Capture the fully fetched row count and typed digest per execution. Preserve duplicates, exact numeric values and NULLs. Check order separately when SQL specifies it and account for ties at a LIMIT. Publish completion status, SQL and input hashes, engine settings and the measurement scope with every comparison. Apply cost and latency comparisons only to equivalent completed results. Keep canceled and different results visible for diagnosis. Historical q22 timings on the affected fixture are ineligible as performance or training wins.
 
-PostgreSQL evaluates temporal and floating-point comparisons locally while the pruning interface carries untyped JSON numbers. Enabling them requires agreement between the PostgreSQL comparison semantics, the Iceberg field and the physical Parquet statistics, including precision, time zone, rounding and NaNs. The shared kernel admits a group for a strict greater-than condition when its maximum exceeds the literal. Unknown comparisons retain candidates for the caller's exact filter.
+PostgreSQL evaluates floating-point comparisons locally. A date or timestamp constant names its unit in the pruning interface, a decimal constant is text that names its kind, and all three are pushed; an integer is a JSON number there and text a JSON string. *(Superseded 2026-12-23: date and timestamp comparisons stayed local.)* *(Superseded 2026-12-24: decimal comparisons stayed local.)* Enabling another type requires agreement between the PostgreSQL comparison semantics, the Iceberg field and the physical Parquet statistics, including precision, time zone, rounding and NaNs. The shared kernel admits a group for a strict greater-than condition when its maximum exceeds the literal. Unknown comparisons retain candidates for the caller's exact filter.
 
 ### Independent native replay of the 63 SF1 queries
 
@@ -284,13 +284,39 @@ scoped v3 profile. For example, the 23-column `store_sales` schema includes
 12 decimal fields and `date_dim` includes a date. Only `reason` has a
 compatible set of types across its full descriptor. The scoped v3 reader currently validates the
 complete user schema against its supported field types before opening the
-file. [Kernel schema admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut)
+file. [Kernel schema admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding.rs) · [Managed cut contract](03-managed-visibility.md#column-projection-on-a-certified-cut)
 
 The screen prioritized stable v2 footer validation and a repeated
 `store_sales` scan on the original pins. For the historical request top 20,
 the screen found zero fact candidates. Keep join pruning and repeated-scan
 costing on that track. Estimate a workload saving after qualifying the
 affected scan and measuring its share of statement cost. [Join tile gates](08e-iceberg-join-tiles.md#implementation-and-promotion-order)
+
+### Comparing the screened v2 queries
+
+The [cohort fixture](../../../src/test/lakehouse/fixtures/ranked-managed-cohort.py)
+takes the screened SQL hashes, table UUIDs and pins at one scale. It creates
+foreign tables for every source and enrolls managed cuts for the relations
+with candidates. Run it against two isolated fork clusters with distinct
+module hashes. The strict and refined arms use the same mixed layout.
+The all-foreign check runs on the refined build. A changed subplan list
+between layouts excludes the query from timing comparisons.
+
+Each arm runs the original SELECT once for typed rows and once under
+EXPLAIN ANALYZE for plan observations. This accepts duplicate output labels.
+Keep the two request traces separate. Compare a SHA-256 digest of type
+OIDs and sorted rows, including duplicates. Check the managed plan shapes
+against each other. The `qualified` flag requires three matching results
+and an executed candidate for each screened relation on both managed builds.
+A timeout, error, divergent managed plan or absent reference leaves the
+query unqualified. Record the failing phase and SQLSTATE and keep going
+with the next query. If EXPLAIN ANALYZE fails, the completed SELECT keeps
+its timing, typed result digest, coverage and object trace. Preserve
+mismatched digests from all arms and record `results_agree: false`.
+A missing SELECT result leaves agreement unknown. SQL hashes, module
+identity, pinned inputs and telemetry reconciliation remain mandatory
+and a failed check aborts the run. A successful smoke run alone
+establishes no scale improvement.
 
 ### Original q9 on a certified managed dimension
 
@@ -334,7 +360,7 @@ SF1 and SF10 Lakekeeper pins without rewriting the files. The managed
 arms save their output from the analyzed execution in a temporary heap
 table. The unwrapped original query on the PostgreSQL FDW provides the
 typed result reference. Both managed arms use the same `budgeted` read-window
-policy, one backend and a 900-second statement cap. [Admission contract](03-managed-visibility.md#column-projection-on-a-certified-filtered-cut) · [Runtime fixture](../../../src/test/lakehouse/fixtures/ranked-managed-v2-projection.py)
+policy, one backend and a 900-second statement cap. [Admission contract](03-managed-visibility.md#column-projection-on-a-certified-cut) · [Runtime fixture](../../../src/test/lakehouse/fixtures/ranked-managed-v2-projection.py)
 
 The fixture checks that all six planned fact scans execute once and the new
 reader applies four of 23 columns on every scan. It reconciles signed storage
@@ -361,3 +387,388 @@ latency spec. Use the candidate on `PGPORT` and pass `--scale`,
 `--before-port`, `--before-sha256`, `--after-sha256`, and `--output` to
 the runtime fixture. The fixture reads the retained snapshot IDs and
 table UUIDs from the ranked screen receipts. [Cluster setup](08f-shadow-estimates.md#paired-managed-projection-latency)
+
+## SF10 release sequence
+
+**Amendment · 2026-12-13.** The [103-query audit](fixtures/sf10-gap/README.md)
+uses `2c0981d5262`, before #313 (runtime bounds and validated reuse) and
+#314 (instance ranges). It changes experiment priority. Existing result
+rules above still apply. The 1.90× geometric mean compares 99 completed
+timings, including 31 unequal digests. Neither the 68 matching pairs
+nor a four-thread setting isolates an architectural penalty. No projected
+seconds saved or completion count enters a release target from this screen.
+
+```text
+P0  pinned inputs + typed oracle + current build + complete plans
+     |
+     +-- PostgreSQL paths     P1 inner rescans      P6 CTE/temp controls
+     +-- host -> Reader       P2 bounds x reuse     P5 catalog trace
+     +-- host admission       P4 actual launches -> P3 width and I/O
+     |
+     v
+matched workload, cost and concurrency gates -> 06m thread experiment
+```
+
+### P0 · rebuild the comparison first
+
+1. Retain all 103 outcomes by SQL hash, ordinal, translation, table UUID,
+   schema, snapshot, deletes and engine/package version. Start with q37
+   and q77 (different cardinalities), then the 29 equal-count differences,
+   DuckDB q42/q43/q69 instability and PG dynamic q82 timeout. Check native
+   PG typed results, ties, ordering, NULLs, decimals, float semantics and
+   division before comparing. For q37 and q77 add the [integer division
+   control](fixtures/sf10-gap/README.md#integer-division-control) alongside
+   the original DuckDB SQL. Require consistency across samples. Keep
+   q9 and q94 as potential regressions to investigate and q3 as a matched
+   control (2.383 s PG vs 1.931 s DuckDB-4 in this run).
+2. Rebaseline the integration candidate with the original SQL and aligned
+   settings. Alternate arms, fix CPU affinity/quota, total memory, scratch,
+   origin, client, warmups and sample count. Separate client wall time,
+   planning, executor, result drain and independent instrumented runs.
+   Save full JSON plans with ANALYZE, BUFFERS, VERBOSE and SETTINGS,
+   actual launches, per-worker loops, spill, cache tier, bytes and request
+   classes. Isolate instance counters from other traffic. Use
+   [08b](08b-io-cost.md) and report failures and insufficient samples.
+3. Test P1 and P2 first on the same baseline. Collect P4, P5 and P6
+   diagnostics in that pass. Hold runtime changes until their failure
+   reproduces. Ship a planner change separately from a Reader change so
+   each can be reverted and qualified independently.
+
+The [SF10 division control](fixtures/sf10-gap/household-division.md)
+reproduced both archived engine digests for q37 and q77 on regenerated
+data. Integer division removed 322 extra DuckDB rows on q37 and four
+on q77. Keep the original cohort and the pinned rerun requirement.
+This local check used PostgreSQL heaps.
+
+The [equal-count audit](fixtures/sf10-gap/equal-counts.md) compared
+the other 29 pairs on regenerated SF10 inputs. Four matched by value
+in order. Another 15 matched after converting decimals to binary64.
+In the remaining ten, each unequal position differed by at most two
+binary64 steps after conversion. DuckDB did not reproduce its archived
+digest for q9 or q31. Keep the typed digest gate and check those two
+on pinned inputs before attributing their historical differences.
+
+The [DuckDB stability control](fixtures/sf10-gap/stability.md) found
+variation only in the coefficient columns for q42 and q43 across
+three original runs per query on regenerated SF10 data. For q69 two
+rows tied at the limit and either could fill the last slot. Capture
+every sample's rows on pinned inputs before attributing the historical
+failures. Keep these three outside the timed comparison.
+
+### P1 · cost the repeated inner in PostgreSQL
+
+q15 contributes 183.093 s to the 605.770 s matched PG subset. Its
+separate instrumented execution took 204.664 s. The archived scan records
+cannot assign that difference or the time above scans to an aggregate.
+Check actual inner Aggregate, Sort, Materialize and foreign scan loops
+separately. q82 has a left join. Its recorded 16.513 s result differs
+from DuckDB-4. Diagnose the dynamic timeout independently.
+
+Compare existing [join guards](../../../src/backend/access/lakehouse/fdw_join_guard.c)
+and [estimate diagnostics](08f-shadow-estimates.md) with a legal hash path
+and a costed materialized inner. Check whether a subquery hides the base
+relation from the guard. Use planner switches only to diagnose. Prefer
+correcting estimates or path choice before plan finalization. Reject a
+blanket post-planner wrapper around Aggregate, WindowAgg, Unique or SetOp.
+[materialize_finished_plan](../../../src/backend/optimizer/plan/createplan.c)
+moves InitPlans ahead of finalization. An empty `nestParams` alone cannot
+prove parameter independence or safe evaluation frequency. A large
+materialized inner can still cause a quadratic join or spill.
+
+First reproduce repeated work, then require fewer inner executions and
+lower end-to-end cost on eligible cases. Preserve correlated LATERAL and
+changing parameters, volatile evaluation, outer NULL extension, duplicates,
+LIMIT, cancellation and rescans. Retain ordinary paths when uncertain.
+The [local controls](fixtures/sf10-gap/README.md#local-runtime-controls)
+exercise both independent and dependent inputs.
+
+*Subquery and append visibility fix:* `fdw_join_guard.c` inspected only bare
+`RELOPT_BASEREL` / `RELOPT_JOINREL` lakehouse scans. Grouped subqueries (the
+`this_year`/`last_year` and inlined `cs` shapes of `q15` and `q82`, and
+`q68`) and flattened `UNION ALL` append parents hid the lakehouse scans below
+them: a parent pulled up by `pull_up_simple_union_all` keeps
+`rtekind = RTE_SUBQUERY` without a subroot, and its members belong to no
+joinrel. A structural pass now follows `RTE_SUBQUERY` subroots and the
+current root's append child links, depth-capped and skipping `RTE_CTE` since
+`CteScan` materializes. Stable base-relation summaries are cached once per
+planner root by direct range-table index, and a root with no lakehouse
+relation is decided once and returns immediately; transient join-relation
+views are derived from their current members (skipping `outer_join_rels`) so
+GEQO trials never reuse stale joinrel state. Expression walks run only once a
+lakehouse input is in the join; they follow actual planned dependencies on
+both sides of the join (subqueries and nested child subroots with expanded
+defaults, append members, `TABLESAMPLE` clauses, function/values/CTE RTEs
+including ancestor CTEs via `ctelevelsup`/`cte_plan_ids`, explicit locking
+row marks, restrictions and internal join clauses retained by the parent
+planner, referenced `SubPlan` and `PARAM_EXEC` `InitPlan` producers, and the
+join's own clauses), and any volatile function or explicit locking row mark
+declines the guard. Single-key and partially-supplied multi-key parameterized index lookups on
+non-lakehouse inner tables are preserved; mixed lakehouse+local inner
+joinrels are exempted only when a semantically proven `<= 1`-row base outer
+input (one-row `VALUES` without SRFs, `RESULT`, `LIMIT_OPTION_COUNT` `<= 1`
+subquery, ungrouped SRF-free scalar aggregate subquery, or immediate
+non-partial `UNIQUE`/`PRIMARY KEY` equality — never `reltuples <= 1`
+statistics, `WITH TIES`, target-list SRFs, cross-type equalities, or
+predicates whose collation disagrees with the index key's on equality)
+joins a `NestPath` whose non-lakehouse inner child depends jointly on
+parameters from both `outerrel` and the sibling inside `innerrel` (for
+example, a two-key index lookup or a single index key parameterized by both
+inputs). This keeps genuine semantic-singleton jointly-parameterized lookups
+intact while refusing to exempt unbounded tables whose stale stats could
+trigger remote rescans. Rule 2
+fires on either side's estimated `rows > 100` or on the largest lakehouse row
+estimate behind a subquery or append member; a direct bare input keeps the
+threshold on its estimated rows. Rule 1 and Rule 2 therefore apply to
+unmaterialized lakehouse subqueries and append parents on both fork and stock
+PG19 (`fdw-nestloop-guard-check.py`, cases `4b`–`4aa`). The heap control demonstrates repeated inner loops. On the pinned SF10
+q15 scoped FDW run, all three aggregates and all 24 foreign scan nodes
+executed once. Four distinct scans of `store_sales` each returned 28,800,991
+rows against an estimate of 1,000. The root recorded 3,429,538 temp blocks
+written. Test authorized local estimates and spill costs before extending
+the nested-loop guard. On the managed cut two seven-row materialized date
+inputs each ran 27,690,393 times. Disabling nested loops diagnostically
+removed both replays at identical per-table object traffic. Cost that
+join shape separately from managed projection and pruning.
+[Pinned q15 execution and scope](fixtures/sf10-gap/q15-current.md)
+
+The [q82 plans](fixtures/sf10-gap/q82-current.md) on regenerated SF10
+pins completed with both dynamic and recorded statistics. Neither used
+nested loops. Both returned the same PostgreSQL digest. The dynamic
+store aggregate produced 4,830,296 rows against an estimate of 41,244.
+Check date join and group estimates with local statistics before
+changing planner policy. The historical timeout remains unexplained.
+
+The [staged q82 comparison](fixtures/sf10-gap/q82-statistics.md)
+found little change after analyzing the date dimension alone. Adding
+statistics on all six fact tables reduced the dynamic store group
+estimate to 3,971 and 5,303 in two sequences. The actual count stayed
+at 4,830,296. Check date coverage separately from ticket and item
+distinct counts at the anti join before changing planner policy.
+
+On the [shared SF10 pins](fixtures/sf10-gap/q82-distinct.md), refreshing
+the store ticket and item counts on both sides changed the dynamic
+store group estimate from 3,017 to 39,064. The actual count was
+4,830,296. The upstream sales and date join estimate stayed fixed
+within each statistics source. The [date coverage control][date-join]
+found a large gap in sampled catalog sale dates. Check file coverage
+before using a sample to estimate overlap.
+
+[date-join]: fixtures/sf10-gap/date-coverage.md
+
+
+The [scoped ANALYZE controls](fixtures/sf10-gap/pinned-plan-controls.md)
+reduced q15 and held-out q35 spill and elapsed time. Median GETs rose on
+q15 and fell on q35. The subsequent worker rotation measured 962, 1,926
+and 2,165 median GETs on analyzed q15 at zero, one and two workers per Gather. On the managed face independent
+inner joins now apply the certified projection at fixed row-group coverage.
+Track the original q15 separately from the two-column controls.
+[Paired qualification and worker measurements](fixtures/sf10-gap/managed-join-qualification.md) · [Semi-join attribution and default/off controls](fixtures/sf10-gap/managed-semi-qualification.md)
+
+### P2 · qualify the shipped path across hosts
+
+The [current SQL contract](../02-sql-surface.md#5-gucs) already enables
+[completed build bounds](../../../src/backend/access/lakehouse/join_bound.c)
+for eligible serial and parallel inner/semi hash joins including int4.
+Start with q22 and q40 inventory plus q16 and q17 catalog_sales. Use
+the [partial traffic ledger](fixtures/sf10-gap/diagnostics.md#completed-timing-passes-and-interrupted-proxy-pass--2026-12-13)
+to choose controls. Then test q44, q21 and q61 after result checks.
+The historical 334.4 s estimate includes every fact scan in a query
+listing date_dim. Some may have no applicable predicate.
+
+* Cross `lakehouse.join_key_pruning` off/on with validated data reuse
+  off/on. For off disable `lakehouse.instance_cache` and set
+  `lakehouse.cross_execution_cache=0` in every participant. Keep static
+  pruning, metadata policy and statement cache fixed. Verify effective
+  settings, owner and counters. Test cold and warm, including a fresh
+  session on the same owner. Record eligibility or refusal, bound coverage,
+  files/groups retained, decoded rows, validation traffic and origin bytes.
+  A warm hit can hide a missed pruning opportunity.
+* PostgreSQL owns proof of join semantics, build completion, parallel
+  publication and rescan invalidation. The host passes sound typed bounds
+  against a pinned field. Reader owns conservative file and row-group
+  exclusion and validated range access. Preserve residual SQL and delete
+  positions. Missing, stale or unsupported evidence retains candidates.
+  Test sparse ranges, empty builds, NULLs, changed builds and skew.
+* Replay equal physical inputs through the [Reader kit](reader-conformance.md)
+  per supported host. Python and ProximaDB provide their own evidence or
+  omit it. No PostgreSQL plan nodes cross the package boundary. Validate
+  managed published data and unpublished overlays separately. A passing
+  FDW test confers no new host capability.
+
+### P4 before P3 · observe launches before adding parallelism
+
+q41 planned three groups of three workers. One parallel-aware store_sales
+scan recorded one loop and 28,800,991 rows. `workers` in the sweep stores
+planned counts. Six occupied slots in a pool of eight would still leave
+two. Capture overlapping Gather lifetimes, requested/launched workers,
+other sessions, pool limits and leader participation on q41/q60/q79/q91.
+Reproduce under idle and constrained pools before attributing starvation.
+
+Keep [06m admission](06m-scan-helpers.md#safety-and-admission-gates).
+Default four includes the leader and reserves one available CPU, so four
+visible CPUs allow three participants per Gather. A plan with three
+workers does not establish a four-CPU limit. Vary participant count,
+server file-open credits and per-file prefetch independently, then test
+concurrent statements. Report throughput, tail latency, memory, queue
+time and request cost. Compare embedded with embedded and PostgreSQL with
+PostgreSQL before spending a shared CPU budget on Rust threads.
+
+### P5 and P6 · keep freshness and memory controls local
+
+* **Catalog.** On all 102 comparable PG cases dynamic SQL loads equal
+  dynamic EXPLAIN loads plus recorded SQL loads. The
+  [generic-plan control](fixtures/sf10-gap/README.md#local-fdw-and-loopback-catalog-fixture)
+  separates planning from execution. Trace dynamic statistics lookup
+  (`fdw_stats.c`) and leader open (`fdw_exec.c`) by phase on q65/q70.
+  Preserve execution authorization and ref resolution. Test prepared
+  statement reuse after a commit, mapping change and revocation. Only
+  coalesce a proven duplicate within an equivalent authorized scope.
+* **Memory.** q99 took 30.005 s vs 2.935 s and has two CTE scans. Capture
+  node temp blocks, sort methods, hash batches and peak memory before
+  attributing the gap to spill. Compare session-local 4/16/64 MiB
+  `work_mem` under a fixed host budget with a semantics-preserving plan
+  alternative. Include simultaneous sessions and abort cleanup. A synthetic
+  spill control alone cannot justify a server-wide default change.
+
+### Sweep evidence contract · 2026-12-13
+
+For P0–P2 use the [local controls and rerun instructions](fixtures/sf10-gap/diagnostics.md).
+The runner owns attribution. PostgreSQL continues to choose legal plans
+and Reader continues to consume only authorized, completed bounds.
+
+* The [PG sweep](../../../scripts/perf/tpcds_sweep.py) and
+  [DuckDB sweep](../../../scripts/perf/duckdb_tpcds.py) read each selected
+  source once per invocation. `sql_sha256` identifies the UTF-8 statement
+  after trimming surrounding whitespace and trailing semicolons. Preserve
+  this source identity in CSV. DuckDB additionally records
+  `executed_sql_sha256` in the query record after translation. Leave q37
+  and q77 unchanged by default and supply the integer division control
+  separately. The counted pass uses the same source and translation rules.
+* Refuse conflicting SQL hashes or duplicate successful PG references.
+  Legacy digests without a source hash remain usable for historical
+  diagnostics and are listed in `pg_sql_unverified` in the DuckDB receipt.
+  A digest match alone does not qualify them. For a mismatch, replay
+  original SQL on PG and translated SQL on DuckDB. Only report normalized
+  example rows when both engines reproduce their measured digests.
+  Normalized examples may hide type differences. Retain typed digests.
+* `--capture-plan` on PG pair and diagnostic passes adds VERBOSE and
+  SETTINGS to the existing separate ANALYZE with BUFFERS, saving the full
+  JSON array in `analyze.document` on success. Keep the output private.
+  Plans may contain SQL literals, object paths and settings. The default
+  keeps only the summary. Never charge this instrumentation to the timed
+  ledger. Missing plans and analysis errors prove neither zero launches
+  nor zero loops. Use `Workers Launched` at each Gather independently.
+  A sum across the tree cannot establish simultaneous CPU use.
+* The [pruning and cache smoke](../../../scripts/perf/pruning_cache_probe.py)
+  checks results, file coverage, worker launches and range validation.
+  Retain a file with unknown manifest bounds. Do not hardcode the observed
+  cold range count into the contract. Range geometry can evolve independently
+  of SQL semantics.
+
+### Rebaseline reports · 2026-12-13
+
+Select one width for the entire [report](../../../scripts/perf/tpcds_rebaseline_report.py)
+with `--duck-threads 4` or `--duck-threads 16`. Without a selection the
+report chooses the highest available width above one once. A missing arm
+stays absent. The one-thread comparison has its own eligibility check.
+
+* Retain all PG query ordinals and individual arm times. Recompute agreement
+  against the selected dynamic result. Require successful records, matching
+  counts and digests and no conflicting source hashes for timing ratios,
+  paired totals and ranked gaps. Zero-duration observations count toward
+  coverage and have no ratio. A new attempt replaces an earlier result.
+  Later request-only entries can supplement an existing record.
+* `duck_timed_pairs` counts completed timing pairs. `duck_matching_pairs`
+  counts the subset agreeing on results. Historical comparisons without
+  both SQL hashes are diagnostic only. `duck_sql_unverified` identifies
+  those ordinals and `duck_sql_conflicts` lists incompatible SQL among
+  timed pairs. The recorded PG and single-thread DuckDB comparisons have
+  independent lists under the `recorded_` and `duck_one_thread_` prefixes.
+  Continue to check snapshot identity and SQL semantics
+  independently before release claims.
+* Execution requests and bytes are means per execution. Report leader and
+  instance separately. The server totals already include the leader and
+  can include unrelated traffic. Totals sum observed query means, including
+  failed attempts where measured. A missing measurement remains unknown.
+* For the [archived inputs](fixtures/sf10-gap/README.md#historical-inputs),
+  both widths give 99 timed and 68 matching pairs, with all 99 SQL
+  identities unverified. Matching geomeans are 1.970× at four threads and
+  2.777× at sixteen. The top three matching gaps at four threads are q15,
+  q99 and q22. q22 has 187 leader versus 672 instance requests.
+
+## Superseded
+
+2026-12-17 · W6 confirmed promising single samples with five repeats. RULES §10 now caps a run at three timed samples per arm.
+
+2026-12-13 · The earlier report ranked every completed pair, counted
+multiple parallel scan loops as rescans and attributed equal plan shapes
+solely to planning time. The archived mismatches and PostgreSQL's combined
+participant loops make these inferences unsafe. Restrict the rescan label
+to explicitly non-parallel-aware foreign scans with multiple loops in this
+FDW. Record equal plan shape as an observation with timing cause unknown.
+
+## Scoped reuse and layout experiments · 2026-12-13
+
+Keep P0 as the common gate. These work items cross the Reader, SQL and
+measurement boundaries. Land each independently. The order below is a
+dependency order. A running sweep does not block offline design or replay.
+
+| Item | Next experiment | Evidence needed to advance |
+|---|---|---|
+| W1 design | [Scoped instance admission](../23-reader-reuse.md#scoped-range-admission) and its denial cases | Confirm the provider can attest the required generation and object-wide grant. Keep the current path for every other profile. |
+| W5 accounting | Count served bytes by source and validation requests before optimizing W1 | Compare signed provider traffic with backend and whole-instance deltas in serial and parallel runs. Then test W1 cold and warm on the same pinned q35 objects. |
+| W2 writer | Test [05d precedence](05d-parquet-emission.md#policy) with conflicting session, table and remote settings | Compare the closed file vector for the same ordered input and boundaries across staged manual and worker publish, managed COW and both direct FDW paths. Verify rows, footer and spool high-water usage. |
+| W3 scheduling | Compare serial and parallel plans for identical files, recording actual launches, pruned groups, rows decoded, validation waits and CPU | Split row groups only if measured idle participants account for the gap. Preserve absolute positions, delete semantics and a single CPU budget under [21a](21a-instance-ranges.md). |
+| W4 layout | Repeat narrow catalog_sales, wide store_sales and inventory at one, three, eight and 55 files. Separate file-count, row-group and codec changes. | Match order, projection, encoding and snapshots where possible. Record warm and cold distributions, transfer cost, write cost and peak memory. Keep defaults pending a reproducible tradeoff. |
+| W6 query work | Re-rank complete, result-matched pairs on the current build. Include q15, q82, q42, q43, q99 and q23 and coordinate with P2. | Report failures separately. Capture plans and origin bytes before and after each isolated change, then confirm promising single samples with three repeats ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Publish evidence or a reason for deferral for each of the top five. |
+
+**Accounting contract.** The current sweep records the leader and server
+separately. A server delta includes the leader and concurrent traffic.
+Never add the two or assign another session's activity to a query. Use an
+isolated run or query attribution. Keep billed provider attempts separate
+from completed requests and logical demand. Preserve validation traffic,
+including one-byte reads, in origin cost. A local hit incurs no provider
+charge. Attribute delivered payload once to the serving tier. Promotion
+and prefetch are physical work and do not count as a second delivery.
+Use a versioned SQL surface alongside the existing composite types and
+expose the breakdown in request JSON and the sweep CSV. Distinguish
+`origin_bytes`, `cache_served_bytes`, hit counts by tier and configured
+cache condition. Record unknown coverage as unavailable. A warm label
+alone proves neither a hit nor the absence of origin traffic.
+
+**Sweep accounting (2026-12-13).** In pair runs, pass `--cache-condition`
+to label the declared preparation (cold, warm, disabled or the default
+uncontrolled). Use separate runs if the arms need different labels.
+`delivery_v1` in each plan and execution records server deltas.
+The CSV's `origin_bytes`, `server_requests`, `cache_served_bytes` and
+[delivery fields](../02-sql-surface.md#parquet-range-delivery-2026-12-13)
+are execution means including warm-ups and failed attempts in that window.
+`server_request_usd` estimates the separate EXPLAIN plus mean execution
+from completed server origin operations, including validation. The existing
+`request_usd`, `requests` and `object_bytes` stay backend-only. Neither
+estimate is a bill. Missing, inaccessible or incompatible delivery data
+leaves the new delivery columns empty. Require integer version 1.
+
+The [loopback controls](fixtures/cache-delivery-v1.json) isolate Parquet
+ranges with one-byte validations and no other one-byte reads. Reconcile
+demand as transferred range bytes less those probes plus all three local
+tiers. A cold scan can reuse an earlier extent during the same scan. A
+repeat under pressure can fetch some or all payload again. Compare equal
+projection and parallel settings, and keep the provider trace independent.
+
+**Writer controls.** Manual and background publication must agree for the
+same durable policy. A session SET alone is a negative control there.
+Use the table option for a staged target and the explicit repair target
+for [binpack](08-pinned-binpack.md). Verify candidate selection before
+expecting a rewrite. A single oversize file needs a separate split policy.
+Do not require an exact file count for arbitrary data at a soft byte target.
+Test exact counts on aligned fixtures, and also record encoded group sizes,
+compression, tail size and any hard ownership boundaries.
+
+**Comparison controls.** A layout study using recorded statistics and
+serial execution cannot establish a cause involving worker allocation.
+Measure how much of each scan remains after file and row-group pruning.
+Repeat with an identical key order and a pruning-off control. Run an
+instance-only cache contrast alongside the all-tiers-disabled control.
+Exclude cold-versus-warm differences from code speedup claims. Record the
+tested revision from the running binary and the client harness separately.

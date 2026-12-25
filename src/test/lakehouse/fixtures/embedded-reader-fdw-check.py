@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
-from copy import deepcopy
 from importlib import import_module
 import json
 import os
@@ -19,7 +18,7 @@ from avro.io import DatumReader
 
 from embedded_reader_fixture import (
     V3_CHILD, V3_GRANDCHILD, V3_PARENT, V3_PARTITIONED_UUID, V3_SCHEMA, V3_UUID, VECTOR_PATH,
-    materialize, materialize_v3,
+    alternate_generation, materialize, materialize_v3,
 )
 from publication_fixture import HDR, MEM, SEG, sql
 
@@ -235,7 +234,8 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
             assert lineage == base[:live], (name, lineage, base[:live])
             assert int(scoped.trino(f"SELECT count(*) FROM {external}")) == len(expected), name
 
-        scores = json.loads(sql(db, f"SELECT json_agg(score ORDER BY score) FROM {name}"))
+        capture = "SET lakehouse.telemetry = on; " if managed_reader else ""
+        scores = json.loads(sql(db, capture + f"SELECT json_agg(score ORDER BY score) FROM {name}"))
         assert scores == expected, (name, scores)
         if managed_reader:
             assert recorded_storage() is None, "storage attempt telemetry should default off"
@@ -271,7 +271,7 @@ def check_v3_queries(db, catalog_calls, object_calls, route, compare_trino, rust
             if compare_trino:
                 receipt["surviving_equal_score_file"] = lineage[-1][3]
             if managed_reader:
-                meter = "SET lakehouse.telemetry_storage_attempts = on;"
+                meter = capture + "SET lakehouse.telemetry_storage_attempts = on;"
 
                 def managed(statement, *, capture=False):
                     return sql(db, f"{meter if capture else ''} SET ROLE {managed_reader}; {statement}")
@@ -697,13 +697,28 @@ def check_cut_pruning(db, role, template, requests, pin):
         return scan
 
     scan = candidate(sql(db, role + explain + query))
-    assert scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == len(excluded), scan
+    assert scan["Lakehouse Cut Pruning Applied"] and scan["Iceberg files pruned"] == len(excluded), scan
     # A delete-bearing cut admits the predicate and keeps a full-width reader.
     last_column = "SELECT grp FROM {} WHERE grp BETWEEN 20 AND 30 ORDER BY grp"
     narrow = candidate(sql(db, role + explain + last_column.format("managed")))
     assert narrow["Lakehouse Cut Projection Candidate Columns"] == 1, narrow
     assert narrow["Lakehouse Cut Projected Columns Applied"] == 0, narrow
     assert sql(db, role + last_column.format("managed")) == sql(db, last_column.format("after_delete"))
+    # Positive IN can exclude a hole inside a wide envelope. A NULL list
+    # and NOT IN stay local, including when SQL produces UNKNOWN.
+    for clause, expected in [
+        ("grp IN (20, 20, 30)", ["3", "3", "4", "5", "6", "7"]),
+        ("grp IN (20, NULL)", ["3", "5"]),
+        ("grp NOT IN (20, NULL)", []),
+    ]:
+        select = "SELECT id FROM {} WHERE " + clause + " ORDER BY id"
+        for source in ("managed", "after_delete"):
+            statement = select.format(source)
+            assert sql(db, (role if source == "managed" else "") + statement).splitlines() == expected
+        if "NULL" not in clause:
+            applied = candidate(sql(db, role + explain + select.format("managed")))
+            assert applied["Lakehouse Cut Pruning Applied"], applied
+
     partial = "SELECT id FROM managed WHERE 20::smallint = grp AND id % 2 = 1 ORDER BY id"
     assert sql(db, role + partial).splitlines() == ["3", "5"]
     assert candidate(sql(db, role + explain + partial))["Lakehouse Cut Pruning Applied"]
@@ -715,7 +730,7 @@ def check_cut_pruning(db, role, template, requests, pin):
         run("EXECUTE fixed")
         run("SET lakehouse.rowgroup_pruning=off")
         scan = candidate("\n".join(run(explain + "EXECUTE fixed")))
-        assert not scan["Lakehouse Cut Pruning Applied"] and scan["Lakehouse Files Pruned"] == 0, scan
+        assert not scan["Lakehouse Cut Pruning Applied"] and "Iceberg files pruned" not in scan, scan
         assert run("EXECUTE fixed") == ["3", "3", "4", "5", "6", "7"]
         run("SET lakehouse.rowgroup_pruning=on")
         run("PREPARE param(bigint) AS SELECT id FROM managed WHERE grp=$1 ORDER BY id")
@@ -759,7 +774,7 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
     check_cut_pruning(db, role, statements[1], requests, pin)
 
     sql(db, f"GRANT DELETE ON managed TO {reader}")
-    refused(db, "SET lakehouse.experimental_v3_delete=on; " + role + "DELETE FROM managed WHERE id=3",
+    refused(db, "SET lakehouse.managed_v3_tombstone=on; " + role + "DELETE FROM managed WHERE id=3",
             "0A000", "unpartitioned")
     assert sql(db, "SELECT count(*) FROM lakehouse.managed_v3_tombstones") == "0"
 
@@ -797,40 +812,69 @@ def check_evolved_managed(db, reader, binding, enrolled, requests):
 
 
 def check_v2_projection_host_domain():
-    db = "v2_domain_" + uuid.uuid4().hex[:12]
-    reader = db + "_reader"
-    table = f"iceberg.{db}.events"
-    with ExitStack() as stack:
-        sql("postgres", f"CREATE ROLE {reader}")
-        stack.callback(sql, "postgres", f"DROP ROLE {reader}")
-        sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-        stack.callback(sql, "postgres", f"DROP DATABASE {db}")
-        scoped.trino(f"CREATE SCHEMA iceberg.{db}")
-        stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
-        scoped.trino(f"CREATE TABLE {table} (id bigint, qty integer) "
-                     "WITH (format='PARQUET', format_version=2)")
-        stack.callback(scoped.trino, f"DROP TABLE {table}")
-        scoped.trino(f"INSERT INTO {table} VALUES (1,40000)")
-        prefix, _, enrollment = scoped.catalog_identity(db)
-        md = enrollment["metadata"]
-        assert md["format-version"] == 2
-        port, _ = stack.enter_context(import_module("fdw-count-check").observe_object_store())
-        binding = {
-            "catalog_endpoint": os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/"),
-            "catalog_prefix": prefix,
-            "object_endpoint": f"http://127.0.0.1:{port}",
-            "storage_root": md["location"],
-            "table_uuid": md["table-uuid"],
-        }
-        sql(db, "CREATE EXTENSION lakehouse")
-        enroll_managed_reader(db, reader, binding, "id bigint, qty smallint",
-                              md["current-schema-id"], md["default-spec-id"], md["current-snapshot-id"])
-        role = f"SET lakehouse.rowgroup_pruning=on; SET ROLE {reader}; "
-        query = "SELECT id FROM managed WHERE id > 0"
-        plan = json.loads(sql(db, role + "EXPLAIN (COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
-        assert plan["Lakehouse Cut Projection Candidate Columns"] == 1, plan
-        refused = import_module("managed-v3-delete-guard").refused
-        refused(db, role + query, "22003", "40000", "smallint")
+    """An omitted v2 column narrows only when its PostgreSQL type is exact."""
+    refused = import_module("managed-v3-delete-guard").refused
+    cases = (
+        ("id bigint, qty integer", "id bigint, qty smallint", "(1,40000)",
+         "SELECT id FROM managed WHERE id > 0", ("22003", "40000", "smallint"), None),
+        ("id bigint, label varchar", "id bigint, label varchar(4)", "(1,'toolong')",
+         "SELECT id FROM managed WHERE id > 0", ("22001", "too long", "character varying"), None),
+        ("id bigint, note varchar, d date, f double",
+         "id bigint, note text, d date, f double precision",
+         "(1,'a',DATE '2020-01-02',0.5),(2,NULL,NULL,NULL)",
+         "SELECT id FROM managed WHERE id > 0 ORDER BY id", None, ["1", "2"]),
+    )
+    for source, managed, rows, query, failure, expected in cases:
+        db = "v2_domain_" + uuid.uuid4().hex[:12]
+        reader = db + "_reader"
+        table = f"iceberg.{db}.events"
+        with ExitStack() as stack:
+            sql("postgres", f"CREATE ROLE {reader}")
+            stack.callback(sql, "postgres", f"DROP ROLE {reader}")
+            sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
+            stack.callback(sql, "postgres", f"DROP DATABASE {db}")
+            scoped.trino(f"CREATE SCHEMA iceberg.{db}")
+            stack.callback(scoped.trino, f"DROP SCHEMA iceberg.{db}")
+            scoped.trino(f"CREATE TABLE {table} ({source}) "
+                         "WITH (format='PARQUET', format_version=2)")
+            stack.callback(scoped.trino, f"DROP TABLE {table}")
+            scoped.trino(f"INSERT INTO {table} VALUES {rows}")
+            prefix, _, enrollment = scoped.catalog_identity(db)
+            md = enrollment["metadata"]
+            assert md["format-version"] == 2
+            port, _ = stack.enter_context(import_module("fdw-count-check").observe_object_store())
+            binding = {
+                "catalog_endpoint": os.getenv("LH_CATALOG", "http://127.0.0.1:8181/catalog").rstrip("/"),
+                "catalog_prefix": prefix,
+                "object_endpoint": f"http://127.0.0.1:{port}",
+                "storage_root": md["location"],
+                "table_uuid": md["table-uuid"],
+            }
+            sql(db, "CREATE EXTENSION lakehouse")
+            enroll_managed_reader(db, reader, binding, managed,
+                                  md["current-schema-id"], md["default-spec-id"], md["current-snapshot-id"])
+            role = f"SET lakehouse.rowgroup_pruning=on; SET ROLE {reader}; "
+            if failure:
+                # A full-width read converts the omitted value and fails as before.
+                plan = json.loads(sql(db, role + "EXPLAIN (COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
+                assert plan["Lakehouse Cut Projection Candidate Columns"] == 1, plan
+                refused(db, role + query, *failure)
+            else:
+                explained = json.loads(sql(db, role + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
+                scans = []
+
+                def collect(node):
+                    if "Lakehouse Cut Projection Candidate Columns" in node:
+                        scans.append(node)
+                    for child in node.get("Plans", []):
+                        collect(child)
+
+                collect(explained)
+                (scan,) = scans
+                # Convert text and date even though SQL requests only id.
+                assert scan["Lakehouse Cut Projection Candidate Columns"] == 1, scan
+                assert scan["Lakehouse Cut Projected Columns Applied"] == 3, scan
+                assert sql(db, role + query).splitlines() == expected
 
 
 def check_partition_evolution(rust_reader, managed_anchor=False):
@@ -947,15 +991,7 @@ if __name__ == "__main__":
     rust_reader = args.rust_reader.resolve() if args.rust_reader else None
     check_vector(canonical, args.trino, rust_reader)
 
-    # The two erase rows have identical projected scores. A delete applied to
-    # the wrong generation could still give the expected bag at the canonical pin.
-    control = deepcopy(canonical)
-    control["table"]["table_uuid"] = "ddfdf603-c421-4103-a738-a71fa031d4d7"
-    control["table"]["snapshot_id"] = "9007199254740995"
-    old, = (file for file in control["data_files"] if file["id"] == "old.parquet")
-    erase, = (row for row in old["rows"] if row == ["erase", 12])
-    erase[1] = 120
-    check_vector(control, rust_reader=rust_reader)
+    check_vector(alternate_generation(canonical), rust_reader=rust_reader)
     check_vector(None, args.trino, rust_reader, dv_writer=args.dv_writer.resolve() if args.dv_writer else None,
                  managed_anchor=args.managed_anchor)
     check_vector(None, args.trino, rust_reader, partitioned=True)

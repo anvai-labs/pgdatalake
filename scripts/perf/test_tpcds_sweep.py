@@ -1,3 +1,5 @@
+import hashlib
+from pathlib import Path
 import types
 import unittest
 from unittest import mock
@@ -16,8 +18,10 @@ from tpcds_sweep import (
     failed,
     foreign_scan_relations,
     list_attempts,
+    list_pass,
     measure,
     p50,
+    plan_only,
     plan_shape,
     per_execution,
     request_cost_usd,
@@ -83,24 +87,53 @@ class SampleRecordTests(unittest.TestCase):
 class ArmDefectTests(unittest.TestCase):
     relations = ["catalog_sales", "item", "date_dim"]
 
-    def test_dynamic_requires_at_least_one_table_load_and_configuration(self):
+    def test_dynamic_requires_at_least_one_table_load(self):
         catalog = {"catalog_config_gets": 1, "catalog_load_table_gets": 3}
         self.assertIsNone(arm_defect("dynamic", catalog, self.relations))
         # unrestricted UNION ALL legs (e.g. TPC-DS q2, q58) do not trigger
         # get_relation_stats_hook: fewer loads than planned tables is valid as
-        # long as at least one table and configuration were loaded
+        # long as at least one table was loaded
         self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 1, "catalog_load_table_gets": 1},
+                                     self.relations))
+        # a backend that keeps the catalog's configuration asks for none (spec 23 §4)
+        self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 0, "catalog_load_table_gets": 3},
                                      self.relations))
 
     def test_dynamic_without_a_table_load_is_not_in_effect(self):
         catalog = {"catalog_config_gets": 1, "catalog_load_table_gets": 0}
         defect = arm_defect("dynamic", catalog, self.relations)
-        self.assertIn("0 load-table requests for 3 planned table(s)", defect)
+        self.assertIn("0 load-table requests and used 0 kept answers for 3 planned table(s)", defect)
 
-    def test_dynamic_without_a_configuration_request_is_not_in_effect(self):
-        defect = arm_defect("dynamic", {"catalog_config_gets": 0, "catalog_load_table_gets": 3},
+    def test_a_kept_answer_proves_dynamic_planning(self):
+        # from its second query on a backend may have every table's answer
+        # (lakehouse.table_max_age, spec 23 §4): no request, still dynamic
+        kept = dict(NO_CATALOG, table_answers_used=2)
+        self.assertIsNone(arm_defect("dynamic", kept, self.relations))
+        self.assertIsNone(arm_defect("dynamic", kept, self.relations, scope_off=True))
+        self.assertIn("used 2 kept answers", arm_defect("recorded", kept, self.relations))
+        self.assertIn("table_answers_used", CATALOG_KEYS)
+
+    def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
+        # a planning cycle shares one configuration response (spec 23 §4)
+        defect = arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 3},
                             self.relations)
-        self.assertIn("0 configuration", defect)
+        self.assertIn("2 configuration and 3 load-table requests and used 0 kept answers for 3 planned table(s)", defect)
+
+    def test_dynamic_with_the_scope_off_asks_once_per_walk(self):
+        # lakehouse.reuse_scope = off: a planning cycle shares nothing, so
+        # every walk may ask for the configuration and loads its table
+        self.assertIsNone(arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 2},
+                                     self.relations, scope_off=True))
+        defect = arm_defect("dynamic", {"catalog_config_gets": 3, "catalog_load_table_gets": 2},
+                            self.relations, scope_off=True)
+        self.assertIn("3 configuration and 2 load-table requests", defect)
+
+    def test_dynamic_with_the_scope_on_refuses_a_request_per_walk(self):
+        # one configuration request per walk with the scope on is the
+        # planning scope failing to share (spec 23 §4)
+        defect = arm_defect("dynamic", {"catalog_config_gets": 3, "catalog_load_table_gets": 3},
+                            self.relations)
+        self.assertIn("3 configuration and 3 load-table requests", defect)
 
     def test_recorded_makes_no_catalog_request(self):
         self.assertIsNone(arm_defect("recorded", dict(NO_CATALOG), self.relations))
@@ -176,6 +209,24 @@ class PlanShapeTests(unittest.TestCase):
 
 
 class ArmSpecTests(unittest.TestCase):
+    def test_open_records_inherited_manifest_policy_and_session_override(self):
+        # Simulate pg_settings returning only the names the arm requested.
+        policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
+                  "lakehouse.manifest_validation_concurrency": ["4", "session"]}
+        policy["lakehouse.instance_cache_memory"] = ["524288", "default"]
+        policy["lakehouse.disk_cache_max_bytes"] = ["4194304", "default"]
+        policy["lakehouse.instance_cache_dirs"] = ["/private/dir:32GiB", "configuration file"]
+        driver = mock.Mock()
+        cur = driver.connect.return_value.cursor.return_value
+        cur.fetchall.side_effect = lambda: [
+            (key, *policy[key]) for key in cur.execute.call_args.args[1][0] if key in policy]
+        cur.fetchone.side_effect = [(123,), (True,)]
+        arm = Arm("solo|lakehouse.manifest_validation_concurrency=4")
+        with mock.patch.dict("sys.modules", psycopg2=driver):
+            arm.open("fixture")
+        policy["lakehouse.instance_cache_dirs"][0] = "configured:32GiB"
+        self.assertEqual(arm.settings, policy)
+
     def test_the_source_and_the_session_settings_come_apart(self):
         arm = Arm("recorded|source=recorded|lakehouse.stats_source=recorded|work_mem=64MB")
         self.assertEqual(arm.name, "recorded")
@@ -192,6 +243,44 @@ class ArmSpecTests(unittest.TestCase):
 
 
 class SweepRowTests(unittest.TestCase):
+    def test_unavailable_delivery_is_never_a_zero_hit_measurement(self):
+        arm = Arm("test")
+        arm.cur = mock.Mock()
+        arm.has_delivery = False
+        self.assertIsNone(arm.delivery())
+        arm.cur.execute.assert_not_called()
+        arm.has_delivery = True
+        for value in (None, "null", "[]", '{"version":true}', '{"version":1.0}', '{"version":2}'):
+            with self.subTest(value=value):
+                arm.cur.fetchone.return_value = (value,)
+                self.assertIsNone(arm.delivery())
+
+    def test_delivery_uses_server_totals_and_never_bills_cache_hits(self):
+        from tpcds_sweep import delivery_delta
+        start = dict(handle_hits=1, handle_bytes=40, memory_hits=2, memory_bytes=100,
+                     disk_hits=1, disk_bytes=80, validation_probes=1, validated_objects=1)
+        end = dict(start, memory_hits=6, memory_bytes=180, disk_hits=3, disk_bytes=120,
+                   validation_probes=3, validated_objects=3)
+        origin = dict(EMPTY, range_gets=2, range_bytes=2)
+        execution = {"origin": dict(EMPTY), "server_origin": origin,
+                     "delivery_v1": delivery_delta(start, end)}
+        rec = {"status": "ok", "samples": [], "executions": 2, "execution": execution,
+               "cache_condition": "warm", "plan": {"server_origin": dict(EMPTY)}}
+        row = sweep_rows("tiny", 1, "select 1", "a", rec)
+        self.assertEqual(row["cache_condition"], "warm")
+        self.assertEqual(row["cache_served_bytes"], 60)
+        self.assertEqual(row["origin_bytes"], 1)
+        self.assertEqual(row["memory_hits"], 2)
+        self.assertEqual(row["disk_hits"], 1)
+        self.assertEqual(row["validation_probes"], 1)
+        self.assertAlmostEqual(row["server_request_usd"], 0.0000004, places=10)
+        self.assertEqual(row["requests"], 0)
+        self.assertIsNone(delivery_delta(end, start))
+        self.assertIsNone(delivery_delta(None, end))
+        self.assertIsNone(delivery_delta({}, {}))
+        del execution["delivery_v1"]
+        self.assertIsNone(sweep_rows("tiny", 1, "select 1", "a", rec)["cache_served_bytes"])
+
     def test_request_columns_are_per_execution_means_and_the_plan_is_its_own(self):
         execution = dict(EMPTY, head_gets=0, whole_gets=30, range_gets=9000, range_bytes=900_000_000,
                          whole_bytes=30_000)
@@ -235,6 +324,36 @@ class SweepRowTests(unittest.TestCase):
 
 
 class PassRowTests(unittest.TestCase):
+    def test_plan_without_overrides_emits_both_priced_intervals_without_empty_set(self):
+        settings = []
+        opts = types.SimpleNamespace(arms=['default'], retry_cap=90, out=Path('.'))
+        cost = mock.Mock()
+        records = {}
+
+        def opened(arm, dsn):
+            settings.extend(arm.set_statements)
+            arm.pid = 1 if arm.name == 'warm' else 2
+            arm.settings = {'work_mem': ['4096', 'session']}
+
+        with (mock.patch.object(Arm, 'open', opened),
+              mock.patch('tpcds_sweep.explain_plan_arm', side_effect=lambda *_: {'status': 'ok', 'server_origin': EMPTY}),
+              mock.patch('tpcds_sweep.write_line')):
+            plan_only(None, {1: 'SELECT 1'}, opts, records, cost=cost)
+        for arm, pid in [('cold', 2), ('warm', 1)]:
+            self.assertEqual(records[1][arm]['connection']['pid'], pid)
+            self.assertEqual(records[1][arm]['connection']['settings']['work_mem'][0], '4096')
+        self.assertEqual(settings, [])
+        self.assertEqual([call.args[2] for call in cost.record.call_args_list], ['cold', 'warm'])
+
+    def test_list_diagnostics_opt_in_before_recording_settings(self):
+        arm = Arm("diagnostic|source=dynamic")
+        self.assertFalse(any("telemetry" in s for s in arm.set_statements))
+        applied = []
+        with mock.patch.object(arm, "open", lambda dsn: applied.extend(arm.set_statements)):
+            list_pass([arm], None, {}, None, {})
+        self.assertIn("SET lakehouse.telemetry = on", applied)
+        self.assertIn("SET lakehouse.telemetry_storage_attempts = on", applied)
+
     def test_a_row_is_in_the_declared_column_order_and_refuses_unknown_columns(self):
         row = csv_row(q=7, arm="dynamic", list_gets=3)
         self.assertEqual(tuple(row), CSV_COLUMNS)
@@ -296,6 +415,9 @@ class _FakeArm:
         self._last = None
         self.cur = self
 
+    def scope_off(self):
+        return False
+
     def timeout(self, seconds):
         self.timeouts.append(seconds)
 
@@ -304,7 +426,7 @@ class _FakeArm:
         self._catalog = {k: 0 for k in CATALOG_KEYS}
 
     def ledgers(self):
-        return dict(self._origin), dict(self._origin), dict(self._catalog)
+        return dict(self._origin), dict(self._origin), dict(self._catalog), None
 
     def loadavg(self):
         return "0.10"
@@ -322,6 +444,7 @@ class _FakeArm:
         elif sql == "SELECT current_setting('lakehouse.stats_source')":
             self._last = [(self.reported_source,)]
         elif sql.startswith("EXPLAIN (ANALYZE"):
+            self._origin["head_gets"] += 1
             self._last = [([{"Planning Time": 1.0, "Execution Time": 2.0,
                              "Plan": {"Node Type": "Foreign Scan", "Relation Name": "store_sales",
                                       "Plan Rows": 10, "Actual Rows": 10, "Actual Loops": 1,
@@ -348,6 +471,40 @@ def _opts(**overrides):
 
 
 class MeasureAndPairTests(unittest.TestCase):
+    def test_both_runners_freeze_the_selected_source_before_the_first_arm(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tpcds_sweep import query_texts
+        with TemporaryDirectory() as directory:
+            for q in (1, 2, 3):
+                (Path(directory) / f"query{q}.sql").write_text(f"SELECT {q};\n")
+            selected = query_texts(directory, only={1, 3}, skip={3})
+            (Path(directory) / "query1.sql").write_text("SELECT 2;")
+            self.assertEqual(selected, {1: "SELECT 1"})
+
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_capture_preserves_full_separate_analysis_without_another_execution(self):
+        for capture in (False, True):
+            arm = _FakeArm("recorded", "recorded")
+            with mock.patch.object(arm, "execute", wraps=arm.execute) as execute:
+                rec = measure(arm, "SELECT 1", _opts(samples_max=1, capture_plan=capture))
+            statements = [c.args[0] for c in execute.call_args_list if c.args[0].startswith("EXPLAIN (ANALYZE")]
+            self.assertEqual(len(statements), 1)
+            self.assertEqual(arm.query_executions, 1)
+            self.assertEqual(rec["executions"], 1)
+            self.assertEqual("VERBOSE" in statements[0], capture)
+            self.assertEqual("SETTINGS" in statements[0], capture)
+            self.assertEqual("document" in rec["analyze"], capture)
+            if capture:
+                self.assertEqual(rec["analyze"]["document"], arm.fetchone()[0])
+            self.assertEqual(rec["sql_sha256"], hashlib.sha256(b"SELECT 1").hexdigest())
+
+    def test_pair_csv_uses_measured_sql_even_if_source_changes(self):
+        rec = {"status": "TIMEOUT", "samples": [], "sql_sha256": "original"}
+        row = sweep_rows("tiny", 1, "changed", "dynamic", rec)
+        self.assertEqual(row["sql_sha256"], "original")
+
     @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
     def test_measure_resets_before_explain_so_prior_requests_do_not_pollute_plan(self):
         arm = _FakeArm("recorded", "recorded")
@@ -377,6 +534,15 @@ class MeasureAndPairTests(unittest.TestCase):
         self.assertEqual(len(rec["samples"]), 1)
         self.assertEqual(rec["warmups"], 0)
         self.assertEqual(arm.query_executions, 2)       # 1 timed-out + 1 retried, no further samples
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_cost_includes_timed_out_first_attempt_and_analysis(self):
+        arm = _FakeArm('dynamic', 'dynamic', timeout_first=True)
+        rec = measure(arm, 'SELECT 1', _opts(cap=1, retry_cap=2))
+        self.assertEqual(rec['cost_origin']['range_gets'], 4)
+        self.assertEqual(rec['cost_origin']['whole_gets'], 3)
+        self.assertEqual(rec['cost_origin']['head_gets'], 1)
+        self.assertEqual(rec['execution']['server_origin']['range_gets'], 2)
 
     @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
     def test_pair_pass_interleaves_arms_and_alternates_which_goes_first(self):
@@ -435,6 +601,40 @@ class MeasureAndPairTests(unittest.TestCase):
         self.assertTrue(rec2["status"].startswith("RUN_FAIL:"))
         self.assertEqual((len(rec2["samples"]), rec2["warmups"], rec2["executions"]), (1, 1, 3))
         self.assertEqual(rec2["execution"]["origin"]["range_gets"], 6)
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_optional_cost_reads_cannot_hide_retries_or_completed_samples(self):
+        for retry, missing, expected in [(True, 2, "pre_retry"), (False, 3, "analysis")]:
+            arm = _FakeArm("dynamic", "dynamic", timeout_first=retry)
+            snapshots = arm.ledgers
+            hits = 0
+
+            def read():
+                nonlocal hits
+                hits += 1
+                if hits == missing:
+                    raise RuntimeError("optional meter unavailable")
+                return snapshots()
+
+            with mock.patch.object(arm, "ledgers", side_effect=read):
+                rec = measure(arm, "SELECT 1", _opts(), samples_for=(1, 2))
+            self.assertEqual(rec["status"], "ok")
+            self.assertTrue(rec["digest"])
+            self.assertEqual(len(rec["samples"]), 1 if retry else 3)
+            self.assertEqual(rec["missing_logical_phases"], [expected])
+            self.assertEqual(rec["cost_origin"]["range_gets"], 2 if retry else 8)
+
+    def test_failed_explain_retains_cost_or_marks_lost_meter(self):
+        arm = _FakeArm("cold", "dynamic", raise_on_explain=_FakeTimeout("expired"))
+        with mock.patch.object(arm, "ledgers", return_value=(
+                {}, dict(EMPTY, whole_gets=20, head_gets=2), {}, None)):
+            rec = explain_plan_arm(arm, "SELECT 1", 900)
+        self.assertTrue(rec["status"].startswith("EXPLAIN_FAIL"))
+        self.assertEqual(rec["cost_origin"]["whole_gets"], 20)
+        with mock.patch.object(arm, "ledgers", side_effect=ConnectionError()):
+            for rec in (explain_plan_arm(arm, "SELECT 1", 900), measure(arm, "SELECT 1", _opts())):
+                self.assertIn("expired", rec["status"])
+                self.assertIsNone(rec["cost_origin"])
 
     def test_explain_plan_arm_checks_catalog_proof_and_session_stats_source(self):
         good = _FakeArm("cold", "dynamic")

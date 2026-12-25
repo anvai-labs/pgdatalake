@@ -1,6 +1,8 @@
 //! Shadow cardinality for one strict integer equijoin. Hosts supply local
 //! fact statistics and every post-filter build key for the edge being studied.
 
+#![cfg(feature = "host-integration")]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
@@ -10,7 +12,66 @@ const MAX_STATS: usize = 10_001;
 /// A bounded diagnostic for small build domains, including their duplicates.
 pub const MAX_BUILD_KEYS: usize = 4096;
 
+/// Supply one frequency per distinct fact key, including a NULL bucket
+/// when present. The host must certify both inputs for the same query
+/// scope. Equality with an independent row total checks accounting only.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegerJoinCounts {
+    pub fact_rows: u64,
+    pub complete_counts: Vec<(Option<i64>, u64)>,
+    pub build_keys: Vec<Option<i64>>,
+}
+
+impl IntegerJoinCounts {
+    /// Count strict equality pairs before rounding to the host's float8.
+    #[must_use]
+    pub fn pairs(&self) -> Option<u128> {
+        if self.complete_counts.len() > MAX_STATS || self.build_keys.len() > MAX_BUILD_KEYS {
+            return None;
+        }
+        let mut frequencies = BTreeMap::new();
+        let mut total = 0_u64;
+        for &(key, count) in &self.complete_counts {
+            if count == 0 || frequencies.insert(key, count).is_some() {
+                return None;
+            }
+            total = total.checked_add(count)?;
+        }
+        if total != self.fact_rows {
+            return None;
+        }
+        // At most MAX_BUILD_KEYS copies of a u64 count fit in u128.
+        Some(
+            self.build_keys
+                .iter()
+                .flatten()
+                .filter_map(|key| frequencies.get(&Some(*key)))
+                .map(|&count| u128::from(count))
+                .sum(),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum IntegerJoinEvidence {
+    Counts(IntegerJoinCounts),
+    Sample(IntegerJoinSample),
+}
+
+impl IntegerJoinEvidence {
+    #[allow(clippy::cast_precision_loss)] // The diagnostic SQL result is float8.
+    pub(crate) fn estimated_pairs(&self) -> Option<f64> {
+        match self {
+            Self::Counts(counts) => counts.pairs().map(|pairs| pairs as f64),
+            Self::Sample(sample) => sample.estimated_pairs(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntegerJoinSample {
     pub fact_rows: f64,
     pub null_fraction: f64,
@@ -35,7 +96,10 @@ impl IntegerJoinSample {
             || self.common_keys.len() > MAX_STATS
             || self.histogram.len() > MAX_STATS
             || self.build_keys.len() > MAX_BUILD_KEYS
-            || !self.histogram.windows(2).all(|w| w[0] < w[1])
+            // ANALYZE picks ranks after removing MCVs. Values can tie,
+            // but a histogram requires at least two distinct values.
+            || !self.histogram.is_sorted()
+            || (!self.histogram.is_empty() && self.histogram.first() == self.histogram.last())
         {
             return None;
         }
@@ -47,7 +111,10 @@ impl IntegerJoinSample {
         let mut mass = self.null_fraction;
         let mut weighted = 0.0;
         for (&key, &freq) in self.common_keys.iter().zip(&self.common_frequencies) {
-            if !valid_fraction(freq) || !common.insert(key) {
+            if !valid_fraction(freq)
+                || !common.insert(key)
+                || self.histogram.binary_search(&key).is_ok()
+            {
                 return None;
             }
             mass += freq;
@@ -72,11 +139,18 @@ impl IntegerJoinSample {
                 // Sample endpoints cannot prove the tails are empty.
                 return None;
             }
-            let bin_mass = residual / (self.histogram.len() - 1) as f64;
-            for pair in self.histogram.windows(2) {
-                // Assign a shared boundary to the later bin; include the final endpoint.
+            let bins = self.histogram.len() - 1;
+            let bin_mass = residual / bins as f64;
+            for (i, pair) in self.histogram.windows(2).enumerate() {
+                // Each tied interval puts its own mass on the shared key.
+                // Other bins are half-open except the final bin by position:
+                // the maximum may itself repeat.
                 let lo = pair[0];
-                let hi = if pair[1] == last { last } else { pair[1] - 1 };
+                let hi = if lo == pair[1] || i + 1 == bins {
+                    pair[1]
+                } else {
+                    pair[1] - 1
+                };
                 let occurrences: u32 = counts.range(lo..=hi).map(|(_, count)| *count).sum();
                 if occurrences == 0 {
                     continue;
@@ -96,6 +170,46 @@ impl IntegerJoinSample {
 mod tests {
     use super::*;
 
+    #[test]
+    fn complete_counts_validate_mass_and_multiplicity() {
+        let mut counts = IntegerJoinCounts {
+            fact_rows: u64::MAX,
+            complete_counts: vec![(Some(i64::MIN), u64::MAX)],
+            build_keys: vec![Some(i64::MIN); MAX_BUILD_KEYS],
+        };
+        assert_eq!(
+            counts.pairs(),
+            Some(u128::from(u64::MAX) * MAX_BUILD_KEYS as u128)
+        );
+        counts.build_keys.push(None);
+        assert_eq!(counts.pairs(), None);
+        counts.build_keys.clear();
+        counts.complete_counts.push((None, 1));
+        assert_eq!(counts.pairs(), None);
+        counts.fact_rows = 2;
+        for key in [Some(1), None] {
+            counts.complete_counts = vec![(key, 1), (key, 1)];
+            assert_eq!(counts.pairs(), None);
+        }
+        counts.complete_counts = vec![(Some(1), 2), (None, 0)];
+        assert_eq!(counts.pairs(), None);
+        counts.complete_counts = (0..=MAX_STATS)
+            .map(|k| (Some(i64::try_from(k).unwrap()), 1))
+            .collect();
+        counts.fact_rows = counts.complete_counts.len() as u64;
+        assert_eq!(counts.pairs(), None);
+        counts.complete_counts.clear();
+        counts.fact_rows = 0;
+        assert_eq!(counts.pairs(), Some(0));
+    }
+
+    #[test]
+    fn mixed_evidence_cannot_fall_back_to_a_sample() {
+        let mixed = r#"{"fact_rows":10,"complete_counts":[],"build_keys":[1],
+            "null_fraction":0,"common_keys":[1],"common_frequencies":[1],"histogram":[]}"#;
+        assert!(serde_json::from_str::<IntegerJoinEvidence>(mixed).is_err());
+    }
+
     fn sample(keys: &[Option<i64>]) -> IntegerJoinSample {
         IntegerJoinSample {
             fact_rows: 1000.0,
@@ -112,6 +226,42 @@ mod tests {
         let mixed = sample(&[Some(0), Some(2), Some(2), Some(4), None]);
         assert!((mixed.estimated_pairs().unwrap() - 775.0).abs() < 1e-8);
         assert_eq!(sample(&[None]).estimated_pairs(), Some(0.0));
+    }
+
+    #[test]
+    fn repeated_bounds_preserve_bin_mass_and_build_multiplicity() {
+        let mut s = sample(&[Some(0), Some(4), Some(4), Some(7), Some(2), None]);
+        s.histogram = vec![0, 0, 4, 4, 7, 7];
+        // Five bins of 120 rows each. The positive-width bins cover
+        // {0,1,3} and {4,5,6}. Only the final point bin owns 7.
+        let expected = 160.0 + 2.0 * 160.0 + 120.0 + 300.0;
+        assert!((s.estimated_pairs().unwrap() - expected).abs() < 1e-8);
+        s.build_keys = (0..=7).map(Some).collect();
+        assert!((s.estimated_pairs().unwrap() - 900.0).abs() < 1e-8);
+        s.build_keys.push(Some(8));
+        assert_eq!(s.estimated_pairs(), None);
+    }
+
+    #[test]
+    fn ties_at_integer_extremes_do_not_overflow_or_drop_mass() {
+        let mut s = sample(&[Some(i64::MIN), Some(i64::MAX)]);
+        s.histogram = vec![i64::MIN, i64::MIN, i64::MAX, i64::MAX, i64::MAX];
+        assert!((s.estimated_pairs().unwrap() - 450.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn declines_invalid_residual_histograms() {
+        let mut s = sample(&[Some(1)]);
+        for bounds in [
+            vec![0, 4, 3, 7],
+            vec![1],
+            vec![1, 1, 1],
+            vec![0, 2, 7], // 2 is already a most-common key.
+            vec![0, 2, 2, 7],
+        ] {
+            s.histogram = bounds;
+            assert_eq!(s.estimated_pairs(), None);
+        }
     }
 
     #[test]

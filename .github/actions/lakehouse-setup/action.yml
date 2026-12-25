@@ -1,0 +1,72 @@
+name: Lakehouse integration environment
+description: Install build tools, provision isolated stores and calibrate local scan capacity
+inputs:
+  fixture-images:
+    description: Optional digest-pinned registry image manifest
+    required: false
+  fixture-ghcr-token:
+    description: Job-scoped token for pulling from GitHub Container Registry
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Configure pinned fixture image locations
+      id: fixtures
+      shell: bash
+      env:
+        FIXTURE_IMAGES: ${{ inputs.fixture-images }}
+      run: |
+        manifest="$FIXTURE_IMAGES"
+        if [[ -z "$manifest" ]]; then
+          manifest=$(cat src/test/lakehouse/fixtures/ci-images.json)
+        fi
+        images=$(printf '%s' "$manifest" | python3 scripts/lakehouse_fixture_images.py environment)
+        printf '%s\n' "$images" >> "$GITHUB_ENV"
+        if grep -q '=ghcr.io/' <<< "$images"; then
+          echo 'uses-ghcr=true' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Authenticate to the fixture registry
+      if: inputs.fixture-ghcr-token != '' && steps.fixtures.outputs.uses-ghcr == 'true'
+      uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.fixture-ghcr-token }}
+
+    - name: Bring up docker fixtures (SeaweedFS S3, Lakekeeper, Azurite, fake-gcs)
+      shell: bash
+      run: make lakehouse-up
+
+    - name: Install system dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          bison flex libreadline-dev zlib1g-dev libxml2-dev \
+          libicu-dev libssl-dev libzstd-dev liblz4-dev libnuma-dev \
+          pkg-config python3-pip ccache
+
+    - name: Install Meson, Ninja and the physical Iceberg fixture libraries
+      shell: bash
+      run: pip3 install --user meson ninja pyarrow==20.0.0 avro-python3==1.10.2 duckdb==1.4.4 psycopg2-binary==2.9.9
+      # keep versions conservative; meson >= 0.57.2 required by meson.build
+
+    - name: Install pinned Rust toolchain + cbindgen
+      shell: bash
+      run: |
+        rustup toolchain install "$RUST_PIN" --profile default \
+          -c clippy,rustfmt
+        cargo install cbindgen
+      env:
+        RUSTUP_TOOLCHAIN: stable
+
+    - name: Calibrate scan tests on this runner
+      shell: bash
+      run: |
+        rustc -o "$RUNNER_TEMP/scan-vcpus" - <<'RS'
+        fn main() {
+            println!("LAKEHOUSE_TEST_VCPUS={}", std::thread::available_parallelism().unwrap());
+        }
+        RS
+        "$RUNNER_TEMP/scan-vcpus" >> "$GITHUB_ENV"

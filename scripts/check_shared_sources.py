@@ -1,6 +1,6 @@
 """Check the shared C source list and named fork dependencies in a stock PGXS build.
 
-Run with PG_CONFIG pointing to the installed PostgreSQL 19 pg_config. PGXS
+Run with PG_CONFIG pointing to an installed PostgreSQL 17, 18 or 19 pg_config. PGXS
 supplies the compiler, flags and generated ABI header for the build being
 checked. --check-list and --self-test also work before PostgreSQL is built.
 The stock compile, link, SQL install and live smoke qualify the resulting module.
@@ -18,6 +18,9 @@ FORK_NAMES = re.compile(
     r"install_lakehouse_count_exec|(?:pg_lakehouse_)?publish_staged)\b"
 )
 LINE_MARKER = re.compile(r'^# (\d+) "([^"]+)"')
+# A name the preprocessor does not know reads as 0 in #if, so a feature test
+# ahead of the header that defines it drops the feature without a message.
+UNDEFINED_FEATURE = re.compile(r"""^(.*?:\d+):.*["'](LAKEHOUSE_\w+)["'] is not defined""", re.M)
 
 
 def shared_sources(lake):
@@ -37,9 +40,15 @@ def shared_sources(lake):
 def check_compiled_source(source, compiler):
     # The same stock flags apply to nested conditionals and included headers.
     # Leave strings intact because they can contain SQL references to the ledger.
-    result = subprocess.run([*compiler, "-E", source], stdout=subprocess.PIPE)
+    result = subprocess.run([*compiler, "-Wundef", "-E", source],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    errors = result.stderr.decode("utf-8", errors="replace")
     if result.returncode:
+        sys.stderr.write(errors)
         raise SystemExit(f"could not preprocess {source.name}")
+    undefined = UNDEFINED_FEATURE.search(errors)
+    if undefined:
+        raise SystemExit(f"{undefined[1]}: #if tests {undefined[2]} before it is defined")
     filename = str(source)
     number = 1
     for line in result.stdout.decode("utf-8", errors="replace").splitlines():

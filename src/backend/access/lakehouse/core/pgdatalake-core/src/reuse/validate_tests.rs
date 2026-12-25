@@ -172,7 +172,12 @@ fn a_stored_object_is_served_only_after_its_one_byte_validation() {
     for _ in 0..2 {
         store::begin_capture();
         let mark = origin.mark();
+        // A validated read copies the stored bytes out to the scan: counted
+        // apart from the candidate lookups (memory plan M0). The store is
+        // process-wide and tests run in parallel, so only growth is asserted.
+        let copied = store::global().memory_stats().copied;
         let warm = scan(&origin);
+        assert!(store::global().memory_stats().copied > copied);
         assert_eq!(
             (warm.0, warm.1),
             (42, 1),
@@ -208,12 +213,13 @@ fn a_stored_object_is_served_only_after_its_one_byte_validation() {
     for uri in [METADATA, LIST, MANIFEST] {
         assert!(matches!(held(&origin, uri), Held::Stored { .. }), "{uri}");
     }
-    // a probe counts as a ranged read of its body's length: a 304's is empty
-    let before = crate::storage::origin_snapshot();
+    // A 304 is a ranged read with no body. Capture this scan only. Another
+    // test can reset the process counters while the provider is replying.
+    crate::storage::begin_origin_capture();
     assert_eq!(scan(&origin).0, 42);
-    let after = crate::storage::origin_snapshot();
-    assert!(after.range_gets >= before.range_gets + 3);
-    assert!(after.range_bytes >= before.range_bytes);
+    let counted = crate::storage::end_origin_capture();
+    assert_eq!(counted.range_gets, 3);
+    assert_eq!(counted.range_bytes, 0);
 }
 
 /// Spec 21 §6.3 (1): unchanged-credential revocation. The provider revokes
@@ -771,7 +777,7 @@ fn a_failed_provider_raises_and_the_entry_stays() {
     let io = StorageIo::test_handle(Box::new(store), "test-failing-provider")
         .test_with_authority("fixture", &s3);
     let path = test_origin::object_path(MANIFEST);
-    let before = crate::storage::origin_snapshot();
+    crate::storage::begin_origin_capture();
 
     origin.script(&path, Answer::Status(503));
     origin.script(&path, Answer::Status(503));
@@ -789,11 +795,9 @@ fn a_failed_provider_raises_and_the_entry_stays() {
         matches!(held(&origin, MANIFEST), Held::Stored { .. }),
         "nothing was learned"
     );
-    let after = crate::storage::origin_snapshot();
-    assert!(
-        after.range_gets >= before.range_gets,
-        "a failed probe is no ranged read"
-    );
+    let counted = crate::storage::end_origin_capture();
+    assert_eq!(counted.range_gets, 0, "a failed probe is no ranged read");
+    assert_eq!(counted.range_bytes, 0);
 
     // the provider is back: the entry is asked about, and serves
     let mark = origin.mark();
@@ -1248,4 +1252,425 @@ fn only_an_unbound_s3_handle_carries_a_store_authority() {
     )
     .unwrap();
     assert!(local.reuse_authority().is_none());
+}
+
+#[test]
+fn automatic_metadata_removal_is_one_discard_and_no_authorization_failure() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let _mode = store::test_mode(ReuseMetadata::Auto);
+    scope::set_mode(ReuseScope::Off);
+    assert_eq!(scan(&origin).0, 42);
+    origin.remove(&test_origin::object_path(METADATA));
+    store::begin_capture();
+    assert!(matches!(try_scan(&origin), Err(StorageError::NotFound(_))));
+    assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+    assert!(matches!(held(&origin, METADATA), Held::Absent));
+}
+
+fn read_new_handle(origin: &Origin) -> Result<Vec<u8>, StorageError> {
+    let location = Location::S3 {
+        bucket: "fixture".into(),
+        key: key(MANIFEST),
+    };
+    let io = StorageIo::open(&location, Some(&options(origin, DEFAULT_KEY, "secret-a")))?;
+    validate::read(&io, &key(MANIFEST))
+}
+
+/// Exercise the host policy code, including a change between two handles.
+#[test]
+fn auto_prefix_checks_each_new_handle_and_compares_the_last_byte() {
+    let _restore = store::test_mode(ReuseMetadata::Auto);
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let path = test_origin::object_path(MANIFEST);
+    let read = || read_new_handle(&origin);
+    let body = vec![7; 2049];
+    origin.replace(&path, body.clone());
+    assert_eq!(read().unwrap(), body);
+    let mark = origin.mark();
+    crate::ffi::pg_datalake_core_reuse_metadata_set_mode(
+        crate::ffi::PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX,
+    );
+    assert_eq!(read().unwrap(), body);
+    let served = origin.since(mark);
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].byte_range, Some((0, Some(2047))));
+    assert_eq!(served[0].if_match, Some(test_origin::etag(&body)));
+    origin.script(&path, Answer::DamagedRange);
+    store::begin_capture();
+    assert_eq!(read().unwrap(), body);
+    assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+    assert!(origin.since(mark)[2].is_whole_get());
+
+    let shorter = vec![9; 2048];
+    origin.replace(&path, shorter.clone());
+    let mark = origin.mark();
+    assert_eq!(read().unwrap(), shorter);
+    assert_eq!(read().unwrap(), shorter);
+    let served = origin.since(mark);
+    assert_eq!(served.len(), 3);
+    assert_eq!(served[0].status, 412);
+    assert!(served[1].is_whole_get());
+    assert_eq!(served[2].byte_range, Some((0, Some(0))));
+
+    origin.revoke(true);
+    store::begin_capture();
+    assert!(matches!(read(), Err(StorageError::ReadDenied(_))));
+    assert_eq!(store::end_capture(), ledger(1, 0, 0, 1));
+    assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+}
+
+#[test]
+fn auto_prefix_rejects_ambiguous_proof_followed_by_partial_reload() {
+    let _restore = store::test_mode(ReuseMetadata::Auto);
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let path = test_origin::object_path(MANIFEST);
+    let read = || read_new_handle(&origin);
+    origin.replace(&path, vec![7; 4096]);
+    assert_eq!(read().unwrap().len(), 4096);
+    crate::ffi::pg_datalake_core_reuse_metadata_set_mode(
+        crate::ffi::PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX,
+    );
+    origin.script(&path, Answer::Additional("etag", "\"other\""));
+    origin.script(&path, Answer::PartialWhole(2048));
+    assert!(matches!(read(), Err(StorageError::Precondition(_))));
+    assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+}
+
+#[test]
+fn auto_prefix_checks_whole_reads_even_after_validate_disqualified_a_key() {
+    let _restore = store::test_mode(ReuseMetadata::AutoPrefix);
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let auth = authority(&origin, DEFAULT_KEY, "secret-a");
+    store::global().mark_unqualified(&auth, &key(MANIFEST));
+    origin.script(&test_origin::object_path(MANIFEST), Answer::PartialWhole(2));
+    assert!(matches!(
+        read_new_handle(&origin),
+        Err(StorageError::Precondition(_))
+    ));
+    assert!(matches!(held(&origin, MANIFEST), Held::Unqualified));
+}
+
+mod manifest_window {
+    use super::*;
+    use crate::reuse::authority::ReadAuthority;
+    use crate::storage::ReadCancellation;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn setup() -> Origin {
+        let origin = Origin::start(test_origin::table_objects_with(5), METADATA);
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        assert_eq!(scan(&origin).1, 5);
+        origin
+    }
+
+    /// A validated copy is counted once at delivery, whatever the manifest
+    /// validation width: the concurrent walk (width above one) delivers the
+    /// manifests it retained through the same helper as the sequential path.
+    #[test]
+    fn validated_copies_are_counted_at_every_width() {
+        let origin = setup();
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        let mut copied = Vec::new();
+        for width in [1, 4] {
+            crate::ffi::pg_datalake_core_manifest_validation_set_width(width);
+            // One scope per plan: the block cache's entries die with it, as
+            // a statement's do, so both plans read the same warm store.
+            let _scope = scope::implicit();
+            let obs = origin
+                .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                .observe(&["analytics"], "events")
+                .unwrap();
+            let mut authority = obs.authority().clone();
+            let ReadAuthority::Shared { handle, .. } = &mut authority else {
+                panic!("expected a shared handle");
+            };
+            *handle = handle
+                .as_ref()
+                .clone()
+                .with_cancellation(ReadCancellation::default())
+                .into();
+            store::begin_copied_capture();
+            let tasks =
+                crate::scan::plan_observed(obs.metadata(), None, Some(obs.s3()), None, &authority)
+                    .unwrap()
+                    .tasks
+                    .len();
+            let bytes = store::end_copied_capture();
+            assert_eq!(tasks, 5, "width {width}");
+            copied.push(bytes);
+        }
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
+        assert!(
+            copied[0] > 0,
+            "a warm plan copies its validated metadata: {copied:?}"
+        );
+        assert_eq!(copied[0], copied[1]);
+    }
+
+    fn plan(origin: &Origin, token: ReadCancellation) -> Result<Vec<String>, StorageError> {
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        let _scope = scope::implicit();
+        let obs = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .observe(&["analytics"], "events")?;
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(2);
+        let mut authority = obs.authority().clone();
+        let ReadAuthority::Shared { handle, .. } = &mut authority else {
+            panic!("expected a shared handle")
+        };
+        *handle = handle.as_ref().clone().with_cancellation(token).into();
+        let scan =
+            || crate::scan::plan_observed(obs.metadata(), None, Some(obs.s3()), None, &authority);
+        let result = scan()?;
+        let mark = origin.mark();
+        assert_eq!(scan()?.tasks.len(), result.tasks.len());
+        assert_eq!(
+            origin.mark(),
+            mark,
+            "a handle hit must not send another request"
+        );
+        Ok(result
+            .tasks
+            .into_iter()
+            .map(|task| task.entry.data_file.file_path)
+            .collect())
+    }
+
+    #[test]
+    fn host_interrupt_is_local_to_the_opted_in_call() {
+        extern "C" fn stop() -> bool {
+            true
+        }
+        let origin = setup();
+        let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+        let _scope = scope::implicit();
+        let obs = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .observe(&["analytics"], "events")
+            .unwrap();
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(4);
+        assert!(matches!(
+            obs.plan_interruptible(None, None, Some(stop)),
+            Err(StorageError::ReadInterrupted)
+        ));
+        assert_eq!(obs.plan(None, None).unwrap().tasks.len(), 5);
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
+        assert_eq!(
+            obs.plan_interruptible(None, None, Some(stop))
+                .unwrap()
+                .tasks
+                .len(),
+            5
+        );
+    }
+
+    fn path(n: usize) -> String {
+        format!("/fixture/table/metadata/mn{n}.avro")
+    }
+
+    #[test]
+    fn bounded_overlap_preserves_list_order_and_handle_hits() {
+        let origin = setup();
+        let mark = origin.mark();
+        let (send, recv) = mpsc::channel();
+        for i in 1..=5 {
+            origin.script(&path(i), Answer::Hold(send.clone()));
+        }
+        std::thread::scope(|s| {
+            let job = s.spawn(|| plan(&origin, ReadCancellation::default()));
+            let next = || {
+                recv.recv_timeout(Duration::from_secs(3))
+                    .expect("missing concurrent probe")
+            };
+            let first = next();
+            let second = next();
+            assert!(
+                recv.recv_timeout(Duration::from_millis(100)).is_err(),
+                "exceeded width two"
+            );
+            second.send(()).unwrap();
+            first.send(()).unwrap();
+            for _ in 0..3 {
+                next().send(()).unwrap();
+            }
+            assert_eq!(
+                job.join().unwrap().unwrap(),
+                (1..=5)
+                    .map(|n| format!("{}/data/a{n}.parquet", test_origin::TABLE))
+                    .collect::<Vec<_>>()
+            );
+        });
+        let requests = origin.since(mark);
+        for n in 1..=5 {
+            let calls: Vec<_> = requests.iter().filter(|r| r.path == path(n)).collect();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].if_match.is_some());
+        }
+    }
+
+    #[test]
+    fn interrupted_checks_drop_the_window_before_the_provider_replies() {
+        let origin = setup();
+        let token = ReadCancellation::default();
+        let (send, recv) = mpsc::channel();
+        for i in 1..=2 {
+            origin.script(&path(i), Answer::Hold(send.clone()));
+        }
+        let (done, wait) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| done.send(plan(&origin, token.clone())).unwrap());
+            let _first = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+            let _second = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+            token.cancel();
+            assert!(matches!(
+                wait.recv_timeout(Duration::from_secs(2)),
+                Ok(Err(StorageError::ReadInterrupted))
+            ));
+        });
+    }
+
+    #[test]
+    fn omitted_specs_authorize_only_zero_even_during_lookahead() {
+        let origin = setup();
+        let path_list = test_origin::object_path(LIST);
+        let mut entries =
+            crate::manifest::parse_manifest_list(&test_origin::table_objects_with(5)[&path_list])
+                .unwrap();
+        entries[1].partition_spec_id = 5;
+        origin.replace(
+            &path_list,
+            crate::manifest::encode::build_manifest_list_bytes(&entries).unwrap(),
+        );
+        let mark = origin.mark();
+        assert!(matches!(
+            plan(&origin, ReadCancellation::default()),
+            Err(StorageError::Decode(message)) if message.contains("partition spec 5 missing")
+        ));
+        let requests = origin.since(mark);
+        assert!(requests.iter().any(|r| r.path == path(1)));
+        assert!(!requests
+            .iter()
+            .any(|r| r.path == path(2) || r.path == path(3)));
+    }
+
+    #[test]
+    fn failed_reload_preserves_later_outcomes_and_evicts_only_failed_proofs() {
+        for denied in [true, false] {
+            let origin = setup();
+            origin.script(&path(1), Answer::DamagedRange);
+            origin.script(&path(1), Answer::PartialWhole(2));
+            if denied {
+                origin.script(&path(2), Answer::Status(403));
+            }
+            let mark = origin.mark();
+            store::begin_capture();
+            assert!(matches!(
+                plan(&origin, ReadCancellation::default()),
+                Err(StorageError::Precondition(_))
+            ));
+            // Metadata, manifest list, then two completed manifest probes.
+            assert_eq!(
+                store::end_capture(),
+                if denied {
+                    ledger(4, 2, 1, 1)
+                } else {
+                    ledger(4, 3, 1, 0)
+                }
+            );
+            let requests = origin.since(mark);
+            assert!(requests
+                .iter()
+                .any(|r| r.path == path(1) && r.is_whole_get()));
+            assert!(requests
+                .iter()
+                .any(|r| r.path == path(2) && r.if_match.is_some()));
+            assert!(!requests.iter().any(|r| r.path == path(3)));
+            let mark = origin.mark();
+            assert_eq!(plan(&origin, ReadCancellation::default()).unwrap().len(), 5);
+            let requests = origin.since(mark);
+            assert!(requests
+                .iter()
+                .any(|r| r.path == path(1) && r.is_whole_get()));
+            assert_eq!(
+                requests
+                    .iter()
+                    .any(|r| r.path == path(2) && r.is_whole_get()),
+                denied
+            );
+        }
+    }
+
+    #[test]
+    fn account_for_demand_on_denial_and_interruption_but_not_speculation() {
+        for cancel in [false, true] {
+            let origin = setup();
+            let token = ReadCancellation::default();
+            let (send, recv) = mpsc::channel();
+            if cancel {
+                origin.script(&path(1), Answer::Hold(send));
+            } else {
+                origin.script(&path(2), Answer::Status(403));
+            }
+            // Per-test instance because the process ledger also sees parallel tests.
+            let cache = crate::cache::BlockCache::new(1 << 20);
+            std::thread::scope(|s| {
+                let job = s.spawn(|| {
+                    let _mode = store::test_mode(ReuseMetadata::AutoPrefix);
+                    let _scope = scope::implicit();
+                    let obs = origin
+                        .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                        .observe(&["analytics"], "events")
+                        .unwrap();
+                    let (io, first) = obs
+                        .authority()
+                        .open(MANIFEST, Some(obs.s3()), None)
+                        .unwrap();
+                    let io = io.with_cancellation(token.clone());
+                    let second = key(&format!("{}/metadata/mn2.avro", test_origin::TABLE));
+                    crate::ffi::pg_datalake_core_manifest_validation_set_width(2);
+                    let mut window = validate::window::Window::new(&cache);
+                    window.read(
+                        &io,
+                        &first,
+                        std::iter::once(Ok((io.clone(), second.clone()))),
+                    )?;
+                    window.read(&io, &second, std::iter::empty())
+                });
+                if cancel {
+                    let _release = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+                    token.cancel();
+                    assert!(matches!(
+                        job.join().unwrap(),
+                        Err(StorageError::ReadInterrupted)
+                    ));
+                    assert_eq!(cache.counters(), (0, 1));
+                } else {
+                    assert!(matches!(
+                        job.join().unwrap(),
+                        Err(StorageError::ReadDenied(_))
+                    ));
+                    assert_eq!(cache.counters(), (0, 2));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn denial_stops_before_next_window_and_recovery_refetches() {
+        let origin = setup();
+        origin.script(&path(2), Answer::Status(403));
+        let mark = origin.mark();
+        assert!(matches!(
+            plan(&origin, ReadCancellation::default()),
+            Err(StorageError::ReadDenied(_))
+        ));
+        assert!(!origin.since(mark).iter().any(|r| r.path == path(3)));
+        let mark = origin.mark();
+        assert_eq!(plan(&origin, ReadCancellation::default()).unwrap().len(), 5);
+        assert!(origin
+            .since(mark)
+            .iter()
+            .any(|r| r.path == path(2) && r.is_whole_get()));
+    }
 }

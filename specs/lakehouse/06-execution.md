@@ -37,19 +37,80 @@ types, and collations whose semantics the byte-order pruner can model:
   `=`/`<` has different semantics and stays local.
 - **Literal types.** The SQL translator currently admits `int2`, `int4`,
   `int8`, `text`, `varchar` and `name` where the operator and collation
-  qualify. Date and timestamp comparisons remain local until the contract
-  conveys units and rounding. Floating predicates remain with the host.
-  Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
+  qualify. An integer literal is admitted only against an `int2`, `int4` or
+  `int8` column: `xid` compares unsigned. A `date` column against a finite
+  `date` constant is admitted as `{"date": N}`, days since 1970-01-01, so that
+  no layer can read it as a plain number. Identity partitions
+  and file bounds decide by it for a `date` field only. Row-group statistics and
+  the row filter decide where the file itself stores the column as a date,
+  whatever the type of the field. `infinity` and `-infinity` stay local,
+  and so does a date compared with a timestamp. A `timestamp` or
+  `timestamptz` column against a finite constant of its own kind is admitted
+  as `{"timestamp": N}`, microseconds since 1970-01-01. Identity partitions
+  and file bounds decide by it for a `timestamp` or `timestamptz` field only:
+  not for `timestamp_ns`, whose bounds count nanoseconds, and not by a
+  partition value a manifest holds in milliseconds, or in days from before the
+  field became a timestamp. The statistics of a row
+  group and the row filter decide where the file counts the column as a
+  timestamp, in any unit. The reader gives PostgreSQL microseconds and cuts a
+  nanosecond value toward zero; each layer applies the same rule before it
+  compares. `infinity` stays local, and so does a comparison of one kind with
+  the other, which goes through the session's time zone, and a constant later
+  than 294247-01-10 04:00:54.775807, the last moment 64 bits can count from
+  1970. A column declared with fewer than six digits behind the point keeps
+  its comparisons local too: PostgreSQL rounds each of its values to that
+  many digits before it compares.
+  *(Superseded 2026-12-23: timestamp comparisons stayed local until the contract conveyed
+  their units and rounding.)* A `numeric` column against a finite `numeric`
+  constant of at most 38 digits, a zero before the point not counted, is
+  admitted as `{"decimal": "D"}`, the text PostgreSQL prints. A column declared with a scale sends it along as
+  `"column_scale"`: PostgreSQL rounds each value to that scale before it
+  compares, so nothing decides where the file counts another scale. File
+  bounds decide by it for a `decimal` field, and the statistics of a row group
+  and the row filter where the file stores the column as a decimal. Each
+  compares unscaled integers, and only when the constant fits the scale of the
+  stored values without rounding. A row group's bounds in bytes count
+  only when the writer calls both exact: some older writers, pyarrow before
+  4.0 among them, ordered them wrongly and never call them so. File bounds are
+  trusted as the manifest gives them, as for every type: where a tool copied
+  such a footer into the manifest, as `add_files` of PyIceberg does, a pushed
+  comparison can skip a file with matching rows. Partition values of a `decimal` field decide
+  nothing. `NaN`, the infinities and a column of negative scale stay local.
+  *(Superseded 2026-12-24: decimal comparisons stayed local.)* A capture-bound
+  managed table still admits integer comparisons alone.
+  *(Superseded 2026-12-23: date comparisons stayed local too.)* Floating
+  predicates remain with the host. Iceberg and Parquet finite bounds can omit NaNs, and hosts can use
   different rounding and ordering rules. The shared Rust predicate path
   therefore retains floating partitions, files, row groups and rows even
   if a caller passes comparison JSON directly. This includes an integer
   JSON literal applied to a floating column. Floating data can still be
   projected normally.
-- **Collation rules**: ordering (`< <= > >=`) pushes only under
-  byte-ordered collations (C); equality (`=`) pushes only under
-  deterministic collations. Otherwise the qual stays local — locale
-  ordering (ICU en-US) and non-deterministic equality (case-folded)
-  match rows byte comparisons reject.
+- **Collation rules**: ordering (`< <= > >=`) pushes only under collations
+  PostgreSQL itself compares by bytes: those whose locale is `C` or
+  `POSIX` (the built-in ones and a named one under the libc provider),
+  every collation of the builtin provider, and the default collation of a
+  database under the libc provider with `LC_COLLATE` `C` or `POSIX`, or under
+  the builtin provider. Equality (`=`) pushes only under deterministic
+  collations. Each rule reads the comparison's own collation, which a
+  constant's explicit `COLLATE` can set, and asks PostgreSQL for the locale's
+  own flags, which loads a named collation's locale while the statement is
+  planned: one the server cannot load fails there. A comparison whose
+  collation PostgreSQL cannot determine stays local and raises its error.
+  Otherwise the qual stays local — locale ordering (ICU en-US, the libc
+  locale `C.UTF-8`) and non-deterministic equality (case-folded) match rows
+  byte comparisons reject.
+- **The file's own type.** Row-group statistics decide a text comparison
+  only for a column the file annotates as text, and for a decimal column,
+  whose statistics are unscaled, only a decimal comparison. A `text` declaration over a
+  decimal, binary or uuid field compares rendered values, whose order is not
+  the order of the stored bytes. *(Superseded 2026-12-23: any byte-array
+  statistics decided a text comparison, so such a column could lose rows.)*
+- **Collation acceptance.** The
+  [text order fixture](../../src/test/lakehouse/fixtures/text-order-pushdown-check.py)
+  pins each case. *(Superseded 2026-12-23: ordering pushed only for a column
+  declared with the built-in `C` collation, so a database created with
+  locale `C` pushed none; and both rules read the column's collation alone,
+  so a constant's explicit `COLLATE` was not seen.)*
 - **Safe encoding**: values and field names are JSON-encoded with a
   growable buffer (quote, backslash, `\b\f\n\r\t`, other control bytes
   as `\u00XX`) — control characters in a constant previously produced
@@ -96,34 +157,44 @@ into `delete_tasks` — they are never planned as data scans. Delete files
 load at scan planning (eager; small relative to data) into
 `LoadedDeletes`, sliced per data file at row-read time:
 
-- **Position deletes**: exact per-file application — absolute row positions
-  keyed by the delete file's `file_path` column; file-scoped (no sequence
-  rule, per spec).
-- **Equality deletes**: applied to data files with a strictly lower
-  sequence number than the delete file (Iceberg v2 applicability).
-  M1 scope: **unpartitioned data files only** — a partitioned data file
-  under an eq-delete snapshot errors loudly (partition-scoped application
-  is a later slice; silently applying across partitions could over-delete).
-- **v3 deletion vectors**: later slice (Puffin DV blobs; read half of the
-  gate matrix) — slices V1/V3 in specs/lakehouse/14-v3-conformance.md.
-  *(2026-11-20 v3 pass: until they land, v3 tables are REJECTED loudly at
-  scan time — scan_table's format-version gate, doc 14 §3 V0 — and a
-  manifest entry with an unknown `content` value (e.g. a DV entry) fails
-  the manifest decode loudly. The read-correctness rule "never misread"
-  applies: unimplemented delete constructs error, they never approximate.)*
+- **Position deletes** use absolute row positions and an exact data URI.
+  The data sequence must be at most the delete sequence. Check any
+  declared target, the partition spec ID and matching partition values.
+  If the manifest declares a single target, every position row must name
+  it. Reject conflicting paths before file pruning, sequence checks or
+  vector supersession can discard a row. An omitted reference permits a
+  position-delete file with multiple data paths.
+  Ignore a position row for a different partition or an older delete.
+  A partition value stored as a date counts in that comparison.
+  *(Superseded 2026-12-23: it was left out, so a position delete filed under
+  another day still applied.)* So does one stored as a timestamp in
+  microseconds, the unit Iceberg writes, beside another one. A value in
+  milliseconds is left out, as it was, and a moment beside a day is no evidence
+  of a mismatch.
+  A matching row outside the file's declared row count is an error.
+  Keep the pruned target's sequence, count and bound partition for this
+  check when position rows exist. Do not open the skipped data file or
+  retain its positions. An applicable live vector still supersedes inherited
+  positions for that target, even when the bitmap itself need not be read.
+  Ordinary and scoped v2 reads compare the common values bound by field
+  ID. A missing opaque value provides no evidence of a mismatch.
+- **Equality deletes** use strict data sequence inequality. The supported
+  delete spec is unpartitioned. Scoped reads can apply these global keys
+  to partitioned data. The ordinary path rejects partitioned data with
+  equality deletes.
+- **v3 deletion vectors** use the manifest selection and visibility rules
+  in [v3 conformance](14-v3-conformance.md). An applicable vector already
+  includes inherited position deletes. A contradictory manifest reference
+  is an error, a vector filed under another partition value than its data file
+  included. Only the historical ordinary single-vector fallback reads a
+  complete container and it checks the declared object length.
 
-*(13-review #5 amendment, 2026-11-20 — delete-specific pruning and
-manifest inheritance.)* Predicate pruning is content-aware:
-
-- **Data files** prune by partition applicability, then column min/max
-  bounds.
-- **Delete files** prune by **partition applicability only**. A delete
-  file's bounds are over its delete keys, not the surviving rows; applying
-  the data-bounds rule could eliminate a delete task whose deletions are
-  still needed (position deletes carry no key bounds at all). Eliminating
-  a delete task requires a proven delete-specific rule; partition
-  applicability is that rule (a delete file touches only data files in
-  its own partition).
+**Predicate pruning.** Data files can be excluded by partition evidence or
+column bounds. Retain delete descriptors through predicate pruning. The
+data predicate alone cannot prove that a delete is unnecessary. Validate
+named vector targets against the live inventory, including pruned targets,
+before loading blobs for the surviving files. See the
+[reader contract](modules/02g-predicate-evidence.md#apply-only-the-live-deletion-vector).
 
 *(13-review #4 planner amendment, 2026-11-20 — loud metadata errors and
 field-ID partition matching.)*
@@ -144,10 +215,10 @@ field-ID partition matching.)*
   ID) must not compare the new column's values against the old column's
   partition member. Inconclusive cases keep the file.
 
-Manifest-entry decode inherits a **null `snapshot_id`** from the
-enclosing manifest's `added-snapshot-id` Avro container metadata
-(older writers omit the entry-level ID). A null with no container
-metadata to inherit from is a loud decode error, never a silent 0.
+For v2/v3 manifest entries, inherit a **null `snapshot_id`** from the
+manifest list's `added_snapshot_id` for that manifest. Scoped v1 reads
+require explicit IDs. Standalone and legacy v1 reads retain the historical
+container fallback. Missing required inheritance evidence fails decoding.
 Schema list/map models retain **nested field IDs** (`element-id`,
 `key-id`, `value-id`) and requiredness flags — required on the wire;
 their absence fails the parse loudly since columns bind by ID through
@@ -271,31 +342,87 @@ worker never loads a foreign table on its own: one snapshot per foreign scan
 per statement. To keep small dimension tables (below
 `min_parallel_table_scan_size`) from starving `Parallel Hash Join` on larger
 fact scans, both the FDW and managed `CustomScan` still offer a 1-worker
-`parallel_aware` partial path when `max_parallel_workers_per_gather > 0` and
+`parallel_aware` partial path when the effective scan worker limit is positive and
 `rel_parallel_workers != 0`, dividing `rows` by `lakehouse_parallel_divisor`
 for exact hash-table sizing while keeping `total_cost` undivided so standalone
 scans and aggregates on small tables remain serial. Partial execution never runs in parallel: core
 forces a plan that was already executed or is asked to stop early to run
 without parallelism. On the managed face an `ExecutorRun` hook applies the
-same lever — a statement that holds a plain managed scan, or a managed table
-with state only the leader can see (staged rows, tombstones, a truncate
-intent) or a non-base read shape at execution time (staged mode, a bound
-cut), runs without parallelism for that execution; inside a parallel-aware
-parent the leader is merely one participant, so no "workers idle, leader
-serial" fallback exists. See the
+same lever — a statement that holds a managed table with state only
+the leader can see (staged rows, tombstones, a truncate intent) or a
+non-base read shape at execution time (staged mode, a bound cut), runs
+without parallelism for that execution; inside a parallel-aware parent the
+leader is merely one participant, so no "workers idle, leader serial"
+fallback exists. A serial managed read outside every `Gather` is not a reason
+to run without workers, in the main plan, an init plan or a sub plan. It may be
+a `CustomScan` or a plain scan (the access method's sequential, sample or TID
+scan). It opens
+at its first fetch, inside the parallel section, and the leader alone reads it
+while the workers read the parallel part. One that execution never reaches is
+never opened. An init plan whose value the parallel part uses is evaluated
+before the workers start, needed or not, as core does for any table. The open
+reads the capture policy itself, under a catalog snapshot, which core grants in
+parallel mode. Inside a parallel section a capture-bound table is refused with
+`0A000`. So is any managed scan a worker begins without the leader's plan, for
+example in a function labelled `PARALLEL SAFE`. A statement nested in another
+one's parallel section follows the same rules. The walk that decides reaches every managed read
+of the plan, those under a managed node included, and keeps a statement
+serial that has a plain scan, or an init plan or sub plan with a managed read,
+below a `Gather`, where a worker would begin it. That is rare: the paths of a
+managed table but the parallel twin are parallel-unsafe, and core makes a
+parallel-safe one only for a member of a parameterized `Append`, for example in
+a view that unites an indexed heap table with a managed one. A parallel-aware managed `CustomScan` opens at executor start. See the
 [reader contract](modules/02-iceberg-reader.md#fdw-scan-ownership).
+
+### Lakehouse scan budget · 2026-12-13
+
+For FDW and managed partial scan paths, count the leader in
+`lakehouse.scan_parallelism`. The session setting defaults to 4.
+Reserve one available logical CPU for the OS, retain at least one
+participant for the query and ask PostgreSQL for the remaining workers.
+Use 0 to remove the four-participant ceiling and 1 to select serial
+execution. Positive values set a total participant ceiling.
+
+| Available vCPUs | 1 | 2 | 3 | 4 | 5 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Default workers beyond leader | 0 | 0 | 1 | 2 | 3 | 3 |
+| Automatic workers beyond leader | 0 | 0 | 1 | 2 | 3 | 6 |
+
+Use the backend's available parallelism estimate at planning time.
+A failed estimate admits only the leader. This is a planning budget,
+not CPU isolation. Count the leader even when it only gathers tuples.
+PostgreSQL can plan fewer workers for small relations, and pool pressure
+can reduce launches. Record both EXPLAIN counts. Replan after a change
+in CPU allocation or settings. Prepared plans retain their earlier shape.
+
+Apply explicit PostgreSQL `max_parallel_workers_per_gather` settings
+as additional ceilings in worker units, even when explicitly set to two.
+PostgreSQL zero always disables parallel plans. Only the built-in default
+of two is superseded for lakehouse paths. The single-worker small
+dimension exception above requires a positive effective worker budget.
+Keep the planner cost model, shared task ownership, serial safety gates
+and per-backend I/O limits. Other PostgreSQL relations and embedded readers
+retain their own planning policies.
+
+Parallel Append or a join may raise the degree above a scan's estimate.
+Recheck the nearest Gather or Gather Merge containing a parallel lakehouse
+scan at executor startup. Narrow the execution-local node only, including
+when a prepared plan is reused with a lower budget. Never raise a cached
+degree or modify a cached plan. The limit applies per Gather, with no
+global CPU reservation across concurrent statements.
 
 - Skew handling: repartition pass re-enqueues tasks when a worker finishes 80% of
   its claimed set (v2).
 - EXPLAIN (ANALYZE on scans):
-  ```
-  Iceberg Scan on analytics.events  (snapshot 8995…317, branch main)
-    Files: 412/1500 planned, 38 row-groups pruned by stats
-    Partition pruning: 88/120 manifests kept
-    Pushdown: cols [at,uid], quals [uid = $1 → partition col: no, metrics: yes]
-    Deletes: 3 DVs, bloom-filtered, 12k rows suppressed
-    Batches: 2048 × 16384 rows
-  ```
+
+```
+Iceberg Scan on analytics.events  (snapshot 8995…317, branch main)
+  Files: 412/1500 planned, 38 row-groups pruned by stats
+  Partition pruning: 88/120 manifests kept
+  Pushdown: cols [at,uid], quals [uid = $1 → partition col: no, metrics: yes]
+  Deletes: 3 DVs, bloom-filtered, 12k rows suppressed
+  Batches: 2048 × 16384 rows
+```
 
 ## 6. Indexes
 
@@ -310,6 +437,30 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
 
 ## Superseded
+
+On 2026-12-23 the rule that a plain managed scan, or a managed read in a sub
+plan, keeps its statement out of parallel mode was superseded. It guarded
+against a worker beginning such a read, which can only happen below a `Gather`.
+Above every `Gather` the leader begins it. The rule cost the workers of every
+statement with such a read.
+
+On 2026-12-23 the rule that a managed read in an init plan keeps its statement
+out of parallel mode was superseded, and with it the rule that the
+`ExecutorRun` hook opens the serial managed scans of the main plan before a
+parallel run. Both rested on a third, that no managed scan may begin inside a
+parallel section, because the capture policy was read under a latest snapshot.
+A catalog snapshot is as current and core grants it there, so the scan now opens
+when it is read. The old rules cost the workers of every statement with such an
+init plan, could open a table the statement never read, and refused every
+managed read nested in another statement's parallel section.
+
+On 2026-12-13 the lakehouse participant budget superseded direct use
+of PostgreSQL's built-in per-Gather default. The old small-dimension
+gate allowed a `parallel_aware` partial path when
+`max_parallel_workers_per_gather > 0` and `rel_parallel_workers != 0`.
+That first check alone ignored the leader and the CPU allocation. The
+new gate uses the effective worker budget while preserving explicit
+PostgreSQL ceilings and the relation opt-out.
 
 On 2026-12-04, the admitted reader operations replaced the original v1
 pushdown table. The old table listed temporal and floating literals as

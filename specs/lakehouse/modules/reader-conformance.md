@@ -1,0 +1,219 @@
+# Anvai Lake I/O Reader Conformance Kit v1
+
+Use the kit to replay the public wire, physical and embedded reader checks
+outside a PostgreSQL checkout. The Anvai Lake I/O workspace source ZIP
+contains the current combined Rust and Python workspace without PostgreSQL
+C sources or SQL. Its directory names stay compatible with the build.
+The separate pgdatalake PostgreSQL 19 FDW
+source archive carries the PGXS build, shared C source checker, SQL and
+current Rust workspace. It is the existing combined implementation including
+writes. None of these archives grants a supported runtime profile or write authority.
+
+**2026-12-14 · Publisher vector.** The kit carries
+`signed-release-v1.json` in its contract fixtures. This test envelope
+bundles public verification inputs and exact JSON strings for a
+two-table release. Use the installed package check and Rust
+`--test signed_release` to replay it. A deployment must enroll trusted
+inputs independently. These signatures concern table publication only.
+
+## Prepare one source candidate
+
+Use Linux, Git and Python 3.10 or newer. From the checkout run the following
+with a new output directory. The producer reads committed HEAD only. It packages raw Git
+blobs with fixed ZIP timestamps. Local time zones and checkout line-ending
+conversion must not change the bytes of a committed wire example.
+
+```sh
+python3 scripts/reader_conformance.py build candidate
+```
+
+Keep the emitted SHA-256 with the reviewed release record. Distribute
+`manifest.json` and the required ZIP files. Record the commit, Git core
+tree ID, archive SHA-256 and each host's own build and test receipts.
+The v1 manifest describes unsigned source inputs. A consumer needs a
+trusted copy of the script and a manifest digest from an independent
+trusted channel. A digest supplied by the download itself proves no origin.
+
+## Verify and run
+
+Set PIN to the trusted digest. The script needs no repository to unpack.
+Use fresh directories. Do not run Python with assertions disabled.
+
+```sh
+python3 scripts/reader_conformance.py unpack candidate reader kit --sha256 "$PIN"
+python3 scripts/reader_conformance.py unpack candidate workspace io --sha256 "$PIN"
+python3 scripts/reader_conformance.py unpack candidate stock pg19 --sha256 "$PIN"
+python3 kit/scripts/qualification/test_run_input.py
+python3 kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py
+```
+
+The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and
+embedded checks use `pyarrow==20.0.0` and `avro-python3==1.10.2` on Python
+3.12. The independent materializer and scanner need no live catalog.
+With a separately built and installed matching Python wheel run
+`python3 kit/src/test/lakehouse/fixtures/embedded-package-check.py`.
+For native Glue use `glue-emulator-read-check.py /path/to/aws-emulator`
+from the same directory with boto3 1.41.5 and AWS Emulator 1.0.580.
+The example native Arrow runner `local-run-arrow-check.py` takes the path
+to the matching local_run_arrow_fixture shared library and needs libseccomp.
+For ProximaDB pass the absolute kit directory as the explicit source argument
+to its adapter's `tests/fixture.py` with `--catalog-cache`. The host supplies
+its own dependencies and runner. No producer server or dispatch claim follows.
+
+**2026-12-16 · Workspace source is the Rust distribution unit.**
+Keep the unpacked core directory intact. The core depends on its private
+siblings anvai-io-contracts and anvai-io-plan. Copying pgdatalake-core
+alone or running cargo package on it loses them. A pinned Git checkout can
+resolve the siblings. A registry install cannot. The kit producer still supports
+Python 3.10. Run the repository distribution tests on Python 3.12.
+
+To build the combined workspace independently, use the pinned Rust toolchain
+and a Python environment with Maturin 1.16.0. No PostgreSQL install is needed.
+
+```sh
+cd io/src/backend/access/lakehouse/core
+cargo test --locked --workspace
+cargo test --locked -p pgdatalake-core --no-default-features --test local_run --test run_input
+maturin build --release --locked -m pgdatalake-python/Cargo.toml
+```
+
+## Recorded stream failures · 2026-12-15
+
+The Glue check exercises the installed Python callback. For the full
+two-group gate also pass the Rust example from the matching workspace.
+From the directory containing the verified kit and io directories, run
+
+```sh
+export CARGO_TARGET_DIR="$PWD/reader-target"
+(cd io/src/backend/access/lakehouse/core &&
+ cargo build --locked -p pgdatalake-core --no-default-features --example recorded_stream_fixture)
+python3 kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py \
+  /path/to/aws-emulator "$CARGO_TARGET_DIR/debug/examples/recorded_stream_fixture"
+```
+
+Require both `terminal_checks.python` and `terminal_checks.rust` in the
+last JSON line. The emulator supplies Glue. A separate loopback object
+origin holds or damages group one after group zero. Require failure,
+cancellation while held and a complete fresh attempt on each route.
+Only Rust exposes repeat pulls. Each source pull requires a grant check,
+so zero new checks on the repeat bound the number of new pulls at zero.
+The request meter independently counts new storage attempts.
+
+## Python wheel boundary · 2026-12-14
+
+Build the Linux wheel separately after the combined workspace check.
+From the extracted Rust workspace verify the resolved dependency graph
+before Maturin packaging. Use the locked workspace and the same target.
+
+```sh
+cargo tree --locked -p pgdatalake-python --edges normal --prefix none --format '{lib}|{f}' | grep '^pgdatalake_core|'
+```
+
+Require one `pgdatalake_core|` line with no features. Selecting the default
+feature imports the PostgreSQL integration, including publication and
+mutation functions. Even when their output rows match, reject a wheel
+with a combined core. The installed Linux check uses GNU `nm` from
+binutils on the loaded native module, requires the Python initializer
+and rejects exported `pg_datalake_*` symbols. Record its SHA-256 and the
+fixture digest with the case results. Neither the graph nor the symbol
+check alone establishes package provenance or enforces a runtime grant.
+
+## Reader dependency check · 2026-12-14
+
+Run separately from the combined workspace tests. Use the unmodified
+workspace extraction above. A workspace invocation can select the default
+feature via a dependent. Run the following from the extracted Rust
+workspace. Use the same Cargo target and toolchain throughout.
+
+```sh
+cargo clippy --locked -p pgdatalake-core --no-default-features --all-targets -- -D warnings
+cargo test --locked --release -p pgdatalake-core --no-default-features --lib --tests
+cargo test --locked --release -p pgdatalake-core --no-default-features --doc
+```
+
+For the Linux Arrow check set `KIT` to the absolute path of the extracted
+reader kit and `CARGO_TARGET_DIR` to an absolute build directory. From
+the same workspace run
+
+```sh
+set -e
+cargo build --locked --release -p pgdatalake-core --no-default-features --example local_run_arrow_fixture --message-format=json > reader-build.jsonl
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+records = map(json.loads, Path("reader-build.jsonl").read_text().splitlines())
+core = [r for r in records if r.get("reason") == "compiler-artifact"
+        and r["target"]["name"] == "pgdatalake_core"]
+if len(core) != 1 or core[0]["features"]:
+    raise SystemExit("expected one Reader build with no features")
+PYTHON
+python3 "$KIT/src/test/lakehouse/fixtures/local-run-arrow-check.py" \
+  "$CARGO_TARGET_DIR/release/examples/liblocal_run_arrow_fixture.so"
+```
+
+For each adopting host inspect the compiler artifacts from its own
+build. Verify the resolved source and lockfile, require the selected core
+feature set, and record the final binary digest with the fixture digest.
+The combined default and the isolated Reader can return identical rows.
+Reject an unexpected build even if the Arrow fixture passes. The source
+checkout at the manifest commit contains the full adoption criteria in
+`specs/lakehouse/modules/06e-lake-io-transition.md`.
+
+External consumers exercise the public assignment and Linux attachment
+contracts. The doctests require the owned cache and cancellation API and
+reject imports of host and mutation APIs. Fixtures that manufacture files
+with the Writer, simulate backend callbacks or exercise SQL policy run in
+the combined suite. Run both suites. The source archive contains both
+profiles. A successful build alone does not certify a release.
+
+## Stock integration
+
+For the stock build install PostgreSQL 19 development headers and PGXS,
+the pinned Rust toolchain, cbindgen, Python and a C toolchain. Use an isolated
+PG installation for qualification.
+
+```sh
+export PG_CONFIG=/path/to/pg19/bin/pg_config
+make -C pg19/src/backend/access/lakehouse/stock
+make -C pg19/src/backend/access/lakehouse/stock check-shared-sources
+```
+
+The 02d full host oracle, release attestations, extension install and upgrade
+matrix and provider-specific controls remain independent qualification steps.
+The kit contains no PostgreSQL server, cloud credentials, wheel or Rust binaries.
+
+## Superseded
+
+2026-12-16 · The [single-crate packaging rehearsal](fixtures/reader-conformance/README.md)
+applies only to the recorded revision. [06f](06f-portable-planning.md#superseded)
+replaces it with detached workspace checks because the planner has no
+registry release. Keep the original result for historical comparisons.
+
+2026-12-14 · Cargo now selects the Reader without editing source.
+The old probe below describes the earlier receipt at #335 only.
+
+A second disposable workspace tests the direction of production imports.
+Use the same candidate as the combined build above. Start in the directory
+containing `candidate`. Only replace the crate root of this fresh extraction.
+Use a fresh target directory to avoid reusing a combined binary.
+Keep the tests as external consumers so Cargo builds the library without
+its unit-test helpers, which use writers to construct fixtures.
+
+```sh
+python3 scripts/reader_conformance.py unpack candidate workspace reader-probe --sha256 "$PIN"
+cd reader-probe/src/backend/access/lakehouse/core
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cp pgdatalake-core/tests/fixtures/reader-root.rs pgdatalake-core/src/lib.rs
+cargo test --locked --release --message-format=short -p pgdatalake-core --test run_input --test local_run
+```
+
+The probe omits the Rust FFI, SQL statistics, writer, publication worker,
+managed mutation and catalog session modules. A reverse import fails at
+compile time. On Linux it exercises the public assignment, wire and grant
+checks. The probe emits unused code and import warnings where adapter entry
+points have no callers. Keep warnings fatal for the actual workspace in
+Clippy. This temporary root has no distribution or compatibility promise.
+The catalog and storage modules still contain mutation helpers and the
+range module still contains instance IPC. A production Reader package
+needs a dedicated public surface, removal of host-only policy and clean
+standalone lints. Retire this probe when that build enforces the boundary.

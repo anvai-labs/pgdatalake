@@ -41,9 +41,7 @@ def main():
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
             sql(name, f"""
-                -- Pinned 1.6 baseline: the walk below UPDATEs upward from it
-                CREATE EXTENSION lakehouse VERSION '1.6';
-                ALTER EXTENSION lakehouse UPDATE TO '1.26';
+                CREATE EXTENSION lakehouse;
                 CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
                 CREATE SERVER s FOREIGN DATA WRAPPER lh OPTIONS
                     (endpoint '{CATALOG}', warehouse 'smoke', s3_endpoint '{S3}');
@@ -120,7 +118,12 @@ def main():
             assert len(default_rows) == 2, defaults
             one, two = [[int(x) for x in line.split("|")] for line in default_rows]
             assert one[0] == two[0] == 0, ("a file open sent a HEAD under the defaults", one, two)
-            assert one[1] >= 1 and two[1] == one[1], ("two scans made two walks", one, two)
+            # Cold metadata uses whole GETs. With the Trino S3 fixture
+            # the next statement validates each metadata object and data file
+            # with one actual byte even though the join reads the table twice.
+            assert one[1] >= 1 and two[1] == 0, ("warm metadata refetched", one, two)
+            assert two[2] == one[1] + 1, ("expected one data file and one metadata walk", one, two)
+            assert two[3] == two[2] < one[3], ("expected one-byte validations", one, two)
             assert one[2] >= 1 and one[3] > 0 and two[2] >= 1 and two[3] > 0, (one, two)
             print(f'{{"case": "reader-reuse-defaults", "head_gets": {two[0]}, '
                   f'"whole_gets_one_scan": {one[1]}, "whole_gets_two_scans": {two[1]}, '
@@ -128,11 +131,13 @@ def main():
                   flush=True)
 
             # The profile's head_ns phase needs a HEAD: the manifest-length
-            # open is set off for it, as above.
+            # open is set off for it, as above. Its catalog_ns phase needs a
+            # catalog request in each statement: no table answers kept
+            # (spec 23 §4).
             profiled = sql(name, """
-                ALTER EXTENSION lakehouse UPDATE TO '1.27';
                 SET lakehouse.cache_enabled = off;
                 SET lakehouse.skip_file_head = off;
+                SET lakehouse.table_max_age = 0;
                 SELECT lakehouse.read_profile(true);
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;

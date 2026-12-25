@@ -253,3 +253,55 @@ reported amounts.
 The current reader qualifies S3-compatible and local file transports.
 Azure and GCS URI recognition and prices are available to adapters that
 supply their own qualified transport and metering.
+
+## Scoped S3 attempt events (2026-12-21)
+
+Use `S3RequestMeter::forwarding` with a fresh bounded Rust channel per
+host trace, through the existing explicit meter on recorded and published
+S3 reads. The producer never waits for queue space. Keep the default
+snapshot-only path for callers that do not need individual attempts.
+[06h](06h-lake-io-frame.md#group-4-scoped-s3-request-accounting-2026-12-21)
+owns the ledger boundary.
+
+* Count each started HTTP service attempt once. A retry or new list page
+  is another attempt. Record no event for an unpolled future, a cache
+  delivery or a pre-dispatch refusal. Count validation traffic that
+  actually reaches the service. Cancellation before headers and transport
+  errors yield unknown status and no response. Do not forward URLs, keys,
+  headers, bodies, credentials or provider error strings.
+* Report the operation and final response status. HEAD, 204 and 304 have
+  zero response body bytes regardless of the declared object size. With
+  one usable Content-Length, record declared bytes at headers, even on a
+  later body error. Otherwise count data frames delivered to the SDK and
+  emit one event at end or drop, including zero or partial consumption.
+  Keep the status seen at headers. Reconciliation is by totals, independent
+  of completion order. Neither measure represents wire bytes or useful rows.
+* Retain the meter. After all reads, futures and bodies finish or drop,
+  drain the channel and check `attempts_lost()` and the per-operation
+  status counts against the final snapshot. A full or disconnected queue
+  sets a sticky loss flag. Reject incomplete evidence, including missing
+  or duplicate events. An in-flight count of zero alone cannot certify
+  completion of an unknown-length body. Neither the event stream nor
+  the snapshot covers REST, credentials outside this service, retries
+  internal to the HTTP client or provider billing rules.
+
+For a small synchronous fixture, size the channel for the whole pass.
+In a service drain continuously on the host side and fold into a private
+summary for the originating trace. Check each event once. Compare
+per-operation totals with the snapshot after joining all producers.
+
+```rust
+let (tx, rx) = std::sync::mpsc::sync_channel(256);
+let meter = S3RequestMeter::forwarding(tx);
+let table = table.with_request_meter(meter.clone());
+// Drive this table and finish or drop every stream and response body.
+let mut observed = S3RequestMetrics::default();
+for event in rx.try_iter() {
+    observed.record_attempt(event);
+}
+assert!(!meter.attempts_lost());
+assert_eq!(observed, meter.snapshot());
+```
+
+The queue size in this example is local to the fixture. A production host
+must flag incomplete evidence separately from the query result.

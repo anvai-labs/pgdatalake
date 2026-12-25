@@ -2,7 +2,7 @@
 
 For a new consumer start at [the embedded reader contract](02d-embedded-published-reader.md). It records which typed views PostgreSQL borrows and which Arrow results an external host must own.
 
-**Read** [shared contracts](00-integration-contracts.md). **Own** `scan.rs`, `manifest.rs`, `parquet.rs`, `puffin.rs`, reader-side Rust `ffi.rs` exports and `batch_fill.c`. The catalog module supplies a pin and authorized storage. FDW and TableAM derive required output/qual columns and own PostgreSQL slot lifetime.
+**Read** [shared contracts](00-integration-contracts.md). **Own** `read_root.rs` (how one object of a table is opened), `scan.rs`, `manifest.rs`, `parquet.rs`, `puffin.rs`, reader-side Rust `ffi.rs` exports and `batch_fill.c`. The catalog module supplies a pin and authorized storage. FDW and TableAM derive required output/qual columns and own PostgreSQL slot lifetime.
 
 For repeated dashboard work, use the [shared published reader and BI reuse contract](02a-bi-reuse.md).
 
@@ -21,7 +21,21 @@ Bind scoped SQL fields to the admitted logical schema's Iceberg IDs, then to top
 
 For scoped equality deletes, the manifest `equality_ids` select key fields and physical Parquet IDs locate their values. The reader projects only those key columns and uses Parquet footer types without embedded Arrow hints. It refuses unsupported key types, including fixed-length binary, before decoding values. The scoped path requires a nonempty key list and an unpartitioned delete spec. Scoped position deletes use Iceberg's reserved IDs for `file_path` and `pos` when available. The unscoped path pairs its existing name-based data and delete readers. Applying physical IDs to just the delete side changes which rows match when a file reuses a name. Preserve exact path, sequence and absolute-file-ordinal applicability. [Iceberg format and delete requirements](https://iceberg.apache.org/spec/#delete-formats)
 
-For an explicit scoped FDW pin with schema history, use the schema identified by the selected snapshot for projection, manifest pruning and delete keys; a field an earlier schema lacks reads NULL from the files written before it (module 06b, spec 05 §4). This profile admits top-level renames and reorders for boolean, int, long and string fields whose ID, type and requiredness agree wherever two retained schemas share them. Require Parquet root IDs and all expected types when each data file opens, including for empty projection — save the fields the admission named as possibly absent, the ones an earlier schema lacks. Require matching physical IDs and types for equality keys. A required or defaulted addition, a dropped field, and a promotion (a type or requiredness change) fail before manifest access; supporting them requires typed missing-column defaults, type promotion and retention of dropped equality keys. *(2026-12-09)* The unscoped path reads an added optional column as NULL when a file's field IDs prove the file predates it ([spec 05 §4](../05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim)); *(2026-12-11)* this profile reads it the same way, from the admission's word (module 06b). A streaming statement that encounters a bad footer in a later file reports failure after any earlier output. [Iceberg column projection](https://iceberg.apache.org/spec/#column-projection)
+For an explicit scoped FDW pin with schema history, use the snapshot’s
+schema for projection and pruning. Top-level boolean, int, long and string
+fields may be renamed or reordered if each ID keeps its type and
+requiredness. Require Parquet root IDs and exact types even for empty
+projection. A required or defaulted addition or a promotion fails before
+manifest access.
+
+An optional addition reads NULL in older files. A dropped column remains
+available by field ID to equality deletes alone. A file missing a carried
+key reads NULL for that component, so only a NULL key can match it.
+See [module 06b](06b-scoped-read-handoff.md) for historical schema
+selection and collision checks and [spec 05 §4](../05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim)
+for unscoped initial defaults. A streaming statement that encounters a
+bad footer in a later file reports failure after any earlier output.
+[Iceberg column projection](https://iceberg.apache.org/spec/#column-projection)
 
 ### Original row positions after Parquet pruning
 

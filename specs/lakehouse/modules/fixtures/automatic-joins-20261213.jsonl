@@ -1,0 +1,1 @@
+{"case": "fdw-join-pruning", "parallel_fact_gets_off": 52, "parallel_fact_gets_on": 16, "parallel_files_skipped": 9, "union_files_skipped": 3, "all_checks_passed": true}

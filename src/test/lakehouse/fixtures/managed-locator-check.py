@@ -72,7 +72,7 @@ def materialize(directory, location, table_uuid, boundary, *, new_file_first=Fal
 
 def attach(db, endpoint):
     sql(db, f"""
-        CREATE EXTENSION lakehouse VERSION '1.20';
+        CREATE EXTENSION lakehouse;
         CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
             (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
         CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS

@@ -13,14 +13,14 @@ rejected at DDL with a suggestion.
 | `long` | `bigint` | `bigint` | |
 | `float` | `real` | `real` | IEEE754 both sides; NaN payloads not preserved |
 | `double` | `double precision` | `double precision` | |
-| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S) |
+| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S). On read, an Arrow `Decimal128` column with `scale >= 0` whose non-null values in the batch's live rows (those the reader's row filter and the deletes leave) all fit in `int64` is delivered as `BatchKind::Decimal64` (unscaled `int64` plus the scale). It becomes a `numeric` through `int64_div_fast_to_numeric` when the column is an unconstrained `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the column's scale and every value in the live rows below `10^P` in absolute value. *(Superseded 2026-12-23: every row of the batch counted, live or not.)* A value outside `int64`, a declared precision above 18, another scale, or a value the precision excludes goes through `numeric_in` instead, which keeps rounding and the `22003` error identical to the text path |
 | `date` | `date` | `date` | days-from-epoch both sides |
 | `time` | `time without time zone` | `time` | micros-from-midnight |
 | `timestamp` | `timestamp without time zone` | `timestamp` | |
 | `timestamptz` | `timestamp with time zone` | `timestamptz` | v3 supports nanos; PG is µs — see §2 |
 | `nanotimestamp`/`nanotimestamptz` (v3) | `timestamp(6)` + WARNING on write (truncation) | read: exact ns retained in Parquet stats, returned truncated | documented truncation, `lakehouse.nanosecond_mode = truncate|error` |
 | `string` | `text` | `text` | PG `varchar(n)` writes as string; length constraint NOT enforced by Iceberg — enforced by PG-side CHECK that we synthesize (managed tables) or warn (external) |
-| `uuid` | `uuid` | `uuid` | |
+| `uuid` | `uuid` | `uuid` | A manifest entry whose partition tuple holds a `uuid` value is refused: see the amendment of 2026-12-24 below |
 | `fixed[L]` | `bytea` with CHECK (octet_length = L) | `bytea` (CREATE) | no PG-native fixed-length binary; length via synthesized constraint |
 | `binary` | `bytea` | `bytea` | |
 | `list<T>` | `T[]` | `T[]` | 0-based PG arrays vs 0-based list — compatible for 1-D; nested arrays → `list<list<T>>` |
@@ -36,6 +36,16 @@ unknown/geometry entries, is defined in specs/lakehouse/14-v3-conformance.md
 Integer width policy: PG `smallint` has no Iceberg counterpart — maps to `int`
 (widening, safe on read; on write, value range checked, overflow → error).
 Unsigned types don't exist in PG; Iceberg's are all signed. Good.
+
+*(Amendment, 2026-12-24 — partition values in manifests.)* Wherever a
+manifest's entries are read, an entry whose partition tuple holds a `uuid`
+value is refused. Iceberg writes such a value as `fixed[16]` with the `uuid`
+logical type; the Avro library in use reads a length before it, so the entry
+either failed to decode or, for some values, decoded with a wrong record
+count. An entry in which the field is null is read. A table whose manifests
+hold a UUID partition value, as identity partitioning on a `uuid` column
+gives, therefore cannot be read. The same holds for an Avro `duration`
+value, which no Iceberg type maps to.
 
 *(Slice 21 amendment, 2026-11-19 — read-half conformance status.)* All
 primitive types decode to their PG input-function-compatible TEXT on the
@@ -108,9 +118,12 @@ so casts and operator classes behave. This is additive Postgres-level machinery
 
 Allowed and transparent (both table kinds):
 - Add optional column (any position — Iceberg field-IDs make positions moot).
-- Add column with initial default (Iceberg v2 initial-default semantics) —
-  *not read yet: a scan projecting a defaulted column that a file lacks still
-  fails (2026-12-09, see below).*
+- Add column with initial default — the Iceberg format defines column
+  defaults for format version 3 (the REST catalog this reader is qualified
+  against refuses a non-null default on a version-2 table; this reader
+  itself does not check the format version) — read as the default from the
+  files written before the column (2026-12-11, see below), on the unscoped
+  path.
 - Widen int→long, float→double, decimal P widening.
 - Reorder columns.
 - Drop column (becomes hidden; data retained in old files).
@@ -130,25 +143,29 @@ one live file predated a projected column. The unscoped read path (a
 `PreparedReadPlan` without a scope: every attached and staged table, and an
 unbound foreign table) now reads a column a file provably lacks as NULL,
 of the column's own type, when (1) the table's current schema lists the
-column as optional, without an initial default, and of a type the reader
+column as optional, without an initial default (a defaulted one reads that
+default since 2026-12-11 — the next paragraph), and of a type the reader
 carries, and (2) the file's root fields all carry Iceberg field IDs and
 none carries the column's. On such a file a column IS its field ID, as
 the format says ("columns in Iceberg data files are selected by field
 id"): among the fields spelled like a column, the one carrying the
 column's ID is it, so a dropped column's name reused by a
 later column never serves the dropped values as the new column — the new
-column is absent there (NULL, or the schema-drift error naming both IDs
-when the schema does not let a file lack it). Absence of a name proves
+column is absent there (NULL — or, since 2026-12-11, its initial default —
+or the schema-drift error naming both IDs when the schema does not let a
+file lack it). Absence of a name proves
 nothing on its own: a file without field IDs cannot distinguish a column
 added later from one renamed and is read by name as before, a file that
 carries the column's ID under another spelling is a rename this path does
-not resolve (reported with the spelling it found), and a required or
-defaulted column a file lacks stays the schema-drift error. A name the
+not resolve (reported with the spelling it found), and a required column a
+file lacks stays the schema-drift error — as a defaulted one did until
+2026-12-11 (the next paragraph). A name the
 table's current schema does not carry at all — one the remote table
 dropped without relisting — has no entry to hold an ID-bearing file to,
 and the file's field of that name is served as it always was. An equality
 delete keyed on a column a file provably lacks meets NULL in every row of
-the file, as the format's projection rule says
+the file — or the column's initial default, when it has one (the next
+paragraph) — as the format's projection rule says
 ("the column value is read for older data files using normal projection
 rules (defaults to `null`)"): a `NULL` key — `col IS NULL` — matches every
 row, any other value none. **The bound path followed (2026-12-11).** Its
@@ -157,27 +174,78 @@ one added optional column made every pinned read of the table fail. Now a
 field an EARLIER schema lacks — one the snapshot's schema added — is
 admitted when it is optional and without an initial default in every
 retained schema, and a file written before it reads NULL for it there as
-well; a field only a LATER
-schema has was added after that snapshot and does not concern it. A
-snapshot whose schema dropped a field (a delete keyed on it could not be
-resolved), and a field whose type or requiredness differs between two
-schemas, are still refused before any file opens (module 06b), and
-materializing initial defaults stays open on both paths — a defaulted
-column a file lacks still fails the scan. Pins:
+well. A later addition does not affect an earlier snapshot.
+
+**Dropped and restored columns (2026-12-12).** A catalog can reuse an older
+schema ID after a drop. Bound reads consider both lower-ID schemas and
+schemas recorded by the pin’s retained ancestors. An optional column
+restored after a gap follows the same missing-value rule as an addition.
+
+The pinned schema alone determines which columns a reader may project.
+The plan retains a dropped field only for an equality delete keyed on its
+ID, including when the dropped field was required. Where the field is
+absent its value is NULL. A NULL equality key matches that component and
+a non-NULL key does not. Sequence and partition rules still apply.
+[Module 06b](modules/06b-scoped-read-handoff.md) specifies the type,
+default and name checks for these internal keys.
+
+**Materializing initial defaults (2026-12-11).** The unscoped path reads a
+column the table's schema added with an `initial-default` as that default,
+never NULL, from a file written before the column — for boolean, int,
+long, float, double and string defaults, spelled as the writers do — a
+JSON number or a numeric string for the numeric types (an integer spelled
+as a float is not carried). An equality delete
+keyed on the column meets the default in every row of such a file, as it
+meets a stored value; a stored NULL in a file that carries the column reads
+NULL. In a file that carries field IDs, row-group pruning resolves a
+column only through the field that carries the column's field ID, as the
+read does: a file that spells a DROPPED column under the column's name (a
+column dropped and added again under a new ID) lends no statistics to a
+predicate on the column, which prunes by no values the rows do not read,
+while a field under the column's own ID still prunes for it, projected or
+not. A file without field IDs is pruned by name, as before. A required
+column stays the schema-drift error even with a default. A default of any
+other type — the date and time types (date, time, timestamp, timestamptz
+and the nanosecond timestamps), decimal, fixed, binary, uuid, and the
+nested, variant and unknown types — is no default, and so is a value not
+of the field's type: one the column cannot hold, as an int default beyond
+32 bits or a float default beyond single precision, or an integer spelled
+as a float. Such a column a file lacks stays the schema-drift error.
+The bound path still refuses a defaulted addition at admission (spec 14,
+row 8). Pins:
 `cargo test --lib` (`optional_column_added_after_a_file_reads_null`,
 `absent_column_without_proof_stays_an_error`,
 `a_dropped_columns_name_does_not_stand_for_the_new_column`,
 `equality_delete_on_an_absent_optional_column_reads_null`,
 `predicate_on_an_absent_optional_column_keeps_rows`,
 `owned_reader_refuses_an_absent_column_it_cannot_own`,
-`a_name_the_schema_does_not_carry_is_served_by_name`; on the bound path
-`bound_reads_admit_a_table_that_added_optional_fields`,
-`a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
-the scoped-read fixture's `historical-schema-add-column` case in
-[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py))
-and the CI fixture
+`a_name_the_schema_does_not_carry_is_served_by_name`,
+`a_defaulted_column_added_after_a_file_reads_the_default`,
+`an_int_and_a_float_default_read_as_their_own_column_types`,
+`a_constant_column_carries_a_carried_default_and_refuses_any_other`,
+`the_column_map_names_what_a_file_lacking_a_column_reads`,
+`an_initial_default_becomes_the_value_of_the_rows_that_predate_it`), the CI
+fixtures
 [`schema-evolution-read-check.py`](../../src/test/lakehouse/fixtures/schema-evolution-read-check.py),
-whose step 10 drops the column and re-adds it under a new ID.
+whose step 10 drops the column and re-adds it under a new ID, and
+[`initial-default-read-check.py`](../../src/test/lakehouse/fixtures/initial-default-read-check.py)
+(Trino writes a version-3 table, the REST API adds the defaulted column, the
+unscoped foreign table reads Trino's rows and counts; the column is then
+dropped and added again under a new ID, over a file that spells the dropped
+column, and predicates on it return Trino's rows); on the bound path
+`bound_reads_admit_a_table_that_added_optional_fields`,
+`the_schemas_in_play_are_the_ones_the_lineage_records`,
+`bound_reads_admit_a_table_that_dropped_a_field`,
+`a_scoped_read_resolves_a_delete_key_on_a_dropped_field`,
+`a_dropped_field_is_a_column_a_file_may_lack`,
+`a_scope_carries_the_dropped_fields_through_an_export`,
+`a_bound_read_deletes_by_a_column_the_pinned_schema_dropped`,
+`a_scoped_read_reads_null_only_for_the_fields_the_admission_named`, and
+the scoped-read fixture's `dropped-key-schema`,
+`dropped-name-reused-schema`, `historical-schema-drop-column`,
+`historical-schema-drop-name-reused` and `dropped-delete-key` cases and its
+`historical-schema-add-column` case in
+[`scoped-read-check.py`](../../src/test/lakehouse/fixtures/scoped-read-check.py).
 
 ## 5. Defaults, nullability, constraints
 
@@ -219,10 +287,41 @@ naming the column and the problem. Cell-level rules:
   slice.
 - `LargeUtf8`/`LargeBinary` have their OWN arrow array types — the
   shared small-offset downcast silently NULLed them; both decode now.
-- An interior NUL byte in a text value is an ERROR (it used to become an
-  EMPTY string).
-- Write-side exported functions (`write_push`, `write_flush`,
-  `write_commit`) carry the same catch_unwind boundary as scan-open.
+- An interior NUL byte in a text value is an ERROR in every row the scan
+  converts (it used to become an EMPTY string), and so is any value the
+  declared type cannot take: a string too long for its `varchar(n)`, a number
+  out of range. The reader spares a row it reads its conversion only when a delete
+  covers it or when its own row filter evaluates a pushed comparison on the
+  row and finds it false. It converts every other row it keeps, and such a
+  row can raise even if PostgreSQL's own conditions then reject it.
+  *(Superseded 2026-12-23: the scan converted whole batches and applied its
+  row filter to the converted rows.)*
+- Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.
+  *(2026-12-22: so do opening a write session, creating the remote table,
+  discarding staged rows, and the four publication checks that load the
+  table from the catalog. A panic below them is reported as the export's
+  ordinary failure instead of aborting the backend.)*
+  *(2026-12-22: so do the exports that do real work without an error
+  buffer: ending a scan, a write session or a statement scope, pruning,
+  row identity, file lookahead, cache settings and the cache owner's upkeep. Each returns
+  the value its caller already treats as safe: a pruning check keeps the
+  file, an identity check refuses the row. Exports that only read a field
+  or store a setting have no boundary. Neither has one whose silent
+  failure would be worse: attaching a catalog identity and the foreign
+  segments of a publication. Those run only code that cannot panic. The
+  exports `write_flush` and the join build keys, once named here, are
+  deleted.)*
+- A panic also poisons every lock its holder had. A lock that outlives the
+  statement is taken anyway: no panic is known that leaves its value half
+  changed. The block cache does not rely on that. Its next user forgets the
+  entries and returns their memory credit. Per-query locks end with their
+  query.
+- State that owns storage handles is emptied before the handles end, since
+  their end does real work. Credit is returned behind a boundary of its own,
+  after the export's work, so a panic there cannot replace the outcome.
+- Once a commit may have been sent, a lost result is an unknown outcome,
+  never a refusal. That covers a panic in a rewrite commit and a receipt
+  too long for the caller's buffer.
 
 Remaining #8 write-path items (typmod, name-Datum, dropped-attribute
 row/schema mismatch, decimal scale reconciliation, whole-row validation

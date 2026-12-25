@@ -3,6 +3,22 @@
 **Reader performance: same-shape three-arm results, the q35 re-scan regression, and proposed fix lanes**
 Date: 2026-12-03 · Author: Claude (session a846362e) · Status: claims + design notes for comparison — NOTHING HERE IS IMPLEMENTED
 
+Status on 2026-12-17: queue item 5 (§11) is measured. At SF10 on one local
+host, q14a and q14b (the files query14.sql and query15.sql, which §1 and §11
+call q14 and q15) both run past 900 s on 7a3a6ca31fd and finish in about 15
+s on be3e89117b. On be3e89117b they run past 900 s again with
+lakehouse.nestloop_guard (#281, #323) off; #157 has no planner hook. The
+record is the note of 2026-12-17 at the end of §13.
+
+Status on 2026-12-16: the measurement §13 said was missing has been taken.
+The reuse defaults on q35, both settings off against both at their defaults,
+differ in their requests, on the builds the runs used, by the HEAD of each
+open and by nothing else: 113 of 2,156 origin requests at SF10 and 15 of
+278 at SF1, on two hosts (#252, #261). Since then #302 let two bound scans
+of one pinned table share the statement's handle, and in a before and after
+of two other builds the same statement's logical range requests fell from
+496 to 253 at SF10. The record is the note of 2026-12-16 at the end of §13.
+
 Status on 2026-12-07: the in-statement reuse this handoff asked for (the
 mechanism of P0) is implemented, and its two settings are on by default
 (spec 23, slices 1 and 2; see §13). C5, the regression that P0 presumed, is
@@ -327,8 +343,9 @@ What has landed since reconciliation #3, and what the tree holds, against
 this handoff's claims and lanes. Each statement is read from the tree at
 `6421a080c7`, from the history behind it, or is the absence of a record in
 it or on #139. The clauses that point at the note of 2026-12-07, and that
-note itself, are read at `9bedccb757`. Nothing here was measured on a rig.
-Paths are relative to `specs/lakehouse/`.
+note itself, are read at `9bedccb757`; those that point at the note of
+2026-12-16, and that note itself, at `165bbb55c1`. Nothing here was
+measured on a rig. Paths are relative to `specs/lakehouse/`.
 
 - **C5 is closed as false.** No record of the §5 ladder being run as a
   bisect is in the tree: a control answered what its first step asked.
@@ -359,9 +376,10 @@ Paths are relative to `specs/lakehouse/`.
   declares, with no HEAD (§5). #184: both settings on by default, by the
   owner's decision on §9's evidence. #189: `lakehouse.reuse_metadata =
   validate`, off by default; the `root` mode of §6 is planned and not
-  implemented. Evidence in the tree: against both settings off, the
-  defaults take a three-scan statement of one table from 27 requests to 8
-  and a twelve-file scan from 54 to 42
+  implemented. The note of 2026-12-16 below records a later default for
+  `reuse_metadata` and #302's change to #178's rule. Evidence in the tree:
+  against both settings off, the defaults take a three-scan statement of
+  one table from 27 requests to 8 and a twelve-file scan from 54 to 42
   (`modules/fixtures/reader-reuse-defaults-paired.json`; emulator or fixture
   class, an in-process loopback origin at 10 ms per request). The defaults
   remove from the guarded q9 of spec 21 §3 only the HEAD of each open, 56
@@ -380,9 +398,10 @@ Paths are relative to `specs/lakehouse/`.
   q35 on a commit that carries the defaults was in the tree at
   `6421a080c7` or on #139. One landed with #208 since; the note of
   2026-12-07 below says what it holds and what it does not. Spec 23 §9
-  records that a paired run of the defaults on the SF10 data remains to be
-  taken. Of P0's two success criteria, the unit test exists; whether the
-  reuse itself moves q35 has not been measured.
+  recorded at that tree that a paired run of the defaults on the SF10 data
+  remained to be taken. Of P0's two success criteria, the unit test exists;
+  whether the reuse itself moved q35 was not measured at that tree. The
+  note of 2026-12-16 below records the measurement.
 - **§9's questions.** Question 1 is answered by spec 21 §1 and spec 23 §1
   together: #128 dropped nothing; the per-open design predates it and is
   deliberate. Question 2: there are now tests for a file reopened inside
@@ -409,7 +428,8 @@ Paths are relative to `specs/lakehouse/`.
   `lakehouse.read_profile(boolean)` (spec 21 §3), so §6's gap is one of
   naming, not of behavior. Why §6's accumulators returned zero on that rig
   is not recorded; spec 21 §3 has the setting off by default and asks for
-  one serial diagnostic backend.
+  one serial diagnostic backend. The note of 2026-12-16 below records the
+  catalog-config retry the tree holds.
 - **The open queue of §11.** Item 1: `modules/08d-join-cardinality.md`
   finds q33 and q85 already on the grouped `agg_pullup` path and asks for a
   measurement of the remaining CTE work before any matcher is extended; no
@@ -417,7 +437,8 @@ Paths are relative to `specs/lakehouse/`.
   variant. Item 3 is the receipt named under P2: none was in the tree at
   `6421a080c7`, and the note of 2026-12-07 below records the one #208
   landed. Item 4: closed, above. Items 2, 5 and 6: this reconciliation
-  does not record their status.
+  does not record their status. The note of 2026-12-16 below records what
+  has landed since and what is still not recorded.
 
 **Note of 2026-12-07 (tree `9bedccb757`).** #208 landed on 2026-12-07,
 after this reconciliation was read and before #139 merged:
@@ -441,3 +462,185 @@ supports that for request counts; its wall times under `off` growth differ
 by 6 to 8% between the flag's off and on cells, which one sample per cell
 cannot settle. Qualification under parallel scans is still pending in
 spec 21 §3.
+
+**Note of 2026-12-16 (tree `165bbb55c1`).** Each statement was read from
+that tree or from the history behind it; nothing was measured for it, and
+the figures are the receipts'.
+
+**The measurement is recorded.** Spec 23 §9 named a paired run of the
+reuse defaults on the SF10 data as the one thing its decision did not rest
+on. The tooling is in the tree (#241: from the repository root,
+`scripts/perf/lakehouse_perf.py --qualification-set q35-reuse-defaults`),
+and the run was taken on 2026-12-10, #252 on the LAN rig and #261 on
+dataserver3: the shipped q35 over three bound tables at exact snapshots,
+both settings off against both at their defaults. In every profile the two
+arms recorded one plan between them and the reference result in every
+attempt, and their request ledgers differ in the HEAD of each open and in
+nothing else.
+
+| Host | Profile | HEADs, off → defaults | Origin requests, off | Median off, s (min–max) | Median defaults, s (min–max) |
+|---|---|---:|---:|---:|---:|
+| LAN rig (#252) | SF10 | 113 → 0 | 2,156 | 35.85 (35.64–36.82) | 33.83 (33.62–34.46) |
+| LAN rig (#252) | SF1 | 15 → 0 | 278 | 4.34 (4.23–5.40) | 4.03 (3.87–4.95) |
+| dataserver3 (#261) | SF10 | 113 → 0 | 2,156 | 77.29 (76.96–77.58) | 71.11 (70.80–72.03) |
+| dataserver3 (#261) | SF1 | 15 → 0 | 278 | 8.49 (8.37–8.53) | 7.66 (7.59–7.84) |
+
+The HEADs are 5.2% of the off arm's origin requests at SF10 and 5.4% at SF1,
+and the medians of five moved by 5.6% and 7.1% on the LAN rig and by 8.0%
+and 9.8% on dataserver3. Each run is local runtime (RULES §10), not a
+provider claim: `modules/fixtures/q35-reuse-defaults-sf10.json`,
+`modules/fixtures/q35-reuse-defaults-sf1.json`,
+`modules/fixtures/q35-reuse-defaults-dataserver3-sf10.json` and
+`modules/fixtures/q35-reuse-defaults-dataserver3-sf1.json`, each beside a
+host record. So, for the default plan on those builds (`9bcd26425d` on the
+LAN rig, `24e05ad275` on dataserver3), the reuse changes q35's requests by
+the HEAD of each open and by nothing else: the plan runs each of its five
+scans once, and on those builds two bound scans shared nothing. The wall
+times carry one more difference that no ledger counts: with the scope off
+each object opens a handle of its own, and with it on each scan opens two,
+one for the metadata object its admission reads and one for everything from
+the manifest list on (module 06b: 2 + M + D + N handles per scan against 2).
+Three limits on the answer. The arms set `lakehouse.reuse_metadata` off,
+where the tree now defaults it to `auto`. They held
+`max_parallel_workers_per_gather` to 0, where the servers were set to 2. And
+both builds predate #302, next.
+
+**Two bound scans of one pinned table now share the statement's handle**
+(#302, 2026-12-12). Before it each bound scan opened a handle of its own,
+which is what the P0 bullet above records of #178. Now the first admitted
+S3 scan of a pinned table opens the statement's handle, and a later scan of
+the same table, snapshot, root and connection reads through a clone
+(spec 23 §4; module 06b, "Statement reuse for bound scans"). The shipped
+q35 over bound tables, at the server's defaults with planner statistics
+`recorded` and parallel workers held to zero, fell from 496 to 253 logical
+range requests at SF10 and from 100 to 54 at SF1; at SF10 the medians of
+five fell from 15.38 to 12.00 s on the LAN rig and from 47.59 to 36.06 s
+on dataserver3 (`modules/fixtures/bound-statement-handle.json`; local
+runtime, a before and after of two builds, not a pairing of the setting).
+No receipt in the tree pairs the scope off against on for q35 on a build
+that carries #302.
+
+**The defaults have moved since the bullets above were read.**
+`lakehouse.reuse_scope` is `statement` and `lakehouse.skip_file_head` is
+`on`, as they were. `lakehouse.reuse_metadata`, off by default in the P0
+bullet, now defaults to `auto` (#313, 2026-12-13); the enum offers `off`,
+`validate`, `auto` and `auto_prefix`, and `root` is still not offered.
+`lakehouse.parallel_small_ranges` and `lakehouse.transport_pool` are off by
+default. Spec 21 §3 records their parallel-scan qualification as
+separate; it no longer records them inert, as the note of 2026-12-07 above
+says it did: #245 (2026-12-10) took that sentence out.
+
+**The queue of §11.** Item 1: the matcher is not extended, and the
+measurement it waits for is still not recorded
+(`modules/08d-join-cardinality.md`, unchanged). Planner work that landed
+since touched CTE handling around it; this is a sample, not a list of all of
+it: the group-key NDV of a CTE is synthesized past a flattened UNION ALL
+(#279), grouped CTE results are kept in the q4 and q11 pivot plans (#288),
+the pivot is shared with the stock PG19 extension (#295) and renamed
+`cte_pivot` (#309), integer membership is proved before a grouped CTE is
+folded (#312), the filters of a multiply referenced CTE are combined (#328),
+shared CTE predicates are pushed into conversion-exact scans (#338), the
+pullup is taken through nothing-but wrappers (#356), and CTE pivots are kept
+under count wrappers (#359). Item 5's family has had planner work since: a
+guard against remote Nested Loop rescans, whose message names q14a and q14b
+(#281), and its extension through subqueries and append members, for q15
+among others (#323). The re-EXPLAIN of q14 and q15 on `7a3a6ca31fd` that
+item 5 asks for is not recorded, nor are items 2 and 6 as §11 words them.
+
+**P3's retry is in the tree** (#144, 2026-12-03). The catalog's config
+request is sent once more when the connection is refused, reset, aborted
+or unreachable while it is being set up, both attempts within one
+30-second budget (spec 03 §2); an HTTP error answer, a timeout or a TLS
+verification failure is not retried. §6 quotes only the prefix
+`REST catalog HTTP error … /v1/conf`, which a failed connection and an
+error status both print, before #144 and since; it does not say which q18
+met. No full pinned sweep with the retry is recorded; the progress
+ledger still lists it open.
+
+**Note of 2026-12-17 (builds `7a3a6ca31fd` and `be3e89117b`).** Queue item 5
+of §11 asked for a re-EXPLAIN of q14 and q15 on `7a3a6ca31fd` to evaluate
+#157's shadow estimates. Those two are the files `query14.sql` and
+`query15.sql` of `scripts/perf/tpcds/queries99`, TPC-DS q14a and q14b. #157
+cannot change a plan: module 08f describes its estimates as diagnostics an
+operator invokes, with no serving planner hook, and only `lakehouse_sql.c`
+calls the estimator. The receipt therefore also measures two settings that
+do reach these plans on `be3e89117b`: `lakehouse.nestloop_guard`, added by
+#281 (2026-12-12) and extended by #323 (2026-12-14), and
+`lakehouse.stats_source`.
+
+The receipt is `modules/fixtures/q14-reexplain-sf10.json`, local runtime
+(RULES §10) on one macOS host with the fixture stack beside it, the object
+store on loopback and the host not quiesced: TPC-DS SF10 generated by
+`gen_tpcds.py` and loaded by `write_tpcds_iceberg.py` into Lakekeeper and
+SeaweedFS, the five tables the queries read attached from `ddl.sql` and
+analyzed on each server, release builds of `7a3a6ca31fd` and of `be3e89117b`
+(the second with the `Cargo.toml` line of open PR #407 so the core builds on
+macOS, and no other change). Each query was EXPLAINed under each arm and run
+once under EXPLAIN ANALYZE with a 900 s statement timeout. The receipt lists
+every nested loop with its outer and inner inputs and their estimates, and
+the foreign scans a rescan of its inner side reads again (none behind a
+Materialize, Memoize, Hash or Sort, and none in an InitPlan). That rule
+holds here because every nested loop joins by a Join Filter without
+parameters, so a Sort under the inner side rewinds, and none reaches a
+multi-batch Hash or a hashed aggregate.
+
+On `7a3a6ca31fd`, which contains #157 and neither #281 nor #323, the plans
+are serial. q14a's has six nested loops: one rescans the foreign scan of
+`item` under an outer side estimated at one row, and five run over a
+Materialize, two of them with the scan of `item` (102,000 rows estimated) as
+the outer side and three with hash joins estimated at 2,292 to 9,403 rows.
+q14b's has five: two rescan `item` under an outer side estimated at one row,
+two run over a Materialize with hash joins estimated at 9,403 rows as the
+outer side, and one joins two one-row aggregates. Both statements ran past
+900 s.
+
+On `be3e89117b` with the defaults neither plan has a nested loop; the plans
+are parallel (q14a's run launched three workers at six Gather nodes and two
+at one, q14b's three at five and two at one), and q14a finished in 14.7 s
+and q14b in 15.0 s. On macOS the instance cache and its private disk tier
+are compiled out, so only each backend's memory cache served these runs, and
+the timings may not carry over to Linux. With the guard off, q14a's three
+channel joins and q14b's two (this year's and last year's) become nested
+loops whose outer side is a Gather estimated at 2,955 to 11,296 rows in q14a
+and 2,636 rows in q14b and whose inner side is a Materialize estimated at 27
+rows, the quadratic local loops #281's message describes, and q14b's top
+join, a merge join with the guard on, becomes a nested loop over two one-row
+aggregates. None of these rescans a foreign scan, and both statements ran
+past 900 s. With `stats_source` recorded both plans have the shape of the
+defaults. Its single samples, 67.0 s and 46.4 s, which ran after the two
+guard-off cancellations, did not hold; q14a's pairs ran next, so its first
+pair belongs to the same slow stretch: in alternating pairs of statement
+wall time the defaults and recorded statistics took 42.9 and 20.3 s, 13.6
+and 13.7 s, and 13.7 and 13.5 s for q14a, and 14.2 and 14.7 s, 15.9 and 14.3
+s, and 18.5 and 14.8 s for q14b.
+
+So on `be3e89117b` and this fixture the guard is what keeps nested loops out
+of q14a and q14b and lets them finish, and the statistics source does not
+move them. The receipt does not attribute the change from `7a3a6ca31fd` to
+the guard alone: the tip's plans with the guard off are not that build's
+plans (they are parallel, and that build's nested loops over `item` are
+gone), and much else has landed between the two. The lead of §12, that q14
+and q15 first completed in about 97 s and 93 s in an attempt §12 places at
+`3a96b89fa90`, cannot rest on #157; that build lacks #281 and #323 too, so
+if those completions are real neither #157 nor the guard explains them. This
+receipt tests neither that build nor that rig. Items 2 and 6 of §11 are
+still not recorded.
+
+**SF10 q14 evidence supplement · 2026-12-20**
+
+The final review of #408 recorded the input counts from the completed
+defaults arm on the modified `be3e89117b` build. The receipt cites that
+review under `review_source`. For the joins that became nested loops
+with the guard off, the corresponding Gather nodes returned 878,106
+store, 464,249 catalog and 230,717 web rows in q14a. In q14b they
+returned 210,171 rows for this year and 212,626 for last year.
+The `item` and `cross_items` join returned 92,954 rows against an
+estimate of 27 for the materialized input with the guard off. The two
+aggregates feeding q14b's top join returned 6,565 and 856 rows against
+estimates of one each.
+
+These counts show the scale of the inputs that the estimates missed.
+Both guard-off statements timed out, so the counts cannot tell us how
+many join filter evaluations ran before cancellation. The review gives
+extension versions 1.48 and 1.29 for the modified and older builds,
+respectively. The original library hashes remain unknown.

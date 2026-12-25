@@ -1,5 +1,92 @@
 # Embedded published Iceberg reader
 
+*(2026-12-22: no new work starts on the embedded reader hosts of this module until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
+**Python decode target · 2026-12-21.** Both `scan_local` and `scan_glue`
+take `read_preferences=ReadPreferences(decode_batch_rows=rows)`.
+[06l](06l-scan-controls.md) defines the shared profile. Omission or `None`
+delegates to the [shared reader policy](../23-reader-reuse.md#parquet-decode-batches).
+Validate an explicit integer with Rust's `DecodeBatchRows::new` before
+authorization or I/O. Apply it to `RunReadOptions` only. Keep the recorded
+pin, cache identity, pruning and admission independent of the request.
+A host accumulating many rows may request larger primitive pulls. A host
+that stops early or needs frequent cancellation checks should start with
+the default. Qualify each route by checking values, callback sizes and
+rejection before access. Do not infer remote traffic from callback count.
+
+**Local Glue recovery · 2026-12-14.** The optional Python
+[assignment adapter](01e-catalog-run-design.md#local-glue-selection--2026-12-14)
+retains a bounded publication in the same transaction as its winning
+record. A worker supplies an independent dispatch receipt. Preserve
+the enrolled route through scan and recheck grants on every attempt.
+
+**Host handoff · 2026-12-14.** [06e](06e-lake-io-transition.md) targets
+the installed Python package and ProximaDB's native adapter for independent
+P and R receipts. Record the resolved library identity separately from the
+fixture path. Keep both PostgreSQL package gates. A missing zero-column
+or cancellation case holds the full oracle.
+
+**Recorded S3 · 2026-12-14.** Rust hosts requiring verified generations
+select [required evidence and admission limits](../23-reader-reuse.md#required-evidence-and-admission-limits--2026-12-14)
+from trusted enrollment on every attempt. Keep v1 assignment and grant
+checks unchanged. Bound decoding independently. Supply authenticated
+evidence with `with_data_validators`. If evidence is missing, preserve
+the requirement and let admission refuse, or refuse in the host. Never
+retry by downgrading. Hosts using an earlier Reader must refuse missing
+evidence themselves.
+
+```rust
+let mut options = RunReadOptions::from(limits)
+    .require_data_validators(S3DataValidatorLimits {
+        max_files: policy.max_files,
+        max_string_bytes: policy.max_string_bytes,
+    });
+if let Some(proof) = recovered {
+    options = options.with_data_validators(proof);
+}
+// Pass options into this attempt's enrolled catalog open.
+```
+
+**Recovery · 2026-12-14.** With [sidecar v1](../23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+the host takes the expected digest from its trusted winning record. Cap
+the input at the wire limit plus one byte to detect overflow, or use a
+bounded transport that reports exact length and rejects excess. Never
+silently truncate to the cap. Abort the attempt on error.
+
+```rust
+let proof = S3DataValidators::recover_sidecar(&bytes, winner.digest, policy)?;
+let options = RunReadOptions::from(limits)
+    .require_data_validators(policy)
+    .with_data_validators(proof);
+```
+
+**Installed Python recovery · 2026-12-14.** For Glue/S3, select
+`Enrollment.validator_limits` independently of the winner's
+`RecordedRun.validator_sha256` and the supplied `scan_glue` keyword
+`validator_sidecar`. All three absent preserves the immutable-source
+contract. Otherwise require all three. The directory API refuses S3
+policy or pins. Keep v1 request and record bytes unchanged.
+
+Persist a separate sidecar before committing its digest. A local
+SQLite host can instead commit both atomically with the assignment. Recover exactly that assignment
+by installation, principal, route, run and alias. Check the current
+enrollment independently, rotate generation on route or grant change,
+and fence stale winners. A failed restore is terminal. Charge the wire
+buffer separately and reject a valid prefix followed by excess bytes.
+The native Reader owns verification and decoding. Identify the Glue
+endpoint, catalog ID, database and name even with range retention off.
+Recheck grants, inventory and file conditions on every open. This
+capability does not enable a deployment or change provider defaults.
+
+**Distribution · 2026-12-13.** Run the [v1 kit](reader-conformance.md)
+from a verified directory independent of the Cargo checkout. Record its
+digest with the workspace identity for each host. A packaged Python scan
+does not cover the full two-pin host oracle below.
+
+For Python, PostgreSQL and native hosts, the proposed [catalog admission boundary](01a-catalog-contract.md#repository-and-package-boundaries) supplies the same scoped input to this reader. Each host owns authentication, residual evaluation and batch lifetime at its boundary.
+
+For a retried job, recover the selected snapshot and field IDs before acquiring a fresh capability for the worker. The host owns the run record and the storage used to recover it. [Selection and reopen contract](01d-run-input-foundation.md#wire-and-replay-rules)
+
 The public Rust interface opens one authorized, serial scan of a published
 Iceberg snapshot. The work packages below identify the supported Rust profile
 and the pending host integrations. The recovery baseline is [v0.1.0-reader.1](../retro/v0.1.0-reader.1.md).
@@ -58,6 +145,23 @@ buffers until release. On budget exhaustion, return a documented resource error
 or apply cancellable backpressure before the next pull. Stream close must never
 wait for the client to release a previously delivered array. Keep the release's
 per-file window limit separate from an end-to-end process memory target.
+
+### Dates and fixed point amounts in an owned batch
+
+For single-schema Iceberg v2 snapshots the published Rust path transports
+date as Arrow `Date32` (signed days since the Unix epoch) and decimal(p,s)
+as `Decimal128(p,s)` (signed unscaled integers). Require 1 ≤ p ≤ 38 and
+0 ≤ s ≤ p before opening a file. Match the physical Arrow type, precision
+and scale exactly. Reject a visible amount outside the declared precision.
+Keep projection order, field IDs and nullability. Do not convert through
+floating point, timestamps or display strings. A pre-epoch date is valid.
+
+Copy only surviving positions. Clear the physical value under a NULL.
+Count retained bytes under the existing stream limit. Apply these rules
+to Linux local and object-backed runs. Existing restrictions on schema
+evolution, defaults, v3 admission and equality keys still apply. Extending
+transport grants no predicate equivalence. The host retains its exact
+predicate even when the reader can skip groups.
 
 ## Work packages and integration order
 
@@ -203,10 +307,14 @@ snapshot with zero tasks yields an empty stream. An absent snapshot ID
 returns the pin-unavailable error. A fresh open resolves the binding again. Execute
 blocking opens and pulls on a dedicated synchronous worker outside an entered
 Tokio runtime. Scheduling and multi-tenant admission belong to the host.
+Recorded Rust opens may select the [F6 object runtime](06h-lake-io-frame.md#f6-recorded-object-runtime-2026-12-21)
+with `RunReadOptions::with_io_runtime`. Keep that same worker contract
+when a host supplies the reactor.
 
 * **Schema and visibility.** `schema()` is available before the first data-file
   read and on an empty pin. Provide the complete ordered transport projection.
-  The first profile supports Boolean, Int32, Int64 and UTF-8 fields. Each Arrow
+  All profiles support Boolean, Int32, Int64 and UTF-8 fields. Single-schema
+  Iceberg v2 also supports Date32 and exact Decimal128 amounts. Each Arrow
   field carries the pinned name, requiredness and `PARQUET:field_id`. Repeated
   IDs share a compact array. A zero-column batch preserves its visible row
   count. The host requests its residual inputs, evaluates the full predicate
@@ -251,7 +359,13 @@ Tokio runtime. Scheduling and multi-tenant admission belong to the host.
   error ends the stream, drops the active reader and prepared plan, and all
   later pulls repeat the error without I/O. Previously delivered output keeps
   its owner. Clean EOF is sticky. To retry, establish a new authorized open.
-  The embedded request defaults to `Off`. A host can also select `Auto`, `On` or `Budgeted`. Owned-output storage accounting is independent of
+  The embedded request inherits `ReadWindowGrowth::default()`, currently
+  `Budgeted`, from the shared reader. Python omission or `None` and PostgreSQL
+  boot/RESET values use the same default. A host can explicitly select
+  `Off`, `Auto`, `On`, `Budgeted` or [`Bulk` for full scans](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13).
+  Recorded runs accept the same policy through
+  `RunReadOptions::with_read_window_growth`; see [the override matrix](02e-read-window-policy.md#shared-default-and-caller-overrides-2026-12-17).
+  Owned-output storage accounting is independent of
   Parquet read-ahead and PostgreSQL `work_mem`.
 
 The optional `VisibleBatchStream::with_parallel_small_ranges(true)` policy
@@ -280,12 +394,19 @@ visible bags. The managed overlay still requires its independent MVCC proof.
 
 ### File tiles for host scheduling
 
+[06l](06l-scan-controls.md) describes how to refine work inside each
+file without changing issued task intervals or exposing page scheduling
+to a controller. Finer distributed assignment remains proposed.
+
 `PublishedTable::prepare` admits one exact snapshot and projection and loads
 its delete state once. `PublishedReadPlan::tiles` enumerates one disjoint
 covering of its data tasks in inventory order. Each `PublishedReadTile`
 carries its admitted plan and can move to a blocking worker. The stream
 opens its first data file on demand and stops at the tile's exclusive end.
 The serial `open` entry point uses the same plan and covers the entire inventory.
+
+The [06f planning boundary](06f-portable-planning.md) consumes sizes and
+returns ordinals. The admitted plan retains task and object ownership.
 
 The default grouping allows up to 32 consecutive files with a target of
 64 MiB of whole-object manifest sizes. An oversized file or a file without
@@ -341,33 +462,140 @@ The [Iceberg join planning proposal](08e-iceberg-join-tiles.md#host-and-kernel-c
 The first implementation supports a strict signed 64-bit inner equijoin on
 published Iceberg data. `PublishedTable::prepare_integer_join` takes a scoped
 probe request, a probe field ID and an iterator of authorized, post-filter
-Arrow build-key batches. It seals a constant-space min/max at successful EOF.
+Arrow build-key batches. It seals a bounded key summary at successful EOF.
 An empty or all-NULL domain keeps the ordinary scan. Unknown file or footer
 bounds preserve the affected unit. The ordinary host join still resolves
 NULLs, duplicates and exact equality. File stats on the plan and group stats
 on each stream can be consumed without PostgreSQL. Python and ProximaDB
 remain separate adapter qualification targets.
 
-The stock and fork PG adapters observe an existing serial inner hash build
-under the admin option `lakehouse.join_key_pruning` (default off). A scoped
-scan accepts the hint for subsequent file opens. PostgreSQL may prefetch an
-outer row, so the already-open file can miss the hint. A rescan returns to
-ordinary pinned coverage. Managed join pruning needs proof over the complete
-base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
-comparison and an enforced build-before-probe alternative remain design work.
+#### Choosing a set or a range at build completion
+
+The [shared reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader.rs)
+chooses physical coverage from the actual non-NULL build keys. This decision
+runs once per eligible equality edge after the build succeeds. It needs no
+sample, extra build scan, plan change or event capture.
+
+| Complete input | Coverage offered |
+|---|---|
+| Empty or all NULL | Ordinary scan |
+| Up to 64 integer observations with a gap after sorting and deduplicating | Existing integer membership predicate |
+| Consecutive keys, one distinct key, or more than 64 observations | Inclusive minimum and maximum |
+| PostgreSQL parallel hash or finite date keys | Existing merged range |
+
+For the PostgreSQL set path, require a unique field match and
+[lossless conversion](../../../src/backend/access/lakehouse/type_matrix.c)
+for **every projected probe column** in the open scan's Iceberg schema.
+Check once per serial probe, on demand, when a completed integer build
+has at least two distinct keys and fits the cap. Resolve each projected name
+against the open schema, even for cached plans and recorded statistics.
+The check never walks data files or sums row counts. A scan under LIMIT 0
+does no projection proof. If the proof fails, keep the previous range
+coverage. A built-in input function can still raise an error on a row in a
+gap. For example, converting
+an Iceberg int to smallint can overflow, and an Iceberg string can contain
+a NUL that PostgreSQL text rejects. Unprojected columns need no conversion.
+This check governs the additional exclusions inside the range.
+
+The export `pg_datalake_join_add_keys` installs set coverage without
+evaluating host input functions. Its caller must prove every projected probe
+column converts losslessly, or install a range with
+`pg_datalake_join_add_range` instead. The PostgreSQL adapter performs that
+proof first.
+*(Superseded 2026-12-22: two more entries, `pg_datalake_join_build_keys` and
+`pg_datalake_join_build_complete`, were offered to trusted hosts. No C code
+called them, and they replaced the installed filter where the entries above
+narrow it. They are deleted: the C interface is private,
+[01](../01-architecture.md), decision D2.)*
+`EXPLAIN ANALYZE` reports `Iceberg sparse projection checks` per scan.
+
+The cap counts duplicates before deduplication. Retain up to 512 bytes of
+key values per eligible serial PostgreSQL integer slot, at most 4 KiB across
+eight slots on a probe. The reader also holds a bounded temporary summary
+and the installed predicate. Keep updating extrema even after the cap.
+A 65th observation discards the set option for that edge, even if the
+new key lies inside the range. Never send a partial list to the reader.
+
+The set follows the same physical checks as positive integer membership,
+including identity partitions, file bounds, Parquet group bounds and
+[eligible optional evidence](#optional-acceleration-contract). A packed Bloom
+filter can cost a separate read under the usual reader policy. Widely
+overlapping file and group ranges can leave all work in place.
+Deduplication affects coverage alone. The host still evaluates the join
+with original row multiplicities after deletes. Embedded Python callers
+can supply the equivalent necessary set explicitly with `IntegerIn`.
+Python does not discover joins or collect build keys automatically.
+
+#### PostgreSQL runtime join pruning · 2026-12-13
+
+The stock and fork PostgreSQL adapters observe existing inner and semi hash
+builds. The administrator switch `lakehouse.join_key_pruning` defaults to
+`on`. Either that switch or `lakehouse.rowgroup_pruning` set to `off`
+disables attachment. The adapter does no extra scan to produce keys.
+Managed base-plus-overlay cuts still require a separate proof; until they have one, a managed scan takes part only as a plain base read.
+
+2026-12-20 · The filter moved to `join_filter.c`, one module for both table
+faces; `join_bound.c` is now the foreign face's plug and answers for its own
+scans. For the foreign face the rules, the safety properties and the counts
+below are unchanged.
+[The two plugs](../22-managed-vs-fdw-shapes.md#the-join-filter-one-module-two-plugs-2026-12-20).
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
-A join bound can cross native inner hash joins whose output passes through
-the same probe key. Skipping an entire probe can change whether PostgreSQL
-executes a sibling hash build. For an enrolled, independent grouped sibling,
-the adapter allows this crossing only directly above the qual-free probe. If
-the hint excluded files or groups and no visible tuple reached the executor,
-the adapter retries the same pinned probe once without that hint before
-signaling EOF. The kernel reapplies the original deletes. EXPLAIN and the
-per-scan event report the retry. Exclusions on the first pass can be read on
-the retry and must not be counted as net savings. Other opaque siblings,
-custom column input types, correlated parameters and unsafe predicates
-keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)
+2026-12-21 · The managed face takes the filter: both ends of an eligible
+join may be managed `CustomScan`s, and the faces may be mixed. That face
+prunes by range only and declines every table that is not a plain base read.
+[The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
+
+- **Admission.** Require SELECT with no modifying CTE, row marks or role
+  dependency, except for the join count cache guard alone (spec 19
+  §6.5). Require its plan marker and the same superuser for this
+  exception. Both ends are lakehouse scans, enrolled or unscoped,
+  without row security or `checkAsUser`. The build can use an external or
+  InitPlan parameter. Only a Gather's generated rescan dependency is allowed
+  on a parallel probe. Require native probe input types, plain column or
+  constant projections and safe built-in comparisons. A skipped expression
+  can hide an exception even when immutable. Custom hash operators, computed
+  keys, preserved outer inputs, anti joins and unproved edges keep ordinary
+  coverage. The host retains the ordinary exact join and local residuals.
+- **Keys.** Bind up to eight slots per probe. Each slot accepts native integer
+  equality across int2, int4 and int8, or date equality with date. Convert
+  PostgreSQL dates to Unix days. A non-finite date disables its slot. A
+  participant records non-NULL key extrema after build qualifications.
+  Combine independent completed predicates by intersection. A file or row group
+  is skipped only on proof of disjointness. An empty or all-NULL build
+  contributes no range. Both faces install a range whatever the projected
+  columns' types, so a value its column cannot receive raises an error only
+  when its row is read. Set coverage, which only the foreign probe offers,
+  needs its projection proof. Keys never go into a provider request.
+- **Parallel.** The leader publishes each slot's probe attribute, build node,
+  build attribute, type and date interpretation in the probe's DSM. Workers
+  verify agreement before participating. Disagreement disables narrowing.
+  Participants merge extrema and counts atomically at build EOF before the
+  parallel hash build barrier. The probe reads the union after the barrier,
+  before claiming files. A cached parallel plan executing without DSM keeps
+  ordinary coverage because the executor can now peek before building a
+  sibling. Each new Gather epoch resets slots and reinstalls only the new
+  pass's evidence. A rescan without a fresh epoch retires narrowing.
+- **Serial.** A row fetched before build completion and its already-open file
+  can miss the hint. A rescan permanently retires pruning. A join bound can
+  cross native pass-through inner or semi hash joins of the same parallel
+  mode. Serial crossing is limited to one intervening join above a probe
+  without local qualifiers. An empty probe can suppress a sibling build.
+  If pruning excluded files or groups and no visible tuple reached the
+  executor, retry the same pinned scan once without the hint, including its
+  deletes. A managed cursor checks for a transaction-local overlay when
+  reading, including writes between `DECLARE` and `FETCH`. A row discarded
+  by a tombstone does not count as a visible tuple. Count excluded work on
+  the first pass separately from savings.
+- **Measurement.** EXPLAIN ANALYZE reports `Iceberg completed join bound`,
+  `Iceberg observed join keys`, `Iceberg files skipped by join` and
+  `Iceberg retried empty bound probe`. The last two counters describe
+  skipped claims and retry behavior, not bytes. Each installed slot counts
+  its non-NULL observations once per pass, including worker-only builds.
+  [The loopback fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
+  checks actual launches, delayed producers, worker-only builds, two hash
+  clauses, a two-level star, DATE, changing-parameter Gather rescans,
+  volatile side effects, arithmetic errors and zero-worker fallback.
 
 The unit of assignment is still a disjoint file tile. Within
 each assigned file, the Anvai Lake kernel chooses which row groups survive
@@ -389,8 +617,8 @@ same-type integer key. The host proves operator semantics and supplies keys
 from the build after its visibility rules, security barriers and applicable
 filters. Tap the build already required by the join where possible. If the
 host must materialize, replay or spill build rows for the exact join, charge
-that work to the candidate. The kernel reduces each batch to the inclusive
-minimum and maximum of non-NULL keys. Seal the reduction after every expected
+that work to the candidate. The kernel tracks extrema and retains up to 64 non-NULL keys
+across all batches and partitions. Seal the reduction after every expected
 partition reaches successful EOF, including empty partitions. A cancelled,
 failed or partial producer cannot seal a domain. Propagate demanded failures
 and cancellation. A complete all-NULL or empty build may suppress probe work
@@ -398,10 +626,9 @@ only after the host qualifies that shortcut, including its error semantics.
 
 For example, two partitions emit keys 2 and 44. Starting the probe with
 `[2,2]` after only the first partition can lose the match at 44. The sealed
-interval `[2,44]` keeps a group spanning 8–9 even though neither build key
-matches it. The exact join removes false positives and preserves duplicate
-matches. A compact set of keys could exclude that group in a later variant
-if it pays for its larger build and memory cost. Decline preserved-side
+set `{2,44}` skips a group spanning 8–9 that the interval `[2,44]` keeps.
+The exact join removes false positives and preserves duplicate matches.
+Decline preserved-side
 outer joins, anti joins, null-safe comparisons, volatile expressions and
 unproved type conversions in the first implementation.
 
@@ -423,16 +650,68 @@ eligible date equality. Prove each edge against its own filtered build.
 Sharing a physical table or an Iceberg pin alone cannot justify applying
 one alias's bound to the other. [q35 SQL](../../../scripts/perf/tpcds/queries99/query35.sql)
 
-**PostgreSQL handoff.** The extension proves SQL eligibility and costs the
-whole plan, including joins and aggregates. An opt-in executor path must
-expose the build producer and delay probe task planning until the build
-finishes. Today a base FDW scan opens its session and obtains its task count
-in `BeginForeignScan`. Attaching a filter at first tuple delivery would miss
-file pruning. Use an extension-owned plan alternative that exposes a build
-child and gates the dependent scan. A base FDW callback alone cannot observe
-completion of an arbitrary PostgreSQL hash build. Qualify this dependency
-on the fork and stock FDW. Keep the ordinary path available when the executor
-cannot supply it.
+**Partitioned build handoff.** For one authorized edge and execution,
+`PublishedTable::prepare_partitioned_integer_join` consumes a trusted host's
+`PartitionedIntegerBuild`. The host fixes the probe field ID and the nonzero
+partition count before delivery. It routes only batches for this edge, grant,
+pin pair and parameter binding. Each dense zero-based partition emits zero
+or more signed 64-bit Arrow batches, then one successful completion, including
+for an empty partition. Different partitions can interleave and finish in
+any order. The host must propagate producer errors and join the producers
+before ending the stream. A closed channel alone cannot certify success.
+
+```text
+authorized build partitions       one invocation             pinned probe
+  2   batch(2)  done  ---+
+  0   empty     done  ---+--> Rust summary + completion set
+  1   batch(44) done  ---+          |
+                            all done + clean EOF
+                                    +--> existing field-ID and delete checks
+                                                |
+                                    ordinary host equality join
+```
+
+The reader checks the entire stream, including errors after the last
+completion. An unknown partition, repeated completion, batch after completion
+or missing completion invalidates the attempt. Failure or cancellation yields
+no probe plan. Retry with a new invocation and fresh authority. A host that
+cannot certify a complete build uses ordinary `prepare` before starting the
+optimization. A valid empty or all-NULL build keeps full coverage. The old
+`prepare_integer_join` remains the trusted single-producer adapter, with its
+existing successful iterator EOF contract.
+
+The reader keeps one combined key summary and one completion flag per
+partition (at most 65,535 flags). It retains no previous Arrow batch. Hosts
+budget their own producer queues, handle cancellation while blocked and
+fence stale deliveries.
+Partition numbers identify slots within this call only. They confer no
+authority and cannot distinguish attempts. This in-process contract defines
+no network messages or PostgreSQL shared memory layout.
+[Kernel gates](02c-parquet-range-delivery.md#implementation-gates-in-dependency-order) ·
+[Signed Parquet tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/partitioned_join.rs)
+
+**PostgreSQL handoff.** The serial executor observer described above may
+receive a bound after the first file opens. An extension-owned plan that
+promises build-before-probe must expose the build child and delay probe task
+selection until the build succeeds. A base scan callback cannot establish
+that dependency alone. PostgreSQL proves legality and costs the whole plan.
+The parallel adapter uses the observer's rules and adds its own. Each
+participant derives the same inner edge, key and slot binding from the same
+plan tree and checks that binding against the leader's per-slot signature in
+shared memory before it probes. Disagreement is one outcome for every
+participant and retains ordinary coverage for all of them. Each participant
+merges its own range before the shared hash barrier, so no participant
+chooses a probe file before every range is visible. Demanded failures
+propagate through PostgreSQL's parallel machinery. The qual and rescan
+safeguards carry over, and a `Gather` rescan re-arms only on a fresh
+shared-memory pass. The sibling and first-slot safeguards are serial-plan
+properties: in a parallel plan every participant helps build each shared
+hash table before it probes, so an emptied probe share cannot skip a build.
+A delayed producer, a leader outside the build and changing parameters are
+exercised on the fork and the stock package with observed worker
+participation. [SQL control](../02-sql-surface.md#reader-execution-telemetry) ·
+[Planning](08e-iceberg-join-tiles.md#host-and-kernel-contract)
+
 PostgreSQL owns DDL, privileges, row security, MVCC, admin limits, slots,
 residuals and EXPLAIN. For a managed probe, pass only the certified published
 base to the kernel and run the exact join over base plus visible overlay.
@@ -571,6 +850,43 @@ decoder scheduler should evaluate 25% of the service's available cores, rounded
 down with a minimum of one, against single-job throughput and competing-query
 latency. Calibrate bandwidth separately in bytes per second.
 
+### Host admission for recorded reads · 2026-12-14
+
+A scheduler may pass one `ReaderAdmission` to independent recorded opens in a
+process. Rust clones and Python references share the limits. Omitting it
+preserves the per-plan contract. Keep admission out of the signed assignment,
+cache key and wire protocol. An attempt can land on a host with less capacity
+without changing the winning snapshot.
+
+* Check the assignment, current grant and required validator policy first.
+  Acquire one stream slot before observing a directory or catalog. Refuse a
+  full owner immediately with `Unavailable`. Waiting in a synchronous sink
+  could deadlock a reentrant scan. Hold no accounting lock across callbacks,
+  storage or decoding. Release on open failure, end, terminal error or drop.
+* Check the plan and owner batch limits before pulling. Reserve one batch and
+  its deduplicated backing capacity against both before delivery. A competing
+  scan can still win during decode. Refuse with the existing retention error
+  without charging either budget. Budget refusal ends this attempt. Hosts
+  that retry must discard partial output or fence publication.
+* A retained buffer or slice keeps both charges after the stream closes.
+  Count-only output occupies a slot with zero bytes through the Rust wrapper
+  or original PyArrow batch. Zero streams or batches admits none of that
+  resource. Zero bytes permits only zero-capacity output.
+* Use a fresh `ReadCancellation` per attempt. Cancellation is sticky and
+  cooperative at Reader checks. A parked stream releases its slot on the
+  next pull or drop. An executing host callback must return first.
+
+These limits cover active recorded streams and retained output. Account for
+decoder scratch, in-flight I/O, host copies and operator spill separately.
+Cache disk and memory stay with the cache owner. Sharing admission confers
+no authority to share cached data.
+
+The [shared Arrow ownership code](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/payload.rs)
+also serves [private indexed transport](06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f).
+Only compact live rows enter the public stream. Its reservation still
+checks the local and optional shared limits together. Each data or
+validity buffer holds the same reservation through independent slices.
+
 ### Composing the reader with an external execution engine
 
 At downstream revision `8c6790165d02269f8b27ece9096f57fdffaefbc3`, ProximaDB already has a pinned Iceberg reader and a DataFusion adapter exposing schema, split count, and a stream over an assigned range of file indices. Its downstream lock resolves Arrow and Parquet 60.2.0 and DataFusion 56.0.0. This reader locks Arrow and Parquet 60.1.0. A direct Rust batch handoff requires the host build to resolve one compatible Arrow type identity and pass a retained-batch integration test. A separately qualified Arrow C Stream bridge can also carry batches. [Downstream lockfile](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/Cargo.lock) · [Pinned provider](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/src/datafusion/engine_adapters/pinned_iceberg.rs) · [Physical reader](https://github.com/anvai-labs/proximaDB/blob/8c6790165d02269f8b27ece9096f57fdffaefbc3/crates/storage/proximadb-iceberg-engine/src/pinned_reader.rs)
@@ -585,6 +901,22 @@ Order the integration by the shared dependencies. First qualify the requested wi
 
 ## Portable oracle and handoff
 
+**2026-12-15 · Installed Python acceptance.** Run the same four row cases
+at both v2 pins on a directory and on Glue with S3. Bind each transport
+projection to its own recorded intent. Verify the Arrow field IDs, order,
+types and nullability before evaluating the exact residual in the host.
+Compare projected bags, including nulls and duplicates. For a zero-field
+assignment count the visible rows while the batch owns one slot and zero
+retained payload bytes. Require successful EOF and all credits returned.
+Keep the two-group error and cancellation protocol a separate gate.
+
+On the emulated Glue route also withhold the response for the second
+data file behind a loopback barrier. Cancel after the first delivery,
+release the barrier and require interruption without a second delivery
+or completion. Reuse the admission owner with a fresh attempt and verify
+the original bag. This checks cooperative cancellation across an in-flight
+read. It establishes no deadline for interrupting a stalled transport.
+
 Use [embedded-reader-v1.json](fixtures/embedded-reader-v1.json). The pin is encoded as
 a decimal string so hosts can preserve all 64 bits. Translate symbolic files to the
 fixture's authorized root; record the actual provider snapshot separately for a live
@@ -598,6 +930,23 @@ work and the operation retains its failed or cancelled outcome. The vector count
 underlying source pulls separately from a caller asking for the terminal result again.
 Exercise position and equality deletes in this v2 fixture; v3 deletion-vector support
 requires its own physical vector in every host claiming it.
+
+**2026-12-15 · Same-file terminal checks.** Publish the stream vector as
+a distinct v2 snapshot with one file and no deletes. Use the recorded
+Reader with one batch slot and no retained ranges. Both the Rust and
+Python drivers explicitly select `off` for read-window growth. Check the
+Python worker configuration on error, cancellation and fresh retry. Check
+actual group byte spans from the Parquet footer. Group one must stay
+untouched through delivery of group zero. Corrupt only the second page
+header for the decode case. In the cancellation case withhold the
+second group's GET until the caller observes interruption and released
+credits. A timeout is a failed test. Repeat the pull at the Rust
+`RunStream` boundary and require the same typed error with no grant
+checks, requests or completion. The installed Python API ends the
+call with an exception and exposes no cursor to poll again. Report
+these boundaries separately. A fresh authorized read of the intact
+file must return both groups. These controls cover local clients and
+a loopback origin. They do not establish a remote abort deadline.
 
 The physical fixture builds v2 metadata JSON, a manifest list, separate data
 and delete manifests, two data files and three delete files. In particular,
@@ -659,3 +1008,281 @@ parity after a later rename remains open for that profile.
 A handoff names the slice, base commit, owner, changed interface, failing observation,
 green test/fixture and outstanding gate. Reviewers can replay the synthetic vector
 without provider credentials. Replaying it in a model alone cannot qualify a host.
+
+## Integer comparison pruning for published scans
+
+A trusted host may pass a conjunction of necessary integer comparisons into
+one authorized, pinned scan. For example, a native plan over store_sales
+can supply the Iceberg field ID for ss_quantity, the strict greater-than
+operator and the literal 90. The exact predicate stays in the host plan.
+The reader can return nonmatching rows from a surviving group. A successful
+empty result is possible only after the usual binding and grant checks.
+
+1. Recover the enrolled assignment, immutable metadata identity, schema,
+   storage authority and live direct grant. Check the transport projection.
+   Load delete membership for the complete admitted snapshot. Never use a
+   hint to skip a grant check or make an unadmitted snapshot readable.
+   Recorded workers can supply the enrolled Arrow projection through
+   `RunReadOptions::with_expected_schema`. Compare the entire schema,
+   including order, names, nullability, types and metadata, against the
+   admitted transport schema before opening any data tasks. A mismatch
+   fails the binding even if every group is excluded. The host must still
+   establish the enrollment and the SQL meaning of its restriction.
+2. Resolve each ID against the selected schema and transport fields. Admit
+   only signed Iceberg int and long columns and in-range integer constants.
+   The shared terms cover equality, the four ordered comparisons, inclusive
+   integer intervals and bounded positive membership (1 to 64 input keys).
+   Unknown IDs, missing transport fields, ambiguous names, mismatched types
+   or a conjunction outside 1 to 64 terms leave the original scan intact. Never extract a
+   disjunct, volatile expression, cast or nullable comparison under NOT.
+3. Narrow only the data-file inventory using
+   [ID-bound identity partitions and file bounds](02g-predicate-evidence.md#evidence-matrix).
+   Preserve task order, delete identity and sequence. Then issue tiles. At
+   file open, reuse the existing field-ID mapping and Parquet row-group
+   bounds. Retain files and groups when the available evidence cannot prove
+   exclusion. Keep filtering separate from cache admission and credentials.
+4. Apply deletes and preserve field metadata and retention budgets. Evaluate
+   the original expression in the host. Never retry a failed authorization
+   by dispatching to another reader. Hits and hints grant no visibility.
+
+**2026-12-13 amendment.** The published path formerly evaluated file
+bounds alone after admission. This missed identity partitions when callers
+supplied the same predicate through a recorded assignment. PostgreSQL,
+ProximaDB and embedded callers now share the Rust file decision. A host
+supplies terms through its adapter and retains the exact predicate. Managed scans bind strict integer hints from PostgreSQL against
+the enrolled schema and retain SQL quals over the visible cut, including
+staged rows. The published and recorded Rust routes accept field IDs.
+Managed cut and published hints are pruning-only. An ordinary FDW predicate
+can also compile a row filter. PostgreSQL retains its SQL quals in both
+cases. A managed cut must stay with its PostgreSQL snapshot.
+
+Compare identical pins, projections and host residuals with hints off and on.
+Require equal ordered surviving values with deletes, renamed fields, broad
+predicates, absent metrics and an empty match. Count distinct data objects,
+physical group coverage, range GETs and response bytes separately. A
+clustered positive control must skip actual data. A broad control may save
+nothing. A synthetic layout alone cannot qualify latency on other tables.
+
+### Completed recorded scans
+
+A host can translate a filter that the reader declines. Count these stages
+separately. `PublishedReadPlan::filter_pruning_stats()` reports a nonempty
+integer offer once for the whole admitted plan. Count data tasks before and
+after applying the proof. This excludes deletes and precedes tile issuance.
+An empty offer, unfiltered plan or join probe has no filter report. An
+invalid conjunction retains all files with `bound = false`. A broad but
+valid conjunction can retain all files with `bound = true`. The host still
+applies its SQL residual.
+
+`RunStream::completed_observation()` returns the same optional filter report
+with the existing stream counters after the caller pulls through successful
+EOF and the final grant and cancellation check passes. A zero-row read
+can complete. An open, partly consumed, cancelled, failed or revoked read
+has no completed observation. Repeated inspection and repeated EOF leave
+the counts unchanged and issue no requests. Copying counters retains
+neither a batch nor an active stream permit. Independently retained Arrow
+batches remain charged to their owner. Open a fresh stream with a fresh
+grant for every attempt. Never cache or replay a prior observation as the
+outcome of a new read.
+
+The signed two-file fixture has one group per data file. For values above
+20 the recorded path produces these coverage counts before the SQL residual.
+
+| File bounds | Files considered | Files selected | Groups examined | Groups pruned | Candidate rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Absent | 2 | 2 | 2 | 1 | 3 |
+| Present | 2 | 1 | 1 | 0 | 3 |
+
+A group in an excluded file never enters the group denominator. The host
+keeps 21 and 22 in both cases. A cache hit can supply the same bytes with
+different request counts. Measure requests, transferred bytes, page reads
+and billed cost independently. See the [audit requirements](02g-predicate-evidence.md#admission-economics-and-audit).
+
+### Coverage and host controls
+
+Use `cargo test --locked -p pgdatalake-core --lib -- integer_filter recorded_filter --nocapture`
+in `src/backend/access/lakehouse/core`. The signed fixture includes a renamed
+field, an equality delete and a group containing 20, 21 and 22. For values
+above 20, the host must discard 20. In the two-file fixture the unfiltered
+reader made seven data requests. Parquet group pruning alone reduced that
+to five. With file bounds the first file stayed unopened and three requests
+remained. These range GETs returned 2,250, 2,128 and 1,076 data bytes respectively.
+These are fixture counts. The regression asserts coverage and
+results so independent improvements to range coalescing remain possible.
+
+PostgreSQL retains its own eligibility gates. In particular, a certified
+v3 identity partition cut can narrow coverage. The unpartitioned v3 cut
+needs the full original task inventory to resolve a local tombstone. V2
+also has an overlay contract. Keep both on their current path until a
+separate proof can preserve locator validation through pruning. Test a
+published delete vector, a local tombstone and a missing or ambiguous
+target before expanding eligibility. See the
+[managed cut controls](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10).
+
+### Operator and data type admission
+
+The host translates a bound scan restriction. The reader binds typed
+conditions, once per scan, to the selected schema. Each physical evidence
+source then answers whether a match is still possible. Use exhaustive Rust
+enum matches for the admitted operations. The PostgreSQL JSON boundary
+validates the literal shape before entering that domain. Coverage never
+substitutes for a host recheck.
+
+| Host expression | Permitted evidence and fallback |
+| --- | --- |
+| Signed int32/int64 equality and ordered comparisons | Exact integer bounds. Reverse the comparison when a trusted literal is on the left. Never convert through floating point. |
+| Positive BETWEEN | Two inclusive comparisons on the same field. PostgreSQL already lowers this form. Reject casts and unbound endpoints. |
+| Positive IN and integer = ANY | At most 64 non-null literals per list. Sort and deduplicate once. Search for the first candidate at or above the lower bound and compare it to the upper bound. A sparse hole can disqualify a group. Do not expand a cross product of independent sets. |
+| AND | All admitted constraints must remain possible. The reader permits up to 64 terms. A host can submit a separately proven necessary conjunct. |
+| OR, NOT, not-equal, NOT IN, NOT BETWEEN | Keep local. Future union or complement rules require complete branch coverage, SQL null behavior and three-valued truth tests. |
+| IS NULL, IS NOT NULL, IS DISTINCT FROM | Keep local until exact counts, missing columns, defaults, nested definition levels and delete coverage are proven. |
+| Boolean, date, time, timestamp, timestamp with zone, nanoseconds, decimal | Keep outside the new integer path. Separate codecs must prove epoch, units, timezone semantics, scale and precision without rounding. |
+| Float32 and float64 | Keep local until NaN, infinity, signed zero and host comparison semantics agree. |
+| String, binary, fixed, UUID, SQL enum, LIKE and prefix | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |
+| Struct, list, map, variant, unknown, user functions and subqueries | Keep local. No flattened ordinal, SQL function or unbound input can supply a proof. |
+
+### Optional acceleration contract
+
+The manifest and Parquet footer remain the inventory. Auxiliary sections
+are independently optional. Missing statistics, missing Bloom filters and
+missing page indexes are normal inputs. Parse only supported versions at
+validated offsets with bounded lengths. Unknown or unusable optional
+evidence means keep the candidate. An authorization failure, changed
+identity, cancellation, failed storage read or required integrity failure
+is terminal. Do not retry those failures as weaker reads.
+
+Use file and row-group bounds first. A [Parquet Bloom filter](https://parquet.apache.org/docs/file-format/bloomfilter/)
+can exclude equality or positive membership only when every possible key
+is definitely absent under the verified physical encoding. A positive
+probe retains the candidate. Cost the additional reads against projected
+data reads. Never issue one speculative GET per group. A
+[page index](https://parquet.apache.org/docs/file-format/pageindex/)
+requires consistent column and offset indexes, compatible ordering and
+a validated row mapping across projected columns and deletes. Without that
+proof read whole surviving groups. Dictionary-only exclusion needs proof
+that all pages use that dictionary. An auxiliary feature may be disabled
+independently without changing results.
+
+The [predicate design and evidence matrix](02g-predicate-evidence.md)
+defines admission, data structures, extension points and verification.
+
+### Python recorded coverage · 2026-12-14
+
+The local and Glue adapters use the same recorded Reader as the Rust
+host. A Python job may offer up to 64 necessary integer conditions
+through `integer_pruning`. Each `IntegerComparison(field_id, op, value)`
+names the logical Iceberg field on this input and compares it with a
+signed 64-bit literal using `eq`, `lt`, `le`, `gt` or `ge`. The terms are
+ANDed. Reject malformed offers before opening storage. Let the Reader
+bind against the pinned schema. One incompatible field or type keeps
+the whole input. Never push one arm of an OR. The host retains the
+original predicate over the visible rows, including null handling.
+A pair of comparisons can describe an interval. SQL parsing stays with the host.
+
+**2026-12-16 · Positive integer membership.** Both routes also accept
+`IntegerIn(field_id, values)` as one term. Snapshot a list or tuple of
+1 to 64 signed 64-bit literals. Check length before deduplication.
+Reject booleans, NULLs and out-of-range keys. Bind all terms together.
+A key outside an int32 field's range declines the offer. The Rust
+adapter decodes the same `IntegerSet` used by PostgreSQL and passes
+`IntegerCondition::In` through the recorded scan. The shared Reader
+uses the sorted keys to detect gaps in candidate file and group ranges.
+Never approximate a longer set by taking its first 64 values. Withhold
+the hint for unsupported filters, including NOT IN.
+
+Use the same sparse, negative and duplicate-key cases on local and Glue
+scans. Check the candidate groups and the host's exact rows separately.
+A disjoint set can exclude all groups only under the original grant.
+When ranges overlap every key, a successful binding can save no work.
+
+The default call still returns `None`. With `observe=True`, return a
+detached dictionary in the serialized `CompletedRunObservation` shape
+above. The return boundary follows all synchronous batch callbacks and
+the final authorized EOF. A callback error, cancellation or lost grant
+raises instead. No mutable last-scan state, extra catalog call or second
+planning pass is needed. These attempt-local options leave the assignment,
+validator policy, Arrow leases and cache scope unchanged. A caller that
+requires retry equivalence must bind the exact predicate to its job.
+
+## Superseded
+
+2026-12-22 · A managed probe proved, since 2026-12-21, that every projected
+column converts losslessly before it installed a range. Text, `DATE` and
+timestamp columns never pass, so a scan reading one skipped no file, where the
+foreign scan of the same table did. A pushed `WHERE` clause never asked for the
+proof either. The managed face now installs the range as the foreign face does.
+
+2026-12-21 · Runtime join pruning rejected all role-dependent plans.
+The join count guard protects cached estimates without changing row
+visibility. Its marker permits a narrow exception at execution.
+
+2026-12-21 · The 2026-12-16 API took an optional keyword
+`decode_batch_rows` per scan. Before release, move this choice inside
+the only physical profile so it cannot disagree with another input.
+
+2026-12-17 · The embedded Rust request and Python local/Glue adapters moved
+from a fixed `Off` default to `ReadWindowGrowth::DEFAULT` (`Budgeted`).
+Python omission and `None` now inherit that value; every explicit policy,
+including `Off`, remains available. Raw `StorageIo` and `ReadTaskOptions`
+defaults remain `Off` for internal and non-interruptible readers. PostgreSQL
+keeps `budgeted` and uses the shared C function for boot and RESET. The
+recorded terminal fixture explicitly pins `Off` to preserve its historical
+cancellation contract.
+
+2026-12-16 · The original runtime join filter retained only extrema.
+A range cannot exclude interior gaps. Reuse bounded integer membership
+for small sparse completed builds in the Rust reader and serial PostgreSQL
+adapter. PostgreSQL parallel participants still exchange only extrema,
+counts and validity state.
+
+2026-12-16 · The initial Python adapter deferred set offers. The shared
+Reader now handles bounded positive membership for both Python routes,
+so sparse lists no longer require a loose interval or a full scan.
+The host still owns SQL parsing and exact filtering. The original 02g
+PostgreSQL-only JSON boundary overlooked the existing Python worker
+configuration. Both adapters decode before calling the typed Reader.
+
+2026-12-14 · The inline SQLite profile commits both fields atomically
+to avoid dangling references. The earlier ordering still applies to
+separate objects.
+
+> Persist the sidecar before committing its digest with the winning
+> assignment in the host's trusted store.
+
+2026-12-14 · The host can now require the Reader to reject missing
+evidence during admission. Previously only the host could enforce refusal
+when recovery produced no map.
+
+**Recorded S3 · 2026-12-14.** A Rust host with trusted publication evidence
+can require [data generation checks](../23-reader-reuse.md#recorded-s3-data-validators)
+through `RunReadOptions::with_data_validators`. Keep v1 assignment and
+the host grant unchanged. A host requiring this capability must select a
+supporting reader and supply the evidence on every attempt, or refuse
+before open. No automatic downgrade on retry.
+
+**2026-12-13.** The earlier serial enrolled-only opt-in below is superseded
+by the completed-build checks in [physical tile selection](#physical-tile-selection).
+The old switch predated the parallel barrier, per-pass reset, supported key
+contracts and the no-DSM and expression guards. The user requested automatic
+operation for eligible queries. Administrators retain an explicit opt-out.
+
+The stock and fork PG adapters observe an existing serial inner hash build
+under the admin option `lakehouse.join_key_pruning` (default off). A scoped
+scan accepts the hint for subsequent file opens. PostgreSQL may prefetch an
+outer row, so the already-open file can miss the hint. A rescan returns to
+ordinary pinned coverage. Managed join pruning needs proof over the complete
+base-plus-overlay cut. Its backend I/O is already measurable. A planner cost
+comparison and an enforced build-before-probe alternative remain design work.
+[Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
+
+A join bound can cross native inner hash joins whose output passes through
+the same probe key. Skipping an entire probe can change whether PostgreSQL
+executes a sibling hash build. For an enrolled, independent grouped sibling,
+the adapter allows this crossing only directly above the qual-free probe. If
+the hint excluded files or groups and no visible tuple reached the executor,
+the adapter retries the same pinned probe once without that hint before
+signaling EOF. The kernel reapplies the original deletes. EXPLAIN and the
+per-scan event report the retry. Exclusions on the first pass can be read on
+the retry and must not be counted as net savings. Other opaque siblings,
+custom column input types, correlated parameters and unsafe predicates
+keep the ordinary scan. [Measured coverage](08c-tpcds-hotspots.md#qualified-planner-and-reader-improvements)

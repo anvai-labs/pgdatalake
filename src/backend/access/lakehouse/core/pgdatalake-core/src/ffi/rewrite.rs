@@ -1,0 +1,670 @@
+//! Pinned v2 replacement. SQL owns permissions and the managed cut.
+//! Only a fresh write handle can be prepared, then consumed once.
+use super::{panic_message, set_err, store_encoded, WriteSession};
+use crate::catalog::{
+    metadata::{FormatVersion, TableMetadata},
+    publication::{certified_transport_carrier, hex_digest, sha256, REWRITE_KEY, REWRITE_OUTPUTS},
+};
+use crate::parquet::{
+    CellValue, IcebergFields, ParquetRows, ScopedFieldMode, ScopedFields, NO_ABSENT_FIELDS,
+};
+use crate::session::{AppendOutcome, CommitIntent};
+use crate::snapshot_write::DeletedDataFile;
+use crate::storage::{ReadInterrupt, StorageError};
+use crate::writer::emission::Encoded;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_char;
+
+type Result<T> = std::result::Result<T, StorageError>;
+fn invalid(message: &str) -> StorageError {
+    StorageError::Config(message.into())
+}
+fn conflict() -> StorageError {
+    StorageError::Conflict("replacement source changed".into())
+}
+fn unknown() -> StorageError {
+    StorageError::CommitStateUnknown("verify replacement before retrying".into())
+}
+
+/// The outcome of a commit whose result was lost on the way back.
+fn unknown_after(what: &str) -> StorageError {
+    StorageError::CommitStateUnknown(format!("{what}; verify replacement before retrying"))
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Limits {
+    pub(super) min_files: i32,
+    pub(super) min_bytes: i64,
+    pub(super) max_file: i64,
+}
+impl Limits {
+    pub(super) fn select(&self, bytes: i64) -> bool {
+        bytes <= self.max_file
+    }
+    pub(super) fn eligible(&self, files: usize, bytes: i64) -> bool {
+        files >= self.min_files as usize && bytes >= self.min_bytes
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Report {
+    operation_id: String,
+    source_snapshot: i64,
+    new_snapshot: Option<i64>,
+    files_in: usize,
+    bytes_in: i64,
+    files_out: usize,
+    bytes_out: i64,
+    output_is_estimate: bool,
+    status: &'static str,
+}
+
+type FileSet = BTreeMap<String, (i64, i64)>;
+
+fn output_digest(files: &FileSet) -> Result<String> {
+    // BTreeMap fixes the order independently of manifest grouping.
+    let bytes = serde_json::to_vec(files).map_err(|e| invalid(&e.to_string()))?;
+    Ok(hex_digest(sha256(&bytes)))
+}
+
+pub(super) struct Prepared {
+    base: std::sync::Arc<TableMetadata>,
+    retained: FileSet,
+    outputs: Option<String>,
+    report: Report,
+    deleted: Vec<DeletedDataFile>,
+}
+
+pub(super) fn matches_rewrite(
+    parent: Option<i64>,
+    operation: &str,
+    id: Option<&str>,
+    source: i64,
+    expected: &str,
+) -> bool {
+    parent == Some(source) && operation == "replace" && id == Some(expected)
+}
+
+fn metadata(ws: &WriteSession) -> Result<TableMetadata> {
+    let namespaces = ws.namespace.iter().map(String::as_str).collect::<Vec<_>>();
+    let md = ws
+        .client
+        .resolve_write_view(&ws.state, &namespaces, &ws.table, true)?;
+    // resolve_metadata has checked table identity and snapshot history.
+    let mut schemas = BTreeSet::new();
+    let mut specs = BTreeSet::new();
+    if md.schemas.iter().any(|s| !schemas.insert(s.schema_id))
+        || md.partition_specs.iter().any(|s| !specs.insert(s.spec_id))
+        || !md.replacement_sequences_valid()
+        || Some(md.current_schema_id) != ws.state.schema_id
+        || md.default_partition_spec_id != Some(ws.state.partition_spec_id)
+        || md.properties != ws.state.properties
+    {
+        return Err(conflict());
+    }
+    if md.format_version != FormatVersion::V2
+        || certified_transport_carrier(&md)
+        || md.partition_spec(ws.state.partition_spec_id).is_none()
+        || md.partition_specs.iter().any(|s| !s.fields.is_empty())
+    {
+        return Err(invalid("requires unpartitioned uncertified v2"));
+    }
+    let fields = &md.current_schema().ok_or_else(conflict)?.fields;
+    let mut ids = BTreeSet::new();
+    if fields
+        .iter()
+        .any(|f| !(1..=i64::from(i32::MAX)).contains(&f.id) || !ids.insert(f.id))
+    {
+        return Err(invalid("expected unique positive 32-bit Iceberg field IDs"));
+    }
+    if fields.len() != ws.columns.len()
+        || fields.is_empty()
+        || fields
+            .iter()
+            .any(|f| f.required != ws.state.required_ids.contains(&f.id))
+        || !fields.iter().all(|f| {
+            ws.columns
+                .iter()
+                .filter(|c| c.name == f.name && c.field_id == Some(f.id) && c.ty == f.r#type)
+                .count()
+                == 1
+        })
+    {
+        return Err(invalid("incomplete writer schema"));
+    }
+    Ok(md)
+}
+
+impl Prepared {
+    // A summary identifies the operation, but does not establish which
+    // files a reader will see. Prove the live delta before moving a base.
+    fn verify_child(&mut self, ws: &WriteSession, md: &TableMetadata) -> Result<()> {
+        let r = &mut self.report;
+        let current = md.current_snapshot().ok_or_else(conflict)?;
+        let parent = md.snapshot(r.source_snapshot).ok_or_else(conflict)?;
+        let sequence = current.sequence_number.ok_or_else(conflict)?;
+        // Other branches can consume sequence numbers before or after
+        // main moves. The child must still advance its parent and agree
+        // with its own newly added files.
+        if sequence <= parent.sequence_number.unwrap_or(0).max(0)
+            || sequence > md.last_sequence_number.ok_or_else(conflict)?
+            || current.schema_id != Some(md.current_schema_id)
+            || current.first_row_id.is_some()
+            || md.snapshots.iter().any(|s| {
+                s.snapshot_id != current.snapshot_id && s.sequence_number == Some(sequence)
+            })
+        {
+            return Err(conflict());
+        }
+        let summary = &current.summary;
+        if !matches_rewrite(
+            current.parent_snapshot_id,
+            summary.get("operation").map_or("", String::as_str),
+            summary.get(REWRITE_KEY).map(String::as_str),
+            r.source_snapshot,
+            &r.operation_id,
+        ) || r.new_snapshot.is_some_and(|id| id != current.snapshot_id)
+            || Some(parent) != self.base.snapshot(r.source_snapshot)
+            || md.current_schema() != self.base.current_schema()
+            || md.partition_spec(ws.state.partition_spec_id)
+                != self.base.partition_spec(ws.state.partition_spec_id)
+        {
+            return Err(conflict());
+        }
+        let mut outputs = live_files(
+            ws,
+            md,
+            current.snapshot_id,
+            Some((&self.retained, sequence)),
+        )?
+        .into_iter()
+        .map(|f| (f.file_path, (f.record_count, f.file_size_in_bytes)))
+        .collect::<FileSet>();
+        for (path, counts) in &self.retained {
+            if outputs.remove(path).as_ref() != Some(counts) {
+                return Err(conflict());
+            }
+        }
+        if outputs.is_empty()
+            || outputs.len() >= self.deleted.len()
+            || self
+                .deleted
+                .iter()
+                .any(|f| outputs.contains_key(&f.file_path))
+        {
+            return Err(conflict());
+        }
+        let digest = output_digest(&outputs)?;
+        if summary.get(REWRITE_OUTPUTS) != Some(&digest)
+            || self
+                .outputs
+                .as_ref()
+                .is_some_and(|expected| expected != &digest)
+        {
+            return Err(conflict());
+        }
+        let rows = self
+            .deleted
+            .iter()
+            .try_fold(0_i64, |n, f| n.checked_add(f.record_count))
+            .ok_or_else(conflict)?;
+        let added = outputs
+            .values()
+            .try_fold(0_i64, |n, &(count, _)| n.checked_add(count))
+            .ok_or_else(conflict)?;
+        let bytes = outputs
+            .values()
+            .try_fold(0_i64, |n, &(_, size)| n.checked_add(size))
+            .ok_or_else(conflict)?;
+        if rows != added
+            || (self.outputs.is_some() && (r.files_out != outputs.len() || r.bytes_out != bytes))
+        {
+            return Err(conflict());
+        }
+        for (key, expected) in [
+            ("deleted-data-files", r.files_in as i64),
+            ("removed-files-size", r.bytes_in),
+            ("deleted-records", rows),
+            ("added-data-files", outputs.len() as i64),
+            ("added-files-size", bytes),
+            ("added-records", added),
+        ] {
+            if summary.get(key) != Some(&expected.to_string()) {
+                return Err(conflict());
+            }
+        }
+        self.outputs = Some(digest);
+        r.files_out = outputs.len();
+        r.bytes_out = bytes;
+        r.new_snapshot = Some(current.snapshot_id);
+        r.status = "replayed";
+        Ok(())
+    }
+}
+
+impl Report {
+    fn emit(&mut self, ws: &mut WriteSession, file: Encoded, dry: bool) -> Result<()> {
+        self.files_out += 1;
+        self.bytes_out = self
+            .bytes_out
+            .checked_add(file.bytes as i64)
+            .ok_or_else(|| invalid("output overflow"))?;
+        if !dry {
+            store_encoded(ws, file).map_err(StorageError::Config)?;
+        }
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        ws: &mut WriteSession,
+        md: &TableMetadata,
+        inputs: &[DeletedDataFile],
+        dry: bool,
+    ) -> Result<()> {
+        let names = ws
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        let projection = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let fields = &md.current_schema().ok_or_else(conflict)?.fields;
+        // The physical root IDs are authoritative even for empty inputs.
+        // A producer's embedded Arrow schema can be stale after evolution.
+        let by_name: IcebergFields = fields
+            .iter()
+            .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
+            .collect();
+        let binding = ScopedFields {
+            fields: &by_name,
+            mode: ScopedFieldMode::Evolved,
+            absent: &NO_ABSENT_FIELDS,
+        };
+        let required = names
+            .iter()
+            .map(|n| fields.iter().any(|f| f.name == *n && f.required))
+            .collect::<Vec<_>>();
+        let mut cells = Vec::with_capacity(names.len());
+        let mut total = 0i64;
+        for input in inputs {
+            let (io, key) = crate::scan::open_for(&input.file_path, Some(&ws.state.s3))?;
+            let io = match ws.io.read_interrupt() {
+                Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
+                _ => io,
+            };
+            if io.stat_len(&key)? != input.file_size_in_bytes as u64 {
+                return Err(conflict());
+            }
+            let mut rows = ParquetRows::open_for_rewrite(
+                &io,
+                &key,
+                input.file_size_in_bytes as u64,
+                &projection,
+                binding,
+            )?;
+            let mut count = 0;
+            while rows.next()? {
+                if count % 1024 == 0 {
+                    if let Some(probe) = ws.io.read_interrupt() {
+                        probe.check()?;
+                    }
+                }
+                cells.clear();
+                for (idx, not_null) in required.iter().enumerate() {
+                    let v = rows.rewrite_value(idx)?;
+                    if *not_null && matches!(v, CellValue::Null) {
+                        return Err(invalid("missing required value"));
+                    }
+                    cells.push(v);
+                }
+                if let Some(file) = ws.writer.push(&cells).map_err(StorageError::Config)? {
+                    self.emit(ws, file, dry)?;
+                }
+                count += 1;
+            }
+            if count != input.record_count {
+                return Err(conflict());
+            }
+            total = total
+                .checked_add(count)
+                .ok_or_else(|| invalid("record count overflow"))?;
+        }
+        if let Some(file) = ws.writer.finish().map_err(StorageError::Config)? {
+            self.emit(ws, file, dry)?;
+        }
+        if !dry
+            && (ws.flushed.len() != self.files_out
+                || ws.flushed.iter().map(|f| f.record_count).sum::<i64>() != total)
+        {
+            return Err(invalid("replacement row count changed"));
+        }
+        Ok(())
+    }
+}
+
+fn live_files(
+    ws: &WriteSession,
+    md: &TableMetadata,
+    source: i64,
+    child: Option<(&FileSet, i64)>,
+) -> Result<Vec<DeletedDataFile>> {
+    let mut files = Vec::new();
+    let plan = crate::scan::plan_snapshot(
+        md,
+        md.snapshot(source).ok_or_else(conflict)?,
+        md.current_schema(),
+        Some(&ws.state.s3),
+        None,
+        crate::scan::SnapshotScope::Replacement,
+        &crate::reuse::authority::ReadAuthority::PerOpen,
+    )?;
+    if plan.relies_on_legacy_mask {
+        return Err(invalid("replacement requires independent live manifests"));
+    }
+    if !plan.delete_tasks.is_empty() {
+        return Err(invalid("replacement cannot apply deletes"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for task in plan.tasks {
+        let file = task.entry.data_file;
+        if let Some((retained, sequence)) = child {
+            if !retained.contains_key(&file.file_path)
+                && (task.entry.status != crate::manifest::ManifestEntryStatus::Added
+                    || task.entry.snapshot_id != source
+                    || task.sequence_number != sequence
+                    || task.entry.file_sequence_number != Some(sequence))
+            {
+                return Err(conflict());
+            }
+        }
+        crate::scan::ensure_within_table_root(&file.file_path, &md.location)?;
+        if task.partitioned
+            || task.partition_spec_id != ws.state.partition_spec_id
+            || !file.file_format.eq_ignore_ascii_case("parquet")
+            || file.record_count < 0
+            || file.file_size_in_bytes <= 0
+            || !seen.insert(file.file_path.clone())
+        {
+            return Err(invalid("unsupported or duplicate rewrite input"));
+        }
+        files.push(DeletedDataFile {
+            file_path: file.file_path,
+            record_count: file.record_count,
+            file_size_in_bytes: file.file_size_in_bytes,
+        });
+    }
+    Ok(files)
+}
+
+fn prepare(
+    ws: &mut WriteSession,
+    source: i64,
+    local_base: i64,
+    limits: &Limits,
+    dry: bool,
+    exact: bool,
+) -> Result<Prepared> {
+    let md = std::sync::Arc::new(metadata(ws)?);
+    if local_base > 0 && local_base != source && md.current_snapshot_id != Some(local_base) {
+        return Err(conflict());
+    }
+    let parent = md.snapshot(source).ok_or_else(conflict)?;
+    let identity = serde_json::to_vec(&(
+        "binpack/v1",
+        md.table_uuid,
+        source,
+        parent,
+        md.current_schema(),
+        md.partition_spec(ws.state.partition_spec_id),
+        ws.writer.policy.identity(),
+        limits,
+    ))
+    .map_err(|e| invalid(&e.to_string()))?;
+    let mut report = Report {
+        operation_id: hex_digest(sha256(&identity)),
+        source_snapshot: source,
+        new_snapshot: None,
+        files_in: 0,
+        bytes_in: 0,
+        files_out: 0,
+        bytes_out: 0,
+        output_is_estimate: false,
+        status: "noop",
+    };
+    let replay = md.current_snapshot_id != Some(source);
+    let current = md.current_snapshot().ok_or_else(conflict)?;
+    if ws.state.last_sequence_number != md.last_sequence_number
+        || ws.state.base_snapshot_id != Some(current.snapshot_id)
+        || ws.state.base_manifest_list.as_ref() != Some(&current.manifest_list)
+    {
+        return Err(conflict());
+    }
+    let mut retained = FileSet::new();
+    let mut deleted = Vec::new();
+    for file in live_files(ws, &md, source, None)? {
+        if limits.select(file.file_size_in_bytes) {
+            report.bytes_in = report
+                .bytes_in
+                .checked_add(file.file_size_in_bytes)
+                .ok_or_else(|| invalid("input overflow"))?;
+            deleted.push(file);
+        } else {
+            retained.insert(file.file_path, (file.record_count, file.file_size_in_bytes));
+        }
+    }
+    report.files_in = deleted.len();
+    let eligible = limits.eligible(report.files_in, report.bytes_in);
+    if eligible && !replay {
+        if dry && !exact {
+            report.output_is_estimate = true;
+            report.status = "planned";
+            report.bytes_out = report.bytes_in;
+            report.files_out =
+                (report.bytes_in as u64).div_ceil(ws.writer.policy.target_bytes() as u64) as usize;
+        } else {
+            report.encode(ws, &md, &deleted, dry)?;
+            if report.files_out > 0 && report.files_out < report.files_in {
+                report.status = if dry { "exact" } else { "prepared" };
+            }
+        }
+    }
+    let mut prepared = Prepared {
+        base: md.clone(),
+        retained,
+        report,
+        deleted,
+        outputs: None,
+    };
+    if replay {
+        if !eligible {
+            return Err(conflict());
+        }
+        prepared.verify_child(ws, &md)?;
+    }
+    Ok(prepared)
+}
+
+fn commit(ws: &mut WriteSession, mut prepared: Prepared) -> Result<Report> {
+    if prepared.report.status == "replayed" {
+        let fresh = metadata(ws)?;
+        if &fresh != prepared.base.as_ref() {
+            return Err(conflict());
+        }
+        prepared.verify_child(ws, &fresh)?;
+    } else if prepared.report.status == "prepared" {
+        let namespaces = ws.namespace.iter().map(String::as_str).collect::<Vec<_>>();
+        let outputs = ws
+            .flushed
+            .iter()
+            .map(|f| (f.file_path.clone(), (f.record_count, f.file_size_in_bytes)))
+            .collect::<FileSet>();
+        let digest = output_digest(&outputs)?;
+        let outcome = ws.client.commit_files(
+            &ws.state,
+            &namespaces,
+            &ws.table,
+            &ws.flushed,
+            &prepared.deleted,
+            CommitIntent::Replace {
+                base: &prepared.base,
+                operation: &prepared.report.operation_id,
+                input_bytes: prepared.report.bytes_in,
+                output_digest: &digest,
+            },
+        )?;
+        let AppendOutcome::Committed(_, id) = outcome else {
+            return Err(unknown());
+        };
+        prepared.outputs = Some(digest);
+        prepared.report.new_snapshot = Some(id);
+        let md = metadata(ws).map_err(|_| unknown())?;
+        prepared.verify_child(ws, &md).map_err(|_| unknown())?;
+        prepared.report.status = "replaced";
+    }
+    Ok(prepared.report)
+}
+
+/// Run an export's body. `lost` names a result that `run` did not hand
+/// over, by a panic or a receipt too long for the buffer.
+unsafe fn reply(
+    result: *mut c_char,
+    result_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+    lost: fn(&str) -> StorageError,
+    run: impl FnOnce() -> Result<String>,
+) -> i32 {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if result.is_null() || result_len < 1025 {
+            return Err(invalid("short rewrite result buffer"));
+        }
+        let json = run()?;
+        if json.len() >= result_len {
+            return Err(lost("rewrite receipt overflow"));
+        }
+        unsafe {
+            set_err(result, result_len, &json);
+        }
+        Ok(())
+    }))
+    .unwrap_or_else(|p| Err(lost(&panic_message(&p))));
+    super::return_credit();
+    match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            unsafe {
+                set_err(err, err_len, &e.to_string());
+            }
+            match e {
+                StorageError::CommitStateUnknown(_) => -3,
+                StorageError::Conflict(_) => -2,
+                _ => -1,
+            }
+        }
+    }
+}
+
+/// Plan or encode one replacement. A dry run never arms commit.
+///
+/// # Safety
+/// The caller owns a fresh write handle and valid, disjoint output buffers
+/// for the supplied lengths. Release the handle after any error.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
+    ws: *mut WriteSession,
+    source: i64,
+    local_base: i64,
+    min_files: i32,
+    min_bytes: i64,
+    max_file: i64,
+    dry: bool,
+    exact: bool,
+    result: *mut c_char,
+    result_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        reply(result, result_len, err, err_len, invalid, || {
+            let ws = ws.as_mut().ok_or_else(|| invalid("missing write handle"))?;
+            if ws.repair.is_some()
+                || ws.publishing
+                || ws.file_seq != 0
+                || ws.writer.num_rows() != 0
+                || source <= 0
+                || min_files < 2
+                || min_bytes < 0
+                || max_file < 0
+            {
+                return Err(invalid("invalid rewrite parameters"));
+            }
+            let limits = Limits {
+                min_files,
+                min_bytes,
+                max_file: if max_file == 0 {
+                    ws.writer.policy.target_bytes() as i64 / 4
+                } else {
+                    max_file
+                },
+            };
+            let prepared = prepare(ws, source, local_base, &limits, dry, exact)?;
+            let json =
+                serde_json::to_string(&prepared.report).map_err(|e| invalid(&e.to_string()))?;
+            if !dry {
+                ws.repair = Some(prepared);
+            }
+            Ok(json)
+        })
+    }
+}
+
+/// Apply the prepared plan once, without rebasing or retrying.
+///
+/// # Safety
+/// Same handle and output rules as `pg_datalake_rewrite_prepare`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rewrite_commit(
+    ws: *mut WriteSession,
+    result: *mut c_char,
+    result_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    unsafe {
+        reply(result, result_len, err, err_len, unknown_after, || {
+            #[cfg(all(test, feature = "host-integration"))]
+            crate::test_fault::trip("rewrite commit");
+            let ws = ws.as_mut().ok_or_else(|| invalid("missing write handle"))?;
+            let prepared = ws
+                .repair
+                .take()
+                .ok_or_else(|| invalid("no pending rewrite"))?;
+            serde_json::to_string(&commit(ws, prepared)?).map_err(|_| unknown())
+        })
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    /// A receipt lost after a commit is not a refusal of it.
+    #[test]
+    fn a_lost_receipt_is_unknown_only_for_a_commit() {
+        let mut out = [0 as c_char; 2048];
+        let mut run = |lost: fn(&str) -> StorageError, len: usize, json: &str| {
+            let json = json.to_owned();
+            // SAFETY: a writable buffer of at least `len` bytes.
+            unsafe {
+                reply(out.as_mut_ptr(), len, std::ptr::null_mut(), 0, lost, || {
+                    Ok(json)
+                })
+            }
+        };
+        let long = "x".repeat(2048);
+        assert_eq!(run(unknown_after, 2048, "{}"), 0);
+        assert_eq!(run(unknown_after, 2048, &long), -3);
+        assert_eq!(run(invalid, 2048, &long), -1);
+        assert_eq!(run(unknown_after, 16, "{}"), -1, "nothing was sent yet");
+    }
+}

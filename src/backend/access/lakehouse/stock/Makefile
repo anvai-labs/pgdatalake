@@ -2,15 +2,14 @@
 # every table, and direct appends on tables that opt in (module 05b).
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
-DATA = lakehouse--1.0-fdw.sql
-DATA_built = lakehouse--1.0-fdw--1.1-fdw.sql
+DATA = lakehouse--0.1-fdw.sql lakehouse--1.5-fdw--0.1-fdw.sql
 # The fork's Meson target consumes the same source manifest.
 shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
 
 PG_CONFIG ?= pg_config
-ifeq ($(filter 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
-$(error The stock lakehouse package requires a PostgreSQL 19 pg_config)
+ifeq ($(filter 17.% 18.% 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
+$(error The stock lakehouse package requires a PostgreSQL 17, 18 or 19 pg_config)
 endif
 
 lake_dir := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
@@ -26,15 +25,27 @@ EXTRA_CLEAN = .pgdatalake-build
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
-lakehouse--1.0-fdw--1.1-fdw.sql: $(lake_dir)/lakehouse--1.28--1.29.sql
-	cp $< $@
+# The server headers declare all_rows_selectable() from 17.6 on and
+# collations_agree_on_equality() from 18.4 on.  VERSION_NUM is the server's
+# own number, so a suffix on the version text does not get past this.
+ifneq ($(shell [ $(VERSION_NUM) -lt 170006 ] && echo old),)
+$(error The stock lakehouse package requires PostgreSQL 17.6 or later on 17; found $(VERSION))
+endif
+ifneq ($(shell [ $(VERSION_NUM) -ge 180000 ] && [ $(VERSION_NUM) -lt 180004 ] && echo old),)
+$(error The stock lakehouse package requires PostgreSQL 18.4 or later on 18; found $(VERSION))
+endif
 
 vpath %.c $(lake_dir)
-$(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h lakehouse_fdw.h batch_fill.h)
+$(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h pg_compat.h lakehouse_fdw.h batch_fill.h batch_source.h cte_pivot.h cte_pred_pushdown.h read_planning.h type_matrix.h join_filter.h reader_quals.h)
 $(shlib): $(archive)
-$(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src -name '*.rs') \
+# A dependency of its own: the list above is one line that every new shared module edits.
+$(OBJS) $(OBJS:.o=.bc): $(lake_dir)/scan_report.h
+$(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake_dir)/core/anvai-io-contracts/src $(lake_dir)/core/anvai-io-plan/src $(lake_dir)/core/anvai-io-writer/src -name '*.rs') \
+    $(lake_dir)/core/anvai-io-contracts/Cargo.toml \
+    $(lake_dir)/core/anvai-io-writer/Cargo.toml $(lake_dir)/core/anvai-io-plan/Cargo.toml \
     $(lake_dir)/core/pgdatalake-core/Cargo.toml $(lake_dir)/core/Cargo.toml \
     $(lake_dir)/core/Cargo.lock $(lake_dir)/core/cbindgen.toml \
+    $(lake_dir)/core/pgdatalake-core/src/reuse/inventory_defaults.json \
     $(lake_dir)/core/pgdatalake-core/src/read_pricing_defaults.json \
     $(lake_dir)/core/rust-toolchain.toml $(lake_dir)/rust_build.py
 	mkdir -p "$(rust_dir)"

@@ -1,5 +1,5 @@
 /*
- * Instance-wide admission for synchronous Iceberg data-file opens. All optional
+ * Instance-wide admission for Iceberg data-file opens. All optional
  * footer futures end before the Rust opener returns. A paused portal holds
  * no server permits. Encoded footers retained by a cursor have a separate
  * process-local byte bound in the reader.
@@ -7,6 +7,7 @@
 #include "postgres.h"
 
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 #include "storage/condition_variable.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
@@ -16,6 +17,9 @@
 #include "utils/wait_event.h"
 
 #include "lakehouse.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "scan_helper_admission.h"
+#endif
 
 #define DEFAULT_SERVER_FILE_OPENS 4
 
@@ -33,6 +37,7 @@ typedef struct ServerOriginStats
 	slock_t		mutex;
 	PgDatalakeOriginStats total;
 	PgDatalakeOriginStats reset_at;
+	DeliveryCounters delivery;
 } ServerOriginStats;
 
 int			lakehouse_file_open_concurrency = 1;
@@ -40,9 +45,10 @@ int			lakehouse_file_open_server_limit = DEFAULT_SERVER_FILE_OPENS;
 static FileOpenAdmission *admission;
 static ServerOriginStats *server_origin;
 static PgDatalakeOriginStats flushed_origin;
+static DeliveryCounters flushed_delivery;
 static uint32 wait_event;
 
-/* A backend enters admission only around one synchronous open at a time. */
+/* One synchronous call per backend, including a helper open wave. */
 static int	held;
 static bool queued;
 
@@ -73,7 +79,7 @@ lakehouse_read_interrupted(void)
 }
 
 static void
-init_admission(void *ptr, void *arg)
+init_admission(LAKEHOUSE_SEGMENT_INIT_ARGS)
 {
 	FileOpenAdmission *a = ptr;
 
@@ -107,13 +113,14 @@ release_admission(void)
 }
 
 static void
-init_server_origin(void *ptr, void *arg)
+init_server_origin(LAKEHOUSE_SEGMENT_INIT_ARGS)
 {
 	ServerOriginStats *s = ptr;
 
 	SpinLockInit(&s->mutex);
 	memset(&s->total, 0, sizeof(s->total));
 	memset(&s->reset_at, 0, sizeof(s->reset_at));
+	memset(&s->delivery, 0, sizeof(s->delivery));
 }
 
 static void
@@ -130,8 +137,8 @@ attach_server_origin(void)
 
 	if (server_origin || shmem_exit_inprogress || proc_exit_inprogress)
 		return;
-	s = GetNamedDSMSegment("lakehouse origin stats v1", sizeof(*s),
-						   init_server_origin, &found, NULL);
+	s = lakehouse_named_segment("lakehouse origin stats v2", sizeof(*s),
+								init_server_origin, &found);
 	before_shmem_exit(server_origin_exit, (Datum) 0);
 	server_origin = s;
 }
@@ -158,6 +165,7 @@ void
 lakehouse_origin_stats_flush(void)
 {
 	PgDatalakeOriginStats now;
+	DeliveryCounters delivery;
 	uint64		d_head;
 	uint64		d_whole;
 	uint64		d_whole_bytes;
@@ -170,6 +178,7 @@ lakehouse_origin_stats_flush(void)
 		return;
 
 	pg_datalake_core_origin_lifetime(&now);
+	pg_datalake_core_delivery_lifetime(&delivery);
 	d_head = now.head_gets - flushed_origin.head_gets;
 	d_whole = now.whole_gets - flushed_origin.whole_gets;
 	d_whole_bytes = now.whole_bytes - flushed_origin.whole_bytes;
@@ -178,7 +187,8 @@ lakehouse_origin_stats_flush(void)
 	d_stream = now.stream_gets - flushed_origin.stream_gets;
 	d_stream_bytes = now.stream_bytes - flushed_origin.stream_bytes;
 	if ((d_head | d_whole | d_whole_bytes | d_range | d_range_bytes |
-		 d_stream | d_stream_bytes) == 0)
+		 d_stream | d_stream_bytes) == 0 &&
+		memcmp(&delivery, &flushed_delivery, sizeof(delivery)) == 0)
 		return;
 
 	SpinLockAcquire(&server_origin->mutex);
@@ -189,8 +199,24 @@ lakehouse_origin_stats_flush(void)
 	server_origin->total.range_bytes += d_range_bytes;
 	server_origin->total.stream_gets += d_stream;
 	server_origin->total.stream_bytes += d_stream_bytes;
+#define ADD_DELIVERY(field) server_origin->delivery.field += delivery.field - flushed_delivery.field;
+	LAKEHOUSE_DELIVERY_FIELDS(ADD_DELIVERY);
+#undef ADD_DELIVERY
+	flushed_delivery = delivery;
 	SpinLockRelease(&server_origin->mutex);
 	flushed_origin = now;
+}
+
+/* Monotonic since DSM initialization. Diagnostic resets do not lose worker deltas. */
+void
+lakehouse_server_delivery_snapshot(DeliveryCounters *out)
+{
+	attach_server_origin();
+	lakehouse_origin_stats_flush();
+	Assert(server_origin != NULL);
+	SpinLockAcquire(&server_origin->mutex);
+	*out = server_origin->delivery;
+	SpinLockRelease(&server_origin->mutex);
 }
 
 void
@@ -238,8 +264,8 @@ attach_admission(void)
 	if (admission)
 		return;
 	wait_event = WaitEventExtensionNew("LakehouseFileOpen");
-	a = GetNamedDSMSegment("lakehouse file opens v1", sizeof(*a),
-						   init_admission, &found, NULL);
+	a = lakehouse_named_segment("lakehouse file opens v1", sizeof(*a),
+								init_admission, &found);
 	before_shmem_exit(admission_exit, (Datum) 0);
 	admission = a;
 }
@@ -289,6 +315,22 @@ acquire_admission(int request, LakehouseFileOpen *cursor)
 	}
 }
 
+int
+lakehouse_rows_error_sqlstate(const char *message, int otherwise)
+{
+	static const char budget[] = "lakehouse memory budget exhausted";
+
+	if (strncmp(message, budget, sizeof(budget) - 1) == 0)
+	{
+		/*
+		 * 53400: in PostgreSQL 20's table, configuration_limit_exceeded —
+		 * the configured cap could not fund a validated read window.
+		 */
+		return ERRCODE_CONFIGURATION_LIMIT_EXCEEDED;
+	}
+	return otherwise;
+}
+
 RowsHandle *
 lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *projection,
 							 LakehouseFileOpen *cursor,
@@ -323,6 +365,127 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
 }
 
 #ifndef LAKEHOUSE_STOCK_FDW
+/*
+ * How many of the files that want to open may do so now, while others of this
+ * backend still open. The permits it holds beyond those serve first, then free
+ * ones, so it never holds more permits than it opens files at once. None while
+ * another backend waits: that ends this wave, and its permits return. Called
+ * back from Rust: never waits, never raises an error.
+ */
+static uint32
+add_file_opens(uint32 want, uint32 opening)
+{
+	uint32		spare = (uint32) held > opening ? (uint32) held - opening : 0;
+	uint32		allowed = 0;
+	uint32		added = 0;
+
+	Assert(held > 0 && !queued);
+	SpinLockAcquire(&admission->mutex);
+	if (admission->waiting == 0)
+	{
+		allowed = Min(want, spare);
+		if (want > spare && admission->capacity > admission->in_use)
+			added = Min(want - spare, (uint32) (admission->capacity - admission->in_use));
+		admission->in_use += added;
+	}
+	SpinLockRelease(&admission->mutex);
+	held += added;
+	return allowed + added;
+}
+
+/*
+ * A negative pull asks the backend to admit file opens. The Rust grant
+ * call waits only for the opens, never for a full result queue to drain.
+ * No permit stays with the cursor between pulls. The caller owns the
+ * helper grant and its reset callback throughout.
+ */
+static int
+next_helper_batch(const LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+				  LakehouseFileOpen *cursor, uint64 *file, PgDatalakeRowBatch *batch,
+				  char *errbuf, size_t errlen)
+{
+	for (;;)
+	{
+		int			status;
+		int			request;
+		instr_time	start;
+		instr_time	end;
+
+		CHECK_FOR_INTERRUPTS();
+		lakehouse_check_helper_authority(grant);
+		status = pg_datalake_scan_helpers_next_batch(grant->handle, file, batch, errbuf, errlen);
+		if (status >= 0)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (status == 0 || status == 1)
+				lakehouse_check_helper_authority(grant);
+			return status;
+		}
+		if (status < -((int) PG_DATALAKE_FILE_OPEN_MAX))
+			elog(ERROR, "invalid scan helper open request %d", status);
+
+		/*
+		 * The pool asks for one file per idle helper. The helpers granted to
+		 * this scan are its concurrency: file_open_concurrency widens a
+		 * single reader and must not serialize several.
+		 */
+		request = Min(-status, grant->count);
+		attach_admission();
+		PG_TRY();
+		{
+			INSTR_TIME_SET_CURRENT(start);
+			acquire_admission(request, cursor);
+			INSTR_TIME_SET_CURRENT(end);
+			INSTR_TIME_SUBTRACT(end, start);
+			if (pass->permit_ns)
+				*pass->permit_ns += INSTR_TIME_GET_NANOSEC(end);
+			CHECK_FOR_INTERRUPTS();
+			lakehouse_check_helper_authority(grant);
+			status = pg_datalake_scan_helpers_open(grant->handle, held, add_file_opens, errbuf, errlen);
+			if (cursor)
+				cursor->peak_grant = Max(cursor->peak_grant, held);
+		}
+		PG_FINALLY();
+		{
+			release_admission();
+		}
+		PG_END_TRY();
+		CHECK_FOR_INTERRUPTS();
+		if (status != 0)
+			return status;
+	}
+}
+
+/*
+ * An old pass cannot dispatch to, or stop, a replacement pool. On ERROR
+ * the open wave has already returned its file permits. Join this pool
+ * before propagating the error. A failed stop stays charged for cleanup.
+ */
+int
+lakehouse_next_helper_batch(LakehouseHelperGrant *grant, const LakehouseHelperPass *pass,
+							LakehouseFileOpen *cursor, uint64 *file,
+							PgDatalakeRowBatch *batch, char *errbuf, size_t errlen)
+{
+	PgDatalakeRowBatch result = {0};
+	uint64		index = PG_UINT64_MAX;
+	int			status;
+
+	lakehouse_check_helper_pass(grant, pass, false);
+	PG_TRY();
+	{
+		status = next_helper_batch(grant, pass, cursor, &index, &result, errbuf, errlen);
+	}
+	PG_CATCH();
+	{
+		(void) lakehouse_scan_helpers_release(grant);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	*file = index;
+	*batch = result;
+	return status;
+}
+
 /* COW reads the original file under its write-session credentials at commit. */
 RowsHandle *
 lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char *projection,
@@ -330,6 +493,7 @@ lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char 
 {
 	RowsHandle *rows;
 
+	lakehouse_memory_configure();
 	CHECK_FOR_INTERRUPTS();
 	attach_admission();
 	PG_TRY();

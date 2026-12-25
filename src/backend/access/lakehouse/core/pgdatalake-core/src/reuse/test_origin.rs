@@ -1,7 +1,7 @@
 //! A loopback origin for reuse tests: the REST catalog and the object
 //! store in one server, recording every request it serves.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -73,6 +73,15 @@ impl Served {
 pub(crate) enum Answer {
     /// As the origin would answer: a placeholder that skips this request.
     Natural,
+    /// Hold this response while the server accepts independent requests.
+    Hold(std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>),
+    /// `Hold`, but for up to this time instead of ten seconds.
+    HoldFor(
+        std::time::Duration,
+        std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
+    ),
+    /// Return a normal response plus another header with the same name.
+    Additional(&'static str, &'static str),
     /// This status and no body, with the object's `ETag`.
     Status(u16),
     /// 200 with the whole object, whatever the `Range`: a provider that
@@ -84,6 +93,12 @@ pub(crate) enum Answer {
     Body(Vec<u8>),
     /// 206 with this `Content-Range` and body, and the object's `ETag`.
     Partial(&'static str, Vec<u8>),
+    /// Correct status, tag, length and range with an altered final byte.
+    DamagedRange,
+    /// Numerically correct span, encoded with signs forbidden by HTTP.
+    SignedRange,
+    /// Reply with a valid prefix of an object to an unbounded GET.
+    PartialWhole(usize),
 }
 
 /// The REST catalog and the object store in one loopback server. Several
@@ -95,18 +110,24 @@ pub(crate) struct Origin {
     /// What the catalog's loadTable answers, by table route.
     routes: Arc<Mutex<BTreeMap<String, String>>>,
     /// Each warehouse's table-route prefix.
-    prefixes: Arc<BTreeMap<String, String>>,
+    prefixes: Arc<Mutex<BTreeMap<String, String>>>,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     scripts: Arc<Mutex<BTreeMap<String, VecDeque<Answer>>>>,
     revoked: Arc<AtomicBool>,
+    /// Warehouses whose config response carries storage keys with the
+    /// prefix: a catalog that vends credentials.
+    vend: Arc<Mutex<BTreeSet<String>>>,
+    /// Table routes the catalog answers with an error status: 403 for a
+    /// refused grant, 5xx for a catalog in trouble.
+    refused: Arc<Mutex<BTreeMap<String, u16>>>,
     pub(crate) requests: Arc<Mutex<Vec<Served>>>,
 }
 
 /// The `ETag` of an object's content: strong, and never another content's.
 pub(crate) fn etag(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut hex = String::with_capacity(24);
-    for byte in &digest.as_ref()[..12] {
+    let mut hex = String::with_capacity(32);
+    for byte in &digest.as_ref()[..16] {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
     format!("\"{hex}\"")
@@ -139,18 +160,22 @@ impl Origin {
         let origin = Self {
             endpoint,
             routes: Arc::new(Mutex::new(routes)),
-            prefixes: Arc::new(prefixes),
+            prefixes: Arc::new(Mutex::new(prefixes)),
             objects: Arc::new(Mutex::new(objects)),
             scripts: Arc::new(Mutex::new(BTreeMap::new())),
             revoked: Arc::new(AtomicBool::new(false)),
+            vend: Arc::new(Mutex::new(BTreeSet::new())),
+            refused: Arc::new(Mutex::new(BTreeMap::new())),
             requests: Arc::new(Mutex::new(Vec::new())),
         };
-        let (routes, prefixes, objects, scripts, revoked, requests) = (
+        let (routes, prefixes, objects, scripts, revoked, vend, refused, requests) = (
             Arc::clone(&origin.routes),
             Arc::clone(&origin.prefixes),
             Arc::clone(&origin.objects),
             Arc::clone(&origin.scripts),
             Arc::clone(&origin.revoked),
+            Arc::clone(&origin.vend),
+            Arc::clone(&origin.refused),
             Arc::clone(&origin.requests),
         );
         std::thread::spawn(move || {
@@ -178,25 +203,51 @@ impl Origin {
                     .unwrap()
                     .get_mut(&path)
                     .and_then(VecDeque::pop_front);
+                let hold = match &answer {
+                    Some(Answer::Hold(sender)) => {
+                        Some((std::time::Duration::from_secs(10), sender.clone()))
+                    }
+                    Some(Answer::HoldFor(time, sender)) => Some((*time, sender.clone())),
+                    _ => None,
+                };
+                let extra = match &answer {
+                    Some(Answer::Additional(name, value)) => Some((*name, *value)),
+                    _ => None,
+                };
                 let (status, body, content_range, e_tag): (
                     u16,
                     Vec<u8>,
                     Option<String>,
                     Option<String>,
-                ) = if path == "/v1/config" {
+                ) = if let (true, Some(Answer::Status(status))) =
+                    (path.starts_with("/v1/"), &answer)
+                {
+                    // a scripted catalog failure
+                    (*status, Vec::new(), None, None)
+                } else if path == "/v1/config" {
                     let warehouse = query
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("warehouse="))
                         .unwrap_or_default();
-                    let body = match prefixes.get(warehouse) {
-                        Some(prefix) => {
+                    let prefix = prefixes.lock().unwrap().get(warehouse).cloned();
+                    let body = match (vend.lock().unwrap().contains(warehouse), prefix) {
+                        // storage keys travel with the config: their life is
+                        // the server's to end, and no client can tell when
+                        (true, Some(prefix)) => format!(
+                            r#"{{"defaults": {{}}, "overrides": {{ "prefix": "{prefix}", "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}}}"#
+                        ),
+                        (true, None) => r#"{"defaults": {}, "overrides": { "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}"#
+                            .to_string(),
+                        (false, Some(prefix)) => {
                             format!(
                                 r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
                             )
                         }
-                        None => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
+                        (false, None) => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
                     };
                     (200, body.into_bytes(), None, None)
+                } else if let Some(status) = refused.lock().unwrap().get(&path).copied() {
+                    (status, Vec::new(), None, None)
                 } else if let Some(pointer) = routes.lock().unwrap().get(&path).cloned() {
                     (
                         200,
@@ -235,7 +286,19 @@ impl Origin {
                 if let Some(e_tag) = e_tag {
                     response.add_header(Header::from_bytes("ETag", e_tag).unwrap());
                 }
-                let _ = request.respond(response);
+                if let Some((name, value)) = extra {
+                    response.add_header(Header::from_bytes(name, value).unwrap());
+                }
+                if let Some((time, sender)) = hold {
+                    std::thread::spawn(move || {
+                        let (release, wait) = std::sync::mpsc::channel();
+                        let _ = sender.send(release);
+                        let _ = wait.recv_timeout(time);
+                        let _ = request.respond(response);
+                    });
+                } else {
+                    let _ = request.respond(response);
+                }
             }
         });
         origin
@@ -248,6 +311,81 @@ impl Origin {
             .lock()
             .unwrap()
             .insert(route.to_string(), pointer.to_string());
+    }
+
+    /// The catalog answers `warehouse`'s config with storage keys: a
+    /// catalog that vends credentials.
+    pub(crate) fn vend(&self, warehouse: &str) {
+        self.vend.lock().unwrap().insert(warehouse.to_string());
+    }
+
+    /// The catalog refuses the table route with 403, as a revoked grant.
+    pub(crate) fn refuse(&self, route: &str) {
+        self.fail(route, 403);
+    }
+
+    /// The catalog answers the table route with `status`.
+    pub(crate) fn fail(&self, route: &str, status: u16) {
+        self.refused
+            .lock()
+            .unwrap()
+            .insert(route.to_string(), status);
+    }
+
+    /// The catalog answers the table route again.
+    pub(crate) fn admit(&self, route: &str) {
+        self.refused.lock().unwrap().remove(route);
+    }
+
+    /// Make the catalog name another table-route prefix for `warehouse`, or
+    /// none: a warehouse recreated or renamed behind one endpoint.
+    pub(crate) fn set_prefix(&self, warehouse: &str, prefix: Option<&str>) {
+        let mut prefixes = self.prefixes.lock().unwrap();
+        match prefix {
+            Some(prefix) => prefixes.insert(warehouse.to_string(), prefix.to_string()),
+            None => prefixes.remove(warehouse),
+        };
+    }
+
+    /// The catalog stops answering a table route: the table is gone (404).
+    pub(crate) fn drop_route(&self, route: &str) {
+        self.routes.lock().unwrap().remove(route);
+    }
+
+    /// One statistics-head walk of `analytics.<table>`, as a planner makes
+    /// it (module 06d), through a client of its own, with the catalog
+    /// requests it issued; `None` when the walk fails.
+    pub(crate) fn stats_named(
+        &self,
+        token: &str,
+        secret: &str,
+        table: &str,
+    ) -> Option<RequestCounters> {
+        crate::reuse::meter::begin_capture();
+        let walked = self
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
+            .stats_head(&["analytics"], table, None, [7; 32]);
+        let counters = crate::reuse::meter::end_capture();
+        walked.ok().map(|_| counters)
+    }
+
+    /// One scan of `analytics.<table>`, through a client of its own, with
+    /// the catalog requests it issued; `None` when the walk fails.
+    pub(crate) fn scan_named(
+        &self,
+        token: &str,
+        secret: &str,
+        table: &str,
+    ) -> Option<(i64, usize, RequestCounters)> {
+        crate::reuse::meter::begin_capture();
+        let walked = self
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
+            .scan_table(&["analytics"], table, None, None)
+            .map(|(plan, _, _)| (plan.snapshot_id, plan.tasks.len()));
+        let counters = crate::reuse::meter::end_capture();
+        walked
+            .ok()
+            .map(|(snapshot, tasks)| (snapshot, tasks, counters))
     }
 
     /// Replace an object in place, under the name it had: what Iceberg
@@ -368,12 +506,30 @@ fn serve_object(
     let e_tag = etag(object);
     if let Some(answer) = answer {
         return match answer {
-            Answer::Natural => ranged(object, byte_range, Some(e_tag)),
+            Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..) | Answer::Additional(..) => {
+                ranged(object, byte_range, Some(e_tag))
+            }
             Answer::Status(status) => (status, Vec::new(), None, Some(e_tag)),
             Answer::FullBody => (200, object.to_vec(), None, Some(e_tag)),
             Answer::Tag(None) => ranged(object, byte_range, None),
             Answer::Tag(Some(tag)) => ranged(object, byte_range, Some(tag.to_string())),
             Answer::Body(body) => (200, body, None, Some(e_tag)),
+            Answer::PartialWhole(take) => {
+                ranged(object, Some((0, Some(take as u64 - 1))), Some(e_tag))
+            }
+            Answer::DamagedRange => {
+                let mut response = ranged(object, byte_range, Some(e_tag));
+                *response.1.last_mut().expect("expected a nonempty range") ^= 1;
+                response
+            }
+            Answer::SignedRange => {
+                let mut response = ranged(object, byte_range, Some(e_tag));
+                let (start, Some(end)) = byte_range.unwrap() else {
+                    unreachable!()
+                };
+                response.2 = Some(format!("bytes +{start}-+{end}/+{}", object.len()));
+                response
+            }
             Answer::Partial(content_range, body) => {
                 (206, body, Some(content_range.to_string()), Some(e_tag))
             }
@@ -458,8 +614,8 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
     let mut objects = BTreeMap::new();
     let mut entries = Vec::new();
     for number in 1..=manifests {
-        let manifest = crate::snapshot_write::build_manifest_bytes(
-            &[crate::snapshot_write::NewDataFile {
+        let manifest = crate::manifest::encode::build_manifest_bytes(
+            &[crate::manifest::encode::NewDataFile {
                 file_path: format!("{TABLE}/data/a{number}.parquet"),
                 record_count: 3,
                 file_size_in_bytes: data.len() as i64,
@@ -494,8 +650,8 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
             data.clone(),
         );
     }
-    let list = crate::snapshot_write::build_manifest_list_bytes(&entries).unwrap();
-    let empty = crate::snapshot_write::build_manifest_list_bytes(&[]).unwrap();
+    let list = crate::manifest::encode::build_manifest_list_bytes(&entries).unwrap();
+    let empty = crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap();
     let snapshot = |id: i64, parent: Option<i64>, list: &str| {
         let mut snapshot = serde_json::json!({
             "snapshot-id": id, "timestamp-ms": id,

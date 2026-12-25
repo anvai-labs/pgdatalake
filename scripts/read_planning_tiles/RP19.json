@@ -1,0 +1,23 @@
+{
+  "title": "Callback argument versus direct invocation",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "selector": {
+      "reason": "A fixture passes the sizing callback to a selector rather than calling it. The real sizing entry points call directly.",
+      "status": "promoted",
+      "edits": [
+        {
+          "file": "managed_scan.c",
+          "probe": "select_size(lakehouse_read_size)(root, rel, &managed_sizer, rte);",
+          "control": "select_size(lakehouse_read_size);",
+          "replace": "lakehouse_read_size(root, rel, &managed_sizer, rte);"
+        }
+      ],
+      "known": [],
+      "desired": [
+        "managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"
+      ]
+    }
+  }
+}

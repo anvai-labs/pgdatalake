@@ -1,5 +1,7 @@
 //! Decode Iceberg Avro manifest lists and manifests into scan-planning records.
 
+#[cfg(feature = "host-integration")]
+pub mod encode;
 mod read_profile;
 use read_profile::AvroManifestVersion;
 pub(crate) use read_profile::ManifestReadProfile;
@@ -8,8 +10,10 @@ use apache_avro::{Reader as AvroReader, Schema as AvroSchema};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalog::metadata::{FormatVersion, PartitionSpec};
-use crate::storage::StorageError;
+use anvai_io_contracts::{
+    metadata::{FormatVersion, PartitionSpec},
+    StorageError,
+};
 
 /// Iceberg manifest-list Avro schema, v2 shape (spec § manifest-list).
 /// Same reader handles v1 files: v1-only field names (`added_rows_count` vs
@@ -68,17 +72,25 @@ pub struct ManifestListEntry {
 /// schema; we validate it against the spec shape rather than trusting the
 /// embedded schema blindly (metadata fuzz target, doc 10 §4).
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
-    parse_manifest_list_impl(bytes, None, false)
+    parse_manifest_list_impl(bytes, None, false, false)
+}
+
+#[cfg(all(test, feature = "host-integration"))]
+thread_local! {
+    pub(crate) static LIST_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_manifest_list_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
     reject_key_metadata: bool,
+    replacement: bool,
 ) -> Result<Vec<ManifestListEntry>, StorageError> {
+    #[cfg(all(test, feature = "host-integration"))]
+    LIST_DECODES.set(LIST_DECODES.get() + 1);
     let reader = AvroReader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest-list avro: {e}")))?;
-    AvroManifestVersion::read(
+    let version = AvroManifestVersion::read(
         reader
             .user_metadata()
             .get("format-version")
@@ -86,10 +98,27 @@ fn parse_manifest_list_impl(
         table_version,
     )?;
     validate_schema(reader.writer_schema())?;
+    if replacement {
+        let AvroSchema::Record(list) = reader.writer_schema() else {
+            return Err(StorageError::Conflict(
+                "invalid replacement list schema".into(),
+            ));
+        };
+        check_data_content(list, version)?;
+    }
     let mut out = Vec::new();
     for value in reader {
         let v = value.map_err(|e| StorageError::Decode(format!("manifest-list entry: {e}")))?;
-        out.push(entry_from_value(&v, reject_key_metadata)?);
+        let entry = entry_from_value(&v, reject_key_metadata)?;
+        if replacement
+            && version == AvroManifestVersion::V2
+            && (entry.sequence_number.is_none() || entry.min_sequence_number.is_none())
+        {
+            return Err(StorageError::Conflict(
+                "missing v2 manifest sequence".into(),
+            ));
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -133,6 +162,14 @@ fn entry_from_value(
                 }
             }
         };
+        // Iceberg Java before 1.5.0 wrote the three file counts (field ids
+        // 504 to 506) under `*_data_files_count`. The current name wins.
+        let file_count = |name: &str, older: &str| -> Result<Option<i64>, StorageError> {
+            Ok(match get_i64(name)? {
+                Some(n) => Some(n),
+                None => get_i64(older)?,
+            })
+        };
         let get_str = |k: &str| -> Result<String, StorageError> {
             match fields.iter().find(|(fk, _)| fk == k) {
                 Some((_, apache_avro::types::Value::String(s))) => Ok(s.clone()),
@@ -164,9 +201,9 @@ fn entry_from_value(
             content,
             added_snapshot_id: get_i64("added_snapshot_id")?
                 .ok_or_else(|| StorageError::Decode("added_snapshot_id: null".into()))?,
-            added_files_count: get_i64("added_files_count")?,
-            existing_files_count: get_i64("existing_files_count")?,
-            deleted_files_count: get_i64("deleted_files_count")?,
+            added_files_count: file_count("added_files_count", "added_data_files_count")?,
+            existing_files_count: file_count("existing_files_count", "existing_data_files_count")?,
+            deleted_files_count: file_count("deleted_files_count", "deleted_data_files_count")?,
             added_rows_count: get_i64("added_rows_count")?,
             existing_rows_count: get_i64("existing_rows_count")?,
             deleted_rows_count: get_i64("deleted_rows_count")?,
@@ -317,15 +354,91 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> 
     parse_manifest_impl(bytes, None, None).map(|(entries, _)| entries)
 }
 
-struct ManifestScope<'a> {
+struct ManifestContext<'a> {
     list_entry: &'a ManifestListEntry,
     partition_spec: &'a PartitionSpec,
+    scoped: bool,
+    replacement: bool,
+}
+
+// Check the writer schema before decoding. The ordinary scan maps
+// missing or unrecognised list fields to their historical defaults.
+fn check_data_content(
+    record: &apache_avro::schema::RecordSchema,
+    version: AvroManifestVersion,
+) -> Result<(), StorageError> {
+    match record.fields.iter().find(|f| f.name == "content") {
+        Some(field) if matches!(field.schema, AvroSchema::Int) => Ok(()),
+        None if matches!(
+            version,
+            AvroManifestVersion::V1 | AvroManifestVersion::Unspecified
+        ) =>
+        {
+            Ok(())
+        }
+        _ => Err(StorageError::Conflict(
+            "invalid replacement content field".into(),
+        )),
+    }
+}
+
+/// Verify evidence already present in the manifest. Physical Avro names and
+/// historical field names may differ. A field ID cannot change its source
+/// or transform within one spec.
+fn check_partition_header(
+    ctx: &ManifestContext<'_>,
+    declared_id: Option<&[u8]>,
+    declared_fields: Option<&[u8]>,
+    v1_layout: bool,
+) -> Result<(), StorageError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct HeaderBinding {
+        source_id: i64,
+        field_id: Option<i64>,
+        transform: String,
+    }
+    let invalid =
+        || StorageError::Decode("manifest partition header conflicts with table or list".into());
+    let spec = ctx.partition_spec;
+    if spec.spec_id != ctx.list_entry.partition_spec_id
+        || declared_id.is_some_and(|id| id != spec.spec_id.to_string().as_bytes())
+    {
+        return Err(invalid());
+    }
+    let Some(bytes) = declared_fields else {
+        return Ok(());
+    };
+    let fields: Vec<HeaderBinding> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if fields.len() != spec.fields.len() {
+        return Err(invalid());
+    }
+    // Older v1 partition headers may lack IDs altogether. Compare those
+    // definitions in spec order, without creating a new binding by name.
+    let untagged = v1_layout && fields.iter().all(|field| field.field_id.is_none());
+    let mut remaining = spec
+        .fields
+        .iter()
+        .map(|f| (f.field_id, f))
+        .collect::<BTreeMap<_, _>>();
+    for (field, ordered) in fields.iter().zip(&spec.fields) {
+        let id = if untagged {
+            ordered.field_id
+        } else {
+            field.field_id.ok_or_else(invalid)?
+        };
+        let expected = remaining.remove(&id).ok_or_else(invalid)?;
+        if field.source_id != expected.source_id || field.transform != expected.transform {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
-    scope: Option<ManifestScope<'_>>,
+    context: Option<ManifestContext<'_>>,
 ) -> Result<(Vec<ManifestEntry>, bool), StorageError> {
     let reader =
         AvroReader::new(bytes).map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -334,21 +447,76 @@ fn parse_manifest_impl(
         metadata.get("format-version").map(Vec::as_slice),
         table_version,
     )?;
+    let marker = misread_marker(reader.writer_schema())?;
     let file_schema = validate_manifest_schema(reader.writer_schema())?;
+    // A zero manifest sequence is not evidence of a v1 writer. Check the
+    // header and writer schema before decoding erases absent vs null.
+    let v1_layout = matches!(
+        version,
+        AvroManifestVersion::V1 | AvroManifestVersion::Unspecified
+    ) && matches!(reader.writer_schema(), AvroSchema::Record(top)
+        if !top.fields.iter().any(|field| field.name == "sequence_number"));
     let v3 = table_version == Some(FormatVersion::V3);
-    let partition_fields = match &scope {
-        Some(scope) if v3 || version != AvroManifestVersion::V1 => {
-            let require_ids = v3 || version == AvroManifestVersion::V2;
-            partition_field_names(file_schema, scope.partition_spec, require_ids)?
+    let inherited_v1 = version == AvroManifestVersion::V1 || (v3 && v1_layout);
+    if let Some(ctx) = &context {
+        if inherited_v1 && ctx.list_entry.sequence_number.unwrap_or(0) != 0 {
+            let message = "nonzero sequence for v1 manifest".into();
+            if ctx.replacement {
+                return Err(StorageError::Conflict(message));
+            }
+            if v3 {
+                return Err(StorageError::Decode(message));
+            }
         }
-        _ => None,
+    }
+    if let Some(ctx) = context.as_ref().filter(|ctx| ctx.replacement) {
+        let manifest = ctx.list_entry;
+        let spec_id = manifest.partition_spec_id;
+        check_data_content(file_schema, version)?;
+        let declared_v2 = version == AvroManifestVersion::V2;
+        let data = metadata
+            .get("content")
+            .map_or(!declared_v2, |v| v == b"data");
+        let same_id = metadata.get("partition-spec-id").map_or(!declared_v2, |v| {
+            v.as_slice() == spec_id.to_string().as_bytes()
+        });
+        let empty = metadata.get("partition-spec").map_or(!declared_v2, |v| {
+            serde_json::from_slice::<Vec<serde_json::Value>>(v)
+                .is_ok_and(|fields| fields.is_empty())
+        });
+        if !data || !same_id || !empty {
+            return Err(StorageError::Conflict(
+                "inconsistent replacement manifest header".into(),
+            ));
+        }
+    }
+    // An inherited v1 manifest may carry partition IDs. Bind those just as
+    // for newer writers. A bare physical name never proves the transform.
+    let partition_fields = if let Some(ctx) = &context {
+        if !ctx.replacement {
+            check_partition_header(
+                ctx,
+                metadata.get("partition-spec-id").map(Vec::as_slice),
+                metadata.get("partition-spec").map(Vec::as_slice),
+                v1_layout,
+            )?;
+        }
+        let require_ids = ctx.scoped && (v3 || version == AvroManifestVersion::V2);
+        partition_field_names(file_schema, ctx.partition_spec, require_ids)?
+    } else {
+        None
     };
-    let allow_opaque = table_version == Some(FormatVersion::V2);
-    let added_snapshot = match scope {
-        // V1 manifests require explicit snapshot IDs.
-        Some(_) if version == AvroManifestVersion::V1 => None,
-        Some(scope) => Some(scope.list_entry.added_snapshot_id),
-        None => metadata
+    // Scoped v3 needs exact tuples to validate deletion-vector references.
+    let allow_opaque = !v3 || context.as_ref().is_some_and(|ctx| !ctx.scoped);
+    let list_sequence = context
+        .as_ref()
+        .and_then(|ctx| ctx.list_entry.sequence_number);
+    let added_snapshot = match context {
+        Some(ctx) if version != AvroManifestVersion::V1 => Some(ctx.list_entry.added_snapshot_id),
+        // Scoped V1 manifests require explicit snapshot IDs. Preserve the
+        // container fallback for standalone and ordinary legacy reads.
+        Some(ctx) if ctx.scoped => None,
+        _ => metadata
             .get("added-snapshot-id")
             .and_then(|b| container_meta_i64(b)),
     };
@@ -357,14 +525,89 @@ fn parse_manifest_impl(
         .map(|fields| (fields, allow_opaque));
     let mut out = Vec::new();
     for value in reader {
-        let v = value.map_err(|e| StorageError::Decode(format!("manifest entry: {e}")))?;
-        out.push(manifest_entry_from_value(
-            &v,
-            added_snapshot,
-            partition_mapping,
-        )?);
+        let v = checked_entry(marker.as_deref(), value)?;
+        let entry = manifest_entry_from_value(&v, added_snapshot, partition_mapping)?;
+        // A redundant zero is harmless. A contradictory explicit sequence
+        // would make a v1 target appear newer than a live delete.
+        if v3 && inherited_v1 && entry.sequence_number.unwrap_or(0) != 0 {
+            return Err(StorageError::Decode(
+                "nonzero sequence for v1 manifest entry".into(),
+            ));
+        }
+        if v3 && !v1_layout && entry.sequence_number.is_none() {
+            match entry.status {
+                ManifestEntryStatus::Existing => {
+                    return Err(StorageError::Decode(
+                        "existing manifest entry has no data sequence number".into(),
+                    ))
+                }
+                ManifestEntryStatus::Added if list_sequence.is_none() => {
+                    return Err(StorageError::Decode(
+                        "added manifest entry has no data sequence number to inherit".into(),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        out.push(entry);
     }
     Ok((out, partition_fields.is_some()))
+}
+
+/// The name of a logical type in `schema` that the Avro library decodes
+/// with a layout Iceberg does not write, if it has one. The library reads
+/// a length before a `uuid` value, which the fixed[16] of an Iceberg UUID
+/// does not have, and twelve bytes for a `duration` whatever the fixed's
+/// size. An entry that holds such a value then fails to decode or, for
+/// some values, decodes without an error and with wrong values in the
+/// fields that follow, the record count among them. An entry in which the
+/// field is null is read correctly. `checked_entry` applies the answer.
+pub(crate) fn misread_marker(schema: &AvroSchema) -> Result<Option<String>, StorageError> {
+    fn misread(v: &serde_json::Value) -> Option<&str> {
+        match v {
+            serde_json::Value::Object(map) => map
+                .get("logicalType")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| matches!(*name, "uuid" | "duration"))
+                .or_else(|| map.values().find_map(misread)),
+            serde_json::Value::Array(items) => items.iter().find_map(misread),
+            _ => None,
+        }
+    }
+    let json = serde_json::to_value(schema)
+        .map_err(|e| StorageError::Decode(format!("manifest schema: {e}")))?;
+    Ok(misread(&json).map(str::to_string))
+}
+
+/// One decoded manifest entry, or the refusal of it. Under a schema that
+/// `misread_marker` names, an entry that holds a value of that type is
+/// refused, because the bytes after it may have been read out of step,
+/// and so is one that fails to decode. Without a marker nothing is walked.
+pub(crate) fn checked_entry(
+    marker: Option<&str>,
+    value: Result<apache_avro::types::Value, apache_avro::Error>,
+) -> Result<apache_avro::types::Value, StorageError> {
+    use apache_avro::types::Value as V;
+    fn holds(v: &V) -> bool {
+        match v {
+            V::Uuid(_) | V::Duration(_) => true,
+            V::Union(_, inner) => holds(inner),
+            V::Record(fields) => fields.iter().any(|(_, v)| holds(v)),
+            V::Array(items) => items.iter().any(holds),
+            V::Map(map) => map.values().any(holds),
+            _ => false,
+        }
+    }
+    match (value, marker) {
+        (Ok(v), Some(name)) if holds(&v) => Err(StorageError::Decode(format!(
+            "manifest entry has a {name} value, which this build cannot decode"
+        ))),
+        (Ok(v), _) => Ok(v),
+        (Err(e), Some(name)) => Err(StorageError::Decode(format!(
+            "manifest entry under a {name} logical type, which this build cannot decode: {e}"
+        ))),
+        (Err(e), None) => Err(StorageError::Decode(format!("manifest entry: {e}"))),
+    }
 }
 
 fn validate_manifest_schema(
@@ -480,7 +723,7 @@ fn partition_field_names<'a>(
     Ok(Some(mapping))
 }
 
-fn normalize_partition(
+pub(crate) fn normalize_partition(
     partition: Option<&apache_avro::types::Value>,
     field_names: &[(String, &str)],
     allow_opaque: bool,
@@ -505,7 +748,7 @@ fn normalize_partition(
             return Err(invalid());
         }
         let value = if allow_opaque {
-            v2_partition_pruning_value(value)
+            partition_pruning_value(value)
         } else {
             Some(avro_to_json(value).ok_or_else(invalid)?)
         };
@@ -516,14 +759,22 @@ fn normalize_partition(
     Ok(Some(serde_json::Value::Object(canonical)))
 }
 
-/// V2 can read other user fields when a partition member cannot be compared
+/// The members that ordinary and scoped v2 reads compare, with a predicate to
+/// prune files and with a delete file's tuple to see whether it applies.
+/// They can keep a file when a member cannot be compared
 /// to the JSON predicate. Omit those members from pruning, including values
 /// such as decimals or NaN that would lose information if coerced to JSON.
-fn v2_partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
+fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_json::Value> {
     use apache_avro::types::Value as V;
     match value {
-        V::Union(_, inner) => v2_partition_pruning_value(inner),
-        V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) => avro_to_json(value),
+        V::Union(_, inner) => partition_pruning_value(inner),
+        V::Null | V::Boolean(_) | V::Int(_) | V::Long(_) | V::String(_) | V::Date(_) => {
+            avro_to_json(value)
+        }
+        // A moment names its unit, in the form of a timestamp constant: a day
+        // filed while the field was a date is a plain number and never meets it.
+        // Some older manifests hold a moment in milliseconds; it is left out.
+        V::TimestampMicros(micros) => Some(serde_json::json!({ "timestamp": micros })),
         _ => None,
     }
 }
@@ -830,6 +1081,248 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list that has a file count under both names: the current one is
+    /// used. Under the older name alone, that one; a null current name
+    /// falls back to the older.
+    #[test]
+    fn a_manifest_list_file_count_prefers_its_current_name() {
+        use apache_avro::types::Value as V;
+        let schema = AvroSchema::parse_str(
+            r#"{"type":"record","name":"manifest_file","fields":[
+            {"name":"manifest_path","type":"string"},
+            {"name":"manifest_length","type":"long"},
+            {"name":"partition_spec_id","type":"int"},
+            {"name":"added_snapshot_id","type":"long"},
+            {"name":"added_files_count","type":"int"},
+            {"name":"added_data_files_count","type":"int"},
+            {"name":"existing_files_count","type":["null","int"]},
+            {"name":"existing_data_files_count","type":"int"},
+            {"name":"deleted_data_files_count","type":"int"}]}"#,
+        )
+        .unwrap();
+        let mut w = apache_avro::Writer::new(&schema, Vec::new());
+        w.append(V::Record(vec![
+            (
+                "manifest_path".into(),
+                V::String("s3://b/t/metadata/m.avro".into()),
+            ),
+            ("manifest_length".into(), V::Long(10)),
+            ("partition_spec_id".into(), V::Int(0)),
+            ("added_snapshot_id".into(), V::Long(1)),
+            ("added_files_count".into(), V::Int(5)),
+            ("added_data_files_count".into(), V::Int(9)),
+            (
+                "existing_files_count".into(),
+                V::Union(0, Box::new(V::Null)),
+            ),
+            ("existing_data_files_count".into(), V::Int(7)),
+            ("deleted_data_files_count".into(), V::Int(3)),
+        ]))
+        .unwrap();
+        let list = parse_manifest_list(&w.into_inner().unwrap()).unwrap();
+        assert_eq!(
+            [
+                list[0].added_files_count,
+                list[0].existing_files_count,
+                list[0].deleted_files_count
+            ],
+            [Some(5), Some(7), Some(3)]
+        );
+    }
+
+    /// The two logical types the library misreads are named wherever the
+    /// parsed schema keeps them; the ones Iceberg writes for other
+    /// partition values are not.
+    #[test]
+    fn a_schema_with_a_misread_logical_type_is_named() {
+        use apache_avro::types::Value as V;
+        let wrap = |field: &str| {
+            AvroSchema::parse_str(&format!(
+                r#"{{"type":"record","name":"e","fields":[{{"name":"p","type":{field}}}]}}"#
+            ))
+            .unwrap()
+        };
+        for (field, name) in [
+            (
+                r#"{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}"#,
+                "uuid",
+            ),
+            (
+                r#"["null",{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}]"#,
+                "uuid",
+            ),
+            (
+                r#"{"type":"array","items":{"type":"fixed","name":"u","size":16,"logicalType":"uuid"}}"#,
+                "uuid",
+            ),
+            (r#"{"type":"string","logicalType":"uuid"}"#, "uuid"),
+            (
+                r#"{"type":"fixed","name":"d","size":12,"logicalType":"duration"}"#,
+                "duration",
+            ),
+        ] {
+            assert_eq!(
+                misread_marker(&wrap(field)).unwrap().as_deref(),
+                Some(name),
+                "{field}"
+            );
+        }
+        for field in [
+            r#"{"type":"int","logicalType":"date"}"#,
+            r#"{"type":"long","logicalType":"timestamp-micros","adjust-to-utc":true}"#,
+            r#"{"type":"fixed","name":"decimal_9_2","size":4,"logicalType":"decimal","precision":9,"scale":2}"#,
+            r#"{"type":"fixed","name":"f","size":16}"#,
+            r#""string""#,
+        ] {
+            assert_eq!(misread_marker(&wrap(field)).unwrap(), None, "{field}");
+        }
+        // A value of either type is refused under a marker, at any depth;
+        // without a marker nothing is looked at.
+        let uuid = V::Record(vec![(
+            "p".into(),
+            V::Union(1, Box::new(V::Array(vec![V::Uuid(uuid::Uuid::nil())]))),
+        )]);
+        let duration = V::Map(
+            [(
+                "d".to_string(),
+                V::Duration(apache_avro::Duration::new(
+                    apache_avro::Months::new(1),
+                    apache_avro::Days::new(1),
+                    apache_avro::Millis::new(1),
+                )),
+            )]
+            .into(),
+        );
+        for value in [uuid, duration] {
+            let error = checked_entry(Some("uuid"), Ok(value.clone()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("has a uuid value, which this build cannot decode"),
+                "{error}"
+            );
+            assert_eq!(checked_entry(None, Ok(value.clone())).unwrap(), value);
+        }
+        let plain = V::Record(vec![("p".into(), V::Union(0, Box::new(V::Null)))]);
+        assert_eq!(
+            checked_entry(Some("uuid"), Ok(plain.clone())).unwrap(),
+            plain
+        );
+    }
+
+    /// A partition field of type uuid whose value is null: what a void
+    /// transform on a uuid column leaves in every entry. The library reads
+    /// the null branch of the union correctly, so the entry is read.
+    #[test]
+    fn a_null_uuid_partition_field_is_read() {
+        use apache_avro::types::Value as V;
+        const ENTRY: &str = r#"{"type":"record","name":"manifest_entry","fields":[
+            {"name":"status","type":"int","field-id":0},
+            {"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},
+            {"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},
+            {"name":"data_file","field-id":2,"type":{"type":"record","name":"r2","fields":[
+                {"name":"content","type":"int","field-id":134},
+                {"name":"file_path","type":"string","field-id":100},
+                {"name":"file_format","type":"string","field-id":101},
+                {"name":"partition","field-id":102,"type":{"type":"record","name":"r102","fields":[
+                    {"name":"id_bucket","type":["null",FIXED],"default":null,"field-id":1000}]}},
+                {"name":"record_count","type":"long","field-id":103},
+                {"name":"file_size_in_bytes","type":"long","field-id":104}]}}]}"#;
+        const PLAIN: &str = r#"{"type":"fixed","name":"uuid_fixed","size":16}"#;
+        const UUID: &str = r#"{"type":"fixed","name":"uuid_fixed","size":16,"logicalType":"uuid"}"#;
+        fn long(n: usize) -> Vec<u8> {
+            let mut z = (n as u64) << 1;
+            let mut out = Vec::new();
+            while z >= 0x80 {
+                out.push((z & 0x7f) as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+            out
+        }
+        // Encode with the fixed undecorated, then put Iceberg's schema text in
+        // the header: a null value has the same bytes under both.
+        let plain = AvroSchema::parse_str(&ENTRY.replace("FIXED", PLAIN)).unwrap();
+        let mut w = apache_avro::Writer::new(&plain, Vec::new());
+        for (key, value) in [
+            ("format-version", "2"),
+            ("content", "data"),
+            ("partition-spec-id", "1"),
+            (
+                "partition-spec",
+                r#"[{"name":"id_bucket","transform":"void","source-id":1,"field-id":1000}]"#,
+            ),
+        ] {
+            w.add_user_metadata(key.to_string(), value).unwrap();
+        }
+        w.append(V::Record(vec![
+            ("status".into(), V::Int(1)),
+            ("snapshot_id".into(), V::Union(1, Box::new(V::Long(50)))),
+            ("sequence_number".into(), V::Union(1, Box::new(V::Long(1)))),
+            (
+                "data_file".into(),
+                V::Record(vec![
+                    ("content".into(), V::Int(0)),
+                    (
+                        "file_path".into(),
+                        V::String("file:///t/data/p.parquet".into()),
+                    ),
+                    ("file_format".into(), V::String("PARQUET".into())),
+                    (
+                        "partition".into(),
+                        V::Record(vec![("id_bucket".into(), V::Union(0, Box::new(V::Null)))]),
+                    ),
+                    ("record_count".into(), V::Long(1935)),
+                    ("file_size_in_bytes".into(), V::Long(48_211)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        let bytes = w.into_inner().unwrap();
+        let old = serde_json::to_string(&plain).unwrap();
+        let new = ENTRY.replace("FIXED", UUID);
+        let mut needle = long(old.len());
+        needle.extend_from_slice(old.as_bytes());
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .expect("the schema in the header");
+        let mut manifest = bytes[..at].to_vec();
+        manifest.extend(long(new.len()));
+        manifest.extend_from_slice(new.as_bytes());
+        manifest.extend_from_slice(&bytes[at + needle.len()..]);
+
+        let entries = parse_manifest(&manifest).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data_file.record_count, 1935);
+    }
+
+    /// What a comparison can use of a partition tuple. The rest is left out,
+    /// so it never decides.
+    #[test]
+    fn partition_values_that_pruning_can_compare() {
+        use apache_avro::types::Value as V;
+        let optional = |value| V::Union(1, Box::new(value));
+        for (value, want) in [
+            (V::Date(-1), Some(serde_json::json!(-1))),
+            (optional(V::Date(10_957)), Some(serde_json::json!(10_957))),
+            (V::Int(7), Some(serde_json::json!(7))),
+            (V::Null, Some(serde_json::Value::Null)),
+            (V::TimeMillis(5), None),
+            (V::Double(1.5), None),
+            // A moment in microseconds, as Iceberg stores it.
+            (
+                V::TimestampMicros(1_709_164_496_789_012),
+                Some(serde_json::json!({ "timestamp": 1_709_164_496_789_012_i64 })),
+            ),
+            // One in milliseconds, as older manifests hold it: left out, since
+            // no layer here changes it to microseconds.
+            (V::TimestampMillis(1_709_164_496_789), None),
+        ] {
+            assert_eq!(partition_pruning_value(&value), want, "{value:?}");
+        }
+    }
 
     #[test]
     fn preserves_exact_manifest_deletion_vector_descriptors() {
@@ -1206,6 +1699,15 @@ mod tests {
             11
         );
 
+        assert_eq!(
+            ManifestReadProfile::new(FormatVersion::V2, false)
+                .entries(&avro_bytes, &list_entry, &partition_spec)
+                .unwrap()
+                .0[0]
+                .snapshot_id,
+            11
+        );
+
         // V1 requires explicit IDs. The legacy reader also rejects the null
         // here because this container has no added-snapshot-id metadata.
         let schema2 = AvroSchema::parse_str(&schema_str).unwrap();
@@ -1285,8 +1787,14 @@ mod tests {
             matches!(err, StorageError::Decode(_)),
             "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
         );
+        // Isolate the missing snapshot ID from the v1 sequence check.
+        let v1_list_entry = ManifestListEntry {
+            sequence_number: Some(0),
+            min_sequence_number: Some(0),
+            ..list_entry
+        };
         let err = ManifestReadProfile::new(FormatVersion::V3, true)
-            .entries(&avro_bytes, &list_entry, &partition_spec)
+            .entries(&avro_bytes, &v1_list_entry, &partition_spec)
             .unwrap_err();
         assert!(
             matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))

@@ -25,7 +25,7 @@ python layout_experiment.py measure --source "$SOURCE" --layouts "$LAYOUTS" > pa
 python -O -m unittest -v test_layout_experiment.py
 ```
 
-Use `--scales 1` on both commands for one scale. Alternative SQL and oracle paths are accepted only if their contents match the digests in the selected manifest. Use literal local paths without glob characters. The SQL reader uses the physical columns in each Parquet file and disables Hive partition inference. The portable measurement preflight also hashes the prepared files before timing, so its reads can warm the page cache.
+Use `--scales 1` on both commands for one scale. `measure` records three pairs by default (RULES §10); the preserved `measured.json` used five, so pass `--pairs 5` to reproduce it. Alternative SQL and oracle paths are accepted only if their contents match the digests in the selected manifest. Use literal local paths without glob characters. The SQL reader uses the physical columns in each Parquet file and disables Hive partition inference. The portable measurement preflight also hashes the prepared files before timing, so its reads can warm the page cache.
 
 ## Scope of the evidence
 

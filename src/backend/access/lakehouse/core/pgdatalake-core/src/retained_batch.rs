@@ -1,13 +1,27 @@
 //! Retained Arrow output for the owned reader.
 
-use arrow::array::{make_array, ArrayData, ArrayRef};
-use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+#[cfg_attr(
+    not(any(test, feature = "host-integration")),
+    expect(
+        dead_code,
+        reason = "The embedded stream only consumes compact output. Exercise indexed transport in its tests."
+    )
+)]
+mod payload;
+pub(crate) mod port;
+
 use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use bytes::Bytes;
-use std::collections::{HashMap, HashSet};
+use arrow::record_batch::RecordBatch;
+#[cfg(feature = "host-integration")]
+pub(crate) use payload::retain_buffer;
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) use payload::retain_indexed;
+use payload::Projection;
+use port::{Consumers, Credit, CreditClass, HostGrant};
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +33,7 @@ pub enum RetainedBatchError {
         retained_bytes: usize,
         requested_bytes: usize,
     },
+    HostUnavailable,
     ByteCountOverflow,
     UnsupportedType(DataType),
     InvalidArrow(String),
@@ -38,6 +53,7 @@ impl fmt::Display for RetainedBatchError {
                 "retained Arrow budget exhausted: holding {retained_batches}/{max_batches} batches \
                  and {retained_bytes}/{max_bytes} bytes, next batch needs {requested_bytes} bytes"
             ),
+            Self::HostUnavailable => formatter.write_str("host declined retained Arrow capacity"),
             Self::ByteCountOverflow => formatter.write_str("retained Arrow byte count overflow"),
             Self::UnsupportedType(data_type) => {
                 write!(formatter, "unsupported retained Arrow type {data_type}")
@@ -61,7 +77,7 @@ impl From<ArrowError> for RetainedBatchError {
 #[derive(Clone, Debug)]
 pub struct RetainedBatch {
     batch: RecordBatch,
-    _reservation: Arc<Reservation>,
+    _reservation: Arc<Credit>,
 }
 
 impl RetainedBatch {
@@ -86,120 +102,164 @@ pub struct VisibleBatchStats {
     pub delivered_buffer_bytes: u64,
 }
 
-#[derive(Debug)]
-struct Reservation {
-    usage: Arc<Mutex<VisibleBatchStats>>,
-    bytes: usize,
-}
+// Erase the host type once at the reservation boundary. Neither its
+// callback nor its release state may appear in Reader diagnostics.
+type Grant = Box<dyn HostGrant>;
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        let mut usage = self
-            .usage
-            .lock()
-            .expect("retention accounting lock poisoned");
-        usage.retained_batches -= 1;
-        usage.retained_bytes -= self.bytes;
+#[derive(Clone)]
+struct HostFunding(Arc<dyn Fn(NonZeroUsize) -> Option<Grant> + Send + Sync>);
+
+impl fmt::Debug for HostFunding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostFunding")
     }
 }
 
-pub(crate) struct RetainedBatchBudget {
+/// A `funded` lease has no way to give back a part.
+struct WholeLease<G> {
+    _lease: G,
+}
+
+impl<G: Send + Sync + 'static> HostGrant for WholeLease<G> {}
+
+/// Optional process-local capacity shared by recorded reads. Clones share
+/// limits, consumers and any host funding source. Only
+/// [`ReaderAdmission::with_credit_funding`] gives the owner it returns new
+/// limits, counts and funding for `Execution` and `Retention`, which its
+/// earlier clones do not see. Cache authority and cancellation stay with
+/// each caller.
+#[derive(Clone, Debug)]
+pub struct ReaderAdmission {
+    ranges: Option<crate::range_admission::RangeAdmission>,
+    streams: Arc<StreamLimit>,
+    output: RetentionLimit,
+    execution: RetentionLimit,
+    retention: RetentionLimit,
+    consumers: Consumers,
+}
+
+#[derive(Debug)]
+struct StreamLimit {
+    max: usize,
+    active: AtomicUsize,
+}
+
+impl ReaderAdmission {
+    /// Zero means no capacity for that resource. Count-only batches need no bytes.
+    #[must_use]
+    pub fn new(max_streams: usize, max_batches: usize, max_bytes: usize) -> Self {
+        Self {
+            ranges: None,
+            streams: Arc::new(StreamLimit {
+                max: max_streams,
+                active: AtomicUsize::new(0),
+            }),
+            output: RetentionLimit::new(max_batches, max_bytes),
+            // No capacity until a host funds them.
+            execution: RetentionLimit::new(usize::MAX, 0),
+            retention: RetentionLimit::new(usize::MAX, 0),
+            consumers: Consumers::default(),
+        }
+    }
+
+    /// Also fund retained output from the host's memory envelope. Called
+    /// once per nonzero batch candidate with its deduplicated capacity.
+    /// Return None immediately to refuse, or an owned lease that returns
+    /// the full credit on drop. The lease must outlive the host handle
+    /// independently. It may be released immediately on a racing refusal
+    /// or on any thread dropping the last Arrow buffer. Neither operation
+    /// may panic, wait for capacity or require a backend thread.
+    #[must_use]
+    pub fn funded<G: Send + Sync + 'static>(
+        max_streams: usize,
+        max_batches: usize,
+        max_bytes: usize,
+        try_reserve: impl Fn(NonZeroUsize) -> Option<G> + Send + Sync + 'static,
+    ) -> Self {
+        let mut owner = Self::new(max_streams, max_batches, max_bytes);
+        owner.output.funding = Some(HostFunding(Arc::new(move |bytes| {
+            try_reserve(bytes).map(|lease| Box::new(WholeLease { _lease: lease }) as Grant)
+        })));
+        owner
+    }
+
+    /// Peak backing capacity across all plans sharing this owner since
+    /// construction. Scope the owner to one statement for a statement peak.
+    #[must_use]
+    pub fn peak_retained_bytes(&self) -> usize {
+        self.output.stats().peak_retained_bytes
+    }
+
+    /// Bind before cloning the owner for recorded runs.
+    #[must_use]
+    pub fn with_range_admission(mut self, ranges: &crate::range_admission::RangeAdmission) -> Self {
+        self.ranges = Some(ranges.clone());
+        self
+    }
+
+    #[must_use]
+    pub fn range_admission(&self) -> Option<&crate::range_admission::RangeAdmission> {
+        self.ranges.as_ref()
+    }
+
+    #[must_use]
+    pub fn active_streams(&self) -> usize {
+        self.streams.active.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn retained_batches(&self) -> usize {
+        self.output.stats().retained_batches
+    }
+
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.output.stats().retained_bytes
+    }
+
+    pub(crate) fn try_open(&self) -> Option<StreamPermit> {
+        // The counter publishes no data. Refuse instead of blocking a caller
+        // that may itself hold the final permit in a delivery callback.
+        self.streams
+            .active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.streams.max).then(|| n + 1)
+            })
+            .ok()?;
+        Some(StreamPermit(self.streams.clone()))
+    }
+}
+
+pub(crate) struct StreamPermit(Arc<StreamLimit>);
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The limit and the live charges of one class, or of one plan's output.
+/// Outside `Output` a "batch" is one credit.
+#[derive(Clone, Debug)]
+struct RetentionLimit {
+    funding: Option<HostFunding>,
     max_batches: usize,
     max_bytes: usize,
     usage: Arc<Mutex<VisibleBatchStats>>,
 }
 
-impl RetainedBatchBudget {
-    pub(crate) fn new(max_batches: usize, max_bytes: usize) -> Self {
+impl RetentionLimit {
+    fn new(max_batches: usize, max_bytes: usize) -> Self {
         Self {
             max_batches,
             max_bytes,
+            funding: None,
             usage: Arc::default(),
         }
     }
 
-    /// The owned reader supplies compact, Arrow-allocated transport arrays.
-    /// Charge full backing capacities once per batch, even for projected slices.
-    pub(crate) fn retain(&self, batch: RecordBatch) -> Result<RetainedBatch, RetainedBatchError> {
-        let (schema, columns, num_rows) = batch.into_parts();
-        let mut projections = HashMap::new();
-        let mut backing_buffers = HashSet::new();
-        let mut column_indices = Vec::with_capacity(columns.len());
-        let mut arrays = Vec::new();
-        let mut bytes = 0_usize;
-        let mut delivered_bytes = 0_u64;
-
-        for column in &columns {
-            let identity = Arc::as_ptr(column).cast::<()>();
-            if let Some(&index) = projections.get(&identity) {
-                column_indices.push(index);
-                continue;
-            }
-
-            let data = column.to_data();
-            if !matches!(
-                data.data_type(),
-                DataType::Boolean | DataType::Int32 | DataType::Int64 | DataType::Utf8
-            ) {
-                return Err(RetainedBatchError::UnsupportedType(
-                    data.data_type().clone(),
-                ));
-            }
-            let null_buffer = data.nulls().map(|nulls| nulls.inner().inner());
-            for buffer in data.buffers().iter().chain(null_buffer) {
-                delivered_bytes = delivered_bytes.saturating_add(buffer.len() as u64);
-                let capacity = buffer.capacity();
-                if backing_buffers.insert((buffer.data_ptr(), capacity)) {
-                    bytes = bytes
-                        .checked_add(capacity)
-                        .ok_or(RetainedBatchError::ByteCountOverflow)?;
-                }
-            }
-
-            let index = arrays.len();
-            projections.insert(identity, index);
-            column_indices.push(index);
-            arrays.push(data);
-        }
-
-        let reservation = self.reserve(bytes)?;
-        let arrays = arrays
-            .into_iter()
-            .map(|data| retain_array(data, &reservation))
-            .collect::<Result<Vec<_>, _>>()?;
-        let retained_columns = column_indices
-            .into_iter()
-            .map(|index| arrays[index].clone())
-            .collect();
-        let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
-        let batch = RecordBatch::try_new_with_options(schema, retained_columns, &options)?;
-        {
-            let mut usage = self
-                .usage
-                .lock()
-                .expect("retention accounting lock poisoned");
-            usage.delivered_buffer_bytes =
-                usage.delivered_buffer_bytes.saturating_add(delivered_bytes);
-        }
-        Ok(RetainedBatch {
-            batch,
-            _reservation: reservation,
-        })
-    }
-
-    pub(crate) fn stats(&self) -> VisibleBatchStats {
-        *self
-            .usage
-            .lock()
-            .expect("retention accounting lock poisoned")
-    }
-
-    pub(crate) fn check_batch_slot(&self) -> Result<(), RetainedBatchError> {
-        let usage = self
-            .usage
-            .lock()
-            .expect("retention accounting lock poisoned");
-        self.check_limits(&usage, 0)
+    fn stats(&self) -> VisibleBatchStats {
+        *crate::lock::lock(&self.usage)
     }
 
     fn check_limits(
@@ -220,62 +280,103 @@ impl RetainedBatchBudget {
         }
         Ok(())
     }
+}
 
-    fn reserve(&self, requested_bytes: usize) -> Result<Arc<Reservation>, RetainedBatchError> {
-        let mut usage = self
-            .usage
-            .lock()
-            .expect("retention accounting lock poisoned");
-        self.check_limits(&usage, requested_bytes)?;
+pub(crate) struct RetainedBatchBudget {
+    local: RetentionLimit,
+    shared: Option<RetentionLimit>,
+}
+
+impl RetainedBatchBudget {
+    pub(crate) fn new(max_batches: usize, max_bytes: usize) -> Self {
+        Self {
+            local: RetentionLimit::new(max_batches, max_bytes),
+            shared: None,
+        }
+    }
+
+    pub(crate) fn attach(&mut self, owner: &ReaderAdmission) {
+        self.shared = Some(owner.output.clone());
+    }
+
+    /// The owned reader supplies compact, Arrow-allocated transport arrays.
+    /// Charge full backing capacities once per batch, even for projected slices.
+    pub(crate) fn retain(&self, batch: RecordBatch) -> Result<RetainedBatch, RetainedBatchError> {
+        let projection = Projection::compact(batch)?;
+        let delivered_bytes = projection.delivered_bytes;
+        let (batch, reservation) = projection.fund(|bytes| {
+            reserve(
+                CreditClass::Output,
+                &self.local,
+                self.shared.as_ref(),
+                bytes,
+            )
+        })?;
+        {
+            let mut usage = crate::lock::lock(&self.local.usage);
+            usage.delivered_buffer_bytes =
+                usage.delivered_buffer_bytes.saturating_add(delivered_bytes);
+        }
+        Ok(RetainedBatch {
+            batch,
+            _reservation: reservation,
+        })
+    }
+
+    pub(crate) fn stats(&self) -> VisibleBatchStats {
+        self.local.stats()
+    }
+
+    pub(crate) fn check_batch_slot(&self) -> Result<(), RetainedBatchError> {
+        self.local.check_limits(&self.local.stats(), 0)?;
+        if let Some(pool) = &self.shared {
+            pool.check_limits(&pool.stats(), 0)?;
+        }
+        Ok(())
+    }
+}
+
+/// Charge `bytes` to a plan and its owner together, or to an owner alone.
+fn reserve(
+    class: CreditClass,
+    first: &RetentionLimit,
+    shared: Option<&RetentionLimit>,
+    bytes: usize,
+) -> Result<Credit, RetainedBatchError> {
+    // A lease acquired before the final checks drops after both
+    // guards on every refusal. Never invoke host code under a lock.
+    let mut host = None;
+    if let (Some(HostFunding(ask)), Some(size)) =
+        (&shared.unwrap_or(first).funding, NonZeroUsize::new(bytes))
+    {
+        for limit in std::iter::once(first).chain(shared) {
+            limit.check_limits(&limit.stats(), bytes)?;
+        }
+        host = Some(ask(size).ok_or(RetainedBatchError::HostUnavailable)?);
+    }
+    // Always lock private then shared. Check both before updating either,
+    // including the plan's peak. A preflight slot check alone can race.
+    let mut usage = crate::lock::lock(&first.usage);
+    first.check_limits(&usage, bytes)?;
+    let mut shared_usage = if let Some(pool) = shared {
+        let usage = crate::lock::lock(&pool.usage);
+        pool.check_limits(&usage, bytes)?;
+        Some(usage)
+    } else {
+        None
+    };
+    for usage in std::iter::once(&mut *usage).chain(shared_usage.as_deref_mut()) {
         usage.retained_batches += 1;
-        usage.retained_bytes += requested_bytes;
+        usage.retained_bytes += bytes;
         usage.peak_retained_bytes = usage.peak_retained_bytes.max(usage.retained_bytes);
-        Ok(Arc::new(Reservation {
-            usage: self.usage.clone(),
-            bytes: requested_bytes,
-        }))
     }
-}
-
-fn retain_array(
-    data: ArrayData,
-    reservation: &Arc<Reservation>,
-) -> Result<ArrayRef, RetainedBatchError> {
-    let nulls = data.nulls().map(|nulls| {
-        NullBuffer::new(BooleanBuffer::new(
-            retain_buffer(nulls.inner().inner().clone(), reservation),
-            nulls.offset(),
-            nulls.len(),
-        ))
-    });
-    let buffers = data
-        .buffers()
-        .iter()
-        .map(|buffer| retain_buffer(buffer.clone(), reservation))
-        .collect();
-    let retained = data.into_builder().buffers(buffers).nulls(nulls).build()?;
-    Ok(make_array(retained))
-}
-
-struct BufferOwner {
-    buffer: Buffer,
-    _reservation: Arc<Reservation>,
-}
-
-impl AsRef<[u8]> for BufferOwner {
-    fn as_ref(&self) -> &[u8] {
-        self.buffer.as_slice()
-    }
-}
-
-fn retain_buffer(buffer: Buffer, reservation: &Arc<Reservation>) -> Buffer {
-    // The owner follows Arrow's shared allocation through any shallow clone or
-    // slice. Each buffer shares the whole batch reservation to bound retained
-    // batches even when callers keep just one buffer from each.
-    Buffer::from(Bytes::from_owner(BufferOwner {
-        buffer,
-        _reservation: reservation.clone(),
-    }))
+    Ok(Credit::new(
+        class,
+        host,
+        first.usage.clone(),
+        shared.map(|pool| pool.usage.clone()),
+        bytes,
+    ))
 }
 
 #[cfg(test)]
@@ -293,6 +394,55 @@ mod tests {
     }
 
     #[test]
+    fn shared_byte_limit_survives_plan_drop_and_rejects_without_local_charge() {
+        let capacity = integers().column(0).to_data().buffers()[0].capacity();
+        let owner = ReaderAdmission::new(2, 3, capacity);
+        let mut first = RetainedBatchBudget::new(2, usize::MAX);
+        let mut second = RetainedBatchBudget::new(2, usize::MAX);
+        first.attach(&owner);
+        second.attach(&owner);
+        let batch = first.retain(integers()).unwrap();
+        let slice = batch.record_batch().column(0).slice(1, 1);
+        drop((batch, first));
+        assert_eq!(owner.retained_bytes(), capacity);
+        assert!(
+            matches!(second.retain(integers()), Err(RetainedBatchError::LimitExceeded { max_bytes, .. }) if max_bytes == capacity)
+        );
+        assert_eq!(second.stats(), VisibleBatchStats::default());
+        drop(slice);
+        assert!(second.retain(integers()).is_ok());
+        assert_eq!(owner.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_limits_admit_only_available_streams_and_batches_under_contention() {
+        let owner = ReaderAdmission::new(3, 2, usize::MAX);
+        let barrier = std::sync::Barrier::new(9);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let pool = owner.clone();
+                let gate = &barrier;
+                scope.spawn(move || {
+                    let mut budget = RetainedBatchBudget::new(1, usize::MAX);
+                    budget.attach(&pool);
+                    gate.wait();
+                    let permit = pool.try_open();
+                    let batch = permit.as_ref().and_then(|_| budget.retain(integers()).ok());
+                    gate.wait();
+                    gate.wait();
+                    drop((batch, permit));
+                });
+            }
+            barrier.wait();
+            barrier.wait();
+            let observed = (owner.active_streams(), owner.retained_batches());
+            barrier.wait();
+            assert_eq!(observed, (3, 2));
+        });
+        assert_eq!((owner.active_streams(), owner.retained_batches()), (0, 0));
+    }
+
+    #[test]
     fn statistics_separate_delivered_buffer_lengths_from_retained_capacity() {
         let budget = RetainedBatchBudget::new(1, usize::MAX);
         let source = integers();
@@ -307,6 +457,22 @@ mod tests {
         drop(column);
         assert_eq!(budget.stats().retained_bytes, 0);
         assert_eq!(budget.stats().peak_retained_bytes, capacity);
+    }
+
+    /// A host can drop a batch while it unwinds, where a second panic would
+    /// abort the process.
+    #[test]
+    fn a_poisoned_budget_still_takes_its_batches_back() {
+        let owner = ReaderAdmission::new(1, 1, usize::MAX);
+        let mut budget = RetainedBatchBudget::new(1, usize::MAX);
+        budget.attach(&owner);
+        let batch = budget.retain(integers()).unwrap();
+        for usage in [&budget.local.usage, &owner.output.usage] {
+            crate::test_poison::poison(|| usage.lock());
+        }
+        drop(batch);
+        assert_eq!(budget.stats().retained_bytes, 0);
+        assert!(budget.retain(integers()).is_ok());
     }
 
     #[test]
@@ -433,3 +599,12 @@ mod tests {
         assert!(budget.retain(empty).is_ok());
     }
 }
+
+#[cfg(test)]
+mod ownership_tests;
+
+#[cfg(test)]
+mod funding_tests;
+
+#[cfg(test)]
+mod port_tests;

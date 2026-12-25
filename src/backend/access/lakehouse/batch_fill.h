@@ -22,6 +22,8 @@
 
 #include "pg_datalake_core.h"
 
+extern Datum lakehouse_input_utf8(FmgrInfo *flinfo, const char *text, Oid typioparam, int32 typmod);
+
 /* Backend-local time spent filling successful scan slots, flushed at scan end. */
 extern bool lakehouse_read_profile_enabled;
 
@@ -64,6 +66,9 @@ lakehouse_slot_profile_flush(const LakehouseSlotProfile *profile)
 		pg_datalake_core_read_profile_slots(profile->ns, profile->rows);
 }
 
+/* PgDatalakeBatchColumn.kind for the native, widened int64 buffer. */
+#define LAKE_BATCH_INT64 2
+
 /* fast-path targets chosen per (kind, atttypid, typmod) */
 typedef enum LakehouseFastTarget
 {
@@ -81,6 +86,7 @@ typedef enum LakehouseFastTarget
 	LAKE_FAST_BYTEA,
 	LAKE_FAST_BPCHAR,
 	LAKE_FAST_NAME,
+	LAKE_FAST_DECIMAL64,
 } LakehouseFastTarget;
 
 typedef struct LakehouseBatchMap
@@ -89,6 +95,7 @@ typedef struct LakehouseBatchMap
 	FmgrInfo   *in_func;		/* fallback input function */
 	Oid			typioparam;
 	int32		typmod;
+	int32		decimal_scale;
 } LakehouseBatchMap;
 
 /*

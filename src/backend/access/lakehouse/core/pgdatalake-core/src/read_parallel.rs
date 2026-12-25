@@ -37,7 +37,7 @@ fn lookahead_windows() -> (Duration, Duration) {
 static TEST_LOOKAHEAD_WINDOWS_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Stretch both intervals for as long as it lives.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) struct LookaheadWindows(u64);
 
 #[cfg(test)]
@@ -52,12 +52,12 @@ pub(crate) fn test_lookahead_windows() -> Option<(Duration, Duration)> {
 }
 
 /// Stretches the read-ahead intervals for as long as it lives.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_lookahead_timeout(timeout_ms: u64, grace_ms: u64) -> LookaheadWindows {
     LookaheadWindows(TEST_LOOKAHEAD_WINDOWS_MS.swap((timeout_ms << 32) | grace_ms, Relaxed))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 impl Drop for LookaheadWindows {
     fn drop(&mut self) {
         TEST_LOOKAHEAD_WINDOWS_MS.store(self.0, Relaxed);
@@ -74,6 +74,7 @@ impl Drop for LookaheadWindows {
 /// and a reader that embeds it without PostgreSQL.
 static SKIP_FILE_HEAD: AtomicBool = AtomicBool::new(true);
 
+#[cfg(feature = "host-integration")]
 pub(crate) fn set_skip_file_head(enabled: bool) {
     SKIP_FILE_HEAD.store(enabled, Relaxed);
 }
@@ -90,17 +91,17 @@ thread_local! {
 
 /// Tests share one process and run in parallel, so a test forces the setting
 /// on its own thread and never writes the process-wide value.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) fn test_skip_file_head(enabled: bool) -> SkipFileHeadOverride {
     let previous = TEST_SKIP_FILE_HEAD.with(|forced| forced.replace(Some(enabled)));
     SkipFileHeadOverride(previous)
 }
 
 /// Restores the forcing that `test_skip_file_head` replaced.
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 pub(crate) struct SkipFileHeadOverride(Option<bool>);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 impl Drop for SkipFileHeadOverride {
     fn drop(&mut self) {
         TEST_SKIP_FILE_HEAD.with(|forced| forced.set(self.0));
@@ -146,6 +147,8 @@ impl Drop for FooterSlot {
 #[derive(Clone)]
 pub(crate) struct ParquetFooter {
     pub(crate) file_len: u64,
+    /// Data immediately before metadata, only when the suffix already covered it.
+    pub(crate) prefix: Bytes,
     pub(crate) bytes: Bytes,
 }
 
@@ -212,9 +215,12 @@ impl FileOpenQueue {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.stats.lookahead_discarded += self.ahead.len() as u64;
-        self.ahead.clear();
+        let ended = std::mem::take(&mut self.ahead);
+        self.stats.lookahead_discarded += ended.len() as u64;
         self.next_wave_start = 0;
+        // A footer can hold the last clone of its handle, whose end does
+        // real work: let it go only once the queue is empty.
+        drop(ended);
     }
 
     pub(crate) fn take(
@@ -325,7 +331,7 @@ async fn load_footer(
         io.declared_len(),
         Some(MAX_FOOTER_BYTES as u64),
         FooterFetch::Direct,
-        io.continued_file && io.read_window_growth != crate::parquet::ReadWindowGrowth::Off,
+        io.read_window_growth.prefetch_footer(io.continued_file),
     )
     .await?;
     Ok(footer.map(|footer| PreparedFooter {
@@ -364,7 +370,7 @@ pub(crate) const FOOTER_PREFETCH_MIN_FILE_LEN: u64 = 128 * 1024;
 ///
 /// When `prefetch_tail` is true and `declared_len` is at least
 /// `FOOTER_PREFETCH_MIN_FILE_LEN`, the initial range fetches
-/// `FOOTER_PREFETCH_BYTES` from the end of the file so ordinary footers land in
+/// up to `FOOTER_PREFETCH_BYTES` within the range grant so ordinary footers land in
 /// one GET; oversized metadata fetches only the missing prefix with zero
 /// duplicate bytes.
 ///
@@ -395,6 +401,8 @@ pub(crate) async fn read_footer(
         prefetch_tail && declared_len.is_some_and(|len| len >= FOOTER_PREFETCH_MIN_FILE_LEN);
     let tail_len = if use_prefetch {
         FOOTER_PREFETCH_BYTES
+            .min(io.range_ceiling())
+            .max(FOOTER_SIZE as u64)
     } else {
         FOOTER_SIZE as u64
     };
@@ -434,9 +442,11 @@ pub(crate) async fn read_footer(
     let footer_total = metadata_len + FOOTER_SIZE;
     if footer_total <= tail.len() {
         let start = tail.len() - footer_total;
+        let mut bytes = Bytes::from(tail.into_boxed_slice());
         return Ok(Some(ParquetFooter {
             file_len,
-            bytes: Bytes::copy_from_slice(&tail[start..]),
+            prefix: bytes.split_to(start),
+            bytes,
         }));
     }
     let missing_len = tail_offset - footer_offset;
@@ -447,6 +457,7 @@ pub(crate) async fn read_footer(
     footer.extend_from_slice(&tail);
     Ok(Some(ParquetFooter {
         file_len,
+        prefix: Bytes::new(),
         bytes: Bytes::from(footer),
     }))
 }
@@ -511,6 +522,39 @@ mod tests {
             .unwrap();
         assert!(footer.is_none());
         assert_eq!(queue.stats().lookahead_started, 0);
+    }
+
+    /// The footers read ahead can hold the last clone of their handles. A
+    /// panic as one ends must not leave the old position for the next scan.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn a_panic_while_rewinding_leaves_an_empty_lookahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = FileOpenQueue::new(3);
+        FOOTER_SLOTS.fetch_add(1, Relaxed);
+        queue.next_wave_start = 2;
+        queue.ahead.push_back((
+            1,
+            PreparedFooter {
+                io: StorageIo::test_remote_handle(
+                    Box::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+                    "remote:test-rewind-panic",
+                ),
+                key: "data.parquet".into(),
+                footer: ParquetFooter {
+                    file_len: 0,
+                    prefix: Bytes::new(),
+                    bytes: Bytes::new(),
+                },
+                slot: FooterSlot,
+            },
+        ));
+        crate::test_fault::arm("read handle end");
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.reset()));
+        assert!(ended.is_err() && crate::test_fault::fired());
+        assert!(queue.ahead.is_empty());
+        assert_eq!(queue.next_wave_start, 0);
+        assert_eq!(queue.stats().lookahead_discarded, 1);
     }
 
     /// A `file://` store that counts its HEADs. In `object_store` 0.14 a
@@ -863,6 +907,26 @@ mod tests {
         // Exactly ONE cache miss (1 GET) and ZERO HEADs.
         assert_eq!(cache.counters(), (0, 1));
         assert_eq!(heads.load(Ordering::Relaxed), 0);
+
+        // A smaller parent still permits a usable suffix.
+        let owner = crate::published_reader::RangeAdmission::new(1, 4096).unwrap();
+        let bounded = io.clone().with_cancellation(
+            crate::published_reader::ReadCancellation::default().with_range_admission(&owner),
+        );
+        let tail = bounded
+            .read(read_footer(
+                &bounded,
+                "large.parquet",
+                Some(large_bytes.len() as u64),
+                None,
+                FooterFetch::Direct,
+                true,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows_of(&tail), rows as i64);
+        assert_eq!(owner.stats().peak_bytes, 4096);
+        assert_eq!(owner.stats().admitted, 1);
 
         // 2. Small object (< 128 KiB): stays on exact 2-GET footer path even
         //    when prefetch_tail is true (no data-page over-read).

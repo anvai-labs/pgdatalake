@@ -1,0 +1,18 @@
+{
+  "identities": [
+    {
+      "name": "quickstart",
+      "credentials": [
+        {
+          "accessKey": "quickstart",
+          "secretKey": "quickstart-password"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    },
+    {
+      "name": "anonymous",
+      "actions": []
+    }
+  ]
+}

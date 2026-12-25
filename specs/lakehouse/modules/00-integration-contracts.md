@@ -1,5 +1,15 @@
 # Shared module contracts
 
+**Package names · 2026-12-13.** [Anvai Lake I/O](06a-release-contract.md#anvai-lake-io-distribution-boundary)
+names the proposed portable project. A consumer declares Reader or Writer
+operations independently, and optional Frame operations
+([06h](06h-lake-io-frame.md), 2026-12-17) separately from both. A source pin identifies code. Only a matching
+host, operation and profile receipt can establish support.
+
+The proposed [run-input foundation](01d-run-input-foundation.md) carries these identities across restartable published reads. A normal statement can hold the same decision locally. Modules 01/02 retain live handles and the host owns its run lifetime.
+
+The proposed discovery result carries the source's observed schema and locator. A host separately supplies an enrolled binding and a current grant for the published pin or protected output. [Catalog interface and source precedence](01a-catalog-contract.md) · [Decision vectors](fixtures/catalog-contract-v1.json)
+
 For published scan admission, result ownership, residuals and adapter release gates use the [embedded reader contract](02d-embedded-published-reader.md) and its [versioned vector](fixtures/embedded-reader-v1.json).
 
 The [write receipt contract](03a-client-receipts.md) adds customer write handles, selected-pin proof and timeout semantics. The [release manifest](06a-release-contract.md) versions those capabilities for downstream consumers. Both are proposed interfaces. Existing local ledger and Rust provider symbols retain their current meanings.

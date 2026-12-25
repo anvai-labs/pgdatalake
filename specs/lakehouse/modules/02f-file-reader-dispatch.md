@@ -1,6 +1,13 @@
 # Physical file readers and their planning contract
 
+*(2026-12-22: no new work starts on new file encodings under this module until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
+
 Anvai Lake admits published work at three boundaries. The host authorizes the statement and selects its visibility cut. The Iceberg planner binds the snapshot, field IDs, applicable deletes and surviving file inventory. The physical reader consumes an already authorized file handle. A future table protocol can supply a different inventory. A future row codec can consume entries in an Iceberg inventory. Each has its own qualification gate. [Architecture](../01-architecture.md) · [Admitted published work](02d-embedded-published-reader.md)
+
+**2026-12-14 · [Anvai Lake I/O](06e-lake-io-transition.md#component-and-format-boundaries).**
+Reader accepts a protocol-checked inventory or a separately authorized
+immutable file set. A direct file profile still needs its own evidence.
+Never fall back to raw Parquet on a table planning failure.
 
 ## Current read support
 
@@ -145,8 +152,9 @@ non-null quantity counts and integer sums independently on the pinned source
 and copy. PostgreSQL must reproduce every group. Trino's file paths also
 identify precisely which Parquet objects can contain a match.
 
-Each arm first runs an untimed EXPLAIN ANALYZE. Six timed rounds then use all
-six orders of the three arms. Each timing uses a fresh PostgreSQL backend,
+Each arm first runs an untimed EXPLAIN ANALYZE. Three timed rounds then use the
+three cyclic orders of the three arms, so each arm runs first, second and third
+once ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Each timing uses a fresh PostgreSQL backend,
 serial scans and JIT off. The client clock covers query execution and fetching
 the grouped rows. The signed loopback proxy counts object response bodies
 including metadata and manifests. Lakekeeper REST calls are outside that
@@ -157,7 +165,7 @@ untimed plans, raw samples, reader settings and digest of `lakehouse.so` in
 the fixture's local PostgreSQL installation. A replay creates a fresh v3 pin
 from the retained source snapshot. [Reproduction fixture](../../../src/test/lakehouse/fixtures/managed-cut-pruning-scale.py)
 
-The following medians use 108 measured statements across the two scales.
+The following medians were recorded before RULES §10 with six rounds in all six orders: 108 measured statements across the two scales.
 Arrows compare the managed scan with pruning off and on. The pruned FDW
 matched managed-on file coverage, GET counts and response bytes in every
 sample. MB are decimal. Only GETs were observed during the measured statements.
@@ -197,7 +205,8 @@ python3 src/test/lakehouse/fixtures/managed-cut-pruning-scale.py --scale sf10 --
 The fixed-coverage control compares the managed Custom Scan and FDW on the
 same authorized v3 pin. Each reads every projected row, applies the same SQL
 filter and produces the same ordered groups as the pinned Trino source.
-Eight balanced rounds per scale exercise both readers, each with
+One balanced block of four rounds per scale (the RULES §10 exception for this
+four-condition design) exercises both readers, each with
 `lakehouse.read_profile` on and off. All four conditions must have identical
 multisets of successful signed request methods, object paths, ranges, HTTP
 statuses and body lengths. The time columns use medians from fresh, serial
@@ -210,7 +219,7 @@ slot storage. Native batch timing includes waits. The managed exact-cut
 path has no outer `scan_open_ns` timer, although its catalog and manifest
 phases can report work. [Timing contract](../21-cache-performance-plan.md)
 
-The unprofiled client medians below use eight executions per cell. The
+The unprofiled client medians below were recorded before RULES §10 with eight executions per cell. The
 slot column is the median measured with profiling enabled before ANALYZE.
 Only the managed relation received new statistics. The unchanged FDW ran
 alongside it in alternating order after maintenance.
@@ -299,3 +308,80 @@ File pruning precedes row-codec admission in the unscoped Iceberg reader. For ex
 The mixed-format fixture uses Trino to write an integer Parquet file, promote the Iceberg field to long, then write a Parquet file in the same partition containing adjacent keys above 2⁵³. A separate partition contains an Avro data file as an unsupported input. On one pin the partition predicate excludes Avro and the signed integer bounds exclude the old Parquet file. PostgreSQL must return both matching bigint rows, as Trino does, and issue zero data requests to either excluded file. Full COUNT, a scan of the unsupported partition and a LIMIT admitting both formats must fail before any data-file request. [Executable fixture](../../../src/test/lakehouse/fixtures/fdw-count-check.py)
 
 PostgreSQL's dynamic statistics provider owns table-wide estimates, its planning-cycle cache and planner hooks. The provider and the per-file scan share the integer metric decoder. Only per-file execution evidence can exclude a file. The dynamic provider's statistics head and the operator's metadata row estimate follow one admission rule: each declines scoped attachments before origin I/O and treats an unsupported unfiltered inventory as unavailable, the inventory being validated before any manifest count is consumed. When both modes are enabled, the dynamic provider owns the fetch for that plan. Required scan admission enforces codec support. The mixed-format fixture checks plain EXPLAIN, actual rows, request paths and the required-codec controls across all four combinations of statistics and row-estimate mode. [Planner statistics sources](06d-planner-statistics-sources.md) · [Original combined-tree reproduction](https://github.com/anvai-labs/pgdatalake/pull/238#issuecomment-7590792185)
+
+## Superseded
+
+2026-12-17 · The pruning comparison ran six timed rounds over all six arm orders, and the profile comparison eight balanced rounds. RULES §10 caps a run at three timed samples per arm: pruning now runs the three cyclic orders, and profiling one balanced block of four, the named exception.
+
+## Direct Parquet input · 2026-12-21
+
+First embedded profile, one independently authorized in-memory object.
+The host grants **all physical rows**, funds the complete input and
+supplies an expected length and SHA-256 from trusted evidence. The
+Reader takes ownership of the byte vector, checks the pin before
+parsing the footer and retains the immutable bytes for the stream.
+No pathname, catalog, shared cache entry or table pin grants access.
+Reopening a replaced object requires fresh evidence. A checksum of
+untrusted input supplied alongside it cannot establish authorization.
+
+Use the shared physical Parquet batch decoder, ignore embedded Arrow
+schema hints, and expose a flat name projection in request order. An
+empty projection list here selects all fields. Reject ambiguous names,
+missing projections and unsupported types. Honor the existing decode
+batch setting and cancellation. A failed stream cannot resume. This
+profile avoids a second full copy for already resident jobs. It cannot
+prune remote transfers or bound the host's input allocation. Streaming
+remote admission, file-set selection and cross-open caching remain
+separate gates under [06e](06e-lake-io-transition.md).
+
+### One object per data-file handle · 2026-12-21
+
+Before decoding a direct file or table row file, reject a nonempty
+[Parquet column chunk path](https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift)
+in any row group, including a later or unprojected chunk. Relative
+offsets in another file can coincide with valid bytes in this object.
+Neither applying those offsets locally nor opening the referenced path
+is safe. A metadata summary needs a separate metadata role and grants
+for its data members. An absent or empty path names no other object.
+
+### Standalone set reads · 2026-12-21
+
+Use the [06e inventory](06e-lake-io-transition.md) and a fixed expected
+physical schema. Validate projection before loading. Open one resident
+file at a time through a host callback that checks the current grant even
+on a cache hit. Check its pin, full field list (including unselected
+columns) and footer count before delivery. Check decoded counts as well.
+Use the projected generation schema for the stream contract. Every returned
+batch must have that schema, including host-bound schema metadata. Never
+recover those annotations from a file's embedded Arrow schema.
+Stop permanently on cancellation, denied access, replacement or schema
+drift. The host owns in-flight callback cancellation and retained batches.
+An empty set issues no load. No listing or table fallback is permitted.
+
+### Pinned manifest input · 2026-12-21
+
+Read a [v1 direct manifest](06e-lake-io-transition.md) only under a
+host-supplied generation, independent pin and limits. Bind the expected
+root before loading any member. Validate the complete ordered inventory
+before decoding data. Part names are derived locally. A manifest cannot
+request another storage route or an arbitrary object name.
+
+For an admitted whole Parquet file, reserve one exact input buffer after
+the response length matches the grant. Read local bytes into it directly
+or append checked network chunks. Refuse truncation and excess before
+decode. This applies with and without the PostgreSQL memory ledger.
+Charge transport chunks, decoder scratch and batches separately. Never
+reserve a provider-selected length solely because it appears in a header.
+
+A published scan must observe both the original handle's interrupt and
+its own cancellation while awaiting the provider, including during body
+delivery. Cancellation ends the wait on the caller's thread. Return one
+interruption and then EOF. Opening the manifest precedes the scan and
+retains its own deadline. Local synchronous reads and CPU work observe
+cancellation at cooperative boundaries.
+
+For an exact remote Parquet body, require a single whole HTTP response
+(200 without Content-Range) through the existing transport proof. A 206
+can return the original digest and length as a prefix of a larger object.
+Reject it before decoding, without an extra HEAD. A local file has no
+HTTP envelope and still requires its full length and the pinned bytes.

@@ -18,15 +18,11 @@ Run with PG* and psql pointing to a disposable fork cluster.
 """
 import json
 import os
-import re
 import subprocess
 import sys
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
 from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -36,6 +32,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 # catalog requests and, on a backend's first look, a walk to a statement.
 # The default source itself is pinned once, through `sql_default`.
 from publication_fixture import PSQL, sql as sql_default, sql_recorded as sql  # noqa: E402
+from validation_origin import revocable_origins  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 
@@ -43,67 +40,11 @@ PARALLEL = ("SET max_parallel_workers_per_gather = 2; "
             "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
             "SET min_parallel_table_scan_size = 0; "
             "SET min_parallel_index_scan_size = 0; ")
-PARALLEL4 = ("SET max_parallel_workers_per_gather = 4; "
+PARALLEL4 = ("SET max_parallel_workers_per_gather = 4; SET lakehouse.scan_parallelism = 5; "
              "SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
              "SET min_parallel_table_scan_size = 0; "
              "SET min_parallel_index_scan_size = 0; ")
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
-
-
-@contextmanager
-def revocable_origins(objects):
-    """Fake catalog + object store whose paths can be dynamically denied (403)
-    to exercise #100 per-handle authorization under parallel fan-out."""
-    calls = []
-    denied = set()
-
-    class Origin(BaseHTTPRequestHandler):
-        def respond(self):
-            calls.append((self.command, self.path))
-            if self.command in {"POST", "PUT", "DELETE"}:
-                self.send_error(405)
-                return
-            if self.path in denied or any(self.path.endswith(s) for s in denied):
-                self.send_error(403)
-                return
-            if self.path not in objects:
-                self.send_error(404)
-                return
-            data = objects[self.path]
-            size = len(data)
-            byte_range = self.headers.get("Range")
-            if byte_range:
-                match = re.fullmatch(r"bytes=(\d+)-(\d*)", byte_range)
-                if not match or int(match[1]) >= size:
-                    self.send_error(416)
-                    return
-                start = int(match[1])
-                end = min(int(match[2]) + 1, size) if match[2] else size
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
-                data = data[start:end]
-            else:
-                self.send_response(200)
-            self.send_header("ETag", '"fixture"')
-            self.send_header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            if self.command == "GET":
-                self.wfile.write(data)
-
-        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = respond
-
-        def log_message(self, *_args):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
-        worker = Thread(target=server.serve_forever)
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}", calls, denied
-        finally:
-            server.shutdown()
-            worker.join()
 
 
 def gather_is_inner(plan, outer_rel, inner_rel):
@@ -164,6 +105,17 @@ def exercise(db, directory):
                 OPTIONS (table '{db}.events');
             ANALYZE events;
         """)
+        # Serial reference.
+        serial = sql(db, "SET max_parallel_workers_per_gather = 0; "
+                         "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
+        n_serial_gets = len(calls)
+
+        scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
+        from scan_parallelism import check_budget
+        expected_workers = check_budget(db, scan, serial)
+        if not expected_workers:
+            return
+
         # The default source (module 06d) sizes a table ANALYZE never touched
         # from its metadata: the plan has a Gather, and planning cost two
         # catalog requests — the configuration and the load-table — and no scan.
@@ -182,12 +134,6 @@ def exercise(db, directory):
             "planning's catalog requests under the default source", calls[n_before:])
         sql(db, "DROP FOREIGN TABLE events_raw")
 
-        # Serial reference.
-        serial = sql(db, "SET max_parallel_workers_per_gather = 0; "
-                         "SELECT count(*), sum(score), count(DISTINCT label) FROM events")
-        n_serial_gets = len(calls)
-
-        scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
         plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) " + scan)
         assert "Gather" in plan and "Foreign Scan on events" in plan, plan
         assert "Workers Launched" not in plan  # plain EXPLAIN; ANALYZE below proves launch
@@ -324,11 +270,15 @@ def exercise(db, directory):
         one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         assert len(one_load) == 1, ("one leader loadTable for two scans of one table"
                                     " under the defaults", one_load)
-        n_before = len(calls)
-        assert sql(db, PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; " + two) == str(total)
-        two_loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
-        assert len(two_loads) == 2, ("one leader loadTable per foreign scan with the scope off",
-                                     two_loads)
+        # With the scope off each scan asks for its table, whatever
+        # lakehouse.table_max_age says: a statement that shares nothing keeps
+        # no table answer either (spec 23 §4).
+        scope_off = PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; "
+        for age, loads in (("0", 2), ("'5min'", 2)):
+            n_before = len(calls)
+            assert sql(db, scope_off + f"SET lakehouse.table_max_age = {age}; " + two) == str(total)
+            got = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
+            assert len(got) == loads, ("leader loadTable requests with the scope off", age, got)
         # Rescan: the Gather over the foreign scan is the INNER side of a
         # nested loop, restarted once per outer row; each pass reads the whole
         # table again.  (With statistics the planner makes the 3-row table the
@@ -492,17 +442,15 @@ def exercise(db, directory):
              "refetch per stored object", walked)
         assert sql(db, PARALLEL + validate + skip_head) == serial
 
-        # S0-1: compute_parallel_worker scaling — 4 allowed workers on the
-        # 6-file (240k-row / 2400-page) table must plan and launch 4 workers
-        # rather than capping at a hardcoded 2.
+        # S0-1: request up to four workers and a leader.
         plan4 = sql(db, PARALLEL4 + "EXPLAIN (COSTS OFF) " + scan)
-        assert "Workers Planned: 4" in plan4, plan4
+        assert f"Workers Planned: {expected_workers}" in plan4, plan4
         analyze4 = sql(db, PARALLEL4 + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
-        assert "Workers Launched: 4" in analyze4, analyze4
+        assert f"Workers Launched: {expected_workers}" in analyze4, analyze4
         assert sql(db, PARALLEL4 + scan) == serial
 
-        # S0-2: DSM worker-true server_origin_stats() on the fork (stock
-        # 1.1-fdw does not ship the diagnostic SQL surface).  Reset in session
+        # S0-2: DSM worker-true server_origin_stats() on the fork (the stock
+        # package does not ship the diagnostic SQL surface).  Reset in session
         # A, run a worker-only parallel scan (leader opted out) in session B,
         # and read from a brand-new session C: server_origin_stats() must match
         # the exact wire GET counts across leader + workers, while session C's
@@ -514,7 +462,7 @@ def exercise(db, directory):
             n0 = len(calls)
             analyzed_dsm = sql(db, PARALLEL4 + "SET parallel_leader_participation = off; "
                                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
-            assert "Workers Launched: 4" in analyzed_dsm, analyzed_dsm
+            assert f"Workers Launched: {expected_workers}" in analyzed_dsm, analyzed_dsm
             wire = calls[n0:]
             wire_parquet_gets = sum(1 for (m, p) in wire if m == "GET" and p.endswith(".parquet"))
             wire_meta_gets = sum(1 for (m, p) in wire if m == "GET" and p in metadata)

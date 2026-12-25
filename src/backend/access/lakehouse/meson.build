@@ -40,11 +40,15 @@ lakehouse_sources = files(fs.read('stock/SHARED_SOURCES').split())
 lakehouse_sources += files(
   'tableam.c',
   'publisher.c',
+  'orphan_report.c',
+  'publish_policy.c',
   'managed_credentials.c',
   'managed_lookup.c',
   'managed_send.c',
   'managed_count.c',
   'managed_scan.c',
+  'helper_source.c',
+  'scan_helper_admission.c',
   'managed_identity.c',
   'managed_ddl.c',
   'telemetry.c',
@@ -99,24 +103,7 @@ if host_system == 'darwin'
 endif
 
 install_data(
-  ['lakehouse.control', 'lakehouse--1.0.sql',
-   'lakehouse--1.1.sql', 'lakehouse--1.0--1.1.sql',
-   'lakehouse--1.2.sql', 'lakehouse--1.1--1.2.sql',
-   'lakehouse--1.3.sql', 'lakehouse--1.2--1.3.sql', 'lakehouse--1.3--1.4.sql',
-   'lakehouse--1.4--1.5.sql', 'lakehouse--1.5--1.6.sql', 'lakehouse--1.6--1.7.sql',
-   'lakehouse--1.7--1.8.sql', 'lakehouse--1.8--1.9.sql',
-   'lakehouse--1.9--1.10.sql', 'lakehouse--1.10--1.11.sql',
-   'lakehouse--1.11--1.12.sql', 'lakehouse--1.12--1.13.sql',
-   'lakehouse--1.13--1.14.sql', 'lakehouse--1.14--1.15.sql',
-   'lakehouse--1.15--1.16.sql', 'lakehouse--1.16--1.17.sql',
-   'lakehouse--1.17--1.18.sql', 'lakehouse--1.18--1.19.sql',
-   'lakehouse--1.19--1.20.sql',
-   'lakehouse--1.20--1.21.sql', 'lakehouse--1.21--1.22.sql', 'lakehouse--1.22--1.23.sql', 'lakehouse--1.23--1.24.sql', 'lakehouse--1.24--1.25.sql', 'lakehouse--1.25--1.26.sql',
-   'lakehouse--1.26--1.27.sql', 'lakehouse--1.27--1.28.sql', 'lakehouse--1.28--1.29.sql', 'lakehouse--1.29--1.30.sql', 'lakehouse--1.30--1.31.sql', 'lakehouse--1.31--1.32.sql', 'lakehouse--1.32--1.33.sql', 'lakehouse--1.33--1.34.sql', 'lakehouse--1.34--1.35.sql', 'lakehouse--1.35--1.36.sql',
-   'lakehouse--1.36--1.37.sql', 'lakehouse--1.37--1.38.sql',
-   'lakehouse--1.38--1.39.sql', 'lakehouse--1.39--1.40.sql',
-   'lakehouse--1.40--1.41.sql', 'lakehouse--1.41--1.42.sql',
-   'lakehouse--1.42--1.43.sql'],
+  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--0.7--0.8.sql', 'lakehouse--1.48--0.1.sql'],
   install_dir: dir_data_extension,
 )
 
@@ -129,7 +116,8 @@ tests += {
   'sd': meson.project_source_root() / 'src/test/regress/lakehouse',
   'bd': meson.current_build_dir(),
   'regress': {
-    'sql': ['version', 'scan_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats'],
+    'sql': ['version', 'scan_files', 'file_inventory', 'rewrite_data_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'cte_pivot', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher',
+      'publish_policy', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats'],
     'test_kwargs': {'timeout': 120},
     'deps': [lakehouse],
   },

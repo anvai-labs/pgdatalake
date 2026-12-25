@@ -7,13 +7,14 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
-#include "catalog/pg_collation_d.h"
+#include "access/stratnum.h"
+#include "access/transam.h"
+#include "catalog/pg_opfamily_d.h"
+#include "utils/array.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
-#include "commands/explain_format.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
-#include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_namespace_d.h"
 #include "utils/syscache.h"
@@ -36,18 +37,26 @@
 #include "utils/typcache.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/timestamp.h"
 #include "utils/guc.h"
+#include "utils/guc_tables.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/cost.h"
 #include "utils/json.h"
 
 #include "lakehouse_fdw.h"
+#include "pg_compat.h"
+#include "scan_report.h"
 #include "batch_fill.h"
+#include "cte_pred_pushdown.h"
 #include "pg_datalake_core.h"
+#include "read_planning.h"
 
 /*
  * COUNT(*) elision (spec 15 §6.6) is GATED OFF (spec 16, "COUNT must be
@@ -190,6 +199,10 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 	if (stage != UPPERREL_GROUP_AGG)
 		return;
+#if LAKEHOUSE_PG_HAS_GROUP_RTE
+	if (lakehouse_group_estimates && root->parse->havingQual)
+		lakehouse_estimate_group_paths(root, input_rel, output_rel);
+#endif
 	if (!fdw_count_wanted(root, input_rel, &rte))
 		return;
 
@@ -234,7 +247,10 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 	path = create_foreign_upper_path(root, output_rel,
 									 target,
 									 1 /* rows: exactly one answer */ ,
-									 0, 0.0 /* startup */ ,
+#if PG_VERSION_NUM >= 180000
+									 0, /* disabled nodes */
+#endif
+									 0.0 /* startup */ ,
 									 10.0 /* total: manifest sum, cached */ ,
 									 NIL, NULL,
 									 NIL /* fdw_restrictinfo */ ,
@@ -269,18 +285,50 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
 bool		lakehouse_cache_enabled = true;
+static int	cache_max_kb = 256 * 1024;
 static bool lakehouse_transport_pool = false;
-bool		lakehouse_read_coalescing = true;
-static bool lakehouse_skip_file_head = true;
-static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_OFF;
+bool		lakehouse_read_coalescing = PG_DATALAKE_COALESCING_DEFAULT;
+bool		lakehouse_skip_file_head = true;
+static int	manifest_validation_concurrency = 1;
+static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
+
+/* Whether a backend keeps each catalog's configuration response (spec 23 §4). */
+static bool lakehouse_cache_catalog_config;
+static int	lakehouse_catalog_config_ttl;
+int			lakehouse_catalog_concurrency = PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT;
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+static int	lakehouse_table_max_age = PG_DATALAKE_TABLE_MAX_AGE_DEFAULT;
+
+static void
+assign_table_max_age(int seconds, void *extra)
+{
+	pg_datalake_table_answers_max_age_set(seconds);
+}
+#endif
 static int	lakehouse_reuse_max_bytes = PG_DATALAKE_REUSE_MAX_BYTES_DEFAULT;
-bool		lakehouse_parallel_small_ranges = false;
-int			lakehouse_range_prefetch_concurrency = 4;
-int			lakehouse_read_window_growth = PG_DATALAKE_WINDOW_BUDGETED;
+bool		lakehouse_parallel_small_ranges = PG_DATALAKE_PARALLEL_RANGES_DEFAULT;
+int			lakehouse_range_prefetch_concurrency = PG_DATALAKE_RANGE_PREFETCH_DEFAULT;
+static int	lakehouse_decode_batch_rows = PG_DATALAKE_BATCH_ROWS_DEFAULT;
+int			lakehouse_read_window_growth;
 bool		lakehouse_read_profile_enabled = false;
 bool		lakehouse_rowgroup_pruning = true;
-static double lakehouse_plan_rows_scale = 1.0;
-static double lakehouse_plan_rows_max = 1e12;
+
+static void
+assign_cache_capacity(int kb, void *extra)
+{
+	pg_datalake_core_cache_init((int64) kb * 1024);
+}
+
+void
+lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
+{
+	policy->window_mode = lakehouse_read_window_growth;
+	policy->parallel_ranges = lakehouse_parallel_small_ranges;
+	policy->cache_enabled = lakehouse_cache_enabled;
+	policy->join_pruning = lakehouse_join_key_pruning;
+	policy->rowgroup_pruning = lakehouse_rowgroup_pruning;
+	policy->read_coalescing = lakehouse_read_coalescing;
+}
 
 static void
 assign_cache_enabled(bool enabled, void *extra)
@@ -312,10 +360,8 @@ assign_read_coalescing(bool enabled, void *extra)
 	pg_datalake_core_read_coalescing_set_enabled(enabled);
 }
 
-#define LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT (16 * 1024)
-
-static int	parquet_range_gap_bytes = LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT;
-static int	parquet_whole_group_threshold_bps = 10000;
+static int	parquet_range_gap_bytes = PG_DATALAKE_GROUP_GAP_DEFAULT;
+static int	parquet_whole_group_threshold_bps = PG_DATALAKE_GROUP_PREFETCH_OFF;
 
 static void
 assign_parquet_range_gap(int bytes, void *extra)
@@ -336,6 +382,12 @@ assign_skip_file_head(bool enabled, void *extra)
 }
 
 static void
+assign_manifest_validation_concurrency(int width, void *extra)
+{
+	pg_datalake_core_manifest_validation_set_width(width);
+}
+
+static void
 assign_reuse_metadata(int mode, void *extra)
 {
 	pg_datalake_core_reuse_metadata_set_mode(mode);
@@ -345,6 +397,24 @@ static void
 assign_reuse_max_bytes(int bytes, void *extra)
 {
 	pg_datalake_core_reuse_max_bytes_set(bytes);
+}
+
+static void
+assign_catalog_config_ttl(int ms, void *extra)
+{
+	pg_datalake_core_catalog_config_ttl_set(ms);
+}
+
+static void
+assign_catalog_config_cache(bool enabled, void *extra)
+{
+	pg_datalake_core_catalog_config_cache_set(enabled);
+}
+
+static void
+assign_decode_batch_rows(int rows, void *extra)
+{
+	pg_datalake_core_set_decode_batch_rows(rows);
 }
 
 static void
@@ -376,6 +446,8 @@ lakehouse_fdw_plan_guc_init(void)
 	static const struct config_enum_entry reuse_metadata_options[] = {
 		{"off", PG_DATALAKE_REUSE_METADATA_OFF, false},
 		{"validate", PG_DATALAKE_REUSE_METADATA_VALIDATE, false},
+		{"auto", PG_DATALAKE_REUSE_METADATA_AUTO, false},
+		{"auto_prefix", PG_DATALAKE_REUSE_METADATA_AUTO_PREFIX, false},
 		{NULL, 0, false}
 	};
 
@@ -385,6 +457,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{"on", PG_DATALAKE_WINDOW_ON, false},
 		{"auto", PG_DATALAKE_WINDOW_AUTO, false},
 		{"budgeted", PG_DATALAKE_WINDOW_BUDGETED, false},
+		{"bulk", PG_DATALAKE_WINDOW_BULK, false},
 		{"0", PG_DATALAKE_WINDOW_OFF, true},
 		{"of", PG_DATALAKE_WINDOW_OFF, true},
 		{"f", PG_DATALAKE_WINDOW_OFF, true},
@@ -410,7 +483,7 @@ lakehouse_fdw_plan_guc_init(void)
 	lakehouse_commit_guc_init();
 	lakehouse_stage_guc_init();
 	DefineCustomEnumVariable("lakehouse.plan_rows_mode",
-							 "Foreign-table row estimates: \"default\" uses local statistics, \"metadata\" enables operator remote estimates.",
+							 "Foreign-table row estimates when dynamic statistics are inactive (lakehouse.stats_source = recorded, or before the planner hook loads): \"default\" uses local statistics, \"metadata\" enables operator remote estimates.",
 							 NULL,
 							 &lakehouse_plan_rows_mode,
 							 PLAN_ROWS_DEFAULT,
@@ -424,6 +497,17 @@ lakehouse_fdw_plan_guc_init(void)
 							 1.0, 0.0001, 1e6,
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
+	lakehouse_instance_cache_guc_init();
+	DefineCustomIntVariable("lakehouse.cache_max_bytes",
+							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
+							NULL,
+							&cache_max_kb,
+							256 * 1024, 32 * 1024,
+							4 * 1024 * 1024,
+							PGC_USERSET,
+							GUC_UNIT_KB,
+							NULL, assign_cache_capacity, NULL);
+
 	DefineCustomBoolVariable("lakehouse.cache_enabled",
 							 "Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters).",
 							 NULL,
@@ -442,21 +526,26 @@ lakehouse_fdw_plan_guc_init(void)
 							 "Overlap bounded small Parquet ranges requested for one batch.",
 							 NULL,
 							 &lakehouse_parallel_small_ranges,
-							 false,
+							 PG_DATALAKE_PARALLEL_RANGES_DEFAULT,
 							 PGC_USERSET, 0,
 							 NULL, assign_parallel_small_ranges, NULL);
+	DefineCustomIntVariable("lakehouse.scan_parallelism",
+							"Maximum lakehouse scan decoders: the leader with its workers, or helpers alone.",
+							"Reserve one available CPU. Zero uses all remaining CPUs, one selects serial scans.",
+							&lakehouse_scan_parallelism, 4, 0, 1025,
+							PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomIntVariable("lakehouse.range_prefetch_concurrency",
 							"Maximum concurrent bounded Parquet range-window requests per open file after continuation.",
 							NULL,
 							&lakehouse_range_prefetch_concurrency,
-							4, 1, PG_DATALAKE_RANGE_PREFETCH_MAX,
+							PG_DATALAKE_RANGE_PREFETCH_DEFAULT, 1, PG_DATALAKE_RANGE_PREFETCH_MAX,
 							PGC_USERSET, 0,
 							NULL, assign_range_prefetch_concurrency, NULL);
 	DefineCustomBoolVariable("lakehouse.read_coalescing",
 							 "Coalesce adjacent Parquet ranges for eligible FDW batches.",
 							 NULL,
 							 &lakehouse_read_coalescing,
-							 true,
+							 PG_DATALAKE_COALESCING_DEFAULT,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_coalescing, NULL);
 	DefineCustomBoolVariable("lakehouse.skip_file_head",
@@ -469,17 +558,25 @@ lakehouse_fdw_plan_guc_init(void)
 	DefineCustomIntVariable("lakehouse.parquet_range_gap_bytes",
 							"Maximum extra bytes between demanded Parquet ranges in a continued row group.",
 							NULL, &parquet_range_gap_bytes,
-							LAKEHOUSE_PARQUET_RANGE_GAP_DEFAULT, 0, 64 * 1024,
+							PG_DATALAKE_GROUP_GAP_DEFAULT, 0, PG_DATALAKE_GROUP_GAP_MAX,
 							PGC_SUSET, 0, NULL, assign_parquet_range_gap, NULL);
 	DefineCustomIntVariable("lakehouse.parquet_whole_group_threshold_bps",
 							"Allow whole row-group reads above this compressed-byte coverage in basis points.",
-							NULL, &parquet_whole_group_threshold_bps, 10000, 0, 10000,
+							NULL, &parquet_whole_group_threshold_bps,
+							PG_DATALAKE_GROUP_PREFETCH_OFF, 0, PG_DATALAKE_GROUP_PREFETCH_OFF,
 							PGC_SUSET, 0, NULL, assign_parquet_whole_group_threshold, NULL);
+	DefineCustomIntVariable("lakehouse.manifest_validation_concurrency",
+							"Maximum simultaneous retained manifest checks per interruptible auto_prefix scan.",
+							NULL,
+							&manifest_validation_concurrency,
+							1, 1, PG_DATALAKE_MANIFEST_VALIDATION_MAX,
+							PGC_USERSET, 0,
+							NULL, assign_manifest_validation_concurrency, NULL);
 	DefineCustomEnumVariable("lakehouse.reuse_metadata",
-							 "What a statement reuses of the metadata objects earlier statements fetched: \"off\" fetches every metadata.json, manifest list and manifest whole; \"validate\" asks the provider with a one-byte conditional GET before serving the bytes it holds, and never serves them without the provider's 304 (spec 23 §6).",
-							 NULL,
+							 "Choose automatic S3 metadata validation, explicit conditional validation, or off.",
+							 "Auto checks one byte, object length and ETag. Auto_prefix checks up to 2 KiB with If-Match. Validate requires qualified conditional GET behavior.",
 							 &lakehouse_reuse_metadata,
-							 PG_DATALAKE_REUSE_METADATA_OFF,
+							 PG_DATALAKE_REUSE_METADATA_AUTO,
 							 reuse_metadata_options,
 							 PGC_USERSET, 0,
 							 NULL, assign_reuse_metadata, NULL);
@@ -496,12 +593,55 @@ lakehouse_fdw_plan_guc_init(void)
 	 * is applied by the hook. Either way the cap is the setting's now.
 	 */
 	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
+	DefineCustomBoolVariable("lakehouse.cache_catalog_config",
+							 "Whether a backend keeps each catalog's configuration response from one statement to the next.",
+							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
+							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: it does not decide "
+							 "whether a statement loads its table" LAKEHOUSE_IF_ANSWERS_KEPT(" (lakehouse.table_max_age does)") ". A configuration that carries storage keys is never kept; a load-table request "
+							 "that fails drops what was kept; when it failed under a kept or lent configuration with 404, the walk asks again at once "
+							 "and loads once more. A change of the catalog's storage settings "
+							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
+							 &lakehouse_cache_catalog_config,
+							 PG_DATALAKE_CATALOG_CONFIG_DEFAULT,
+							 PGC_USERSET, 0,
+							 NULL, assign_catalog_config_cache, NULL);
+	DefineCustomIntVariable("lakehouse.catalog_config_ttl",
+							"Maximum time to reuse a REST catalog configuration across statements.",
+							"Zero disables retention. Changes clear this backend's configurations. Table loads and statement sharing are independent.",
+							&lakehouse_catalog_config_ttl,
+							pg_datalake_core_catalog_config_max_ms(), 0, pg_datalake_core_catalog_config_max_ms(),
+							PGC_USERSET, GUC_UNIT_MS, NULL, assign_catalog_config_ttl, NULL);
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+	DefineCustomIntVariable("lakehouse.table_max_age",
+							"Maximum time a backend uses a table's catalog answer across statements.",
+							"Within it a statement makes no load-table request for a table it read recently. Any commit or table creation "
+							"this instance sends to a catalog ends every kept answer at once; a commit by another engine can go unseen "
+							"by a read for this long. Only a SELECT the client sent, with built-in functions and types alone and nothing volatile, that reads no system catalog and no table through another extension's code, uses a kept answer. Zero asks the catalog on every statement. Changes drop the backend's answers.",
+							&lakehouse_table_max_age,
+							PG_DATALAKE_TABLE_MAX_AGE_DEFAULT, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
+							PGC_USERSET, GUC_UNIT_S, NULL, assign_table_max_age, NULL);
+#endif
+	DefineCustomIntVariable("lakehouse.catalog_concurrency",
+							"Maximum table lookups one statement has in flight at once.",
+							"When a query level over several lakehouse tables is planned, their catalog lookups are sent together, this many at a time; "
+							"each table's statistics walk then takes its answer. The requests are the walks' own. One sends them one after another.",
+							&lakehouse_catalog_concurrency,
+							PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT, 1, PG_DATALAKE_CATALOG_CONCURRENCY_MAX,
+							PGC_USERSET, 0, NULL, NULL, NULL);
 	lakehouse_file_open_guc_init();
+	DefineCustomIntVariable("lakehouse.decode_batch_rows",
+							"Target rows in a Parquet decode batch for new scans.",
+							"Larger pulls can increase memory use and cancellation latency.",
+							&lakehouse_decode_batch_rows,
+							PG_DATALAKE_BATCH_ROWS_DEFAULT,
+							PG_DATALAKE_BATCH_ROWS_DEFAULT, PG_DATALAKE_BATCH_ROWS_MAX,
+							PGC_SUSET, 0, NULL, assign_decode_batch_rows, NULL);
+	lakehouse_read_window_growth = pg_datalake_core_read_window_growth_default();
 	DefineCustomEnumVariable("lakehouse.read_window_growth",
-							 "Choose bounded Parquet read-window growth on continued demand within a projected chunk.",
+							 "Choose bounded Parquet read windows. Bulk favors full scans and can read ahead on the first file.",
 							 NULL,
 							 &lakehouse_read_window_growth,
-							 PG_DATALAKE_WINDOW_BUDGETED,
+							 pg_datalake_core_read_window_growth_default(),
 							 read_window_modes,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_window_growth, NULL);
@@ -513,7 +653,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, assign_read_profile, NULL);
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
-							 "Predicate-based pruning (file bounds/partitions AND row-group stats) when a translated predicate exists; rows are always re-checked locally. Off = no plan-time pruning at all.",
+							 "Enable predicate-based file and row-group pruning and eligible projection paths on certified managed cuts. Rows are rechecked locally.",
 							 NULL,
 							 &lakehouse_rowgroup_pruning,
 							 true,
@@ -527,46 +667,6 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 	lakehouse_agg_pullup_guc_init();
-}
-
-static bool
-count_aggregate_walker(Node *node, void *context)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, Aggref))
-	{
-		Aggref	   *agg = (Aggref *) node;
-
-		return agg->aggstar;
-	}
-	return expression_tree_walker(node, count_aggregate_walker, context);
-}
-
-/*
- * Is this parse a trivial SELECT count(*) over exactly one relation with
- * no quals? The FDW count-elision upper path sizes that shape as one row
- * itself, and its fixture pins the catalog LOAD count during count
- * fallback (spec 16): a plan-time metadata session would consume the
- * first stale LOAD and shift the observed reload sequence. Skip sizing
- * for that shape — the metadata is dead weight there.
- */
-static bool
-parse_is_trivial_count(Query *parse)
-{
-	if (parse->commandType != CMD_SELECT || parse->hasAggs == false)
-		return false;
-	if (list_length(parse->rtable) != 1 || parse->jointree == NULL ||
-		list_length(parse->jointree->fromlist) != 1 ||
-		parse->jointree->quals != NULL ||
-		parse->groupClause != NIL || parse->havingQual != NULL)
-		return false;
-	if (!IsA(linitial(parse->jointree->fromlist), RangeTblRef))
-		return false;
-	if (list_length(parse->targetList) != 1)
-		return false;
-	return expression_returns_set((Node *) parse->targetList) == false &&
-		count_aggregate_walker((Node *) parse->targetList, NULL);
 }
 
 /*
@@ -638,38 +738,88 @@ planner_metadata_rows(Oid foreigntableid, const char *selector, int64 *rows_out)
 	return available;
 }
 
+/*
+ * The foreign face's sizing strategies (read_planning.h).  The argument is
+ * the foreign table's OID; the snapshot is the query's selector for it.
+ *
+ * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
+ * record count sizes the table, analyzed or not, so a table ANALYZE never
+ * touched is sized for a parallel scan too.
+ */
+static bool
+fdw_stats_rows(PlannerInfo *root, RelOptInfo *baserel, void *arg, int64 *rows)
+{
+	return lakehouse_stats_rel_rows(*(Oid *) arg,
+									query_snapshot_selector(root, baserel),
+									rows);
+}
+
+/*
+ * A count the count path serves plans no statistics walk and no metadata
+ * estimate: that path answers from the manifests, so the table's size is
+ * dead weight in either mode (spec 23 §4). fdw_trivial_count_of keys on the
+ * FROM clause, as the count path does, so a count through a pulled-up view
+ * or subquery is skipped too. This is the foreign face's whole count
+ * decline: the shared template takes none. The managed face's
+ * (managed_is_trivial_count, the range-table test) is not nested in this
+ * one: it takes the count through a subquery, and not a wrapped count
+ * (count(*) + 1, a cast, a FILTER), which reads the rows and is sized
+ * here.
+ */
+static bool
+fdw_count_elides(PlannerInfo *root, RelOptInfo *baserel)
+{
+	return fdw_trivial_count_of(root, baserel);
+}
+
+static bool
+fdw_dynamic_eligible(PlannerInfo *root, RelOptInfo *baserel, void *arg)
+{
+	return !fdw_count_elides(root, baserel);
+}
+
+static const LakehouseReadSizer fdw_dynamic_sizer = {
+	.eligible = fdw_dynamic_eligible,
+	.snapshot_rows = fdw_stats_rows,
+};
+
+/*
+ * The operator's metadata mode: a superuser's isolated profiling estimate,
+ * fetched from the provider at plan time.
+ */
+static bool
+fdw_metadata_eligible(PlannerInfo *root, RelOptInfo *baserel, void *arg)
+{
+	return superuser() && !fdw_count_elides(root, baserel);
+}
+
+static bool
+fdw_metadata_rows(PlannerInfo *root, RelOptInfo *baserel, void *arg,
+				  int64 *rows)
+{
+	return planner_metadata_rows(*(Oid *) arg,
+								 query_snapshot_selector(root, baserel), rows);
+}
+
+static const LakehouseReadSizer fdw_metadata_sizer = {
+	.eligible = fdw_metadata_eligible,
+	.snapshot_rows = fdw_metadata_rows,
+};
+
 void
 lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 							Oid foreigntableid)
 {
 	bool		dynamic = lakehouse_stats_dynamic();
 
-	/*
-	 * Dynamic statistics (spec 19 §6.5, stats tiering): the snapshot's own
-	 * record count sizes the table, analyzed or not, so a table ANALYZE never
-	 * touched is sized for a parallel scan too. Same exclusions as the
-	 * operator's metadata mode below.
-	 */
+	/* the level's tables, asked for together before its first walk */
+	if (dynamic)
+		lakehouse_stats_batch_level(root, true);
 	if (dynamic &&
-		baserel->reloptkind == RELOPT_BASEREL &&
-		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
-		!parse_is_trivial_count(root->parse))
+		lakehouse_read_size(root, baserel, &fdw_dynamic_sizer, &foreigntableid))
 	{
-		int64		rows;
-
-		if (lakehouse_stats_rel_rows(foreigntableid,
-									 query_snapshot_selector(root, baserel),
-									 &rows) &&
-			rows >= 0 && (double) rows <= lakehouse_plan_rows_max)
-		{
-			double		scaled = (double) rows * lakehouse_plan_rows_scale;
-
-			baserel->tuples = scaled;
-			baserel->pages = Max(1, (int) Min(scaled / 100.0,
-											  (double) INT_MAX));
-			set_baserel_size_estimates(root, baserel);
-			return;
-		}
+		set_baserel_size_estimates(root, baserel);
+		return;
 	}
 
 	/* Serving plans use the PostgreSQL catalog without origin I/O. */
@@ -679,32 +829,16 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 		return;
 	}
 
-	/* Both optional estimates would fetch the same unfiltered inventory. */
-	if (!dynamic && lakehouse_plan_rows_mode == PLAN_ROWS_METADATA && superuser() &&
-		baserel->reloptkind == RELOPT_BASEREL &&
-		(!OidIsValid(baserel->userid) || baserel->userid == GetUserId()) &&
-		!parse_is_trivial_count(root->parse))
+	/*
+	 * Both optional estimates would fetch the same unfiltered inventory, so
+	 * metadata mode is consulted only when dynamic statistics are off.  A
+	 * declined or failed fetch keeps core's rows=1000 default (fail-safe).
+	 */
+	if (!dynamic && lakehouse_plan_rows_mode == PLAN_ROWS_METADATA &&
+		lakehouse_read_size(root, baserel, &fdw_metadata_sizer, &foreigntableid))
 	{
-		int64		rows;
-
-		if (planner_metadata_rows(foreigntableid,
-								  query_snapshot_selector(root, baserel), &rows) &&
-			(double) rows <= lakehouse_plan_rows_max)
-		{
-			double		scaled = (double) rows * lakehouse_plan_rows_scale;
-
-			/*
-			 * tuples drives set_baserel_size_estimates (quals selectivity
-			 * applies on top); pages feeds the foreign-scan cost in
-			 * GetForeignPaths (~100 rows per page-equivalent)
-			 */
-			baserel->tuples = scaled;
-			baserel->pages = Max(1, (int) Min(scaled / 100.0,
-											  (double) INT_MAX));
-			set_baserel_size_estimates(root, baserel);
-			return;
-		}
-		/* fall through: fail-safe keeps core's rows=1000 default */
+		set_baserel_size_estimates(root, baserel);
+		return;
 	}
 
 	/*
@@ -715,43 +849,35 @@ lakehouse_GetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 }
 
-/*
- * The number of processes a partial path's work is spread over.  Mirrors
- * core's get_parallel_divisor (costsize.c), which is not exported: the
- * leader's share shrinks as workers are added.  Shared with managed_scan.c.
- */
-double
-lakehouse_parallel_divisor(Path *path)
-{
-	double		parallel_divisor = path->parallel_workers;
-
-	if (parallel_leader_participation)
-	{
-		double		leader_contribution = 1.0 - (0.3 * path->parallel_workers);
-
-		if (leader_contribution > 0)
-			parallel_divisor += leader_contribution;
-	}
-	return parallel_divisor;
-}
-
 void
 lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 						  Oid foreigntableid)
 {
 	ForeignPath *path;
-	Cost		total_cost;
+	LakehouseReadCost cost;
+	LakehousePartialShape shape;
+
+	/* The shared read model prices the scan (read_planning.h). */
+	cost = lakehouse_read_cost(baserel->rows, baserel->pages);
 
 	/*
-	 * One simple scan path; no pushdown yet (quals evaluated locally by the
-	 * executor — doc 06 §4 pushdown lands as its own slice).
+	 * Parameterized by the relation's lateral references, as core's SeqScan
+	 * is (createplan replaces them with nestloop Params).  No partial path
+	 * then: core offers none for a lateral relation either.
 	 */
-	total_cost = 10.0 * baserel->pages +
-		10.0 * baserel->rows * cpu_operator_cost;
-	path = create_foreignscan_path(root, baserel, NULL,
-								   baserel->rows, 0,
-								   0.0, total_cost,
-								   NIL, NULL, NULL, NIL, NIL);
+	{
+		ParamPathInfo *ppi = get_baserel_parampathinfo(root, baserel,
+													   baserel->lateral_relids);
+
+		path = create_foreignscan_path(root, baserel, NULL,
+									   ppi ? ppi->ppi_rows : baserel->rows,
+#if PG_VERSION_NUM >= 180000
+									   0,	/* disabled nodes */
+#endif
+									   cost.startup_cost, cost.total_cost,
+									   NIL, baserel->lateral_relids, NULL,
+									   NIL, NIL);
+	}
 
 	/*
 	 * The serial scan never runs inside a parallel section (spec 22 follow-up
@@ -776,7 +902,7 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	 * per the path invariant (PostgreSQL asserts partial paths only on
 	 * parallel-safe rels — 13-review #7).
 	 */
-	if (!baserel->consider_parallel)
+	if (!baserel->consider_parallel || !bms_is_empty(baserel->lateral_relids))
 		return;
 
 	/*
@@ -795,56 +921,26 @@ lakehouse_GetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	if (fdw_trivial_count_of(root, baserel))
 		return;
 
+	/*
+	 * The shared model decides whether and how wide (a small table still gets
+	 * one worker for Parallel Hash; read_planning.c).  The serial path above
+	 * stays parallel_safe = false, so workers never run without the leader's
+	 * DSM plan export.  parallel_aware: workers get the DSM hook and claim
+	 * tasks atomically.
+	 */
+	if (lakehouse_read_partial_shape(baserel, &shape))
 	{
-		int			parallel_workers;
-		bool		small_partial = false;
+		ForeignPath *partial;
 
-		parallel_workers = compute_parallel_worker(baserel, baserel->pages, -1,
-												   max_parallel_workers_per_gather);
-		if (parallel_workers == 0 &&
-			max_parallel_workers_per_gather > 0 &&
-			baserel->rel_parallel_workers != 0)
-		{
-			/*
-			 * Small foreign tables (below min_parallel_table_scan_size) still
-			 * need a parallel-aware partial path so a larger parallel fact
-			 * scan can join them via Parallel Hash Join (joinpath.c requires
-			 * innerrel->partial_pathlist != NIL for Parallel Hash, while the
-			 * serial path above must stay parallel_safe = false so workers
-			 * never run without the leader's DSM plan export).
-			 *
-			 * Keep total_cost undivided by parallel_divisor: a standalone
-			 * scan or aggregate on this small table then strictly prefers the
-			 * serial path (Gather adds parallel_setup_cost on top of the full
-			 * scan cost), while dividing rows by divisor lets
-			 * final_cost_hashjoin recover the exact full inner row count for
-			 * ExecChooseHashTableSize().
-			 */
-			parallel_workers = 1;
-			small_partial = true;
-		}
-		if (parallel_workers > 0)
-		{
-			ForeignPath *partial;
-			double		divisor;
-
-			partial = create_foreignscan_path(root, baserel, NULL,
-											  baserel->rows, 0,
-											  0.0, total_cost,
-											  NIL, NULL, NULL, NIL, NIL);
-			partial->path.parallel_workers = parallel_workers;
-
-			/*
-			 * parallel_aware: workers get the DSM hook and claim tasks
-			 * atomically
-			 */
-			partial->path.parallel_aware = true;
-			divisor = lakehouse_parallel_divisor(&partial->path);
-			partial->path.rows = clamp_row_est(baserel->rows / divisor);
-			partial->path.total_cost = small_partial ? total_cost :
-				total_cost / divisor;
-			add_partial_path(baserel, &partial->path);
-		}
+		partial = create_foreignscan_path(root, baserel, NULL,
+										  baserel->rows,
+#if PG_VERSION_NUM >= 180000
+										  0,	/* disabled nodes */
+#endif
+										  cost.startup_cost, cost.total_cost,
+										  NIL, NULL, NULL, NIL, NIL);
+		lakehouse_read_cost_partial(&partial->path, baserel, cost, &shape);
+		add_partial_path(baserel, &partial->path);
 	}
 }
 
@@ -873,42 +969,40 @@ operator_is_builtin(Oid opno)
 }
 
 /*
- * Non-deterministic collations (case/accent-insensitive) make PG's text
- * equality broader than byte equality — pushing `name = 'APPLE'` as a
- * byte-eq prunes files that DO contain matches under the collation
- * (live-verified: ground truth 1 row, returned 0). Deterministic
- * collations define equality as byte equality, so eq pushdown is safe.
+ * PostgreSQL's text equality is byte equality exactly for a deterministic
+ * collation: texteq() compares the bytes when the locale is deterministic.
+ * A non-deterministic collation (case/accent-insensitive) makes equality
+ * broader, so pushing `name = 'APPLE'` as byte equality prunes files that
+ * DO contain matches under the collation (live-verified: ground truth 1
+ * row, returned 0). PostgreSQL keeps the flag for every collation; the
+ * default collation of a database is always deterministic. Without a
+ * collation PostgreSQL cannot compare text at all: the comparison stays
+ * local, so that it raises its error.
  */
 static bool
 collation_is_deterministic(Oid collid)
 {
-	HeapTuple	tp;
-	Form_pg_collation collform;
-	bool		det;
-
-	if (collid == InvalidOid || collid == DEFAULT_COLLATION_OID)
-		return true;			/* implicit / deterministic database default */
-	tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(collid));
-	if (!HeapTupleIsValid(tp))
-		return false;
-	collform = (Form_pg_collation) GETSTRUCT(tp);
-	det = collform->collisdeterministic;
-	ReleaseSysCache(tp);
-	return det;
+	return OidIsValid(collid) && lakehouse_collation_is_deterministic(collid);
 }
 
 /*
  * Ordering (lt/le/gt/ge) pushdown compares byte order on the Rust side
- * (spec-wise deterministic for Iceberg strings). Only the collations
- * DEFINED as byte order (C) may push — a locale-ordered column
+ * (spec-wise deterministic for Iceberg strings). Ask PostgreSQL where its
+ * own comparison is by bytes: varstr_cmp() calls memcmp() exactly when the
+ * locale's collate_is_c is set. That holds for the "C" and "POSIX"
+ * collations and for a named collation with either locale under the libc
+ * provider, for every collation of the builtin provider, and for the
+ * default collation of a database under the libc provider with LC_COLLATE
+ * "C" or "POSIX", or under the builtin provider.
+ * Any other locale orders by its rules: a locale-ordered column
  * (en-US-x-icu) has rows where 'apple' < 'B' holds locally while every
  * byte comparison says otherwise (live-verified: ground truth 2 rows,
- * returned 0).
+ * returned 0). Text without a collation stays local, as above.
  */
 static bool
 collation_is_byte_ordered(Oid collid)
 {
-	return collid == C_COLLATION_OID || collid == InvalidOid;
+	return OidIsValid(collid) && lakehouse_collation_is_c(collid);
 }
 
 /*
@@ -959,12 +1053,108 @@ append_json_string(StringInfo buf, const char *s)
 }
 
 /*
+ * IN is normally planned as Var = ANY (constant array). Restrict this
+ * path to the built-in integer B-tree equality operator for the actual
+ * operand pair. The executor retains the original SQL expression.
+ */
+static char *
+translate_integer_membership(ScalarArrayOpExpr *op, TupleDesc tupdesc, Index bound_relid)
+{
+	Var		   *var;
+	Const	   *con;
+	Form_pg_attribute attr;
+	Oid			elem;
+	ArrayType  *array;
+	Datum	   *items;
+	int			n;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	StringInfoData out;
+
+	if (!op->useOr || list_length(op->args) != 2 ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Const) ||
+		op->opno >= FirstNormalObjectId)
+		return NULL;
+	var = linitial_node(Var, op->args);
+	con = lsecond_node(Const, op->args);
+	if (var->varlevelsup != 0 || var->varattno <= 0 || var->varattno > tupdesc->natts ||
+		(bound_relid && (Index) var->varno != bound_relid) ||
+		(var->vartype != INT4OID && var->vartype != INT8OID) ||
+		con->constisnull || (con->consttype != INT2ARRAYOID &&
+							 con->consttype != INT4ARRAYOID && con->consttype != INT8ARRAYOID))
+		return NULL;
+	attr = TupleDescAttr(tupdesc, var->varattno - 1);
+	elem = get_element_type(con->consttype);
+	if (attr->attisdropped || attr->atttypid != var->vartype ||
+		op->opno != get_opfamily_member(INTEGER_BTREE_FAM_OID, var->vartype, elem, BTEqualStrategyNumber))
+		return NULL;
+
+	array = DatumGetArrayTypeP(con->constvalue);
+	if (ARR_NDIM(array) != 1 || ARR_DIMS(array)[0] < 1 || ARR_DIMS(array)[0] > 64 ||
+		ARR_ELEMTYPE(array) != elem || ARR_HASNULL(array))
+		return NULL;
+	get_typlenbyvalalign(elem, &typlen, &typbyval, &typalign);
+	deconstruct_array(array, elem, typlen, typbyval, typalign, &items, NULL, &n);
+	initStringInfo(&out);
+	appendStringInfoString(&out, "{\"op\":\"in\",\"field\":");
+	append_json_string(&out, NameStr(attr->attname));
+	appendStringInfo(&out, ",\"type\":\"%s\",\"value\":[", var->vartype == INT8OID ? "long" : "int");
+	for (int i = 0; i < n; i++)
+	{
+		int64		value = elem == INT8OID ? DatumGetInt64(items[i]) :
+			elem == INT4OID ? DatumGetInt32(items[i]) : DatumGetInt16(items[i]);
+
+		if (var->vartype == INT4OID && (value < PG_INT32_MIN || value > PG_INT32_MAX))
+			return NULL;
+		appendStringInfo(&out, "%s" INT64_FORMAT, i ? "," : "", value);
+	}
+	appendStringInfoString(&out, "]}");
+	return out.data;
+}
+
+/*
+ * The text PostgreSQL prints a finite numeric in: an optional minus, digits,
+ * and at most one point that digits follow. At most 38 digits, which is what
+ * the reader can count, beside the zero PostgreSQL prints before a point.
+ */
+static bool
+plain_decimal(const char *text)
+{
+	const char *p = text;
+	int			digits = 0;
+	bool		point = false;
+
+	if (*p == '-')
+		p++;
+	if (p[0] == '0' && p[1] == '.')
+		p++;
+	for (; *p; p++)
+	{
+		if (*p == '.')
+		{
+			if (point)
+				return false;
+			point = true;
+		}
+		else if (*p >= '0' && *p <= '9')
+			digits++;
+		else
+			return false;
+	}
+	return digits > 0 && digits <= 38 && p[-1] != '.';
+}
+
+/*
  * Translate one Var-op-Const qual clause into the ScanPredicate JSON the
  * Rust side understands (slice 15). Returns NULL for anything we cannot
  * translate — those quals stay local (executor-evaluated, correct but
- * not pruning). Integer constants retain their numeric values.
- * Temporal and floating-point comparisons stay local. Text types push
- * only under the collation rules above; ALL other types (whose
+ * not pruning). Integer constants retain their numeric values. A date
+ * column pushes against a finite date constant, as days since 1970, and a
+ * timestamp column of either kind against a finite constant of its own
+ * kind, as microseconds. A numeric column pushes against a finite numeric
+ * constant, as decimal text. Floating-point comparisons stay local. Text
+ * types push only under the collation rules above; ALL other types (whose
  * output functions are arbitrary user code and whose semantics the
  * byte-order pruner cannot model) stay local — pushdown eligibility
  * must not call user-defined output functions.
@@ -983,6 +1173,8 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	Node	   *a1;
 	Node	   *a2;
 
+	if (IsA(expr, ScalarArrayOpExpr))
+		return translate_integer_membership((ScalarArrayOpExpr *) expr, tupdesc, bound_relid);
 	if (!IsA(expr, OpExpr))
 		return NULL;
 	op = (OpExpr *) expr;
@@ -1059,6 +1251,14 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	{
 		Oid			typid = exprType((Node *) con);
 
+		/*
+		 * The reader compares signed integers. xid also has operators against
+		 * an integer constant, and those compare unsigned.
+		 */
+		if ((typid == INT2OID || typid == INT4OID || typid == INT8OID) &&
+			var->vartype != INT2OID && var->vartype != INT4OID && var->vartype != INT8OID)
+			return NULL;
+
 		switch (typid)
 		{
 			case INT2OID:
@@ -1074,18 +1274,105 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 									 (long long) DatumGetInt64(con->constvalue));
 				break;
 			case DATEOID:
+
+				/*
+				 * A date column against a finite date, in days since 1970 and
+				 * marked as a date, so that the reader cannot take it for a
+				 * plain number. PostgreSQL orders dates as their day numbers.
+				 */
+				{
+					DateADT		date = DatumGetDateADT(con->constvalue);
+
+					if (var->vartype != DATEOID || DATE_NOT_FINITE(date))
+						return NULL;
+					value_buf = psprintf("{\"date\":%d}",
+										 date + (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE));
+					break;
+				}
 			case TIMESTAMPOID:
 			case TIMESTAMPTZOID:
+
+				/*
+				 * A timestamp column against a finite constant of its own
+				 * kind, in microseconds since 1970 and marked as a timestamp,
+				 * so that the reader cannot take it for a plain number or for
+				 * a date. PostgreSQL keeps both kinds as microseconds since
+				 * 2000 and compares them as integers, whatever the session's
+				 * time zone and DateStyle. A comparison of one kind with the
+				 * other goes through the session's time zone and stays local.
+				 * So does a constant too near the end of the range to count
+				 * from 1970. A column declared with fewer than six digits
+				 * behind the point keeps its comparisons here as well:
+				 * PostgreSQL rounds each of its values to that many digits
+				 * before it compares, so the stored microseconds decide
+				 * nothing.
+				 */
+				{
+					Timestamp	ts = DatumGetTimestamp(con->constvalue);
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, var->varattno - 1);
+					int64		micros;
+
+					if (var->vartype != typid ||
+						TIMESTAMP_NOT_FINITE(ts) ||
+						(attr->atttypmod >= 0 && attr->atttypmod < 6) ||
+						pg_add_s64_overflow(ts,
+											((int64) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE)) * USECS_PER_DAY,
+											&micros))
+						return NULL;
+					value_buf = psprintf("{\"timestamp\":" INT64_FORMAT "}",
+										 micros);
+					break;
+				}
 			case FLOAT4OID:
 			case FLOAT8OID:
 
 				/*
-				 * A bare JSON number cannot prove temporal units, time zone
-				 * or typmod rounding. Float pruning also needs the SQL
-				 * precision and PostgreSQL's ordering of NaNs. Keep these
-				 * comparisons local until the contract carries them.
+				 * Float pruning needs the SQL precision and PostgreSQL's
+				 * ordering of NaNs. Keep these comparisons local until the
+				 * contract carries them.
 				 */
 				return NULL;
+			case NUMERICOID:
+
+				/*
+				 * A numeric column against a finite numeric constant, in the
+				 * text PostgreSQL prints it with and marked as a decimal: its
+				 * digits count 10^scale to a unit, which no layer can tell
+				 * from a plain number. PostgreSQL compares numerics by their
+				 * values, whatever scale each was written with. NaN and the
+				 * infinities print as words, and stay local. A column
+				 * declared with a scale has it sent along: PostgreSQL rounds
+				 * every value to that scale before it compares, so the reader
+				 * decides only where the file counts that same scale.
+				 */
+				{
+					Oid			outfn;
+					bool		isvarlen;
+					const char *raw;
+					int32		typmod = TupleDescAttr(tupdesc, var->varattno - 1)->atttypmod;
+					int			scale;
+
+					getTypeOutputInfo(NUMERICOID, &outfn, &isvarlen);
+					raw = OidOutputFunctionCall(outfn, con->constvalue);
+					if (!plain_decimal(raw))
+						return NULL;
+					if (typmod < (int32) VARHDRSZ)
+					{
+						value_buf = psprintf("{\"decimal\":\"%s\"}", raw);
+						break;
+					}
+
+					/*
+					 * The low eleven bits, signed; no file has a negative
+					 * scale.
+					 */
+					scale = (((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024;
+					if (scale < 0)
+						return NULL;
+					value_buf = psprintf("{\"decimal\":\"%s\",\"column_scale\":%d}",
+										 raw, scale);
+					break;
+				}
 			case TEXTOID:
 			case VARCHAROID:
 			case NAMEOID:
@@ -1102,11 +1389,20 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 					bool		coll_ok;
 					StringInfoData buf;
 
+					/*
+					 * Remote comparisons use UTF-8 bytes and ordering. The
+					 * comparison runs in the operator's input collation,
+					 * which need not be the column's own: a constant's
+					 * explicit COLLATE overrides that, and so does a constant
+					 * of a type with another collation, such as name.
+					 */
+					if (GetDatabaseEncoding() != PG_UTF8)
+						return NULL;
 					ordering = strcmp(json_op, "eq") != 0;
 					if (ordering)
-						coll_ok = collation_is_byte_ordered(var->varcollid);
+						coll_ok = collation_is_byte_ordered(op->inputcollid);
 					else
-						coll_ok = collation_is_deterministic(var->varcollid);
+						coll_ok = collation_is_deterministic(op->inputcollid);
 					if (!coll_ok)
 						return NULL;	/* stay local: collation semantics are
 										 * not byte semantics */
@@ -1143,19 +1439,6 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 }
 
 /*
- * Single shared rows -> relpages heuristic (100 rows/page, clamped to
- * INT_MAX because pg_class.relpages is int32).  Used by fdw_plan.c,
- * fdw_analyze.c, and tableam.c.
- */
-BlockNumber
-lakehouse_relpages_from_rows(double rows)
-{
-	if (rows <= 0)
-		return 0;
-	return (BlockNumber) Max(1, (int) Min(rows / 100.0, (double) INT_MAX));
-}
-
-/*
  * lakehouse_projection_attrs:
  *		Attribute numbers referenced by a scan, from the already-pulled
  *		attribute bitmap (pull_varattnos over the path target and the scan
@@ -1178,6 +1461,43 @@ lakehouse_projection_attrs(Bitmapset *used_attrs)
 										   member + FirstLowInvalidHeapAttributeNumber);
 	}
 	return projection_attrs;
+}
+
+
+static bool
+clause_mentions_other_rel(Node *node, void *context)
+{
+	Index		relid = *(Index *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return ((Var *) node)->varlevelsup != 0 ||
+			(Index) ((Var *) node)->varno != relid;
+	if (IsA(node, PlaceHolderVar))
+		return true;
+	return expression_tree_walker(node, clause_mentions_other_rel, context);
+}
+
+/*
+ * The clauses that mention no relation but `relid`: only these may become a
+ * scan's Iceberg predicate.  A lateral reference stays an outer relation's
+ * Var until createplan replaces it with a nestloop Param, and the predicate
+ * translator matches a Var by attribute number alone, so an outer
+ * `t.x = 5` would otherwise prune this table's files by its own column x.
+ */
+List *
+lakehouse_clauses_of_rel(List *clauses, Index relid)
+{
+	List	   *own = NIL;
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		if (!clause_mentions_other_rel((Node *) lfirst(lc), &relid))
+			own = lappend(own, lfirst(lc));
+	}
+	return own;
 }
 
 /*
@@ -1230,8 +1550,15 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	TupleDesc	tupdesc;
 	Bitmapset  *used_attrs = NULL;
 	List	   *projection_attrs = NIL;
+	List	   *own_clauses = NIL;
+	bool		has_pushed = false;
 	char	   *pred_json = NULL;
+	char	   *rest_json = NULL;
+	char	   *exact_proof = NULL;
+	List	   *pred_clauses;
+	const char *selector;
 	Relation	tmpl_rel;
+	ListCell   *lc;
 
 	/*
 	 * Describe the aggregate emitted in the scan slot. setrefs matches the
@@ -1256,6 +1583,7 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 
 	/* unwrap RestrictInfos first: TranslateQual wants plain Exprs */
 	scan_clauses = extract_actual_clauses(scan_clauses, false);
+	selector = query_snapshot_selector(root, baserel);
 
 	/*
 	 * Core may supply a physical tlist with every column to avoid an executor
@@ -1268,7 +1596,39 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
 	bms_free(used_attrs);
 
-	pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, 0);
+	/*
+	 * A shared CTE restriction the rewrite wrote into the producer reaches
+	 * this scan as one restriction among the producer's own (recognized by
+	 * its marked parse locations).  It prunes under a conversion-exactness
+	 * proof; the producer's own restrictions prune on their own, as they
+	 * always did.  Keep the two apart: the scan drops only the shared one
+	 * when the proof no longer holds at its open (fdw_exec.c).
+	 */
+	pred_clauses = lakehouse_clauses_of_rel(scan_clauses, baserel->relid);
+	foreach(lc, pred_clauses)
+	{
+		if (lakehouse_cte_pred_is_pushed((Expr *) lfirst(lc)))
+			has_pushed = true;
+		else
+			own_clauses = lappend(own_clauses, lfirst(lc));
+	}
+	if (has_pushed)
+	{
+		exact_proof = lakehouse_stats_exact_proof(foreigntableid, selector);
+
+		/*
+		 * The shared restriction prunes only under a proof made in this
+		 * planning cycle.  A parse tree rewritten under an earlier schema (a
+		 * prepared statement's cached tree is planned again, not analyzed
+		 * again) can still carry it without one: then it stays a local qual,
+		 * as the fence would have kept it.
+		 */
+		if (exact_proof != NULL)
+			rest_json = lakehouse_build_predicate_json(tupdesc, own_clauses, 0);
+		else
+			pred_clauses = own_clauses;
+	}
+	pred_json = lakehouse_build_predicate_json(tupdesc, pred_clauses, 0);
 	pfree(tupdesc);
 
 	/*
@@ -1278,13 +1638,27 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	 */
 	{
 		char	   *pred_private = pred_json ? pstrdup(pred_json) : pstrdup("");
-		const char *selector = query_snapshot_selector(root, baserel);
+		List	   *fdw_private;
 
-		/* Empty selector lets the foreign table's snapshot_id take effect. */
+		/*
+		 * Empty selector lets the foreign table's snapshot_id take effect. A
+		 * restriction pushed under a conversion-exactness proof carries the
+		 * fields it was proven on as a fourth element, so the scan can check
+		 * the schema it actually reads: a cached plan outlives an Iceberg
+		 * promotion.  The fifth element is the scan's own restriction, to be
+		 * pushed in its place then.
+		 */
+		fdw_private = list_make3(makeString(pred_private),
+								 makeString(pstrdup(selector ? selector : "")),
+								 projection_attrs);
+		if (exact_proof != NULL)
+		{
+			fdw_private = lappend(fdw_private, makeString(exact_proof));
+			fdw_private = lappend(fdw_private,
+								  makeString(rest_json ? pstrdup(rest_json) : pstrdup("")));
+		}
 		return make_foreignscan(tlist, scan_clauses, baserel->relid,
-								NIL, list_make3(makeString(pred_private),
-												makeString(pstrdup(selector ? selector : "")),
-												projection_attrs),
+								NIL, fdw_private,
 								NIL, NIL, outer_plan);
 	}
 }

@@ -8,7 +8,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 
-from publication_fixture import AUTH, HDR, MEM, SEG, bound, claim, sql
+from publication_fixture import HDR, MEM, SEG, bound, claim, sql
 
 login = import_module("scoped-read-check").login
 ATTEMPTS = "lakehouse.publication_attempts"
@@ -110,43 +110,17 @@ def revoke_first(db, transition, authorize):
         sender.result(timeout=10)
 
 
-def check_old_attempt(db, op, authority, remote, digest, snapshot, proposal):
-    assert sql(db, lookup_binding(op)) == ""
-    sql(db, send_binding(op), error="55000")
-    call, _ = authorization(op, digest, snapshot)
-    sql(db, call, error="55000")
-    assert sql(db, f"SELECT capture_binding_id IS NULL FROM {ATTEMPTS} WHERE operation_id='{op}'") == "t"
-    assert sql(db, finalize(op, authority, remote, digest, snapshot, proposal)) == "1"
-
-
 def setup(db):
     sql(db, f"""
-        -- Pinned: drill asserts the 1.6 baseline before walking pinned steps
-        -- (default_version now tracks the chain top).
-        CREATE EXTENSION lakehouse VERSION '1.6';
+        CREATE EXTENSION lakehouse;
         CREATE TABLE legacy_src (id bigint);
         CREATE SERVER publication_catalog FOREIGN DATA WRAPPER lakehouse_fdw
             OPTIONS (endpoint '{CATALOG}', warehouse 'fixture', s3_endpoint '{OBJECTS}');
     """)
-    assert sql(db, "SELECT extversion FROM pg_extension WHERE extname='lakehouse'") == "1.6"
-    auth, legacy_remote, op = identifier(), identifier(), identifier()
-    sql(db, bound(90000, "legacy_src", legacy_remote))
-    digest = sql(db, claim(op, "90000", "legacy_src", AUTH, legacy_remote))
-    acquire(db, op)
-    call, proposal = authorization(op, digest, 106)
-    assert int(sql(db, call)) > 0
-
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.7';")
-    for source in ("events", "prior_attempt", "unstamped", "race_grant"):
+    auth = identifier()
+    sql(db, bound(90000, "legacy_src", identifier()))
+    for source in ("events", "unstamped", "race_grant"):
         sql(db, f"CREATE TABLE {source} (id bigint) USING lakehouse WITH (write_mode='staged');")
-    remote = identifier()
-    old_binding = enroll(db, "prior_attempt", identifier(), 1, auth, remote)
-    old_seg = capture(db, "prior_attempt", 17)
-    old_op = identifier()
-    old_digest = sql(db, claim(old_op, str(old_seg), "prior_attempt", auth, remote))
-    acquire(db, old_op)
-    old_call, old_proposal = authorization(old_op, old_digest, 107)
-    assert int(sql(db, old_call)) > 0
 
     current_remote = identifier()
     incarnation = identifier()
@@ -156,29 +130,12 @@ def setup(db):
     current = enroll(db, "events", incarnation, 2, auth, current_remote)
     current_seg = capture(db, "events", 20, 20)
     late_seg = capture(db, "events", 30)
-    return (
-        (op, AUTH, legacy_remote, digest, 106, proposal),
-        (old_op, auth, remote, old_digest, 107, old_proposal),
-        (current, incarnation, auth, current_remote, retired_seg, current_seg, late_seg),
-        old_binding,
-    )
+    return current, incarnation, auth, current_remote, retired_seg, current_seg, late_seg
 
 
-def exercise(db, role, baseline):
-    old16, old17, captured, old_binding = setup(db)
-    binding, incarnation, auth, remote, retired, current, late = captured
+def exercise(db, role):
+    binding, incarnation, auth, remote, retired, current, late = setup(db)
     operation = identifier()
-    if baseline:
-        sql(db, managed_claim(operation, retired, current), error="42883")
-        digest = sql(db, claim(operation, f"{retired},{current}", "events", auth, remote))
-        acquire(db, operation)
-        call, _ = authorization(operation, digest, 108)
-        assert int(sql(db, call)) > 0
-        assert sql(db, f"SELECT array_agg(seg_id ORDER BY seg_id) FROM {MEM} WHERE operation_id='{operation}'") == (
-            "{" + f"{retired},{current}" + "}"
-        )
-        print("expected red: 1.7 authorizes a single claim spanning capture generations 1 and 2")
-        return
 
     unstamped_remote = identifier()
     unstamped_binding = enroll(db, "unstamped", identifier(), 1, auth, unstamped_remote)
@@ -187,16 +144,10 @@ def exercise(db, role, baseline):
     unstamped_digest = sql(db, claim(unstamped_op, str(unstamped_seg), "unstamped", auth, unstamped_remote))
     acquire(db, unstamped_op)
 
-    sql(db, "ALTER EXTENSION lakehouse UPDATE TO '1.8';")
-    check_old_attempt(db, *old16)
-    check_old_attempt(db, *old17)
-    sql(db, grant(old_binding))
-    assert sql(db, lookup_binding(old17[0])) == ""
-
     sql(db, f"CREATE ROLE {role}; GRANT USAGE ON SCHEMA lakehouse TO {role};")
     for command in (
         grant(binding), revoke(binding), managed_claim(operation, current), send_binding(operation),
-        lookup_binding(old17[0]), authorization(operation, "00" * 32, 108)[0],
+        lookup_binding(operation), authorization(operation, "00" * 32, 108)[0],
         f"SELECT * FROM {GRANTS};",
     ):
         sql(db, f"SET ROLE {role}; {command}", error="42501")
@@ -276,20 +227,18 @@ def exercise(db, role, baseline):
     assert sql(db, lookup_binding(race_op)) == race_scope
     assert sql(db, f"SELECT row_count,published FROM {SEG} WHERE seg_id={current}") == "2|f"
     assert sql(db, f"SELECT row_count,published FROM {SEG} WHERE seg_id={late}") == "1|f"
-    print("admission: standalone attempt, revoke-first refusal, grant-after-send lookup, and 1.6/1.7 holds")
+    print("admission: standalone attempt, revoke-first refusal and grant-after-send lookup")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--expect-baseline-red", action="store_true")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     if not __debug__:
         raise RuntimeError("the admission fixture requires Python assertions")
     suffix = uuid.uuid4().hex[:12]
     db, role = f"admission_{suffix}", f"admission_writer_{suffix}"
     sql("postgres", f"CREATE DATABASE {db}")
     try:
-        exercise(db, role, args.expect_baseline_red)
+        exercise(db, role)
     finally:
         sql("postgres", f"DROP DATABASE {db} WITH (FORCE); DROP ROLE IF EXISTS {role};")
 

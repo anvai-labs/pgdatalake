@@ -1,0 +1,30 @@
+{
+  "title": "Prototype parameter ownership",
+  "severity": "Medium",
+  "issue": 443,
+  "cases": {
+    "callback": {
+      "reason": "A prototype parameter name cannot shadow a subsequent model call.",
+      "status": "promoted",
+      "edits": [{
+        "file": "managed_scan.c",
+        "replace": "(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+        "probe": "extern void install(bool (*lakehouse_read_size)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));\n\t(void) lakehouse_read_size(root, rel, &managed_sizer, rte);",
+        "control": "extern void install(bool (*callback)(PlannerInfo *, RelOptInfo *, const LakehouseReadSizer *, void *));\n\t(void) lakehouse_read_size(root, rel, &managed_sizer, rte);"
+      }],
+      "known": ["managed_scan.c: lakehouse_managed_rel_size does not call lakehouse_read_size (read_planning.c)"],
+      "desired": []
+    },
+    "price": {
+      "reason": "An unrelated prototype cannot establish the provenance of an outer price.",
+      "status": "promoted",
+      "edits": [{
+        "file": "managed_scan.c",
+        "probe": "\nstatic const struct { Cost total_cost; } fake = {42};\nstatic void\nwrite_probe(Path *p)\n{\n\textern void accept(LakehouseReadCost fake);\n\tp->total_cost = fake.total_cost;\n}\n",
+        "control": "\nstatic const struct { Cost total_cost; } fake = {42};\nstatic void\nwrite_probe(Path *p)\n{\n\textern void accept(LakehouseReadCost other);\n\tp->total_cost = fake.total_cost;\n}\n"
+      }],
+      "known": [],
+      "desired": ["managed_scan.c:41: sets total_cost from 'fake.total_cost', but fake is no LakehouseReadCost this function takes from the model"]
+    }
+  }
+}

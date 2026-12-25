@@ -10,10 +10,13 @@ on:
 
 jobs:
   sentinel:
-    name: ${{ github.event_name == 'push' && 'contract-smoke' || 'sentinel' }}
+    name: ${{ github.event_name == 'pull_request' && 'sentinel' || github.event_name == 'push' && 'contract-smoke' || 'manual-docs' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull_request checkout is the merge commit; include its base parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Check shared source list and PostgreSQL sync fixtures
         if: github.event_name == 'push'
         run: |
@@ -21,6 +24,41 @@ jobs:
           prove -v scripts/test_postgres_sync.sh
       - name: Check shared module contract examples
         run: python3 src/test/lakehouse/test_contract_vectors.py -v
+      - name: Check the core allowlist against the tree
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_core_allowlist.py -v
+          python3 scripts/check_core_allowlist.py
+      - name: Check that the paths the specs cite exist
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_markdown_blocks.py -v
+          python3 -B -m unittest discover -s scripts -p test_spec_paths.py -v
+          python3 scripts/check_spec_paths.py
+      - name: Check that shipped C code calls each export of the Rust core
+        run: python3 -B -m unittest discover -s scripts -p test_ffi_exports.py -v
+      - name: Check both table faces plan reads through the shared model
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_read_planning.py -v
+          python3 -B scripts/check_read_planning.py
+          python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -v
+      - name: Check the clang-AST fallback of the read-planning guard
+        run: |
+          python3 -m venv "$RUNNER_TEMP/read-planning-ast"
+          "$RUNNER_TEMP/read-planning-ast/bin/pip" install --require-hashes --only-binary=:all: \
+            -r scripts/requirements-read-planning-ast.txt
+          # Fail, never skip, if the bindings do not load: a green run must
+          # have run the AST tests.
+          "$RUNNER_TEMP/read-planning-ast/bin/python" -B -c \
+            "import sys; sys.path.insert(0, 'scripts'); import check_read_planning_ast as g; \
+             _, reason = g.bindings(); sys.exit('libclang unavailable: ' + reason) if _ is None else 0"
+          "$RUNNER_TEMP/read-planning-ast/bin/python" -B -m unittest discover -s scripts \
+            -p test_read_planning_ast.py -v
+      - name: Reject growth or reopening of read-planning exceptions
+        if: github.event_name == 'pull_request'
+        # The merge commit's first parent is the target branch tip this PR is
+        # tested against; fetch-depth 2 above provides it.
+        run: |
+          BASE_SHA=$(git rev-parse HEAD^1)
+          python3 -B scripts/check_read_planning_ratchet.py --base "$BASE_SHA"
       - name: Check pinned performance receipt rules
         if: github.event_name != 'push'
         run: |
@@ -32,10 +70,16 @@ jobs:
           python3 -m unittest discover -s scripts/perf -p test_plot_read_frontier.py -v
           python3 -m unittest discover -s scripts/perf -p test_read_policy_preference.py -v
           python3 -m unittest discover -s scripts/perf -p test_auto_growth_receipt.py -v
+          python3 -m unittest discover -s scripts/perf -p test_aws_cost.py -v
           python3 -m unittest discover -s scripts/perf -p test_tpcds_sweep.py -v
           python3 -m unittest discover -s scripts/perf -p test_duckdb_tpcds.py -v
           python3 -m unittest discover -s scripts/perf -p test_gen_tpcds.py -v
           python3 -m unittest discover -s scripts/perf -p test_tpcds_rebaseline_report.py -v
+          python3 -m unittest discover -s scripts/perf -p test_q35_emit.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_catalog_request_budget.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_sample_caps.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_join_reuse.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_join_holdout.py -v
           python3 scripts/perf/coalescing_geometry.py --replay \
             specs/lakehouse/modules/fixtures/sf1-q9-coalescing-geometry.json > /dev/null
       - name: Check governed-read SQL examples
@@ -44,3 +88,23 @@ jobs:
       - name: Check governed-read observation replay
         if: github.event_name != 'push'
         run: python3 -m unittest discover -s scripts/qualification -p test_governed_read.py -v
+      - name: Check the publication load drill's verdict rules
+        if: github.event_name != 'push'
+        run: python3 -m unittest discover -s scripts/qualification -p test_publication_load_drill.py -v
+      - uses: actions/setup-python@v5
+        if: github.event_name != 'push'
+        with:
+          python-version: '3.12'
+      - name: Check catalog and embedded run-selection contracts
+        if: github.event_name != 'push'
+        run: |
+          python -m pip install 'jsonschema[format-nongpl]==4.23.0' 'pyiceberg[sql-sqlite,pyarrow]==0.10.0' 'pyarrow==20.0.0' 'pyyaml==6.0.3'
+          python scripts/test_lakehouse_ci.py -v
+          python scripts/test_reader_conformance.py -v
+          python -m unittest discover -s scripts/perf -p test_embedded_projection.py -v
+          pin=$(python scripts/reader_conformance.py build "$RUNNER_TEMP/candidate")
+          python scripts/reader_conformance.py unpack "$RUNNER_TEMP/candidate" reader "$RUNNER_TEMP/kit" --sha256 "$pin"
+          python "$RUNNER_TEMP/kit/scripts/qualification/test_run_input.py" -v
+          python scripts/qualification/test_catalog_attach_smoke.py -v
+          python specs/lakehouse/modules/fixtures/static_attach_smoke.py
+          python specs/lakehouse/modules/fixtures/test_embedded_resolution.py

@@ -4,6 +4,13 @@
 //! (struct/list/map) decode in the type-matrix slice (doc 05). Iceberg type
 //! -> Postgres type mapping happens on the C/FDW side.
 
+use anvai_io_contracts::predicate::ScanPredicate;
+#[cfg(test)]
+use anvai_io_plan::parquet::MAX_RUN_BYTES as PAIRED_PREFETCH_CAP;
+use anvai_io_plan::parquet::{
+    plan_touching, MAX_BYTES as PARQUET_TOTAL_WINDOW_BUDGET,
+    MAX_SLOTS as PARQUET_MAX_BUDGETED_SLOTS,
+};
 use arrow::array::ArrayRef;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -15,6 +22,9 @@ use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
+
+use crate::stat_bounds::be_signed;
+use parquet::basic::TimeUnit;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as StdRead};
 use std::ops::Range;
@@ -22,30 +32,70 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::catalog::metadata::IcebergType;
+#[cfg(feature = "host-integration")]
+use crate::memory::front::{self, ExecutionPermit};
+use crate::memory::read::{BufferPermit, ReadBudget};
 use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
 mod coalescing;
+#[cfg(feature = "host-integration")]
+pub(crate) mod column_budget;
+mod direct;
+#[cfg(all(test, feature = "host-integration"))]
+mod helper_view_tests;
+pub mod publication;
+pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
+pub use direct::{DirectParquet, DirectSetReader};
+#[cfg(test)]
+mod direct_tests;
 mod group_ranges;
+#[cfg(all(test, feature = "host-integration"))]
+mod publication_tests;
+
+/// Bound the pull size, independently of compressed range windows and cache entries.
+/// Keep the floor at the small-group coalescer's existing first-pull contract.
+pub const PG_DATALAKE_BATCH_ROWS_DEFAULT: i32 = 1024;
+pub const PG_DATALAKE_BATCH_ROWS_MAX: i32 = 131_072;
+
+pub use anvai_io_plan::parquet::projection::DecodeBatchRows;
+use anvai_io_plan::parquet::projection::{
+    WindowClass, GROWTH_PROBE as PARQUET_GROWTH_PROBE, READ_AHEAD as PARQUET_READ_AHEAD,
+};
+#[cfg(test)]
+use anvai_io_plan::parquet::{
+    groups::WINDOW_BYTES as PARQUET_WINDOW_CAP,
+    projection::HALF_WINDOW_SLOTS as PARQUET_WIDE_WINDOW_SLOTS,
+};
+
+// cbindgen needs literal C constants. Fail either profile on any drift.
+const _: () = assert!(DecodeBatchRows::MIN == PG_DATALAKE_BATCH_ROWS_DEFAULT as usize);
+const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usize);
+
+#[cfg(feature = "host-integration")]
+mod batch_parts;
+mod membership;
+mod row_filter;
 mod row_positions;
-pub(crate) use group_ranges::{GroupReadPolicy, GROUP_PREFETCH_OFF};
+use anvai_io_contracts::predicate::date_literal;
+#[cfg(feature = "host-integration")]
+pub(crate) use batch_parts::BatchParts;
+#[cfg(test)]
+use group_ranges::GroupReadPolicy;
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
+use row_filter::RowFilter;
 
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
 // and fetch just the missing prefix or suffix.
-const PARQUET_READ_AHEAD: u64 = 8 * 1024;
-const PARQUET_GROWTH_PROBE: u64 = 64 * 1024;
 const PARQUET_FINISH_TAIL: u64 = 256 * 1024;
-const PARQUET_WINDOW_CAP: u64 = 1024 * 1024;
-const PAIRED_PREFETCH_CAP: u64 = 2 * 1024 * 1024;
-const UNPAIRED_WINDOW_MIN: u64 = 256 * 1024;
-const PARQUET_WINDOW_SLOTS: usize = 4;
-const PARQUET_WIDE_WINDOW_SLOTS: usize = PARQUET_WINDOW_SLOTS * 2;
-const PARQUET_TOTAL_WINDOW_BUDGET: u64 = PARQUET_WINDOW_SLOTS as u64 * PARQUET_WINDOW_CAP;
-const PARQUET_MAX_BUDGETED_SLOTS: usize =
-    (PARQUET_TOTAL_WINDOW_BUDGET / PARQUET_GROWTH_PROBE) as usize;
+// The C header needs the literal here: cbindgen reads this crate alone.
 pub const PG_DATALAKE_RANGE_PREFETCH_MAX: usize = 16;
+const _: () =
+    assert!(PG_DATALAKE_RANGE_PREFETCH_MAX == anvai_io_contracts::read_policy::RANGE_PREFETCH_MAX);
+pub use anvai_io_contracts::read_policy::ReadWindowGrowth;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowBudget {
@@ -55,45 +105,26 @@ struct WindowBudget {
 }
 
 impl WindowBudget {
+    #[cfg(test)]
     const ORDINARY: Self = Self {
-        slots: PARQUET_WINDOW_SLOTS,
+        slots: 4,
         bytes_per_slot: PARQUET_WINDOW_CAP,
         fill_on_continued_miss: false,
     };
 
-    fn for_projection(mode: ReadWindowGrowth, leaves: usize) -> Option<Self> {
-        match (mode, leaves) {
-            (ReadWindowGrowth::Off, _) | (_, 0) => None,
-            (_, 1..=PARQUET_WINDOW_SLOTS) => Some(Self::ORDINARY),
-            (ReadWindowGrowth::Budgeted, ..=PARQUET_WIDE_WINDOW_SLOTS) => Some(Self {
-                slots: leaves,
-                bytes_per_slot: PARQUET_WINDOW_CAP / 2,
-                fill_on_continued_miss: false,
-            }),
-            (ReadWindowGrowth::Budgeted, ..=PARQUET_MAX_BUDGETED_SLOTS) => {
-                let raw = PARQUET_TOTAL_WINDOW_BUDGET / leaves as u64;
-                let bytes_per_slot = (raw / PARQUET_READ_AHEAD) * PARQUET_READ_AHEAD;
-                Some(Self {
-                    slots: leaves,
-                    bytes_per_slot,
-                    fill_on_continued_miss: false,
-                })
-            }
-            _ => None,
-        }
+    fn for_projection(mode: ReadWindowGrowth, leaves: usize, ceiling: u64) -> Option<Self> {
+        let class = match mode {
+            ReadWindowGrowth::Off => return None,
+            ReadWindowGrowth::On | ReadWindowGrowth::Auto => WindowClass::Narrow,
+            ReadWindowGrowth::Budgeted | ReadWindowGrowth::Bulk => WindowClass::Scaled,
+        };
+        let layout = class.layout(leaves, ceiling)?;
+        Some(Self {
+            slots: layout.slots,
+            bytes_per_slot: layout.bytes_per_slot,
+            fill_on_continued_miss: false,
+        })
     }
-}
-
-/// Controls growth of bounded Parquet read windows for a projected file scan.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReadWindowGrowth {
-    #[default]
-    Off,
-    On,
-    /// Start with ordinary windows and allow growth on a later physical batch pull.
-    Auto,
-    /// Like Auto, splitting the retained window budget for wider projections.
-    Budgeted,
 }
 
 #[derive(PartialEq, Eq)]
@@ -129,6 +160,7 @@ struct RangedReader {
     key: String,
     len: u64,
     ahead: Arc<ReadAhead>,
+    read_budget: Option<Arc<ReadBudget>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,10 +174,15 @@ struct ProjectedChunk {
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
     chunk_groups: OnceLock<Vec<usize>>,
+    // Drop both vectors before their credit, on the last shared reader.
+    #[cfg(feature = "host-integration")]
+    chunk_credit: OnceLock<ExecutionPermit>,
     touching_pairs: OnceLock<Vec<TouchingPair>>,
     footer_start: OnceLock<u64>,
+    footer_prefix: Mutex<Option<ReadWindow>>,
     growth: OnceLock<WindowBudget>,
     prefetch_allowed: OnceLock<bool>,
+    funded: Mutex<Option<FundedWindow>>,
     windows: Mutex<ReadWindows>,
     // Arrow and the Parquet header reader can stringify an I/O error.
     // Keep the first storage failure shared only by this open's readers.
@@ -154,64 +191,53 @@ struct ReadAhead {
 
 struct TouchingPair {
     range: Range<u64>,
-    bytes: Mutex<Option<Box<[u8]>>>,
+    /// Always a suffix of the validated run. Either empty, the part
+    /// received with this open's footer, or the complete run.
+    bytes: Mutex<Box<[u8]>>,
+}
+
+impl TouchingPair {
+    fn missing(&self) -> Option<Range<u64>> {
+        let end = self.range.end - self.bytes.lock().unwrap().len() as u64;
+        (end > self.range.start).then_some(self.range.start..end)
+    }
+
+    fn complete(&self, mut prefix: Vec<u8>) {
+        let mut suffix = self.bytes.lock().unwrap();
+        let length = (self.range.end - self.range.start) as usize;
+        if suffix.len() != length {
+            // The range collector already validated the exact prefix length.
+            prefix.extend_from_slice(&suffix);
+            debug_assert_eq!(prefix.len(), length);
+            *suffix = prefix.into_boxed_slice();
+        }
+    }
 }
 
 fn touching_pairs(
     chunks: &[Range<u64>],
     footer_start: u64,
     ordinary: &mut WindowBudget,
+    max_range_bytes: u64,
 ) -> Vec<TouchingPair> {
-    let mut runs = Vec::new();
-    let mut remaining = ordinary.slots as u64 * ordinary.bytes_per_slot;
-    let mut unpaired = ordinary.slots;
-    let mut i = 0;
-    while i < chunks.len() {
-        let first = &chunks[i];
-        if first.start < 4 || first.end > footer_start || unpaired < 2 {
-            i += 1;
-            continue;
-        }
-        // Extend a contiguous run of >= 2 touching projected chunks while the
-        // run fits inside PAIRED_PREFETCH_CAP and leaves UNPAIRED_WINDOW_MIN
-        // per remaining ordinary slot.
-        let mut run_end = first.end;
-        let mut count = 1usize;
-        while i + count < chunks.len() && count < unpaired {
-            let next = &chunks[i + count];
-            if next.start != run_end || next.end > footer_start {
-                break;
-            }
-            let next_len = next.end - first.start;
-            let next_unpaired = unpaired - (count + 1);
-            let reserve = next_unpaired as u64 * UNPAIRED_WINDOW_MIN;
-            let available = remaining.saturating_sub(reserve).min(PAIRED_PREFETCH_CAP);
-            if next_len > available {
-                break;
-            }
-            run_end = next.end;
-            count += 1;
-        }
-        if count >= 2 {
-            let range = first.start..run_end;
-            remaining -= range.end - range.start;
-            unpaired -= count;
-            runs.push(TouchingPair {
-                range,
-                bytes: Mutex::new(None),
-            });
-            i += count;
-        } else {
-            i += 1;
-        }
-    }
-    ordinary.slots = unpaired;
-    if ordinary.slots != 0 {
-        ordinary.bytes_per_slot = ordinary
-            .bytes_per_slot
-            .min(remaining / ordinary.slots as u64);
-    }
-    runs
+    let Some(plan) = plan_touching(
+        chunks,
+        footer_start,
+        ordinary.slots,
+        ordinary.bytes_per_slot,
+        max_range_bytes,
+    ) else {
+        return Vec::new();
+    };
+    ordinary.slots = plan.slots;
+    ordinary.bytes_per_slot = plan.bytes_per_slot;
+    plan.runs
+        .into_iter()
+        .map(|range| TouchingPair {
+            range,
+            bytes: Mutex::default(),
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -375,9 +401,61 @@ enum PrefetchTarget {
     },
 }
 
+/// Scheduling is independent of the profiling category. Only the
+/// separately admitted small batch may overlap its entire request set.
+#[derive(Clone, Copy)]
+enum RangeBatch {
+    Small,
+    ContinuedGroup,
+    Touching,
+    Window,
+}
+
+impl RangeBatch {
+    fn schedule(self, width: usize) -> (ParquetRangePath, usize) {
+        let width = width.clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
+        match self {
+            Self::Small => (ParquetRangePath::Coalesced, coalescing::MAX_PARALLEL_RANGES),
+            Self::ContinuedGroup | Self::Touching => (ParquetRangePath::Coalesced, width),
+            Self::Window => (ParquetRangePath::Window, width),
+        }
+    }
+}
+
 struct PrefetchItem {
     range: Range<u64>,
     target: PrefetchTarget,
+}
+
+/// A candidate is consumed by the first request, even on refusal.
+/// Either retain every projected column together, or keep only the
+/// demand header. A partial fill can displace the next column's demand
+/// credit and strand unread pages when the decoder switches columns.
+enum FundedWindow {
+    Candidate(Range<u64>, ParquetRangePath),
+    Projection(ReadWindow),
+    Header(ReadWindow),
+}
+
+impl FundedWindow {
+    /// Input is the ordered, validated output of `projected_chunks_with_groups`.
+    fn plan(chunks: &[Range<u64>], coalescing: bool, allowance: u64) -> Option<Self> {
+        let run = chunks.first()?.start..chunks.last()?.end;
+        let size = run.end - run.start;
+        let limit = allowance.min(crate::memory::front::MINIMUM_WINDOW);
+        // Leave room for a tier byte. No gaps or unprojected bytes.
+        if size <= PARQUET_READ_AHEAD || size >= limit {
+            return None;
+        }
+        let path = if chunks.len() == 1 {
+            ParquetRangePath::Window
+        } else if coalescing && chunks.windows(2).all(|pair| pair[0].end == pair[1].start) {
+            ParquetRangePath::Coalesced
+        } else {
+            return None;
+        };
+        Some(Self::Candidate(run, path))
+    }
 }
 
 struct ReadWindow {
@@ -411,6 +489,19 @@ impl RangedReader {
             key: key.to_owned(),
             len,
             ahead: Arc::default(),
+            read_budget: None,
+        }
+    }
+
+    fn observe_declared_footer(&self, footer: &crate::read_parallel::ParquetFooter) {
+        self.observe_footer(footer.file_len, &footer.bytes);
+        if self.io.read_coalescing && !footer.prefix.is_empty() {
+            if let Some(&end) = self.ahead.footer_start.get() {
+                *self.ahead.footer_prefix.lock().unwrap() = Some(ReadWindow {
+                    start: end - footer.prefix.len() as u64,
+                    bytes: footer.prefix.clone(),
+                });
+            }
         }
     }
 
@@ -453,36 +544,189 @@ impl RangedReader {
         Ok(bytes)
     }
 
-    fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
-        self.fetch_ranges_concurrent(ranges, ParquetRangePath::Coalesced)
-            .map(|parts| parts.into_iter().map(Bytes::from).collect())
+    fn retain_projection(
+        &self,
+        run: Range<u64>,
+        path: ParquetRangePath,
+        demand: &Range<u64>,
+    ) -> Result<Option<Bytes>, StorageError> {
+        if demand.start != run.start || demand.end >= run.end {
+            return Ok(None);
+        }
+        let start = run.start;
+        let Some(bytes) =
+            crate::memory::read::retain_projection(run.end - start, || self.fetch(run, path))?
+        else {
+            return Ok(None);
+        };
+        let visible = bytes.slice(..(demand.end - start) as usize);
+        *self.ahead.funded.lock().unwrap() =
+            Some(FundedWindow::Projection(ReadWindow { start, bytes }));
+        Ok(Some(visible))
     }
 
-    pub(super) fn fetch_ranges_concurrent(
+    fn fetch_funded(
+        &self,
+        budget: &Arc<ReadBudget>,
+        range: Range<u64>,
+        path: ParquetRangePath,
+    ) -> Result<Bytes, StorageError> {
+        if let Some(interrupt) = self.io.read_interrupt() {
+            interrupt.check()?;
+        }
+        if let Some(error) = self.ahead.storage_failure.get() {
+            return Err(error.clone());
+        }
+        // Use the single-window slot only within this open. Consume it
+        // before another debit, and never hold the lock across storage I/O.
+        let slot = self.ahead.funded.lock().unwrap().take();
+        let previous = match slot {
+            Some(FundedWindow::Candidate(run, source)) => {
+                if matches!(path, ParquetRangePath::SequentialExact) {
+                    if let Some(bytes) = self.retain_projection(run, source, &range)? {
+                        return Ok(bytes);
+                    }
+                }
+                None
+            }
+            Some(FundedWindow::Projection(window)) => {
+                if range.start >= window.start && range.end <= window.end() {
+                    let start = (range.start - window.start) as usize;
+                    let length = range.end - range.start;
+                    let bytes = window.bytes.slice(start..start + length as usize);
+                    *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Projection(window));
+                    if matches!(path, ParquetRangePath::Exact) {
+                        read_profile::add_exact_overlap(length, 0);
+                    }
+                    return Ok(bytes);
+                }
+                Some(window)
+            }
+            Some(FundedWindow::Header(header)) => Some(header),
+            None => None,
+        };
+        let mut reread = 0;
+        if matches!(path, ParquetRangePath::Exact) {
+            if let Some((start, overlap)) = previous.and_then(|w| w.intersection(range.clone())) {
+                reread = overlap.len() as u64;
+                if start == range.start {
+                    if let Some(body) = self.reuse_funded_prefix(budget, &range, overlap)? {
+                        return Ok(body);
+                    }
+                }
+            }
+        } else {
+            drop(previous);
+        }
+        // A tiered socket reply carries a trailing tier byte. It is
+        // removed before handoff, but its capacity remains live.
+        let permit = budget
+            .claim((range.end - range.start).saturating_add(1))
+            .inspect_err(|error| {
+                let _ = self.ahead.storage_failure.set(error.clone());
+            })?;
+        let start = range.start;
+        let bytes = permit.into_bytes(self.fetch(range, path)?);
+        if reread > 0 {
+            read_profile::add_exact_overlap(0, reread);
+        }
+        if matches!(path, ParquetRangePath::SequentialExact) && self.chunk_end(start).is_some() {
+            *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Header(ReadWindow {
+                start,
+                bytes: bytes.clone(),
+            }));
+        }
+        Ok(bytes)
+    }
+
+    /// Parquet asks for a contiguous body after parsing a streaming header.
+    /// Charge the result and the temporary suffix separately, and keep the
+    /// header's own permit alive until the copy completes.
+    fn reuse_funded_prefix(
+        &self,
+        budget: &Arc<ReadBudget>,
+        range: &Range<u64>,
+        prefix: Bytes,
+    ) -> Result<Option<Bytes>, StorageError> {
+        let length = range.end - range.start;
+        let Some(result) = budget.claim_local(length.saturating_add(1)) else {
+            return Ok(None);
+        };
+        let filled = prefix.len() as u64;
+        let mut body = Vec::with_capacity(length as usize);
+        body.extend_from_slice(&prefix);
+        drop(prefix);
+        if filled < length {
+            // A refusal here only rules out assembly. No suffix request
+            // has been issued, so retry the original exact demand instead.
+            let scratch = match budget.claim(length - filled + 1) {
+                Ok(permit) => permit,
+                Err(StorageError::MemoryBudgetExhausted(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let suffix = scratch
+                .into_bytes(self.fetch(range.start + filled..range.end, ParquetRangePath::Exact)?);
+            body.extend_from_slice(&suffix);
+        }
+        read_profile::add_exact_overlap(filled, 0);
+        Ok(Some(result.into_bytes(body)))
+    }
+
+    fn fetch_small_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>, StorageError> {
+        // The push decoder owns this one batch exclusively. Transfer any
+        // charged suffix for an exact matching run before issuing the wave.
+        let pairs = self
+            .ahead
+            .touching_pairs
+            .get()
+            .map_or(&[][..], Vec::as_slice);
+        let mut missing = Vec::new();
+        let mut parts = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let suffix = pairs
+                .iter()
+                .find(|pair| pair.range == *range)
+                .map_or_else(Box::default, |pair| {
+                    std::mem::take(&mut *pair.bytes.lock().unwrap())
+                });
+            let end = range.end - suffix.len() as u64;
+            if range.start < end {
+                missing.push(range.start..end);
+            }
+            parts.push(suffix);
+        }
+        let path = ParquetRangePath::Coalesced;
+        let mut fetched = match missing.as_slice() {
+            [] => Vec::new(),
+            [one] => vec![self.fetch(one.clone(), path)?],
+            many => self.fetch_ranges_concurrent(many, RangeBatch::Small)?,
+        }
+        .into_iter();
+        Ok(ranges
+            .iter()
+            .zip(parts)
+            .map(|(range, suffix)| {
+                if suffix.len() as u64 == range.end - range.start {
+                    return Bytes::from(suffix);
+                }
+                let mut prefix = fetched.next().expect("one result per missing prefix");
+                prefix.extend_from_slice(&suffix);
+                Bytes::from(prefix)
+            })
+            .collect())
+    }
+
+    fn fetch_ranges_concurrent(
         &self,
         ranges: &[Range<u64>],
-        path: ParquetRangePath,
+        batch: RangeBatch,
     ) -> Result<Vec<Vec<u8>>, StorageError> {
         use futures_util::stream::{self, StreamExt};
 
         if let Some(error) = self.ahead.storage_failure.get() {
             return Err(error.clone());
         }
-        // The Coalesced path predates range_prefetch_concurrency and always
-        // overlapped its whole batch (try_join_all); keep that wire behavior
-        // at the shipped defaults so concurrency=1 stays off-equivalent in
-        // timing for first-batch multi-window reads. parallel_small_ranges
-        // widens nothing further here — it remains the coalescer admission
-        // flag; the Window path below is the only one the GUC gates.
-        let concurrency = self
-            .io
-            .range_prefetch_concurrency
-            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX)
-            .max(if matches!(path, ParquetRangePath::Coalesced) {
-                ranges.len().max(1)
-            } else {
-                1
-            });
+        let (path, concurrency) = batch.schedule(self.io.range_prefetch_concurrency);
         self.io
             .read(async {
                 let mut stream = stream::iter(ranges.iter().cloned())
@@ -812,7 +1056,7 @@ impl RangedReader {
                 );
                 drop(windows);
                 let ranges: Vec<Range<u64>> = wave.iter().map(|item| item.range.clone()).collect();
-                let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Window)?;
+                let fetched = self.fetch_ranges_concurrent(&ranges, RangeBatch::Window)?;
                 let mut fetched_iter = fetched.into_iter();
                 let demanded_bytes = Bytes::from(
                     fetched_iter
@@ -972,7 +1216,7 @@ impl RangedReader {
         drop(windows);
 
         let ranges: Vec<Range<u64>> = wave.iter().map(|item| item.range.clone()).collect();
-        let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Window)?;
+        let fetched = self.fetch_ranges_concurrent(&ranges, RangeBatch::Window)?;
         let mut fetched_iter = fetched.into_iter();
         let suffix = fetched_iter
             .next()
@@ -1023,52 +1267,36 @@ impl RangedReader {
                 .map(Bytes::from)
                 .map(Some);
         }
-        {
-            let retained = pair.bytes.lock().unwrap();
-            if let Some(bytes) = retained.as_ref() {
-                let start = (demand.start - pair.range.start) as usize;
-                let end = (demand.end - pair.range.start) as usize;
-                return Ok(Some(Bytes::copy_from_slice(&bytes[start..end])));
+        if let Some(missing) = pair.missing() {
+            let concurrency = self
+                .io
+                .range_prefetch_concurrency
+                .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
+            if concurrency == 1 {
+                pair.complete(self.fetch(missing, ParquetRangePath::Coalesced)?);
+            } else {
+                let mut targets = vec![pair];
+                let mut ranges = vec![missing];
+                for (i, candidate) in pairs.iter().enumerate() {
+                    if targets.len() >= concurrency {
+                        break;
+                    }
+                    if i != index {
+                        if let Some(range) = candidate.missing() {
+                            targets.push(candidate);
+                            ranges.push(range);
+                        }
+                    }
+                }
+                let fetched = self.fetch_ranges_concurrent(&ranges, RangeBatch::Touching)?;
+                for (target, data) in targets.into_iter().zip(fetched) {
+                    target.complete(data);
+                }
             }
         }
-        let concurrency = self
-            .io
-            .range_prefetch_concurrency
-            .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
-        if concurrency > 1 {
-            let mut to_fetch = vec![index];
-            for (i, candidate) in pairs.iter().enumerate() {
-                if to_fetch.len() >= concurrency {
-                    break;
-                }
-                if i != index && candidate.bytes.lock().unwrap().is_none() {
-                    to_fetch.push(i);
-                }
-            }
-            let ranges: Vec<Range<u64>> =
-                to_fetch.iter().map(|&i| pairs[i].range.clone()).collect();
-            let fetched = self.fetch_ranges_concurrent(&ranges, ParquetRangePath::Coalesced)?;
-            for (i, data) in to_fetch.into_iter().zip(fetched) {
-                let mut retained = pairs[i].bytes.lock().unwrap();
-                if retained.is_none() {
-                    *retained = Some(data.into_boxed_slice());
-                }
-            }
-        } else {
-            let mut retained = pair.bytes.lock().unwrap();
-            if retained.is_none() {
-                // The response collector may reserve spare Vec capacity. Retain
-                // only the byte length charged to this file's window budget.
-                *retained = Some(
-                    self.fetch(pair.range.clone(), ParquetRangePath::Coalesced)?
-                        .into_boxed_slice(),
-                );
-            }
-        }
-        let retained = pair.bytes.lock().unwrap();
+        let bytes = pair.bytes.lock().unwrap();
         let start = (demand.start - pair.range.start) as usize;
         let end = (demand.end - pair.range.start) as usize;
-        let bytes = retained.as_ref().unwrap();
         // A retained decoder page must not keep both compressed chunks alive.
         Ok(Some(Bytes::copy_from_slice(&bytes[start..end])))
     }
@@ -1104,18 +1332,20 @@ fn prepend_range(mut suffix: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
     suffix
 }
 
-/// Index physical chunks inside the data section. Keep the ordinary reader
-/// if a speculative read cannot stay inside a proved column chunk.
-pub(crate) fn projected_chunks_with_groups(
+type PhysicalChunk = (Range<u64>, usize, bool);
+
+/// Visit all nonempty physical chunks, including unprojected ones.
+/// An invalid offset or an external file disables the entire index.
+fn visit_chunks(
     metadata: &ParquetMetaData,
     projection: &ProjectionMask,
     data_end: u64,
-) -> (Vec<Range<u64>>, Vec<usize>) {
-    let mut chunks = Vec::new();
+    mut visit: impl FnMut(PhysicalChunk),
+) -> bool {
     for (group_index, group) in metadata.row_groups().iter().enumerate() {
         for (index, column) in group.columns().iter().enumerate() {
             if column.file_path().is_some() {
-                return (Vec::new(), Vec::new());
+                return false;
             }
             let offset = column
                 .dictionary_page_offset()
@@ -1124,35 +1354,138 @@ pub(crate) fn projected_chunks_with_groups(
                 u64::try_from(offset),
                 u64::try_from(column.compressed_size()),
             ) else {
-                return (Vec::new(), Vec::new());
+                return false;
             };
             let Some(end) = start.checked_add(size) else {
-                return (Vec::new(), Vec::new());
+                return false;
             };
             if start < 4 || end > data_end {
-                return (Vec::new(), Vec::new());
+                return false;
             }
             if start < end {
-                chunks.push((start..end, group_index, projection.leaf_included(index)));
+                visit((start..end, group_index, projection.leaf_included(index)));
             }
         }
+    }
+    true
+}
+
+fn sorted_chunks(
+    metadata: &ParquetMetaData,
+    projection: &ProjectionMask,
+    data_end: u64,
+    capacity: usize,
+) -> Vec<PhysicalChunk> {
+    let mut chunks = Vec::with_capacity(capacity);
+    if !visit_chunks(metadata, projection, data_end, |chunk| chunks.push(chunk)) {
+        return Vec::new();
     }
     chunks.sort_unstable_by_key(|(range, _, _)| range.start);
     if chunks
         .windows(2)
         .any(|pair| pair[0].0.end > pair[1].0.start)
     {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
+    chunks
+}
+
+/// Index physical chunks inside the data section. Keep the ordinary reader
+/// if a speculative read cannot stay inside a proved column chunk.
+pub(crate) fn projected_chunks_with_groups(
+    metadata: &ParquetMetaData,
+    projection: &ProjectionMask,
+    data_end: u64,
+) -> (Vec<Range<u64>>, Vec<usize>) {
     let mut ranges = Vec::new();
     let mut groups = Vec::new();
-    for (range, group, included) in chunks {
+    for (range, group, included) in sorted_chunks(metadata, projection, data_end, 0) {
         if included {
             ranges.push(range);
             groups.push(group);
         }
     }
     (ranges, groups)
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_chunk_bytes(scratch: usize, projected: usize) -> Option<(u64, u64)> {
+    use std::alloc::Layout;
+    let temporary = Layout::array::<PhysicalChunk>(scratch).ok()?.size();
+    let ranges = Layout::array::<Range<u64>>(projected).ok()?.size();
+    let groups = Layout::array::<usize>(projected).ok()?.size();
+    Some((
+        u64::try_from(temporary).ok()?,
+        u64::try_from(ranges.checked_add(groups)?).ok()?,
+    ))
+}
+
+impl ReadAhead {
+    fn install_chunks(&self, (ranges, groups): (Vec<Range<u64>>, Vec<usize>)) -> &[Range<u64>] {
+        let _ = self.chunk_groups.set(groups);
+        self.projected_chunks.get_or_init(|| ranges)
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn helper_chunks(
+        &self,
+        metadata: &ParquetMetaData,
+        projection: &ProjectionMask,
+        data_end: u64,
+    ) -> Result<&[Range<u64>], StorageError> {
+        let duplicate = || StorageError::Decode("helper chunk map already initialized".into());
+        if self.projected_chunks.get().is_some() {
+            return Err(duplicate());
+        }
+        let mut physical = 0usize;
+        let mut projected = 0usize;
+        let mut ordered = true;
+        let mut previous_end = 0;
+        let valid = visit_chunks(metadata, projection, data_end, |(range, _, included)| {
+            // A saturated count fails its layout check before allocation.
+            physical = physical.saturating_add(1);
+            projected = projected.saturating_add(usize::from(included));
+            ordered &= previous_end <= range.start;
+            previous_end = range.end;
+        });
+        if !valid || projected == 0 {
+            return Ok(self.install_chunks(Default::default()));
+        }
+        // Already ordered, disjoint chunks need no temporary array. Otherwise
+        // sort every nonempty range to detect overlap with hidden columns.
+        let (scratch, retained) = helper_chunk_bytes(if ordered { 0 } else { physical }, projected)
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper chunk map too large".into())
+            })?;
+        let _scratch = ExecutionPermit::take(scratch)?;
+        let sorted = if ordered {
+            None
+        } else {
+            let sorted = sorted_chunks(metadata, projection, data_end, physical);
+            if sorted.is_empty() {
+                return Ok(self.install_chunks(Default::default()));
+            }
+            Some(sorted)
+        };
+        self.chunk_credit
+            .set(ExecutionPermit::take(retained)?)
+            .map_err(|_| duplicate())?;
+        let mut ranges = Vec::with_capacity(projected);
+        let mut groups = Vec::with_capacity(projected);
+        let append = |(range, group, included): PhysicalChunk| {
+            if included {
+                ranges.push(range);
+                groups.push(group);
+            }
+        };
+        if let Some(sorted) = sorted {
+            sorted.into_iter().for_each(append);
+        } else {
+            // The immutable footer and mask were validated above.
+            visit_chunks(metadata, projection, data_end, append);
+        }
+        Ok(self.install_chunks((ranges, groups)))
+    }
 }
 
 #[cfg(test)]
@@ -1190,6 +1523,11 @@ impl ChunkReader for RangedReader {
             .checked_add(length as u64)
             .filter(|end| *end <= self.len)
             .ok_or_else(|| ParquetError::EOF("Parquet object range is outside the file".into()))?;
+        if let Some(budget) = &self.read_budget {
+            return self
+                .fetch_funded(budget, start..end, ParquetRangePath::Exact)
+                .map_err(|error| ParquetError::External(Box::new(error)));
+        }
         if let Some(bytes) = self
             .read_touching_pair(start..end)
             .map_err(|error| ParquetError::External(Box::new(error)))?
@@ -1360,8 +1698,30 @@ impl StdRead for RangedSeqRead {
             return Ok(0);
         }
         if self.buffer.is_empty() {
-            self.buffer = if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
-                let window_end = self.pos + PARQUET_READ_AHEAD.min(end - self.pos);
+            self.buffer = if let Some(budget) = &self.reader.read_budget {
+                // A stream can outlive its initial chunk. Recheck the current
+                // position at each refill. Outside a projected chunk serve
+                // only the caller's demand, without retaining a header.
+                let size = self
+                    .reader
+                    .chunk_end(self.pos)
+                    .map_or_else(
+                        || (buf.len() as u64).min(self.reader.len - self.pos),
+                        |end| end - self.pos,
+                    )
+                    .min(PARQUET_READ_AHEAD);
+                self.reader
+                    .fetch_funded(
+                        budget,
+                        self.pos..self.pos + size,
+                        ParquetRangePath::SequentialExact,
+                    )
+                    .map_err(io::Error::other)?
+            } else if let Some(end) = self.readahead_end.filter(|end| self.pos < *end) {
+                let window_end = self.pos
+                    + PARQUET_READ_AHEAD
+                        .min(end - self.pos)
+                        .min(self.reader.io.range_ceiling());
                 let demand = self.pos..window_end;
                 if let Some(bytes) = self
                     .reader
@@ -1599,6 +1959,7 @@ impl LoadedDeletes {
     }
 
     /// This proof is available only for a scoped v3 plan containing DVs alone.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn v3_position_is_live(
         &self,
         file_path: &str,
@@ -1678,6 +2039,10 @@ pub enum BatchKind {
     /// input-function-compatible text spans, rendered once per batch
     /// (date/time/decimal/uuid) — identical bytes to the per-row path
     Rendered = 8,
+    /// i64 unscaled decimal value per row (`i64s`) with `decimal_scale >= 0`
+    /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
+    /// fit in `i64`
+    Decimal64 = 9,
 }
 
 /// A length-delimited byte range pointing INTO the current arrow batch.
@@ -1690,19 +2055,29 @@ pub struct BatchSpan {
     pub len: u64,
 }
 
-/// One column of a materialized batch. Exactly one of the buffers is
+/// One column of a materialized batch. Matching fixed-width Arrow buffers
+/// share ownership, including the slice offset. Widening and conversions
+/// materialize a new buffer. C still borrows only until next pull or close.
+/// Exactly one of the buffers is
 /// populated per `kind` (checked by `next_batch`'s construction).
 #[derive(Debug)]
 pub struct BatchColumnView {
     pub kind: BatchKind,
+    pub decimal_scale: i32,
     pub bools: Vec<u8>,
-    pub i64s: Vec<i64>,
-    pub f64s: Vec<f64>,
+    pub i64s: arrow::buffer::ScalarBuffer<i64>,
+    pub f64s: arrow::buffer::ScalarBuffer<f64>,
     pub spans: Vec<BatchSpan>,
     /// backing store for Rendered spans
     pub rendered: Vec<String>,
     /// byte per row, 1 = NULL
     pub nulls: Vec<u8>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many batches this thread converted for PostgreSQL.
+    pub(crate) static CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One materialized arrow batch: typed column views plus the live-row
@@ -1724,199 +2099,59 @@ pub struct BatchView {
     pub cols: Vec<BatchColumnView>,
 }
 
-/// One compiled row-level filter conjunct: compares the batch column at
-/// `col` (position within the masked batch) against `lit` with `op`,
-/// for rows of `kind`. Compiled conservatively at open: conjuncts we
-/// cannot evaluate (unknown field, incomparable literal or kind) are
-/// DROPPED — PG re-checks every row locally (never-trust law). NULL rows
-/// are KEPT (NULL fails every op at the SQL layer; the local re-check
-/// decides).
-#[derive(Debug, Clone)]
-enum RowFilter {
-    Eq {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Lt {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Le {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Gt {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-    Ge {
-        kind: BatchKind,
-        col: usize,
-        val: RgVal,
-    },
-}
-
-impl RowFilter {
-    fn col(&self) -> usize {
-        match self {
-            RowFilter::Eq { col, .. }
-            | RowFilter::Lt { col, .. }
-            | RowFilter::Le { col, .. }
-            | RowFilter::Gt { col, .. }
-            | RowFilter::Ge { col, .. } => *col,
-        }
-    }
-
-    fn val(&self) -> &RgVal {
-        match self {
-            RowFilter::Eq { val, .. }
-            | RowFilter::Lt { val, .. }
-            | RowFilter::Le { val, .. }
-            | RowFilter::Gt { val, .. }
-            | RowFilter::Ge { val, .. } => val,
-        }
-    }
-
-    fn kind(&self) -> BatchKind {
-        match self {
-            RowFilter::Eq { kind, .. }
-            | RowFilter::Lt { kind, .. }
-            | RowFilter::Le { kind, .. }
-            | RowFilter::Gt { kind, .. }
-            | RowFilter::Ge { kind, .. } => *kind,
-        }
-    }
-
-    /// Drop a row only for a supported, decidable comparison. The host
-    /// rechecks NULL, floating, mismatched and unhandled column views.
-    fn row_keeps(&self, view: &BatchColumnView, row: usize) -> bool {
-        use std::cmp::Ordering::{Equal, Greater, Less};
-        if self.kind() != view.kind {
-            return true; // per-batch kind differs — undecidable here, keep
-        }
-        if row >= view.nulls.len() || view.nulls[row] != 0 {
-            return true; // NULL fails every op — decided by PG's re-check
-        }
-        let lit = self.val();
-        let ord = match (view.kind, lit) {
-            (BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32, RgVal::I(v)) => {
-                view.i64s.get(row).map(|x| x.cmp(v))
-            }
-            (BatchKind::Bool, RgVal::B(b)) => view
-                .bools
-                .get(row)
-                .map(|x| i8::from(*x != 0).cmp(&i8::from(*b))),
-            _ => return true,
-        };
-        let Some(ord) = ord else {
-            return true;
-        };
-        match self {
-            RowFilter::Eq { .. } => ord == Equal,
-            RowFilter::Lt { .. } => ord == Less,
-            RowFilter::Le { .. } => ord != Greater,
-            RowFilter::Gt { .. } => ord == Greater,
-            RowFilter::Ge { .. } => ord != Less,
+impl BatchSpan {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len() as u64,
         }
     }
 }
 
-/// A compiled conjunction: row passes only when EVERY conjunct keeps it.
-#[derive(Debug, Clone, Default)]
-struct RowFilterSet {
-    conjuncts: Vec<RowFilter>,
+/// One value per physical row. When most rows are live, a plain pass over all
+/// of them beats picking the live ones.
+fn per_row<T: Copy + Default>(rows: usize, live: &[u32], value: impl Fn(usize) -> T) -> Vec<T> {
+    if live.len() >= rows / 4 {
+        return (0..rows).map(value).collect();
+    }
+    let mut out = vec![T::default(); rows];
+    for row in live.iter().map(|&row| row as usize) {
+        out[row] = value(row);
+    }
+    out
 }
 
-impl RowFilterSet {
-    fn keeps(&self, views: &[BatchColumnView], row: usize) -> bool {
-        self.conjuncts
-            .iter()
-            .all(|c| c.row_keeps(&views[c.col()], row))
-    }
+fn rendered_spans(rendered: &[String]) -> Vec<BatchSpan> {
+    rendered
+        .iter()
+        .map(|text| BatchSpan::of(text.as_bytes()))
+        .collect()
+}
 
-    fn is_empty(&self) -> bool {
-        self.conjuncts.is_empty()
-    }
-
-    /// Compile a `ScanPredicate` against the caller's projection: each leaf
-    /// resolves its field to a projected-column position; conjuncts on
-    /// non-projected fields or with unsupported literals are DROPPED (PG
-    /// re-checks every row locally — never-trust law).
-    fn compile(pred: &crate::scan::ScanPredicate, projection: &[&str]) -> RowFilterSet {
-        let mut out = RowFilterSet::default();
-        out.compile_into(pred, projection);
-        out
-    }
-
-    fn compile_into(&mut self, pred: &crate::scan::ScanPredicate, projection: &[&str]) {
-        use crate::scan::ScanPredicate as P;
-
-        match pred {
-            P::PruningOnly(_) => {}
-            P::And(v) => {
-                for sub in v {
-                    self.compile_into(sub, projection);
-                }
-            }
-            P::Eq { field, value } => self.push_leaf(field, "eq", value, projection),
-            P::Lt { field, value } => self.push_leaf(field, "lt", value, projection),
-            P::Le { field, value } => self.push_leaf(field, "le", value, projection),
-            P::Gt { field, value } => self.push_leaf(field, "gt", value, projection),
-            P::Ge { field, value } => self.push_leaf(field, "ge", value, projection),
+/// Text of the array itself: PostgreSQL reads it by pointer and length, so it
+/// needs no copy. It cannot take an interior NUL.
+fn text_spans<O: arrow::array::OffsetSizeTrait>(
+    array: &arrow::array::GenericStringArray<O>,
+    live: &[u32],
+    name: Option<&String>,
+) -> Result<Vec<BatchSpan>, StorageError> {
+    use arrow::array::Array as _;
+    let mut spans = vec![BatchSpan::of(&[]); array.len()];
+    for row in live.iter().map(|&row| row as usize) {
+        if array.is_null(row) {
+            continue;
         }
-    }
-
-    fn push_leaf(&mut self, field: &str, op: &str, value: &serde_json::Value, projection: &[&str]) {
-        // fields outside the caller's projection are re-checked by PG
-        let Some(col) = projection.iter().position(|n| **n == *field) else {
-            return;
-        };
-        let Some(val) = rg_json_val(value) else {
-            return;
-        };
-        // Only signed integer JSON numbers reach this step.
-        let mk = |kind: BatchKind| match op {
-            "eq" => RowFilter::Eq {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "lt" => RowFilter::Lt {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "le" => RowFilter::Le {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            "gt" => RowFilter::Gt {
-                kind,
-                col,
-                val: val.clone(),
-            },
-            _ => RowFilter::Ge {
-                kind,
-                col,
-                val: val.clone(),
-            },
-        };
-        match value {
-            serde_json::Value::Number(_) => self.conjuncts.push(mk(BatchKind::Int64)),
-            serde_json::Value::String(_) => {
-                self.conjuncts.push(mk(BatchKind::Text));
-            }
-            serde_json::Value::Bool(_) => {
-                self.conjuncts.push(mk(BatchKind::Bool));
-            }
-            _ => {}
+        let text = array.value(row).as_bytes();
+        if text.contains(&0) {
+            return Err(StorageError::Decode(format!(
+                "column {:?} value contains an interior NUL byte and \
+                     cannot be returned as text",
+                name.map_or("", String::as_str)
+            )));
         }
+        spans[row] = BatchSpan::of(text);
     }
+    Ok(spans)
 }
 
 /// Three-valued row-group predicate truth over min/max statistics:
@@ -1930,10 +2165,12 @@ enum RgTruth {
     Unknown,
 }
 
-/// Typed comparison value for row-group statistics and row filters.
+/// Typed comparison value for row-group statistics.
 #[derive(Debug, Clone)]
 enum RgVal {
     I(i64),
+    /// A value changed of unit, in a width no stored value can overflow.
+    W(i128),
     S(Vec<u8>),
     B(bool),
 }
@@ -1944,6 +2181,7 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
     let ord = |a: &RgVal, b: &RgVal| -> Option<std::cmp::Ordering> {
         match (a, b) {
             (RgVal::I(x), RgVal::I(y)) => Some(x.cmp(y)),
+            (RgVal::W(x), RgVal::W(y)) => Some(x.cmp(y)),
             (RgVal::S(x), RgVal::S(y)) => Some(x.cmp(y)),
             (RgVal::B(x), RgVal::B(y)) => Some(x.cmp(y)),
             _ => None,
@@ -1974,27 +2212,24 @@ fn rg_json_val(v: &serde_json::Value) -> Option<RgVal> {
     })
 }
 
-/// Leaf conjunct vs one row group's statistics (three-valued).
-fn rg_leaf_truth(
+fn rg_bounds(
     field: &str,
-    op: &str,
-    value: &serde_json::Value,
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
-) -> RgTruth {
+) -> Option<(RgVal, RgVal)> {
+    use parquet::basic::{ConvertedType, LogicalType};
     use parquet::file::statistics::Statistics;
-    let Some(idx) = names.iter().position(|n| *n == field) else {
-        return RgTruth::Unknown;
-    };
+    // An empty name marks an unavailable field in the pruning map.
+    let idx = names.iter().position(|n| !n.is_empty() && *n == field)?;
     if idx >= rg.columns().len() {
-        return RgTruth::Unknown;
+        return None;
     }
-    let Some(st) = rg.column(idx).statistics() else {
-        return RgTruth::Unknown;
-    };
-    let Some(v) = rg_json_val(value) else {
-        return RgTruth::Unknown;
-    };
+    let st = rg.column(idx).statistics()?;
+    // The host may read the column as another type: a decimal, binary or uuid
+    // value as text, say. Bytes order text only in a text column.
+    let column = rg.column(idx).column_descr();
+    let (logical, converted) = (column.logical_type_ref(), column.converted_type());
+    let is_text = matches!(logical, Some(LogicalType::String)) || converted == ConvertedType::UTF8;
     // parquet 60: min/max are Option (absent stats = Unknown); pruning
     // only on EXACT bounds (writer-emitted, not stale/truncated)
     macro_rules! exact_bounds {
@@ -2006,11 +2241,39 @@ fn rg_leaf_truth(
                 $t.max_is_exact(),
             ) {
                 (Some(a), Some(b), true, true) => (a, b),
-                _ => return RgTruth::Unknown,
+                _ => return None,
             }
         };
     }
-    let (min, max) = match st {
+    // A decimal's statistics are its unscaled value, as an INT32, an INT64 or
+    // big-endian bytes. The leaf that compares them asks for the scale the
+    // column names.
+    if matches!(logical, Some(LogicalType::Decimal(_))) || converted == ConvertedType::DECIMAL {
+        let (a, b) = match st {
+            Statistics::Int32(t) => {
+                let (a, b) = exact_bounds!(t);
+                (i128::from(*a), i128::from(*b))
+            }
+            Statistics::Int64(t) => {
+                let (a, b) = exact_bounds!(t);
+                (i128::from(*a), i128::from(*b))
+            }
+            Statistics::ByteArray(t) => {
+                let (a, b) = exact_bounds!(t);
+                (be_signed(a.data())?, be_signed(b.data())?)
+            }
+            // The full length of a bound proves nothing: parquet-cpp before
+            // Arrow 4 compared decimals byte by byte with the wrong sign, and
+            // wrote the result to the newer fields too.
+            Statistics::FixedLenByteArray(t) => {
+                let (a, b) = exact_bounds!(t);
+                (be_signed(a.data())?, be_signed(b.data())?)
+            }
+            _ => return None,
+        };
+        return Some((RgVal::W(a), RgVal::W(b)));
+    }
+    Some(match st {
         Statistics::Boolean(t) => {
             let (a, b) = exact_bounds!(t);
             (RgVal::B(*a), RgVal::B(*b))
@@ -2023,20 +2286,151 @@ fn rg_leaf_truth(
             let (a, b) = exact_bounds!(t);
             (RgVal::I(*a), RgVal::I(*b))
         }
-        Statistics::ByteArray(t) => {
-            let (a, b) = exact_bounds!(t);
-            (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
-        }
-        Statistics::FixedLenByteArray(t) => {
+        Statistics::ByteArray(t) if is_text => {
             let (a, b) = exact_bounds!(t);
             (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
         }
         // Finite float statistics cannot exclude NaN matches under host ordering.
-        Statistics::Float(_) | Statistics::Double(_) | Statistics::Int96(_) => {
-            return RgTruth::Unknown;
+        Statistics::ByteArray(_)
+        | Statistics::FixedLenByteArray(_)
+        | Statistics::Float(_)
+        | Statistics::Double(_)
+        | Statistics::Int96(_) => {
+            return None;
         }
+    })
+}
+
+fn rg_column_is_date(
+    field: &str,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> bool {
+    use parquet::basic::{ConvertedType, LogicalType};
+    let index = names.iter().position(|name| *name == field);
+    let column = index.and_then(|index| rg.columns().get(index));
+    column
+        .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)
+        .is_some_and(|column| {
+            matches!(column.logical_type_ref(), Some(LogicalType::Date))
+                || column.converted_type() == ConvertedType::DATE
+        })
+}
+
+/// The unit in which the file counts a column it stores as a timestamp, and
+/// `None` for any other column.
+fn rg_timestamp_unit(
+    field: &str,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> Option<TimeUnit> {
+    use parquet::basic::{ConvertedType, LogicalType};
+    let column = names
+        .iter()
+        .position(|name| *name == field)
+        .and_then(|index| rg.columns().get(index))
+        .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)?;
+    match column.logical_type_ref() {
+        Some(LogicalType::Timestamp(parquet::basic::TimeType { unit, .. })) => Some(match unit {
+            TimeUnit::MILLIS => TimeUnit::MILLIS,
+            TimeUnit::MICROS => TimeUnit::MICROS,
+            TimeUnit::NANOS => TimeUnit::NANOS,
+        }),
+        _ => match column.converted_type() {
+            ConvertedType::TIMESTAMP_MILLIS => Some(TimeUnit::MILLIS),
+            ConvertedType::TIMESTAMP_MICROS => Some(TimeUnit::MICROS),
+            _ => None,
+        },
+    }
+}
+
+/// The scale in which the file counts a column it stores as a decimal, and
+/// `None` for any other column.
+fn rg_decimal_scale(
+    field: &str,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> Option<u32> {
+    use parquet::basic::{ConvertedType, LogicalType};
+    let column = names
+        .iter()
+        .position(|name| *name == field)
+        .and_then(|index| rg.columns().get(index))?;
+    let declared = column.column_descr();
+    let scale = match declared.logical_type_ref() {
+        Some(LogicalType::Decimal(parquet::basic::DecimalType { scale, .. })) => *scale,
+        _ if declared.converted_type() == ConvertedType::DECIMAL => declared.type_scale(),
+        _ => return None,
     };
-    match rg_interval_satisfies(op, &v, &min, &max) {
+    u32::try_from(scale).ok()
+}
+
+/// Leaf conjunct vs one row group's statistics (three-valued).
+fn rg_leaf_truth(
+    field: &str,
+    op: &str,
+    value: &serde_json::Value,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> RgTruth {
+    if let Some(decimal) = anvai_io_contracts::predicate::decimal_literal(value) {
+        // The constant counts on the scale the column names, or the leaf says
+        // nothing.
+        let (Some(scale), Some((RgVal::W(lo), RgVal::W(hi)))) = (
+            rg_decimal_scale(field, rg, names),
+            rg_bounds(field, rg, names),
+        ) else {
+            return RgTruth::Unknown;
+        };
+        let Some(wanted) = decimal.on_scale(scale) else {
+            return RgTruth::Unknown;
+        };
+        return truth_of(rg_interval_satisfies(
+            op,
+            &RgVal::W(wanted),
+            &RgVal::W(lo),
+            &RgVal::W(hi),
+        ));
+    }
+    let unit = rg_timestamp_unit(field, rg, names);
+    // A plain number counts microseconds for such a column, as it does for the
+    // bounds of a file.
+    let micros = anvai_io_contracts::predicate::timestamp_literal(value)
+        .or_else(|| value.as_i64().filter(|_| unit.is_some()));
+    if let Some(micros) = micros {
+        // The host gives a stored value to PostgreSQL in microseconds, and cuts
+        // a nanosecond value toward zero. That keeps the smaller values first,
+        // so the least and the most it can give lie at the two bounds.
+        let (Some(unit), Some((RgVal::I(lo), RgVal::I(hi)))) = (unit, rg_bounds(field, rg, names))
+        else {
+            return RgTruth::Unknown;
+        };
+        let host = |stored: i64| match unit {
+            TimeUnit::MILLIS => i128::from(stored) * 1_000,
+            TimeUnit::MICROS => i128::from(stored),
+            TimeUnit::NANOS => i128::from(stored / 1_000),
+        };
+        return truth_of(rg_interval_satisfies(
+            op,
+            &RgVal::W(i128::from(micros)),
+            &RgVal::W(host(lo)),
+            &RgVal::W(host(hi)),
+        ));
+    }
+    let date = date_literal(value);
+    let value = date.map_or_else(|| rg_json_val(value), |day| Some(RgVal::I(day.into())));
+    let (Some(v), Some((min, max))) = (value, rg_bounds(field, rg, names)) else {
+        return RgTruth::Unknown;
+    };
+    // A date constant says nothing about a column of plain numbers.
+    if date.is_some() && !rg_column_is_date(field, rg, names) {
+        return RgTruth::Unknown;
+    }
+    truth_of(rg_interval_satisfies(op, &v, &min, &max))
+}
+
+fn truth_of(holds: Option<bool>) -> RgTruth {
+    match holds {
         Some(true) => RgTruth::Match,
         Some(false) => RgTruth::NoMatch,
         None => RgTruth::Unknown,
@@ -2046,11 +2440,11 @@ fn rg_leaf_truth(
 /// AND-tree over leaf truths; OR (when added to the vocabulary) composes
 /// by dual.
 fn rg_pred_truth(
-    pred: &crate::scan::ScanPredicate,
+    pred: &ScanPredicate,
     rg: &parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
 ) -> RgTruth {
-    use crate::scan::ScanPredicate as P;
+    use ScanPredicate as P;
     match pred {
         P::PruningOnly(inner) => rg_pred_truth(inner, rg, names),
         P::And(v) => {
@@ -2064,6 +2458,16 @@ fn rg_pred_truth(
             }
             t
         }
+        P::IntegerIn { field, keys } => {
+            let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, names) else {
+                return RgTruth::Unknown;
+            };
+            if keys.overlaps(lo, hi) {
+                RgTruth::Match
+            } else {
+                RgTruth::NoMatch
+            }
+        }
         P::Eq { field, value } => rg_leaf_truth(field, "eq", value, rg, names),
         P::Lt { field, value } => rg_leaf_truth(field, "lt", value, rg, names),
         P::Le { field, value } => rg_leaf_truth(field, "le", value, rg, names),
@@ -2076,19 +2480,28 @@ pub(crate) type IcebergFields = BTreeMap<String, (i64, IcebergType)>;
 
 /// A column of the table's current schema as an unscoped read needs it
 /// (spec 05 §4): the Iceberg field ID a data file's own IDs must agree
-/// with, and — when a file may lack the column — the Arrow type its rows
-/// read NULL as. `absent` is `None` for a required column or one with an
-/// initial default: a file lacking it does not read NULL.
+/// with, and — when a file may lack the column — what its rows read for
+/// it there: NULL of the Arrow type, or the schema's initial default.
+/// `absent` is `None` for a required column, or one whose default this
+/// reader does not carry: a file lacking it is the schema-drift error.
 #[derive(Clone)]
 pub(crate) struct SchemaColumn {
     pub(crate) id: i64,
-    pub(crate) absent: Option<arrow::datatypes::DataType>,
+    pub(crate) absent: Option<Absence>,
 }
 
 /// The columns of the table's current schema, by name. A file written
-/// before an optional column was added lacks it, and its rows read NULL
-/// for it once the file's own field IDs prove that ([`logical_field_index`]).
+/// before an optional column was added lacks it, and its rows read NULL or
+/// the column's initial default for it once the file's own field IDs prove
+/// that ([`logical_field_index`]).
 pub(crate) type SchemaColumns<'a> = &'a BTreeMap<String, SchemaColumn>;
+
+/// A shared CTE restriction can prune rows only when the file's projection
+/// agrees with the logical schema on which the SQL conversion was proved.
+pub(crate) struct GuardedRowGroups<'a> {
+    pub(crate) predicate: &'a ScanPredicate,
+    pub(crate) schema: &'a crate::catalog::metadata::Schema,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScopedFieldMode {
@@ -2099,13 +2512,230 @@ pub(crate) enum ScopedFieldMode {
     StableFullSchema,
 }
 
-/// The field IDs an evolved table added after some of its retained schemas:
-/// a file written under one of those lacks the field, and its rows read
-/// NULL for it ([`logical_parquet_names`]).
+/// What a file that provably lacks a column reads for it (spec 05 §4):
+/// NULL of the column's type, or the schema's initial default — the value
+/// Iceberg defines for the rows of files written before the field was
+/// added.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Absence {
+    Null(arrow::datatypes::DataType),
+    Default(arrow::datatypes::DataType, CellValue),
+}
+
+/// A missing numeric field has one value per physical row and no nulls.
+/// A funded helper owns the aligned vector through the last Arrow slice.
+#[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+fn numeric_default<T: arrow::datatypes::ArrowPrimitiveType>(
+    value: T::Native,
+    rows: usize,
+) -> Result<ArrayRef, StorageError>
+where
+    arrow::array::PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+{
+    use arrow::array::PrimitiveArray;
+
+    #[cfg(feature = "host-integration")]
+    if front::on_helper() && front::enabled() {
+        let bytes = std::alloc::Layout::array::<T::Native>(rows)
+            .ok()
+            .and_then(|layout| u64::try_from(layout.size()).ok())
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("numeric default too large".into())
+            })?;
+        let permit = Arc::new(ExecutionPermit::take(bytes)?);
+        let values = arrow::buffer::Buffer::from_vec(vec![value; rows]);
+        let buffer = crate::retained_batch::retain_buffer(values, &permit);
+        return Ok(Arc::new(PrimitiveArray::<T>::new(buffer.into(), None)));
+    }
+    Ok(Arc::new(PrimitiveArray::<T>::from(vec![Some(value); rows])))
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_boolean_default(value: bool, rows: usize) -> Result<ArrayRef, StorageError> {
+    use arrow::buffer::{BooleanBuffer, Buffer};
+
+    // Rounding up after division also fits for usize::MAX rows.
+    let bytes = rows.div_ceil(8);
+    let permit = Arc::new(ExecutionPermit::take(bytes as u64)?);
+    let mut bits = vec![if value { u8::MAX } else { 0 }; bytes];
+    if value && !rows.is_multiple_of(8) {
+        bits[bytes - 1] = (1 << (rows % 8)) - 1;
+    }
+    let buffer = crate::retained_batch::retain_buffer(Buffer::from_vec(bits), &permit);
+    Ok(Arc::new(arrow::array::BooleanArray::new(
+        BooleanBuffer::new(buffer, 0, rows),
+        None,
+    )))
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_utf8_default(value: &str, rows: usize, payload: usize) -> Result<ArrayRef, StorageError> {
+    use crate::retained_batch::retain_buffer;
+    use arrow::buffer::{Buffer, OffsetBuffer};
+    use std::alloc::Layout;
+
+    // The final byte offset already fits i32, but even an empty string
+    // needs one offset per physical row and a terminating offset.
+    let overflow = || StorageError::MemoryBudgetExhausted("UTF-8 default too large".into());
+    let count = rows.checked_add(1).ok_or_else(overflow)?;
+    let bytes = Layout::array::<i32>(count)
+        .ok()
+        .and_then(|layout| layout.size().checked_add(payload))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(overflow)?;
+    let permit = Arc::new(ExecutionPermit::take(bytes)?);
+    let mut offsets = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(payload);
+    offsets.push(0);
+    for _ in 0..rows {
+        values.extend_from_slice(value.as_bytes());
+        offsets.push(values.len() as i32);
+    }
+    let offsets = retain_buffer(Buffer::from_vec(offsets), &permit);
+    let values = retain_buffer(Buffer::from_vec(values), &permit);
+    let array = arrow::array::StringArray::try_new(OffsetBuffer::new(offsets.into()), values, None)
+        .map_err(|error| StorageError::Decode(error.to_string()))?;
+    Ok(Arc::new(array))
+}
+
+/// Flat all-null storage follows Arrow's `ArrayData::new_null` layout.
+/// Reserve every buffer before allocating any. A slice may retain just
+/// the validity bitmap or just the values after the worker has exited.
+#[cfg(feature = "host-integration")]
+fn helper_null_column(
+    ty: &arrow::datatypes::DataType,
+    rows: usize,
+) -> Result<ArrayRef, StorageError> {
+    use crate::retained_batch::retain_buffer;
+    use arrow::array::{make_array, ArrayData};
+    use arrow::buffer::MutableBuffer;
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    let overflow = || StorageError::MemoryBudgetExhausted("invalid helper null layout".into());
+    let validity = rows.div_ceil(8);
+    let (values, empty_payload) = match ty {
+        DataType::Null => return Ok(arrow::array::new_null_array(ty, rows)),
+        DataType::Boolean => (validity, false),
+        DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+            let width = if matches!(ty, DataType::Utf8 | DataType::Binary) {
+                4
+            } else {
+                8
+            };
+            let offsets = rows
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(width))
+                .ok_or_else(overflow)?;
+            (offsets, true)
+        }
+        DataType::Time32(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+        | DataType::Time64(TimeUnit::Second | TimeUnit::Millisecond) => {
+            return Err(StorageError::Decode("invalid Arrow time unit".into()));
+        }
+        _ => {
+            let width = match ty {
+                DataType::FixedSizeBinary(n) => usize::try_from(*n).map_err(|_| overflow())?,
+                DataType::Utf8View | DataType::BinaryView => 16,
+                _ => ty.primitive_width().ok_or_else(overflow)?,
+            };
+            (rows.checked_mul(width).ok_or_else(overflow)?, false)
+        }
+    };
+    // Arrow's zeroed allocation validates alignment but requests exactly
+    // the supplied length. The bitmap is bounded by ceil(usize::MAX / 8).
+    std::alloc::Layout::from_size_align(values, arrow::alloc::ALIGNMENT).map_err(|_| overflow())?;
+    let total = values
+        .checked_add(validity)
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or_else(overflow)?;
+    let permit = Arc::new(ExecutionPermit::take(total)?);
+    let zeroed = |len| {
+        MutableBuffer::try_from_len_zeroed(len)
+            .map(|buffer| retain_buffer(buffer.into(), &permit))
+            .map_err(|error| StorageError::MemoryBudgetExhausted(error.to_string()))
+    };
+    let mut data = ArrayData::builder(ty.clone())
+        .len(rows)
+        .null_bit_buffer(Some(zeroed(validity)?))
+        .null_count(rows)
+        .add_buffer(zeroed(values)?);
+    if empty_payload {
+        data = data.add_buffer(zeroed(0)?);
+    }
+    data.build()
+        .map(make_array)
+        .map_err(|error| StorageError::Decode(error.to_string()))
+}
+
+impl Absence {
+    fn data_type(&self) -> &arrow::datatypes::DataType {
+        match self {
+            Absence::Null(ty) | Absence::Default(ty, _) => ty,
+        }
+    }
+
+    /// A column of `rows` rows, each carrying this absence. A default the
+    /// reader does not carry for the column's type is an error, never a
+    /// NULL: the column map refuses to build such a pair, and a reader
+    /// handed one must not invent values.
+    fn column(&self, rows: usize) -> Result<arrow::array::ArrayRef, StorageError> {
+        use arrow::array::{BooleanArray, StringArray};
+        use arrow::datatypes::{DataType, Float32Type, Float64Type, Int32Type, Int64Type};
+        Ok(match self {
+            Absence::Null(ty) => {
+                #[cfg(feature = "host-integration")]
+                if front::on_helper() && front::enabled() {
+                    return helper_null_column(ty, rows);
+                }
+                arrow::array::new_null_array(ty, rows)
+            }
+            Absence::Default(DataType::Boolean, CellValue::Bool(b)) => {
+                #[cfg(feature = "host-integration")]
+                if front::on_helper() && front::enabled() {
+                    return helper_boolean_default(*b, rows);
+                }
+                Arc::new(BooleanArray::from(vec![Some(*b); rows]))
+            }
+            Absence::Default(DataType::Int32, CellValue::Int64(v)) if i32::try_from(*v).is_ok() => {
+                numeric_default::<Int32Type>(*v as i32, rows)?
+            }
+            Absence::Default(DataType::Int64, CellValue::Int64(v)) => {
+                numeric_default::<Int64Type>(*v, rows)?
+            }
+            Absence::Default(DataType::Float32, CellValue::Float64(f))
+                if (*f as f32).is_finite() =>
+            {
+                numeric_default::<Float32Type>(*f as f32, rows)?
+            }
+            Absence::Default(DataType::Float64, CellValue::Float64(f)) => {
+                numeric_default::<Float64Type>(*f, rows)?
+            }
+            Absence::Default(DataType::Utf8, CellValue::Str(value)) => {
+                let overflow =
+                    || StorageError::Decode("default exceeds Arrow UTF-8 offsets".into());
+                let payload = value.len().checked_mul(rows).ok_or_else(overflow)?;
+                if payload > i32::MAX as usize {
+                    return Err(overflow());
+                }
+                #[cfg(feature = "host-integration")]
+                if front::on_helper() && front::enabled() {
+                    return helper_utf8_default(value, rows, payload);
+                }
+                Arc::new(StringArray::from(vec![Some(value.as_str()); rows]))
+            }
+            Absence::Default(ty, _) => {
+                return Err(StorageError::Decode(format!(
+                    "parquet read: a default the reader does not carry for a column of type {ty}"
+                )))
+            }
+        })
+    }
+}
+
+/// IDs that may read NULL in an evolved file, including dropped delete keys.
 pub(crate) type AbsentFields = BTreeSet<i64>;
 
-/// No expected ID may be missing: the binding of every read whose table did
-/// not evolve by adding fields.
+/// No expected ID may be missing in this binding.
 pub(crate) static NO_ABSENT_FIELDS: AbsentFields = BTreeSet::new();
 
 #[derive(Clone, Copy)]
@@ -2167,7 +2797,9 @@ fn logical_parquet_names<'a>(
     let mut names = Vec::with_capacity(physical.len());
     for (field, arrow_field) in physical.iter().zip(arrow.fields()) {
         let info = field.get_basic_info();
-        if !info.has_id() {
+        // As in root_field_ids, zero and negative IDs mean unbound.
+        // Even an unprojected root can change ordinary name resolution.
+        if !info.has_id() || info.id() <= 0 {
             if exact {
                 return Err(StorageError::Decode(
                     "evolved reads require Parquet root field IDs".into(),
@@ -2201,6 +2833,23 @@ fn logical_parquet_names<'a>(
     Ok(names)
 }
 
+/// The Iceberg field ID of each root field of a Parquet schema, in file
+/// order: `None` where the field carries none (an ID starts at 1: anything
+/// else is no ID).
+fn root_field_ids(parquet: &parquet::schema::types::SchemaDescriptor) -> Vec<Option<i64>> {
+    parquet
+        .root_schema()
+        .get_fields()
+        .iter()
+        .map(|field| {
+            let info = field.get_basic_info();
+            info.has_id()
+                .then(|| i64::from(info.id()))
+                .filter(|id| *id > 0)
+        })
+        .collect()
+}
+
 /// Resolve a column of the table's schema against a file this read
 /// addresses by NAME (the unscoped path). `Ok(Some(i))` is the Arrow field
 /// that carries it. `Ok(None)` means the file provably predates the column
@@ -2217,7 +2866,9 @@ fn logical_parquet_names<'a>(
 /// is absent here (its values are not the new column's). Without IDs the
 /// name alone decides, and absence proves nothing: such a file cannot tell
 /// a column added later from one renamed. A required column, or one with
-/// an initial default, never reads NULL for its absence.
+/// an initial default, never reads NULL for its absence; a defaulted column
+/// reads its initial default when the reader carries that value
+/// ([`Absence::Default`]).
 fn logical_field_index(
     name: &str,
     logical_names: &[&str],
@@ -2231,16 +2882,8 @@ fn logical_field_index(
         .map(|(index, _)| index)
         .collect();
     let fields = parquet.root_schema().get_fields();
-    // an Iceberg field ID starts at 1: anything else is no ID
-    let file_ids: Option<Vec<i64>> = fields
-        .iter()
-        .map(|field| {
-            let info = field.get_basic_info();
-            info.has_id()
-                .then(|| i64::from(info.id()))
-                .filter(|id| *id > 0)
-        })
-        .collect();
+    // an ID-bearing file: every root field carries an Iceberg field ID
+    let file_ids: Option<Vec<i64>> = root_field_ids(parquet).into_iter().collect();
     let by_name_alone = by_name
         .first()
         .copied()
@@ -2275,8 +2918,8 @@ fn logical_field_index(
         } else {
             Err(StorageError::Config(format!(
                 "column {name:?} (Iceberg field ID {}) is written in this file under field ID {}, \
-                 a dropped column of that name; a required column, or one with an initial default, \
-                 a file lacks does not read as NULL",
+                 a dropped column of that name; a required column, or one whose default this \
+                 reader does not carry, a file lacks does not read as NULL",
                 column.id, file_ids[index]
             )))
         };
@@ -2294,9 +2937,24 @@ fn logical_field_index(
 fn absent_column(name: &str, logical_names: &[&str]) -> StorageError {
     StorageError::Config(format!(
         "column {name:?} not in parquet schema for projection {logical_names:?}; a column a \
-         file lacks reads as NULL only when it is optional in the table's schema, has no \
-         initial default, and the file's Iceberg field IDs prove the column was not yet written"
+         file lacks reads as NULL, or as the schema's initial default, only when it is \
+         optional in the table's schema and the file's Iceberg field IDs prove the column \
+         was not yet written"
     ))
+}
+
+// Offset width and display zone do not change the logical primitive or
+// the stored instant. Time units and timestamp zone presence must agree.
+fn compatible_arrow_type(
+    expected: &arrow::datatypes::DataType,
+    actual: &arrow::datatypes::DataType,
+) -> bool {
+    use arrow::datatypes::DataType as DT;
+    match (expected, actual) {
+        (DT::Utf8, DT::LargeUtf8) | (DT::Binary, DT::LargeBinary) => true,
+        (DT::Timestamp(left, Some(_)), DT::Timestamp(right, Some(_))) => left == right,
+        _ => expected == actual,
+    }
 }
 
 fn validate_iceberg_type(
@@ -2304,21 +2962,16 @@ fn validate_iceberg_type(
     physical: &arrow::datatypes::DataType,
     fields: &IcebergFields,
 ) -> Result<(), StorageError> {
-    use arrow::datatypes::DataType as DT;
     let (_, logical) = fields.get(name).ok_or_else(|| {
         StorageError::Decode(format!(
             "field {name:?} is absent from the admitted Iceberg schema"
         ))
     })?;
-    let expected = crate::writer::arrow_type(logical).ok();
-    let compatible = match (expected.as_ref(), physical) {
-        (Some(DT::Utf8), DT::LargeUtf8) | (Some(DT::Binary), DT::LargeBinary) => true,
-        (Some(DT::Timestamp(expected_unit, Some(_))), DT::Timestamp(unit, Some(_))) => {
-            expected_unit == unit
-        }
-        _ => expected.as_ref() == Some(physical),
-    };
-    if compatible {
+    let expected = crate::physical_type::arrow_type(logical);
+    if expected
+        .as_ref()
+        .is_some_and(|ty| compatible_arrow_type(ty, physical))
+    {
         Ok(())
     } else {
         Err(StorageError::Decode(format!(
@@ -2346,6 +2999,153 @@ fn validate_read_field(
 
 type BatchReader = Box<dyn Iterator<Item = Result<RecordBatch, StorageError>> + Send>;
 
+// Fields drop in declaration order. Drop every page iterator before
+// making its group indices available to another helper.
+struct OrdinaryBatches {
+    reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
+    ranged: RangedReader,
+    #[cfg(feature = "host-integration")]
+    _indices: ExecutionPermit,
+}
+
+impl Iterator for OrdinaryBatches {
+    type Item = Result<RecordBatch, StorageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.ranged
+            .finish_read(self.reader.next().transpose(), "parquet decode mid-scan")
+            .transpose()
+    }
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_group_indices(groups: usize, copies: usize) -> Result<ExecutionPermit, StorageError> {
+    let bytes = std::alloc::Layout::array::<usize>(groups)
+        .ok()
+        .and_then(|layout| layout.size().checked_mul(copies))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| {
+            StorageError::MemoryBudgetExhausted("helper group indices too large".into())
+        })?;
+    ExecutionPermit::take(bytes)
+}
+
+/// Protocol adapters resolve names, evolution and delete keys first.
+/// The physical projection reads each selected root once in file order.
+struct PhysicalProjection {
+    roots: Vec<usize>,
+}
+
+impl PhysicalProjection {
+    fn new(mut roots: Vec<usize>) -> Self {
+        roots.sort_unstable();
+        roots.dedup();
+        Self { roots }
+    }
+
+    fn check_single_file(metadata: &ParquetMetaData) -> Result<(), StorageError> {
+        // Summary footers may refer to other files. The decoder would
+        // otherwise apply their offsets to this handle and return local
+        // values. Validate every group before any rows can escape.
+        if metadata
+            .row_groups()
+            .iter()
+            .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
+            .any(|column| column.file_path().is_some_and(|path| !path.is_empty()))
+        {
+            return Err(StorageError::Decode(
+                "external column chunks require separate file grants".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn single_file_mask(&self, metadata: &ParquetMetaData) -> Result<ProjectionMask, StorageError> {
+        Self::check_single_file(metadata)?;
+        Ok(ProjectionMask::roots(
+            metadata.file_metadata().schema_descr(),
+            self.roots.iter().copied(),
+        ))
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn helper_mask(
+        &self,
+        metadata: &ParquetMetaData,
+    ) -> Result<(ExecutionPermit, ProjectionMask), StorageError> {
+        Self::check_single_file(metadata)?;
+        let schema = metadata.file_metadata().schema_descr();
+        // Roots are unique, sorted and resolved against this file.
+        if self.roots.len() == schema.root_schema().get_fields().len() {
+            return Ok((ExecutionPermit::Free, ProjectionMask::all()));
+        }
+        // Parquet 60.1 stores a Vec<bool> indexed by physical leaf. Use
+        // the sorted roots directly to avoid a second, root-sized mask.
+        let count = schema.num_columns();
+        let bytes = std::alloc::Layout::array::<bool>(count)
+            .ok()
+            .and_then(|layout| u64::try_from(layout.size()).ok())
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper leaf mask too large".into())
+            })?;
+        let credit = ExecutionPermit::take(bytes)?;
+        let leaves = (0..count).filter(|&leaf| {
+            self.roots
+                .binary_search(&schema.get_column_root_idx(leaf))
+                .is_ok()
+        });
+        Ok((credit, ProjectionMask::leaves(schema, leaves)))
+    }
+
+    fn batch_rows(
+        &self,
+        schema: &SchemaRef,
+        missing: bool,
+        rows: DecodeBatchRows,
+    ) -> DecodeBatchRows {
+        rows.for_widths(
+            missing,
+            self.roots
+                .iter()
+                .map(|&i| schema.field(i).data_type().primitive_width()),
+        )
+    }
+
+    fn rank(&self, field: usize) -> usize {
+        self.roots
+            .binary_search(&field)
+            .expect("field index is in the selected set by construction")
+    }
+}
+
+// One physical byte decoder for whole objects. Each adapter binds its
+// projection and visibility before handing us physical column ordinals.
+fn file_batches(
+    builder: ParquetRecordBatchReaderBuilder<Bytes>,
+    columns: &PhysicalProjection,
+    cancellation: Option<&crate::storage::ReadCancellation>,
+) -> Result<BatchReader, StorageError> {
+    let projection = columns.single_file_mask(builder.metadata())?;
+    let builder = builder.with_projection(projection);
+    let mut reader = builder
+        .build()
+        .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
+        .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
+    let batches: BatchReader = if let Some(token) = cancellation.cloned() {
+        // Check cancellation on demand, including the pull that observes EOF.
+        Box::new(std::iter::from_fn(move || {
+            if let Err(error) = token.check() {
+                return Some(Err(error));
+            }
+            reader.next()
+        }))
+    } else {
+        let batches = reader.collect::<Result<Vec<_>, _>>()?;
+        Box::new(batches.into_iter().map(Ok))
+    };
+    Ok(batches)
+}
+
 enum BatchSource {
     Reading(BatchReader),
     Pruned(BatchReader, row_positions::SelectedRows),
@@ -2371,7 +3171,7 @@ pub struct ParquetRows {
     pub(crate) row_groups_pruned: usize,
     pub(crate) row_groups_total: usize,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
-    row_filter: Option<RowFilterSet>,
+    row_filter: Option<RowFilter>,
     num_rows_in_current: usize,
     /// Absolute position of the current row within the FILE (position
     /// deletes are file-scoped, doc 07).
@@ -2381,11 +3181,18 @@ pub struct ParquetRows {
     /// `deletes.equality[*].columns`); eq columns may lie outside the
     /// projection — they are read internally, never exposed.
     eq_col_indices: Vec<Vec<usize>>,
+    // Fields drop in declaration order. A sibling can reuse these bytes
+    // only after all index vectors and names have been freed.
+    #[cfg(feature = "host-integration")]
+    _projection_credit: ExecutionPermit,
     /// Columns of the projection or the equality-delete keys this file
     /// provably lacks (schema evolution, spec 05 §4): every batch gains
-    /// that many all-NULL columns of their own types after the file's own,
-    /// and the index maps point the absent names at them.
+    /// that many columns of their own types after the file's own -- NULL,
+    /// or the schema's initial default -- and the index maps point the
+    /// absent names at them.
     null_columns: usize,
+    /// What each of those columns carries, in their order.
+    absent_as: Vec<Absence>,
     /// The batch schema with those NULL columns (the file's projected
     /// fields, then one all-NULL field per absent name).
     null_schema: Option<SchemaRef>,
@@ -2401,6 +3208,52 @@ impl std::fmt::Debug for ParquetRows {
     }
 }
 
+// Fields drop in declaration order. On early return the allocation
+// must be gone before another worker can spend its credit.
+struct LiveIndices<T> {
+    rows: Vec<u32>,
+    credit: T,
+}
+
+// Each distinct matched name identifies a root with that logical name.
+// Reserve at most one slot per root even for a long list of delete tuples.
+#[cfg(feature = "host-integration")]
+fn helper_read_set_layout(
+    roots: usize,
+    projected: usize,
+    key_widths: impl Iterator<Item = usize>,
+) -> Option<(usize, u64)> {
+    use std::alloc::Layout;
+    let mut capacity = projected.min(roots);
+    for width in key_widths {
+        if capacity == roots {
+            break;
+        }
+        capacity += width.min(roots - capacity);
+    }
+    let names = Layout::array::<&str>(capacity).ok()?.size();
+    let indices = Layout::array::<usize>(capacity).ok()?.size();
+    Some((capacity, u64::try_from(names.checked_add(indices)?).ok()?))
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_projection_bytes(
+    mut lengths: impl ExactSizeIterator<Item = usize>,
+    mut key_widths: impl ExactSizeIterator<Item = usize>,
+) -> Option<u64> {
+    use std::alloc::Layout;
+    let names = Layout::array::<String>(lengths.len()).ok()?.size();
+    let indices = Layout::array::<usize>(lengths.len()).ok()?.size();
+    let bytes = lengths.try_fold(names.checked_add(indices)?, |total, len| {
+        total.checked_add(Layout::array::<u8>(len).ok()?.size())
+    })?;
+    let keys = Layout::array::<Vec<usize>>(key_widths.len()).ok()?.size();
+    let bytes = key_widths.try_fold(bytes.checked_add(keys)?, |total, width| {
+        total.checked_add(Layout::array::<usize>(width).ok()?.size())
+    })?;
+    u64::try_from(bytes).ok()
+}
+
 impl ParquetRows {
     #[cfg(test)]
     pub(crate) fn from_test_batches(
@@ -2412,6 +3265,8 @@ impl ParquetRows {
             row: 0,
             column_names: vec!["s".to_owned()],
             column_indices: vec![0],
+            #[cfg(feature = "host-integration")]
+            _projection_credit: ExecutionPermit::Free,
             projection_len: 1,
             row_groups_pruned: 0,
             row_groups_total: 0,
@@ -2422,6 +3277,7 @@ impl ParquetRows {
             eq_col_indices: Vec::new(),
             null_columns: 0,
             null_schema: None,
+            absent_as: Vec::new(),
         }
     }
 
@@ -2448,23 +3304,39 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
     ) -> Result<Self, StorageError> {
         Self::open_with_field_ids(io, key, projection, deletes, predicate, None, None)
     }
 
     /// `columns` describes the table's current schema (spec 05 §4): a
-    /// column the schema lets a file lack reads as NULL for the file's rows
-    /// when the file's field IDs prove the absence; any other absence is an
-    /// error ([`logical_field_index`]).
+    /// column the schema lets a file lack reads as NULL, or as its initial
+    /// default, for the file's rows when the file's field IDs prove the
+    /// absence; any other absence is an error ([`logical_field_index`]).
     pub(crate) fn open_with_field_ids(
         io: &StorageIo,
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_guarded_row_groups(
+            io, key, projection, deletes, predicate, binding, columns, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_guarded_row_groups(
+        io: &StorageIo,
+        key: &str,
+        projection: &[&str],
+        deletes: RowDeletes,
+        predicate: Option<&ScanPredicate>,
+        binding: Option<ScopedFields<'_>>,
+        columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         Self::open_internal_columns(
             io,
@@ -2475,6 +3347,60 @@ impl ParquetRows {
             crate::cache::global(),
             binding,
             columns,
+            guarded,
+        )
+    }
+
+    /// Ordinary SQL interprets embedded Arrow type hints. Rewriting from
+    /// physical IDs is safe only if the same footer yields the same SQL
+    /// column names and types. Field metadata alone need not be identical.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn open_for_rewrite(
+        io: &StorageIo,
+        key: &str,
+        file_len: u64,
+        projection: &[&str],
+        binding: ScopedFields<'_>,
+    ) -> Result<Self, StorageError> {
+        let mut ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
+        ranged.read_budget = ReadBudget::start(io.read_interrupt())?;
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+        let builder = ranged.finish_read(
+            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
+            "parquet rewrite open",
+        )?;
+        let physical = builder.schema();
+        let hinted = parquet::arrow::parquet_to_arrow_schema(
+            builder.parquet_schema(),
+            builder.metadata().file_metadata().key_value_metadata(),
+        )
+        .map_err(|e| StorageError::Decode(e.to_string()))?;
+        let names = logical_parquet_names(builder.parquet_schema(), physical, Some(binding))?;
+        if hinted.fields().len() != physical.fields().len()
+            || physical
+                .fields()
+                .iter()
+                .zip(hinted.fields())
+                .zip(names)
+                .any(|((field, hint), name)| {
+                    field.name() != hint.name()
+                        || !compatible_arrow_type(field.data_type(), hint.data_type())
+                        || (!name.is_empty() && name != field.name())
+                })
+        {
+            return Err(StorageError::Decode(
+                "ambiguous Parquet rewrite schema".into(),
+            ));
+        }
+        Self::open_projected(
+            ranged,
+            builder,
+            projection,
+            RowDeletes::default(),
+            None,
+            Some(binding),
+            None,
+            None,
         )
     }
 
@@ -2482,7 +3408,7 @@ impl ParquetRows {
         footer: crate::read_parallel::PreparedFooter,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
     ) -> Result<Self, StorageError> {
@@ -2495,13 +3421,13 @@ impl ParquetRows {
             slot,
         } = footer;
         let ranged = RangedReader::new(&io, crate::cache::global(), &key, footer.file_len);
-        ranged.observe_footer(footer.file_len, &footer.bytes);
+        ranged.observe_declared_footer(&footer);
         let metadata = Self::parse_footer(&footer, binding)?;
         // The slot guards the retained footer bytes: released once parsed.
         drop(footer);
         drop(slot);
         Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns,
+            ranged, metadata, projection, deletes, predicate, binding, columns, None,
         )
     }
 
@@ -2524,18 +3450,20 @@ impl ParquetRows {
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_metadata(
         ranged: RangedReader,
         metadata: ArrowReaderMetadata,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
         Self::open_projected(
-            ranged, builder, projection, deletes, predicate, binding, columns,
+            ranged, builder, projection, deletes, predicate, binding, columns, guarded,
         )
     }
 
@@ -2546,38 +3474,45 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
         Self::open_internal_columns(
-            io, key, projection, deletes, predicate, cache, binding, None,
+            io, key, projection, deletes, predicate, cache, binding, None, None,
         )
     }
 
     /// `columns` describes the table's current schema (spec 05 §4): a
-    /// column the schema lets a file lack reads as NULL for the file's rows
-    /// when the file's field IDs prove the absence; any other absence is an
-    /// error ([`logical_field_index`]).
+    /// column the schema lets a file lack reads as NULL, or as its initial
+    /// default, for the file's rows when the file's field IDs prove the
+    /// absence; any other absence is an error ([`logical_field_index`]).
     #[allow(clippy::too_many_arguments)]
     fn open_internal_columns(
         io: &StorageIo,
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
         // GETs); column chunks are fetched per projected column when the
         // reader materializes — the whole-file get_bytes this used to do
         // fetched every column of every row group regardless.
-        let Some(file_len) = io.declared_len() else {
-            let file_len = io.stat_len(key)?;
-            let ranged = RangedReader::new(io, cache, key, file_len);
+        let read_budget = ReadBudget::start(io.read_interrupt())?;
+        let declared = io.declared_len();
+        if read_budget.is_some() || declared.is_none() {
+            let file_len = match declared {
+                Some(len) => len,
+                None => io.stat_len(key)?,
+            };
+            let mut ranged = RangedReader::new(io, cache, key, file_len);
+            ranged.read_budget = read_budget;
             // An embedded Arrow schema is a hint, so read scoped types from the
             // physical Parquet schema instead of accepting reinterpretations.
             let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
@@ -2586,9 +3521,10 @@ impl ParquetRows {
                 "parquet open",
             )?;
             return Self::open_projected(
-                ranged, builder, projection, deletes, predicate, binding, columns,
+                ranged, builder, projection, deletes, predicate, binding, columns, guarded,
             );
-        };
+        }
+        let file_len = declared.expect("the declared-length path requires a length");
         // The manifest declares the length (spec 23 §5): no HEAD. The footer
         // ranges take the cache the builder's own reads would have, so a
         // statement that opens the file again is served what it already read.
@@ -2599,7 +3535,7 @@ impl ParquetRows {
                 Some(file_len),
                 None,
                 FooterFetch::Cached(cache),
-                io.continued_file && io.read_window_growth != ReadWindowGrowth::Off,
+                io.read_window_growth.prefetch_footer(io.continued_file),
             ))?
             .ok_or_else(|| {
                 StorageError::Decode(format!(
@@ -2607,23 +3543,24 @@ impl ParquetRows {
                 ))
             })?;
         let ranged = RangedReader::new(io, cache, key, footer.file_len);
-        ranged.observe_footer(footer.file_len, &footer.bytes);
+        ranged.observe_declared_footer(&footer);
         let metadata = Self::parse_footer(&footer, binding)?;
         Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns,
+            ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_projected(
-        ranged: RangedReader,
+        mut ranged: RangedReader,
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&crate::scan::ScanPredicate>,
+        predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
-        let io = &ranged.io;
         let last_position = deletes
             .deletion_vector
             .as_ref()
@@ -2653,22 +3590,47 @@ impl ParquetRows {
         // equality-delete keys, each once. A column no field of the file
         // carries is schema evolution's ordinary case — an optional field
         // added after the file was written — and every row of the file
-        // reads NULL for it when its field IDs prove that; everything else
-        // absent is the schema-drift error it always was (#224).
+        // reads NULL for it, or the schema's initial default, when its
+        // field IDs prove that; everything else absent is the schema-drift
+        // error it always was (#224).
         let parquet_schema = builder.parquet_schema();
-        let mut read_names: Vec<String> = Vec::with_capacity(projection.len());
-        let mut read_field_indices = Vec::with_capacity(projection.len());
+        // Both temporary vectors drop before their credit on errors and
+        // unwind. Borrow the names from the projection and delete keys.
+        #[cfg(feature = "host-integration")]
+        let funded_helper = front::on_helper() && front::enabled();
+        #[cfg(feature = "host-integration")]
+        let (read_capacity, read_credit) = if funded_helper {
+            let (capacity, bytes) = helper_read_set_layout(
+                logical_names.len(),
+                projection.len(),
+                deletes.equality.iter().map(|eq| eq.columns.len()),
+            )
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper read set too large".into())
+            })?;
+            (capacity, ExecutionPermit::take(bytes)?)
+        } else {
+            (projection.len(), ExecutionPermit::Free)
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let read_capacity = projection.len();
+        let mut read_names: Vec<&str> = Vec::with_capacity(read_capacity);
+        let mut read_field_indices = Vec::with_capacity(read_capacity);
         let mut missing: Vec<&str> = Vec::new();
         let eq_names = deletes
             .equality
             .iter()
             .flat_map(|eq| eq.columns.iter().map(String::as_str));
-        for name in projection.iter().copied().chain(eq_names) {
+        let mut projected_fields = 0;
+        for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
             match logical_field_index(name, &logical_names, parquet_schema, columns)? {
                 Some(index) => {
-                    if !read_names.iter().any(|n| n == name) {
-                        read_names.push(name.to_string());
+                    if !read_names.contains(&name) {
+                        read_names.push(name);
                         read_field_indices.push(index);
+                        if ordinal < projection.len() {
+                            projected_fields += 1;
+                        }
                     }
                 }
                 None => {
@@ -2693,7 +3655,7 @@ impl ParquetRows {
             for name in scope
                 .fields
                 .keys()
-                .filter(|name| !read_names.contains(name))
+                .filter(|name| !read_names.contains(&name.as_str()))
             {
                 // With a stable schema, an omitted field must be present.
                 // Use the same field lookup as the full-width read.
@@ -2703,17 +3665,109 @@ impl ParquetRows {
             }
         }
 
-        // The mask reads each physical field once in file order. Keep the
-        // requested output order and repeats in the column index maps below.
-        let mut physical_indices = read_field_indices.clone();
-        physical_indices.sort_unstable();
-        physical_indices.dedup();
-        let proj_mask =
-            ProjectionMask::roots(builder.parquet_schema(), physical_indices.iter().copied());
-        let (chunks, chunk_groups) = ranged.ahead.footer_start.get().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |&end| projected_chunks_with_groups(builder.metadata(), &proj_mask, end),
+        // A legacy file can resolve a different field by name after a
+        // drop and re-add. Even an ID-bearing file may have a different
+        // physical type under schema evolution. Read those files under
+        // the producer's ordinary predicate only.
+        let shared = guarded.filter(|guard| {
+            root_field_ids(parquet_schema)
+                .into_iter()
+                .all(|id| id.is_some())
+                && read_names
+                    .iter()
+                    .zip(&read_field_indices)
+                    .all(|(name, &index)| {
+                        guard
+                            .schema
+                            .fields
+                            .iter()
+                            .find(|field| field.name == *name)
+                            .and_then(|field| crate::physical_type::arrow_type(&field.r#type))
+                            .is_some_and(|expected| {
+                                compatible_arrow_type(
+                                    &expected,
+                                    arrow_schema.field(index).data_type(),
+                                )
+                            })
+                    })
+        });
+        let combined;
+        let predicate = match (predicate, shared) {
+            (Some(own), Some(shared)) => {
+                combined = ScanPredicate::And(vec![own.clone(), shared.predicate.clone()]);
+                Some(&combined)
+            }
+            (None, Some(shared)) => Some(shared.predicate),
+            (own, None) => own,
+        };
+
+        // A funded helper already owns the read-order vector. Strictly
+        // increasing roots are also the sorted, unique physical projection.
+        #[cfg(feature = "host-integration")]
+        let reuse_roots =
+            funded_helper && read_field_indices.windows(2).all(|pair| pair[0] < pair[1]);
+        #[cfg(not(feature = "host-integration"))]
+        let reuse_roots = false;
+        #[cfg(feature = "host-integration")]
+        let roots_credit = if funded_helper && !reuse_roots {
+            // The live slice proves this layout and excludes spare slots
+            // reserved for duplicate or absent names.
+            let bytes = u64::try_from(std::mem::size_of_val(read_field_indices.as_slice()))
+                .map_err(|_| {
+                    StorageError::MemoryBudgetExhausted("helper physical roots too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
+        let physical = if reuse_roots {
+            PhysicalProjection {
+                roots: std::mem::take(&mut read_field_indices),
+            }
+        } else {
+            let mut roots = Vec::with_capacity(read_field_indices.len());
+            roots.extend_from_slice(&read_field_indices);
+            PhysicalProjection::new(roots)
+        };
+        let read_order = if reuse_roots {
+            &physical.roots
+        } else {
+            &read_field_indices
+        };
+        ranged.io.decode_batch_rows = physical.batch_rows(
+            &arrow_schema,
+            !missing.is_empty(),
+            ranged.io.decode_batch_rows,
         );
+        let io = &ranged.io;
+        // Declare the debit before the mask and the projected builder so
+        // both drop before a refund on any early return.
+        #[cfg(feature = "host-integration")]
+        let (mask_credit, proj_mask) = if funded_helper {
+            physical.helper_mask(builder.metadata())?
+        } else {
+            (
+                ExecutionPermit::Free,
+                physical.single_file_mask(builder.metadata())?,
+            )
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let proj_mask = physical.single_file_mask(builder.metadata())?;
+        let budgeted = ranged.read_budget.is_some();
+        let chunks = match ranged.ahead.footer_start.get() {
+            None => ranged.ahead.install_chunks(Default::default()),
+            #[cfg(feature = "host-integration")]
+            Some(&end) if budgeted && front::on_helper() => {
+                ranged
+                    .ahead
+                    .helper_chunks(builder.metadata(), &proj_mask, end)?
+            }
+            Some(&end) => ranged.ahead.install_chunks(projected_chunks_with_groups(
+                builder.metadata(),
+                &proj_mask,
+                end,
+            )),
+        };
         let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
             None
         } else {
@@ -2721,42 +3775,71 @@ impl ParquetRows {
                 .filter(|&index| proj_mask.leaf_included(index))
                 .take(PARQUET_MAX_BUDGETED_SLOTS + 1)
                 .count();
-            WindowBudget::for_projection(io.read_window_growth, leaf_count).map(|mut budget| {
-                // In an unfiltered (or pruning-only) single row group, each
-                // selected chunk is consumed in order. Once continuation is
-                // observed (batch 1+ of file 1, or at open on a later file),
-                // fill an existing slot in one request instead of repeating
-                // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
-                // (1..=4 leaves) and wide (5..=64 leaves) projections.
-                budget.fill_on_continued_miss = budget.slots >= 1
-                    && builder.metadata().num_row_groups() == 1
-                    && predicate.is_none_or(crate::scan::ScanPredicate::is_pruning_only)
-                    && deletes.positions.is_empty()
-                    && deletes.equality.is_empty()
-                    && deletes.deletion_vector.is_none();
-                budget
-            })
+            WindowBudget::for_projection(io.read_window_growth, leaf_count, io.range_ceiling()).map(
+                |mut budget| {
+                    // In an unfiltered (or pruning-only) single row group, each
+                    // selected chunk is consumed in order. Once continuation is
+                    // observed (batch 1+ of file 1, or at open on a later file),
+                    // fill an existing slot in one request instead of repeating
+                    // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
+                    // (1..=4 leaves) and wide (5..=64 leaves) projections.
+                    budget.fill_on_continued_miss = budget.slots >= 1
+                        && builder.metadata().num_row_groups() == 1
+                        && predicate.is_none_or(ScanPredicate::is_pruning_only)
+                        && deletes.positions.is_empty()
+                        && deletes.equality.is_empty()
+                        && deletes.deletion_vector.is_none();
+                    budget
+                },
+            )
         };
-        // Charge the full retained pair to the existing file budget.
-        // A later demanded file has no consumed prefixes to fetch again.
-        if io.continued_file
+        let single_unindexed = || {
+            builder.metadata().page_index().is_none()
+                && builder
+                    .metadata()
+                    .row_group(0)
+                    .columns()
+                    .iter()
+                    .all(|column| column.index_page_offset().is_none())
+        };
+        // Admission owns a single charged slot. Never activate ordinary
+        // growth, coalescing or prefetch alongside it.
+        if budgeted {
+            if let Some(window) = budget.take().filter(|w| {
+                w.fill_on_continued_miss
+                    && io.continued_file
+                    && io.read_interrupt().is_some()
+                    && single_unindexed()
+            }) {
+                *ranged.ahead.funded.lock().unwrap() =
+                    FundedWindow::plan(chunks, io.read_coalescing, window.bytes_per_slot);
+            }
+        }
+        let eligible = budget.is_some_and(|budget| budget.fill_on_continued_miss);
+        let promote_at_open = io
+            .read_window_growth
+            .promote_at_open(io.continued_file, eligible);
+        // The first bulk file, like a later file, has no consumed prefixes.
+        // Charge each touching run against the existing window budget.
+        let prefix = ranged.ahead.footer_prefix.lock().unwrap().take();
+        if (io.continued_file || io.read_window_growth == ReadWindowGrowth::Bulk)
             && io.read_coalescing
-            && budget.is_some_and(|budget| budget.fill_on_continued_miss)
-            && builder.metadata().page_index().is_none()
-            && builder
-                .metadata()
-                .row_group(0)
-                .columns()
-                .iter()
-                .all(|column| column.index_page_offset().is_none())
+            && eligible
+            && single_unindexed()
         {
             if let (Some(&footer), Some(ordinary)) =
                 (ranged.ahead.footer_start.get(), budget.as_mut())
             {
-                let _ = ranged
-                    .ahead
-                    .touching_pairs
-                    .set(touching_pairs(&chunks, footer, ordinary));
+                let mut runs = touching_pairs(chunks, footer, ordinary, io.range_ceiling());
+                if let Some(prefix) = prefix {
+                    for run in &mut runs {
+                        if let Some((_, bytes)) = prefix.intersection(run.range.clone()) {
+                            // Copy only the charged suffix, never pin the rest of the tail.
+                            *run.bytes.get_mut().unwrap() = Box::from(bytes.as_ref());
+                        }
+                    }
+                }
+                let _ = ranged.ahead.touching_pairs.set(runs);
             }
         }
         let budget = budget.filter(|ordinary| ordinary.slots != 0);
@@ -2770,20 +3853,13 @@ impl ParquetRows {
                     .all(|column| column.index_page_offset().is_none())
             });
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
-        let _ = ranged.ahead.chunk_groups.set(chunk_groups);
-        let _ = ranged.ahead.projected_chunks.set(chunks);
-        let promote_at_open = io.read_window_growth == ReadWindowGrowth::On
-            || (io.continued_file
-                && matches!(
-                    io.read_window_growth,
-                    ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
-                ));
         if let Some(budget) = budget.filter(|_| promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
-        let coalescing_projection =
-            (io.read_coalescing || io.parallel_small_ranges).then(|| proj_mask.clone());
-        let continued = if io.group_read_policy.enabled(io.read_coalescing)
+        let coalescing_projection = (!budgeted && (io.read_coalescing || io.parallel_small_ranges))
+            .then(|| proj_mask.clone());
+        let continued = if !budgeted
+            && io.group_read_policy.enabled(io.read_coalescing)
             && predicate.is_none()
             && deletes.positions.is_empty()
             && deletes.equality.is_empty()
@@ -2798,7 +3874,24 @@ impl ParquetRows {
         } else {
             None
         };
-        let builder = builder.with_projection(proj_mask);
+        // parquet 60.1 builds a default list of all groups when we omit
+        // with_row_groups. Reserve one full list before either allocation.
+        // Budgeted reads use the ordinary reader and no Arrow row filters.
+        #[cfg(feature = "host-integration")]
+        let (group_capacity, source_credit, leaves) = if budgeted && front::on_helper() {
+            let groups = builder.metadata().num_row_groups();
+            let leaves = (0..builder.parquet_schema().num_columns())
+                .filter(|&index| proj_mask.leaf_included(index))
+                .count();
+            (groups, helper_group_indices(groups, 1)?, leaves)
+        } else {
+            (0, ExecutionPermit::Free, 0)
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let group_capacity = 0;
+        let builder = builder
+            .with_projection(proj_mask)
+            .with_batch_size(io.decode_batch_rows.get());
 
         // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
         // A row group is SKIPPED only when some conjunct PROVES emptiness
@@ -2823,18 +3916,51 @@ impl ParquetRows {
             if flat {
                 let mut names = logical_names;
                 if binding.is_some() {
+                    // Missing and repeated projections add no physical
+                    // field. Everything beyond this prefix is read only
+                    // for equality deletes and cannot supply statistics.
+                    let projected = &read_order[..projected_fields];
                     for (index, name) in names.iter_mut().enumerate() {
-                        if !read_field_indices.contains(&index) {
+                        if !projected.contains(&index) {
                             *name = "";
                         }
                     }
+                } else if let Some(columns) = columns {
+                    // a field that merely spells a column's name is not that
+                    // column: in a file that carries field IDs a field IS
+                    // its ID (spec 05 §4), and a dropped column of that name
+                    // is spelled here under another ID -- its statistics
+                    // must not stand in for the column's, or a predicate on
+                    // the column prunes by values no row reads. A field under
+                    // the column's own ID keeps its name, projected or not:
+                    // its statistics are the statistics of the values those
+                    // rows read: the read resolves the column to that
+                    // field and to no other ([`logical_field_index`]). A
+                    // file without field IDs is pruned by name, as it
+                    // always was -- there the read resolves by name too.
+                    let field_ids = root_field_ids(md.file_metadata().schema_descr());
+                    if field_ids.iter().all(Option::is_some) {
+                        for (index, name) in names.iter_mut().enumerate() {
+                            if name.is_empty() {
+                                continue;
+                            }
+                            if let Some(column) = columns.get(*name) {
+                                if field_ids[index] != Some(column.id) {
+                                    *name = "";
+                                }
+                            }
+                        }
+                    }
                 }
-                let mut keep = Vec::new();
+                let mut keep = Vec::with_capacity(group_capacity);
                 for rg_idx in 0..md.num_row_groups() {
                     match rg_pred_truth(pred, md.row_group(rg_idx), &names) {
                         RgTruth::NoMatch => {}
                         _ => keep.push(rg_idx),
                     }
+                }
+                if !budgeted {
+                    membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
                 }
                 single_selected_group = match keep.as_slice() {
                     [index] => Some(*index),
@@ -2875,22 +4001,24 @@ impl ParquetRows {
             let mut reader: BatchReader = if let Some(continued) = continued {
                 continued
             } else {
-                let ordinary = ranged.finish_read(builder.build(), "parquet reader")?;
-                let ranged = ranged.clone();
-                let mut ordinary = ordinary;
-                Box::new(std::iter::from_fn(move || {
-                    ranged
-                        .finish_read(ordinary.next().transpose(), "parquet decode mid-scan")
-                        .transpose()
-                }))
+                // ReaderRowGroups::column_chunks clones the kept list
+                // once per projected leaf while the original still lives.
+                #[cfg(feature = "host-integration")]
+                let indices = if leaves == 0 {
+                    ExecutionPermit::Free
+                } else {
+                    helper_group_indices(row_groups_total - row_groups_pruned, leaves)?
+                };
+                let reader = ranged.finish_read(builder.build(), "parquet reader")?;
+                Box::new(OrdinaryBatches {
+                    reader,
+                    ranged: ranged.clone(),
+                    #[cfg(feature = "host-integration")]
+                    _indices: indices,
+                })
             };
-            let deferred_budget = budget.filter(|_| {
-                !promote_at_open
-                    && matches!(
-                        io.read_window_growth,
-                        ReadWindowGrowth::Auto | ReadWindowGrowth::Budgeted
-                    )
-            });
+            // Off has no budget. Every non-promoted budget waits for demand.
+            let deferred_budget = budget.filter(|_| !promote_at_open);
             let mut auto = if deferred_budget.is_some() {
                 AutoWindowGrowth::AwaitFirstBatch
             } else {
@@ -2910,19 +4038,18 @@ impl ParquetRows {
             }))
         };
 
-        let rank = |field_idx: usize| -> usize {
-            physical_indices
-                .binary_search(&field_idx)
-                .expect("field index is in the selected set by construction")
-        };
+        // The synchronous reader consumed the mask and original group list.
+        // Only the per-leaf group copies survive.
+        #[cfg(feature = "host-integration")]
+        drop((mask_credit, source_credit));
 
         // a column's position in the masked batch: its own when the file
-        // carries it, else the NULL column `augment_batch` appends after
-        // the file's columns, in `missing` order
-        let base = physical_indices.len();
+        // carries it, else the column `augment_batch` appends after the
+        // file's columns, in `missing` order
+        let base = physical.roots.len();
         let null_columns = missing.len();
-        let resolve = |name: &str| match read_names.iter().position(|n| n == name) {
-            Some(p) => rank(read_field_indices[p]),
+        let resolve = |name: &str| match read_names.iter().position(|&n| n == name) {
+            Some(p) => physical.rank(read_order[p]),
             None => {
                 base + missing
                     .iter()
@@ -2930,25 +4057,52 @@ impl ParquetRows {
                     .expect("absent name")
             }
         };
+        // Declare credit first so an unwind frees all local vectors first.
+        #[cfg(feature = "host-integration")]
+        let projection_credit = if front::on_helper() && front::enabled() {
+            let bytes = helper_projection_bytes(
+                projection.iter().map(|name| name.len()),
+                deletes.equality.iter().map(|key| key.columns.len()),
+            )
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper projection too large".into())
+            })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
         // projected column c -> its position in the masked batch
-        let column_indices: Vec<usize> = projection.iter().map(|name| resolve(name)).collect();
-        let null_schema = (null_columns > 0).then(|| {
-            // the masked batch's fields (the file's, in its order), then
-            // one all-NULL field of the column's own type per absent name
+        let mut column_indices = Vec::with_capacity(projection_len);
+        column_indices.extend(projection.iter().map(|name| resolve(name)));
+        // what each absent column carries: NULL of its type, or the
+        // schema's initial default for the rows of files written before it
+        let absent_as: Vec<Absence> = if null_columns > 0 {
             let columns = columns.expect("an absent column is one the schema lists");
-            let mut fields = Vec::with_capacity(base + null_columns);
-            for &index in &physical_indices {
-                fields.push(arrow_schema.field(index).clone());
-            }
-            for name in &missing {
-                fields.push(arrow::datatypes::Field::new(
-                    (*name).to_string(),
+            missing
+                .iter()
+                .map(|name| {
                     columns
                         .get(*name)
                         .expect("absent column")
                         .absent
                         .clone()
-                        .expect("an absent column reads NULL of a type"),
+                        .expect("an absent column reads NULL or its default")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let null_schema = (null_columns > 0).then(|| {
+            // the masked batch's fields (the file's, in its order), then
+            // one field of the column's own type per absent name
+            let mut fields = Vec::with_capacity(base + null_columns);
+            for &index in &physical.roots {
+                fields.push(arrow_schema.field(index).clone());
+            }
+            for (name, absence) in missing.iter().zip(&absent_as) {
+                fields.push(arrow::datatypes::Field::new(
+                    (*name).to_string(),
+                    absence.data_type().clone(),
                     true,
                 ));
             }
@@ -2959,24 +4113,32 @@ impl ParquetRows {
         // projection. Predicate fields outside the projection are dropped
         // (PG re-checks every row); conservative by construction.
         let row_filter = predicate
-            .map(|p| RowFilterSet::compile(p, projection))
+            .map(|p| RowFilter::compile(p, projection))
             .filter(|f| !f.is_empty());
 
         // eq columns resolve within the masked batch too (they may be
-        // projected or internal-only); one the file lacks meets NULL in
-        // every row, exactly as that row's value reads, so the delete
-        // matches what it would match in SQL (`col IS NULL` keys match,
-        // any other value does not)
-        let eq_col_indices = deletes
-            .equality
-            .iter()
-            .map(|eq| eq.columns.iter().map(|c| resolve(c)).collect())
-            .collect();
+        // projected or internal-only); one the file lacks meets NULL -- or
+        // its initial default -- in every row, exactly as that row's value
+        // reads, so the delete matches what it would match in SQL
+        // (`col IS NULL` keys match a NULL, any other value none)
+        let mut eq_col_indices = Vec::with_capacity(deletes.equality.len());
+        for eq in &deletes.equality {
+            let mut indices = Vec::with_capacity(eq.columns.len());
+            indices.extend(eq.columns.iter().map(|c| resolve(c)));
+            eq_col_indices.push(indices);
+        }
+        // Both the augmented schema and the final delete-key ranks are
+        // complete. The transferred vector still uses the read-set debit.
+        drop(physical);
+        #[cfg(feature = "host-integration")]
+        drop(roots_credit);
+        drop(read_names);
+        drop(read_field_indices);
+        #[cfg(feature = "host-integration")]
+        drop(read_credit);
 
-        let column_names = projection
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
+        let mut column_names = Vec::with_capacity(projection_len);
+        column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(Self {
             num_rows_in_current: 0,
             batches: match selected_rows {
@@ -2987,6 +4149,8 @@ impl ParquetRows {
             row: 0,
             column_names,
             column_indices,
+            #[cfg(feature = "host-integration")]
+            _projection_credit: projection_credit,
             projection_len,
             batch_start_abs: 0,
             deletes,
@@ -2996,6 +4160,7 @@ impl ParquetRows {
             row_filter,
             null_columns,
             null_schema,
+            absent_as,
         })
     }
 
@@ -3009,15 +4174,26 @@ impl ParquetRows {
         key: &str,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
-        let raw = io.get_bytes(key)?;
+        let raw = if crate::memory::front::enabled() {
+            if let Some(interrupt) = io.read_interrupt() {
+                interrupt.check()?;
+            }
+            let len = match io.declared_len() {
+                Some(len) => len,
+                None => io.stat_len(key)?,
+            };
+            let permit = BufferPermit::exact(len)?;
+            permit.into_bytes(io.get_parquet_bytes_exact(key, len, None)?)
+        } else {
+            Bytes::from(io.get_bytes(key)?)
+        };
         let cancellation = io.native_cancellation();
         if let Some(token) = cancellation {
             token.check()?;
         }
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let builder =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(raw), options)
-                .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(raw, options)
+            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
         let mut columns = Vec::with_capacity(logical_names.len());
@@ -3038,26 +4214,8 @@ impl ParquetRows {
             names.push(name.to_owned());
             columns.push(i);
         }
-        let projection = ProjectionMask::roots(builder.parquet_schema(), columns);
-        let builder = builder.with_projection(projection);
         let indices: Vec<usize> = (0..names.len()).collect();
-        let mut reader = builder
-            .build()
-            .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
-            .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
-        let batches: BatchReader = if let Some(token) = cancellation.cloned() {
-            // Decode only when the delete membership loop asks for another
-            // physical batch. This also checks after membership for the final batch.
-            Box::new(std::iter::from_fn(move || {
-                if let Err(error) = token.check() {
-                    return Some(Err(error));
-                }
-                reader.next()
-            }))
-        } else {
-            let batches = reader.collect::<Result<Vec<_>, _>>()?;
-            Box::new(batches.into_iter().map(Ok))
-        };
+        let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
         Ok(Self {
             num_rows_in_current: 0,
             batches: BatchSource::Reading(batches),
@@ -3066,6 +4224,8 @@ impl ParquetRows {
             column_names: names,
             projection_len: indices.len(),
             column_indices: indices,
+            #[cfg(feature = "host-integration")]
+            _projection_credit: ExecutionPermit::Free,
             row_groups_pruned: 0,
             row_groups_total: 0,
             row_filter: None,
@@ -3074,6 +4234,7 @@ impl ParquetRows {
             eq_col_indices: Vec::new(),
             null_columns: 0,
             null_schema: None,
+            absent_as: Vec::new(),
         })
     }
 
@@ -3083,6 +4244,7 @@ impl ParquetRows {
     }
 
     /// Release input and decoded buffers when the host has terminated its cursor.
+    #[cfg(feature = "host-integration")]
     pub(crate) fn discard_batches(&mut self) {
         self.current = None;
         if !matches!(self.batches, BatchSource::Failed(_)) {
@@ -3097,6 +4259,10 @@ impl ParquetRows {
     }
 
     fn advance_batch(&mut self) -> Result<bool, StorageError> {
+        // Preserve the absolute position counters, but release this cursor's
+        // arrays before the decoder allocates the next batch. A selected
+        // tail or an owned projection keeps its own Arrow references.
+        self.current = None;
         let next = match &mut self.batches {
             BatchSource::Reading(batches) => batches.next().transpose().map(|batch| {
                 batch.map(|batch| {
@@ -3112,7 +4278,6 @@ impl ParquetRows {
         };
         let Some((start, batch)) = next.map_err(|error| self.stop_after_error(error))? else {
             self.batches = BatchSource::Exhausted;
-            self.current = None;
             return Ok(false);
         };
         let batch = if self.null_columns == 0 {
@@ -3132,8 +4297,8 @@ impl ParquetRows {
 
     /// Join the columns this file lacks to a decoded batch (schema
     /// evolution, spec 05 §4): the file's own columns first, then one
-    /// all-NULL column of the column's type per absent name, in `missing`
-    /// order.
+    /// column per absent name, in `missing` order -- NULL of the column's
+    /// type, or the schema's initial default.
     fn augment_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StorageError> {
         let schema = self
             .null_schema
@@ -3150,9 +4315,19 @@ impl ParquetRows {
             })?;
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         columns.extend(batch.columns().iter().cloned());
-        columns.extend((batch.num_columns()..schema.fields().len()).map(|index| {
-            arrow::array::new_null_array(schema.field(index).data_type(), batch.num_rows())
-        }));
+        let appended: Result<Vec<arrow::array::ArrayRef>, StorageError> = (batch.num_columns()
+            ..schema.fields().len())
+            .map(
+                |index| match self.absent_as.get(index - batch.num_columns()) {
+                    Some(absence) => absence.column(batch.num_rows()),
+                    None => Err(StorageError::Decode(format!(
+                        "parquet read: appended column {} carries neither NULL nor a default",
+                        schema.field(index).name()
+                    ))),
+                },
+            )
+            .collect();
+        columns.extend(appended?);
         RecordBatch::try_new_with_options(
             schema.clone(),
             columns,
@@ -3222,13 +4397,25 @@ impl ParquetRows {
         false
     }
 
-    fn undeleted_indices(&self) -> Vec<u32> {
+    /// The rows the conditions of the scan do not exclude, before deletes.
+    fn filter_mask(&self) -> Option<arrow::buffer::BooleanBuffer> {
+        let batch = self.current.as_ref().expect("just set");
+        self.row_filter
+            .as_ref()?
+            .keeps(batch, &self.column_indices[..self.projection_len])
+    }
+
+    /// Rows of `mask`, or of the whole batch, that no delete covers. Room is
+    /// always reserved for every physical row, as it was paid for.
+    fn live_indices(&self, mask: Option<&arrow::buffer::BooleanBuffer>) -> Vec<u32> {
         let mut indices = Vec::with_capacity(self.num_rows_in_current);
-        indices.extend(
-            (0..self.num_rows_in_current)
-                .filter(|&row| !self.row_deleted_at(row))
-                .map(|row| row as u32),
-        );
+        let live = |row: &usize| !self.row_deleted_at(*row);
+        if let Some(mask) = mask {
+            indices.extend(mask.set_indices().filter(live).map(|row| row as u32));
+        } else {
+            let rows = 0..self.num_rows_in_current;
+            indices.extend(rows.filter(live).map(|row| row as u32));
+        }
         indices
     }
 
@@ -3247,7 +4434,7 @@ impl ParquetRows {
         if !self.advance_batch()? {
             return Ok(None);
         }
-        let live = self.undeleted_indices();
+        let live = self.live_indices(None);
         let batch = self.current.take().expect("just set");
         if schema.fields().len() != self.projection_len
             || schema
@@ -3291,12 +4478,16 @@ impl ParquetRows {
     /// via `live_idx`; the C consumer never sees dead rows.
     /// An error terminates the cursor and is returned on subsequent advances.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
-        use arrow::array::Array as _;
-        use arrow::array::{
-            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-            TimestampSecondArray,
+        let Some(LiveIndices { rows, credit: () }) = self.next_live_indices(|_| Ok(()))? else {
+            return Ok(None);
         };
-        use arrow::datatypes::DataType as DT;
+        self.current_view(rows).map(Some)
+    }
+
+    fn next_live_indices<T>(
+        &mut self,
+        reserve: impl Fn(usize) -> Result<T, StorageError>,
+    ) -> Result<Option<LiveIndices<T>>, StorageError> {
         loop {
             if !self.advance_batch()? {
                 return Ok(None);
@@ -3304,237 +4495,354 @@ impl ParquetRows {
             if self.num_rows_in_current == 0 {
                 continue;
             }
-            // live list: deletes + DVs applied here, once per batch
-            let live_idx = self.undeleted_indices();
-            if live_idx.is_empty() {
+            // The vector reserves one slot per physical row before deletes.
+            let credit =
+                reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
+            let live_idx = self.live_indices(self.filter_mask().as_ref());
+            // Hand a batch over even without rows, so that the host can poll
+            // between batches, unless deletes cover it all.
+            let mut rows = 0..self.num_rows_in_current;
+            if live_idx.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
                 continue;
             }
-            let batch = self.current.as_ref().expect("just set");
-            let mut cols = Vec::with_capacity(self.projection_len);
-            for c in 0..self.projection_len {
-                let arr_idx = self.column_indices[c];
-                let col = batch.column(arr_idx);
-                let mut nulls = Vec::with_capacity(self.num_rows_in_current);
-                for r in 0..self.num_rows_in_current {
-                    nulls.push(u8::from(col.is_null(r)));
-                }
-                let mut view = BatchColumnView {
-                    kind: BatchKind::Rendered,
-                    bools: Vec::new(),
-                    i64s: Vec::new(),
-                    f64s: Vec::new(),
-                    spans: Vec::new(),
-                    rendered: Vec::new(),
-                    nulls,
-                };
-                match col.data_type() {
-                    DT::Boolean => {
-                        view.kind = BatchKind::Bool;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::BooleanArray>()
-                            .expect("boolean array");
-                        for r in 0..self.num_rows_in_current {
-                            view.bools.push(u8::from(a.value(r)));
-                        }
-                    }
-                    DT::Int32 | DT::Int64 | DT::Date64 => {
-                        view.kind = BatchKind::Int64;
-                        for r in 0..self.num_rows_in_current {
-                            let v = match col.data_type() {
-                                DT::Int32 => i64::from(
-                                    col.as_any()
-                                        .downcast_ref::<arrow::array::Int32Array>()
-                                        .expect("int32 array")
-                                        .value(r),
-                                ),
-                                _ => col
-                                    .as_any()
-                                    .downcast_ref::<arrow::array::Int64Array>()
-                                    .expect("int64 array")
-                                    .value(r),
-                            };
-                            view.i64s.push(v);
-                        }
-                    }
-                    DT::Float32 | DT::Float64 => {
-                        view.kind = BatchKind::Float64;
-                        for r in 0..self.num_rows_in_current {
-                            let v = match col.data_type() {
-                                DT::Float32 => f64::from(
-                                    col.as_any()
-                                        .downcast_ref::<arrow::array::Float32Array>()
-                                        .expect("float32 array")
-                                        .value(r),
-                                ),
-                                _ => col
-                                    .as_any()
-                                    .downcast_ref::<arrow::array::Float64Array>()
-                                    .expect("float64 array")
-                                    .value(r),
-                            };
-                            view.f64s.push(v);
-                        }
-                    }
-                    DT::Timestamp(unit, _) => {
-                        view.kind = BatchKind::TimestampUs;
-                        // exactly cell_from_arrow's per-unit rules (doc 05 §4);
-                        // temporal arrays are their own primitive types
-                        {
-                            let scaled: Vec<i64> = match unit {
-                                arrow::datatypes::TimeUnit::Second => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampSecondArray>()
-                                        .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r) * 1_000_000).collect()
-                                }
-                                arrow::datatypes::TimeUnit::Millisecond => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampMillisecondArray>()
-                                        .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r) * 1_000).collect()
-                                }
-                                arrow::datatypes::TimeUnit::Microsecond => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampMicrosecondArray>()
-                                        .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r)).collect()
-                                }
-                                arrow::datatypes::TimeUnit::Nanosecond => {
-                                    let a = col
-                                        .as_any()
-                                        .downcast_ref::<TimestampNanosecondArray>()
-                                        .expect("timestamp array");
-                                    (0..a.len()).map(|r| a.value(r) / 1_000).collect()
-                                }
-                            };
-                            view.i64s = scaled;
-                        }
-                    }
-                    DT::Date32 => {
-                        view.kind = BatchKind::Date32;
-                        let a = col
-                            .as_any()
-                            .downcast_ref::<arrow::array::Date32Array>()
-                            .expect("date32 array");
-                        for r in 0..self.num_rows_in_current {
-                            view.i64s.push(i64::from(a.value(r)));
-                        }
-                    }
-                    DT::Utf8 | DT::LargeUtf8 => {
-                        view.kind = BatchKind::Text;
-                        for r in 0..self.num_rows_in_current {
-                            let s = if col.is_null(r) {
-                                ""
-                            } else {
-                                match col.data_type() {
-                                    DT::LargeUtf8 => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::LargeStringArray>()
-                                        .expect("large utf8")
-                                        .value(r),
-                                    _ => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::StringArray>()
-                                        .expect("utf8")
-                                        .value(r),
-                                }
-                            };
-                            if s.contains('\0') {
-                                let error = StorageError::Decode(format!(
-                                    "column {:?} value contains an interior NUL byte and \
-                                     cannot be returned as text",
-                                    self.column_names.get(c).cloned().unwrap_or_default()
-                                ));
-                                return Err(self.stop_after_error(error));
-                            }
-                            view.rendered.push(s.to_string());
-                        }
-                        view.spans = view
-                            .rendered
-                            .iter()
-                            .map(|s| BatchSpan {
-                                ptr: s.as_ptr(),
-                                len: s.len() as u64,
-                            })
-                            .collect();
-                    }
-                    DT::Binary | DT::LargeBinary => {
-                        view.kind = BatchKind::Bytes;
-                        for r in 0..self.num_rows_in_current {
-                            let b: &[u8] = if col.is_null(r) {
-                                &[]
-                            } else {
-                                match col.data_type() {
-                                    DT::LargeBinary => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::LargeBinaryArray>()
-                                        .expect("large binary")
-                                        .value(r),
-                                    _ => col
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::BinaryArray>()
-                                        .expect("binary")
-                                        .value(r),
-                                }
-                            };
-                            view.spans.push(BatchSpan {
-                                ptr: b.as_ptr(),
-                                len: b.len() as u64,
-                            });
-                        }
-                    }
-                    // date/time/decimal/uuid/fixed-binary: the same
-                    // cell_from_arrow rendering as the per-row path, once
-                    // per batch instead of once per row
-                    _ => {
-                        view.kind = BatchKind::Rendered;
-                        for r in 0..self.num_rows_in_current {
-                            let s = match cell_from_arrow(col, r) {
-                                CellValue::Str(s) => s,
-                                CellValue::Null => String::new(),
-                                other => {
-                                    let error = StorageError::Decode(format!(
-                                        "batch render: unexpected cell {:?} for column {:?}",
-                                        other,
-                                        self.column_names.get(c).cloned().unwrap_or_default()
-                                    ));
-                                    return Err(self.stop_after_error(error));
-                                }
-                            };
-                            view.rendered.push(s);
-                        }
-                        view.spans = view
-                            .rendered
-                            .iter()
-                            .map(|s| BatchSpan {
-                                ptr: s.as_ptr(),
-                                len: s.len() as u64,
-                            })
-                            .collect();
-                    }
-                }
-                cols.push(view);
-            }
-            return Ok(Some(BatchView {
-                rows: self.num_rows_in_current,
-                // 2b: row-level predicate filter applied AFTER deletes —
-                // dead rows never re-enter; dropped conjuncts keep rows
-                // (never-trust law: PG re-checks everything)
-                live_idx: match &self.row_filter {
-                    Some(rf) => {
-                        let mut li = live_idx;
-                        li.retain(|&r| rf.keeps(&cols, r as usize));
-                        li
-                    }
-                    None => live_idx,
-                },
-                start_abs: self.batch_start_abs,
-                cols,
+            return Ok(Some(LiveIndices {
+                rows: live_idx,
+                credit,
             }));
+        }
+    }
+
+    fn current_view(&mut self, live_idx: Vec<u32>) -> Result<BatchView, StorageError> {
+        let batch = self.current.as_ref().expect("just set");
+        // Conditions and deletes ran on the Arrow batch. Convert what is left.
+        let cols = Self::batch_columns(
+            batch,
+            self.column_indices[..self.projection_len].iter().copied(),
+            &self.column_names,
+            &live_idx,
+        )
+        .map_err(|error| self.stop_after_error(error))?;
+        Ok(BatchView {
+            rows: self.num_rows_in_current,
+            live_idx,
+            start_abs: self.batch_start_abs,
+            cols,
+        })
+    }
+
+    /// Convert the `live` rows. Every buffer keeps one slot per physical row,
+    /// so positions stay valid. Text, binary, decimal and rendered columns are
+    /// checked and filled for live rows only; borrowed columns are taken as
+    /// they are. The other kinds go through `per_row`, which passes over every
+    /// row once a quarter or more of them are live. The slot of a row that is
+    /// not live never becomes a value of the host. It may take part in the
+    /// host's range check of the whole batch, which only picks the slower path.
+    /// Both readers borrow text and binary spans from the supplied Arrow arrays.
+    /// Their callers retain those arrays until the next pull or close.
+    pub(crate) fn batch_columns(
+        batch: &arrow::record_batch::RecordBatch,
+        indices: impl ExactSizeIterator<Item = usize>,
+        names: &[String],
+        live: &[u32],
+    ) -> Result<Vec<BatchColumnView>, StorageError> {
+        use arrow::array::Array as _;
+        use arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+            TimestampSecondArray,
+        };
+        use arrow::datatypes::DataType as DT;
+        #[cfg(test)]
+        CONVERTED.set(CONVERTED.get() + 1);
+        let mut cols = Vec::with_capacity(indices.len());
+        let nrows = batch.num_rows();
+        for (c, arr_idx) in indices.enumerate() {
+            let col = batch.column(arr_idx);
+            let nulls = if col.null_count() == 0 {
+                vec![0u8; nrows]
+            } else {
+                per_row(nrows, live, |r| u8::from(col.is_null(r)))
+            };
+            let mut view = BatchColumnView {
+                kind: BatchKind::Rendered,
+                decimal_scale: 0,
+                bools: Vec::new(),
+                i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+                f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+                spans: Vec::new(),
+                rendered: Vec::new(),
+                nulls,
+            };
+            match col.data_type() {
+                DT::Boolean => {
+                    view.kind = BatchKind::Bool;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::BooleanArray>()
+                        .expect("boolean array");
+                    view.bools = per_row(nrows, live, |r| u8::from(a.value(r)));
+                }
+                DT::Int32 => {
+                    view.kind = BatchKind::Int64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int32Array>()
+                        .expect("int32 array");
+                    let v = a.values();
+                    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
+                }
+                DT::Int64 => {
+                    view.kind = BatchKind::Int64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("int64 array");
+                    view.i64s = a.values().clone();
+                }
+                DT::Date64 => {
+                    view.kind = BatchKind::Int64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Date64Array>()
+                        .expect("date64 array");
+                    view.i64s = a.values().clone();
+                }
+                DT::Float32 => {
+                    view.kind = BatchKind::Float64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float32Array>()
+                        .expect("float32 array");
+                    let v = a.values();
+                    view.f64s = per_row(nrows, live, |r| f64::from(v[r])).into();
+                }
+                DT::Float64 => {
+                    view.kind = BatchKind::Float64;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float64Array>()
+                        .expect("float64 array");
+                    view.f64s = a.values().clone();
+                }
+                DT::Decimal128(_, scale) if *scale >= 0 => {
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Decimal128Array>()
+                        .expect("decimal128 array");
+                    let vals = a.values();
+                    let mut i64s = vec![0i64; nrows];
+                    let mut all_fit = true;
+                    for r in live.iter().map(|&r| r as usize) {
+                        if view.nulls[r] == 0 {
+                            let Ok(v) = i64::try_from(vals[r]) else {
+                                all_fit = false;
+                                break;
+                            };
+                            i64s[r] = v;
+                        }
+                    }
+                    if all_fit {
+                        view.kind = BatchKind::Decimal64;
+                        view.decimal_scale = i32::from(*scale);
+                        view.i64s = i64s.into();
+                    } else {
+                        drop(i64s);
+                        view.kind = BatchKind::Rendered;
+                        view.rendered = vec![String::new(); nrows];
+                        for r in live.iter().map(|&r| r as usize) {
+                            if view.nulls[r] == 0 {
+                                view.rendered[r] = format_decimal128(vals[r], *scale);
+                            }
+                        }
+                        view.spans = rendered_spans(&view.rendered);
+                    }
+                }
+                DT::Timestamp(unit, _) => {
+                    view.kind = BatchKind::TimestampUs;
+                    // exactly cell_from_arrow's per-unit rules (doc 05 §4);
+                    // temporal arrays are their own primitive types
+                    {
+                        let scaled: Vec<i64> = match unit {
+                            arrow::datatypes::TimeUnit::Second => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampSecondArray>()
+                                    .expect("timestamp array");
+                                let v = a.values();
+                                per_row(nrows, live, |r| v[r] * 1_000_000)
+                            }
+                            arrow::datatypes::TimeUnit::Millisecond => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampMillisecondArray>()
+                                    .expect("timestamp array");
+                                let v = a.values();
+                                per_row(nrows, live, |r| v[r] * 1_000)
+                            }
+                            arrow::datatypes::TimeUnit::Microsecond => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampMicrosecondArray>()
+                                    .expect("timestamp array");
+                                a.values().to_vec()
+                            }
+                            arrow::datatypes::TimeUnit::Nanosecond => {
+                                let a = col
+                                    .as_any()
+                                    .downcast_ref::<TimestampNanosecondArray>()
+                                    .expect("timestamp array");
+                                let v = a.values();
+                                per_row(nrows, live, |r| v[r] / 1_000)
+                            }
+                        };
+                        view.i64s = scaled.into();
+                    }
+                }
+                DT::Date32 => {
+                    view.kind = BatchKind::Date32;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::Date32Array>()
+                        .expect("date32 array");
+                    let v = a.values();
+                    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
+                }
+                DT::Utf8 => {
+                    view.kind = BatchKind::Text;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .expect("utf8");
+                    view.spans = text_spans(a, live, names.get(c))?;
+                }
+                DT::LargeUtf8 => {
+                    view.kind = BatchKind::Text;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::LargeStringArray>()
+                        .expect("large utf8");
+                    view.spans = text_spans(a, live, names.get(c))?;
+                }
+                DT::Binary => {
+                    view.kind = BatchKind::Bytes;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::BinaryArray>()
+                        .expect("binary");
+                    view.spans = vec![BatchSpan::of(&[]); nrows];
+                    for r in live.iter().map(|&r| r as usize) {
+                        if view.nulls[r] == 0 {
+                            view.spans[r] = BatchSpan::of(a.value(r));
+                        }
+                    }
+                }
+                DT::LargeBinary => {
+                    view.kind = BatchKind::Bytes;
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::LargeBinaryArray>()
+                        .expect("large binary");
+                    view.spans = vec![BatchSpan::of(&[]); nrows];
+                    for r in live.iter().map(|&r| r as usize) {
+                        if view.nulls[r] == 0 {
+                            view.spans[r] = BatchSpan::of(a.value(r));
+                        }
+                    }
+                }
+                // date/time/decimal/uuid/fixed-binary: the same
+                // cell_from_arrow rendering as the per-row path, once
+                // per batch instead of once per row
+                _ => {
+                    view.kind = BatchKind::Rendered;
+                    view.rendered = vec![String::new(); nrows];
+                    for r in live.iter().map(|&r| r as usize) {
+                        let s = match cell_from_arrow(col, r) {
+                            CellValue::Str(s) => s,
+                            CellValue::Null => String::new(),
+                            other => {
+                                let error = StorageError::Decode(format!(
+                                    "batch render: unexpected cell {:?} for column {:?}",
+                                    other,
+                                    names.get(c).map_or("", String::as_str)
+                                ));
+                                return Err(error);
+                            }
+                        };
+                        view.rendered[r] = s;
+                    }
+                    view.spans = rendered_spans(&view.rendered);
+                }
+            }
+            cols.push(view);
+        }
+        Ok(cols)
+    }
+
+    /// Keep the SQL cursor's deletion, predicate and conversion checks, but
+    /// send only owned projected arrays. Private equality keys stay here.
+    /// `reserve` funds the row index before it is filled, one slot per physical
+    /// row. What it returns travels with the index. A refusal ends the cursor.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn next_batch_parts<T>(
+        &mut self,
+        reserve: impl Fn(usize) -> Result<T, StorageError>,
+    ) -> Result<Option<BatchParts<T>>, StorageError> {
+        let Some(live) = self.next_live_indices(reserve)? else {
+            return Ok(None);
+        };
+        // The views keep a slot for every physical row. Under a budget they are
+        // temporary: fund them before conversion and release them after the
+        // check, before projection. Otherwise they travel with the batch.
+        let credit = column_budget::worker(
+            self.current.as_ref().expect("current batch"),
+            &self.column_indices[..self.projection_len],
+        )
+        .map_err(|error| self.stop_after_error(error))?;
+        let view = self.current_view(live.rows)?;
+        let converted = (!crate::memory::front::enabled()).then_some(view.cols);
+        drop(credit);
+        let data = self
+            .current
+            .as_ref()
+            .expect("current batch")
+            .project(&self.column_indices[..self.projection_len])
+            .map_err(|error| StorageError::Decode(error.to_string()))?;
+        Ok(Some(BatchParts {
+            start_abs: view.start_abs,
+            live_idx: view.live_idx,
+            index_credit: live.credit,
+            data,
+            cols: converted,
+        }))
+    }
+
+    /// A validated replacement writes directly to Arrow. PostgreSQL's
+    /// bytea text rendering belongs only to the SQL reader.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn rewrite_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
+        use arrow::array::{Array as _, BinaryArray};
+        let column = self
+            .current
+            .as_ref()
+            .and_then(|batch| {
+                self.column_indices
+                    .get(col_idx)
+                    .and_then(|&i| batch.columns().get(i))
+            })
+            .ok_or_else(|| StorageError::Decode("missing rewrite column".into()))?;
+        if self.row >= column.len() {
+            return Err(StorageError::Decode("missing rewrite row".into()));
+        }
+        if column.is_null(self.row) {
+            return Ok(CellValue::Null);
+        }
+        if let Some(bytes) = column.as_any().downcast_ref::<BinaryArray>() {
+            return Ok(CellValue::Bytes(bytes.value(self.row).to_vec()));
+        }
+        match cell_from_arrow(column, self.row) {
+            CellValue::Null => Err(StorageError::Decode(
+                "unsupported non-null rewrite value".into(),
+            )),
+            value => Ok(value),
         }
     }
 
@@ -3566,8 +4874,10 @@ fn compact_visible_column(
     column: &ArrayRef,
     live: &[u32],
 ) -> Result<ArrayRef, StorageError> {
-    use arrow::array::{Array, AsArray, BooleanArray, Int32Array, Int64Array};
-    use arrow::datatypes::{DataType as DT, Int32Type, Int64Type};
+    use arrow::array::{
+        Array, AsArray, BooleanArray, Date32Array, Decimal128Array, Int32Array, Int64Array,
+    };
+    use arrow::datatypes::{DataType as DT, Date32Type, Decimal128Type, Int32Type, Int64Type};
 
     // Rebuild each array including its validity bits. Slices can still expose
     // ancestor buffers, and values at null positions can contain data too.
@@ -3590,6 +4900,26 @@ fn compact_visible_column(
             Arc::new(Int64Array::from_iter(
                 indices().map(|row| input.is_valid(row).then(|| input.value(row))),
             ))
+        }
+        (DT::Date32, DT::Date32) => {
+            let input = column.as_primitive::<Date32Type>();
+            Arc::new(Date32Array::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            ))
+        }
+        (DT::Decimal128(precision, scale), physical) if field.data_type() == physical => {
+            let input = column.as_primitive::<Decimal128Type>();
+            // A precision tag alone does not guarantee that the values fit it.
+            // Validate only live, non-null values. Keep the amount as i128.
+            let output = Decimal128Array::from_iter(
+                indices().map(|row| input.is_valid(row).then(|| input.value(row))),
+            )
+            .with_precision_and_scale(*precision, *scale)
+            .map_err(|_| StorageError::Decode("invalid owned decimal type".into()))?;
+            output.validate_decimal_precision(*precision).map_err(|_| {
+                StorageError::Decode("visible decimal exceeds declared precision".into())
+            })?;
+            Arc::new(output)
         }
         (DT::Utf8, DT::Utf8) => {
             let input = column.as_string::<i32>();
@@ -3675,7 +5005,11 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             .downcast_ref::<BooleanArray>()
             .map_or(CellValue::Null, |a| CellValue::Bool(a.value(row))),
         DT::Int32 => down(col).map_or(CellValue::Null, |v| CellValue::Int64(i64::from(v))),
-        DT::Int64 | DT::Date64 => col
+        DT::Date64 => col
+            .as_any()
+            .downcast_ref::<arrow::array::Date64Array>()
+            .map_or(CellValue::Null, |a| CellValue::Int64(a.value(row))),
+        DT::Int64 => col
             .as_any()
             .downcast_ref::<Int64Array>()
             .map_or(CellValue::Null, |a| CellValue::Int64(a.value(row))),
@@ -3818,26 +5152,28 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
     }
 }
 
+/// Exact UTF-8 length, including sign, leading zero and decimal point.
+pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
+    let digits = v.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+    let scale = scale.max(0) as usize;
+    digits.max(scale + 1) + usize::from(scale > 0) + usize::from(v < 0)
+}
+
 /// Canonical decimal TEXT from an unscaled i128 and scale (trailing scale
 /// digits always shown: 12345/2 -> "123.45", -500/2 -> "-5.00").
-fn format_decimal128(v: i128, scale: i8) -> String {
-    let neg = v < 0;
-    let mut digits = v.unsigned_abs().to_string();
+pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(decimal128_len(v, scale));
     let scale = scale.max(0) as usize;
-    let body = if scale == 0 {
-        digits
-    } else {
-        while digits.len() <= scale {
-            digits.insert(0, '0');
-        }
-        let split = digits.len() - scale;
-        format!("{}.{}", &digits[..split], &digits[split..])
-    };
-    if neg {
-        format!("-{body}")
-    } else {
-        body
+    let width = scale + 1;
+    if v < 0 {
+        result.push('-');
     }
+    write!(result, "{:0width$}", v.unsigned_abs()).expect("writing to String");
+    if scale > 0 {
+        result.insert(result.len() - scale, '.');
+    }
+    result
 }
 
 /// `HH:MM:SS.<f-width>` from a time value in microseconds.
@@ -3877,6 +5213,97 @@ fn format_uuid16(b: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn release_batch_before_each_decoder_pull() {
+        // Check at entry to the decoder, including pulls hidden by deletes
+        // and the final pull that discovers EOF or cancellation.
+        for cancel in [false, true] {
+            let mut starts = [0, 2, 4].into_iter();
+            let mut previous = std::sync::Weak::<Int64Array>::new();
+            let mut rows = ParquetRows::from_test_batches(std::iter::from_fn(move || {
+                assert!(
+                    previous.upgrade().is_none(),
+                    "previous batch still owned at decoder entry"
+                );
+                let Some(start) = starts.next() else {
+                    return cancel.then_some(Err(StorageError::ReadInterrupted));
+                };
+                let ids = Arc::new(Int64Array::from(vec![start, start + 1]));
+                previous = Arc::downgrade(&ids);
+                Some(Ok(
+                    RecordBatch::try_from_iter([("s", ids as ArrayRef)]).unwrap()
+                ))
+            }));
+            rows.deletes.positions.extend([2, 3, 4]);
+            rows.row_filter = Some(RowFilter::compile(
+                &ScanPredicate::Ge {
+                    field: "s".into(),
+                    value: 2.into(),
+                },
+                &["s"],
+            ));
+            let first = rows.next_batch().unwrap().unwrap();
+            assert_eq!(first.live_idx, Vec::<u32>::new());
+            let last = rows.next_batch().unwrap().unwrap();
+            assert_eq!(last.start_abs, 4);
+            assert_eq!(last.live_idx, [1]);
+            assert_eq!(last.cols[0].i64s, [4, 5]);
+            for _ in 0..2 {
+                if cancel {
+                    assert!(matches!(
+                        rows.next_batch(),
+                        Err(StorageError::ReadInterrupted)
+                    ));
+                } else {
+                    assert!(rows.next_batch().unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visible_date_decimal_keep_exact_values_and_erase_hidden_slots() {
+        use arrow::array::{Array, Date32Array, Decimal128Array};
+        use arrow::buffer::NullBuffer;
+
+        let mask = Some(NullBuffer::from(vec![true, false, true, true]));
+        let dates: ArrayRef = Arc::new(Date32Array::new(
+            vec![-1, 20198, 20431, 11016].into(),
+            mask.clone(),
+        ));
+        let amount: ArrayRef = Arc::new(
+            Decimal128Array::new(vec![-9_007_199_254_740_993, 777, 888, 123].into(), mask)
+                .with_precision_and_scale(20, 2)
+                .unwrap(),
+        );
+        for (column, ty) in [
+            (dates.clone(), DataType::Date32),
+            (amount.clone(), DataType::Decimal128(20, 2)),
+        ] {
+            let field = Field::new("value", ty.clone(), true);
+            let output = compact_visible_column(&field, &column, &[0, 1, 3]).unwrap();
+            assert_eq!(output.data_type(), &ty);
+            assert_eq!(output.len(), 3);
+            assert_eq!(output.null_count(), 1);
+            assert!(output.is_null(1));
+            if ty == DataType::Date32 {
+                let dates = output.as_any().downcast_ref::<Date32Array>().unwrap();
+                assert_eq!(dates.values().as_ref(), &[-1, 0, 11016]);
+            } else {
+                let amounts = output.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                assert_eq!(amounts.values().as_ref(), &[-9_007_199_254_740_993, 0, 123]);
+            }
+        }
+        for (col, ty) in [
+            (&dates, DataType::Int32),
+            (&amount, DataType::Decimal128(20, 1)),
+            (&amount, DataType::Decimal128(21, 2)),
+        ] {
+            let field = Field::new("value", ty, true);
+            assert!(compact_visible_column(&field, col, &[0]).is_err());
+        }
+    }
+
     /// Pins the bytea-hex text form shared by the per-row, batch, and delta
     /// render paths: `\x` prefix + two lowercase hex digits per byte
     /// (byteaout hex-mode compatible). All three consumers MUST agree —
@@ -3894,6 +5321,75 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
+
+    #[test]
+    fn visible_decimal_checks_only_surviving_amounts() {
+        use arrow::array::Decimal128Array;
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![999, -999, -1000, 1000])
+                .with_precision_and_scale(3, 2)
+                .unwrap(),
+        );
+        let field = Field::new("price", DataType::Decimal128(3, 2), false);
+        assert_eq!(
+            compact_visible_column(&field, &values, &[0, 1])
+                .unwrap()
+                .len(),
+            2
+        );
+        for i in [2, 3] {
+            assert!(compact_visible_column(&field, &values, &[i]).is_err());
+        }
+    }
+
+    #[test]
+    fn visible_date_decimal_parquet_respects_projection_and_positions() {
+        use arrow::array::{Date32Array, Decimal128Array};
+        let dir = tempfile::tempdir().unwrap();
+        let date = Date32Array::from(vec![Some(-1), Some(11), None, Some(0)]);
+        let price = Decimal128Array::from(vec![Some(-100), Some(222), Some(333), None])
+            .with_precision_and_scale(7, 2)
+            .unwrap();
+        let source = RecordBatch::try_from_iter([
+            ("sold", Arc::new(date) as ArrayRef),
+            ("amount", Arc::new(price) as ArrayRef),
+        ])
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("sales.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, source.schema(), None).unwrap();
+        writer.write(&source).unwrap();
+        writer.close().unwrap();
+        let io = evolution_io(dir.path());
+        let mut deletes = RowDeletes::default();
+        deletes.positions.insert(1);
+        let mut rows = ParquetRows::open_with_deletes(
+            &io,
+            "sales.parquet",
+            &["amount", "sold"],
+            deletes,
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(source.schema().project(&[1, 0]).unwrap());
+        let visible = rows.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(visible.num_rows(), 3);
+        let price = visible
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(
+            price.iter().collect::<Vec<_>>(),
+            [Some(-100), Some(333), None]
+        );
+        let date = visible
+            .column(1)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        assert_eq!(date.iter().collect::<Vec<_>>(), [Some(-1), None, Some(0)]);
+        assert!(rows.next_visible_batch(&schema).unwrap().is_none());
+    }
 
     #[test]
     fn visible_batches_compact_shared_delete_mask() {
@@ -4031,11 +5527,184 @@ mod tests {
     }
 
     #[test]
+    fn only_rows_that_survive_filter_and_deletes_are_converted() {
+        use arrow::array::{BinaryArray, Int32Array, StringArray};
+        let n = 40;
+        let ids = Int32Array::from_iter_values(0..n);
+        // Bad text everywhere but in the two rows that survive.
+        let text = |row| if row == 7 || row == 9 { "ok" } else { "a\0b" };
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(ids) as ArrayRef),
+            (
+                "t",
+                Arc::new(StringArray::from_iter_values((0..n).map(text))) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|r| [r as u8 + 1]))) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+        rows.projection_len = 3;
+        rows.column_indices = vec![0, 1, 2];
+        rows.column_names = ["id", "t", "b"].map(String::from).to_vec();
+        rows.deletes.positions.insert(8);
+        let between = ScanPredicate::And(vec![
+            ScanPredicate::Ge {
+                field: "id".into(),
+                value: 7.into(),
+            },
+            ScanPredicate::Lt {
+                field: "id".into(),
+                value: 10.into(),
+            },
+        ]);
+        rows.row_filter = Some(RowFilter::compile(&between, &["id", "t", "b"]));
+        let view = rows.next_batch().unwrap().unwrap();
+        // Positions stay those of the file.
+        assert_eq!((view.rows, view.start_abs), (40, 0));
+        assert_eq!(view.live_idx, [7, 9]);
+        assert_eq!((view.cols[0].i64s[7], view.cols[0].i64s[9]), (7, 9));
+        assert_eq!(
+            (view.cols[1].spans[9].len, view.cols[2].spans[9].len),
+            (2, 1)
+        );
+        // Nothing of the other rows was read or converted.
+        assert_eq!(view.cols[0].i64s[8], 0);
+        assert_eq!(
+            (view.cols[1].spans[8].len, view.cols[2].spans[8].len),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn a_filtered_batch_without_rows_still_returns_to_the_host() {
+        use arrow::array::Int32Array;
+        // The condition keeps one row of each batch, and a delete covers it.
+        let batches = (0..5).map(|_| {
+            let ids = Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef;
+            Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+        });
+        let mut rows = ParquetRows::from_test_batches(batches);
+        rows.projection_len = 1;
+        rows.column_indices = vec![0];
+        rows.column_names = vec!["id".into()];
+        rows.deletes
+            .positions
+            .extend((0..5).map(|batch| batch * 4 + 1));
+        let second = ScanPredicate::Eq {
+            field: "id".into(),
+            value: 2.into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&second, &["id"]));
+        for _ in 0..5 {
+            assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, [0_u32; 0]);
+        }
+        assert!(rows.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_large_batch_applies_every_condition_and_delete_at_its_own_row() {
+        use arrow::array::{Int32Array, StringArray};
+        const ROWS: i32 = 3_000;
+        let wanted = |id: i32| id % 3 == 0;
+        let words = (0..ROWS).map(|id| if wanted(id) { "yes" } else { "no" });
+        let batch = |first: i32| {
+            RecordBatch::try_from_iter([
+                (
+                    "k",
+                    Arc::new(StringArray::from_iter_values(words.clone())) as ArrayRef,
+                ),
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(first..first + ROWS)) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        // The second batch has file positions of its own.
+        let batches = [Ok(batch(0)), Ok(batch(ROWS))];
+        let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+        rows.projection_len = 2;
+        rows.column_indices = vec![0, 1];
+        rows.column_names = ["k", "id"].map(String::from).to_vec();
+        let by_position = [0, 1_026, 2_997, 3_003];
+        let by_vector = [3, 1_500, 2_100, 5_997];
+        rows.deletes.positions.extend(by_position);
+        rows.deletes.deletion_vector = Some(Arc::new(by_vector.into_iter().collect()));
+        let yes = ScanPredicate::Eq {
+            field: "k".into(),
+            value: "yes".into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&yes, &["k", "id"]));
+        let mut got = Vec::new();
+        while let Some(view) = rows.next_batch().unwrap() {
+            for row in view.live_idx.iter().map(|&row| row as usize) {
+                assert_eq!(view.cols[0].spans[row].len, 3);
+                got.push(view.cols[1].i64s[row]);
+            }
+        }
+        let want: Vec<i64> = (0..i64::from(2 * ROWS))
+            .filter(|id| id % 3 == 0)
+            .filter(|&id| {
+                let at = u64::try_from(id).unwrap();
+                !by_position.contains(&at) && !by_vector.contains(&at)
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_batch_that_deletes_cover_whole_stays_hidden_under_a_filter() {
+        use arrow::array::Int32Array;
+        // The condition holds for a deleted row, and then for no row at all.
+        for wanted in [2, 99] {
+            let batches = [[1, 2], [3, 4]].map(|ids| {
+                let ids = Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef;
+                Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+            });
+            let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+            rows.projection_len = 1;
+            rows.column_indices = vec![0];
+            rows.column_names = vec!["id".into()];
+            rows.deletes.positions.extend([0, 1]);
+            let wanted = ScanPredicate::Eq {
+                field: "id".into(),
+                value: wanted.into(),
+            };
+            rows.row_filter = Some(RowFilter::compile(&wanted, &["id"]));
+            let only = rows.next_batch().unwrap().unwrap();
+            assert_eq!((only.start_abs, only.live_idx.len()), (2, 0));
+            assert!(rows.next_batch().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_wide_decimal_in_an_excluded_row_leaves_the_fast_form() {
+        let wide = i128::from(i64::MAX) + 1;
+        let prices = arrow::array::Decimal128Array::from(vec![Some(125), Some(wide), None])
+            .with_precision_and_scale(38, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([("p", Arc::new(prices) as ArrayRef)]).unwrap();
+        let convert = |live: &[u32]| {
+            let views = ParquetRows::batch_columns(&batch, 0..1, &[], live).unwrap();
+            views.into_iter().next().unwrap()
+        };
+        let fast = convert(&[0, 2]);
+        assert_eq!((fast.kind, fast.i64s[0]), (BatchKind::Decimal64, 125));
+        assert_eq!(fast.nulls, [0, 0, 1]);
+        let rendered = convert(&[0, 1]);
+        assert_eq!(rendered.kind, BatchKind::Rendered);
+        assert_eq!(rendered.rendered[1], "92233720368547758.08");
+    }
+
+    #[test]
     fn visible_batches_refuse_a_pushed_predicate_before_decoding() {
         let mut rows =
             ParquetRows::from_test_batches(std::iter::from_fn(|| panic!("unexpected pull")));
-        rows.row_filter = Some(RowFilterSet::compile(
-            &crate::scan::ScanPredicate::Eq {
+        rows.row_filter = Some(RowFilter::compile(
+            &ScanPredicate::Eq {
                 field: "s".into(),
                 value: "a".into(),
             },
@@ -4165,6 +5834,29 @@ mod tests {
             ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
         assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
+        // An unscoped Arrow hint exposes raw milliseconds on both APIs.
+        let open = || ParquetRows::open(&io, "hint.parquet", &["old_date"]).unwrap();
+        let mut row = open();
+        assert!(row.next().unwrap());
+        assert_eq!(row.value(0), CellValue::Int64(86_400_000));
+        let mut batches = open();
+        let batch = batches.next_batch().unwrap().unwrap();
+        assert_eq!(batch.cols[0].kind, BatchKind::Int64);
+        assert_eq!(batch.cols[0].i64s, [86_400_000]);
+        assert_eq!(batch.cols[0].nulls, [0]);
+
+        // Equality deletes use the row decoder even for batch consumers.
+        let mut deletes = RowDeletes::default();
+        deletes.equality.push(EqDeleteMatch {
+            columns: vec!["old_date".into()],
+            values: vec![CellValue::Int64(86_400_000)],
+            sequence_number: 1,
+        });
+        let mut filtered =
+            ParquetRows::open_with_deletes(&io, "hint.parquet", &["old_date"], deletes, None)
+                .unwrap();
+        assert!(filtered.next_batch().unwrap().is_none());
+
         let Err(error) = ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding)
         else {
             panic!("an Arrow Date64 hint reinterpreted an unannotated Parquet INT64");
@@ -4215,6 +5907,444 @@ mod tests {
         writer.close().unwrap();
     }
 
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_read_set_caps_slots_at_the_number_of_roots() {
+        let stride = (size_of::<&str>() + size_of::<usize>()) as u64;
+        let layout = |roots, projected, widths: &[usize]| {
+            helper_read_set_layout(roots, projected, widths.iter().copied())
+        };
+        assert_eq!(layout(3, 0, &[]), Some((0, 0)));
+        assert_eq!(layout(3, 0, &[1, 1]), Some((2, 2 * stride)));
+        assert_eq!(layout(3, 1, &[usize::MAX]), Some((3, 3 * stride)));
+        assert_eq!(layout(2, usize::MAX, &[1]), Some((2, 2 * stride)));
+        assert_eq!(layout(usize::MAX, usize::MAX, &[]), None);
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_read_set_precedes_lookup_and_releases_partial_results() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "test.parquet", None, Some(("third", None)));
+            let io = evolution_io(dir.path());
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["absent".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            let open = || {
+                ParquetRows::open_with_deletes(&io, "test.parquet", &["id"], deletes.clone(), None)
+            };
+            // Two requested names in a three-field file. Resolving the
+            // private key fails after the public field was appended.
+            let slots = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + slots;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "private lookup began without funding both read-set slots"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            assert!(
+                matches!(open(), Err(StorageError::Config(message)) if message.contains("absent"))
+            );
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_mask_funds_omitted_leaves_only_until_reader_build() {
+        use arrow::array::StructArray;
+
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let values = Arc::new(Int64Array::from(vec![42])) as ArrayRef;
+            let children = (0..32)
+                .map(|i| {
+                    (
+                        Arc::new(Field::new(format!("v{i}"), DataType::Int64, false)),
+                        values.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Root 1 is leaf 32. Only that primitive is selected.
+            let batch = RecordBatch::try_from_iter([
+                ("omitted", Arc::new(StructArray::from(children)) as ArrayRef),
+                ("id", values),
+            ])
+            .unwrap();
+            let file = std::fs::File::create(dir.path().join("mask.parquet")).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let io = evolution_io(dir.path());
+            let open = || ParquetRows::open(&io, "mask.parquet", &["id"]);
+            let read_set = size_of::<&str>() + size_of::<usize>();
+            let map = size_of::<Range<u64>>() + size_of::<usize>();
+            let groups = 2 * size_of::<usize>(); // source and one leaf
+            let mask = 33 * size_of::<bool>();
+            let total = front::MINIMUM_WINDOW + (read_set + map + groups + mask) as u64;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "partial projection opened one leaf-mask byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            let mut rows = open().unwrap();
+            let retained = size_of::<String>() + size_of::<usize>() + 2;
+            assert_eq!(
+                credit.free(),
+                (read_set + mask + size_of::<usize>() - retained) as u64
+            );
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(42));
+            drop(rows);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_group_indices_overlap_the_run_list_and_outlive_build() {
+        assert!(helper_group_indices(usize::MAX, 1).is_err());
+        assert!(helper_group_indices(2, usize::MAX).is_err());
+        assert!(helper_group_indices(0, usize::MAX).is_ok());
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int64Array::from_iter_values(1..=20)) as ArrayRef,
+                ),
+                (
+                    "val",
+                    Arc::new(Int64Array::from_iter_values(21..=40)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let file = std::fs::File::create(dir.path().join("groups.parquet")).unwrap();
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1))
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let io = evolution_io(dir.path());
+            let pred = ScanPredicate::Ge {
+                field: "id".into(),
+                value: 19.into(),
+            };
+            let names = ["id", "id", "val"];
+            let open = || {
+                ParquetRows::open_with_deletes(
+                    &io,
+                    "groups.parquet",
+                    &names,
+                    RowDeletes::default(),
+                    Some(&pred),
+                )
+            };
+            let original = (20 * size_of::<usize>()) as u64;
+            let copies = (2 * 2 * size_of::<usize>()) as u64;
+            let runs = size_of::<Range<u64>>() as u64;
+            let retained = (3 * (size_of::<usize>() + size_of::<String>()) + 7) as u64;
+            // The map covers all groups, including those pruned later.
+            let map = (40 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let read_set = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + original + copies + runs + map + read_set;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "selected-group builder opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            for discard in [true, false] {
+                let mut rows = open().unwrap();
+                assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (20, 18));
+                assert_eq!(credit.free(), original + read_set - retained);
+                assert!(rows.next().unwrap());
+                assert_eq!(rows.value(1), CellValue::Int64(19));
+                assert_eq!(credit.free(), original + read_set - retained);
+                if discard {
+                    rows.discard_batches();
+                } else {
+                    assert!(rows.next().unwrap());
+                    assert_eq!(rows.value(2), CellValue::Int64(40));
+                    assert!(!rows.next().unwrap());
+                }
+                assert_eq!(credit.free(), total - retained);
+                drop(rows);
+                assert_eq!(credit.free(), total);
+            }
+
+            // No predicate and no projected leaves: Arrow still needs the
+            // original list during build, but no page iterator retains it.
+            let mask = (2 * size_of::<bool>()) as u64;
+            let spare = copies + runs + map + read_set - mask;
+            let hold = front::ExecutionPermit::take(spare + 1).unwrap();
+            assert!(matches!(
+                ParquetRows::open(&io, "groups.parquet", &[]),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(hold);
+            let hold = front::ExecutionPermit::take(spare).unwrap();
+            let empty = ParquetRows::open(&io, "groups.parquet", &[]).unwrap();
+            assert_eq!(credit.free(), original + mask);
+            drop(empty);
+            drop(hold);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_roots_reuse_file_order_and_copy_only_reordered_matches() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(
+                dir.path(),
+                "first.parquet",
+                Some([1, 2]),
+                Some(("other", Some(3))),
+            );
+            let io = evolution_io(dir.path());
+            let columns = BTreeMap::from([(
+                "extra".to_string(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(DataType::Int64, CellValue::Int64(9))),
+                },
+            )]);
+            let fields = IcebergFields::from([
+                ("id".into(), (1, IcebergType::Long)),
+                ("val".into(), (2, IcebergType::String)),
+                ("extra".into(), (4, IcebergType::Long)),
+            ]);
+            let absent = BTreeSet::from([4]);
+            let scope = ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            };
+            let open = |names: &[&str], minimum: i64| {
+                let pred = ScanPredicate::Ge {
+                    field: "id".into(),
+                    value: minimum.into(),
+                };
+                ParquetRows::open_with_field_ids(
+                    &io,
+                    "first.parquet",
+                    names,
+                    RowDeletes::default(),
+                    Some(&pred),
+                    Some(scope),
+                    Some(&columns),
+                )
+            };
+            // Four outputs, three root slots, only two physical matches.
+            let ordered = ["id", "extra", "val", "val"];
+            let reordered = ["val", "extra", "val", "id"];
+            let retained = (4 * (size_of::<String>() + size_of::<usize>()) + 13) as u64;
+            let read_set = (3 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let groups = (2 * size_of::<usize>()) as u64;
+            let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let roots = (2 * size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained + read_set + groups + map + roots;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(
+                    open(&reordered, 1),
+                    Err(StorageError::MemoryBudgetExhausted(_))
+                ),
+                "sorted root copy opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            for (names, copy_bytes, indices, id_column) in [
+                (ordered, 0, [0, 2, 1, 1], 0),
+                (reordered, roots, [1, 2, 1, 0], 3),
+            ] {
+                let held = ExecutionPermit::take(roots - copy_bytes).unwrap();
+                let mut rows = open(&names, 1).unwrap();
+                assert_eq!(rows.column_indices, indices);
+                assert_eq!(credit.free(), read_set + copy_bytes);
+                let schema = rows.null_schema.as_ref().unwrap();
+                assert_eq!(schema.field(0).name(), "id");
+                assert_eq!(schema.field(1).name(), "val");
+                assert_eq!(schema.field(2).name(), "extra");
+                assert!(rows.next().unwrap());
+                assert_eq!(rows.value(1), CellValue::Int64(9));
+                assert_eq!(rows.value(2), CellValue::Str("a".into()));
+                assert_eq!(rows.value(id_column), CellValue::Int64(1));
+                drop(rows);
+                let mut excluded = open(&names, 4).unwrap();
+                assert_eq!(
+                    (excluded.row_groups_total, excluded.row_groups_pruned),
+                    (1, 1)
+                );
+                assert!(!excluded.next().unwrap());
+                drop(excluded);
+                drop(held);
+                assert_eq!(credit.free(), total);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_projection_funds_private_equality_indices_until_cursor_drop() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "test.parquet", None, None);
+            let io = evolution_io(dir.path());
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["val".into(), "id".into()],
+                values: vec![CellValue::Str("a".into()), CellValue::Int64(1)],
+                sequence_number: 1,
+            });
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int64(3)],
+                sequence_number: 1,
+            });
+            // Empty output projection. All three index slots are private.
+            let retained = (2 * size_of::<Vec<usize>>() + 3 * size_of::<usize>()) as u64;
+            // Both private leaves retain one group index.
+            let copies = (2 * size_of::<usize>()) as u64;
+            let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let read_set = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            // Private matches are val then id, opposite file order.
+            let roots = (2 * size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copies + map + read_set + roots;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let open =
+                || ParquetRows::open_with_deletes(&io, "test.parquet", &[], deletes.clone(), None);
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(matches!(
+                open(),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(held);
+            assert_eq!(credit.free(), total);
+
+            let mut rows = open().unwrap();
+            assert_eq!(credit.free(), read_set + roots);
+            assert_eq!(rows.eq_col_indices, [vec![1, 0], vec![0]]);
+            assert_eq!(rows.column_names(), &[] as &[String]);
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.row, 1);
+            assert!(!rows.next().unwrap());
+            assert_eq!(
+                credit.free(),
+                front::MINIMUM_WINDOW + copies + map + read_set + roots
+            );
+            drop(rows);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_projection_checks_layout_and_total_overflow() {
+        assert_eq!(
+            helper_projection_bytes(std::iter::empty(), std::iter::repeat_n(0, usize::MAX)),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes(std::iter::empty(), [usize::MAX].into_iter()),
+            None
+        );
+        let large = isize::MAX as usize / size_of::<usize>();
+        assert_eq!(
+            helper_projection_bytes(std::iter::empty(), [large; 2].into_iter()),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes(std::iter::repeat_n(0, usize::MAX), std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes([usize::MAX].into_iter(), std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            helper_projection_bytes([isize::MAX as usize; 2].into_iter(), std::iter::empty()),
+            None
+        );
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_projection_retains_duplicate_utf8_until_cursor_drop() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "test.parquet", None, Some(("été", None)));
+            let io = evolution_io(dir.path());
+            let retained = (2 * (size_of::<String>() + 5 + size_of::<usize>())) as u64;
+            // Duplicate outputs share one physical leaf iterator.
+            let copy = size_of::<usize>() as u64;
+            let map = (size_of::<Range<u64>>() + size_of::<usize>()) as u64;
+            let read_set = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
+            let total = front::MINIMUM_WINDOW + retained + copy + map + read_set;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let open = |names: &[&str]| ParquetRows::open(&io, "test.parquet", names);
+            let names = ["été", "été"];
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(matches!(
+                open(&names),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(held);
+            assert_eq!(credit.free(), total);
+
+            let mut rows = open(&names).unwrap();
+            assert_eq!(credit.free(), read_set);
+            rows.discard_batches();
+            assert_eq!(rows.column_names(), names);
+            assert_eq!(rows.column_indices, [0, 0]);
+            assert_eq!(credit.free(), front::MINIMUM_WINDOW + copy + map + read_set);
+            // The empty cursor returns its temporary mask and group list at open.
+            let empty = open(&[]).unwrap();
+            assert_eq!(credit.free(), copy + map + read_set);
+            drop(rows);
+            assert_eq!(credit.free(), retained + copy + map + read_set);
+            drop(empty);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
     /// `extra` through the two edge files of the ID gate: a field ID of 0
     /// is no ID (the file is read by name, as before), and of two fields
     /// spelled alike the one carrying the column's ID is the column.
@@ -4256,7 +6386,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 4,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let read = |key: &str| {
@@ -4343,6 +6473,175 @@ mod tests {
         .unwrap()
     }
 
+    /// Module 06b, a scoped read of a table that dropped a column (spec 05
+    /// §4). The plan carries the dropped field in the expected set and among
+    /// the IDs a file may lack: an equality delete keyed on it resolves, by
+    /// ID, in files that carry it and reads NULL where it is missing.
+    /// Without it in the expected
+    /// set the delete's key cannot be resolved at all.
+    #[test]
+    fn a_scoped_read_resolves_a_delete_key_on_a_dropped_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = |name: &str, ty: DataType, id: i64| {
+            Field::new(name, ty, true).with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                id.to_string(),
+            )]))
+        };
+        let write = |key: &str, with_grade: bool| {
+            let mut fields = vec![
+                field("id", DataType::Int64, 1),
+                field("val", DataType::Utf8, 2),
+            ];
+            let mut columns: Vec<Arc<dyn arrow::array::Array>> = vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            ];
+            if with_grade {
+                fields.push(field("grade", DataType::Int64, 3));
+                columns.push(Arc::new(Int64Array::from(vec![9, 7, 9])));
+            }
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+            let file = std::fs::File::create(dir.path().join(key)).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+        write("before_drop.parquet", true);
+        write("after_drop.parquet", false);
+        let io = evolution_io(dir.path());
+        let with_dropped: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+            ("grade".to_owned(), (3, IcebergType::Long)),
+        ]);
+        let snapshot_only: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+        ]);
+        let dropped_absent = BTreeSet::from([3]);
+        let nothing_absent = BTreeSet::new();
+        let columns: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "grade".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Null(DataType::Int64)),
+                },
+            ),
+        ]);
+        let survivors = |key: &str,
+                         value: CellValue,
+                         fields: &IcebergFields,
+                         absent: &BTreeSet<i64>,
+                         columns: Option<&BTreeMap<String, SchemaColumn>>| {
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["grade".into()],
+                values: vec![value],
+                sequence_number: 0,
+            });
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                key,
+                &["id", "val"],
+                deletes,
+                None,
+                Some(ScopedFields {
+                    fields,
+                    mode: ScopedFieldMode::Evolved,
+                    absent,
+                }),
+                columns,
+            )?;
+            let mut seen = Vec::new();
+            while rows.next().unwrap() {
+                let CellValue::Int64(id) = rows.value(0) else {
+                    panic!("id");
+                };
+                seen.push(id);
+            }
+            Ok::<_, StorageError>(seen)
+        };
+
+        // the file written before the drop carries the key: the delete applies
+        assert_eq!(
+            survivors(
+                "before_drop.parquet",
+                CellValue::Int64(9),
+                &with_dropped,
+                &dropped_absent,
+                Some(&columns)
+            )
+            .unwrap(),
+            vec![2],
+            "the rows whose dropped column equalled the key are deleted"
+        );
+        // the file written after the drop lacks the key: it reads NULL there,
+        // and this non-NULL key matches nothing
+        assert_eq!(
+            survivors(
+                "after_drop.parquet",
+                CellValue::Int64(9),
+                &with_dropped,
+                &dropped_absent,
+                Some(&columns)
+            )
+            .unwrap(),
+            vec![1, 2, 3],
+        );
+        // An applicable NULL equality key matches every missing value.
+        assert_eq!(
+            survivors(
+                "after_drop.parquet",
+                CellValue::Null,
+                &with_dropped,
+                &dropped_absent,
+                Some(&columns)
+            )
+            .unwrap(),
+            Vec::<i64>::new()
+        );
+        // without the dropped field in the expected set — the plan before
+        // this slice — the key resolves nowhere
+        let snapshot_columns: BTreeMap<String, SchemaColumn> = columns
+            .iter()
+            .filter(|(name, _)| name.as_str() != "grade")
+            .map(|(name, column)| (name.clone(), column.clone()))
+            .collect();
+        for key in ["before_drop.parquet", "after_drop.parquet"] {
+            let error = survivors(
+                key,
+                CellValue::Int64(9),
+                &snapshot_only,
+                &nothing_absent,
+                Some(&snapshot_columns),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("column \"grade\" not in parquet schema"),
+                "{key}: {error}"
+            );
+        }
+    }
+
     /// Module 06b, a scoped read of a table that evolved by adding fields.
     /// The admission names the IDs a file may lack (`ScopedFields::absent`),
     /// and only those read NULL where a file lacks them; any other missing
@@ -4382,7 +6681,7 @@ mod tests {
                 "extra".to_owned(),
                 SchemaColumn {
                     id: 3,
-                    absent: Some(DataType::Utf8),
+                    absent: Some(Absence::Null(DataType::Utf8)),
                 },
             ),
         ]);
@@ -4497,6 +6796,476 @@ mod tests {
         );
     }
 
+    /// Spec 05 §4 on the unscoped read path: a column the table's schema
+    /// added with an initial default reads that default from a file written
+    /// before the column, of every type the reader carries a default for —
+    /// never NULL — and an equality delete keyed on the column meets the
+    /// default in every row of such a file, as it meets a stored value.
+    #[test]
+    fn a_defaulted_column_added_after_a_file_reads_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        write_evolution_file(
+            dir.path(),
+            "has_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(3))),
+        );
+        let io = evolution_io(dir.path());
+        let defaulted = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "grade".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Default(DataType::Int64, CellValue::Int64(7))),
+                },
+            ),
+            (
+                "ok".to_owned(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(DataType::Boolean, CellValue::Bool(true))),
+                },
+            ),
+            (
+                "ratio".to_owned(),
+                SchemaColumn {
+                    id: 5,
+                    absent: Some(Absence::Default(DataType::Float64, CellValue::Float64(0.5))),
+                },
+            ),
+            (
+                "label".to_owned(),
+                SchemaColumn {
+                    id: 6,
+                    absent: Some(Absence::Default(
+                        DataType::Utf8,
+                        CellValue::Str("none".into()),
+                    )),
+                },
+            ),
+        ]);
+        let projection = ["id", "val", "grade", "ok", "ratio", "label"];
+
+        // the file written before the columns were added carries the defaults
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &projection,
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for (row, (id, val)) in [(1, "a"), (2, "b"), (3, "c")].into_iter().enumerate() {
+            assert!(rows.next().unwrap(), "row {}", row + 1);
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Str(val.into()));
+            assert_eq!(rows.value(2), CellValue::Int64(7));
+            assert_eq!(rows.value(3), CellValue::Bool(true));
+            assert_eq!(rows.value(4), CellValue::Float64(0.5));
+            assert_eq!(rows.value(5), CellValue::Str("none".into()));
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // a file written after carries its own values
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "has_grade.parquet",
+            &projection,
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert!(rows.next().unwrap());
+        assert_eq!(rows.value(2), CellValue::Str("x".into()));
+
+        // COUNT is admitted
+        ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &[],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+
+        // the column's name spelled in a file under ANOTHER ID belongs to a
+        // dropped column: the defaulted column is absent there and reads
+        // its default, never the dropped values
+        write_evolution_file(
+            dir.path(),
+            "old_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(9))),
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "old_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(7));
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // a stored value wins over the default, a stored NULL included
+        let field = |name: &str, id: i64| {
+            Field::new(name, DataType::Int64, true).with_metadata(std::collections::HashMap::from(
+                [("PARQUET:field_id".to_string(), id.to_string())],
+            ))
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![Some(5), None, Some(6)])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("stored_grade.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "stored_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for (id, grade) in [(1, 5), (2, 0), (3, 6)] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            if id == 2 {
+                assert_eq!(rows.value(1), CellValue::Null);
+            } else {
+                assert_eq!(rows.value(1), CellValue::Int64(grade));
+            }
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+
+        // the same file with numeric values under the dropped ID: its
+        // statistics (9..9) are not the column's, so a predicate on the
+        // column prunes nothing -- every row reads 7, and `grade = 7` and
+        // `grade < 8` return them all
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 9)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![9, 9, 9])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("old_grade_int.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        for predicate in [
+            ScanPredicate::Eq {
+                field: "grade".into(),
+                value: serde_json::json!(7),
+            },
+            ScanPredicate::Lt {
+                field: "grade".into(),
+                value: serde_json::json!(8),
+            },
+        ] {
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                "old_grade_int.parquet",
+                &["id", "grade"],
+                RowDeletes::default(),
+                Some(&predicate),
+                None,
+                Some(&defaulted),
+            )
+            .unwrap();
+            for id in [1, 2, 3] {
+                assert!(rows.next().unwrap(), "row {id} under {predicate:?}");
+                assert_eq!(rows.value(0), CellValue::Int64(id));
+                assert_eq!(rows.value(1), CellValue::Int64(7));
+            }
+            assert!(!rows.next().unwrap(), "exhausted under {predicate:?}");
+        }
+
+        // a predicate on a column the file carries under its own ID still
+        // prunes by the file's statistics, projected or not: the blanking
+        // spares a field that IS the column (round 3: the first form of the
+        // fix disabled pruning for every predicate-only column)
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("prunable.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let predicate = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Gt {
+            field: "grade".into(),
+            value: serde_json::json!(10),
+        }));
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "prunable.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.row_groups_pruned, 1,
+            "the column's own statistics prune"
+        );
+        assert!(!rows.next().unwrap(), "every row was pruned");
+
+        // a file without field IDs is pruned by name, as it always was:
+        // there is no ID to hold the field to, and the read resolves the
+        // column by name too
+        let plain = |name: &str| arrow::datatypes::Field::new(name, DataType::Int64, true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![plain("id"), plain("grade")])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join("no_ids.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "no_ids.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        assert_eq!(rows.row_groups_pruned, 1, "pruned by name: no IDs here");
+        assert!(!rows.next().unwrap(), "every row was pruned");
+
+        // an equality delete keyed on the column meets the default
+        let remaining = |key: CellValue| {
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["label".into()],
+                values: vec![key],
+                sequence_number: 0,
+            });
+            let mut rows = ParquetRows::open_with_field_ids(
+                &io,
+                "before.parquet",
+                &["id"],
+                deletes,
+                None,
+                None,
+                Some(&defaulted),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            while rows.next().unwrap() {
+                let CellValue::Int64(id) = rows.value(0) else {
+                    panic!("id");
+                };
+                seen.push(id);
+            }
+            seen
+        };
+        assert!(
+            remaining(CellValue::Str("none".into())).is_empty(),
+            "a key equal to the default deletes every row of the file"
+        );
+        assert_eq!(
+            remaining(CellValue::Str("other".into())),
+            vec![1, 2, 3],
+            "any other key matches nothing"
+        );
+
+        // a default the reader does not carry for the column's type is an
+        // error at the first batch, never a NULL column (the column map
+        // refuses to build such a pair; a reader handed one invents nothing)
+        let mut uncarried = defaulted.clone();
+        uncarried.insert(
+            "label".to_owned(),
+            SchemaColumn {
+                id: 6,
+                absent: Some(Absence::Default(DataType::Date32, CellValue::Int64(0))),
+            },
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &["label"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&uncarried),
+        )
+        .unwrap();
+        let Err(error) = rows.next() else {
+            panic!("a default the reader does not carry read as NULL");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("a default the reader does not carry"),
+            "{error}"
+        );
+    }
+
+    /// Spec 05 §4: an int and a float default read through the constant
+    /// column the builder makes for them — an Int32 and a Float32 column of
+    /// the column's own type (the defaulted read above pins long, boolean,
+    /// double and string).
+    #[test]
+    fn an_int_and_a_float_default_read_as_their_own_column_types() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let defaulted: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+            (
+                "id".to_owned(),
+                SchemaColumn {
+                    id: 1,
+                    absent: None,
+                },
+            ),
+            (
+                "val".to_owned(),
+                SchemaColumn {
+                    id: 2,
+                    absent: None,
+                },
+            ),
+            (
+                "count".to_owned(),
+                SchemaColumn {
+                    id: 3,
+                    absent: Some(Absence::Default(DataType::Int32, CellValue::Int64(-3))),
+                },
+            ),
+            (
+                "rate".to_owned(),
+                SchemaColumn {
+                    id: 4,
+                    absent: Some(Absence::Default(
+                        DataType::Float32,
+                        CellValue::Float64(0.25),
+                    )),
+                },
+            ),
+        ]);
+        let mut rows = ParquetRows::open_with_field_ids(
+            &io,
+            "before.parquet",
+            &["id", "count", "rate"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.next().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(-3), "the int default");
+            assert_eq!(rows.value(2), CellValue::Float64(0.25), "the float default");
+        }
+        assert!(!rows.next().unwrap(), "exhausted");
+    }
+
+    /// Spec 05 §4: the constant-column builder carries the pairs the column
+    /// map builds — a default as a column of its own type — and refuses a
+    /// pair the map never hands it: an int default beyond 32 bits, a float
+    /// default beyond single precision, a default of a type it does not
+    /// carry. It invents no value and no NULL for those.
+    #[test]
+    fn a_constant_column_carries_a_carried_default_and_refuses_any_other() {
+        use arrow::array::{Float32Array, Int32Array};
+        let int = Absence::Default(DataType::Int32, CellValue::Int64(-3))
+            .column(3)
+            .unwrap();
+        assert_eq!(int.data_type(), &DataType::Int32);
+        assert_eq!(
+            int.as_any().downcast_ref::<Int32Array>().unwrap().value(1),
+            -3
+        );
+        let float = Absence::Default(DataType::Float32, CellValue::Float64(0.25))
+            .column(3)
+            .unwrap();
+        assert_eq!(float.data_type(), &DataType::Float32);
+        assert_eq!(
+            float
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .value(2),
+            0.25
+        );
+        let nulls = Absence::Null(DataType::Date32).column(3).unwrap();
+        assert_eq!(nulls.data_type(), &DataType::Date32);
+        assert!((0..3).all(|row| nulls.is_null(row)));
+        for (absence, ty) in [
+            (
+                Absence::Default(DataType::Int32, CellValue::Int64(7_000_000_000)),
+                "Int32",
+            ),
+            (
+                Absence::Default(DataType::Float32, CellValue::Float64(1e39)),
+                "Float32",
+            ),
+            (
+                Absence::Default(DataType::Date32, CellValue::Int64(0)),
+                "Date32",
+            ),
+        ] {
+            let error = absence.column(3).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("for a column of type {ty}")),
+                "{error}"
+            );
+        }
+    }
+
     /// Spec 05 §4 on the unscoped read path (#224): a file written before an
     /// OPTIONAL column was added lacks it, and its rows read NULL for it —
     /// through the per-row, batch and owned readers alike. A projection of
@@ -4511,7 +7280,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let open = || {
@@ -4614,7 +7383,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let none: BTreeMap<String, SchemaColumn> = BTreeMap::new();
@@ -4635,7 +7404,7 @@ mod tests {
             (
                 "old.parquet",
                 Some(&required),
-                "a required or defaulted column",
+                "a required column, or one whose default this reader does not carry",
             ),
             (
                 "idless.parquet",
@@ -4717,7 +7486,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 7,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         );
         assert_eq!(
@@ -4754,7 +7523,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         assert_eq!(
@@ -4778,13 +7547,13 @@ mod tests {
         let io = evolution_io(dir.path());
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, true),
-            Field::new("d", DataType::Decimal128(10, 2), true),
+            Field::new("d", DataType::Float64, true),
         ]));
         let columns = BTreeMap::from([(
             "d".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Decimal128(10, 2)),
+                absent: Some(Absence::Null(DataType::Float64)),
             },
         )]);
         let mut rows = ParquetRows::open_with_field_ids(
@@ -4819,7 +7588,7 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
         let deleted = |value: CellValue, optional: Option<&BTreeMap<String, SchemaColumn>>| {
@@ -4894,10 +7663,10 @@ mod tests {
             "extra".to_owned(),
             SchemaColumn {
                 id: 3,
-                absent: Some(DataType::Utf8),
+                absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
-        let predicate = crate::scan::ScanPredicate::Eq {
+        let predicate = ScanPredicate::Eq {
             field: "extra".into(),
             value: serde_json::json!("x"),
         };
@@ -5210,6 +7979,23 @@ mod tests {
         assert_eq!(seen, vec!["a", "b", "d", "e"]);
     }
 
+    #[test]
+    fn decimal_rendering_uses_one_exact_allocation_even_at_extremes() {
+        for (v, scale, expected) in [
+            (0, 2, "0.00"),
+            (-1, 5, "-0.00001"),
+            (12345, 2, "123.45"),
+            (-500, 2, "-5.00"),
+            (7, -1, "7"),
+            (i128::MIN, 0, "-170141183460469231731687303715884105728"),
+            (i128::MAX, 38, "1.70141183460469231731687303715884105727"),
+        ] {
+            let text = super::format_decimal128(v, scale);
+            assert_eq!(text, expected);
+            assert_eq!(text.capacity(), expected.len());
+        }
+    }
+
     /// TDD anchor (M1 slice 21, conformance gate): decimal128 columns
     /// decode to their canonical decimal TEXT (numeric_in-compatible) —
     /// previously Null.
@@ -5339,7 +8125,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ge60 = crate::scan::ScanPredicate::Ge {
+        let ge60 = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(60),
         };
@@ -5402,7 +8188,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let pred = crate::scan::ScanPredicate::Ge {
+        let pred = ScanPredicate::Ge {
             field: "id".into(),
             value: 2.into(),
         };
@@ -5477,7 +8263,7 @@ mod tests {
 
         for field in ["single", "double"] {
             for value in [serde_json::json!(1), serde_json::json!(1.5)] {
-                let predicate = crate::scan::ScanPredicate::Gt {
+                let predicate = ScanPredicate::Gt {
                     field: field.into(),
                     value,
                 };
@@ -5506,11 +8292,11 @@ mod tests {
 
     #[test]
     fn floating_literals_do_not_compile_lossy_integer_filters() {
-        let predicate = crate::scan::ScanPredicate::Gt {
+        let predicate = ScanPredicate::Gt {
             field: "id".into(),
             value: serde_json::json!(9_007_199_254_740_992.0),
         };
-        assert!(RowFilterSet::compile(&predicate, &["id"]).is_empty());
+        assert!(RowFilter::compile(&predicate, &["id"]).is_empty());
     }
 
     /// 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
@@ -5526,6 +8312,321 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A host may declare another type than the file's: `text` over a decimal,
+    /// binary or uuid field reads the rendered value, whose order is not the
+    /// order of the stored bytes. Only text statistics speak for text, and a
+    /// decimal's only for a decimal constant.
+    #[test]
+    fn statistics_speak_only_for_values_the_host_compares() {
+        use arrow::array::{
+            ArrayRef, BinaryArray, Decimal128Array, FixedSizeBinaryArray, Int64Array, StringArray,
+        };
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::FileReader;
+
+        let decimal = |precision| {
+            Arc::new(
+                Decimal128Array::from(vec![250, 1000])
+                    .with_precision_and_scale(precision, 2)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["b", "c"])) as ArrayRef,
+            ),
+            ("binary", Arc::new(BinaryArray::from(vec![&b"b"[..], b"c"]))),
+            (
+                "uuid",
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter([[1u8; 16], [2; 16]].into_iter()).unwrap(),
+                ),
+            ),
+            ("wide", decimal(30)),
+            ("long", decimal(15)),
+            ("short", decimal(9)),
+            ("number", Arc::new(Int64Array::from(vec![250, 1000]))),
+            (
+                "plain",
+                Arc::new(arrow::array::Int32Array::from(vec![250, 1000])),
+            ),
+            (
+                "clock",
+                Arc::new(arrow::array::Time32MillisecondArray::from(vec![250, 1000])),
+            ),
+            (
+                "day",
+                Arc::new(arrow::array::Date32Array::from(vec![250, 1000])),
+            ),
+            (
+                "milli",
+                Arc::new(arrow::array::TimestampMillisecondArray::from(vec![
+                    250, 1000,
+                ])) as ArrayRef,
+            ),
+            (
+                "micro",
+                Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                    250, 1000,
+                ])) as ArrayRef,
+            ),
+            (
+                "nano",
+                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![
+                    250, 1000,
+                ])) as ArrayRef,
+            ),
+            // What the host makes of these lies below zero.
+            (
+                "cold",
+                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![
+                    -1999, -999,
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let reader =
+            parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(file)).unwrap();
+        let group = reader.metadata().row_group(0);
+        let schema = batch.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let truth = |field: &str, op, value| rg_leaf_truth(field, op, &value, group, &names);
+
+        for field in ["binary", "uuid", "wide", "long", "short"] {
+            for op in ["eq", "lt", "le", "gt", "ge"] {
+                for value in [serde_json::json!("a"), serde_json::json!("z")] {
+                    assert_eq!(truth(field, op, value), RgTruth::Unknown, "{field} {op}");
+                }
+                for value in [serde_json::json!(5), serde_json::json!(5000)] {
+                    assert_eq!(truth(field, op, value), RgTruth::Unknown, "{field} {op}");
+                }
+                let moment = serde_json::json!({ "timestamp": 5 });
+                assert_eq!(truth(field, op, moment), RgTruth::Unknown, "{field} {op}");
+            }
+        }
+        // A date constant speaks to a date column only.
+        let day = |days: i32| serde_json::json!({ "date": days });
+        assert_eq!(truth("day", "lt", day(250)), RgTruth::NoMatch);
+        assert_eq!(truth("day", "le", day(250)), RgTruth::Match);
+        assert_eq!(truth("day", "gt", day(1000)), RgTruth::NoMatch);
+        for field in ["number", "plain", "clock", "text"] {
+            assert_eq!(truth(field, "eq", day(5)), RgTruth::Unknown, "{field}");
+        }
+        // A timestamp constant speaks, in microseconds, to a column the file
+        // stores as a timestamp, in whichever unit it counts.
+        let stamp = |micros: i64| serde_json::json!({ "timestamp": micros });
+        let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
+        assert_eq!(truth("milli", "lt", stamp(250_000)), no);
+        assert_eq!(truth("milli", "eq", stamp(1_000_000)), yes);
+        assert_eq!(truth("milli", "gt", stamp(1_000_000)), no);
+        assert_eq!(truth("micro", "eq", stamp(250)), yes);
+        assert_eq!(truth("micro", "lt", stamp(1000)), yes);
+        assert_eq!(truth("micro", "ge", stamp(1001)), no);
+        // The host cuts nanoseconds toward zero, so `nano` holds 0 and 1.
+        assert_eq!(truth("nano", "eq", stamp(0)), yes);
+        assert_eq!(truth("nano", "eq", stamp(1)), yes);
+        assert_eq!(truth("nano", "lt", stamp(0)), no);
+        assert_eq!(truth("nano", "gt", stamp(1)), no);
+        // and `cold` holds -1 and 0.
+        assert_eq!(truth("cold", "eq", stamp(-1)), yes);
+        assert_eq!(truth("cold", "eq", stamp(0)), yes);
+        assert_eq!(truth("cold", "lt", stamp(-1)), no);
+        assert_eq!(truth("cold", "le", stamp(-1)), yes);
+        assert_eq!(truth("cold", "gt", stamp(0)), no);
+        assert_eq!(truth("cold", "ge", stamp(0)), yes);
+        assert_eq!(truth("cold", "ge", stamp(1)), no);
+        for field in ["number", "plain", "clock", "day", "text"] {
+            assert_eq!(truth(field, "eq", stamp(5)), RgTruth::Unknown, "{field}");
+        }
+        for field in ["milli", "micro", "nano", "cold"] {
+            assert_eq!(truth(field, "eq", day(5)), RgTruth::Unknown, "{field}");
+        }
+        // A plain number counts microseconds for such a column, as it does for
+        // the bounds of a file.
+        assert_eq!(truth("milli", "eq", serde_json::json!(250_000)), yes);
+        assert_eq!(truth("milli", "eq", serde_json::json!(250)), no);
+        // A decimal constant speaks to a decimal column in any of the three
+        // shapes it is stored in, counted on the column's scale. The group
+        // holds 2.50 and 10.00.
+        let decimal = |text: &str| serde_json::json!({ "decimal": text });
+        for field in ["short", "long", "wide"] {
+            assert_eq!(truth(field, "eq", decimal("2.50")), yes, "{field}");
+            assert_eq!(truth(field, "eq", decimal("2.5")), yes, "{field}");
+            assert_eq!(truth(field, "eq", decimal("2.5000")), yes, "{field}");
+            assert_eq!(truth(field, "lt", decimal("2.5")), no, "{field}");
+            assert_eq!(truth(field, "le", decimal("2.5")), yes, "{field}");
+            assert_eq!(truth(field, "gt", decimal("9.99")), yes, "{field}");
+            assert_eq!(truth(field, "ge", decimal("10.01")), no, "{field}");
+            assert_eq!(truth(field, "eq", decimal("-1")), no, "{field}");
+            // Finer than the column counts, or declared at another scale.
+            assert_eq!(
+                truth(field, "eq", decimal("2.501")),
+                RgTruth::Unknown,
+                "{field}"
+            );
+            let declared = serde_json::json!({ "decimal": "2.50", "column_scale": 2 });
+            assert_eq!(truth(field, "eq", declared), yes, "{field}");
+            let elsewhere = serde_json::json!({ "decimal": "2.50", "column_scale": 4 });
+            assert_eq!(truth(field, "eq", elsewhere), RgTruth::Unknown, "{field}");
+        }
+        for field in ["number", "plain", "clock", "day", "text", "milli", "micro"] {
+            assert_eq!(
+                truth(field, "eq", decimal("5")),
+                RgTruth::Unknown,
+                "{field}"
+            );
+        }
+        // The types they do speak for still exclude the group.
+        assert_eq!(
+            truth("text", "lt", serde_json::json!("b")),
+            RgTruth::NoMatch
+        );
+        assert_eq!(truth("text", "ge", serde_json::json!("c")), RgTruth::Match);
+        assert_eq!(
+            truth("number", "lt", serde_json::json!(5)),
+            RgTruth::NoMatch
+        );
+    }
+
+    /// A decimal's bounds in bytes count when the writer calls both exact. Some
+    /// were cut short, and older writers ordered them wrongly.
+    #[test]
+    fn decimal_bounds_in_bytes_count_when_marked_exact() {
+        use parquet::basic::{ConvertedType, Type as Physical};
+        use parquet::data_type::{ByteArray, FixedLenByteArray};
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::{Statistics, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let schema = |physical| {
+            let column = Type::primitive_type_builder("amount", physical)
+                .with_length(if physical == Physical::BYTE_ARRAY {
+                    -1
+                } else {
+                    4
+                })
+                .with_converted_type(ConvertedType::DECIMAL)
+                .with_precision(9)
+                .with_scale(2)
+                .build()
+                .unwrap();
+            let group = Type::group_type_builder("schema").with_fields(vec![Arc::new(column)]);
+            Arc::new(SchemaDescriptor::new(Arc::new(group.build().unwrap())))
+        };
+        let truth = |schema: &Arc<SchemaDescriptor>, bounds: Statistics, op: &str, text: &str| {
+            let chunk = ColumnChunkMetaData::builder(schema.column(0))
+                .set_statistics(bounds)
+                .build()
+                .unwrap();
+            let group = RowGroupMetaData::builder(schema.clone())
+                .set_column_metadata(vec![chunk])
+                .build()
+                .unwrap();
+            let value = serde_json::json!({ "decimal": text });
+            rg_leaf_truth("amount", op, &value, &group, &["amount"])
+        };
+        let bytes = |data: &[u8]| Some(ByteArray::from(data.to_vec()));
+        // -1.00 to 5.00
+        let (low, high) = ((-100_i32).to_be_bytes(), 500_i32.to_be_bytes());
+        let decided = [
+            ("lt", "-1", RgTruth::NoMatch),
+            ("le", "-1", RgTruth::Match),
+            ("gt", "5", RgTruth::NoMatch),
+            ("ge", "5", RgTruth::Match),
+            ("eq", "5", RgTruth::Match),
+        ];
+
+        // Four fixed bytes, and as few as each value needs.
+        let fixed = schema(Physical::FIXED_LEN_BYTE_ARRAY);
+        let free = schema(Physical::BYTE_ARRAY);
+        for (min_exact, max_exact) in [(true, true), (true, false), (false, true), (false, false)] {
+            for (op, text, want) in decided {
+                let want = if min_exact && max_exact {
+                    want
+                } else {
+                    RgTruth::Unknown
+                };
+                let (min, max) = (bytes(&low), bytes(&high));
+                let bounds = ValueStatistics::new(
+                    min.map(FixedLenByteArray::from),
+                    max.map(FixedLenByteArray::from),
+                    None,
+                    Some(0),
+                    false,
+                )
+                .with_min_is_exact(min_exact)
+                .with_max_is_exact(max_exact);
+                let got = truth(&fixed, Statistics::FixedLenByteArray(bounds), op, text);
+                assert_eq!(got, want, "{op} {text}");
+                let bounds =
+                    ValueStatistics::new(bytes(&low[3..]), bytes(&high[2..]), None, Some(0), false)
+                        .with_min_is_exact(min_exact)
+                        .with_max_is_exact(max_exact);
+                let got = truth(&free, Statistics::ByteArray(bounds), op, text);
+                assert_eq!(got, want, "{op} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn row_groups_of_older_files_state_their_timestamp_unit() {
+        use parquet::basic::{ConvertedType, Type as Physical};
+        use parquet::data_type::Int64Type;
+        use parquet::file::reader::FileReader;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::types::Type;
+
+        // Older writers state the unit in the converted type alone.
+        let names = ["milli", "micro"];
+        let units = [
+            ConvertedType::TIMESTAMP_MILLIS,
+            ConvertedType::TIMESTAMP_MICROS,
+        ];
+        let fields = names.iter().zip(units).map(|(name, unit)| {
+            let column = Type::primitive_type_builder(name, Physical::INT64);
+            Arc::new(column.with_converted_type(unit).build().unwrap())
+        });
+        let schema = Type::group_type_builder("schema")
+            .with_fields(fields.collect())
+            .build()
+            .unwrap();
+        let mut file = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut file, Arc::new(schema), Arc::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut column) = group.next_column().unwrap() {
+            let values = column.typed::<Int64Type>();
+            values
+                .write_batch(&[250, 1000], Some(&[1, 1]), None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let reader =
+            parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(file)).unwrap();
+        let group = reader.metadata().row_group(0);
+        for column in group.columns() {
+            assert!(column.column_descr().logical_type_ref().is_none());
+        }
+        let truth = |field: &str, op, micros: i64| {
+            let moment = serde_json::json!({ "timestamp": micros });
+            rg_leaf_truth(field, op, &moment, group, &names)
+        };
+        let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
+        assert_eq!(truth("milli", "ge", 1_000_000), yes);
+        assert_eq!(truth("milli", "gt", 1_000_000), no);
+        assert_eq!(truth("milli", "lt", 250_000), no);
+        assert_eq!(truth("micro", "ge", 1000), yes);
+        assert_eq!(truth("micro", "gt", 1000), no);
+        assert_eq!(truth("micro", "lt", 250), no);
     }
 
     #[test]
@@ -5572,11 +8673,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let ge60 = crate::scan::ScanPredicate::Ge {
+        let ge60 = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(60),
         };
-        let gt50 = crate::scan::ScanPredicate::Gt {
+        let gt50 = ScanPredicate::Gt {
             field: "id".into(),
             value: serde_json::json!(50),
         };
@@ -5602,7 +8703,7 @@ mod tests {
         }
 
         // a predicate every group could match keeps both groups
-        let le100 = crate::scan::ScanPredicate::Le {
+        let le100 = ScanPredicate::Le {
             field: "id".into(),
             value: serde_json::json!(100),
         };
@@ -5782,7 +8883,7 @@ mod pos_delete_applicability_tests {
             None,
         )
         .unwrap();
-        let predicate = crate::scan::ScanPredicate::Ge {
+        let predicate = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(12),
         };
@@ -6051,13 +9152,26 @@ mod pos_delete_applicability_tests {
         complete: bool,
     }
 
+    // How long a test waits for overlapping reads. Only a failing test waits
+    // this long, so the value leaves room for a loaded machine.
+    const OVERLAP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    // A held response outlasts that wait. If it ended first, a reader that
+    // sends one request at a time could reach the expected count. It must
+    // also end before the storage client gives up on the held request. A
+    // reader then asks for the rest of the body again, and that request
+    // would count as an overlapping read.
+    const HELD_RESPONSE: std::time::Duration =
+        std::time::Duration::from_secs(OVERLAP_WAIT.as_secs() + 5);
+    const _: () =
+        assert!(HELD_RESPONSE.as_secs() < crate::storage::transport::REQUEST_TIMEOUT.as_secs());
+
     struct RangeFixture {
         server: std::sync::Arc<tiny_http::Server>,
         worker: Option<std::thread::JoinHandle<()>>,
         ranges: std::sync::Arc<std::sync::Mutex<Vec<std::ops::Range<usize>>>>,
         fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deny_next_head: Arc<std::sync::atomic::AtomicBool>,
-        next_held_range: Arc<Mutex<Option<HeldRange>>>,
+        held_ranges: Arc<Mutex<VecDeque<HeldRange>>>,
         io: StorageIo,
     }
 
@@ -6070,12 +9184,12 @@ mod pos_delete_applicability_tests {
             let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let fail_next = Arc::new(AtomicBool::new(false));
             let deny_next_head = Arc::new(AtomicBool::new(false));
-            let next_held_range = Arc::new(Mutex::new(None::<HeldRange>));
+            let held_ranges = Arc::new(Mutex::new(VecDeque::<HeldRange>::new()));
             let listener = server.clone();
             let requests = ranges.clone();
             let fail = fail_next.clone();
             let deny_head = deny_next_head.clone();
-            let held = next_held_range.clone();
+            let held = held_ranges.clone();
             let worker = std::thread::spawn(move || {
                 let mut held_responses = Vec::new();
                 let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
@@ -6111,7 +9225,7 @@ mod pos_delete_applicability_tests {
                         let end = end.parse::<usize>().unwrap() + 1;
                         requests.lock().unwrap().push(start..end);
                         assert!(start < end && end <= payload.len());
-                        let hold = held.lock().unwrap().take();
+                        let hold = held.lock().unwrap().pop_front();
                         if let Some(hold) = hold {
                             assert!(end - start > 1);
                             let mut connection = req.into_writer();
@@ -6128,8 +9242,7 @@ mod pos_delete_applicability_tests {
                             hold.started.store(true, Ordering::Release);
                             let tail = hold.complete.then(|| payload[start + 1..end].to_vec());
                             held_responses.push(std::thread::spawn(move || {
-                                let _ =
-                                    hold.release.recv_timeout(std::time::Duration::from_secs(4));
+                                let _ = hold.release.recv_timeout(HELD_RESPONSE);
                                 if let Some(tail) = tail {
                                     let _ = connection.write_all(&tail);
                                     let _ = connection.flush();
@@ -6187,7 +9300,7 @@ mod pos_delete_applicability_tests {
                 ranges,
                 fail_next,
                 deny_next_head,
-                next_held_range,
+                held_ranges,
                 io,
             }
         }
@@ -6196,12 +9309,31 @@ mod pos_delete_applicability_tests {
             self.ranges.lock().unwrap().clone()
         }
 
+        /// Waits until the held GET and `want` GETs after the first `before`
+        /// have arrived, and returns how many have.
+        fn overlapping(
+            &self,
+            held: &std::sync::atomic::AtomicBool,
+            before: usize,
+            want: usize,
+        ) -> usize {
+            let deadline = std::time::Instant::now() + OVERLAP_WAIT;
+            loop {
+                let count = self.ranges().len() - before;
+                let arrived = held.load(std::sync::atomic::Ordering::Acquire) && count >= want;
+                if arrived || std::time::Instant::now() >= deadline {
+                    return count;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
         fn hold_next_range(
             &self,
             started: Arc<std::sync::atomic::AtomicBool>,
         ) -> std::sync::mpsc::Sender<()> {
             let (release, held) = std::sync::mpsc::channel();
-            *self.next_held_range.lock().unwrap() = Some(HeldRange {
+            self.held_ranges.lock().unwrap().push_back(HeldRange {
                 started,
                 release: held,
                 complete: false,
@@ -6214,7 +9346,7 @@ mod pos_delete_applicability_tests {
             started: Arc<std::sync::atomic::AtomicBool>,
         ) -> std::sync::mpsc::Sender<()> {
             let (release, held) = std::sync::mpsc::channel();
-            *self.next_held_range.lock().unwrap() = Some(HeldRange {
+            self.held_ranges.lock().unwrap().push_back(HeldRange {
                 started,
                 release: held,
                 complete: true,
@@ -6227,6 +9359,117 @@ mod pos_delete_applicability_tests {
         fn drop(&mut self) {
             self.server.unblock();
             self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn arrow_batch_view_reuses_primitive_buffers_until_release() {
+        use arrow::array::{ArrayRef, Float64Array, Int64Array};
+        let a = Int64Array::from(vec![Some(1), Some(12), None, Some(-4)]).slice(1, 3);
+        let b = Float64Array::from(vec![1., 2., 3., 4.]).slice(1, 3);
+        let pa = a.values().as_ptr();
+        let pb = b.values().as_ptr();
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(a) as ArrayRef),
+            ("b", Arc::new(b) as ArrayRef),
+        ])
+        .unwrap();
+        let mut cursor = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+        cursor.column_indices.push(1);
+        cursor.column_names.push("b".into());
+        cursor.projection_len = 2;
+        let view = cursor.next_batch().unwrap().unwrap();
+        assert_eq!(view.cols[0].i64s.as_ptr(), pa);
+        assert_eq!(view.cols[1].f64s.as_ptr(), pb);
+        drop(cursor);
+        assert_eq!(view.cols[0].nulls, [0, 1, 0]);
+        assert_eq!(view.cols[0].i64s[2], -4);
+        assert_eq!(view.cols[1].f64s[0], 2.);
+    }
+
+    #[test]
+    fn decode_batch_rows_bound_wide_and_evolving_schemas() {
+        use arrow::datatypes::DataType;
+        let large = DecodeBatchRows::new(131_072).unwrap();
+        assert_eq!(
+            large.for_widths(false, [DataType::Int64.primitive_width()]),
+            large
+        );
+        assert_eq!(
+            large.for_widths(false, [DataType::Utf8.primitive_width()]),
+            DecodeBatchRows::default()
+        );
+        assert_eq!(large.for_widths(true, []), DecodeBatchRows::default());
+        assert!(
+            large
+                .for_widths(
+                    false,
+                    std::iter::repeat_n(DataType::Int64.primitive_width(), 64)
+                )
+                .get()
+                < 16_384
+        );
+        let default = Absence::Default(DataType::Utf8, CellValue::Str("x".repeat(16_384)));
+        assert!(matches!(
+            default.column(131_072),
+            Err(StorageError::Decode(_))
+        ));
+        assert!(matches!(
+            default.column(usize::MAX),
+            Err(StorageError::Decode(_))
+        ));
+        assert!(default.column(1).is_ok());
+    }
+
+    #[test]
+    fn decode_batch_rows_bounds() {
+        assert_eq!(DecodeBatchRows::default().get(), 1024);
+        for rows in [0, 1023, 131_073, usize::MAX] {
+            assert!(DecodeBatchRows::new(rows).is_none());
+        }
+        for rows in [1024, 8192, 131_072] {
+            assert_eq!(DecodeBatchRows::new(rows).unwrap().get(), rows);
+        }
+    }
+
+    #[test]
+    fn decode_batch_rows_preserve_tail_and_absolute_positions() {
+        use arrow::array::Int64Array;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.parquet");
+        let (io, key) = crate::scan::open_for(&format!("file://{}", path.display()), None).unwrap();
+        let values: arrow::array::ArrayRef = Arc::new(Int64Array::from_iter_values(0..131_089));
+        let data = RecordBatch::try_from_iter([("id", values.clone()), ("score", values)]).unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(131_072))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).unwrap(),
+            data.schema(),
+            Some(properties),
+        )
+        .unwrap();
+        writer.write(&data).unwrap();
+        writer.close().unwrap();
+
+        for rows in [131_072, 1024, 8192, 131_072] {
+            let mut options = io.clone();
+            options.decode_batch_rows = DecodeBatchRows::new(rows).unwrap();
+            options.read_coalescing = true;
+            let mut cursor = ParquetRows::open(&options, &key, &["id", "score"]).unwrap();
+            let mut seen = 0;
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                assert_eq!(batch.start_abs, seen as u64);
+                assert_eq!(batch.rows, rows.min(131_089 - seen));
+                assert_eq!(batch.cols[1].i64s[0], seen as i64);
+                assert_eq!(batch.live_idx.len(), batch.rows);
+                seen += batch.rows;
+            }
+            assert_eq!(seen, 131_089);
         }
     }
 
@@ -6544,6 +9787,7 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    #[cfg(feature = "host-integration")]
     fn cancelled_parquet_reads_remain_terminal() {
         use std::cell::RefCell;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -6615,8 +9859,7 @@ mod pos_delete_applicability_tests {
     fn sparse_small_batch_overlaps_signed_ranges_without_fetching_the_gap() {
         use arrow::array::{ArrayRef, Int64Array};
         use parquet::arrow::ArrowWriter;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         let values = Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef;
         let batch = RecordBatch::try_from_iter([
@@ -6653,12 +9896,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range(held.clone());
         std::thread::scope(|scope| {
             let recorded = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                fixture.overlapping(&held, prefix, 2);
                 let mut requested = fixture.ranges()[prefix..].to_vec();
                 requested.sort_by_key(|range| range.start);
                 // Cancel with the first response still outstanding.
@@ -6685,6 +9923,252 @@ mod pos_delete_applicability_tests {
             count += 1;
         }
         assert_eq!(count, 64);
+    }
+
+    fn funded_reader(io: &StorageIo, len: u64, credit: u64) -> RangedReader {
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut reader = RangedReader::new(io, cache, "data", len);
+        reader.read_budget = Some(ReadBudget::for_test(credit));
+        reader
+            .ahead
+            .projected_chunks
+            .set(std::iter::once(4..len - 8).collect())
+            .unwrap();
+        reader
+    }
+
+    #[test]
+    fn funded_projection_never_reserves_a_partial_run() {
+        let cap = crate::memory::front::MINIMUM_WINDOW;
+        // A decoder slice of the first column must not displace execution
+        // credit for an oversized second column under a 576 KiB limit.
+        let mixed = [4..165_302, 165_302..969_470];
+        assert!(FundedWindow::plan(&mixed, true, 1 << 20).is_none());
+        let adjacent = [4..165_302, 165_302..207_363];
+        assert!(FundedWindow::plan(&adjacent, false, cap).is_none());
+        assert!(FundedWindow::plan(&[4..165_301, 165_302..207_363], true, cap).is_none());
+        assert!(FundedWindow::plan(&adjacent, true, 207_359).is_none());
+        let Some(FundedWindow::Candidate(range, ParquetRangePath::Coalesced)) =
+            FundedWindow::plan(&adjacent, true, 207_360)
+        else {
+            panic!("missing full run")
+        };
+        assert_eq!(range, 4..207_363);
+        assert!(matches!(
+            FundedWindow::plan(&adjacent[..1], false, cap),
+            Some(FundedWindow::Candidate(_, ParquetRangePath::Window))
+        ));
+    }
+
+    #[test]
+    fn funded_projection_hits_and_partial_overlap_keep_the_original_accounting() {
+        let fixture = RangeFixture::new(vec![53; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        let chunk = ReadWindow {
+            start: 4,
+            bytes: Bytes::from(vec![53; 32_756]),
+        };
+        *reader.ahead.funded.lock().unwrap() = Some(FundedWindow::Projection(chunk));
+        read_profile::set_enabled(true);
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 32]).unwrap();
+        let kept = reader.get_bytes(36, 20_000).unwrap();
+        reader
+            .get_read(25_000)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        reader
+            .get_read(8196)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        assert_eq!(fixture.ranges(), Vec::<Range<usize>>::new());
+        // A request crossing the end of the chunk needs only the missing suffix.
+        let tail = reader.get_bytes(32_750, 16).unwrap();
+        read_profile::set_enabled(false);
+        let profile = read_profile::parquet_ranges(true);
+        assert_eq!(&tail[..], &[53; 16]);
+        assert_eq!(&kept[..], vec![53; 20_000]);
+        let ranges = fixture.ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 32_760..32_766);
+        assert_eq!(profile.exact_reused_bytes, 20_010);
+        assert_eq!(profile.exact_reread_bytes, 0);
+    }
+
+    #[test]
+    fn funded_header_reuses_prefix_and_charges_the_last_slice() {
+        let payload: Vec<u8> = (0..=250).cycle().take(240_661).collect();
+        let fixture = RangeFixture::new(payload.clone());
+        let credit = crate::memory::front::MINIMUM_WINDOW;
+        let reader = funded_reader(&fixture.io, payload.len() as u64, credit);
+        let budget = Arc::clone(reader.read_budget.as_ref().unwrap());
+        let mut stream = reader.get_read(4).unwrap();
+        let mut header = [0; 20];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header, payload[4..24]);
+        drop(stream);
+        let body = reader.clone().get_bytes(24, 160_101).unwrap();
+        assert_eq!(&body[..], &payload[24..160_125]);
+        assert_eq!(fixture.ranges(), [4..8196, 8196..160_125]);
+        let tail = body.slice(100..);
+        drop(body);
+        drop(reader);
+        assert_eq!(budget.free(), credit - 160_102);
+        drop(tail);
+        assert_eq!(budget.free(), credit);
+    }
+
+    #[test]
+    fn funded_header_refill_respects_the_next_projected_chunk() {
+        let fixture = RangeFixture::new(vec![37; 2048]);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut reader = RangedReader::new(&fixture.io, cache, "data", 2048);
+        reader.read_budget = Some(ReadBudget::for_test(4096));
+        reader
+            .ahead
+            .projected_chunks
+            .set(vec![4..12, 12..64])
+            .unwrap();
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 9]).unwrap();
+        assert_eq!(fixture.ranges(), [4..12, 12..64]);
+        assert_eq!(&reader.get_bytes(14, 6).unwrap()[..], &[37; 6]);
+        assert_eq!(fixture.ranges(), [4..12, 12..64]);
+        // Chunk boundaries clip speculation, never legitimate sequential demand.
+        stream.read_exact(&mut [0; 52]).unwrap();
+        assert_eq!(fixture.ranges(), [4..12, 12..64, 64..65]);
+    }
+
+    #[test]
+    fn funded_header_hit_honors_cancellation_and_the_chunk_boundary() {
+        let fixture = RangeFixture::new(vec![42; 1024]);
+        let cancel = crate::storage::ReadCancellation::default();
+        let io = fixture.io.clone().with_cancellation(cancel.clone());
+        let reader = funded_reader(&io, 1024, 4096);
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 15]).unwrap();
+        let body = reader.get_bytes(19, 100).unwrap();
+        assert_eq!(&body[..], &[42; 100]);
+        assert_eq!(fixture.ranges(), std::slice::from_ref(&(4..1016)));
+        reader
+            .get_read(200)
+            .unwrap()
+            .read_exact(&mut [0; 9])
+            .unwrap();
+        cancel.cancel();
+        assert!(reader.get_bytes(209, 10).is_err());
+        assert_eq!(fixture.ranges(), [4..1016, 200..1016]);
+    }
+
+    #[test]
+    fn funded_header_scratch_and_destination_are_both_charged_during_io() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let fixture = RangeFixture::new(vec![17; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        let budget = reader.read_budget.as_ref().unwrap();
+        let mut stream = reader.get_read(4).unwrap();
+        stream.read_exact(&mut [0; 20]).unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range_and_complete(held.clone());
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| reader.get_bytes(24, 16_000).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !held.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let free = budget.free();
+            drop(release);
+            let body = read.join().unwrap();
+            assert!(held.load(Ordering::Acquire));
+            assert_eq!(free, 65_536 - 8193 - 16_001 - (16_024 - 8196 + 1));
+            assert_eq!(budget.free(), 65_536 - 8193 - 16_001);
+            assert_eq!(&body[..], &[17; 16_000]);
+        });
+        drop(stream);
+        assert_eq!(budget.free(), 65_536);
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn funded_header_pressure_preserves_the_original_exact_read() {
+        use crate::memory::front::set_enabled;
+        // No owner can extend the test window. In the first case the
+        // destination cannot coexist with the prefix. In the second only
+        // the temporary suffix would need an additional grant.
+        for credit in [20_001, 29_000] {
+            let fixture = RangeFixture::new(vec![72; 32_768]);
+            let reader = funded_reader(&fixture.io, 32_768, credit);
+            reader
+                .get_read(4)
+                .unwrap()
+                .read_exact(&mut [0; 20])
+                .unwrap();
+            set_enabled(true);
+            read_profile::set_enabled(true);
+            let body = reader.get_bytes(24, 20_000);
+            read_profile::set_enabled(false);
+            set_enabled(false);
+            let profile = read_profile::parquet_ranges(true);
+            assert_eq!(profile.exact_reread_bytes, 8172);
+            assert_eq!(profile.exact_reused_bytes, 0);
+            assert_eq!(&body.unwrap()[..], &vec![72; 20_000]);
+            assert_eq!(fixture.ranges(), [4..8196, 24..20_024]);
+            assert_eq!(reader.read_budget.as_ref().unwrap().free(), credit);
+        }
+    }
+
+    #[test]
+    fn funded_header_profile_counts_only_successful_overlap() {
+        let fixture = RangeFixture::new(vec![53; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        read_profile::set_enabled(true);
+        reader
+            .get_read(8)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        reader.get_bytes(4, 16_000).unwrap();
+        reader
+            .get_read(8)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        reader.get_bytes(24, 39).unwrap();
+        reader
+            .get_read(8)
+            .unwrap()
+            .read_exact(&mut [0; 16])
+            .unwrap();
+        fixture
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(reader.get_bytes(4, 16_000).is_err());
+        read_profile::set_enabled(false);
+        let profile = read_profile::parquet_ranges(true);
+        assert_eq!(profile.exact_reused_bytes, 39);
+        assert_eq!(profile.exact_reread_bytes, 8192);
+    }
+
+    #[test]
+    fn funded_header_suffix_failure_is_terminal_and_releases_both_claims() {
+        let fixture = RangeFixture::new(vec![19; 32_768]);
+        let reader = funded_reader(&fixture.io, 32_768, 65_536);
+        reader
+            .get_read(4)
+            .unwrap()
+            .read_exact(&mut [0; 20])
+            .unwrap();
+        fixture
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(reader.get_bytes(24, 16_000).is_err());
+        assert!(reader.get_bytes(24, 16_000).is_err());
+        assert_eq!(fixture.ranges(), [4..8196, 8196..16_024]);
+        assert_eq!(reader.read_budget.as_ref().unwrap().free(), 65_536);
     }
 
     #[test]
@@ -7105,111 +10589,129 @@ mod pos_delete_applicability_tests {
 
     #[test]
     fn experimental_ranges_keep_the_pruned_middle_group_unread() {
-        use crate::scan::ScanPredicate;
         use arrow::array::Int64Array;
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::WriterProperties;
 
-        let id = Arc::new(Int64Array::from_iter_values(
-            (0..257).chain(514..771).chain(257..514),
-        ));
-        let batch = RecordBatch::try_from_iter([
-            ("id", id.clone() as arrow::array::ArrayRef),
-            ("score", id as arrow::array::ArrayRef),
-        ])
-        .unwrap();
-        let properties = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(257))
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-        writer.write(&batch).unwrap();
-        let data = Bytes::from(writer.into_inner().unwrap());
-        let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
-        let middle = builder.metadata().row_group(1);
-        let (start, _) = middle.column(0).byte_range();
-        let (last, len) = middle.column(1).byte_range();
-        let skipped = start as usize..(last + len) as usize;
-        let fixture = RangeFixture::new(data.to_vec());
-        let mut io = fixture.io.clone();
-        io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
-        let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
-            field: "id".into(),
-            value: 514.into(),
-        }));
-        // All three groups fit in one Arrow batch. The same delete state and
-        // residual are applied to full coverage and to the first and last groups.
-        let scan = |predicate: Option<&ScanPredicate>| {
-            let deletes = RowDeletes {
-                positions: [3, 260, 518].into(),
-                deletion_vector: Some(Arc::new([4, 261, 519].into())),
-                ..RowDeletes::default()
-            };
-            let mut rows = ParquetRows::open_internal(
-                &io,
-                "data",
-                &["id", "score"],
-                deletes,
-                predicate,
-                Box::leak(Box::new(BlockCache::new(0))),
-                None,
-            )
+        // Fit the original target, then cross two default batch boundaries per group.
+        for group in [257_u64, 2049] {
+            let second = 2 * group;
+            let end = 3 * group;
+            let id = Arc::new(Int64Array::from_iter_values(
+                (0..group)
+                    .chain(second..end)
+                    .chain(group..second)
+                    .map(|id| id as i64),
+            ));
+            let batch = RecordBatch::try_from_iter([
+                ("id", id.clone() as arrow::array::ArrayRef),
+                ("score", id as arrow::array::ArrayRef),
+            ])
             .unwrap();
-            let after_footer = fixture.ranges().len();
-            let mut result = Vec::new();
-            while let Some(batch) = rows.next_batch().unwrap() {
-                for row in batch.live_idx {
-                    let index = row as usize;
-                    let id = batch.cols[0].i64s[index];
-                    if id < 514 {
-                        result.push((
-                            batch.start_abs + u64::from(row),
-                            id,
-                            batch.cols[1].i64s[index],
-                        ));
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(group as usize))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            let data = Bytes::from(writer.into_inner().unwrap());
+            let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+            let middle = builder.metadata().row_group(1);
+            let (start, _) = middle.column(0).byte_range();
+            let (last, len) = middle.column(1).byte_range();
+            let skipped = start as usize..(last + len) as usize;
+            let fixture = RangeFixture::new(data.to_vec());
+            let mut io = fixture.io.clone();
+            io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
+            let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
+                field: "id".into(),
+                value: (second as i64).into(),
+            }));
+            // The same delete state and
+            // residual are applied to full coverage and to the first and last groups.
+            let scan = |io: &StorageIo, predicate: Option<&ScanPredicate>| {
+                let deletes = RowDeletes {
+                    positions: [3, group + 3, second + 4].into(),
+                    deletion_vector: Some(Arc::new([4, group + 4, second + 5].into())),
+                    ..RowDeletes::default()
+                };
+                let mut rows = ParquetRows::open_internal(
+                    io,
+                    "data",
+                    &["id", "score"],
+                    deletes,
+                    predicate,
+                    Box::leak(Box::new(BlockCache::new(0))),
+                    None,
+                )
+                .unwrap();
+                let after_footer = fixture.ranges().len();
+                let mut result = Vec::new();
+                let mut pulls = 0;
+                while let Some(batch) = rows.next_batch().unwrap() {
+                    pulls += 1;
+                    for row in batch.live_idx {
+                        let index = row as usize;
+                        let id = batch.cols[0].i64s[index];
+                        if id < second as i64 {
+                            result.push((
+                                batch.start_abs + u64::from(row),
+                                id,
+                                batch.cols[1].i64s[index],
+                            ));
+                        }
                     }
                 }
+                (
+                    result,
+                    pulls,
+                    rows.row_groups_pruned,
+                    fixture.ranges()[after_footer..].to_vec(),
+                )
+            };
+            let (control, _, full_pruned, full_reads) = scan(&io, None);
+            let (observed, pulls, pruned, reads) = scan(&io, Some(&pred));
+            let mut large = io.clone();
+            large.decode_batch_rows = DecodeBatchRows::new(131_072).unwrap();
+            let (large_rows, large_pulls, large_pruned, large_reads) = scan(&large, Some(&pred));
+            assert_eq!(large_pruned, pruned);
+            assert_eq!(large_rows, observed);
+            if group > 1024 {
+                assert!(large_pulls < pulls);
             }
-            (
-                result,
-                rows.row_groups_pruned,
-                fixture.ranges()[after_footer..].to_vec(),
-            )
-        };
-        let (control, full_pruned, full_reads) = scan(None);
-        let (observed, pruned, reads) = scan(Some(&pred));
-        let expected: Vec<_> = (0..257)
-            .chain(514..771)
-            .filter(|pos| ![3, 4, 518, 519].contains(pos))
-            .map(|pos| {
-                let id = if pos < 257 { pos } else { pos - 257 } as i64;
-                (pos, id, id)
-            })
-            .collect();
-        assert_eq!((full_pruned, pruned), (0, 1));
-        assert_eq!(control, expected);
-        assert_eq!(observed, expected);
-        let overlaps =
-            |read: &std::ops::Range<usize>| read.start < skipped.end && skipped.start < read.end;
-        assert!(full_reads.iter().any(overlaps));
-        assert!(reads.iter().all(|read| !overlaps(read)));
-        let bytes = |ranges: &[std::ops::Range<usize>]| {
-            ranges.iter().map(std::ops::Range::len).sum::<usize>()
-        };
-        eprintln!(
-            "post-footer data ranges: full={} GETs/{} bytes, pruned={} GETs/{} bytes",
-            full_reads.len(),
-            bytes(&full_reads),
-            reads.len(),
-            bytes(&reads)
-        );
-        assert!(bytes(&reads) < bytes(&full_reads));
+            let expected: Vec<_> = (0..group)
+                .chain(second..end)
+                .filter(|pos| ![3, 4, second + 4, second + 5].contains(pos))
+                .map(|pos| {
+                    let id = if pos < group { pos } else { pos - group } as i64;
+                    (pos, id, id)
+                })
+                .collect();
+            assert_eq!((full_pruned, pruned), (0, 1));
+            assert_eq!(control, expected);
+            assert_eq!(observed, expected);
+            let overlaps = |read: &std::ops::Range<usize>| {
+                read.start < skipped.end && skipped.start < read.end
+            };
+            assert!(full_reads.iter().any(overlaps));
+            assert!(reads.iter().all(|read| !overlaps(read)));
+            assert!(large_reads.iter().all(|read| !overlaps(read)));
+            let bytes = |ranges: &[std::ops::Range<usize>]| {
+                ranges.iter().map(std::ops::Range::len).sum::<usize>()
+            };
+            eprintln!(
+                "post-footer data ranges: full={} GETs/{} bytes, pruned={} GETs/{} bytes",
+                full_reads.len(),
+                bytes(&full_reads),
+                reads.len(),
+                bytes(&reads)
+            );
+            assert!(bytes(&reads) < bytes(&full_reads));
+        }
     }
 
     #[test]
     fn coalescing_fetches_only_the_selected_middle_group() {
-        use crate::scan::ScanPredicate;
-
         let bytes = advance_failure_fixture(3072);
         let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&bytes))
             .unwrap();
@@ -7337,6 +10839,132 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_chunks_overlap_sort_storage_and_follow_the_last_reader() {
+        assert_eq!(helper_chunk_bytes(usize::MAX, 1), None);
+        assert_eq!(helper_chunk_bytes(1, usize::MAX), None);
+        assert_eq!(helper_chunk_bytes(0, 0), Some((0, 0)));
+        std::thread::spawn(|| {
+            let data = Bytes::from(advance_failure_fixture(2048));
+            let len = data.len() as u64;
+            let decoded = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+            let metadata = decoded.metadata();
+            assert_eq!(metadata.num_row_groups(), 2);
+            let fixture = RangeFixture::new(data.to_vec());
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            // Both groups have a hidden chunk. Even unprojected ranges
+            // must be checked for overlap with projected ones.
+            let scratch = (4 * size_of::<(Range<u64>, usize, bool)>()) as u64;
+            let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
+            let read_set = (size_of::<&str>() + size_of::<usize>()) as u64;
+            let mask = (2 * size_of::<bool>()) as u64;
+            let full = front::MINIMUM_WINDOW + scratch + map + read_set + mask;
+            let credit = ReadBudget::for_test(full);
+            front::install_helper(Some(credit.clone()));
+            let open = |indices: [usize; 2]| {
+                let metadata = Arc::new(ParquetMetaData::new(
+                    metadata.file_metadata().clone(),
+                    indices.map(|i| metadata.row_group(i).clone()).into(),
+                ));
+                let metadata =
+                    ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new()).unwrap();
+                let mut ranged = RangedReader::new(&fixture.io, cache, "data", len);
+                ranged.observe_footer(len, &data);
+                ranged.read_budget = ReadBudget::start(None)?;
+                let ahead = ranged.ahead.clone();
+                let rows = ParquetRows::open_with_metadata(
+                    ranged,
+                    metadata,
+                    &["id"],
+                    RowDeletes::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok::<_, StorageError>((rows, ahead))
+            };
+
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open([1, 0]), Err(StorageError::MemoryBudgetExhausted(_))),
+                "out-of-order chunk map opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), full);
+            let (mut rows, ahead) = open([1, 0]).unwrap();
+            assert_eq!(ahead.chunk_groups.get().unwrap(), &[1, 0]);
+            assert_eq!(ahead.projected_chunks.get().unwrap().len(), 2);
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(1024));
+            drop(rows);
+            assert_eq!(credit.free(), full - map);
+            drop(ahead);
+            assert_eq!(credit.free(), full);
+
+            let (rows, ahead) = open([0, 0]).unwrap();
+            assert_eq!(ahead.projected_chunks.get().unwrap().len(), 0);
+            assert_eq!(ahead.chunk_groups.get().unwrap().len(), 0);
+            drop(rows);
+            assert_eq!(credit.free(), full);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_chunks_skip_empty_ranges_and_reject_hidden_overlap() {
+        std::thread::spawn(|| {
+            let data = Bytes::from(advance_failure_fixture(64));
+            let end = data.len() as u64;
+            let decoded = ParquetRecordBatchReaderBuilder::try_new(data).unwrap();
+            let metadata = decoded.metadata();
+            let mask = ProjectionMask::leaves(decoded.parquet_schema(), [0]);
+            let group = metadata.row_group(0);
+            let start = group.column(0).data_page_offset();
+            let map = (size_of::<Range<u64>>() + size_of::<usize>()) as u64;
+            let full = (2 * size_of::<(Range<u64>, usize, bool)>()) as u64;
+            let credit = ReadBudget::for_test(full);
+            front::install_helper(Some(credit.clone()));
+            for (offset, size, count) in
+                [(start, 0, 1), (start, 1, 0), (3, 1, 0), (end as i64, 1, 0)]
+            {
+                let mut columns = group.columns().to_vec();
+                columns[1] = columns[1]
+                    .clone()
+                    .into_builder()
+                    .set_data_page_offset(offset)
+                    .set_total_compressed_size(size)
+                    .build()
+                    .unwrap();
+                let altered = group
+                    .clone()
+                    .into_builder()
+                    .set_column_metadata(columns)
+                    .build()
+                    .unwrap();
+                let footer = ParquetMetaData::new(metadata.file_metadata().clone(), vec![altered]);
+                let expected = projected_chunks_with_groups(&footer, &mask, end);
+                let ahead = ReadAhead::default();
+                let ranges = ahead.helper_chunks(&footer, &mask, end).unwrap();
+                assert_eq!(ranges.len(), count);
+                assert_eq!(ranges, expected.0);
+                assert_eq!(ahead.chunk_groups.get().unwrap(), &expected.1);
+                assert!(matches!(
+                    ahead.helper_chunks(&footer, &mask, end),
+                    Err(StorageError::Decode(_))
+                ));
+                assert_eq!(credit.free(), full - map * count as u64);
+                drop(ahead);
+                assert_eq!(credit.free(), full);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn coalescing_declines_a_projected_chunk_crossing_the_footer() {
         let data = Bytes::from(advance_failure_fixture(64));
@@ -7388,6 +11016,7 @@ mod pos_delete_applicability_tests {
             builder,
             &["id", "score"],
             RowDeletes::default(),
+            None,
             None,
             None,
             None,
@@ -7992,46 +11621,49 @@ mod pos_delete_applicability_tests {
         assert_eq!(first_pull[3], first_pull[0]);
         assert!(ranges[3].len() < ranges[0].len(), "{ranges:?}");
         for leaves in 5..=PARQUET_WIDE_WINDOW_SLOTS {
-            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves).unwrap();
+            let budget =
+                WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX).unwrap();
             assert_eq!(budget.slots, leaves);
             assert_eq!(budget.bytes_per_slot, 512 * 1024);
             assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
         }
         for leaves in (PARQUET_WIDE_WINDOW_SLOTS + 1)..=64 {
-            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves)
+            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX)
                 .unwrap_or_else(|| panic!("expected budgeted window for {leaves} leaves"));
             assert_eq!(budget.slots, leaves);
             assert!(budget.bytes_per_slot >= PARQUET_GROWTH_PROBE);
             assert_eq!(budget.bytes_per_slot % PARQUET_READ_AHEAD, 0);
             assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
-            assert!(WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves).is_none());
-            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves).is_none());
+            assert!(
+                WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves, u64::MAX).is_none()
+            );
+            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves, u64::MAX).is_none());
         }
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             448 * 1024
         );
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             256 * 1024
         );
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             120 * 1024
         );
         assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64)
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64, u64::MAX)
                 .unwrap()
                 .bytes_per_slot,
             64 * 1024
         );
-        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65).is_none());
+        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65, u64::MAX).is_none());
     }
 
     #[test]
@@ -8127,7 +11759,7 @@ mod pos_delete_applicability_tests {
                 continued_budgeted <= ncols && continued_budgeted * 4 < continued_off,
                 "{ncols} cols: expected <= {ncols} continued GETs (<1/4 of off={continued_off}), got budgeted={continued_budgeted}"
             );
-            let slot_cap = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols)
+            let slot_cap = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols, u64::MAX)
                 .unwrap()
                 .bytes_per_slot as usize;
             let continued = &ranges[2][first_pull[2].len()..];
@@ -8307,9 +11939,10 @@ mod pos_delete_applicability_tests {
             next + mib + 1..next + mib + 2,
             next + mib + 3..next + mib + 4,
         ];
-        let initial = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 6).unwrap();
+        let initial =
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 6, u64::MAX).unwrap();
         let mut ordinary = initial;
-        let pairs = touching_pairs(&chunks, 8 * mib, &mut ordinary);
+        let pairs = touching_pairs(&chunks, 8 * mib, &mut ordinary, u64::MAX);
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].range, 4..end);
         assert_eq!(ordinary.slots, 4);
@@ -8321,7 +11954,13 @@ mod pos_delete_applicability_tests {
         );
 
         let mut ordinary = initial;
-        assert!(touching_pairs(&[4..4 + mib, 4 + mib..end + 1], 8 * mib, &mut ordinary).is_empty());
+        assert!(touching_pairs(
+            &[4..4 + mib, 4 + mib..end + 1],
+            8 * mib,
+            &mut ordinary,
+            u64::MAX
+        )
+        .is_empty());
         assert_eq!(ordinary, initial);
     }
 
@@ -8464,7 +12103,7 @@ mod pos_delete_applicability_tests {
             .touching_pairs
             .set(vec![TouchingPair {
                 range: range.clone(),
-                bytes: Mutex::new(None),
+                bytes: Mutex::default(),
             }])
             .is_ok());
         reader
@@ -8474,8 +12113,7 @@ mod pos_delete_applicability_tests {
             .bytes
             .lock()
             .unwrap();
-        let retained: &Option<Box<[u8]>> = &retained;
-        assert_eq!(retained.as_deref().unwrap().len(), pairs[0].len());
+        assert_eq!(retained.len(), pairs[0].len());
     }
 
     #[test]
@@ -8641,8 +12279,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         // 4 projected columns separated by an unprojected gap column so
         // coalescing cannot merge them; 4096 rows => multiple 1024-row batches
@@ -8730,13 +12367,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range_and_complete(held.clone());
         let overlap_count = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 4)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - prefix;
+                let in_flight = fixture.overlapping(&held, prefix, 4);
                 let _ = release.send(());
                 in_flight
             });
@@ -8865,8 +12496,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         // Single column > 2.5 MiB uncompressed so it spans multiple 1 MiB windows.
         let rows_n = 360_000usize;
@@ -8908,13 +12538,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range_and_complete(held.clone());
         let overlap_count = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 3)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - prefix;
+                let in_flight = fixture.overlapping(&held, prefix, 3);
                 let _ = release.send(());
                 in_flight
             });
@@ -8945,8 +12569,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
@@ -8999,13 +12622,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range(held.clone());
         let observed = std::thread::scope(|scope| {
             let watcher = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 3)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - prefix;
+                let in_flight = fixture.overlapping(&held, prefix, 3);
                 cancellation.cancel();
                 in_flight
             });
@@ -9121,16 +12738,26 @@ mod pos_delete_applicability_tests {
 
     #[test]
     fn range_prefetch_overlaps_continued_group_ranges() {
+        // Two separated chunks cannot be combined. Exercise ordinary growth.
+        check_group_overlap(false);
+    }
+
+    #[test]
+    fn continued_group_respects_configured_width() {
+        // Four chunks become three windows. Exercise continued group delivery.
+        check_group_overlap(true);
+    }
+
+    fn check_group_overlap(merge: bool) {
         use arrow::array::{ArrayRef, Int64Array, StringArray};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
 
-        // 2 row groups of 1024 rows each; large unprojected gap column (> 64 KiB)
-        // forces group_ranges::start_group to produce 2 disjoint windows in group 1.
+        // Gaps exceed 64 KiB. Only adjacent projected leaves can combine.
         let rows_n = 2048usize;
         let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
         let gap: ArrayRef = Arc::new(StringArray::from_iter_values(
@@ -9139,8 +12766,17 @@ mod pos_delete_applicability_tests {
         let scores: ArrayRef = Arc::new(Int64Array::from_iter_values(
             (0..rows_n as i64).map(|i| i * 3),
         ));
-        let batch =
-            RecordBatch::try_from_iter([("id", ids), ("gap", gap), ("score", scores)]).unwrap();
+        let mut columns = vec![
+            ("id", ids.clone()),
+            ("gap", gap.clone()),
+            ("score", scores.clone()),
+        ];
+        let mut projection = vec!["id", "score"];
+        if merge {
+            columns.extend([("next", ids), ("gap2", gap), ("last", scores)]);
+            projection.extend(["next", "last"]);
+        }
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
             .set_dictionary_enabled(false)
@@ -9158,12 +12794,12 @@ mod pos_delete_applicability_tests {
             .with_read_window_growth(ReadWindowGrowth::Budgeted);
         io.read_coalescing = true;
         io.group_read_policy = GroupReadPolicy::from_settings(16_384, GROUP_PREFETCH_OFF);
-        io.range_prefetch_concurrency = 4;
+        io.range_prefetch_concurrency = if merge { 2 } else { 4 };
 
         let mut rows = ParquetRows::open_internal(
             &io,
             "data",
-            &["id", "score"],
+            &projection,
             RowDeletes::default(),
             None,
             cache,
@@ -9178,16 +12814,21 @@ mod pos_delete_applicability_tests {
         let prefix = fixture.ranges().len();
         let held = Arc::new(AtomicBool::new(false));
         let release = fixture.hold_next_range_and_complete(held.clone());
+        // Arrival order can differ from submission order. Block both slots
+        // so neither can legitimately admit a third request during the probe.
+        let second = merge.then(|| fixture.hold_next_range_and_complete(held.clone()));
         let overlap = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < prefix + 2)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
+                let mut count = fixture.overlapping(&held, prefix, 2);
+                if merge {
+                    // Leave a third request, beyond the width, time to show.
+                    std::thread::sleep(Duration::from_millis(500));
+                    count = fixture.ranges().len() - prefix;
                 }
-                let count = fixture.ranges().len() - prefix;
                 let _ = release.send(());
+                if let Some(sender) = second {
+                    let _ = sender.send(());
+                }
                 count
             });
             let b1 = rows.next_batch().unwrap().unwrap();
@@ -9196,10 +12837,18 @@ mod pos_delete_applicability_tests {
                 let r = (b1.start_abs + u64::from(idx)) as i64;
                 assert_eq!(b1.cols[0].i64s[idx as usize], r);
                 assert_eq!(b1.cols[1].i64s[idx as usize], r * 3);
+                if merge {
+                    assert_eq!(b1.cols[2].i64s[idx as usize], r);
+                    assert_eq!(b1.cols[3].i64s[idx as usize], r * 3);
+                }
             }
             assert!(rows.next_batch().unwrap().is_none());
             observer.join().unwrap()
         });
+        if merge {
+            assert_eq!(fixture.ranges().len() - prefix, 3);
+            assert_eq!(overlap, 2, "continued group exceeded configured width");
+        }
         assert!(
             overlap >= 2,
             "expected >=2 concurrent windows on continued row group, observed {overlap}"
@@ -9276,15 +12925,7 @@ mod pos_delete_applicability_tests {
         );
     }
 
-    /// Gap 2a (q3 shape): narrow (1..=4 column) single-RG projections preserve
-    /// exact file-1 Batch-0 LIMIT-1 wire parity under `Budgeted`, then promote
-    /// at open on continued files (`io.continued_file = true`) with
-    /// `fill_on_continued_miss` so each projected column chunk lands in 1 GET
-    /// (<= 3 data GETs for 3 non-adjacent columns, vs ~18-20 before), including
-    /// when a `PruningOnly` join predicate is present.
-    #[test]
-    fn continued_narrow_scan_promotes_at_open_and_preserves_first_file_limit_one() {
-        use crate::scan::ScanPredicate;
+    fn narrow_scan_data() -> Vec<u8> {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
@@ -9313,7 +12954,161 @@ mod pos_delete_applicability_tests {
             .build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
-        let data = writer.into_inner().unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn range_parent_constrains_bulk_runs_before_issuing_demand() {
+        use crate::published_reader::{RangeAdmission, ReadCancellation};
+        let data = narrow_scan_data();
+        let len = data.len() as u64;
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        // At 224 KiB the prefetch budget can hold both adjacent chunks.
+        // Only the request ceiling prevents a single oversized merge.
+        for (kb, expected_ranges) in [(1024, 2), (224, 3), (192, 3), (64, 7)] {
+            let before = fixture.ranges().len();
+            let owner = RangeAdmission::new(2, kb * 1024).unwrap();
+            let mut io = fixture
+                .io
+                .clone()
+                .with_declared_len(len)
+                .with_read_window_growth(ReadWindowGrowth::Bulk)
+                .with_cancellation(ReadCancellation::default().with_range_admission(&owner));
+            io.read_coalescing = true;
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["c0", "gap0"],
+                RowDeletes::default(),
+                None,
+                cache,
+                None,
+            )
+            .unwrap();
+            let mut count = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &idx in &view.live_idx {
+                    assert_eq!(view.cols[0].i64s[idx as usize], count);
+                    assert_eq!(view.cols[1].i64s[idx as usize], 100_000 + count);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 16_384);
+            let seen = fixture.ranges();
+            let ranges = &seen[before..];
+            assert_eq!(ranges.len(), expected_ranges, "budget {kb} KiB");
+            assert_eq!(owner.stats().admitted, ranges.len() as u64);
+            let largest = ranges.iter().map(Range::len).max().unwrap();
+            assert!(largest <= kb * 1024);
+            assert_eq!(owner.stats().peak_requests, 1);
+            eprintln!(
+                "budget_kib={kb} signed_ranges={} range_bytes={} max_range={largest} rows={count}",
+                ranges.len(),
+                ranges.iter().map(Range::len).sum::<usize>()
+            );
+        }
+    }
+
+    // Fixed assignment simulates independent scan sessions. Only the first
+    // file per participant lacks EOF evidence. No shared cache or scheduler.
+    #[test]
+    fn bulk_first_file_cost_is_independent_of_participant_count() {
+        let bulk: ReadWindowGrowth = serde_json::from_str(r#""bulk""#).unwrap();
+        let data = narrow_scan_data();
+        let len = data.len() as u64;
+        let fixture = RangeFixture::new(data);
+        fixture
+            .deny_next_head
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let scan = |mode, participants, projection: &[&str], stop| {
+            let start = fixture.ranges().len();
+            for file in 0..12 {
+                let mut io = fixture
+                    .io
+                    .clone()
+                    .with_declared_len(len)
+                    .with_read_window_growth(mode);
+                io.continued_file = file >= participants;
+                io.read_coalescing = true;
+                let mut rows = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    projection,
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let mut count = 0;
+                while let Some(view) = rows.next_batch().unwrap() {
+                    for &idx in &view.live_idx {
+                        for (name, col) in projection.iter().zip(&view.cols) {
+                            let base = match *name {
+                                "c0" => 0,
+                                "gap0" => 100_000,
+                                "c1" => 200_000,
+                                "gap1" => 300_000,
+                                "c2" => 400_000,
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(col.i64s[idx as usize], base + count);
+                        }
+                        count += 1;
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                if stop {
+                    assert_eq!(count, 1024);
+                    break;
+                }
+                assert_eq!(count, 16_384);
+            }
+            let ranges = fixture.ranges();
+            let traffic = (
+                ranges.len() - start,
+                ranges[start..].iter().map(Range::len).sum::<usize>(),
+            );
+            eprintln!(
+                "{mode:?} participants={participants} leaves={} stop={stop} {traffic:?}",
+                projection.len()
+            );
+            traffic
+        };
+        let sparse = ["c0", "c1", "c2"];
+        let wide = ["c0", "gap0", "c1", "gap1", "c2"];
+        let ordinary = ReadWindowGrowth::Budgeted;
+        assert_eq!(
+            scan(ordinary, 4, &sparse, true),
+            scan(ReadWindowGrowth::Off, 4, &sparse, true)
+        );
+        assert!(scan(bulk, 4, &sparse, true).1 > scan(ordinary, 4, &sparse, true).1);
+        for (projection, per_file) in [(&sparse[..], 4), (&wide[..], 2)] {
+            let three = scan(ordinary, 3, projection, false);
+            let four = scan(ordinary, 4, projection, false);
+            assert!(four.0 > three.0);
+            let eager = scan(bulk, 3, projection, false);
+            assert_eq!(eager, scan(bulk, 4, projection, false));
+            assert_eq!(eager.0, 12 * per_file);
+            assert!(eager.0 < three.0);
+            assert!(eager.1 <= four.1 + 4 * 16 * 1024);
+        }
+    }
+
+    /// Gap 2a (q3 shape): narrow (1..=4 column) single-RG projections preserve
+    /// exact file-1 Batch-0 LIMIT-1 wire parity under `Budgeted`, then promote
+    /// at open on continued files (`io.continued_file = true`) with
+    /// `fill_on_continued_miss` so each projected column chunk lands in 1 GET
+    /// (<= 3 data GETs for 3 non-adjacent columns, vs ~18-20 before), including
+    /// when a `PruningOnly` join predicate is present.
+    #[test]
+    fn continued_narrow_scan_promotes_at_open_and_preserves_first_file_limit_one() {
+        let rows_n = 16_384;
+        let data = narrow_scan_data();
         let file_len = data.len() as u64;
         assert!(file_len >= crate::read_parallel::FOOTER_PREFETCH_MIN_FILE_LEN);
 
@@ -9405,6 +13200,82 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    #[test]
+    fn small_and_regular_batches_consume_the_footer_overlap() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+
+        for n in [512i64, 1024, 1025] {
+            let text = "z".repeat(400);
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "payload",
+                    Arc::new(StringArray::from_iter_values((0..n).map(|_| text.as_str())))
+                        as ArrayRef,
+                ),
+                (
+                    "x",
+                    Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef,
+                ),
+                (
+                    "y",
+                    Arc::new(Int64Array::from_iter_values(n..2 * n)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .build();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            let data = writer.into_inner().unwrap();
+            let len = data.len() as u64;
+            assert!(len >= crate::read_parallel::FOOTER_PREFETCH_MIN_FILE_LEN);
+            for mode in [ReadWindowGrowth::Bulk, ReadWindowGrowth::Budgeted] {
+                let fixture = RangeFixture::new(data.clone());
+                let mut io = fixture
+                    .io
+                    .clone()
+                    .with_declared_len(len)
+                    .with_read_window_growth(mode);
+                io.read_coalescing = true;
+                io.continued_file = mode == ReadWindowGrowth::Budgeted;
+                let mut rows = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    &["x", "y"],
+                    RowDeletes::default(),
+                    None,
+                    cache,
+                    None,
+                )
+                .unwrap();
+                let mut total = 0;
+                while let Some(batch) = rows.next_batch().unwrap() {
+                    for &idx in &batch.live_idx {
+                        assert_eq!(batch.cols[0].i64s[idx as usize], total);
+                        assert_eq!(batch.cols[1].i64s[idx as usize], n + total);
+                        total += 1;
+                    }
+                }
+                assert_eq!(total, n);
+                let ranges = fixture.ranges();
+
+                assert_eq!(
+                    ranges.len(),
+                    if n == 512 { 1 } else { 2 },
+                    "{n} {mode:?} {ranges:?}"
+                );
+                assert!(ranges.iter().skip(1).all(|r| r.end <= ranges[0].start));
+            }
+        }
+    }
+
     /// Gap 2a (inventory shape): four adjacent projected columns totaling
     /// <= 2 MiB on a continued single-RG file collapse into ONE touching-run
     /// data GET (+ 1 suffix footer GET = 2 GETs total for the entire file).
@@ -9475,6 +13346,11 @@ mod pos_delete_applicability_tests {
             }
             total += view.live_idx.len();
         }
+        let ranges = fixture.ranges();
+        assert!(
+            ranges[1].end <= ranges[0].start,
+            "touching run re-read footer bytes: {ranges:?}"
+        );
         assert_eq!(total, rows_n);
         assert_eq!(
             fixture.ranges().len(),
@@ -9494,8 +13370,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         let rows_n = 16_384usize;
         let col = |base: i64| -> ArrayRef {
@@ -9551,13 +13426,7 @@ mod pos_delete_applicability_tests {
         let release = fixture.hold_next_range_and_complete(held.clone());
         let overlap = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while (!held.load(Ordering::Acquire) || fixture.ranges().len() < after_footer + 3)
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let in_flight = fixture.ranges().len() - after_footer;
+                let in_flight = fixture.overlapping(&held, after_footer, 3);
                 let _ = release.send(());
                 in_flight
             });
@@ -9584,6 +13453,68 @@ mod pos_delete_applicability_tests {
             "expected 4 total GETs (1 footer + 3 overlapped chunks), got {:?}",
             fixture.ranges()
         );
+    }
+
+    /// Gap 2c: `Decimal128` columns whose values fit in `i64` with `scale >= 0`
+    /// emit `BatchKind::Decimal64` directly (zero `format_decimal128` `String`
+    /// allocations), while wide >18-digit values exceeding `i64` fall back to
+    /// `BatchKind::Rendered` cleanly.
+    #[test]
+    fn decimal128_batch_emits_decimal64_fast_path_and_falls_back_on_wide_values() {
+        use arrow::array::{ArrayRef, Decimal128Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+
+        let narrow: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                Some(0),
+                Some(-1),
+                Some(12_345),
+                None,
+                Some(-9_999_999),
+            ])
+            .with_precision_and_scale(7, 2)
+            .unwrap(),
+        );
+        let wide: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                Some(123_456_789_012_345_678_901_234_567_890_i128),
+                Some(-1),
+                Some(0),
+                None,
+                Some(42),
+            ])
+            .with_precision_and_scale(38, 4)
+            .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("price", narrow), ("big", wide)]).unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let data = writer.into_inner().unwrap();
+
+        let fixture = RangeFixture::new(data);
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let mut rows = ParquetRows::open_internal(
+            &fixture.io,
+            "data",
+            &["price", "big"],
+            RowDeletes::default(),
+            None,
+            cache,
+            None,
+        )
+        .unwrap();
+        let view = rows.next_batch().unwrap().unwrap();
+        assert_eq!(view.cols[0].kind, BatchKind::Decimal64);
+        assert_eq!(view.cols[0].decimal_scale, 2);
+        assert_eq!(view.cols[0].rendered.len(), 0);
+        assert_eq!(view.cols[0].i64s, vec![0, -1, 12_345, 0, -9_999_999]);
+        assert_eq!(view.cols[0].nulls, vec![0, 0, 0, 1, 0]);
+
+        assert_eq!(view.cols[1].kind, BatchKind::Rendered);
+        assert_eq!(view.cols[1].rendered[0], "12345678901234567890123456.7890");
+        assert_eq!(view.cols[1].rendered[1], "-0.0001");
+        assert_eq!(view.cols[1].nulls[3], 1);
     }
 }
 

@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -453,20 +453,20 @@ impl PricingHandle {
 
     #[must_use]
     pub fn snapshot(&self) -> Arc<PriceCatalog> {
-        Arc::clone(&self.0.read().unwrap())
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Validate a replacement before swapping it in. Existing snapshots and
     /// the current catalog on parse failure remain usable.
     pub fn refresh_json(&self, bytes: &[u8]) -> Result<(), PricingError> {
         let next = Arc::new(PriceCatalog::from_json(bytes)?);
-        *self.0.write().unwrap() = next;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
     }
 
     pub fn refresh_file(&self, path: &Path) -> Result<(), PricingError> {
         let next = Arc::new(PriceCatalog::from_file(path)?);
-        *self.0.write().unwrap() = next;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
     }
 }
@@ -474,6 +474,16 @@ impl PricingHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poisoned_price_handle_still_reads_and_refreshes() {
+        let prices = PricingHandle::default();
+        let before = prices.snapshot();
+        crate::test_poison::poison(|| prices.0.write());
+        assert!(Arc::ptr_eq(&prices.snapshot(), &before));
+        prices.refresh_json(&config("next", 1.0)).unwrap();
+        assert!(!Arc::ptr_eq(&prices.snapshot(), &before));
+    }
 
     fn scope(provider: StorageProvider) -> PricingScope {
         PricingScope {

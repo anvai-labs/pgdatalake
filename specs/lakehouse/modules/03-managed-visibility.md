@@ -413,16 +413,20 @@ pins what follows (CI):
   exist there: run `ALTER EXTENSION lakehouse UPDATE` before restoring.
   The server and its options come back with the dump; the mapping's
   credentials too, verbatim, so the dump text is as sensitive as they are.
-- **The dump's rows are lost, or duplicated.** The dump carries the
+- **The dump's rows are duplicated.** The dump carries the
   published base beside the unpublished delta in one COPY block, which the
   restore refuses. Loading that block only after re-attaching (a second
-  restore section, or by hand) stages all of it: published under the
-  carried identity it is reconciled away (the next point) and LOST;
-  published under a rotated identity it is the restored database's own
-  snapshot, and the base rows the block carried stand DUPLICATED beside
-  the published ones (pinned: `1,1,2,2,3`). **Publish every staged managed
-  table before a logical dump** (`lakehouse.publish_table`): with nothing
-  unpublished there is nothing to lose or duplicate.
+  restore section, or by hand) stages all of it, and published it is the
+  restored database's own snapshot under either identity: the base rows
+  the block carried stand DUPLICATED beside the published ones (pinned:
+  `1,1,2,2,3` under the carried identity, then `1,1,1,2,2,2,3,3` once the
+  same load is published again under a rotated one). Under the carried
+  identity the source's carrier lists the restored segment's id for other
+  rows, so it is foreign by content (the next point). **Publish every
+  staged managed table before a logical dump** (`lakehouse.publish_table`):
+  with nothing unpublished there is nothing to duplicate. (Until
+  2026-12-17 the load was reconciled away under the carried identity and
+  LOST; see Superseded.)
 - **A re-attached staged table read nothing until it published — and a
   publish with nothing staged is a no-op.** A staged table reads the
   published base its pointer names — `managed_tables.base_snapshot_id`
@@ -447,8 +451,9 @@ pins what follows (CI):
   catalog and moves nothing (pinned), so it took one write and one publish
   to move the base. A fresh staged table attached to an already-populated
   remote table behaved the same way. **Adopt the published base
-  (extension 1.38):** `lakehouse.adopt_base(t)` writes a zero-row published
-  marker at the catalog's `main` head and returns that snapshot, and the
+  (extension 1.38):** `lakehouse.adopt_base(t)` records a zero-row published
+  marker whose snapshot is the catalog's `main` head — a local ledger row;
+  the catalog is only read — and returns that snapshot, and the
   table reads its published rows at once — the re-attached table and a
   fresh one alike (pinned; the CI dump/restore fixture also pins that a
   publish itself records the pointer, that a publish which only reconciles
@@ -465,18 +470,23 @@ pins what follows (CI):
   table without a snapshot (`0A000`) and the carried identity's carriers
   ahead (`55000`, its hint naming the rotation) — by the dump/restore
   fixture, by SQLSTATE.
-- **The ledger identity travels, and that loses the restored database's
-  first publish.** The dump carries the source's ledger identity (the
-  configuration sequence of spec 15 §4.3.1), and the restored database's
-  segment ids start at 1 again — so under the carried identity its first
-  `publish_table` finds its segment already carried by an earlier snapshot
-  of that identity (rule 1 reconciles by ledger id and segment ids), flips
-  it to that snapshot and emits nothing: the rows are gone (pinned: the
-  receipt names the earlier snapshot, the catalog keeps it, the table reads
-  its published rows). Spec 15 §4.3.1 names the fork case; a logical
-  restore widens it — the ledger that would hold this database's own
-  earlier attempts does not travel either, so **rotate the identity after
-  every logical restore, the source alive or not**:
+- **The ledger identity travels, and the restored database's segment ids
+  meet its earlier carriers.** The dump carries the source's ledger
+  identity (the configuration sequence of spec 15 §4.3.1), and the
+  restored database's segment ids start at 1 again — so under the carried
+  identity its first `publish_table` finds its segment id listed by an
+  earlier snapshot of that identity. Rule 1 reconciles a segment only
+  against a carrier whose digest of that segment this ledger's row
+  reproduces ([A ledger rewound under its
+  identity](#a-ledger-rewound-under-its-identity-2026-12-17)); the
+  restored rows do not, so the carrier is foreign, a WARNING names it, and
+  the rows publish as the restored database's own snapshot (pinned: the
+  receipt names a new snapshot, the WARNING names the source's). Spec 15
+  §4.3.1 names the fork case; a logical restore widens it — the ledger
+  that would hold this database's own earlier attempts does not travel
+  either, and rows staged byte-for-byte as an earlier carrier listed them,
+  under the same ids, would still reconcile against it — so **rotate the
+  identity after every logical restore, the source alive or not**:
   `SELECT lakehouse.ledger_identity_rotate();`. Rotated, the next publish
   is the restored database's own (pinned). `adopt_base` names the condition
   (pinned): it is refused while the table's history carries a snapshot of
@@ -501,7 +511,7 @@ manual rotation (`lakehouse.ledger_identity_rotate()`, then
 1.38 the last step did not exist and the table read nothing until a write
 of its own was published. Do not load the dump's
 COPY block by hand to "restore the rows" — that is the third bullet's
-loss or duplication.
+duplication.
 
 **Open — for the owner.** Of the three options taken on 2026-12-09, two
 have landed — the published base adopted (extension 1.38, above) and the
@@ -511,7 +521,114 @@ keyed by an OID survives a restore). One remains, a documented step until
 a helper is asked for:
 
 1. *Publish before dumping* — with nothing unpublished there is nothing to
-   lose or duplicate (the third bullet) — or a `publish_all` helper.
+   duplicate (the third bullet) — or a `publish_all` helper.
+
+### A ledger rewound under its identity (2026-12-17)
+
+A database can lose a stretch of its own history while what that stretch
+published stays in the catalog: an archive restore to an earlier point, or
+a promoted standby that had not received the primary's last WAL. The legacy
+publisher sends before its own transaction commits, so a carrier can list
+segments whose ledger rows recovery never sees. (A crash restart under
+`synchronous_commit = off` was a third cause until 2026-12-17: the
+publisher now flushes the WAL before it sends, so every segment it sends is
+on disk first, assuming `fsync = on`; scenario M of the marker fixture pins it.) The ledger
+identity survives both (it is a
+configuration sequence, replayed like any other), and the segment identity
+(`seg_id`, `GENERATED ALWAYS AS IDENTITY`) is rewound with the rest. The
+ledger then issues the lost stretch's segment ids again, to other rows.
+Spec 15 §4.3.1 rule 1 used to reconcile by ledger and segment id alone: a
+new segment whose id a lost carrier lists was flipped published against
+that carrier and its rows were never sent.
+
+A carrier is this ledger's for a segment only when this ledger's row
+reproduces the carrier's digest **of that segment**. A carrier of at most 256
+segments stamps `pgdatalake.segment-digests`: one digest per entry of
+`pgdatalake.segment-ids`, in the same order, each the first 8 bytes (16 hex
+digits) of SHA-256 over the segment's `(seg_id, payload length,
+sha256(payload))` triple. The emission computes them over the rows it
+sends, so a genuine carrier always matches every segment it lists that the
+ledger still holds: payloads are immutable. Judging each segment on its own
+matters because recovery cuts a carrier's batch anywhere: a promotion that
+loses the tail keeps the batch's older inserts and loses its newer ones and
+the flip. The kept segment holds exactly the rows the carrier published,
+so it reconciles to that carrier. The lost one's id, once issued again to
+other rows, does not match, and its new rows are sent.
+
+A batch of more than 256 segments stamps a compact note instead, with one
+digest per 16 segments in id order
+([15 §4.3.1](../15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)).
+A segment is then this ledger's when its rows reproduce the digest of the
+segment's group, which needs every segment of the group.
+
+Rule 1 maps each claimed segment to the oldest carrier that matches it;
+two carriers can match one segment only if the same rows were committed
+twice, and either then records where they are. A (carrier, segment) pair
+that does not match is foreign: the publisher raises a WARNING naming the
+carrier, emits the segment, and arms the marker with the foreign pairs, so
+rule 3 does not read that id of that carrier as an overlap. Its other ids
+still are. A carrier that lands after the rule-1 pass is on no list: rule
+3 still restarts at rule 1, which judges it. Every read of the pass (rule
+1, the batch digest, the emission) runs on one snapshot taken after the
+claim, so a segment committed while the publisher waited for the table's
+lock is judged and sent with its rows (scenario L). The rows the lost
+stretch published stay in the remote table: they were committed there, and
+a staged table's published base reaches them once the next publish builds
+on the head.
+
+A carrier stamped before `pgdatalake.segment-digests` existed, or with a
+malformed list, is judged by its `pgdatalake.input-sha256` over its whole
+`pgdatalake.segment-ids` list: ours for every listed segment when the
+ledger holds them all and their triples hash to the stamped digest, foreign
+for each otherwise. A carrier with no digest at all is no stamp of this
+protocol and is never ours.
+
+Bounds:
+
+- A reissued segment whose rows are byte-for-byte the rows of the lost
+  segment it replaces matches. The catalog then holds exactly those rows
+  once, which is what the ledger asks for.
+- Eight bytes of digest per segment: a reissued segment whose different
+  rows collide with the lost segment's digest would be reconciled without
+  being sent. The chance is 2^-64 per reissued segment.
+- Segments under one digest are foreign together when one of them was lost.
+  The kept ones are then sent again and their rows read twice: up to 15
+  segments for a compact note, and the whole list for a carrier stamped before
+  the digests existed.
+- The check is the legacy path's. A bound-transport attempt (04b) whose
+  claim was lost with the tail has its own rule: its carrier is judged
+  before the operation's first attempt, so a claim of exactly the
+  carrier's members is confirmed there with no send, and from extension
+  `0.4` a cut claim has the members the carrier holds adopted there and
+  only its remainder sent. A member a carrier of this ledger lists is not
+  sent again. The bound read still stays at its last certified pin below a
+  carrier no attempt certifies
+  ([04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)).
+- Recovery does not move the segment identity past the lost stretch's ids.
+  Reissued ids keep meeting the lost carriers until the identity passes
+  them; each such publish hashes the ledger rows the carrier lists and
+  logs the WARNING.
+- A logical dump and restore without a rotation (above) is the same
+  ledger with no rows at all: every segment it reissues is then foreign,
+  and the restored database's segments publish as new rows rather
+  than being dropped. Rotating the identity after a restore is still
+  right for a fork that publishes beside its source.
+
+Acceptance: `fixtures/legacy-publish-marker-check.py` scenario K rewinds a
+ledger exactly as recovery leaves it (the lost stretch's ledger rows and
+base pointer gone, the identity sequence back at its earlier value) and
+publishes a reissued id first under a carrier that lists more segments
+than the ledger holds, then under one whose whole list is present again
+with other rows. Both publish as new snapshots and every row reads once,
+and every carrier stamps one digest per listed segment. K3 keeps one
+segment of a two-segment carrier and loses the other and the flip: the
+kept segment reconciles to that carrier, the id reissued after it
+publishes as a new snapshot, and every row reads once. K4 runs a lost flip,
+a reissued id and the kept-beside-lost case against carriers stamped
+without per-segment digests (a gateway strips the key), pinning the
+whole-list judgement and its duplicate bound. G2 to G5 run a lost flip, both
+kinds of note in one table, a group that lost a segment and a lost reply
+against the compact note of a large batch.
 
 ### Rescanning staged rows
 
@@ -547,9 +664,13 @@ enrolled authority, table UUID, ref and local source lineage. Each candidate
 carries an exact pin and either a complete included segment set or an explicit
 unknown result. Completeness includes prior capture generations in that
 lineage and source transactions the PostgreSQL reader cannot see. A provider
-can assert an empty set only with proof of absence within a protected retention
-horizon. Scope mismatch stops selection. Unknown membership or retention loss
-permits trying an earlier candidate only when its proof is complete.
+can assert an empty set only by enumerating the snapshots the catalog still
+lists in that lineage and finding none that can contain the member. A window
+it cannot enumerate is unknown, never empty. The enrollment anchor is the
+exception: its additions are asserted empty on the enrollment's own proof
+(`lakehouse--1.14--1.15.sql`), not by enumeration. Scope mismatch stops selection.
+Unknown membership or retention loss permits trying an earlier candidate only
+when its proof is complete.
 
 The PostgreSQL-side observation holds the statement's original MVCC snapshot
 and enumerates visible segment IDs with retained payload. Publication completion
@@ -620,7 +741,10 @@ payload digests, including locally published rows. A fresh ledger observation
 supplies edge additions for the independently certified chain. An edge is
 complete only when one exact retained attempt agrees with the certified parent,
 the verified snapshot and the digest of all its sealed published members.
-The current bounds are 512 pins, 1,024 members per publication, and 16,384
+The current bounds are 512 pins, 1,024 members per publication (256 for a
+bound claim from extension `0.3`;
+[04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)),
+and 16,384
 visible segments or cumulatively proved members. Indexed pin and segment
 lookups serve these private accessors. The executor will still need to retain
 actual payloads and protect object retention for the selected pin.
@@ -656,7 +780,8 @@ get neither publication evidence nor payloads through these entry points.
 
 The caller runs `get_managed_read_pending_head` with a fresh committed ledger
 snapshot after observing the certified catalog head. It returns the one scoped
-pending attempt and up to 1,024 sealed member identities, or NULL when the
+pending attempt and up to 1,024 sealed member identities (a claim first
+made from extension `0.3` holds at most 256), or NULL when the
 edge has no unique evidence. It supplies bytes to the read-only verifier and
 does not prove remote acceptance. The caller, rather than the stable SQL
 function, supplies snapshot freshness.
@@ -682,9 +807,16 @@ before loading bytes.
 The executor must copy selected payloads into scan-owned memory and verify
 SHA-256 of each copied payload against the sealed expected digest before
 emitting any row. Rescans use the retained copy. The C executor also needs
-to consume the shared [bounded observation](01-catalog-storage.md) and secure
-a retained object lease or equivalent provider proof. Reanchoring beyond retained history needs a
-durable membership checkpoint.
+to consume the shared [bounded observation](01-catalog-storage.md). It takes
+the transaction-scoped hold of [retention](retention.md) since 2026-12-25. Reanchoring beyond retained history needs a
+durable membership checkpoint. Before enabling expiry, serialize every
+binding and anchor mutation including initial enrollment under the UUID
+publication key and revalidate after acquisition. Online re-anchoring
+remains a separate prerequisite for retiring an anchor during a cut.
+*(Superseded 2026-12-19 in part: a bound table whose reads stopped below a
+carrier a lost tail left is enrolled again, under an exclusive lock, at the
+lake head the operator attests, by [04b, "A lost tail on a bound table"](04b-scoped-send-admission.md#a-lost-tail-on-a-bound-table)
+stage 4. Re-anchoring while a cut runs is still not offered.)*
 
 TableAM must additionally integrate own-command visibility and prove the whole
 statement pin vector before first output. The baseline `0A000` from the bound
@@ -721,8 +853,10 @@ The retained scan state owns the immutable pin, the ordered overlay
 members, decoded readers and their resource lifetimes. Rescan rewinds its
 base and overlay readers without another catalog resolution or ledger
 selection. EndScan and the executor's error path release both. Portals
-continue using their installed cut across fetches. Object retention
-must protect the selected pin for the supported portal lifetime. Bound
+continue using their installed cut across fetches. The hold of
+[retention](retention.md) protects the selected pin for the rest of the
+reading transaction: through commit for `WITH HOLD`, after which fetches read
+the tuplestore and open no object. Bound
 COUNT continues to decline until it can preserve the same privileges,
 snapshot and cut. **Reconciled 2026-11-23:** bound COUNT keeps its
 ordinary aggregate — the executor's bound scan preserves all three, so
@@ -787,8 +921,10 @@ pin index. The existing limits are 4,096 snapshot records and 512 ancestry
 pins. Reading an index makes no provider request.
 
 After the ledger owner has proved the statement's compatible cut,
-`pg_datalake_managed_read_plan_exact` consumes the caller's owner slot and
-plans the selected certified pin from its original metadata. A pin
+`pg_datalake_managed_read_plan_cut` consumes the caller's owner slot and
+plans the selected certified pin from its original metadata. A NULL hint,
+descriptor and applied flag plan the cut without a pruning candidate
+(the removed `pg_datalake_managed_read_plan_exact` wrapper, 2026-12-17). A pin
 outside the certified chain returns a pin refusal. A selected snapshot
 needs an explicit schema ID equal to the enrolled schema and the schema
 used by the planner, with one matching schema definition. The ABI refuses
@@ -848,12 +984,27 @@ reports whether the kernel accepted it and how many files were pruned.
 `lakehouse.rowgroup_pruning` must be on when planning the candidate and when
 installing the cut, including for a cached plan.
 
-The host-neutral kernel accepts these hints only for a certified empty v3 cut
-with an admitted identity-partition history. It binds every conjunct to the
+The host-neutral kernel accepts these hints for a certified empty v3 cut
+with an admitted identity-partition history and for the stable v2 case
+below. It binds every conjunct to the
 selected schema before pruning files or row groups. Unusable hints yield the
 full scan. Unknown integer partition values and inverted row-group bounds
 retain coverage. Single-unpartitioned v3 reads need the full inventory to
-resolve local tombstones. V2 reads keep their existing overlay semantics.
+resolve local tombstones.
+
+For v2, installation must select the exact pin with no overlay. Build and
+validate the whole task inventory first. Require a single unpartitioned
+spec matching the enrollment, a stable schema without name mapping, no
+deletes, and an exact ordered host descriptor. Every PostgreSQL attribute
+must pass the v2 conversion test for omitting its values, including attributes
+used by the filter. A potentially failing conversion anywhere keeps all
+files. Only then apply the same late integer coverage filter as the embedded
+reader, before building the scan session, its paths and its counts. Use the
+full-schema footer check on opened files. Missing, inverted, unreadable or
+unrelated bounds cannot exclude a file. SQL rechecks each retained row.
+An old handle, a different selected pin, or a caller that supplies no
+conversion proof keeps the original v2 inventory. The existing filtered ABI
+has no host descriptor and therefore retains its old admission rules.
 The PostgreSQL host owns privileges, MVCC, and the SQL residual. The kernel
 owns physical coverage and the published delete masks. The existing unfiltered
 ABI remains available to callers. [Matched signed I/O receipt](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding)
@@ -926,17 +1077,21 @@ that role as the `admit_managed_read` reader and resolves the
 `purpose=read` mapping as the same identity the FDW face would use; the
 fresh-frame recheck continues to reject mapping rotation, revocation,
 prefix, region and option changes mid-scan. The staged ledger SPI runs
-as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. No managed
-scan begins inside a parallel section (spec 22 follow-up Slice 2): an
-`ExecutorRun` hook runs a statement without parallelism when it holds a
-plain managed scan, or a managed table with state only the leader can see,
-so the capture-binding lookup always reads current policy under a latest
-snapshot — core forbids taking one once the executor is in parallel mode —
-and a bound cut is always admitted outside parallel mode. The parallel-aware
+as the LEDGER table's owner under `SECURITY_LOCAL_USERID_CHANGE`. Every
+managed scan the leader begins reads current capture policy as it begins,
+inside a parallel section too (spec 22 follow-up 8, 2026-12-23): whether a
+table requires a binding is read under a catalog snapshot, which core grants in
+parallel mode. A worker's scan does not look up the active binding: it reads
+the leader's plan, and relies on the leader's check.
+A bound cut is always admitted outside parallel mode, because its proofs need
+snapshots core refuses there. An `ExecutorRun` hook runs a statement without
+parallelism when it holds a capture-bound table, or a
+managed table with state only the leader can see. A bound scan that a nested
+statement begins inside a parallel section is refused. The parallel-aware
 CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
 where the identity lookup answers from the statement being started.
 Receipt:
-`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object lease or equivalent provider proof across portal lifetime still needs qualification, along with separate telemetry for compatibility refusal, origin timeout and oversized proof (unchanged by this slice).
+`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object hold of [retention](retention.md) is taken by the cut since 2026-12-25; its two refusals, and its qualification against a removal, are still owed; a portal that outlives its transaction reads the tuplestore and opens no object. Separate telemetry for compatibility refusal, origin timeout and oversized proof is unchanged by this slice.
 
 Use a v2 Lakekeeper table with parent pin `P` containing `[10]`. Hold one
 PostgreSQL snapshot before both source commits and another between them.
@@ -998,14 +1153,36 @@ statement its own transaction, the true RC shape):
   plus the rescan-retained-cut case (same fixture); the two campaigns
   together cover both isolation postures of the release candidate.
 
-## Column projection on a certified filtered cut
+## Column projection on a certified cut
 
-For an eligible filtered managed CustomScan, PostgreSQL collects the base
+For an eligible managed CustomScan, PostgreSQL collects the base
 attributes used by its final target and executor qualifications. This includes
 columns used only for a residual filter or needed by a parent join. The
 executor checks that the current capture binding agrees with the cached
 path before accepting its candidate. Ordinary cut admission, grant checks
 and pin selection still run at execution.
+
+An integer predicate is independent of the ability to read fewer columns.
+When no pruning hint is available, allow projection for a single managed
+relation in a read-only query block, including a set-operation input. A
+residual such as `IS NULL` still runs in PostgreSQL. An independent base
+scan in a read-only inner join or a pulled-up positive semi join can use the
+same path. Each alias supplies its own fields. The block must contain multiple
+base relations. Exclude remaining outer or anti joins, lateral inputs, row
+locks, row security, volatile join-tree conditions and parameterized base
+restrictions. The pure inner-join gate continues to exclude sublinks and
+parameters. A semi-join block can retain the parse-time sublink flag after
+PostgreSQL has already pulled the subquery up. Inspect its preprocessed
+join tree, target list and HAVING expression. Decline surviving SubPlans
+and parameters there, except a locally registered scalar InitPlan output
+with a single output and no direct input parameters. A relation with a
+parameterized base restriction still declines projection-only admission.
+PostgreSQL evaluates the scalar and the exact joins. The reader receives
+only required fields from this optimization. The planner checks block-wide
+eligibility once per root. Whole rows, system columns and full-width reads
+retain their existing paths. An overlay or incompatible descriptor can
+still force full-width execution on a prepared plan.
+[Switch and scale qualification](fixtures/sf10-gap/managed-semi-qualification.md)
 
 The TableAM delays building the candidate's slot map until the exact pin is
 selected. Narrowing requires a delete-free inventory, no local tombstone or
@@ -1017,20 +1194,77 @@ field's presence and type using the stable binding rules. The same footer
 supplies the projected ranges. A missing or incompatible field raises
 the existing schema error even when the query omits that field. The check
 reuses the existing name lookup for legacy files without field IDs.
-For v2 the host also checks that each omitted attribute can represent the
-pinned value domain. The initial PostgreSQL types for omitted attributes
-are boolean, integer, bigint and numeric with matching decimal precision
-and scale.
+For both v2 and v3 the host can omit boolean, integer, bigint, real, double
+precision and numeric with matching decimal precision and scale. The descriptor and
+footer checks establish the Iceberg type. The host keeps every other
+column in the physical read, even when the query does not mention it.
+This preserves conversion errors such as a smallint overflow, an interior
+NUL in a string, a length violation or an out-of-range date or timestamp.
+For example, a scan requesting only the key of a table with a key, a text
+label and a double retains the key and label and omits the double.
 
 The slot map places the values at their original PostgreSQL attribute
-positions and survives a rewind. Cuts with overlays, deletes or descriptors
-that disagree with the pin use the full-width read, as do v2 cuts with a
-name mapping or an omitted attribute outside the supported PostgreSQL types.
+positions and survives a rewind. Both versions use the full-width read if
+the host cannot safely omit any attribute, the cut includes overlays or
+deletes, or the descriptor disagrees with the pin. A v2 name mapping also
+requires a full-width read.
 Whole-row and system-column references continue through the existing planner
 guards.
 
 EXPLAIN reports the candidate column count at planning. EXPLAIN ANALYZE
-reports the applied count after execution. Zero means no narrowing was
+reports the physical count after execution, including columns retained for
+conversion. This can exceed the candidate count. Zero means no narrowing was
 applied. Turning off row-group pruning after preparing a plan disables the
 predicate hint. Projection of an admitted cut can still be valid on its own.
 [Serving costs and scale qualification](08f-shadow-estimates.md#managed-cut-projection)
+[Loopback SQL checks](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+The [paired join receipts](fixtures/sf10-gap/managed-join-qualification.md)
+compare identical joined SQL at SF1 and SF10. PostgreSQL supplies attribute
+dependencies. The reusable reader still owns physical field binding and
+selection of Parquet ranges.
+
+
+## Superseded
+
+2026-12-20. The multi-relation projection gate admitted only inner joins.
+The semi-join qualification above admits independent scans after pull-up
+and preserves exact PostgreSQL evaluation for duplicate and NULL keys.
+
+2026-12-20. Projection without a pruning hint previously required one
+range-table entry. The inner-join qualification above extends this admission
+after [fixed-coverage controls](fixtures/sf10-gap/pinned-plan-controls.md#managed-join-projection).
+
+2026-12-17. "A ledger rewound under its identity" named a crash restart
+under `synchronous_commit = off` as a third way to lose a stretch of
+history that the catalog keeps. The legacy publisher now flushes the WAL
+before it sends a batch, so a crash can no longer lose a staging commit
+whose rows the catalog holds; archive restore and lossy promotion remain.
+
+2026-12-17. "Logical dump and restore" said that a restored database's
+first publish under the carried ledger identity is reconciled against the
+source's carrier, flipped there and LOST, because spec 15 §4.3.1 rule 1
+reconciled by ledger and segment id alone. Rule 1 now also requires the
+carrier's digest of each segment to match this ledger's row ("A ledger
+rewound under its identity"), so those rows
+publish as the restored database's own snapshot: duplicated beside the
+published rows, as after a rotation, never lost. The rotation rule stands.
+
+2026-12-17. The ABI call that plans a certified cut was named
+`pg_datalake_managed_read_plan_exact`. That wrapper and its `_filtered`
+variant were removed because no host called them; `plan_cut` with NULL
+hint, descriptor and applied flag is the same call.
+
+2026-12-13. The first managed predicate transfer deliberately kept the full
+v2 inventory. A stable, delete-free, overlay-free v2 cut now qualifies after
+inventory admission and descriptor proof. All other v2 reads retain that
+fallback.
+
+2026-12-13. The first implementation required a usable integer pruning hint
+before it would project a bound cut. An aggregate or a null-only residual
+then read every column even when the executor could prove the same narrow
+descriptor. The independent projection path retains the original proofs.
+
+2026-12-12. Previously a single omitted attribute outside the supported
+v2 types forced a full read. Retaining that attribute in the slot map
+preserves its conversion errors while still allowing other fields to be
+omitted. The original v2 list excluded both floating-point types.

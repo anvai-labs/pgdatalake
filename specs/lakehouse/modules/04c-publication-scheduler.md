@@ -1,0 +1,471 @@
+# Publication scheduler: when the worker publishes a table
+
+**Status · 2026-12-23.** A design for the R2 train of the
+[roadmap](../12-roadmap.md#release-trains). All five slices of
+[Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
+status view below are what the worker and extension 0.7 do. The
+[load drill](#the-load-drill) held the gate's bound of that day (the earlier
+measure of the [note below](#the-load-drill)) at the default settings of
+its day, a delay of 60 s; at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
+run and went over it in two, for a cause not measured.
+
+**Read** [the staged publisher](04-staged-publisher.md) for the persistent
+stages and [publication timing](../17-anvai-lake-product.md#4-publication-by-size-or-age)
+for the proposal this module turns into settings. **Own** the worker loop in
+`publisher.c` and its settings. The ledger and the publish protocol belong to
+their own modules and do not change here.
+
+## Scope
+
+The scheduler covers the legacy staged path: the segments that
+`lakehouse.publish_staged` drains for a table that opted in with
+`auto_publish`. Scheduling the bound path stays gated by
+[scoped send admission](04b-scoped-send-admission.md#discovery-and-dispatch).
+A manual `lakehouse.publish_staged` or `lakehouse.publish_table` call is
+explicit intent and never consults the scheduler.
+
+## What the worker did before
+
+The worker woke every `lakehouse.publish_max_lag` seconds and published
+every opted-in table that had an unpublished segment, oldest first. A table
+that received one small insert per second therefore got one small file per
+wake. Nothing reported how long a committed row had waited when the catalog
+was slow or failing; [the status view](#status) does since slice 3.
+
+## The rule
+
+A table is **due** when either holds:
+
+- **Age.** Its oldest unpublished segment was staged at least
+  `publish_max_delay` ago.
+- **Size.** Its unpublished payload bytes reach `publish_target_bytes`.
+
+Either rule can be off for a table, and the other then decides alone. With the
+age off, rows that never reach the size wait, and the [status view](#status)
+shows how long they have.
+
+Each cycle, the worker publishes the due tables, oldest segment first, and
+leaves the others to coalesce. The next cycle starts at the earliest age
+deadline of a table it left, and no later after this cycle started than
+`lakehouse.publish_max_lag`, the instance's `publish_max_delay`, or the
+shortest delay among the tables with `auto_publish`. The time the cycle took
+comes off the sleep, which never falls below one second.
+
+### Where a table's values come from
+
+Each value is looked up on its own. The most specific place that sets it wins:
+
+1. the table: `ALTER TABLE t SET (publish_max_delay = '6h')`;
+2. the foreign server it is attached to: `ALTER SERVER s OPTIONS (ADD publish_max_delay '6h')`;
+3. the instance: `lakehouse.publish_max_delay` in the server configuration.
+
+| Value | Default | Range | Off |
+|---|---|---|---|
+| `publish_max_delay` | 1 hour | 5 seconds to 30 days | `off`; `-1` for the instance |
+| `publish_target_bytes` | 128 MiB | 1 MiB to 4 GiB | `off`; `-1` for the instance |
+| `lakehouse.publish_max_lag` | 30 s | 0 to 2147483 s | instance only: the longest time between two cycles |
+
+```sql
+-- size alone: a table that receives rows without a pattern
+ALTER TABLE events SET (publish_max_delay = 'off', publish_target_bytes = '128MB');
+-- which values apply to a table, and where each comes from
+SELECT * FROM lakehouse.publish_policy('events');
+```
+
+A table or server that turns both rules off itself is refused when it does:
+`auto_publish = off` says that. Rules turned off in two different places can
+still leave a table with none. It is then never due, and the view shows both
+values as NULL.
+
+`publish_policy.c` owns the names, units, bounds, the lookup and the rule. The
+worker asks it whether a table is due and how long to wait. The table's values
+are reloptions, beside `auto_publish` and `write_mode`; the option store that
+the stock managed package introduces replaces that one source.
+
+The two options on a server are for the managed tables attached to it. A
+foreign table on the same server does not read them, and its statements are
+not refused because of them.
+
+**Going back.** A library older than 0.7 knows neither the two names nor the
+wider range of the instance's settings. Before going back to one:
+
+- **Tables.** `ALTER TABLE ... RESET (publish_max_delay, publish_target_bytes)`
+  on each table that sets them. The older library cannot open such a table, so
+  it cannot reset it either.
+- **Servers.** `ALTER SERVER ... OPTIONS (DROP publish_max_delay, DROP
+  publish_target_bytes)`, naming those that are set. Under the older library
+  every read of a foreign table on such a server fails. The options can still
+  be dropped there.
+- **Instance.** Set `lakehouse.publish_max_delay` to a value from 5 to 300
+  seconds, and `lakehouse.publish_target_bytes` to one from 1 MB to 4 GB. The
+  older library drops any other value with a warning and uses its own
+  defaults, 60 s and 128 MB, as it does for a setting that is not there.
+- **View.** `lakehouse.publication_status` and `lakehouse.publish_policy()` of
+  extension 0.7 fail under the older library, which lacks their functions.
+
+An option changes the next cycle. An instance value follows a configuration
+reload.
+
+**Choosing.** A short delay makes rows visible to other engines sooner and
+writes more, smaller files. The size is measured on the staged payload, before
+Parquet encodes it, so the files come out smaller than the target.
+
+### What the age measures
+
+A segment's `staged_at` is its transaction's start time. A transaction commits
+no earlier than it starts, so the age the scheduler computes is never less
+than the time since commit: a table can become due early after a long
+transaction, never late. The promise is therefore one-sided.
+
+> With a healthy catalog and store, a committed segment's table is due
+> within its `publish_max_delay` of the commit. A table that a cycle left is
+> taken by a cycle that starts within one second of its deadline, once the
+> cycle then running is over. A segment that no cycle has seen, or a table
+> that becomes due by size, is taken by the next cycle, which starts at most
+> the shorter of `publish_max_lag` and that delay after the one before started,
+> or one second after that one ends if it took longer. That is within
+> `publish_max_delay` of the segment's commit unless the cycle then running
+> lasts longer. It can be past the segment's
+> age deadline by as long as its transaction was open before the last scan,
+> because the age counts from the transaction's start.
+>
+> The worker knows a delay from its last scan. One that is set or shortened
+> after it, on a table, on its server or with a new table, counts from the next
+> scan, so the first segment after the change can be taken up to that scan
+> late: at most `publish_max_lag`, or the instance's delay if that is shorter.
+
+One worker publishes one table at a time. The time it spends uploading and
+committing the tables ahead of a given one, and that table's own publish,
+come after that and are reported, not bounded. The R2 gate's
+[load drill](#the-load-drill) measures the whole of it, from a segment's
+staging to the commit that marks it published.
+
+A short `publish_max_lag` alone no longer publishes fast: the shortest wait
+for a small table is its `publish_max_delay`, whose minimum is 5 s.
+
+### What the size measures
+
+The size is the sum of `octet_length(payload)` over the table's unpublished
+segments. It is the staged representation, not encoded Parquet, so the
+setting is a trigger and not a file size. `lakehouse.target_file_size` keeps
+deciding where the writer rolls a file.
+
+### Why there is no commit wake yet
+
+Starting a cycle at the earliest deadline, and never more than
+`publish_max_delay` after the one before, gives the age rule its bound
+without shared memory. A wake at commit would shorten the wait of a
+segment no cycle has seen that is due by age at its commit or soon after,
+and of a table that becomes due by size. It is a later slice, taken if the load drill shows the wait
+matters.
+
+## Failure and backoff
+
+A table whose publish fails stays due. Each attempt is recorded, and the
+worker backs off per table:
+
+- after the n-th consecutive failure the table is skipped until
+  `min(2^n seconds, 300 s)` have passed since that attempt ended
+  (`lakehouse.publisher_retry_after`), and the worker wakes when the backoff
+  ends;
+- a success clears the count;
+- a manual publish ignores the backoff and, on success, clears it.
+
+The record is one row per table in `lakehouse.publisher_state`: last attempt,
+last success, consecutive failures, and the SQLSTATE and message of the last
+failure. Two writers keep it:
+
+- A success is written by the publish itself, in its transaction, so it
+  commits with the ledger's flip. That is how a manual publish clears a
+  backoff. A publish that found nothing to publish creates no row.
+- A failure is written by the worker in a transaction of its own, since the
+  failed publish rolled back. A manual publish that fails raises to its
+  caller and records nothing.
+
+A message is stored as the server log already carries it; the catalog client
+redacts credentials before it raises. A dropped table loses its row, and a
+failure of a table dropped since the worker found it is not recorded. The
+worker waits one second for the row when it records a failure, because a
+manual publish may hold it in an open transaction, and goes on without the
+record after that: it logs why, and tries the table again at its next cycle.
+
+The library can be newer than a database's extension. Until
+`ALTER EXTENSION lakehouse UPDATE` reaches 0.6 the worker finds no state
+table and runs as in slice 2: no record, no backoff, a retry at every cycle.
+
+## Status
+
+`lakehouse.publication_status` has one row per table with unpublished legacy
+segments or a state row, limited to tables the caller may `SELECT`. It counts
+what the worker's discovery counts: the legacy segments of a table under
+bound capture, which publishes through the certified ledger, are not counted,
+and such a table has a row only if it has a state row. The view is a security
+barrier over two tables its callers cannot read. Any role with `USAGE` on the
+`lakehouse` schema may select from it.
+
+| Column | Meaning |
+|---|---|
+| `relation` | The table. |
+| `auto_publish` | Whether the worker drains it. |
+| `pending_segments`, `pending_rows`, `pending_bytes` | Unpublished work. |
+| `oldest_staged_at`, `oldest_age` | The age rule's input. |
+| `max_delay`, `max_delay_source`, `target_bytes`, `target_bytes_source` | The table's own values and whether each comes from the `table`, its `server` or the `instance` (extension 0.7). A NULL value beside a source means that rule is off. |
+| `due` | Whether either rule holds now under those values (`lakehouse.publication_due`, the worker's predicate). The worker acts on it only when `auto_publish` is true and no backoff applies. |
+| `last_attempt_at`, `last_success_at` | From the state row. |
+| `consecutive_failures`, `last_error_sqlstate`, `last_error` | From the state row. |
+| `retry_after` | When the backoff ends, if one applies. |
+
+`auto_publish` and each value that the table sets itself are read from
+`pg_class`, as the worker reads them for its scan. Nothing here opens the
+table, so a query on the view never waits for a session that holds one, and a
+table locked against readers keeps its place in the worker's scan. A value the
+table does not set is looked up on its server, through
+`lakehouse.managed_tables`, and then comes from the instance. That lookup
+waits for a session that holds `managed_tables` against readers, as `VACUUM
+FULL` of it does; a cancel or a timeout ends the statement. A table whose options cannot be
+read shows `auto_publish` as false and no policy; the cause is in the log and
+the other rows are whole.
+
+`due` reads the clock at each call, like the worker.
+
+This is the first lag surface: `lakehouse.table_health` reports file layout
+and says nothing of pending work.
+
+## What stays out
+
+- **Claim caps by bytes and rows.** A publish still takes all of a table's
+  pending segments, as many to a snapshot as its
+  [note](../15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)
+  has room for: thousands of small commits make one file. The writer holds at
+  most 256 data files to one snapshot, so a batch that encodes to more is
+  refused, with an error that names the settings that help. Ending a batch
+  when that budget is full is a later slice. A byte cap needs a measurement of
+  the emitter's memory first.
+- **Backpressure.** Refusing new work before `COMMIT` when pending bytes, WAL
+  or disk pass a reserve is [module 04's](04-staged-publisher.md#eligibility-small-files-and-backpressure)
+  rule and a later slice. The status view is what an operator watches until then.
+- **Fairness across tenants and concurrent publishes.** One worker publishes
+  one table at a time.
+- **A flush at shutdown.** Pending segments are durable in PostgreSQL and
+  publish after restart.
+
+## Delivery
+
+| Slice | Content | Evidence |
+|---|---|---|
+| 1 | **Landed.** Reload, sleep floor, failure cause in the log, oldest first. No SQL object changes. | [publisher-reload-check.sh](../../../src/test/lakehouse/fixtures/publisher-reload-check.sh) |
+| 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
+| 3 | **Landed.** `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in extension 0.6. | The same fixture: a failing table is retried 2, 4 and 8 seconds apart while a healthy one beside it publishes at its deadline; the view shows pending work, the last failure and the retry time, by `SELECT` privilege; a manual publish ends a backoff. |
+| 4 | **Landed** (#597). The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, and its worker guard is corrected. | The `fork-tests` CI job: it proves the guard refuses beside a worker, then runs the fixture. |
+| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. | [The load drill](#the-load-drill) and its four receipts, two of them failures. |
+
+Each slice updates this table when it lands.
+
+## The load drill
+
+[publication_load_drill.py](../../../scripts/qualification/publication_load_drill.py)
+inserts one row per transaction into one staged table at a declared rate. The
+roadmap's R2 gate asks that the age of the oldest unpublished commit stays
+within the table's delay plus one worker sleep. *(Superseded 2026-12-24: the
+roadmap's gate now bounds a commit's age when its publication starts. This
+section and the drill keep the earlier measure, which adds the publication's
+duration and is the stricter one.)* The table's delay is its own
+when the drill's `--delay` sets one, and the instance's otherwise; the drill's
+server sets none. While the drill's table is opted in, a cycle starts no later
+after the one before than `publish_max_lag`, the instance's delay if that is
+on, or the table's delay, and the sleep is never under one second, so the
+drill's bound is `delay + max(1, min(publish_max_lag, delay, instance delay if on))`.
+Another opted-in table with a shorter delay shortens the sleep further; the
+bound does not count on that. The worker learns a table's delay at a scan
+that sees the table ([what the age measures](#what-the-age-measures)), so when
+`--delay` is shorter than the sleep the worker was in before the table
+existed, the drill waits one such sleep and two seconds more before its first
+insert; the bound describes the worker after that scan. The drill does not
+observe the scan: it assumes a cycle that was running when the table was
+created ends within that time. A first review of
+this change showed the need: at the default lag of 30 s, `--delay 5` without
+the wait failed a healthy publisher with a first lag of 29.8 s. The drill
+refuses to run when the age rule is
+off for its table, and checks after creating the table that
+`lakehouse.publish_policy` reports the delay and the source it expects.
+*(2026-12-24: the drill follows the values a table can set since this date.
+The receipts below are older: they were taken when the instance's settings
+were the only ones, the default delay was 60 s and the bound was
+`publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))`, which
+is what the present rule gives for a table that follows an instance delay.
+"The defaults" in this section are a delay of 60 s and a sleep of 30 s. No
+run of the present drill is recorded.)*
+
+A worker that finds a segment just short of its deadline wakes again one floor
+second later, so on a healthy worker a segment can wait `publish_max_delay`
+plus one second for the claim. What the bound leaves for the publish itself is
+the sleep minus that second. **The bound has no term of its own for the time a
+publish takes.** At a sleep of one second (`publish_max_lag` of 0 or 1) it
+leaves nothing, and the drill refuses to run instead of failing a healthy
+publisher. At a delay of 5 s and a sleep of 5 s it leaves about 4 s.
+
+The drill judges two measures against the bound:
+
+- **Sampled age.** `oldest_age` from the status view, about once a second.
+  The samples run in step with the inserts and miss what happens between
+  them; each receipt of the drill of #603 from its second version on records
+  its longest gap between two samples.
+- **Ledger lag**, for every segment: the commit time of the transaction that
+  marked it published (`pg_xact_commit_timestamp` of its ledger row, so the
+  server runs with `track_commit_timestamp = on`) minus its `staged_at`.
+  `staged_at` is the start of the inserting transaction, which overstates the
+  lag a little. Other sessions stop seeing the segment as unpublished a few
+  milliseconds after the commit's timestamp, which is taken before the
+  commit's log flush; that understates the lag by as much. Probes on a
+  loaded machine saw 3 to 12 ms, and nothing bounds it.
+
+The drill also fails if the achieved rate is under 95% of the declared one,
+if fewer than 95% of the expected samples were taken or none showed pending
+work, if a published segment has no commit time, if an insert, a sample or a
+publish failed, if an inserted row is still unpublished at the end, or if the
+table does not return
+exactly the inserted rows with their values. It reads the rows back through
+the extension's own reader; it makes no independent read of the remote table.
+It does not look for other tables with pending work in the database.
+It refuses to run when an instance setting it reads comes from a role, a
+database or the connection, or when it does not run as the worker's role (the
+worker connects as the bootstrap superuser); it has only been run as that
+role.
+
+The receipts are local-runtime evidence against the emulator fixture stack
+([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
+of `34a4369d5be`, at 5 rows a second for 600 seconds (3,000 rows). The catalog
+and the object store ran as containers on the same workstation, which other
+work shared; each receipt records the one-minute load it saw. Two delays were
+run: the default, and the shortest the setting allows (5 s), each with one
+sleep. Sleeps of 2 to 4 seconds, which leave a publish less time, have no
+ten-minute run.
+
+| Run | Bound | Sampled age, p99 / max | Ledger lag, p99 / max | Load | Verdict |
+|---|---|---|---|---|---|
+| Delay 60 s, sleep 30 s, the defaults ([receipt](fixtures/publication-load-drill-defaults-receipt.json)) | 90 s | 60.0 s / 61.0 s | 60.2 s / 61.2 s | 4.5 to 25.7 | Pass |
+| Delay 5 s, sleep 5 s ([receipt](fixtures/publication-load-drill-tight-receipt.json)) | 10 s | 6.0 s / 9.2 s | 6.1 s / 10.1 s | 9.0 to 27.0 | **Fail** |
+| Delay 5 s, sleep 5 s, an earlier run ([receipt](fixtures/publication-load-drill-tight-earlier-pass-receipt.json)) | 10 s | 6.0 s / 6.2 s | 6.1 s / 6.9 s | 5.2 to 19.2 | Pass |
+| Delay 5 s, sleep 5 s, the first version of the drill ([receipt](fixtures/publication-load-drill-tight-failed-receipt.json)) | 10 s | 8.2 s / 10.8 s | at least 10.0 s | 8.9 to 31.9 | **Fail** |
+
+What they support, and what they do not:
+
+- **At the default settings the age stayed within the bound** in the recorded
+  run.
+- **At a delay of 5 s with a sleep of 5 s it stayed within the bound in one
+  recorded run and went over it in two.** Over its whole run the pass saw a
+  load of up to about 19 and the failures up to about 27 and 32. The load at
+  the moment of a failure is not recorded, so these ranges neither show nor
+  exclude it as the cause.
+- **In the failure of the second version of the drill** the largest ledger lag is 10.10 s,
+  of a segment staged 12 s into the run; no sampled age passed 10 s (the
+  largest is 9.2 s, 21 s into the run). Only one of the 102 publishes can
+  hold a lag over 10 s; how many of its segments were over is not recorded,
+  and neither is the machine's load at that moment. In
+  that run the time from a publish's oldest staging to its first snapshot's
+  stamp reached 10.05 s, and from the stamp to the ledger commit 0.07 s. The
+  inserter's longest gap was 4.3 s. The drill does not record how long each
+  inserting transaction was open, and the lag counts from its start, so an
+  overstated lag cannot be excluded for that segment.
+- **The first version's failure** holds two exceedances: one sampled age of
+  10.8 s at 19:12:34Z (how many other samples were over 10 s is not recorded;
+  the 99th percentile is 8.2 s), and a segment staged at 19:07:40Z whose
+  snapshot's stamp is 10.02 s later. The stamp precedes the ledger commit, so
+  that segment's lag was at least 10.02 s. That receipt names no fixture
+  images, and the two fields it calls `wait_before_claim` and
+  `claim_to_commit` rest on an assumption that does not hold and support
+  nothing.
+- The default run and the failing run of the second version were written by
+  the drill of #603, before it gained its refusal of a setting that the
+  worker may not have (one from a role, a database or the connection
+  string); that check changes no figure. The drill cannot see a worker that
+  still runs with a role or database setting since removed. The earlier pass was written by the revision before that. Its ages, lags and intervals are computed the same way; its achieved
+  rate is taken over one insert period too few, and its two method texts on
+  the stamp and on the milliseconds are superseded by this section.
+- Three other runs of the first version at these settings were made the same
+  day and are not kept: by their output at the time one stayed within the
+  bound and two went over. Four more runs passed and were replaced by reruns
+  as the drill changed: one at these settings and three at the defaults. No
+  claim rests on any of them.
+- **Why the runs went over was not measured.** Before the stamp of a
+  publish's first snapshot lie the wait for the worker, the claim, the
+  publish's catalog reads (four table loads) and the first data file's
+  upload; after it the manifest uploads, the catalog commit, its
+  verification, any further snapshots and the ledger commit. The two
+  intervals the drill reports around that stamp do not tell a late worker
+  from a slow catalog or a slow store, and they are wrong for a publish that
+  adopts the snapshot of an earlier, interrupted attempt.
+- One publish takes every pending segment and, on the build of these runs,
+  wrote it as snapshots of at most 256 segments each, in one transaction (a
+  snapshot takes thousands since 2026-12-23). At 5 commits a second and a
+  delay of 60 s, 300 segments wait at each deadline: the default run made 10
+  publishes and 20 snapshots.
+- The achieved rate was 5.0 rows a second, and the longest gap between two
+  samples 1.0 s, in the default run and in the failing run of the second
+  version.
+
+Not recorded: the cause of a failure, a run on a quiet machine, on a release
+build, against a store on another machine, at a sleep under 5 s, and on a
+managed table under bound capture.
+
+## Acceptance cases
+
+Each is written to fail first.
+
+1. One row per second into an opted-in table, delay 5 s, fallback scan 30 s:
+   the table gets about one snapshot per delay window, and its oldest
+   unpublished segment stays within the delay plus one publish.
+2. A single insert above `publish_target_bytes`, delay 60 s, scan 2 s:
+   published within a few scans, while a small table staged beside it stays
+   unpublished across them.
+3. Two tables, one failing: the healthy table meets its bound while the
+   failing one is retried at growing intervals; the view shows both.
+4. Reload of each setting changes the next sleep.
+5. A table without `auto_publish`, and a segment under bound capture, are
+   never taken, as today.
+6. A manual publish of a table in backoff succeeds and clears the count.
+7. Restart with pending segments: they are due by their original `staged_at`.
+8. Each table by its own policy in one worker, under a scan interval of 30 s:
+   a table at 5 s and one whose server says 5 s publish at their deadline, and
+   one with the age off waits for its size.
+9. Who drives the scan. A table with the age off and a table that did not opt
+   in do not make the worker scan more often; the instance's delay bounds the
+   scan while no table follows it; and a table locked against readers delays
+   neither the worker nor the status view.
+10. Each value finds its own source, and a foreign table on a server that
+    carries the publish options is not refused on use (`publish_policy.sql`).
+11. A role that may not SELECT a table learns its policy from no function, and
+    the options are read safely while the caches are discarded at every
+    chance (`publish_policy.sql`).
+12. A timeout during the policy lookup ends the statement; it is not taken for
+    options that cannot be read.
+
+Cases 8, 9 and 12 are cases F to I of
+[publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
+
+## Superseded
+
+On 2026-12-24 the roadmap's R2 gate stopped bounding the sampled age of the
+oldest unpublished commit and bounds a commit's age when its publication
+starts. The drill, its two measures, its refusal of a sleep of one second and
+the four receipts keep the earlier measure; the drill does not record when a
+publication starts.
+
+On 2026-12-24 the load drill's bound stopped being
+`publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))` over the
+instance's settings. A table's delay can come from the table since
+2026-12-23, and the instance's delay shortens the worker's sleep whether or
+not the table follows it. The four receipts keep the old rule.
+
+On 2026-12-23 the instance-wide settings stopped being the only ones, and the
+default age moved from 60 seconds to one hour. The old default wrote up to 1,440
+small files a day for a table with a trickle of rows, and nobody could trade
+latency for file size per table or let the size decide alone. The age was
+limited to 300 seconds.
+
+On 2026-12-23 the worker's scan and the status view stopped opening a table to
+read its options. Both waited behind an `ACCESS EXCLUSIVE` lock on a table
+with pending rows, and while the worker waited it published no other table.
+Both read `pg_class` now. A cancel or a timeout during the read was taken for
+options that cannot be read, and the predicate then answered false; it ends
+the statement now.

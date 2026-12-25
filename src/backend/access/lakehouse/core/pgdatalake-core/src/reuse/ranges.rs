@@ -1,0 +1,1135 @@
+//! Automatic, host-owned Parquet range reuse (spec 21 §6.5).
+//! The pool owns immutable bytes. Only a live, admitted handle owns a pin.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use super::{identity, store};
+use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
+
+#[path = "instance.rs"]
+#[cfg(feature = "host-integration")]
+pub(crate) mod instance;
+/// Mounted cold ranges for the instance owner (module 21a, 2026-12-15).
+#[path = "segments.rs"]
+#[cfg(feature = "host-integration")]
+pub(crate) mod segments;
+#[path = "spill.rs"]
+mod spill;
+#[cfg(feature = "host-integration")]
+pub(crate) use instance::{current_client, Client};
+#[cfg(feature = "host-integration")]
+pub(crate) fn instance_enabled() -> bool {
+    current_client().is_some_and(|c| c.available())
+}
+
+#[path = "flights.rs"]
+mod flights;
+#[path = "owner.rs"]
+mod owner;
+pub use owner::ReaderCache;
+#[path = "validation_age.rs"]
+mod validation_age;
+#[path = "validation_lease.rs"]
+mod validation_lease;
+pub use validation_lease::{
+    ValidationGrant, ValidationMaxAge, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
+};
+#[path = "wait_meter.rs"]
+mod wait_meter;
+pub use validation_age::{ValidationAgeShadow, ValidationAgeStats};
+#[cfg(feature = "host-integration")]
+thread_local! {
+    static SHADOW: std::cell::RefCell<Option<ValidationAgeShadow>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(feature = "host-integration")]
+pub(crate) fn set_shadow(observer: Option<ValidationAgeShadow>) {
+    SHADOW.set(observer);
+}
+#[cfg(feature = "host-integration")]
+pub(crate) fn shadow_stats() -> Option<ValidationAgeStats> {
+    SHADOW.with_borrow(|observer| observer.as_ref().map(ValidationAgeShadow::stats))
+}
+#[cfg(feature = "host-integration")]
+pub(crate) fn shadow_selected() -> Option<(u64, u64)> {
+    SHADOW.with_borrow(|observer| observer.as_ref().map(ValidationAgeShadow::selected_stats))
+}
+pub use wait_meter::{RangeWaitMeter, RangeWaitStats};
+
+/// Body access proof for a retained Parquet range or published inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValidationProbe {
+    /// Minimal signed conditional range, including on short objects.
+    #[default]
+    OneByte,
+    /// Opt in for transports where a very short response stalls. Transfer
+    /// 2 KiB only if doing so still requests strictly less than the object.
+    Prefix2KiB,
+}
+
+impl ValidationProbe {
+    /// Map the optional host setting to the same bounded policy in every adapter.
+    #[must_use]
+    pub const fn from_prefix(enabled: bool) -> Self {
+        if enabled {
+            Self::Prefix2KiB
+        } else {
+            Self::OneByte
+        }
+    }
+
+    pub(super) fn bytes(self, len: u64) -> u64 {
+        match self {
+            Self::Prefix2KiB if len > 2048 => 2048,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Memory,
+    Disk,
+}
+
+type Cold = Arc<Mutex<spill::Disk>>;
+
+fn cold(store: &Cold) -> std::sync::MutexGuard<'_, spill::Disk> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) fn set_disk_capacity(bytes: u64) {
+    STORE.with(|pool| {
+        let disk = locked(pool).disk.clone();
+        cold(&disk).resize(bytes);
+    });
+}
+
+type Id = [u8; 32];
+type Pool = Arc<Mutex<Index>>;
+type Reply = (Vec<u8>, ObjectMetadata);
+
+fn locked(pool: &Pool) -> std::sync::MutexGuard<'_, Index> {
+    pool.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(feature = "host-integration")]
+thread_local! {
+    static STORE: Pool = Pool::default();
+}
+
+/// Run `action` on this thread's private pool, for its own tests.
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn with_test_pool(action: impl FnOnce(&mut Index)) {
+    STORE.with(|pool| action(&mut locked(pool)));
+}
+
+/// Tracked memory of this thread's private range cache (memory plan M0).
+#[cfg(feature = "host-integration")]
+#[must_use]
+pub(crate) fn private_memory_stats() -> crate::memory::MemoryStats {
+    STORE.with(|pool| {
+        let index = locked(pool);
+        crate::memory::MemoryStats {
+            charged: index.used,
+            entries: index.files.len(),
+            served: index.served,
+            served_disk: index.served_disk,
+            evicted: index.retired_bytes,
+            released: index.released_bytes,
+            rejected: index.rejected_bytes,
+            pending: index.pending_spill,
+            ..Default::default()
+        }
+    })
+}
+
+#[cfg(not(feature = "host-integration"))]
+#[must_use]
+pub(crate) fn private_memory_stats() -> crate::memory::MemoryStats {
+    crate::memory::MemoryStats::default()
+}
+
+/// Budget and charged bytes of this thread's private spool.
+#[cfg(feature = "host-integration")]
+#[must_use]
+pub(crate) fn spool_usage() -> (u64, u64) {
+    STORE.with(|pool| {
+        let index = locked(pool);
+        let usage = cold(&index.disk).usage();
+        usage
+    })
+}
+
+#[cfg(not(feature = "host-integration"))]
+#[must_use]
+pub(crate) fn spool_usage() -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) fn set_validation_probe(probe: ValidationProbe) {
+    STORE.with(|pool| locked(pool).probe = probe);
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) fn set_capacity(bytes: u64) {
+    STORE.with(|pool| {
+        let mut index = locked(pool);
+        index.capacity = bytes;
+        if bytes == 0 {
+            cold(&index.disk).clear();
+            index.disqualified = false;
+            forget_all(&mut index);
+        } else {
+            index.trim(0, TrimReason::CapacityChange);
+            index.evicted.clear();
+        }
+    });
+    released();
+}
+
+#[cfg(feature = "host-integration")]
+pub(crate) fn clear() {
+    STORE.with(|pool| {
+        let mut index = locked(pool);
+        cold(&index.disk).clear();
+        forget_all(&mut index);
+    });
+    released();
+}
+
+/// Every file gone at once: their credit joins the release pass.
+fn forget_all(index: &mut Index) {
+    index.reservations.extend(
+        index
+            .files
+            .values()
+            .flat_map(|file| file.reservations.iter().copied()),
+    );
+    index.files.clear();
+    index.order.clear();
+    index.released_bytes += index.used;
+    index.used = 0;
+}
+
+/// Return the credit of files that died, outside the pool's lock.
+#[cfg(feature = "host-integration")]
+fn released() {
+    let dead = STORE.with(|pool| std::mem::take(&mut locked(pool).reservations));
+    owner::credit_back(dead);
+}
+
+// A conservative per-file and per-range charge for B-tree nodes, keys,
+// allocation overhead and the bounded tag. No duplicate overlapping fills.
+const OVERHEAD: u64 = 1024;
+
+struct File {
+    tag: Arc<str>,
+    len: u64,
+    tick: u64,
+    cost: u64,
+    blocks: BTreeMap<u64, Box<[u8]>>,
+    /// Reservations that funded this file under the tracked budget (memory
+    /// plan M1), one per inserted range; released when the file is gone.
+    reservations: Vec<u64>,
+}
+
+impl File {
+    /// Merge only in the caller's output. Never invent bytes across a hole.
+    fn covered(&self, mut cursor: u64, end: u64) -> Option<Vec<u8>> {
+        let (&first, _) = self.blocks.range(..=cursor).next_back()?;
+        let mut output = Vec::with_capacity(usize::try_from(end.checked_sub(cursor)?).ok()?);
+        for (&offset, block) in self.blocks.range(first..end) {
+            let from = usize::try_from(cursor.checked_sub(offset)?).ok()?;
+            let stop = block.len().min(usize::try_from(end - offset).ok()?);
+            output.extend_from_slice(block.get(from..stop)?);
+            cursor = offset + stop as u64;
+            if cursor == end {
+                return Some(output);
+            }
+        }
+        None
+    }
+}
+
+/// Disjoint extents missing from an already verified provider response.
+fn uncovered<T>(
+    blocks: &BTreeMap<u64, T>,
+    mut cursor: u64,
+    end: u64,
+    length: impl Fn(&T) -> usize,
+) -> Vec<std::ops::Range<u64>> {
+    let first = blocks
+        .range(..=cursor)
+        .next_back()
+        .map_or(cursor, |(&k, _)| k);
+    let mut gaps = Vec::new();
+    for (&offset, block) in blocks.range(first..end) {
+        if cursor < offset {
+            gaps.push(cursor..offset);
+        }
+        cursor = cursor.max(offset + length(block) as u64);
+    }
+    if cursor < end {
+        gaps.push(cursor..end);
+    }
+    gaps
+}
+
+#[derive(Clone, Copy)]
+struct RetentionReservation {
+    id: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Index {
+    flights: Option<flights::Flights>,
+    probe: ValidationProbe,
+    disk: Cold,
+    evicted: Vec<(Id, File)>,
+    pending_spill: u64,
+    // Tracked memory (memory plan M0): cumulative since start.
+    retired_bytes: u64,
+    released_bytes: u64,
+    served: u64,
+    served_disk: u64,
+    rejected_bytes: u64,
+    capacity: u64,
+    disqualified: bool,
+    order: BTreeSet<(u64, Id)>,
+    used: u64,
+    tick: u64,
+    files: BTreeMap<Id, File>,
+    /// Credit of files that died outright, for the next release pass.
+    reservations: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum TrimReason {
+    Admission,
+    #[cfg(feature = "host-integration")]
+    CapacityChange,
+}
+
+impl Index {
+    fn discard(&mut self, id: &Id) -> bool {
+        if let Some(file) = self.files.remove(id) {
+            self.used -= file.cost;
+            self.released_bytes += file.cost;
+            self.order.remove(&(file.tick, *id));
+            self.reservations.extend(file.reservations);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn trim(&mut self, extra: u64, reason: TrimReason) {
+        while self.used + extra > self.capacity {
+            let Some(&(_, id)) = self.order.first() else {
+                break;
+            };
+            if let Some(file) = self.files.remove(&id) {
+                self.order.remove(&(file.tick, id));
+                self.used -= file.cost;
+                match reason {
+                    TrimReason::Admission => {
+                        self.retired_bytes += file.cost;
+                        // Retired, not gone: its credit stays until the spill.
+                        self.evicted.push((id, file));
+                    }
+                    #[cfg(feature = "host-integration")]
+                    TrimReason::CapacityChange => {
+                        self.released_bytes += file.cost;
+                        self.reservations.extend(file.reservations);
+                    }
+                }
+            }
+        }
+    }
+
+    fn lookup(&mut self, id: &Id, tag: &str, start: u64, size: u64) -> Option<Vec<u8>> {
+        let file = self.files.get_mut(id)?;
+        if &*file.tag != tag {
+            return None;
+        }
+        let data = file.covered(start, start.checked_add(size)?)?;
+        self.served += data.len() as u64;
+        self.tick += 1;
+        self.order.remove(&(file.tick, *id));
+        file.tick = self.tick;
+        self.order.insert((file.tick, *id));
+        Some(data)
+    }
+
+    /// The exact charge a publish would add: the uncovered extents, and a
+    /// new file's own record. None when nothing would be retained.
+    fn plan(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) -> Option<u64> {
+        let cost = OVERHEAD + data.len() as u64;
+        if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
+            return None;
+        }
+        let end = offset + data.len() as u64;
+        let mut gaps: Vec<std::ops::Range<u64>> = match self.files.get(&id) {
+            Some(file) => {
+                if file.tag != *tag || file.len != len {
+                    return None;
+                }
+                uncovered(&file.blocks, offset, end, |block| block.len())
+            }
+            None => Vec::new(),
+        };
+        if !self.files.contains_key(&id) {
+            gaps.push(offset..end);
+        }
+        if gaps.is_empty() {
+            return None;
+        }
+        let extents: u64 = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
+        let file = if self.files.contains_key(&id) {
+            0
+        } else {
+            OVERHEAD
+        };
+        Some(extents + file)
+    }
+
+    /// Retain a range funded by `reservation`. Every final refusal returns
+    /// the reservation with the dead credit; a spill pending in this pool
+    /// carries it to the caller's retry.
+    fn insert(
+        &mut self,
+        id: Id,
+        len: u64,
+        tag: &Arc<str>,
+        offset: u64,
+        data: &[u8],
+        reservation: Option<RetentionReservation>,
+    ) -> Insert {
+        let cost = OVERHEAD + data.len() as u64;
+        if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
+            if !data.is_empty() {
+                self.rejected_bytes += cost;
+            }
+            self.give_back(reservation);
+            return Insert::Returned;
+        }
+        let end = offset + data.len() as u64;
+        let mut gaps = Vec::new();
+        if let Some(file) = self.files.get(&id) {
+            if file.tag != *tag || file.len != len {
+                self.give_back(reservation);
+                return Insert::Returned;
+            }
+            gaps = uncovered(&file.blocks, offset, end, |block| block.len());
+            if gaps.is_empty() {
+                self.give_back(reservation);
+                return Insert::Returned;
+            }
+            let extra = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
+            self.trim(extra, TrimReason::Admission);
+        }
+        // Reserving for gaps can evict their own file. In that case this
+        // response is the only retained piece and needs its file charge.
+        if !self.files.contains_key(&id) {
+            self.trim(cost + OVERHEAD, TrimReason::Admission);
+            gaps.clear();
+            gaps.push(offset..end);
+        }
+        // Release retired payload before allocating a replacement. The owner
+        // will retry against the remaining coverage after the spill, with
+        // the reservation carried.
+        if !self.evicted.is_empty() {
+            return Insert::Carried;
+        }
+        if let Some(credit) = reservation {
+            let file_charge = if self.files.contains_key(&id) {
+                0
+            } else {
+                OVERHEAD
+            };
+            let actual = file_charge + gaps.iter().map(|r| OVERHEAD + r.end - r.start).sum::<u64>();
+            if actual > credit.bytes {
+                self.give_back(reservation);
+                return Insert::Returned;
+            }
+        }
+        self.tick += 1;
+        let file = self.files.entry(id).or_insert_with(|| {
+            self.used += OVERHEAD;
+            File {
+                tag: tag.clone(),
+                len,
+                tick: self.tick,
+                cost: OVERHEAD,
+                blocks: BTreeMap::new(),
+                reservations: Vec::new(),
+            }
+        });
+        self.order.remove(&(file.tick, id));
+        file.tick = self.tick;
+        self.order.insert((file.tick, id));
+        for gap in gaps {
+            // Both indices lie within the received slice.
+            let from = usize::try_from(gap.start - offset).unwrap();
+            let to = usize::try_from(gap.end - offset).unwrap();
+            let charge = OVERHEAD + (gap.end - gap.start);
+            file.blocks.insert(gap.start, Box::from(&data[from..to]));
+            file.cost += charge;
+            self.used += charge;
+        }
+        file.reservations
+            .extend(reservation.map(|credit| credit.id));
+        Insert::Retained
+    }
+
+    fn give_back(&mut self, reservation: Option<RetentionReservation>) {
+        self.reservations
+            .extend(reservation.map(|credit| credit.id));
+    }
+}
+
+/// What became of a publish's reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Insert {
+    /// The range is retained; the reservation funds its file.
+    Retained,
+    /// Returned with the dead credit: nothing was retained.
+    Returned,
+    /// A spill is pending; the caller retries with the same reservation.
+    Carried,
+}
+
+/// Owned by the handle guard. Separate handles cannot inherit admission.
+#[derive(Default)]
+pub(crate) struct Admissions(Mutex<BTreeMap<Id, Arc<Lease>>>);
+
+/// Scope of a recorded run. The host's expected validators live with the
+/// private plan, independently of any cache candidates or owner lifetime.
+pub(crate) struct RecordedData {
+    pub(crate) owner: ReaderCache,
+    pub(crate) domain: Id,
+    pub(crate) validators: Option<BTreeMap<String, String>>,
+}
+
+pub(crate) struct Lease {
+    validation_grant: Option<ValidationGrant>,
+    max_age: ValidationMaxAge,
+    coalesce: bool,
+    shadow: Option<validation_age::WeakShadow>,
+    meter: Option<RangeWaitMeter>,
+    required: Option<Arc<str>>,
+    private_backend: bool,
+    probe_bytes: u64,
+    backend: Backend,
+    pool: Pool,
+    disk: Cold,
+    id: Id,
+    object: Id,
+    len: u64,
+    /// The first read's outcome, kept for every clone of this lease, an
+    /// error too. An interrupted first read therefore fails later ones. A
+    /// scan helper's lease cannot outlive one: `ScanPool::open` returns when
+    /// every open has ended, and an interrupt then ends the whole pool.
+    pin: tokio::sync::OnceCell<Result<Option<Arc<str>>, StorageError>>,
+}
+
+/// The private ranges and diagnostics of the thread that prepared a read. A
+/// scan helper binds its files here instead of to a pool of its own, so the
+/// backend keeps one budget and one set of ranges.
+#[cfg(feature = "host-integration")]
+#[derive(Clone)]
+pub(crate) struct Host {
+    pool: Pool,
+    shadow: Option<ValidationAgeShadow>,
+}
+
+#[cfg(feature = "host-integration")]
+impl Host {
+    pub(crate) fn current() -> Self {
+        Self {
+            pool: STORE.with(Clone::clone),
+            shadow: SHADOW.with_borrow(Clone::clone),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
+    }
+}
+
+/// Called only for a planned unbound S3 data task. Never for delete files,
+/// metadata, speculative opens, local stores or a catalog-vended grant.
+#[cfg(feature = "host-integration")]
+pub(crate) fn bind(
+    io: &mut StorageIo,
+    s3: &S3Options,
+    key: &str,
+    identity: (uuid::Uuid, i64, i64),
+    instance: Option<Client>,
+    host: Host,
+) -> Result<(), StorageError> {
+    bind_in(
+        io,
+        s3,
+        key,
+        identity,
+        host.pool,
+        Binding {
+            validation_grant: None,
+            max_age: ValidationMaxAge::default(),
+            shadow: host.shadow,
+            meter: None,
+            partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
+                RangeDomain::Postgres(c.partition)
+            }),
+            private_backend: instance.as_ref().is_none_or(Client::private),
+            backend: instance
+                .filter(|c| !c.private())
+                .map_or(Backend::Local, Backend::Instance),
+            required: None,
+        },
+    )
+}
+
+enum Backend {
+    Local,
+    #[cfg(feature = "host-integration")]
+    Instance(Client),
+}
+
+struct Binding<'a> {
+    validation_grant: Option<ValidationGrant>,
+    max_age: ValidationMaxAge,
+    shadow: Option<ValidationAgeShadow>,
+    meter: Option<RangeWaitMeter>,
+    partition: RangeDomain,
+    backend: Backend,
+    private_backend: bool,
+    required: Option<&'a str>,
+}
+
+/// Only after enrollment, root, caller grant and snapshot membership checks.
+pub(crate) fn bind_embedded(
+    io: &mut StorageIo,
+    s3: &S3Options,
+    key: &str,
+    identity: (uuid::Uuid, i64, i64),
+    data: &RecordedData,
+    uri: &str,
+) -> Result<(), StorageError> {
+    let required = match &data.validators {
+        Some(files) => Some(files.get(uri).ok_or_else(mismatch)?.as_str()),
+        None => None,
+    };
+    bind_in(
+        io,
+        s3,
+        key,
+        identity,
+        data.owner.pool.clone(),
+        Binding {
+            validation_grant: required.and(data.owner.validation_grant.clone()),
+            max_age: data.owner.max_age,
+            shadow: data.owner.shadow.clone(),
+            meter: data.owner.meter.clone(),
+            partition: if required.is_some() {
+                RangeDomain::Verified(data.domain)
+            } else {
+                RangeDomain::Embedded(data.domain)
+            },
+            backend: Backend::Local,
+            private_backend: false,
+            required,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RangeDomain {
+    #[cfg(feature = "host-integration")]
+    Postgres(Id),
+    Embedded(Id),
+    Verified(Id),
+    #[cfg(feature = "host-integration")]
+    Unscoped,
+}
+
+// A file is a child of its catalog and storage authority. Generation
+// (length and strong validator) is checked before any block may be used.
+fn range_id(
+    domain: RangeDomain,
+    storage: Id,
+    (table, snapshot, schema): (uuid::Uuid, i64, i64),
+    object: Id,
+) -> Id {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(b"pgdatalake/parquet/range/v1");
+    match domain {
+        #[cfg(feature = "host-integration")]
+        RangeDomain::Postgres(partition) => {
+            hash.update(b"pg");
+            hash.update(&partition);
+        }
+        RangeDomain::Embedded(partition) => {
+            hash.update(b"embedded");
+            hash.update(&partition);
+        }
+        RangeDomain::Verified(partition) => {
+            hash.update(b"verified-s3-data/v1");
+            hash.update(&partition);
+        }
+        #[cfg(feature = "host-integration")]
+        RangeDomain::Unscoped => hash.update(b"unscoped"),
+    }
+    hash.update(&storage);
+    hash.update(table.as_bytes());
+    hash.update(&snapshot.to_be_bytes());
+    hash.update(&schema.to_be_bytes());
+    hash.update(&object);
+    hash.finish().as_ref().try_into().unwrap()
+}
+
+fn bind_in(
+    io: &mut StorageIo,
+    s3: &S3Options,
+    key: &str,
+    (table, snapshot, schema): (uuid::Uuid, i64, i64),
+    pool: Pool,
+    binding: Binding<'_>,
+) -> Result<(), StorageError> {
+    let Binding {
+        validation_grant,
+        max_age,
+        shadow,
+        meter,
+        partition,
+        backend,
+        private_backend,
+        required,
+    } = binding;
+    let (eligible, probe, coalesce) = {
+        let index = locked(&pool);
+        (
+            index.capacity > 0 && (!private_backend || !index.disqualified),
+            index.probe,
+            required.is_some() && index.flights.is_some(),
+        )
+    };
+    let authority = match partition {
+        RangeDomain::Embedded(_) | RangeDomain::Verified(_) => io.scoped_data_authority.as_ref(),
+        #[cfg(feature = "host-integration")]
+        RangeDomain::Postgres(_) | RangeDomain::Unscoped => io.reuse_authority(),
+    };
+    let ineligible = || {
+        if required.is_some() {
+            Err(mismatch())
+        } else {
+            Ok(())
+        }
+    };
+    let (Some(authority), Some(guard), Some(len)) = (authority, &io.scope_guard, io.declared_len())
+    else {
+        return ineligible();
+    };
+    let admit = crate::cache::enabled() && eligible;
+    // With the gate off, skip the digest unless a live handle may still be
+    // pinned. A cursor must honor its pin through RESET or eviction.
+    if !admit
+        && required.is_none()
+        && guard
+            .admissions
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    {
+        return Ok(());
+    }
+    if s3.access_key_id.as_deref().is_none_or(str::is_empty)
+        || s3.secret_access_key.as_deref().is_none_or(str::is_empty)
+        || *authority != store::Authority::s3(&authority.bucket, s3)
+        || len < 8
+    {
+        return ineligible();
+    }
+    let object = identity::fingerprint(&[key]);
+    let id = range_id(
+        partition,
+        identity::handle_key(&authority.bucket, s3),
+        (table, snapshot, schema),
+        object,
+    );
+    let make_lease = || {
+        let disk = locked(&pool).disk.clone();
+        Arc::new(Lease {
+            validation_grant,
+            max_age,
+            coalesce,
+            shadow: shadow.as_ref().map(ValidationAgeShadow::downgrade),
+            meter,
+            required: required.map(Arc::from),
+            private_backend,
+            probe_bytes: probe.bytes(len),
+            backend,
+            disk,
+            pool,
+            id,
+            object,
+            len,
+            pin: tokio::sync::OnceCell::new(),
+        })
+    };
+    // Expected generations apply even without retention or after the
+    // handle's optional admission table fills. Keep one lease per task.
+    if required.is_some() {
+        io.data_lease = Some(make_lease());
+        return Ok(());
+    }
+    let mut admissions = guard
+        .admissions
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if (!admit || admissions.len() >= 4096) && !admissions.contains_key(&id) {
+        return Ok(());
+    }
+    let lease = admissions.entry(id).or_insert_with(make_lease);
+    if lease.len != len {
+        return Err(mismatch());
+    }
+    io.data_lease = Some(lease.clone());
+    Ok(())
+}
+
+fn mismatch() -> StorageError {
+    StorageError::Precondition(
+        "immutable data file identity changed or could not be verified".into(),
+    )
+}
+
+impl Lease {
+    /// Before the first response, no previous handle may serve a hit.
+    /// After an unsupported validator, the active handle can cache its own bytes.
+    pub(crate) fn handle_only(&self) -> bool {
+        matches!(self.pin.get(), Some(Ok(None)))
+    }
+
+    fn check<'a>(&self, response: &'a Reply, size: u64) -> Result<&'a str, StorageError> {
+        if response.0.len() as u64 != size || response.1.size != self.len {
+            return Err(mismatch());
+        }
+        response
+            .1
+            .e_tag
+            .as_deref()
+            .filter(|tag| store::s3_validator(tag))
+            .ok_or_else(mismatch)
+    }
+
+    async fn probe(
+        &self,
+        io: &StorageIo,
+        key: &str,
+        tag: Arc<str>,
+    ) -> Result<Arc<str>, StorageError> {
+        store::record(store::Event::Probe);
+        crate::storage::delivery_record(|d| d.validation_probes += 1);
+        let observation = self
+            .shadow
+            .as_ref()
+            .and_then(|shadow| shadow.begin(self.id, self.len, &tag));
+        let result = io
+            .checked_range_evidence(key, 0, self.probe_bytes, &tag)
+            .await
+            .and_then(|reply| {
+                let changed_size =
+                    reply.0.len() as u64 == self.probe_bytes && reply.1.size != self.len;
+                if changed_size || self.check(&reply, self.probe_bytes)? != &*tag {
+                    return Err(crate::storage::RangeFailure {
+                        error: mismatch(),
+                        generation_conflict: true,
+                    });
+                }
+                Ok(())
+            });
+        if let Some(observation) = observation {
+            observation.finish(&result);
+        }
+        let result = result.map_err(|failure| failure.error);
+        match &result {
+            Ok(()) => {
+                crate::storage::delivery_record(|d| d.validated_objects += 1);
+                store::record(store::Event::Reuse);
+            }
+            Err(StorageError::ReadDenied(_)) => store::record(store::Event::Denial),
+            Err(StorageError::ReadInterrupted) => (),
+            Err(_) => store::record(store::Event::Discard),
+        }
+        result.map(|()| tag)
+    }
+
+    /// A full conditional data response proves the same identity and body
+    /// access as a probe. Only successful provider I/O renews the interval.
+    async fn checked_data(
+        &self,
+        io: &StorageIo,
+        key: &str,
+        start: u64,
+        size: u64,
+        tag: &Arc<str>,
+    ) -> Result<Reply, StorageError> {
+        let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
+        let response = io.checked_range(key, start, size, tag).await?;
+        if self.check(&response, size)? != &**tag {
+            return Err(mismatch());
+        }
+        if let Some(check) = check {
+            check.verified(self.id, self.len, tag);
+        }
+        Ok(response)
+    }
+
+    fn may_reuse(&self) -> bool {
+        if !crate::cache::enabled() {
+            return false;
+        }
+        let index = locked(&self.pool);
+        index.capacity > 0 && (!self.private_backend || !index.disqualified)
+    }
+
+    pub(crate) async fn read(
+        &self,
+        io: &StorageIo,
+        key: &str,
+        start: u64,
+        size: u64,
+    ) -> Result<Reply, StorageError> {
+        self.read_pinned(io, key, start, size)
+            .await
+            .inspect_err(|error| {
+                if let Some(grant) = &self.validation_grant {
+                    grant.revoke();
+                }
+                // An instance lease borrows the local policy gate only. Its
+                // failure must not evict a private copy with the same ID.
+                #[cfg(feature = "host-integration")]
+                if matches!(self.backend, Backend::Instance(_)) {
+                    return;
+                }
+                if matches!(error, StorageError::ReadInterrupted) {
+                    return;
+                }
+                let mut index = locked(&self.pool);
+                index.discard(&self.id);
+                cold(&self.disk).forget(&self.id);
+                // Only a backend-private pool has the legacy administrator reset.
+                // A recorded run quarantines this object, leaving independent
+                // files and enrollments usable. An owner never takes a purge
+                // instruction from a failed client.
+                if self.private_backend && matches!(error, StorageError::Http(_)) {
+                    index.disqualified = true;
+                    cold(&self.disk).clear();
+                    forget_all(&mut index);
+                }
+                let dead = std::mem::take(&mut index.reservations);
+                drop(index);
+                owner::credit_back(dead);
+            })
+    }
+
+    fn cached(
+        &self,
+        pin: &Arc<str>,
+        start: u64,
+        size: u64,
+        can_deliver: impl FnOnce() -> bool,
+    ) -> Option<Reply> {
+        if self.may_reuse() {
+            let hit = match &self.backend {
+                #[cfg(feature = "host-integration")]
+                Backend::Instance(client) => client.lookup(self.id, self.len, pin, start, size),
+                Backend::Local => ReaderCache::from_pool(&self.pool)
+                    .lookup_tier(&self.id, self.len, pin, start, size),
+            };
+            if let Some((tier, bytes)) = hit.filter(|_| can_deliver()) {
+                crate::storage::delivery_record(|d| match tier {
+                    Tier::Memory => {
+                        d.memory_hits += 1;
+                        d.memory_bytes += bytes.len() as u64;
+                    }
+                    Tier::Disk => {
+                        d.disk_hits += 1;
+                        d.disk_bytes += bytes.len() as u64;
+                    }
+                });
+                return Some((
+                    bytes,
+                    ObjectMetadata {
+                        size: self.len,
+                        e_tag: Some(pin.to_string()),
+                    },
+                ));
+            }
+        }
+        None
+    }
+
+    async fn read_pinned(
+        &self,
+        io: &StorageIo,
+        key: &str,
+        start: u64,
+        size: u64,
+    ) -> Result<Reply, StorageError> {
+        if self.object != identity::fingerprint(&[key])
+            || size == 0
+            || start.checked_add(size).is_none_or(|end| end > self.len)
+        {
+            return Err(mismatch());
+        }
+        // This shortcut never pins a handle. Check grant and time again after
+        // fetching the retained span; a miss goes through ordinary admission.
+        if let (Some(grant), Some(tag)) = (&self.validation_grant, &self.required) {
+            if self.shadow.is_none()
+                && self.pin.get().is_none()
+                && grant.permits(self.max_age, &self.id, self.len, tag)
+            {
+                if let Some(hit) = self.cached(tag, start, size, || {
+                    grant.permits(self.max_age, &self.id, self.len, tag)
+                }) {
+                    return Ok(hit);
+                }
+            }
+        }
+        let mut first = None;
+        let pin = self
+            .pin
+            .get_or_init(|| async {
+                let candidate = match &self.backend {
+                    _ if !self.may_reuse() => None,
+                    #[cfg(feature = "host-integration")]
+                    Backend::Instance(client) => client.candidate(self.id),
+                    Backend::Local => ReaderCache::from_pool(&self.pool).candidate(&self.id),
+                };
+                if let Some((len, tag)) = candidate {
+                    if len != self.len
+                        || self
+                            .required
+                            .as_ref()
+                            .is_some_and(|expected| *expected != tag)
+                    {
+                        return Err(mismatch());
+                    }
+                    let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
+                    let tag = self.probe(io, key, tag).await?;
+                    if let Some(check) = check {
+                        check.verified(self.id, self.len, &tag);
+                    }
+                    return Ok(Some(tag));
+                }
+                if let Some(tag) = &self.required {
+                    // A concurrent fill cannot substitute for this handle's
+                    // first provider decision, even on a cold candidate miss.
+                    first = Some(self.checked_data(io, key, start, size, tag).await?);
+                    return Ok(Some(tag.clone()));
+                }
+                let response = io.fetch_range(key, start, size, None).await?;
+                if response.0.len() as u64 != size || response.1.size != self.len {
+                    return Err(mismatch());
+                }
+                // A non-S3-style validator cannot opt this file into reuse.
+                let tag = response
+                    .1
+                    .e_tag
+                    .as_deref()
+                    .filter(|tag| store::s3_validator(tag))
+                    .map(Arc::from);
+                first = Some(response);
+                Ok(tag)
+            })
+            .await
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let Some(pin) = pin else {
+            return match first {
+                Some(reply) => Ok(reply),
+                None => io.fetch_range(key, start, size, None).await,
+            };
+        };
+        let mut leader = None;
+        let response = if let Some(response) = first {
+            response
+        } else {
+            if let Some(hit) = self.cached(pin, start, size, || true) {
+                return Ok(hit);
+            }
+            if self.coalesce && self.may_reuse() {
+                let range = flights::Key {
+                    id: self.id,
+                    len: self.len,
+                    pin: pin.clone(),
+                    start,
+                    size,
+                };
+                let mut followed = None;
+                match flights::claim_observed(&self.pool, range, self.meter.as_ref()) {
+                    flights::Claim::Lead(guard) => leader = Some(guard),
+                    flights::Claim::Follow(follower) => {
+                        flights::wait(follower).await;
+                        followed = self.meter.as_ref();
+                    }
+                    flights::Claim::Bypass | flights::Claim::Expired => {}
+                }
+                if let Some(interrupt) = io.read_interrupt() {
+                    interrupt.check()?;
+                }
+                // Also close the race between the first miss and claiming
+                // a just-completed key. No bytes travel on the wakeup.
+                let hit = self.cached(pin, start, size, || true);
+                if let Some(meter) = followed {
+                    meter.recheck(hit.is_some());
+                }
+                if let Some(hit) = hit {
+                    return Ok(hit);
+                }
+            }
+            if self.required.is_some() {
+                self.checked_data(io, key, start, size, pin).await?
+            } else {
+                let response = io.fetch_range(key, start, size, Some(pin)).await?;
+                if self.check(&response, size)? != &**pin {
+                    return Err(mismatch());
+                }
+                response
+            }
+        };
+        if self.may_reuse() {
+            match &self.backend {
+                #[cfg(feature = "host-integration")]
+                Backend::Instance(client) => {
+                    client.publish(self.id, self.len, pin, start, &response.0);
+                }
+                Backend::Local => owner::credit_back(ReaderCache::from_pool(&self.pool).publish(
+                    self.id,
+                    self.len,
+                    pin,
+                    start,
+                    &response.0,
+                )),
+            }
+        }
+        drop(leader);
+        Ok(response)
+    }
+}
+
+#[cfg(test)]
+#[path = "ranges_tests.rs"]
+mod ranges_tests;
