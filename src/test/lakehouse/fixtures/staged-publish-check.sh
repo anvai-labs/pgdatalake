@@ -155,20 +155,16 @@ echo "pre-publish: 2 unpublished delta segments OK"
 PUB=$(psql_run -tAq -c "SELECT lakehouse.publish_staged('pub_$TBL'::regclass)")
 [ "$PUB" = "2" ] || { echo "FAIL: publish_staged reported $PUB segments, expected 2"; exit 1; }
 
-LEDGER=$(psql_run -tAq -c "SELECT count(*) = 2 AND count(DISTINCT published_snapshot_id) = 1
-    AND bool_and(published) AND bool_and(published_snapshot_id IS NOT NULL)
-    FROM lakehouse.lakehouse_delta_segments
-    WHERE relid = 'pub_$TBL'::regclass")
-[ "$LEDGER" = "t" ] || { echo "FAIL: ledger flip wrong (want 2 rows, 1 snapshot id, all published): $LEDGER"; exit 1; }
-echo "ledger: 2 segments flipped, SAME published_snapshot_id OK"
+LEDGER=$(psql_run -tAq -c "SELECT (SELECT count(*) FROM lakehouse.lakehouse_delta_segments
+        WHERE relid = 'pub_$TBL'::regclass) || '/' || (base_snapshot_id IS NOT NULL)
+    FROM lakehouse.managed_tables WHERE relid = 'pub_$TBL'::regclass")
+[ "$LEDGER" = "0/true" ] || { echo "FAIL: after a publish the ledger keeps no row and the table has a base (rows/base): $LEDGER"; exit 1; }
+echo "ledger: 2 published segments deleted, the base recorded OK"
 
 # --- post-publish read-your-writes: served from the REMOTE parquet --------
 ROWS=$(psql_run -tAq -c "SELECT count(*) FROM pub_$TBL")
 [ "$ROWS" = "5" ] || { echo "FAIL: post-publish scan returned $ROWS rows, expected 5"; exit 1; }
-UNPUB=$(psql_run -tAq -c "SELECT count(*) FROM lakehouse.lakehouse_delta_segments
-    WHERE relid = 'pub_$TBL'::regclass AND NOT published")
-[ "$UNPUB" = "0" ] || { echo "FAIL: $UNPUB segments still unpublished"; exit 1; }
-echo "post-publish scan: 5 rows from remote parquet, delta table drained OK"
+echo "post-publish scan: 5 rows from remote parquet OK"
 
 # --- pyiceberg verdict: ONE append snapshot carrying the 5 rows as staged ----
 PDI <<PYEOF

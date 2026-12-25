@@ -217,8 +217,8 @@ bytea — the same accumulator representation, never re-encoded —
 `staged_at`, `published`, `published_snapshot_id`). Durability,
 recovery, replication, and basebackup are inherited from the heap/WAL
 machinery; the "ledger" of §4.3 is the row's own columns. Retention: a
-row is deletable only after `published` is set (and is deleted by the
-publisher, letting autovacuum reclaim). Large payloads ride TOAST —
+row is deletable only after `published` is set, and the publisher deletes it
+in the transaction that published it (§4.3); autovacuum reclaims the space. Large payloads ride TOAST —
 battle-tested chunking we do not re-implement.
 
 ### 3.4 Read-your-writes through the delta
@@ -402,6 +402,45 @@ resumed publisher must recover or reconcile the existing operation before
 opening a new claim. Distinguish a rejected commit from an unknown result.
 A completed ledger entry is eligible for cleanup only when its recovery
 state and every supported reader's pinned snapshot allow retirement.
+
+**A publish deletes the rows it published** *(2026-12-25)*. The rows of a
+legacy segment are in the remote table once its publish commits, and nothing
+reads the local payload again, so keeping it doubled the storage and the
+backup of every staged table. The publishing transaction does this, in order:
+it flips the rows it sent or found already landed, verifies that every one of
+those snapshots is on `main`, records the base in
+`managed_tables.base_snapshot_id`, and deletes the rows it flipped, by their
+ids. There is no setting for it. Published rows that an earlier version left,
+and the marker of `adopt_base`, stay: the publish has not looked for their
+snapshots, and nobody reads them.
+
+- *A statement with an older snapshot* still sees the rows, as unpublished,
+  and the earlier base. Vacuum keeps them for as long as it runs.
+- *A crash or an error before the commit* leaves the rows unpublished, and the
+  next publish reconciles them against the table's history (§4.3.1).
+- *A restore of the database to an earlier point* brings back the rows that
+  were unpublished then, and the same reconciliation applies. A restore of the
+  database cannot bring back rows that are gone from the remote table: their
+  backup is that table's snapshots.
+- *A table without an attach row* (its identity is in its `WITH` options) has
+  no place for the base except its newest published segment. Its published rows
+  stay.
+- *An attach row removed by hand* takes the base with it. Until this rule the
+  published rows still named it. After a new `attach_table`, call
+  `lakehouse.adopt_base`, or the table shows only its unpublished rows until the
+  next publish.
+- *An enrollment with an anchor* requires a table without a legacy publish. It
+  asks for an empty ledger and, since extension 0.10, for a table without a
+  published base. That also refuses a table whose published rows were removed
+  with `ledger_drop_legacy_segments`, which was accepted before: enroll it with
+  `enroll_managed_capture` and then `reenrol_managed_capture` at the lake's head.
+- `count(*)` is answered from the ledger only while the table has no published
+  base. The absence of published rows no longer shows that.
+
+Rows of the certified path (`authority_id` set) are not touched: the
+publication contract above decides when they may go. *(Superseded 2026-12-25:
+until then published legacy rows stayed in the ledger, although §3.3 said that
+the publisher deletes them.)*
 
 **Legacy segments today (2026-12-04, #150).** The durable-claim contract
 above is implemented only for BOUND segments (`capture_binding_id` /
@@ -725,7 +764,7 @@ What closes the gap is prevention, with an honest statement of recovery:
   publish there freezes the reader as above.
 - **Recovery is not offered today, and this design does not invent it.**
   Enrollment takes one anchor per binding and requires an empty source
-  ledger (`enroll_managed_capture_with_anchor`), so there is no
+  ledger and no published base (`enroll_managed_capture_with_anchor`), so there is no
   re-anchoring above a poisoned edge. A poisoned table is recovered by
   copying its rows into a new table, or by an owner's decision to accept
   the uncertified history — for which an audited re-anchor would have to be
@@ -1280,6 +1319,18 @@ keeps the publisher off until they are reconciled
 ([06i](modules/06i-lake-compute-topology.md), "Recovery that can lose an S2
 tail"; 04a's cutover rule: "Database restore and failover require a ledger
 with all send intents and single-writer fencing").
+
+2026-12-25 · Published legacy rows stayed in the ledger. A library older than
+the rule that deletes them (§4.3) takes the absence of published rows as proof
+that nothing was published, and answers `count(*)` with the unpublished rows
+alone. Load the new library on every server and standby, with a restart, and run
+`ALTER EXTENSION lakehouse UPDATE` in every database, before the first publish:
+an older extension lets an enrollment with an anchor pass on a table that was
+published. Before going back to an older library, publish every staged table and
+then call `lakehouse.adopt_base` on it: the marker row that this leaves makes
+the older library read the table. For a table that is staged only by the setting
+`lakehouse.write_mode`, make the call with that setting on. For a table with a
+time-travel pin, clear the pin first and set it again afterwards.
 
 2026-12-23 · A publish batch carried at most 256 segments. A segment is one
 commit, so a table with one small commit a second got about 15 snapshots and

@@ -131,7 +131,12 @@ backoff rule and the `lakehouse.publication_status` view (04c), and 0.7
 `lakehouse.publish_policy()`, and 0.8 (`lakehouse--0.7--0.8.sql`) adds the
 read-only `lakehouse.orphan_candidates()` report (module retention, step 2),
 and 0.9 (`lakehouse--0.8--0.9.sql`) gives the last SQL functions the fixed
-`search_path` that the others have (doc 09). A
+`search_path` that the others have (doc 09), and 0.10
+(`lakehouse--0.9--0.10.sql`) lets the anchored enrollment refuse a table with a
+published base, since a publish now deletes the ledger rows it published
+(spec 15 §4.3). A library older than that rule can count such a table wrongly:
+see "Superseded" in spec 15 before going back, and update the extension in
+every database when the new library is loaded. A
 library older than 0.7 knows neither the two
 options nor the wider range of the instance's settings, and cannot open a table
 that sets one: before going back, reset them on the tables, the servers and the

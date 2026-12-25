@@ -40,8 +40,10 @@ Two measures are judged against the bound.
    second. The samples run in step with the inserts and miss what happens
    between them; the receipt records the longest gap between two samples.
 2. Ledger lag, for every segment: the commit time of the transaction that
-   marked it published in the ledger, minus its `staged_at`. The commit time
-   is `pg_xact_commit_timestamp` of the ledger row, so the server needs
+   published it, minus its `staged_at`. That transaction deletes the segment's
+   ledger row, so a trigger of the drill's copies what the row said to a table
+   of its own, together with the transaction's start. The commit time is
+   `pg_xact_commit_timestamp` of the copy, so the server needs
    `track_commit_timestamp = on`; the drill refuses to run without it.
    `staged_at` is the start of the inserting transaction, a little before
    its commit, which overstates the lag. The commit timestamp is taken
@@ -56,6 +58,9 @@ a commit time, no insert, no sample and no publish failed, every inserted
 row is published at the end, and the table returns exactly the inserted rows with
 their values. The rows are read back through the extension's own reader: the
 drill makes no independent read of the remote table.
+
+The receipt reports how long each publish took: from the start of the
+publishing transaction to its commit. Reported, not judged.
 
 The receipt also reports, per publish (one ledger commit), two intervals
 around the stamp the writer puts on the publish's first snapshot
@@ -113,6 +118,7 @@ REMOTE_TABLE = "load"
 LOCAL_TABLE = "pub_drill_load"
 WRAPPER = "pubdrill_wrapper"
 SERVER = "pubdrill_srv"
+RECORD = "pub_drill_published"
 # the share of the declared rate and of the expected samples a run must reach
 MIN_SHARE = 0.95
 
@@ -249,16 +255,17 @@ def judge(run):
 
 
 def parse_ledger(text):
-    """psql's `snapshot_id|staged_ms|commit_ms|xmin` lines as tuples of ints.
+    """psql's `snapshot_id|staged_ms|commit_ms|xmin|start_ms` lines as tuples of ints.
 
     The snapshot id is read as an integer: a float cannot hold its 19 digits.
     commit_ms is None where the server has no commit time for the row.
     """
     rows = []
     for line in text.splitlines():
-        snapshot_id, staged_ms, commit_ms, xmin = line.split("|")
+        snapshot_id, staged_ms, commit_ms, xmin, start_ms = line.split("|")
         rows.append((int(snapshot_id), int(float(staged_ms)),
-                     int(float(commit_ms)) if commit_ms else None, int(xmin)))
+                     int(float(commit_ms)) if commit_ms else None, int(xmin),
+                     int(float(start_ms))))
     return rows
 
 
@@ -268,12 +275,20 @@ def ledger_lags(ledger_rows):
     Returns the lags and the count of segments without a commit time.
     """
     lags, missing = [], 0
-    for _, staged_ms, commit_ms, _ in ledger_rows:
+    for _, staged_ms, commit_ms, *_ in ledger_rows:
         if commit_ms is None:
             missing += 1
         else:
             lags.append((commit_ms - staged_ms) / 1000.0)
     return lags, missing
+
+
+def publish_durations(ledger_rows):
+    """Seconds from the start to the commit of each publishing transaction
+    (one xmin) whose commit time is known, in commit order."""
+    spans = {xmin: (commit_ms, start_ms)
+             for _, _, commit_ms, xmin, start_ms in ledger_rows if commit_ms is not None}
+    return [(commit - start) / 1000.0 for commit, start in sorted(spans.values())]
 
 
 def around_stamp(ledger_rows, snapshot_ms):
@@ -284,7 +299,7 @@ def around_stamp(ledger_rows, snapshot_ms):
     snapshot stamps are known.
     """
     oldest, commit, stamp = {}, {}, {}
-    for snapshot_id, staged_ms, commit_ms, xmin in ledger_rows:
+    for snapshot_id, staged_ms, commit_ms, xmin, _ in ledger_rows:
         if commit_ms is None or snapshot_id not in snapshot_ms:
             continue
         oldest[xmin] = min(oldest.get(xmin, staged_ms), staged_ms)
@@ -493,6 +508,18 @@ def main(argv=None):
                 WITH (write_mode = 'staged', auto_publish = 'on'{table_delay});
             SELECT lakehouse.attach_table('{LOCAL_TABLE}'::regclass,
                 '{NAMESPACE}.{REMOTE_TABLE}', '{SERVER}');
+            CREATE TABLE public.{RECORD} (snapshot_id bigint, staged_at timestamptz,
+                row_count bigint, publish_started timestamptz DEFAULT now());
+            CREATE FUNCTION public.{RECORD}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF OLD.relid = pg_catalog.to_regclass('public.{LOCAL_TABLE}') THEN
+                    INSERT INTO public.{RECORD} VALUES
+                        (OLD.published_snapshot_id, OLD.staged_at, OLD.row_count);
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER {RECORD} AFTER DELETE ON lakehouse.lakehouse_delta_segments
+                FOR EACH ROW WHEN (OLD.published) EXECUTE FUNCTION public.{RECORD}();
         """)
         created_sql = True
         policy = db.value(
@@ -586,8 +613,7 @@ def main(argv=None):
 
         unpublished = int(db.value(pending_sql))
         published_rows = int(db.value(
-            "SELECT coalesce(sum(row_count), 0) FROM lakehouse.lakehouse_delta_segments"
-            f" WHERE relid = '{LOCAL_TABLE}'::regclass AND published"))
+            f"SELECT coalesce(sum(row_count), 0) FROM public.{RECORD}"))
         read_rows, distinct_ids, wrong_values = (int(x) for x in db.value(
             "SELECT count(*), count(DISTINCT id),"
             " count(*) FILTER (WHERE val IS DISTINCT FROM 'drill-' || id"
@@ -595,10 +621,9 @@ def main(argv=None):
             f" FROM {LOCAL_TABLE}").split("|"))
         snapshot_ms = remote_snapshots(args.catalog, prefix) or {}
         ledger = parse_ledger(db.value(
-            "SELECT published_snapshot_id, extract(epoch FROM staged_at) * 1000,"
-            " extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000, xmin"
-            " FROM lakehouse.lakehouse_delta_segments"
-            f" WHERE relid = '{LOCAL_TABLE}'::regclass AND published"))
+            "SELECT snapshot_id, extract(epoch FROM staged_at) * 1000,"
+            " extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000, xmin,"
+            f" extract(epoch FROM publish_started) * 1000 FROM public.{RECORD}"))
         lags, without_commit_time = ledger_lags(ledger)
         staged_to_stamp, stamp_to_commit = around_stamp(ledger, snapshot_ms)
         worst_row = max((r for r in ledger if r[2] is not None),
@@ -654,12 +679,15 @@ def main(argv=None):
             "samples_failed": sample_errors[0],
             "ledger_lag": summarize(lags),
             "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of"
-                                 " its ledger row (the commit that marked it published)"
+                                 " the publish (the commit that deleted its ledger row)"
                                  " minus its staged_at (the start of the inserting"
                                  " transaction). Other sessions see the commit some"
                                  " milliseconds after its timestamp; nothing bounds that",
             "worst_lag_staged_at_utc": utc(worst_row[1] / 1000.0) if worst_row else None,
             "publishes": len({r[3] for r in ledger}),
+            "publish_duration": summarize(publish_durations(ledger)),
+            "publish_duration_method": "per publish: from the start of the publishing"
+                                       " transaction to its commit timestamp",
             "staged_to_first_snapshot_stamp": summarize(staged_to_stamp),
             "first_snapshot_stamp_to_ledger_commit": summarize(stamp_to_commit),
             "stamp_method": "per publish (one ledger commit): the stamp is the smallest"
@@ -694,7 +722,9 @@ def main(argv=None):
         if created_sql:
             try:
                 db.run(f"DROP TABLE IF EXISTS {LOCAL_TABLE};"
-                       f" DROP FOREIGN DATA WRAPPER IF EXISTS {WRAPPER} CASCADE")
+                       f" DROP FOREIGN DATA WRAPPER IF EXISTS {WRAPPER} CASCADE;"
+                       f" DROP FUNCTION IF EXISTS public.{RECORD}() CASCADE;"
+                       f" DROP TABLE IF EXISTS public.{RECORD}")
             except subprocess.CalledProcessError:
                 print("cleanup: could not drop the drill's SQL objects", file=sys.stderr)
         if not drop_remote(args.catalog, prefix, created_namespace):

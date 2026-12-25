@@ -196,6 +196,18 @@ DELETE FROM lakehouse.lakehouse_delta_segments
 WHERE relid = 'cnt_elide'::regclass AND published;
 SELECT count(*) AS unpublished_again FROM cnt_elide;
 
+-- After a publish no published segment is left, only the base in the attach
+-- row: the ledger is not the table then either.
+UPDATE lakehouse.managed_tables SET base_snapshot_id = 1 WHERE relid = 'cnt_elide'::regclass;
+DO $$
+BEGIN
+    PERFORM count(*) FROM cnt_elide;
+    RAISE EXCEPTION 'count(*) beside a published base answered from the ledger';
+EXCEPTION WHEN connection_exception THEN
+    RAISE NOTICE 'the remote table is asked';
+END $$;
+UPDATE lakehouse.managed_tables SET base_snapshot_id = NULL WHERE relid = 'cnt_elide'::regclass;
+
 -- The decision is taken at execution, so a cached plan follows the write
 -- mode and the pin as they are when it runs, exactly as its scan does.
 -- (Inside a DO block the prepared statement runs through SQL's EXECUTE;

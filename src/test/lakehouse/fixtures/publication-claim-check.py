@@ -158,8 +158,9 @@ def live_legacy(db):
         assert sql(db, "SELECT lakehouse.publish_staged('mixed')") == "0"
         assert sql(db, f"SELECT count(*) FROM {SEG} WHERE seg_id=27 AND NOT published") == "1"
         assert trino(f"SELECT id FROM {table} ORDER BY id") == "42"
-        reported = sql(db, f"SELECT published_snapshot_id FROM {SEG} "
-                       "WHERE relid='mixed'::regclass AND published")
+        reported = sql(db, "SELECT base_snapshot_id FROM lakehouse.managed_tables "
+                       "WHERE relid='mixed'::regclass")
+        assert sql(db, f"SELECT string_agg(seg_id::text, ',') FROM {SEG} WHERE relid='mixed'::regclass") == "27"
         after = observe(route, remote, int(reported))
         assert int(reported) not in initial and after == initial | {int(reported)}
         print("legacy: staged=2 published=1 bound_pending=1 stale=40001 Trino=[42] new_snapshots=1")

@@ -78,6 +78,7 @@ OFF. Dependency-free (stdlib only).
 import http.client
 import json
 import os
+import pathlib
 import re
 import subprocess
 import uuid
@@ -293,6 +294,7 @@ INSERT INTO t_att VALUES (3, 'three');
         # 7. ... and rotated, the head is adoptable: the published rows read at once
         assert q(DST, "SELECT lakehouse.adopt_base('t_att'::regclass);") == str(restored_snapshot)
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,2,2,3"
+        psql(DST, pathlib.Path(__file__).with_name("published-segments.sql").read_text())
         psql(DST, load)
         assert q(DST, "SELECT lakehouse.publish_table('t_att'::regclass);").endswith(",published)")
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_att;") == "1,1,1,2,2,2,3,3"
@@ -304,7 +306,7 @@ INSERT INTO t_att VALUES (3, 'three');
         # the carrier by ancestry: the base is an explicit pointer (extension
         # 1.38), not whatever the ledger's largest published id happens to be
         psql(DST, f"""
-UPDATE lakehouse.lakehouse_delta_segments SET published = false
+UPDATE lh_test.segments SET published = false
  WHERE relid = 't_att'::regclass AND published_snapshot_id = {head};
 UPDATE lakehouse.managed_tables SET base_snapshot_id = {restored_snapshot}
  WHERE relid = 't_att'::regclass;

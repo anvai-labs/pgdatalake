@@ -122,7 +122,7 @@ reset_lag() {
     psql_run -q -c "SELECT pg_reload_conf()" >/dev/null || true
 }
 CAUSE_FILE=$(mktemp)
-trap 'reset_lag; rm -f "$CAUSE_FILE"' EXIT
+trap 'reset_lag; psql_run -q -c "DROP SCHEMA IF EXISTS lh_test CASCADE" || true; rm -f "$CAUSE_FILE"' EXIT
 # the failed-publish lines for one relation written after log line $1
 failed_lines() {
     tail -n +$(($1 + 1)) "$SERVER_LOG" | grep -c "publish of $2 failed" || true
@@ -131,6 +131,7 @@ failed_lines() {
 echo "== publisher reload, order, cause and floor =="
 [ -f "$SERVER_LOG" ] || { echo "FAIL: no server log at the given path"; exit 1; }
 psql_run -q -c "CREATE EXTENSION IF NOT EXISTS lakehouse"
+psql_run -q -f "$(dirname "$0")/published-segments.sql"   # lh_test.segments: the ledger with what a publish deleted
 reset_lag
 LAG=$(psql_val "SHOW lakehouse.publish_max_lag")
 [ "$LAG" = "10min" ] || { echo "FAIL: the server must start with lakehouse.publish_max_lag=600, it shows $LAG"; exit 1; }
@@ -216,7 +217,7 @@ set_lag 1
     || { echo "FAIL: the reload did not change lakehouse.publish_max_lag"; exit 1; }
 deadline=$(( $(date +%s) + RELOAD_WAIT ))
 while [ "$(psql_val "SELECT count(*) = 4 AND bool_and(published AND published_snapshot_id IS NOT NULL)
-        FROM lakehouse.lakehouse_delta_segments
+        FROM lh_test.segments
         WHERE relid IN ('pub_reload_a'::regclass, 'pub_reload_b'::regclass, 'pub_reload_c'::regclass)")" != "t" ]; do
     [ "$(date +%s)" -ge "$deadline" ] && { echo "FAIL: the worker did not follow the reload within ${RELOAD_WAIT}s"; exit 1; }
     sleep 1

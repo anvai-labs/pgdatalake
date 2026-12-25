@@ -93,7 +93,7 @@ def check_rewrite(db, name, path, n, s3):
     assert digest(db, pinned, n) == before
     if name == "managed":
         old_ledger = ledger(db)
-        assert base(db) == pin and len(old_ledger.splitlines()) == n
+        assert base(db) == pin and old_ledger == "", old_ledger    # published rows are deleted
 
     def check_unchanged():
         actual = catalog("GET", path)

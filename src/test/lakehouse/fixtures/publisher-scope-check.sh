@@ -158,6 +158,7 @@ echo "== publisher-scope acceptance: $REMTBL_IN (opted in) vs $REMTBL_OUT (unset
 # the server may be a fresh cluster (CI's scope-smoke is): the extension and
 # its ledger must exist before anything touches them
 psql_run -q -c "CREATE EXTENSION IF NOT EXISTS lakehouse"
+psql_run -q -f "$(dirname "$0")/published-segments.sql"   # lh_test.segments: the ledger with what a publish deleted
 rest drop "$REMTBL_IN" || true
 rest drop "$REMTBL_OUT" || true
 rest create "$REMTBL_IN"
@@ -215,20 +216,20 @@ psql_run -q -c "SELECT lakehouse.start_publisher()" >/dev/null
 UNPUB=$(psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments
     WHERE relid = 'pub_scope_out'::regclass AND NOT published")
 [ "$UNPUB" = "1" ] || { echo "FAIL: expected scope_out to hold 1 unpublished segment, got $UNPUB"; exit 1; }
-SEGS=$(psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_scope_in'::regclass")
+SEGS=$(psql_val "SELECT count(*) FROM lh_test.segments WHERE relid = 'pub_scope_in'::regclass")
 [ "$SEGS" = "1" ] || { echo "FAIL: expected 1 segment in scope_in, got $SEGS"; exit 1; }
 echo "staged: scope_out 1 unpublished segment, scope_in 1 segment, + 1 orphan row OK"
 
 # --- first cycle: scope_in flips WITH a catalog-accepted snapshot id ----------
 wait_until "$SCOPE_WAIT" "SELECT count(*) = 1 AND bool_and(published AND published_snapshot_id IS NOT NULL)
-    FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_scope_in'::regclass" \
+    FROM lh_test.segments WHERE relid = 'pub_scope_in'::regclass" \
     "worker did not publish the opted-in table"
 echo "worker published the opted-in table OK (ledger flipped with snapshot id)"
 
 # --- positive second-cycle control: another segment must flip too ------------
 psql_run -q -c "INSERT INTO pub_scope_in VALUES (4, 'in-three')"
 wait_until "$SCOPE_WAIT" "SELECT count(*) = 2 AND bool_and(published AND published_snapshot_id IS NOT NULL)
-    FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_scope_in'::regclass" \
+    FROM lh_test.segments WHERE relid = 'pub_scope_in'::regclass" \
     "worker did not run a second discovery+publish cycle"
 echo "second cycle proven: a later segment in scope_in was published too OK"
 # the worker is alive and registered, not merely "was alive once"
@@ -273,6 +274,7 @@ SET search_path = public, pg_catalog;
 SELECT lakehouse.start_publisher();
 RESET search_path;
 DROP FUNCTION public.pub_scope_count CASCADE;
+DROP SCHEMA lh_test CASCADE;
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
 EOF
 rest drop "$REMTBL_IN"
