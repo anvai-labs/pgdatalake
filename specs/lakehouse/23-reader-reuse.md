@@ -277,13 +277,15 @@ I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
 (§9; spec 21's Superseded section has the entry), and so did
 `lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
-there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). I4 binds every later setting.
+there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). `lakehouse.validation_max_age` left it for table metadata on 2026-12-24, by the owner's decision of 2026-12-22, and departs from I1 for those objects within the age ([§6](#checks-that-count-for-a-while--2026-12-24)). I4 binds every later setting.
 
 Three rules make the reuse tiers satisfy them:
 
 - **R1 — a shared handle only removes re-reads.** A key or range not yet
   read in the handle's context is always a cache miss and always reaches the
-  provider. Sharing one handle inside a statement removes no provider
+  provider, except a manifest or a uniquely named `metadata.json` whose
+  earlier check still counts ([§6](#checks-that-count-for-a-while--2026-12-24)).
+  Sharing one handle inside a statement removes no provider
   decision for an object that statement has not read.
 - **R2 — a scope serves only its statement, and only while that statement
   runs.** It is entered before the previous `ExecutorStart` hook and left
@@ -294,8 +296,10 @@ Three rules make the reuse tiers satisfy them:
   pointer is re-read every statement, except where the backend keeps the
   table's answer within `lakehouse.table_max_age` and no commit of this
   instance has been sent since ([§4](#table-answers-across-statements--2026-12-22)).
-  A conditional GET decides whether cached bytes may be reused. A refusal
-  fails closed.
+  A conditional GET decides whether cached bytes may be reused; for a
+  uniquely named `metadata.json` and manifests one sent within
+  `lakehouse.validation_max_age` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)).
+  A refusal fails closed.
 
 ## 4. Slice 1 — statement scope (implemented)
 
@@ -399,7 +403,9 @@ since 2026-12-18 the load-table answer may be the one the statement's own
 planning cycle received in the same client message, moments before or, for
 a scan that opens at its first fetch, earlier; and since 2026-12-22 the
 load-table answer may be one the backend kept within
-`lakehouse.table_max_age`, "Table answers across statements"; see below), and nothing that
+`lakehouse.table_max_age`, "Table answers across statements"; see below;
+and since 2026-12-24 stored metadata may be served by a check made within
+`lakehouse.validation_max_age`, [§6](#checks-that-count-for-a-while--2026-12-24)), and nothing that
 runs between a cursor's fetches changes what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
@@ -483,7 +489,8 @@ or on, empties it: off, no walk routes by an older answer; on again, what
 it held may be old. What a statement does for itself is unchanged: its
 first scan of a table loads the table (or takes the answer its own
 planning cycle received, or one the backend kept, below) and reads the metadata and the manifests
-afresh ("What changes for rows" above).
+through its own handle, afresh but for what an earlier check covers ("What
+changes for rows" above).
 
 A kept answer can go stale, and two rules bound that. A load-table request
 that fails drops what the backend kept. When it failed under a
@@ -551,7 +558,8 @@ answers to the cached plan that runs next.
 
 A statement that adopted them takes each answer once, when its first scan
 of that table opens, and reads `metadata.json` at that pointer through its
-own handle: every first read still reaches the provider (I1). A foreign
+own handle: every first read still reaches the provider (I1), except where
+an earlier check counts ([§6](#checks-that-count-for-a-while--2026-12-24)). A foreign
 scan of rows opens at executor start, and so does the parallel-aware
 leader of a managed scan; a serial managed scan opens at its first fetch,
 and so does a foreign table's whole-table count. A count the count path
@@ -589,7 +597,10 @@ the direct count always did. PostgreSQL takes such a statement's snapshot
 at the DECLARE or the Bind. The answers end with the statement, at the
 latest with its transaction.
 A pointer whose metadata can no longer be read is loaded afresh, whatever
-the error; a failure a fresh load cannot cure (refused storage
+the error. *(Amended 2026-12-24: so is a table that cannot be planned at that
+pointer, a manifest list or a manifest gone among the reasons. The table may
+have been replaced since the planning, and stored metadata served without a
+request ([§6](#checks-that-count-for-a-while--2026-12-24)) does not show it.)* A failure a fresh load cannot cure (refused storage
 credentials, a corrupt file) thus costs one more load-table request and a
 second read, and the second error is the one reported. Data files expired
 between the planning and the first fetch fail the read as they would fail
@@ -808,18 +819,23 @@ the request that returned the answer was sent.
 planned from a kept answer (its metadata or manifests are gone, or its
 metadata lacks the snapshot the selector names), or when the kept schema
 lacks a column of a name the scan reads, the answer is dropped and the table is loaded
-and planned once more in the same statement. The catalog's own answer is
-final. A table whose local definition names a column the catalog's schema
+and planned once more in the same statement. An answer to the statement's
+own request is final; one its planning cycle received is not, when the table
+cannot be planned from it. A table whose local definition names a column the catalog's schema
 does not have therefore costs one load-table request in each statement that
 reads that column. When an earlier scan of the statement already planned
-from the kept answer, only a scan that names its snapshot by id is planned
+from the kept answer, or from the one its planning cycle received, only a scan that names its snapshot by id is planned
 again; any other, one of a tag or a time included, would read another
 snapshot than the earlier scan did, so its error stands. What only the rows
 show fails the statement as well: a column another engine replaced under
 its old name with another type, or a data file expired after the scan was
-planned. An error does not repeat for the age, though: a statement that
-fails or is cancelled while it is planned, started or run drops every answer
-the backend keeps, so the next one asks the catalog. A utility command that
+planned, or deleted ahead of its snapshot's manifest list
+([§6](#checks-that-count-for-a-while--2026-12-24)). An error does not repeat for the age, though: a statement that
+fails or is cancelled while it is planned, started or run, its immediate AFTER
+triggers and constraint checks included, drops every answer
+the backend keeps, so the next one asks the catalog. A deferred constraint or
+constraint trigger that fails as the transaction commits drops nothing: the
+statement had already run. A utility command that
 fails drops nothing of its own: it used no kept answer. A transaction that ends with `ROLLBACK`, or a
 `ROLLBACK TO SAVEPOINT`, drops nothing: no statement failed.
 
@@ -1027,8 +1043,8 @@ runs on a cluster of its own, and `fdw-direct-write-check.py`, whose
 lost-reply case holds too, runs after every fixture that needs a kept
 answer.
 
-What remains: the metadata objects read at a kept pointer are still
-validated (§6) when `lakehouse.validation_max_age` does not cover them.
+The metadata objects read at a kept pointer are validated ([§6](#checks-that-count-for-a-while--2026-12-24))
+when `lakehouse.validation_max_age` does not cover them.
 The executor batch is still the next step for a first statement.
 [Table answers](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/table_answers.rs) ·
 [Epoch](../../src/backend/access/lakehouse/catalog_epoch.c)
@@ -1120,7 +1136,7 @@ exactly what it was, pinned by the same tests. The setting is a per-scan
 snapshot taken when the scan's plan is prepared: a parallel worker opens
 its files with the leader's value, which the exported plan carries (§4),
 and a scan opened outside the executor reads it too. Rows, plans and
-digests do not depend on it (I2). A first read of any object still reaches
+digests do not depend on it (I2). A first read of any data file still reaches
 the provider (I1, R1): the footer's tail range stands where the HEAD
 stood. Bound and scoped reads open their objects as the seam in §4 says.
 The format 2 deletion-vector path and the Parquet delete files, read
@@ -1208,12 +1224,16 @@ the table at its first fetch; any other count over a foreign table is a
 scan like any other, and takes that answer at executor start. A plan run
 again visits the catalog as before.)* *(Amended 2026-12-22: within
 `lakehouse.table_max_age` either may use the load-table answer the backend
-kept instead, §4, "Table answers across statements".)* Within a handle the normal block cache
+kept instead, §4, "Table answers across statements".)* *(Amended 2026-12-24:
+within `lakehouse.validation_max_age` a check that this backend made under
+the same credentials, planning's included, stands for a new one of a manifest
+and of a uniquely named `metadata.json`; the manifest list is asked about by
+every handle, [below](#checks-that-count-for-a-while--2026-12-24).)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
 with the default `auto`. This is a transport choice. Each retained eligible
-object still costs one GET on a match. Use the same length rule as
+object that is asked about still costs one GET on a match. Use the same length rule as
 [21a](modules/21a-instance-ranges.md#choosing-the-validation-range).
 Request bytes 0 through 2047 for lengths above 2048, otherwise byte zero.
 Empty objects require a whole read. Budget 2047 additional response bytes
@@ -1230,6 +1250,73 @@ into a proof. Denied and missing objects evict
 and fail. Propagate interruption and transport errors. No stale fallback.
 Keep the default one-byte `auto`, explicit 304 `validate`, `off`, cache
 disablement, admission and eviction policies unchanged.
+
+### Checks that count for a while · 2026-12-24
+
+Within `lakehouse.validation_max_age` (300 seconds by default) of the last
+request that showed a stored manifest or `metadata.json` current, a read
+serves the stored bytes and sends no request, in every mode of
+`lakehouse.reuse_metadata` that stores metadata (`off` stores none).
+
+**A `metadata.json` counts only when its name holds a UUID.** Such a name is
+never used twice. `v3.metadata.json` may be: a table dropped and created again
+can answer it with other content (§1), so every handle asks about it as
+before. The common catalogs and engines write a UUID into the name.
+
+**The manifest list is always asked about.** Each handle that reads a table
+sends one small request for the snapshot's manifest list, whatever its age.
+An engine that expires a snapshot deletes that list, so a statement that
+starts from a kept table answer, or from the one its planning received,
+still finds out, and loads the table again (§4, "A kept answer fails no
+read"). The same request carries the reader's
+credentials, so a revoked storage grant is refused in the next statement,
+one that the manifests alone could answer included. A table without a
+snapshot has no list: within the age a statement reads it as empty and asks
+the object store nothing, a revoked grant notwithstanding. Data files are checked by
+each handle as before.
+
+A check of the other objects counts only while all of these hold.
+
+- **It is young enough.** The age runs from the moment before the request was
+  sent, a fetch or a validation. A read it saved does not renew it. The age
+  used is at most ten minutes, the ceiling of `lakehouse.table_max_age`.
+- **The instance's write epoch has not moved since** (§4, "What ends a kept
+  answer"). Each commit request or table creation this instance sends moves
+  it. So does a fresh catalog answer that shows another engine's commit to a
+  table whose kept answer could still have been used. Either ends every
+  check, of every table, in every backend. A commit of unknown outcome holds
+  checks off as it holds table answers off.
+- **The statement may use a kept answer** (§4, "A kept answer serves a plain
+  `SELECT` only"). Writes ask for every object, and so does every read of a
+  transaction that has written a managed table. An `INSERT` into a foreign
+  table changes nothing its own transaction reads before the commit, so the
+  reads after it may use a check.
+- **It was made for the same storage credentials, endpoint and key.**
+- **Nothing has gone wrong since, and the setting is the same.** Each of
+  these ends every check: a statement that fails while it is planned, started
+  or run (a deferred constraint fails later, at the commit, and ends none:
+  §4); a lookup's load-table request that fails, one of several sent
+  together included, although the statement then follows a moved route and
+  succeeds; a kept table answer, or the one planning received, that did not
+  serve; a
+  change of
+  `lakehouse.validation_max_age`, of `lakehouse.cache_catalog_config` or of
+  `lakehouse.catalog_config_ttl`. A change of `lakehouse.table_max_age` drops
+  the kept answers (§4) and no check.
+
+The catalog's answer still decides which metadata is read, so a new pointer
+is followed at once. The setting costs this: a storage policy that comes to
+refuse `metadata.json` or a manifest but not the list is seen for them once
+the age has passed, and so is either object deleted alone. An engine that
+deletes a snapshot's files before its list leaves a short time in which the
+list still answers. A statement that starts then from a kept answer, or from
+the one its planning received, can fail at a deleted data file (§4), at any
+`lakehouse.table_max_age`; the next one asks.
+
+Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
+write epoch (§4) and always ask. `validations_skipped` in
+`lakehouse.request_stats()` counts the requests not sent.
+[Rule](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/metadata_age.rs)
 
 ### Bounded manifest validation
 
@@ -1250,7 +1337,9 @@ Bound reads, replacement, per-open handles, ordinary cold reads,
                            mismatch -> discard -> checked whole read
 
 Stop a window at an unknown spec, invalid path, different handle,
-duplicate key, handle hit or missing eligible validator. Use the same
+duplicate key, handle hit, missing eligible validator, or a manifest whose
+earlier check still counts ([above](#checks-that-count-for-a-while--2026-12-24)),
+which needs no request. Use the same
 partition spec index for admission and decoding. If the table omits
 all specs, [spec 06](06-execution.md) admits only implicit ID zero.
 Check every child against the table root before issuing its GET. Only overlap
@@ -1303,7 +1392,9 @@ either of its arms.
 **Explicit validate mode.** A handle's first read of a metadata object it reads
 through an unbound S3 location (`metadata.json`, a manifest list, a
 manifest) is, when an earlier statement through the same principal stored
-that object, a one-byte conditional GET: `GET` with `Range: bytes=0-0` and
+that object and no check of it still counts
+([above](#checks-that-count-for-a-while--2026-12-24)), a one-byte conditional
+GET: `GET` with `Range: bytes=0-0` and
 `If-None-Match: <etag>`, signed with the handle's credentials. A 304 serves
 the stored bytes; a 206 fetches the whole object again and replaces the
 entry; 401 and 403 fail closed and drop the entry; 404 drops it and raises
@@ -1312,7 +1403,8 @@ is unqualified for conditional requests: the plain fetch follows and the
 object is never filled again. No other answer serves stored bytes.
 
 The mode cuts bytes and parse time, not request count. Each stored object
-still costs one request per handle that reads it, a one-byte probe where it
+still costs one request per handle that reads it (but see
+[§6](#checks-that-count-for-a-while--2026-12-24)), a one-byte probe where it
 was a whole GET; the catalog walk is unchanged, and the catalog pointer is
 re-read by every statement (R3), so another engine's commit is a plain walk
 of the objects it names. *(Amended 2026-12-22: unless the backend keeps the
@@ -1347,8 +1439,9 @@ that probe again.
 **How a validated entry meets the block cache** (`reuse/validate.rs`). The
 validator sits where the metadata reads were: `metadata.json` in the
 statement's observation (`CatalogClient::observe`), through
-`reuse::validate::read_pointer_target`, and the manifest list and each
-manifest in `plan_snapshot`, through `reuse::validate::read`. With the
+`reuse::validate::read_pointer_target`, and in `plan_snapshot` the manifest
+list, through `reuse::validate::read_list`, and each manifest, through
+`reuse::validate::read`. With the
 setting off, or through a handle without an authority, each is the read it
 was: a manifest list and a manifest the cached read of spec 15 §6.2;
 `metadata.json` the uncached read of spec 15 §2a's correction, a GET on
@@ -1367,16 +1460,16 @@ to a later read of the same statement, as the other two kinds are. That is
 one snapshot per statement (§4, "What changes for rows"): every scan of a
 statement observes the table as its first scan did, and the statement's
 first read of the pointer's target reached the provider, by its fetch or by
-its probe. A client that binds no statement (a token provider's) leaves no
+its probe, or an earlier probe still counted ([§6](#checks-that-count-for-a-while--2026-12-24)). A client that binds no statement (a token provider's) leaves no
 observation in the scope and walks again inside the statement, through the
 statement's handle: its second walk reads the pointer's target from that
 handle, and sees the first walk's snapshot. The next statement's first read
-asks again. With the setting off the same second walk fetches, and sees
+asks again, or an earlier check counts. With the setting off the same second walk fetches, and sees
 what the provider serves now.
 
 **The store is independent of `lakehouse.cache_enabled`.** With the cache
 off nothing is kept under the handle, so every read of a stored object is
-its own probe. Under the statement scope the scans after the first of one
+its own probe, where no earlier one counts. Under the statement scope the scans after the first of one
 table plan from the shared observation and read its manifest list and
 manifest again: three scans of a one-manifest table make seven probes where
 the cache on makes three (one per object, and two more per later scan),
@@ -1821,10 +1914,11 @@ Embedded Python accepts `ReaderCache(..., validation_max_age=seconds)`,
 budget. PostgreSQL exposes `lakehouse.validation_max_age` with ordinary
 system, role, session and transaction-local settings. Its default comes from
 the same core constant. The ordinary FDW and managed adapters have no
-host-issued data access lease. On them the setting selects the additional
+host-issued data access lease. On them the setting decides how long a check
+of table metadata counts ([§6](#checks-that-count-for-a-while--2026-12-24)), and selects the additional
 `hits_configured` and `conflicts_configured` window in the optional study;
-provider checks still run. A numeric preference alone never authorizes
-cross-statement data reuse.
+provider checks of data still run. A numeric preference alone never authorizes
+cross-statement reuse of data files.
 
 [Core policy and grant](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validation_lease.rs) ·
 [SQL setting](02-sql-surface.md#validation-max-age)
@@ -1856,8 +1950,9 @@ reuse S1's assembled scan inventory as though it were S2's.
 On the current automatic S3 path, the first observation of qualified manifest
 bytes fetches the body. A later independent opening can still send a one-byte
 GET for that body. `reuse_metadata = off` turns off cross-statement metadata
-reuse and can fetch the full body again. A future manifest access lease would
-bound how long a successful access check may be reused. The Parquet shadow
+reuse and can fetch the full body again. *(Amended 2026-12-24:
+`lakehouse.validation_max_age` bounds how long a successful check is reused,
+and within it that GET is not sent, [§6](#checks-that-count-for-a-while--2026-12-24).)* The Parquet shadow
 does not change any manifest request. The [append fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
 exercises a catalog commit that carries one manifest forward and adds another.
 
@@ -1886,6 +1981,9 @@ request price, so on the rig the transport choice is a latency choice only.
 Cross-statement reuse validates before it serves (R3): a handle's first read
 of an object it did not read itself costs one provider request under its own
 credentials, and the stored bytes are served only on that request's answer.
+*(Amended 2026-12-24: within `lakehouse.validation_max_age` the answer to an
+earlier request serves for manifests and a uniquely named `metadata.json`,
+[§6](#checks-that-count-for-a-while--2026-12-24).)*
 Today that request is a one-byte ranged GET (`auto`) or a 2 KiB `If-Match`
 range (`auto_prefix`). It establishes two things at once:
 
@@ -2455,6 +2553,17 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-24
+
+Until this date `lakehouse.validation_max_age` changed no request on an
+ordinary PostgreSQL attachment: it only chose a window of the validation-age
+study, and "A numeric preference alone never authorizes cross-statement data
+reuse" covered metadata too. §6's "one small request per handle" for every
+stored metadata object held in every statement. Both still hold with the
+setting at zero, and for data files, manifest lists and other names of `metadata.json` at any setting. For a
+uniquely named `metadata.json` and manifests the owner decided otherwise on 2026-12-22: at
+300 seconds by default a recent check stands for a new one ([§6](#checks-that-count-for-a-while--2026-12-24)).
 
 ## Superseded · 2026-12-22
 

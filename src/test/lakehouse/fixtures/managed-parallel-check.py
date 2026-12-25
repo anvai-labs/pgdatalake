@@ -1636,7 +1636,8 @@ def exercise(db, directory):
         metadata = tuple(f"/{location.removeprefix('s3://')}/{name}"
                          for name in ("metadata.json", "snap.avro", "data.avro"))
         validate = ("SET lakehouse.stats_source = 'recorded'; "
-                    "SET lakehouse.reuse_metadata = 'validate'; ")
+                    "SET lakehouse.reuse_metadata = 'validate'; "
+                    "SET lakehouse.validation_max_age = 0; ")
         n0 = len(calls)
         analyzed_validate = sql(db, SERIAL + validate + SCAN + "; " + PARALLEL + validate +
                                 "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + SCAN)

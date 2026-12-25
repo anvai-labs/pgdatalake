@@ -771,13 +771,15 @@ reader_scope_exec_run(QueryDesc *queryDesc, ScanDirection direction, uint64 coun
 
 /*
  * The executor's last phase is the statement's too: it runs AFTER triggers,
- * and a modifying CTE the query did not read to its end.
+ * immediate foreign key checks among them, and a modifying CTE the query did
+ * not read to its end.
  */
 static void
 reader_scope_exec_finish(QueryDesc *queryDesc)
 {
 	uint64		statement = 0;
 	int			i = query_scope(queryDesc);
+	volatile bool finished = false;
 
 	if (i >= 0)
 	{
@@ -790,9 +792,12 @@ reader_scope_exec_finish(QueryDesc *queryDesc)
 			prev_scope_finish_hook(queryDesc);
 		else
 			standard_ExecutorFinish(queryDesc);
+		finished = true;
 	}
 	PG_FINALLY();
 	{
+		if (!finished)
+			pg_datalake_core_table_answers_drop();	/* see the run hook */
 		if (statement != 0)
 			set_scope_running(statement, false);
 	}

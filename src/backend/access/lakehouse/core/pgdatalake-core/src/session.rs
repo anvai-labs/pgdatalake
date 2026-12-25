@@ -961,8 +961,10 @@ impl CatalogClient {
     /// manifests it names, or committed the snapshot or the column the scan
     /// asks for. Then, and when the observed schema has no column of one of
     /// the names in `columns`, the kept answer is dropped and the table is
-    /// loaded and planned once more. A plan from the catalog's own answer is
-    /// final.
+    /// loaded and planned once more. So is a table that cannot be planned at
+    /// the pointer the planning cycle was given: it may have been replaced
+    /// since, and the stored `metadata.json` need not show it (spec 23 §6).
+    /// A plan from an answer to the statement's own request is final.
     ///
     /// When an earlier scan of the statement already took the observation,
     /// only a scan of a snapshot named by its id (`pinned`,
@@ -982,14 +984,11 @@ impl CatalogClient {
         let shared = key.as_ref().and_then(scope::observation).is_some();
         let observation = self.observe(namespace, table)?;
         let first = plan(&observation);
-        if !observation.kept() {
-            return first.map(|plan| (observation, plan));
-        }
         let outdated = match &first {
-            Ok(_) => !observation.has_columns(columns),
+            Ok(_) => observation.kept() && !observation.has_columns(columns),
             // the host cancelled the read: nothing about the answer
             Err(crate::storage::StorageError::ReadInterrupted) => false,
-            Err(_) => true,
+            Err(_) => !observation.asked(),
         };
         if !outdated {
             return first.map(|plan| (observation, plan));
@@ -1063,7 +1062,8 @@ impl CatalogClient {
         let observed = self.observation_key(namespace, table);
         let kept = observed.as_ref().is_some_and(table_answers::holds);
         let (lt, s3) = self.load(namespace, table)?;
-        match Self::observe_loaded(&lt.metadata_location, &s3, keep, kept) {
+        let source = Self::kept_or_asked(kept);
+        match Self::observe_loaded(&lt.metadata_location, &s3, keep, source) {
             Ok(observation) => Ok((lt, s3, observation)),
             Err(error) => {
                 // a pointer that cannot be read is never kept; one that was
@@ -1075,7 +1075,12 @@ impl CatalogClient {
                     return Err(error);
                 }
                 let (lt, s3) = self.load(namespace, table)?;
-                let observation = Self::observe_loaded(&lt.metadata_location, &s3, keep, false)?;
+                let observation = Self::observe_loaded(
+                    &lt.metadata_location,
+                    &s3,
+                    keep,
+                    scope::PointerSource::Asked,
+                )?;
                 Ok((lt, s3, observation))
             }
         }
@@ -1096,8 +1101,10 @@ impl CatalogClient {
     {
         let key = self.statement_key;
         // a refused or missing table: whatever this backend learned of the
-        // catalog is not trusted by the next statement
+        // catalog is not trusted by the next statement, and no check of
+        // stored metadata counts any more (spec 23 §6)
         Self::forget(key);
+        crate::reuse::metadata_age::end_all();
         // The config was lent or kept, not asked for now, and the catalog
         // does not know the route: it may have moved the route since. Ask
         // once more and load again; a second answer is the catalog's. A
@@ -1181,6 +1188,16 @@ impl CatalogClient {
         Ok(config)
     }
 
+    /// The source of a load's pointer: the answer the backend had `kept`, or
+    /// the catalog's.
+    fn kept_or_asked(kept: bool) -> scope::PointerSource {
+        if kept {
+            scope::PointerSource::Kept
+        } else {
+            scope::PointerSource::Asked
+        }
+    }
+
     /// The table as this statement observed it, from a load already made:
     /// metadata.json read at the load's metadata pointer, as `fetch_metadata`
     /// reads it.
@@ -1188,17 +1205,18 @@ impl CatalogClient {
         metadata_location: &str,
         s3: &S3Options,
         key: Option<[u8; 32]>,
-        kept: bool,
+        source: scope::PointerSource,
     ) -> Result<Arc<scope::TableObservation>, crate::storage::StorageError> {
         let (io, location, authority) = scope::storage_handle(metadata_location, s3)?;
         // metadata.json, the pointer's target (spec 23 §6): with the setting
         // off a GET on every read, as `fetch_metadata` reads it; with
         // `lakehouse.reuse_metadata = validate` the provider is asked, for
-        // one byte, before bytes an earlier statement stored are served.
+        // one byte, before bytes an earlier statement stored are served,
+        // unless an earlier check of them still counts.
         let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
         let md = crate::storage::parse_metadata(bytes)?;
         let observation =
-            Arc::new(scope::TableObservation::new(md, s3.clone(), authority).with_kept(kept));
+            Arc::new(scope::TableObservation::new(md, s3.clone(), authority).with_source(source));
         if let Some(key) = key {
             scope::remember_observation(key, Arc::clone(&observation));
         }
@@ -1221,15 +1239,21 @@ impl CatalogClient {
         // (spec 23 §4); the metadata is read here all the same. A pointer
         // that cannot be read any more is asked for afresh.
         if let Some(planned) = key.as_ref().and_then(scope::take_plan_load) {
-            match Self::observe_loaded(&planned.pointer, &planned.s3, key, planned.kept) {
-                Ok(observation) => return Ok(observation),
-                // the backend's own copy may still name the same pointer
-                Err(_) if planned.kept => {
-                    if let Some(key) = key.as_ref() {
-                        table_answers::forget(key);
-                    }
-                }
-                Err(_) => {}
+            let source = if planned.kept {
+                scope::PointerSource::Kept
+            } else {
+                scope::PointerSource::Planned
+            };
+            if let Ok(observation) =
+                Self::observe_loaded(&planned.pointer, &planned.s3, key, source)
+            {
+                return Ok(observation);
+            }
+            // No check of stored metadata counts any more (spec 23 §6), and
+            // the backend's own copy may still name the same pointer.
+            crate::reuse::metadata_age::end_all();
+            if let Some(key) = key.as_ref().filter(|_| planned.kept) {
+                table_answers::forget(key);
             }
         }
         self.load_observed(namespace, table, key)
@@ -1361,12 +1385,16 @@ impl CatalogClient {
         // metadata does not have the snapshot the selector names: drop it
         // and walk the table afresh. A pointer the catalog has just given
         // that cannot be read fails the walk, and is not kept either.
-        let first = Self::observe_loaded(&lt.metadata_location, &s3, None, was_kept).and_then(
-            |observation| {
-                let plan = observation.plan(selector, None)?;
-                Ok((observation, plan))
-            },
-        );
+        let first = Self::observe_loaded(
+            &lt.metadata_location,
+            &s3,
+            None,
+            Self::kept_or_asked(was_kept),
+        )
+        .and_then(|observation| {
+            let plan = observation.plan(selector, None)?;
+            Ok((observation, plan))
+        });
         let (lt, observation, plan) = match first {
             Ok((observation, plan)) => (lt, observation, plan),
             Err(error) => {

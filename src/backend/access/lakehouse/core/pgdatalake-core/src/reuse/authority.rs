@@ -16,7 +16,8 @@ pub(crate) enum ReadAuthority {
     PerOpen,
     /// The objects of one bucket are read through clones of a handle the
     /// provider already admitted. A key or range not yet read through that
-    /// handle is still a cache miss and still reaches the provider (R1).
+    /// handle is still a cache miss and still reaches the provider (R1),
+    /// unless an earlier check of stored metadata counts (`metadata_age`).
     #[cfg(feature = "host-integration")]
     Shared {
         handle: Arc<StorageIo>,

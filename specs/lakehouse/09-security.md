@@ -163,7 +163,8 @@ share only if they present the same catalog token and the same storage
 credentials; to the catalog and the store that is one principal, whichever
 PostgreSQL logins present it. A client whose token comes from a token provider
 shares nothing. The provider still decides every first read of a key or range
-(spec 21 I1, spec 23 R1). With the manifest-length open off every file open
+(spec 21 I1, spec 23 R1), except for stored metadata as amended on
+2026-12-24 (next section). With the manifest-length open off every file open
 sends its length probe; with `lakehouse.skip_file_head = on` (2026-12-05,
 spec 23 §5) the probe is gone and the handle's first read is the footer's
 tail range, which still reaches the provider under the same credentials and
@@ -196,9 +197,23 @@ bucket and its key, as the statement scope's handle key is. No credential
 is kept. Nothing is shared across credentials, endpoints or buckets; a
 bound read's handles have no entry in it, and the managed cut's
 authorization flow is not changed. Stored bytes are never served without the
-provider's 304 on a one-byte conditional GET signed by the same credentials:
+provider's 304 on a one-byte conditional GET signed by the same credentials
+(amended below):
 the provider decides every handle's first read of a stored object as it
 decided every read before (spec 21 I1). A 401 or 403 on that probe fails the
 statement and drops the entry; a 404 does the same as not-found; an answer
 that is not a validator's never serves stored bytes. With the setting off
 (default) nothing crosses a statement.
+
+*(Amended 2026-12-24.)* On PostgreSQL 19 and in the fork a recent answer of
+the provider for `metadata.json` or a manifest stands for a new one within
+`lakehouse.validation_max_age` (300 seconds by default, ten minutes at most
+in effect), for the same credentials and for plain `SELECT`s only
+([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
+Each handle still asks about the snapshot's manifest list and every data
+file, so a revoked grant is refused in the next statement. The exception is
+a table without a snapshot, which has no list: it reads as empty until the
+age has passed. A policy that
+refuses only `metadata.json` or single manifests is seen for those once the
+age has passed. Any role may set the age for itself: it is a cost setting,
+not an access control.

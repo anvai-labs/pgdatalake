@@ -136,13 +136,23 @@ pub(crate) struct CatalogBootstrap {
     pub(crate) rest: RestCatalog,
 }
 
+/// Where a statement had the pointer it observed a table at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerSource {
+    /// The catalog's answer to the statement's own request.
+    Asked,
+    /// The catalog's answer to the planning cycle: as old as the plan.
+    Planned,
+    /// An answer the backend had kept.
+    Kept,
+}
+
 /// One table as a statement observed it.
 pub(crate) struct TableObservation {
     metadata: Arc<TableMetadata>,
     s3: S3Options,
     authority: ReadAuthority,
-    /// Whether its pointer came from an answer the backend had kept.
-    kept: bool,
+    source: PointerSource,
 }
 
 impl TableObservation {
@@ -151,20 +161,26 @@ impl TableObservation {
             metadata: Arc::new(metadata),
             s3,
             authority,
-            kept: false,
+            source: PointerSource::Asked,
         }
     }
 
-    /// Record that the pointer came from an answer the backend had kept.
-    pub(crate) fn with_kept(mut self, kept: bool) -> Self {
-        self.kept = kept;
+    /// Record where the pointer came from.
+    pub(crate) fn with_source(mut self, source: PointerSource) -> Self {
+        self.source = source;
         self
     }
 
     /// Whether the catalog may name a newer pointer: this one came from an
     /// answer the backend had kept.
     pub(crate) fn kept(&self) -> bool {
-        self.kept
+        self.source == PointerSource::Kept
+    }
+
+    /// Whether the statement asked the catalog for the pointer itself. The
+    /// table may have been replaced since any other answer.
+    pub(crate) fn asked(&self) -> bool {
+        self.source == PointerSource::Asked
     }
 
     /// Plan a scan of the observed table. A selector resolves inside the

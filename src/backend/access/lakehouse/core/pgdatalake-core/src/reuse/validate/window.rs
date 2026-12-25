@@ -1,8 +1,9 @@
 //! Bounded checks for one manifest walk (spec 23 §6). Only signed
 //! prefixes overlap. Refill, handle publication and decoding stay ordered.
-use super::{accepted, copy_validated, fetch_and_keep, fetch_miss, read};
+use super::{accepted, copy_validated, fetch_and_keep, fetch_miss, read, Checks};
 use crate::cache;
 use crate::reuse::{
+    metadata_age::{self, Proof},
     ordered_checks,
     store::{self, Authority, Event, Held},
     PG_DATALAKE_MANIFEST_VALIDATION_MAX,
@@ -28,6 +29,7 @@ struct Candidate {
     key: String,
     bytes: store::Funded,
     tag: Arc<str>,
+    proof: Proof,
 }
 
 struct Checked {
@@ -70,7 +72,7 @@ impl<'a> Window<'a> {
         let Some(checked) = self.ready.pop_front() else {
             return match hit {
                 Some(bytes) => Ok(bytes),
-                None => fetch_miss(self.cache, io, authority, key),
+                None => fetch_miss(self.cache, io, authority, key, Checks::Count),
             };
         };
         if checked.key != key || !Arc::ptr_eq(&checked.scope, &io.scope_id) {
@@ -115,13 +117,25 @@ impl<'a> Window<'a> {
             {
                 break;
             }
-            let Held::Stored { bytes, e_tag: tag } = store::global().held(authority, &key) else {
+            let Held::Stored {
+                bytes,
+                e_tag: tag,
+                proof,
+            } = store::global().held(authority, &key)
+            else {
                 break;
             };
-            if bytes.is_empty() || !store::s3_validator(&tag) {
+            // One whose earlier check still counts needs none: the walk
+            // serves it at its position.
+            if bytes.is_empty() || !store::s3_validator(&tag) || metadata_age::counts(proof) {
                 break;
             }
-            batch.push(Candidate { key, bytes, tag });
+            batch.push(Candidate {
+                key,
+                bytes,
+                tag,
+                proof: metadata_age::asking(),
+            });
         }
         if batch.len() < 2 {
             return Ok(());
@@ -130,7 +144,7 @@ impl<'a> Window<'a> {
             let len = ValidationProbe::Prefix2KiB.bytes(c.bytes.len() as u64);
             store::record(Event::Probe);
             let reply = io.validate_prefix(&c.key, len, &c.tag).await;
-            let result = accepted(authority, &c.key, &c.bytes, &c.tag, len, reply)
+            let result = accepted(authority, &c.key, &c.bytes, &c.tag, len, c.proof, reply)
                 .map(|valid| valid.then_some(c.bytes));
             Checked {
                 key: c.key,

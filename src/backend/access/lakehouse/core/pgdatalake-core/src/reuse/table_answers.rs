@@ -34,9 +34,10 @@
 //!   column the scan names), the answer is dropped and the walk asks the
 //!   catalog once more (`CatalogClient::observe_and_plan`). Two things fail
 //!   one statement, and a statement whose run fails drops every kept answer:
-//!   what only the rows show, and a column or files a later scan of the
-//!   statement lacks when an earlier one read from the kept answer, for a
-//!   fresh one would give the statement a second snapshot.
+//!   what only the rows show (a data file another engine deleted ahead of
+//!   the snapshot's manifest list among it), and a column or files a later
+//!   scan of the statement lacks when an earlier one read from the kept
+//!   answer, for a fresh one would give the statement a second snapshot.
 //! - **It decides no write, and mixes with no other read.** The host names
 //!   the statements a kept answer may serve: a `SELECT` its client sent that
 //!   can run no other statement inside it. Everything else asks
@@ -176,6 +177,12 @@ fn open() -> bool {
     if !crate::reuse::scope::sharing_now() {
         return false;
     }
+    instance_open()
+}
+
+/// Whether this instance's commits can be told, and none of unknown outcome
+/// is being waited for.
+pub(crate) fn instance_open() -> bool {
     match HOOKS.get() {
         // the host's read returns a value no answer matches while held
         Some(_) => true,
@@ -268,6 +275,7 @@ impl Kept {
 /// for what a kept answer lacks (a column replaced under its old name), and
 /// the next one must not fail for the same reason.
 pub(crate) fn clear_all() {
+    super::metadata_age::end_all();
     KEPT.with(|map| map.borrow_mut().clear());
 }
 
@@ -379,6 +387,7 @@ pub(crate) fn holds(key: &[u8; 32]) -> bool {
 /// Drop the answer kept for `key`: its pointer could not be read, or the
 /// catalog refused or did not know the table.
 pub(crate) fn forget(key: &[u8; 32]) {
+    super::metadata_age::end_all();
     KEPT.with(|map| {
         map.borrow_mut().remove(key);
     });
@@ -614,6 +623,7 @@ mod tests {
     /// scan and for a planner's statistics walk; and it is not kept.
     #[test]
     fn a_fresh_pointer_that_cannot_be_read_is_not_asked_again() {
+        let _serial = crate::stats_head::test_serial();
         let origin = Origin::start(table_objects(), METADATA);
         let _backend = Backend::new(&origin, DEFAULT_AGE);
         origin.remove(&object_path(METADATA));
@@ -815,6 +825,23 @@ mod tests {
         let newer = SnapshotSelector::Id { value: 43 };
         let (snapshot, _, counters) = origin.scan("", "secret-a", Some(&newer));
         assert_eq!((snapshot, counters), (43, catalog(0, 1)));
+    }
+
+    /// The catalog refuses the table to a statement that asks: the answer
+    /// kept before is dropped, and the next statement asks too.
+    #[test]
+    fn a_refused_lookup_drops_the_kept_answer() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        backend.scan();
+        assert_eq!(backend.scan().1, catalog(0, 0));
+        origin.refuse(DEFAULT_ROUTE);
+        scope::set_asking(true);
+        let refused = origin.scan_named("", "secret-a", "events");
+        scope::set_asking(false);
+        origin.admit(DEFAULT_ROUTE);
+        assert!(refused.is_none());
+        assert_eq!(backend.scan().1.load_table, 1);
     }
 
     /// An answer's age counts from before its request was sent, not from its
@@ -1144,6 +1171,7 @@ mod tests {
     /// from: the statement asks for nothing.
     #[test]
     fn a_plans_second_walk_serves_its_statement() {
+        let _serial = crate::stats_head::test_serial();
         let origin = Origin::start(table_objects(), METADATA);
         let mut backend = Backend::new(&origin, DEFAULT_AGE);
         assert_eq!(backend.scan().0, 42);

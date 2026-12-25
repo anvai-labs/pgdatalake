@@ -43,8 +43,8 @@
 
 /*
  * A place in a finished plan for an extension's own mark
- * (PlannedStmt.extension_state): table answers kept across statements need
- * it.
+ * (PlannedStmt.extension_state): table answers kept across statements, and
+ * checks of stored metadata that count for later ones, need it.
  */
 #define LAKEHOUSE_PG_HAS_PLAN_MARK (PG_VERSION_NUM >= 190000)
 

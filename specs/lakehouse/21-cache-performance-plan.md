@@ -247,6 +247,9 @@ timeline
   (HTTP 403) even if byte-identical content was recently read by a
   previously-authorized handle. The provider-revocation regression
   test is the pin; no slice may weaken it.
+  *(2026-12-24)* For stored, uniquely named `metadata.json` and manifests alone, a decision the provider
+  made within `lakehouse.validation_max_age` stands for a new one, by the
+  owner's decision of 2026-12-22 (the Superseded section). Manifest lists and data files keep I1.
 - **I2 (planner neutrality)**: cache/reuse changes are execution-level
   only — they never alter plans, rows, or results. Exact result digests
   must be identical across configs.
@@ -269,7 +272,12 @@ timeline
   §4, "Table answers across statements"). This one alters rows, so it
   departs from I2 as well, for that one setting and by the same decision: a
   plain `SELECT` within the age does not see another engine's commit, and
-  nothing else is altered. The invariant binds every later setting.
+  nothing else is altered.
+  *(2026-12-24)* A fifth, by the owner's decision of 2026-12-22:
+  `lakehouse.validation_max_age`, 300 s by default, takes effect for stored
+  manifests and uniquely named `metadata.json` ([spec 23](23-reader-reuse.md)
+  §6), and departs from I1 for them. The invariant binds every later
+  setting.
 
 ## 3. Slice A (LANDED): provider-origin attribution
 
@@ -1705,6 +1713,8 @@ counts at SF10 depend on file layout, projection, repeated opens and executor
 demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
+
+2026-12-24 · I1 held for every object until this date. `lakehouse.validation_max_age` now lets a check of stored, uniquely named `metadata.json` and manifests stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)). With the setting at zero, and for manifest lists and data files at any setting, I1 is as it was.
 
 2026-12-17 · The attribution note asked for five paired samples per arm, the pinned-control gate for a lower five-pair median, the receipts list allowed percentile claims at 100 samples per arm, and the rebaseline asked for at least three samples. RULES §10 caps each at three samples per arm, with median and range only.
 

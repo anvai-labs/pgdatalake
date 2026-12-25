@@ -680,9 +680,12 @@ def main():
                 # look asks for it, the later ones take what was learned.
                 # The ledgers below pin the memo with no table answers kept
                 # (lakehouse.table_max_age = 0); the last ones turn them on.
+                # Stored metadata is checked on every read throughout
+                # (lakehouse.validation_max_age = 0): the counts are the walks'.
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     run(DYNAMIC)
                     run("SET lakehouse.table_max_age = 0")
+                    run("SET lakehouse.validation_max_age = 0")
 
                     def ledger(plan_sql, expected, note):
                         before = (len(catalog_requests), len(object_requests))

@@ -3,8 +3,8 @@
 -- jsonb so a later counter needs no composite-type change. Object-store
 -- operations stay in lakehouse.origin_stats(), except the validator's
 -- counters of stored metadata (§6, spec 21 §6.4): validate_gets,
--- validated_reuses, invalidated_discards and auth_failures, which live
--- here. This file pins the SQL surface; counting itself is pinned by the
+-- validated_reuses, invalidated_discards, auth_failures and
+-- validations_skipped, which live here. This file pins the SQL surface; counting itself is pinned by the
 -- Rust ledger test and by the reader-reuse drill against a wire recorder.
 -- another test may have created it; force a library load into THIS
 -- backend either way: extension GUCs register per backend at load time.

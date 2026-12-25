@@ -14,6 +14,10 @@ ledger (lakehouse.request_stats()).
   another backend or from the backend itself) ends every kept answer at once:
   the long-lived backend reads it in its next statement.
 - Changing the setting drops what was kept.
+- Within lakehouse.validation_max_age (spec 23 §6) a statement also sends the
+  object store no check of the metadata it stored but the manifest list's,
+  whether or not the catalog was asked; a commit of this instance, a statement that writes, and the age
+  at zero bring the checks back.
 
 The CI clusters run at the default age. A fixture that pins per-statement
 request shapes, or reads another engine's commit in one backend, sets
@@ -40,6 +44,70 @@ S3_AK = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
 S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
 STATS = ("SELECT (s->>'catalog_config_gets')::int, (s->>'catalog_load_table_gets')::int, "
          "(s->>'table_answers_used')::int FROM lakehouse.request_stats() s")
+
+
+# validate_gets counts the checks of retained data files too, which
+# delivery_v1 counts alone.
+CHECKS = ("SELECT (s->>'validate_gets')::int, (s->'delivery_v1'->>'validation_probes')::int, "
+          "(s->>'validations_skipped')::int FROM lakehouse.request_stats() s")
+
+
+def metadata_checks(run, name, receipt):
+    """What lakehouse.validation_max_age saves, and what ends it."""
+    def checks(query="SELECT count(k) FROM events"):
+        """One statement's checks: of metadata, of data files, and of
+        metadata an earlier check stood for."""
+        run("SELECT lakehouse.request_stats_reset()")
+        run(query)
+        every, data, skipped = (int(v) for v in run(CHECKS)[0].split("|"))
+        return every - data, data, skipped
+
+    for table_age in ("5min", "0"):
+        run(f"SET lakehouse.table_max_age = '{table_age}'")
+        run("SET lakehouse.validation_max_age = 0")
+        checks()
+        zero = sent, data, skipped = checks()
+        # metadata.json, the manifest list and at least one manifest
+        assert sent >= 3 and data > 0 and skipped == 0, ("age zero checks every object", zero)
+        run("SET lakehouse.validation_max_age = '5min'")
+        first = checks()
+        assert first == zero, ("a new age starts with a check", table_age, zero, first)
+        within = checks()
+        assert within == (1, data, sent - 1), (
+            "a recent check of metadata.json and the manifests stands for a new one; the "
+            "manifest list and the data files are still checked",
+            table_age, zero, within)
+        receipt[f"checks_table_age_{table_age}"] = {"zero": zero, "within": within}
+    # The catalog is asked every time now (table_max_age = 0): what a commit
+    # does to the checks is seen alone.
+    sql(name, "INSERT INTO events SELECT x FROM generate_series(211, 215) x")
+    after = checks()
+    # Planning checks each manifest the commit carried forward and fetches the
+    # rest; what it checked or fetched stands for the executor's reads, which
+    # ask about the list alone.
+    carried = sent - 2
+    assert after in ((carried + 1, 0, carried + 2), (carried + 1, data, carried + 2)), (
+        "another backend's commit ends the checks", carried, data, after)
+    again = checks()
+    assert again[0] == 1 and again[2] > 0, again
+    # A statement that fails in the executor's last phase, where foreign keys
+    # are checked, ends the checks as any failed statement does.
+    run("CREATE TABLE parent (id int PRIMARY KEY)")
+    run("CREATE TABLE child (id int REFERENCES parent)")
+    run("INSERT INTO parent VALUES (1)")
+    insert = ("DO $$ BEGIN INSERT INTO child VALUES ({}); "
+              "EXCEPTION WHEN foreign_key_violation THEN NULL; END $$")
+    run(insert.format(1))
+    kept = checks()
+    assert kept[0] == 1 and kept[2] > 0, ("a statement that succeeds ends no check", kept)
+    run(insert.format(2))
+    failed = checks()
+    assert failed[0] == again[0] + again[2] and failed[2] == 0, (
+        "a foreign key error ends every check", again, failed)
+    # A volatile function makes the statement one that asks.
+    asks = checks("SELECT count(k) FROM events WHERE random() >= 0")
+    assert asks[0] > 0 and asks[2] == 0, ("a statement that asks", asks)
+    run("RESET lakehouse.validation_max_age")
 
 
 def main():
@@ -118,6 +186,7 @@ def main():
                 receipt["ledgers"] = {"first": first[1], "kept": kept[1], "stale": stale[1],
                                       "fresh": fresh[1], "after_other_backend": after[1],
                                       "after_own_commit": own[1]}
+                metadata_checks(run, name, receipt)
             print(json.dumps(receipt), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")

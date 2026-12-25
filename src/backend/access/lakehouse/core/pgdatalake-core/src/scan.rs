@@ -1056,7 +1056,7 @@ pub(crate) fn plan_snapshot(
         }
         bytes
     } else {
-        crate::reuse::validate::read(&list_io, &list_key)?
+        crate::reuse::validate::read_list(&list_io, &list_key)?
     };
     #[cfg(feature = "host-integration")]
     if matches!(scope, SnapshotScope::Replacement)

@@ -69,7 +69,7 @@ ORIGIN_KEYS = ("head_gets", "whole_gets", "whole_bytes", "range_gets", "range_by
                "stream_gets", "stream_bytes")
 CATALOG_KEYS = ("catalog_config_gets", "catalog_load_table_gets", "catalog_list_gets",
                 "validate_gets", "validated_reuses", "invalidated_discards", "auth_failures",
-                "table_answers_used")
+                "table_answers_used", "validations_skipped")
 ORIGIN_SQL = ("SELECT head_gets, whole_gets, whole_bytes, range_gets, range_bytes, "
               "stream_gets, stream_bytes FROM lakehouse.{}origin_stats()")
 REQUEST_SQL = "SELECT lakehouse.request_stats()::text"
@@ -84,7 +84,7 @@ SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather"
             "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
             "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.table_max_age",
-            "lakehouse.catalog_concurrency",
+            "lakehouse.catalog_concurrency", "lakehouse.validation_max_age",
             "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",
             "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",

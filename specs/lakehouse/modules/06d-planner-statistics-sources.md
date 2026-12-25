@@ -13,7 +13,7 @@ Why a load-table request is the floor of a plan that asks: a plan must learn whi
 
 The pointer's path is the one name a writer may use again (spec 23 §1): a table dropped and recreated where metadata names are reused answers it as another table. An entry is therefore served only to the table whose UUID the metadata at the pointer named, wherever the catalog's answer names the table (it carries the metadata; a catalog that does not leaves the pointer to decide).
 
-This is the one place the fork serves what the pointer's target yielded without asking the object store again. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
+This memo serves what the pointer's target yielded without asking the object store again, however long ago it was read. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1), except uniquely named `metadata.json` files and manifests checked within `lakehouse.validation_max_age` (spec 23 §6, 2026-12-24). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
 
 ### Explicit distinct maintenance
 
@@ -62,18 +62,22 @@ equivalence. Run ANALYZE after changing a pin.
 
 The backend can retain manifest bytes read while collecting statistics.
 The executor rechecks them under [spec 23 §6](../23-reader-reuse.md#metadata-proof),
-even for a prepared plan. To isolate response size, vary `reuse_metadata`
-between `auto` and `auto_prefix` with the statistics source, data probe
+even for a prepared plan, unless their last check, planning's own included,
+[still counts](../23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)
+(`lakehouse.validation_max_age`, 2026-12-24). The manifest list is always
+rechecked. To isolate response size, set `lakehouse.validation_max_age = 0`
+and vary `reuse_metadata` between `auto` and `auto_prefix` with the statistics source, data probe
 setting, snapshot, cache state and projection held fixed. Use fresh
 backends to avoid a planner memo hit masking the second metadata walk.
-When comparing manifest validation widths, hold `auto_prefix` fixed.
+When comparing manifest validation widths, hold `auto_prefix` and an age of
+zero fixed.
 The statistics memo does not own the execution callback or schedule
 its later validation work ([spec 23](../23-reader-reuse.md#bounded-manifest-validation)).
 Since 2026-12-18 the statement that runs a plan first, in the client
 message that planned it, starts from the load-table answers the plan's
 statistics heads received ([spec 23 §4](../23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
-its executor still reads the metadata and rechecks retained manifests as
-above. A prepared plan run again, a statement started in a later client
+its executor still reads the metadata and rechecks what it retained as
+above, within the same age. A prepared plan run again, a statement started in a later client
 message than its planning, and the plan made before an error a
 subtransaction caught load afresh; a cursor's scan takes the answer when
 it opens: a serial managed scan at its first fetch, the leader of a

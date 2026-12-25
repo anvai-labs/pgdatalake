@@ -24,6 +24,7 @@ fn kept(store: &Store, authority: &Authority, key: &str, bytes: &[u8]) {
         key,
         Arc::from(bytes),
         Arc::from(etag(bytes).as_str()),
+        crate::reuse::metadata_age::asking(),
     );
 }
 
@@ -92,7 +93,7 @@ fn reuse_store_evicts_by_byte_cap() {
     kept(&store, &authority, "a", &[4u8; 120]);
     assert_eq!(store.stats(), (2, 220));
     match store.held(&authority, "a") {
-        Held::Stored { bytes, e_tag } => {
+        Held::Stored { bytes, e_tag, .. } => {
             assert_eq!(bytes.len(), 120);
             assert_eq!(&*e_tag, etag(&[4u8; 120]));
         }

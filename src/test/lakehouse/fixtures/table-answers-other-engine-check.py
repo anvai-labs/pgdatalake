@@ -160,6 +160,16 @@ class Case:
         if self.kept is not None:
             assert self.run(f"SELECT count(k) FROM {self.name}") == self.kept, "the kept answer is in play"
 
+    def expire(self):
+        """Another engine rewrites the files and deletes every older one."""
+        trino(f"ALTER TABLE {self.remote} EXECUTE optimize; "
+              "SET SESSION iceberg.expire_snapshots_min_retention = '0s'; "
+              f"ALTER TABLE {self.remote} EXECUTE expire_snapshots(retention_threshold => '0s'); "
+              # expire_snapshots may leave the data files: a read of them would
+              # then succeed by files that a complete expiry deletes
+              "SET SESSION iceberg.remove_orphan_files_min_retention = '0s'; "
+              f"ALTER TABLE {self.remote} EXECUTE remove_orphan_files(retention_threshold => '0s')")
+
     def catalog_rows(self):
         out = trino(f"SELECT k FROM {self.remote} ORDER BY k")
         return [int(v) for v in out.split()]
@@ -202,12 +212,24 @@ def expired_files(t):
     t.foreign()
     t.commit("4")
     t.keep()
-    trino(f"ALTER TABLE {t.remote} EXECUTE optimize; "
-          "SET SESSION iceberg.expire_snapshots_min_retention = '0s'; "
-          f"ALTER TABLE {t.remote} EXECUTE expire_snapshots(retention_threshold => '0s')")
+    t.expire()
     query = f"SELECT count(k), sum(k) FROM {t.name}"
     assert t.run(query) == ["4|10"], "files the kept pointer names were expired"
     t.served(query, ["4|10"])
+
+
+def expired_after_planning(t):
+    """A portal is planned at its Bind, and another engine expires the files
+    the plan's pointer names before the first row: the scan loads again."""
+    t.managed()
+    t.commit("4")
+    with portals(t.run("SELECT current_database()")[0]) as send:
+        send(*command("SET max_parallel_workers_per_gather = 0"))
+        send(*command("BEGIN"))
+        send(parse(f"SELECT k FROM {t.name}"), bind("p"))
+        t.expire()
+        assert sorted(send(execute("p"))) == ["1", "2", "3", "4"], "files expired after the Bind"
+        send(*command("COMMIT"))
 
 
 def delete_unseen_row(t):
@@ -1292,7 +1314,7 @@ STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, repl
          role_changes_in_a_portal,
          other_code_reads, many_tables, catalog_column_hides_a_type,
          clients_text_in_a_function, explain_in_a_functions_cursor]
-FORK = [reads_still_keep, explain_keeps, explain_through_the_protocol, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
+FORK = [expired_after_planning, reads_still_keep, explain_keeps, explain_through_the_protocol, cancel_drops, new_snapshot, delete_unseen_row, update_unseen_row, delete_through_subquery,
         delete_through_function, prepared_delete, modifying_cte, prepared_modifying_cte, unread_cte,
         execute_delete, one_statement_one_snapshot, managed_new_column,
         managed_unread_column, own_writes_of_a_managed_table]

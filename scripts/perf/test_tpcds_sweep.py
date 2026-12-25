@@ -6,6 +6,7 @@ from unittest import mock
 
 from tpcds_sweep import (
     CATALOG_KEYS,
+    SETTINGS,
     CSV_COLUMNS,
     TARIFF,
     TIMEOUT_SQLSTATE,
@@ -112,6 +113,10 @@ class ArmDefectTests(unittest.TestCase):
         self.assertIsNone(arm_defect("dynamic", kept, self.relations, scope_off=True))
         self.assertIn("used 2 kept answers", arm_defect("recorded", kept, self.relations))
         self.assertIn("table_answers_used", CATALOG_KEYS)
+
+    def test_a_receipt_shows_whether_metadata_checks_were_skipped(self):
+        self.assertIn("validations_skipped", CATALOG_KEYS)
+        self.assertIn("lakehouse.validation_max_age", SETTINGS)
 
     def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
         # a planning cycle shares one configuration response (spec 23 §4)

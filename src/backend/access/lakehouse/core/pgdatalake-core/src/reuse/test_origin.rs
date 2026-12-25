@@ -354,13 +354,16 @@ impl Origin {
 
     /// One statistics-head walk of `analytics.<table>`, as a planner makes
     /// it (module 06d), through a client of its own, with the catalog
-    /// requests it issued; `None` when the walk fails.
+    /// requests it issued; `None` when the walk fails. It may store in the
+    /// process-wide statistics memo, so it waits for the tests that count
+    /// what the memo holds.
     pub(crate) fn stats_named(
         &self,
         token: &str,
         secret: &str,
         table: &str,
     ) -> Option<RequestCounters> {
+        let _serial = crate::stats_head::test_serial();
         crate::reuse::meter::begin_capture();
         let walked = self
             .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
@@ -506,6 +509,12 @@ fn serve_object(
     let e_tag = etag(object);
     if let Some(answer) = answer {
         return match answer {
+            // held or not, a condition that holds is answered as such
+            Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..)
+                if !revoked && if_none_match.is_some_and(|tag| tag == e_tag) =>
+            {
+                (304, Vec::new(), None, Some(e_tag))
+            }
             Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..) | Answer::Additional(..) => {
                 ranged(object, byte_range, Some(e_tag))
             }
