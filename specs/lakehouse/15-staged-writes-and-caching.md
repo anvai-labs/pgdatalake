@@ -232,6 +232,13 @@ order, tombstones applying from all three. Because tombstones are
 identity must be snapshot-scoped), the scan pins its snapshot exactly as
 today; delta merges are append-only and cannot disturb file identity.
 
+**Columns and conditions (2026-12-25).** The plan narrows (a) as it does for a
+direct-write table: only the columns named are read, and files and row groups
+that the predicate excludes are skipped. Rows of (b) are decoded for those
+columns, and rows of (b) and (c) meet the conditions in the executor. The scan
+stays serial: the process that opens it reads (b), and only that process has (c)
+([spec 22](22-managed-vs-fdw-shapes.md), `managed-staged-scan-check.py`).
+
 **Implementation (2026-12-04, #149).** A staged scan — a table-level
 `WITH (write_mode='staged')` or the session GUC — installs its view at the first
 row: `install_staged_read` reads, under the scan's REGISTERED snapshot (the

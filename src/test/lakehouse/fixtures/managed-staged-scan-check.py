@@ -1,0 +1,131 @@
+"""A staged managed table reads only the columns and files a query needs.
+
+Its rows come from three places: files published to Iceberg, committed rows not
+yet published, and rows of the running transaction. Every answer is compared
+with a heap table that got the same rows. Runs against the loopback catalog and
+store of fdw-direct-write-check.py.
+"""
+from importlib import import_module
+import json
+import re
+
+from publication_fixture import sql
+
+writes = import_module("fdw-direct-write-check")
+SERIAL = "SET max_parallel_workers_per_gather = 0; "
+PARALLEL = ("SET max_parallel_workers_per_gather = 4; SET parallel_setup_cost = 0; "
+            "SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; ")
+ANALYZE = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+MANAGED = "Custom Scan (LakehouseManagedScan)"
+
+# {0} is the table. The published files hold scores 1-1000, 1001-2000 and
+# 2001-3000; rows not yet published have scores of the first and above.
+QUERIES = {
+    "one file and other rows": "SELECT score, label FROM {0} WHERE score BETWEEN 400 AND 510",
+    "no file, only other rows": "SELECT score FROM {0} WHERE score > 3000",
+    "nothing": "SELECT score FROM {0} WHERE score < 0",
+    "one column": "SELECT sum(f), count(f) FROM {0}",
+    "a filter on a column not returned": "SELECT f FROM {0} WHERE label = 'late' OR score = 7",
+    "nulls": "SELECT score FROM {0} WHERE label IS NULL AND score < 1500",
+    "not null": "SELECT count(*) FROM {0} WHERE label IS NOT NULL AND score >= 2500",
+    "a filter that is not pushed": "SELECT score FROM {0} WHERE length(label) = 4 AND score % 2 = 0",
+    "a join": "SELECT a.score, b.label FROM {0} a JOIN {0} b USING (score) WHERE a.score IN (5, 500, 3005)",
+    "a correlated read": "SELECT o.score, (SELECT count(*) FROM {0} i WHERE i.score = o.score) FROM {0} o WHERE o.score IN (500, 3001)",
+    "every column": "SELECT * FROM {0}",
+}
+
+
+def insert(low, high, label):
+    return (f"INSERT INTO {{0}} SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE '{label}' END, g / 4.0 "
+            f"FROM generate_series({low}, {high}) g; ")
+
+
+def answers(db, setup, table, rollback):
+    """Every query's rows in one session, after `setup`."""
+    parts = [setup] + [f"\\echo == {name}\n" + q.format(table) + ";" for name, q in QUERIES.items()]
+    out = sql(db, "\n".join(parts) + ("\nROLLBACK;" if rollback else ""))
+    found = {}
+    for part in out.split("== ")[1:]:
+        name, *rows = part.splitlines()
+        found[name] = sorted(rows)
+    assert list(found) == list(QUERIES), list(found)
+    return found
+
+
+def check(c):
+    both = "ALTER TABLE {0} DROP COLUMN obsolete; "
+    columns = "(obsolete text, score bigint, label text, f float8)"
+    c.sql(f"CREATE TABLE st{columns} USING lakehouse WITH (write_mode = 'staged'); "
+          f"CREATE TABLE plain{columns}; " + both.format("st") + both.format("plain") +
+          f"SELECT lakehouse.attach_table('st', '{c.db}.events_wide', 'fdwcat')")
+
+    def write(low, high, label):
+        c.sql((insert(low, high, label)).format("st") + insert(low, high, label).format("plain"))
+
+    # Nothing published: the answer is the local rows, and the catalog is not asked.
+    write(1, 1000, "base")
+    c.resets()
+    assert answers(c.db, SERIAL, "st", False) == answers(c.db, SERIAL, "plain", False)
+    assert not c.origin["loads"], c.origin["loads"]
+    publish = "SELECT lakehouse.publish_staged('st')"
+    assert int(c.sql(publish)) == 1
+    for low in (1001, 2001):
+        write(low, low + 999, "base")
+        assert int(c.sql(publish)) == 1
+    # Not published: one segment inside the files' ranges, one above them.
+    write(491, 510, "late")
+    write(3001, 3010, "late")
+
+    want = answers(c.db, SERIAL, "plain", False)
+    assert all(want[name] for name in QUERIES if name != "nothing"), want
+    for settings in (SERIAL, PARALLEL):
+        assert answers(c.db, settings, "st", False) == want, settings
+    # and rows of this transaction, which only it can see
+    own = "BEGIN; " + insert(495, 505, "mine") + insert(3006, 3007, "mine")
+    mine = answers(c.db, SERIAL + own.format("plain"), "plain", True)
+    assert mine != want
+    for settings in (SERIAL, PARALLEL):
+        assert answers(c.db, settings + own.format("st"), "st", True) == mine, settings
+
+    # A cursor reads backwards if it was declared so, and refuses otherwise.
+    fetches = "CURSOR FOR SELECT score FROM {0} WHERE score > 2990 ORDER BY score + 0; FETCH 5 FROM c; FETCH BACKWARD 2 FROM c; FETCH FIRST FROM c; ROLLBACK"
+    unsorted = "BEGIN; DECLARE c CURSOR FOR SELECT score FROM st WHERE score > 2990; FETCH 5 FROM c; "
+    scroll = [c.sql("BEGIN; DECLARE c SCROLL " + fetches.format(t)) for t in ("st", "plain")]
+    assert scroll[0] == scroll[1] and len(scroll[0].splitlines()) == 8, scroll
+    rows = c.sql("BEGIN; DECLARE c SCROLL " + unsorted.partition("DECLARE c ")[2]
+                 + "FETCH BACKWARD 2 FROM c; FETCH FIRST FROM c; ROLLBACK").splitlines()
+    assert rows[5:] == [rows[3], rows[2], rows[0]], rows
+    for back in ("BACKWARD 2", "FIRST"):
+        writes.expect_error(c.db, unsorted + f"FETCH {back} FROM c", "55000", "cursor can only scan forward")
+
+    # What the files cost: the columns named, and one file of three.
+    seen = {}
+    for name in ("one file and other rows", "no file, only other rows", "one column",
+                 "a filter on a column not returned"):
+        text = c.sql(PARALLEL + ANALYZE + QUERIES[name].format("st"))
+        assert MANAGED in text and "Seq Scan" not in text and "Gather" not in text, text
+        projection = json.loads(re.search(r"Lakehouse Projection: (\[.*?\])", text)[1])
+        pruned = re.search(r"Iceberg files pruned: (\d+)", text)
+        seen[name] = (projection, int(pruned[1]) if pruned else 0)
+    assert seen == {"one file and other rows": (["score", "label"], 2),
+                    "no file, only other rows": (["score"], 3),
+                    "one column": (["f"], 0),
+                    "a filter on a column not returned": (["score", "label", "f"], 2)}, seen
+
+    # The setting decides for a table without the option, when a plan runs and
+    # not when it was made: with it the unpublished rows are read as well.
+    c.sql(f"CREATE TABLE st2(score bigint, label text, f float8) USING lakehouse; "
+          f"SELECT lakehouse.attach_table('st2', '{c.db}.events_wide', 'fdwcat')")
+    c.sql("SET lakehouse.write_mode = 'staged'; SELECT lakehouse.adopt_base('st2'); INSERT INTO st2 VALUES (400, 'late', 1)")
+    query = "SELECT count(*), sum(score) FROM st2 WHERE score BETWEEN 391 AND 410"
+    modes = [("staged", "21|8410"), ("cow", "20|8010")]
+    for first, second in (modes, modes[::-1]):
+        got = c.sql(PARALLEL + "SET plan_cache_mode = force_generic_plan; "
+                    f"SET lakehouse.write_mode = '{first[0]}'; PREPARE q AS {query}; EXECUTE q; "
+                    f"SET lakehouse.write_mode = '{second[0]}'; EXECUTE q").splitlines()
+        assert got == [first[1], second[1]], (first, second, got)
+    c.report(case="managed-staged-scan", queries=len(QUERIES), plans=seen)
+
+
+if __name__ == "__main__":
+    writes.run_database(False, "UTF8", check)

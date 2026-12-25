@@ -17,8 +17,9 @@ Pinned here:
   nestloop parameters, and a restriction that mentions only the outer
   relation (a bare lateral column of an arm) stays a filter and never
   becomes the scan's Iceberg predicate: results equal the heap copies.
-- a staged arm, an inherited UPDATE (every child is a result relation) and a
-  row-marked statement keep the plain scan;
+- a staged arm reads through the CustomScan too, narrowed like the others;
+- an inherited UPDATE (every child is a result relation) and a row-marked
+  statement keep the plain scan;
 - no member is offered a parallel-aware path.
 """
 
@@ -233,11 +234,11 @@ def main():
             web = text[web_at:cat_at]
             assert "Lakehouse Pushdown" not in web, text
 
-            # A staged arm reads base plus delta: plain scan.
+            # A staged arm reads base plus delta, narrowed like the other.
             staged = ("SELECT u.amt FROM (SELECT amt, day FROM m_web "
                       "UNION ALL SELECT amt, day FROM m_staged) u WHERE u.day = 2")
             text = plan(name, staged)
-            assert "Seq Scan on public.m_staged" in text, text
+            assert member_scans(text) == {"m_web": MANAGED, "m_staged": MANAGED}, text
             # (An attached staged table reads its published base, which an
             # attach alone does not set: the arm is compared with itself.)
             staged_rows = sorted(sql(name, staged).split())

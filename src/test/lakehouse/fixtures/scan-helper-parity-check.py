@@ -440,8 +440,8 @@ def check_managed_declines(db, declined, seen):
     """Rows only this transaction or this backend can see."""
     declined("BEGIN; DELETE FROM plain WHERE score = 7; ", "uncommitted changes")
     declined("BEGIN; INSERT INTO plain VALUES (-5, 'new'); ", "uncommitted changes", "insert")
-    # A staged table has a plain scan. Only a cached plan can meet one here,
-    # when the session's mode decides for a table that names none.
+    # A staged table, met by a cached plan when the session's mode decides for
+    # a table that names none.
     cached = ("SET lakehouse.write_mode = cow; SET plan_cache_mode = force_generic_plan; PREPARE q AS SELECT count(score), "
               "sum(score) FROM loose; EXECUTE q; SET lakehouse.write_mode = staged; ")
     plan = sql(db, SERIAL + ON + cached + ANALYZED + "EXECUTE q")
