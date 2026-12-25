@@ -831,8 +831,8 @@ the backend kept and the catalog, and when it must ask once more.
   checks are now in `ffi`, so again no Reader module names a host module
   outside its tests.
 
-The scan of links that point back, run again: 10 links in 36 places on the
-base, which #590 and later changes had raised, and 8 links in 30 places now.
+The scan of links that point back, run again: 10 links in 37 places on the
+base, which #590 and later changes had raised, and 8 links in 31 places now.
 Without the feature it still finds 8 in 19 places. `session` and
 `catalog_batch` named `reuse` in 61 places and now name it in one.
 Everything else stays frozen.

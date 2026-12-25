@@ -49,7 +49,7 @@ impl TableWriteState {
 }
 
 /// The host's client of one catalog: the writes, over the Reader's
-/// [`TableReader`], which finds, loads and plans tables.
+/// `TableReader`, which finds, loads and plans tables.
 pub struct CatalogClient {
     tables: TableReader,
 }

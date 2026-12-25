@@ -784,7 +784,40 @@ mod tests {
             walk.observation.authority(),
             ReadAuthority::Shared { .. }
         ));
-        let key = reader.observation_key(&["analytics"], "events").unwrap();
-        assert!(scope::observation(&key).is_none());
+        // the walk lent its configuration to its own scope, and to no other
+        let catalog = reader.statement_key.unwrap();
+        assert!(scope::config(&catalog).is_none(), "the scope has ended");
+    }
+
+    /// Two principals never share an observation: each storage option that
+    /// decides what may be read is part of its key, as are the table and its
+    /// namespace.
+    #[test]
+    fn an_observation_is_kept_for_one_principal_and_one_table() {
+        let key = |change: fn(&mut S3ClientOptions), namespace: &str, table: &str| {
+            let mut s3 = S3ClientOptions {
+                endpoint: Some("http://store".into()),
+                region: Some("us-east-1".into()),
+                access_key_id: Some("key".into()),
+                secret_access_key: Some("secret".into()),
+                path_style: true,
+            };
+            change(&mut s3);
+            TableReader::new("http://catalog", "wh", "token", &s3)
+                .unwrap()
+                .observation_key(&[namespace], table)
+                .unwrap()
+        };
+        let keys = std::collections::BTreeSet::from([
+            key(|_| (), "ns", "t"),
+            key(|s3| s3.endpoint = Some("http://other".into()), "ns", "t"),
+            key(|s3| s3.region = Some("eu-west-1".into()), "ns", "t"),
+            key(|s3| s3.access_key_id = Some("other".into()), "ns", "t"),
+            key(|s3| s3.secret_access_key = Some("other".into()), "ns", "t"),
+            key(|_| (), "other", "t"),
+            key(|_| (), "ns", "other"),
+        ]);
+        assert_eq!(keys.len(), 7);
+        assert!(keys.contains(&key(|_| (), "ns", "t")));
     }
 }
