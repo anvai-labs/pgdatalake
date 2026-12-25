@@ -547,8 +547,8 @@ lakehouse_managed_make_path(PlannerInfo *root, RelOptInfo *rel,
  * what the shared model says rather than core's heap-page estimate (which
  * priced it below any lakehouse read and forced the CustomScan to be
  * discounted to compete).  The list is rebuilt through add_path because it
- * is ordered by cost.  Other plain paths (TID point and range scans) keep
- * core's estimate: they do not read the whole snapshot.
+ * is ordered by cost.  Another plain path, the TID scan of WHERE CURRENT OF,
+ * keeps core's estimate.
  */
 static void
 lakehouse_managed_price_plain_reads(RelOptInfo *rel)
@@ -1363,11 +1363,10 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  *    staged; a cached plan outlives the state it was planned in).  Inside a
  *    parallel-aware parent the leader is merely one participant: there is no
  *    "leader reads serially while workers idle".
- *  - A plain managed scan (the TableAM's sequential, sample, TID point or TID
- *    range scan) above every Gather is decided by its table as a managed
- *    CustomScan is: the leader begins it.  Below a Gather it keeps the run
- *    serial, because a worker would begin it, and so would a serial
- *    CustomScan.
+ *  - A plain managed scan (the TableAM's sequential or sample scan) above
+ *    every Gather is decided by its table as a managed CustomScan is: the
+ *    leader begins it.  Below a Gather it keeps the run serial, because a
+ *    worker would begin it, and so would a serial CustomScan.
  *  - An init plan above every Gather is judged like the main plan: the leader
  *    evaluates it.  Core does so before the workers start if the plan below
  *    the Gather uses its value, needed or not, and else on first demand.
@@ -1410,11 +1409,12 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 
 	/*
 	 * A managed read is a managed CustomScan or a plain TableAM scan of a
-	 * managed table: sequential, sample, TID point or TID range (no indexes
-	 * exist).  Its relation is opened at node init.  The lookup must not
-	 * throw: the library is preloaded backend-wide, so this hook runs for
-	 * every parallel statement of every database, with the extension or not,
-	 * and beside another library's access method of the same name
+	 * managed table: sequential or sample (no indexes exist, and the planner
+	 * builds no TID scan of one but WHERE CURRENT OF's, which fails).  Its
+	 * relation is opened at node init.  The lookup must not throw: the
+	 * library is preloaded backend-wide, so this hook runs for every parallel
+	 * statement of every database, with the extension or not, and beside
+	 * another library's access method of the same name
 	 * (lakehouse_rel_is_managed).
 	 *
 	 * Above every Gather the leader begins the read, and its table decides.
@@ -1426,7 +1426,7 @@ lakehouse_managed_plan_needs_serial(PlanState *node, void *context)
 	 */
 	if (lakehouse_is_managed_scan(node) ||
 		IsA(node, SeqScanState) || IsA(node, SampleScanState) ||
-		IsA(node, TidScanState) || IsA(node, TidRangeScanState))
+		IsA(node, TidScanState))
 	{
 		rel = ((ScanState *) node)->ss_currentRelation;
 		if (rel != NULL && lakehouse_rel_is_managed(RelationGetRelid(rel)) &&

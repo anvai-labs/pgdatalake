@@ -113,7 +113,7 @@ def exercise(db, directory):
         duplicate_tids = sql(db, select_dups).splitlines()
         assert duplicate_tids == sorted([a_tail, b_first]), duplicate_tids
         for statement in ("DELETE FROM events", "UPDATE events SET score = 30"):
-            # Casting to text keeps the predicate on the ordinary sequential scan.
+            # A write takes the target's ctid only cast to text.
             sql(db, f"{statement} WHERE score = 20 AND ctid::text = '{a_tail}'", error="55000")
 
         # Exercise the other side of the original collision. Each change must

@@ -21,7 +21,7 @@ immutable task list).  Observable contract:
     Parallel Hash Join, and with leader participation off), because inside a
     parallel-aware parent the leader is merely one participant; the result
     is exactly the serial one;
-  * a plain managed scan (the access method's sequential, sample or TID
+  * a plain managed scan (the access method's sequential or sample
     scan) beside a parallel one does not: the leader alone begins it, inside
     the parallel section, at its first fetch;
   * nor does a serial managed CustomScan beside a parallel one: the
@@ -1575,23 +1575,22 @@ def exercise(db, directory):
         assert join_parallel == join_serial, (join_parallel, join_serial)
         receipt["rescan_exact"] = join_parallel == join_serial
 
-        # 4b. A TID point scan of a managed table is a plain scan as well: the
-        #     leader begins it, here inside the parallel section, and the
-        #     statement keeps its workers.  (The access method resolves no TID,
-        #     so the scan returns no row.)
+        # 4b. A condition on ctid is a filter of a plain scan, never a TID scan
+        #     (managed_ctid.c): the leader begins the scan, here inside the
+        #     parallel section, and the statement keeps its workers.
         sql(db, "CREATE TABLE tiny2 AS SELECT unnest(ARRAY['g0', 'g1', 'g2']) k; ANALYZE tiny2")
         tid_pre = "SET enable_hashjoin = off; SET enable_mergejoin = off; "
         tid_q = "SELECT count(*) FROM tiny2 t LEFT JOIN events e ON e.label = t.k AND e.ctid = '(6,1)'"
         tid_serial = sql(db, SERIAL + tid_pre + tid_q)
         assert tid_serial == "3", tid_serial
         tid_plan = sql(db, PARALLEL + tid_pre + tid_q.replace("SELECT count(*)", "EXPLAIN (COSTS OFF) SELECT count(*)"))
-        assert "Tid Scan on events" in tid_plan and "Gather" in tid_plan, tid_plan
+        assert "Tid" not in tid_plan and "Gather" in tid_plan, tid_plan
         tid_analyzed = sql(db, PARALLEL + tid_pre + tid_q.replace(
             "SELECT count(*)", "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*)"))
         assert "Workers Launched: 0" not in tid_analyzed, tid_analyzed
         assert sql(db, PARALLEL + tid_pre + tid_q) == tid_serial
         sql(db, "DROP TABLE tiny2")
-        receipt["tid_scan_beside_parallel_keeps_workers"] = True
+        receipt["ctid_filter_beside_parallel_keeps_workers"] = True
 
         # 5. Partial execution stays out of parallel mode and stays exact:
         #    a cursor fetched in several rounds, and the same statement

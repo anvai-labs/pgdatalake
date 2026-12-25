@@ -515,26 +515,288 @@ FROM parity_reads r, parity_read_cost(r.q) c ORDER BY r.label;
 
 RESET seq_page_cost;
 RESET cpu_tuple_cost;
--- Only reads of the snapshot are the model's: a TID point read keeps core's
--- estimate, so core's own terms move it.
-CREATE TEMP TABLE parity_tid AS
-SELECT * FROM parity_read_cost('SELECT id FROM parity_cow WHERE ctid = ''(0,1)''');
-SELECT node, total FROM parity_tid;
-   node   | total 
-----------+-------
- Tid Scan |  4.01
+-- A condition on ctid filters a scan of the snapshot, so the model prices it
+-- too: core builds no TID scan of a managed table, whatever is enabled.
+SET enable_seqscan = off;
+SELECT q.label, c.node, c.total
+FROM (VALUES ('equal', 'ctid = ''(0,1)'''), ('range', 'ctid > ''(0,1)'''),
+             ('list', 'ctid = ANY (ARRAY[''(0,1)'']::tid[])')) AS q(label, cond),
+     parity_read_cost('SELECT id FROM parity_cow WHERE ' || q.cond) c
+ORDER BY q.label;
+ label |   node   | total 
+-------+----------+-------
+ equal | Seq Scan | 10.03
+ list  | Seq Scan | 10.03
+ range | Seq Scan | 34.95
+(3 rows)
+
+RESET enable_seqscan;
+-- An UPDATE or DELETE does not use the ctid of its target.
+DELETE FROM parity_cow WHERE ctid = '(0,1)';
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_cow" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+UPDATE parity_cow SET val = 1 WHERE ctid = '(0,1)';
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_cow" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+-- Row security is where the statement is planned, whatever the command.
+CREATE ROLE regress_parity_reader;
+GRANT SELECT, DELETE ON parity_cow TO regress_parity_reader;
+GRANT USAGE ON SCHEMA lakehouse TO regress_parity_reader;
+ALTER TABLE parity_cow ENABLE ROW LEVEL SECURITY;
+CREATE POLICY parity_all ON parity_cow FOR SELECT USING (true);
+CREATE POLICY parity_kept ON parity_cow FOR DELETE USING (ctid <> '(0,1)');
+SET ROLE regress_parity_reader;
+EXPLAIN (COSTS OFF) DELETE FROM parity_cow;
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_cow" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+EXPLAIN (COSTS OFF) MERGE INTO parity_cow USING (SELECT 1 AS one) q ON id = q.one WHEN MATCHED THEN DELETE;
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_cow" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+RESET ROLE;
+DROP POLICY parity_all ON parity_cow;
+DROP POLICY parity_kept ON parity_cow;
+ALTER TABLE parity_cow DISABLE ROW LEVEL SECURITY;
+REVOKE ALL ON parity_cow FROM regress_parity_reader;
+REVOKE USAGE ON SCHEMA lakehouse FROM regress_parity_reader;
+DROP ROLE regress_parity_reader;
+-- The same through a parent of the managed table.
+CREATE TABLE parity_parent (id int, grp text, val bigint) PARTITION BY LIST (id);
+CREATE TABLE parity_beside PARTITION OF parity_parent FOR VALUES IN (1);
+CREATE TABLE parity_child PARTITION OF parity_parent DEFAULT USING lakehouse WITH (
+    table = 'ns.parity_child', endpoint = 'http://127.0.0.1:9', write_mode = 'cow');
+CREATE TEMP TABLE parity_saved AS SELECT '(0,1)'::tid AS row_id;
+EXPLAIN (COSTS OFF) DELETE FROM parity_parent WHERE ctid = '(0,1)';
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_child" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+EXPLAIN (COSTS OFF) DELETE FROM parity_parent p USING parity_saved s WHERE p.ctid = s.row_id;
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_child" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+EXPLAIN (COSTS OFF) DELETE FROM parity_parent WHERE ctid::text = '(0,1)' RETURNING ctid;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Delete on parity_parent
+   Delete on parity_beside parity_parent_1
+   Delete on parity_child parity_parent_2
+   ->  Append
+         ->  Seq Scan on parity_beside parity_parent_1
+               Filter: ((ctid)::text = '(0,1)'::text)
+         ->  Seq Scan on parity_child parity_parent_2
+               Filter: ((ctid)::text = '(0,1)'::text)
+(8 rows)
+
+-- Not refused when the conditions leave only the heap partition beside it.
+EXPLAIN (COSTS OFF) DELETE FROM parity_parent WHERE id = 1 AND ctid = '(0,1)';
+                   QUERY PLAN                    
+-------------------------------------------------
+ Delete on parity_parent
+   Delete on parity_beside parity_parent_1
+   ->  Tid Scan on parity_beside parity_parent_1
+         TID Cond: (ctid = '(0,1)'::tid)
+         Filter: (id = 1)
+(5 rows)
+
+EXPLAIN (COSTS OFF) DELETE FROM parity_beside WHERE id = 1 AND ctid = '(0,1)';
+               QUERY PLAN                
+-----------------------------------------
+ Delete on parity_beside
+   ->  Tid Scan on parity_beside
+         TID Cond: (ctid = '(0,1)'::tid)
+         Filter: (id = 1)
+(4 rows)
+
+-- A generic plan does not know the partition: it keeps the managed one.
+PREPARE parity_by_key(int) AS DELETE FROM parity_parent WHERE id = $1 AND ctid = '(0,1)';
+SET plan_cache_mode = force_custom_plan;
+EXPLAIN (COSTS OFF) EXECUTE parity_by_key(1);
+                   QUERY PLAN                    
+-------------------------------------------------
+ Delete on parity_parent
+   Delete on parity_beside parity_parent_1
+   ->  Tid Scan on parity_beside parity_parent_1
+         TID Cond: (ctid = '(0,1)'::tid)
+         Filter: (id = 1)
+(5 rows)
+
+SET plan_cache_mode = force_generic_plan;
+EXPLAIN (COSTS OFF) EXECUTE parity_by_key(1);
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_child" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+RESET plan_cache_mode;
+DEALLOCATE parity_by_key;
+DROP TABLE parity_saved, parity_parent;
+CREATE TABLE parity_heap_parent (id int);
+CREATE TABLE parity_heir (CHECK (id < 100)) INHERITS (parity_heap_parent) USING lakehouse WITH (
+    table = 'ns.parity_heir', endpoint = 'http://127.0.0.1:9', write_mode = 'cow');
+EXPLAIN (COSTS OFF) DELETE FROM parity_heap_parent WHERE ctid = '(0,1)';
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_heir" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+-- An inheritance child counts even when its CHECK constraint excludes it.
+EXPLAIN (COSTS OFF) DELETE FROM parity_heap_parent WHERE id = 150;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Delete on parity_heap_parent
+   Delete on parity_heap_parent parity_heap_parent_1
+   ->  Seq Scan on parity_heap_parent parity_heap_parent_1
+         Filter: (id = 150)
+(4 rows)
+
+EXPLAIN (COSTS OFF) DELETE FROM parity_heap_parent WHERE id = 150 AND ctid = '(0,1)';
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_heir" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+-- Two levels down, and in one of two WITH queries.
+CREATE TABLE parity_top (id int);
+ALTER TABLE parity_heap_parent INHERIT parity_top;
+EXPLAIN (COSTS OFF) DELETE FROM parity_top WHERE ctid = '(0,1)';
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_heir" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+EXPLAIN (COSTS OFF) WITH a AS (DELETE FROM parity_top WHERE id = 1 RETURNING ctid),
+    b AS (DELETE FROM parity_top WHERE ctid = '(0,1)' RETURNING id) SELECT FROM a, b;
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_heir" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+EXPLAIN (COSTS OFF) WITH a AS (DELETE FROM parity_top WHERE id = 1),
+    b AS (DELETE FROM ONLY parity_top WHERE ctid = '(0,1)') SELECT;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Result
+   CTE a
+     ->  Delete on parity_top
+           Delete on parity_top parity_top_1
+           Delete on parity_heap_parent parity_top_2
+           Delete on parity_heir parity_top_3
+           ->  Append
+                 ->  Seq Scan on parity_top parity_top_1
+                       Filter: (id = 1)
+                 ->  Seq Scan on parity_heap_parent parity_top_2
+                       Filter: (id = 1)
+                 ->  Seq Scan on parity_heir parity_top_3
+                       Filter: (id = 1)
+   CTE b
+     ->  Delete on parity_top parity_top_4
+           ->  Seq Scan on parity_top parity_top_4
+                 Filter: (ctid = '(0,1)'::tid)
+(17 rows)
+
+ALTER TABLE parity_heap_parent NO INHERIT parity_top;
+DROP TABLE parity_top;
+EXPLAIN (COSTS OFF) DELETE FROM ONLY parity_heap_parent WHERE ctid = '(0,1)';
+              QUERY PLAN               
+---------------------------------------
+ Delete on parity_heap_parent
+   ->  Seq Scan on parity_heap_parent
+         Filter: (ctid = '(0,1)'::tid)
+(3 rows)
+
+DROP TABLE parity_heir, parity_heap_parent;
+-- Without a managed table below the parent, only the partitions left after
+-- pruning are locked.
+CREATE TABLE parity_heaps (id int) PARTITION BY LIST (id);
+CREATE TABLE parity_heaps_1 PARTITION OF parity_heaps FOR VALUES IN (1);
+CREATE TABLE parity_heaps_2 PARTITION OF parity_heaps FOR VALUES IN (2);
+BEGIN;
+EXPLAIN (COSTS OFF) DELETE FROM parity_heaps WHERE id = 1 AND ctid = '(0,1)';
+               QUERY PLAN                
+-----------------------------------------
+ Delete on parity_heaps
+   Delete on parity_heaps_1
+   ->  Tid Scan on parity_heaps_1
+         TID Cond: (ctid = '(0,1)'::tid)
+         Filter: (id = 1)
+(5 rows)
+
+SELECT relation::regclass, mode FROM pg_locks
+WHERE pid = pg_backend_pid() AND relation IN ('parity_heaps_1'::regclass, 'parity_heaps_2'::regclass)
+    AND mode = 'RowExclusiveLock' ORDER BY 1;
+    relation    |       mode       
+----------------+------------------
+ parity_heaps_1 | RowExclusiveLock
 (1 row)
 
-SET cpu_tuple_cost = 0.5;
-SELECT c.node, c.total > t.total AS core_terms_move_it
-FROM parity_tid t, parity_read_cost('SELECT id FROM parity_cow WHERE ctid = ''(0,1)''') c;
-   node   | core_terms_move_it 
-----------+--------------------
- Tid Scan | t
-(1 row)
+COMMIT;
+DROP TABLE parity_heaps;
+-- A partitioned table's access method is only the default of its partitions.
+CREATE TABLE parity_named (id int) PARTITION BY LIST (id) USING lakehouse;
+CREATE TABLE parity_named_1 PARTITION OF parity_named FOR VALUES IN (1) USING heap;
+EXPLAIN (COSTS OFF) DELETE FROM parity_named WHERE ctid = '(0,1)';
+               QUERY PLAN                
+-----------------------------------------
+ Delete on parity_named
+   Delete on parity_named_1
+   ->  Tid Scan on parity_named_1
+         TID Cond: (ctid = '(0,1)'::tid)
+(4 rows)
 
-RESET cpu_tuple_cost;
-DROP TABLE parity_tid;
+DROP TABLE parity_named;
+-- A materialized view can be managed too.
+CREATE MATERIALIZED VIEW parity_view USING lakehouse WITH (
+    table = 'ns.parity_view', endpoint = 'http://127.0.0.1:9', write_mode = 'staged') AS SELECT 1 AS id;
+EXPLAIN (COSTS OFF) SELECT * FROM parity_view WHERE ctid = '(0,1)';
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on parity_view
+   Filter: (ctid = '(0,1)'::tid)
+(2 rows)
+
+DROP MATERIALIZED VIEW parity_view;
+-- A heap table keeps its TID scan.
+CREATE TEMP TABLE parity_heap (id int);
+EXPLAIN (COSTS OFF) DELETE FROM parity_heap WHERE ctid = '(0,1)';
+               QUERY PLAN                
+-----------------------------------------
+ Delete on parity_heap
+   ->  Tid Scan on parity_heap
+         TID Cond: (ctid = '(0,1)'::tid)
+(3 rows)
+
+-- Also when the statement reads a managed table.
+EXPLAIN (COSTS OFF) DELETE FROM parity_heap h USING parity_cow c WHERE h.ctid = '(0,1)' AND c.id = h.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Delete on parity_heap h
+   ->  Hash Join
+         Hash Cond: (c.id = h.id)
+         ->  Seq Scan on parity_cow c
+         ->  Hash
+               ->  Tid Scan on parity_heap h
+                     TID Cond: (ctid = '(0,1)'::tid)
+(7 rows)
+
+-- A rule can put one WITH query that changes data inside another.
+CREATE TEMP VIEW parity_ruled AS SELECT 1 AS id;
+CREATE RULE parity_rule AS ON DELETE TO parity_ruled DO INSTEAD
+    WITH x AS (DELETE FROM parity_cow WHERE ctid = '(0,1)') DELETE FROM parity_heap WHERE id = 1;
+EXPLAIN (COSTS OFF) WITH a AS (DELETE FROM parity_ruled) SELECT 1;
+ERROR:  lakehouse: an UPDATE, DELETE or MERGE of "parity_cow" cannot use its ctid
+DETAIL:  The ctid of a managed table's row can name another row after any change to the table.
+HINT:  Select the rows by a key or by their other columns.
+CREATE OR REPLACE RULE parity_rule AS ON DELETE TO parity_ruled DO INSTEAD
+    WITH x AS (DELETE FROM parity_cow WHERE ctid::text = '(0,1)') DELETE FROM parity_heap WHERE ctid = '(0,1)';
+EXPLAIN (COSTS OFF) WITH a AS (DELETE FROM parity_ruled) SELECT 1;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Result
+   CTE a
+     ->  Delete on parity_heap
+           CTE x
+             ->  Delete on parity_cow
+                   ->  Seq Scan on parity_cow
+                         Filter: ((ctid)::text = '(0,1)'::text)
+           ->  Tid Scan on parity_heap
+                 TID Cond: (ctid = '(0,1)'::tid)
+(9 rows)
+
+DROP VIEW parity_ruled;
+DROP TABLE parity_heap;
 DROP TABLE parity_at_default;
 DROP TABLE parity_reads;
 DROP FUNCTION parity_read_cost(text);

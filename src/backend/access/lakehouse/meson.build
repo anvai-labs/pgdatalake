@@ -46,6 +46,7 @@ lakehouse_sources += files(
   'managed_lookup.c',
   'managed_send.c',
   'managed_count.c',
+  'managed_ctid.c',
   'managed_scan.c',
   'helper_source.c',
   'scan_helper_admission.c',
