@@ -74,6 +74,8 @@ pub mod snapshot_write;
 pub mod stat_bounds;
 pub(crate) mod stats_head;
 pub mod storage;
+#[cfg(feature = "host-integration")]
+mod table_reader;
 #[cfg(all(test, feature = "host-integration"))]
 mod test_fault;
 #[cfg(test)]

@@ -30,9 +30,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 
-use crate::reuse::scope;
-use crate::session::CatalogClient;
 use crate::storage::{wait_for_read, ReadInterrupt, S3ClientOptions, StorageError};
+use crate::table_reader::{PendingLookup, TableReader};
 
 /// The most lookups one batch has in flight: `lakehouse.catalog_concurrency`'s
 /// ceiling.
@@ -59,19 +58,10 @@ pub(crate) struct Report {
     pub(crate) wall: Duration,
 }
 
-/// A lookup that will be sent: its client, the key its answer is kept under,
-/// the configuration it is asked under, and whether this lookup asked for
-/// that configuration itself (the first one through a catalog, as the first
-/// walk would).
+/// A lookup that will be sent: its client, and what it is asked under.
 struct Ready {
-    client: CatalogClient,
-    key: [u8; 32],
-    config: crate::catalog::types::CatalogConfig,
-    s3: crate::storage::S3Options,
-    fresh_config: bool,
-    /// Noted before the wave is sent (spec 23 §4, "Table answers across
-    /// statements").
-    asked: crate::reuse::table_answers::Asked,
+    client: TableReader,
+    pending: PendingLookup,
     namespace: Vec<String>,
     table: String,
 }
@@ -79,7 +69,7 @@ struct Ready {
 /// Whether a batch would be sent now: a sharing planning cycle is open and
 /// no statement is running. The host asks before naming its tables.
 pub(crate) fn open() -> bool {
-    scope::batch_open()
+    TableReader::batch_open()
 }
 
 /// Look up `lookups` together, at most `concurrency` at a time, and keep each
@@ -100,7 +90,7 @@ pub(crate) fn load_all(
 ) -> Result<Report, StorageError> {
     let started = Instant::now();
     let concurrency = concurrency.clamp(1, MAX_CONCURRENCY);
-    if concurrency < 2 || !scope::batch_open() {
+    if concurrency < 2 || !open() {
         return Ok(Report::default());
     }
     let ready = prepare(lookups);
@@ -136,22 +126,8 @@ pub(crate) fn load_all(
     let answers = runtime.block_on(wait_for_read(interrupt, wave))?;
     let mut answered = 0;
     for (item, answer) in answers {
-        if answer.is_ok() {
-            answered += 1;
-        } else {
-            // whether or not a walk reaches the table (spec 23 §6)
-            crate::reuse::metadata_age::end_all();
-        }
-        scope::remember_batched_load(
-            item.key,
-            scope::BatchedLoad {
-                answer,
-                config: item.config.clone(),
-                s3: item.s3.clone(),
-                fresh_config: item.fresh_config,
-                asked: item.asked,
-            },
-        );
+        answered += usize::from(answer.is_ok());
+        item.pending.keep(answer);
     }
     Ok(Report {
         asked: ready.len(),
@@ -169,7 +145,7 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
     let mut seen = BTreeSet::new();
     let mut chosen = Vec::with_capacity(lookups.len());
     for lookup in lookups {
-        let Ok(client) = CatalogClient::new(
+        let Ok(client) = TableReader::new(
             &lookup.endpoint,
             &lookup.warehouse,
             &lookup.token,
@@ -178,14 +154,10 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
             continue;
         };
         let namespace: Vec<&str> = lookup.namespace.iter().map(String::as_str).collect();
-        let Some(key) = client.observation_key(&namespace, &lookup.table) else {
+        let Some(key) = client.batch_key(&namespace, &lookup.table) else {
             continue;
         };
-        if client.catalog().is_scoped()
-            || !seen.insert(key)
-            || scope::planned_or_batched(&key)
-            || crate::reuse::table_answers::holds(&key)
-        {
+        if !seen.insert(key) {
             continue;
         }
         chosen.push((lookup, key));
@@ -195,7 +167,7 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
     }
     let mut ready = Vec::with_capacity(chosen.len());
     for (lookup, key) in chosen {
-        let Ok(client) = CatalogClient::new(
+        let Ok(client) = TableReader::new(
             &lookup.endpoint,
             &lookup.warehouse,
             &lookup.token,
@@ -205,18 +177,12 @@ fn prepare(lookups: &[Lookup]) -> Vec<Ready> {
         };
         // A configuration that cannot be had would be asked for again by
         // every walk: send no batch, so the walks pay what they paid before.
-        let Ok((config, asked)) = client.lent_config() else {
+        let Ok(pending) = client.pending_lookup(key) else {
             return Vec::new();
         };
-        let s3 = client.merged_storage(&config);
-        let noted = client.asking();
         ready.push(Ready {
             client,
-            key,
-            config,
-            s3,
-            fresh_config: asked,
-            asked: noted,
+            pending,
             namespace: lookup.namespace.clone(),
             table: lookup.table.clone(),
         });
@@ -317,6 +283,47 @@ mod tests {
         assert_eq!((report.asked, report.answered), (3, 3));
         assert_eq!(batch, catalog(1, 3));
         assert_eq!(walks, [catalog(0, 0); 3]);
+    }
+
+    /// A batch leaves out the tables somebody holds an answer for: an
+    /// earlier batch or a walk of the cycle, or the backend.
+    #[test]
+    fn a_batch_asks_for_no_table_that_is_answered_already() {
+        use crate::reuse::table_answers;
+        let origin = origin();
+        scope::set_mode(ReuseScope::Statement);
+        crate::reuse::config_cache::set_enabled(true);
+        table_answers::clear();
+        table_answers::set_max_age(table_answers::DEFAULT_AGE);
+        let batch = || {
+            begin_capture();
+            let report = load_all(&lookups(&origin), 8, None).unwrap();
+            (report.asked, end_capture())
+        };
+        scope::enter_plan();
+        assert_eq!(batch(), (3, catalog(1, 3)));
+        assert_eq!(batch(), (0, catalog(0, 0)), "an earlier batch");
+        for table in TABLES {
+            origin.stats_named("", "secret-a", table).unwrap();
+        }
+        table_answers::clear();
+        assert_eq!(batch(), (0, catalog(0, 0)), "the cycle's walks");
+        scope::leave_plan();
+        scope::drop_plan_loads();
+
+        scope::enter_plan();
+        for table in TABLES {
+            origin.stats_named("", "secret-a", table).unwrap();
+        }
+        scope::leave_plan();
+        scope::drop_plan_loads();
+        scope::enter_plan();
+        let kept = batch();
+        scope::leave_plan();
+        scope::drop_plan_loads();
+        table_answers::set_max_age(Duration::ZERO);
+        table_answers::clear();
+        assert_eq!(kept, (0, catalog(0, 0)), "the backend");
     }
 
     /// A commit sent while a batch is out ends its answers: they are kept

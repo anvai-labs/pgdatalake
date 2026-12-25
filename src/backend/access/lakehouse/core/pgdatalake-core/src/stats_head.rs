@@ -275,8 +275,8 @@ pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use crate::reuse::test_origin::{
-        object_path, table_objects, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE, LIST,
-        MANIFEST, METADATA, METADATA_V2,
+        object_path, table_objects, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE, DEFAULT_WAREHOUSE,
+        LIST, MANIFEST, METADATA, METADATA_V2,
     };
 
     const UUID: Uuid = Uuid::from_u128(0x9c12_d441_03fe_11ed_8122_d358_e75d_12eb);
@@ -481,7 +481,7 @@ mod tests {
         );
 
         let origin = Origin::start(objects, METADATA);
-        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret");
+        let client = origin.host_client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret");
         let s3 = S3ClientOptions {
             endpoint: Some(origin.endpoint.clone()),
             region: Some("us-east-1".into()),
@@ -524,7 +524,7 @@ mod tests {
             m.capacity = DEFAULT_CAPACITY;
         });
         let origin = Origin::start(table_objects(), METADATA);
-        let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret");
+        let client = origin.host_client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret");
         let s3 = S3ClientOptions {
             endpoint: Some(origin.endpoint.clone()),
             region: Some("us-east-1".into()),
@@ -623,5 +623,21 @@ mod tests {
         assert!(hit);
         assert_eq!(again, after);
         assert_eq!(origin.since(mark).len(), 2);
+
+        // A catalog that carries the metadata in its answer names the table
+        // there: another table at the same pointer is a miss.
+        for (uuid, same) in [(UUID, true), (Uuid::from_u128(7), false)] {
+            let stored = origin.object(&object_path(METADATA_V2)).unwrap();
+            let mut inline: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+            inline["table-uuid"] = uuid.to_string().into();
+            let answer = serde_json::json!({
+                "metadata-location": METADATA_V2, "config": {}, "metadata": inline,
+            });
+            origin.script(DEFAULT_ROUTE, Answer::Body(answer.to_string().into_bytes()));
+            let (_, hit) = client
+                .stats_head(&["analytics"], "events", None, key)
+                .unwrap();
+            assert_eq!(hit, same, "table {uuid}");
+        }
     }
 }

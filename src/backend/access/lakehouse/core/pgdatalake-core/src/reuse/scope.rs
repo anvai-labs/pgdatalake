@@ -27,11 +27,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::catalog::metadata::{Schema, SnapshotSelector, TableMetadata};
+use crate::catalog::metadata::{Schema, TableMetadata};
 use crate::catalog::rest::{RestCatalog, RestError};
 use crate::catalog::types::{CatalogConfig, LoadTableResult};
+use crate::read_root::open_for;
 use crate::reuse::authority::ReadAuthority;
-use crate::scan::{open_for, ScanPlan, ScanPredicate};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
 
 /// What a statement may share.
@@ -85,8 +85,7 @@ pub(crate) struct PlannedLoad {
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
 /// just shares nothing further.
-const CAPACITY: usize = 256;
-const _: () = assert!(CAPACITY == crate::ffi::PG_DATALAKE_STATEMENT_TABLES_MAX as usize);
+pub(crate) const CAPACITY: usize = 256;
 /// The id of the scope that covers one scan opened outside the executor.
 const IMPLICIT: u64 = u64::MAX;
 
@@ -181,43 +180,6 @@ impl TableObservation {
     /// table may have been replaced since any other answer.
     pub(crate) fn asked(&self) -> bool {
         self.source == PointerSource::Asked
-    }
-
-    /// Plan a scan of the observed table. A selector resolves inside the
-    /// observation: it names a snapshot the same metadata version lists.
-    pub(crate) fn plan(
-        &self,
-        selector: Option<&SnapshotSelector>,
-        predicate: Option<&ScanPredicate>,
-    ) -> Result<ScanPlan, StorageError> {
-        crate::scan::plan_observed(
-            &self.metadata,
-            selector,
-            Some(&self.s3),
-            predicate,
-            &self.authority,
-        )
-    }
-
-    /// Only the current call may poll the host. Never leave its callback
-    /// on the statement handle retained by the observation.
-    pub(crate) fn plan_interruptible(
-        &self,
-        selector: Option<&SnapshotSelector>,
-        predicate: Option<&ScanPredicate>,
-        interrupt: Option<crate::storage::ReadInterruptProbe>,
-    ) -> Result<ScanPlan, StorageError> {
-        let ReadAuthority::Shared { handle, bucket } = &self.authority else {
-            return self.plan(selector, predicate);
-        };
-        if interrupt.is_none() || !super::validate::window::enabled() {
-            return self.plan(selector, predicate);
-        }
-        let driver = ReadAuthority::Shared {
-            handle: Arc::new(handle.as_ref().clone().with_read_interrupt(interrupt)),
-            bucket: bucket.clone(),
-        };
-        crate::scan::plan_observed(&self.metadata, selector, Some(&self.s3), predicate, &driver)
     }
 
     pub(crate) fn schema(&self) -> Result<Schema, StorageError> {

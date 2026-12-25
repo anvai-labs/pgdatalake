@@ -32,7 +32,7 @@
 //! - **It fails no read.** When what the kept pointer names cannot serve the
 //!   scan (its metadata or manifests are gone, it lacks the snapshot or a
 //!   column the scan names), the answer is dropped and the walk asks the
-//!   catalog once more (`CatalogClient::observe_and_plan`). Two things fail
+//!   catalog once more (`TableReader::observe_and_plan`). Two things fail
 //!   one statement, and a statement whose run fails drops every kept answer:
 //!   what only the rows show (a data file another engine deleted ahead of
 //!   the snapshot's manifest list among it), and a column or files a later
@@ -419,12 +419,6 @@ pub(crate) fn held() -> bool {
         .is_some_and(|until| Instant::now() < until)
 }
 
-// The setting's limits as the host sees them are these.
-const _: () = assert!(
-    MAX_AGE.as_secs() == crate::ffi::PG_DATALAKE_TABLE_MAX_AGE_MAX as u64
-        && DEFAULT_AGE.as_secs() == crate::ffi::PG_DATALAKE_TABLE_MAX_AGE_DEFAULT as u64
-);
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,7 +623,7 @@ mod tests {
         let _backend = Backend::new(&origin, DEFAULT_AGE);
         origin.remove(&object_path(METADATA));
         for walk in ["scan", "statistics", "scan again"] {
-            let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+            let client = origin.host_client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
             crate::reuse::meter::begin_capture();
             let failed = if walk == "statistics" {
                 client
@@ -704,7 +698,7 @@ mod tests {
             "kept: another engine's commit unseen"
         );
         origin
-            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .host_client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
             .write_table_open(
                 &["analytics"],
                 "events",
@@ -1182,7 +1176,7 @@ mod tests {
         crate::reuse::meter::begin_capture();
         // a key of its own: the statistics memo may know the usual one
         origin
-            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .host_client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
             .stats_head(&["analytics"], "events", None, [91; 32])
             .unwrap();
         let planned = crate::reuse::meter::end_capture();
