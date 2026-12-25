@@ -1162,11 +1162,15 @@ mod tests {
     }
 
     /// Plan with `walks` walks of the table, run the plan, and say where the
-    /// run had its pointer.
+    /// run had its pointer. Each walk reads the table itself: the statistics
+    /// memo, which the whole test process shares, is not asked.
     fn planned_source(origin: &Origin, walks: usize) -> scope::PointerSource {
         scope::enter_plan();
         for _ in 0..walks {
-            origin.stats_named("", "secret-a", "events").unwrap();
+            origin
+                .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                .plan_statistics(&["analytics"], "events", None, |_, _| None::<()>)
+                .unwrap();
         }
         scope::leave_plan();
         scope::enter(110);
@@ -1259,6 +1263,34 @@ mod tests {
                 scope::PointerSource::Asked if !planned => {}
                 other => panic!("planned {planned}: {other:?}"),
             }
+        }
+    }
+
+    /// What a cycle received stays its own when a later walk finds the same
+    /// pointer kept; another pointer, which a lookup made meanwhile has kept,
+    /// takes its place.
+    #[test]
+    fn a_cycles_answer_gives_way_to_another_pointer_only() {
+        use scope::PointerSource::{Kept, Planned};
+        scope::set_mode(ReuseScope::Statement);
+        let (first, second) = (Instant::now(), Instant::now());
+        for (pointer, expected) in [(METADATA, Planned(first)), (METADATA_V2, Kept(second))] {
+            let s3 = || S3Options {
+                endpoint: None,
+                region: None,
+                access_key_id: None,
+                secret_access_key: None,
+                path_style: true,
+            };
+            scope::enter_plan();
+            scope::remember_plan_load([3; 32], METADATA.into(), s3(), Planned(first));
+            scope::remember_plan_load([3; 32], pointer.into(), s3(), Kept(second));
+            scope::leave_plan();
+            scope::enter(113);
+            scope::adopt_plan_loads();
+            let load = scope::take_plan_load(&[3; 32]).map(|l| (l.pointer.clone(), l.source));
+            scope::leave(113);
+            assert_eq!(load, Some((pointer.to_string(), expected)));
         }
     }
 
