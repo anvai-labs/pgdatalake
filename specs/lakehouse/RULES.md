@@ -526,7 +526,7 @@ Skipping any step voids the checkpoint: the milestone is not done, the release
 does not ship, and the next milestone does not start.
 
 **Third-party notices (owner, 2026-12-24).** A release artifact and a
-container image carry one file of third-party notices: the licence text and
+container image carry third-party notices: the licence text and
 attribution of every third-party crate the shipped module is built from,
 generated in CI from the locked dependency set (`Cargo.lock`) and never
 written by hand. A release that ships a built artifact or an image does not
@@ -540,7 +540,9 @@ standard library
 ([third_party_notices.py](../../src/backend/access/lakehouse/third_party_notices.py)),
 and `scripts/stock_package.sh collect` refuses a tarball without both. Still
 owed before such a release: the same for the fork's own build, which installs
-no such files, and a judgement that the two files are sufficient.
+no such files; notices of the crates the toolchain builds into the standard
+library without naming them in its own file (`addr2line` and `object` for
+1.100.0); and a judgement that the files are sufficient.
 
 ## 10. Cloud and runtime evidence
 

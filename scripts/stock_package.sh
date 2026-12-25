@@ -65,7 +65,8 @@ trap cleanup EXIT
 # crate list has as many entries as its first line says.
 check_notices() {
     notices_work=$(mktemp -d)
-    tar -tzf "$1" > "$notices_work/members"
+    tar -tzf "$1" > "$notices_work/members" \
+        || { rm -rf "$notices_work"; echo "FAIL: the tarball cannot be listed" >&2; exit 1; }
     for name in lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html; do
         grep -E "(^|/)doc/([^/]+/)*extension/$(printf '%s' "$name" | sed 's/\./\\./g')\$" \
             "$notices_work/members" > "$notices_work/found" || true
@@ -73,7 +74,8 @@ check_notices() {
             rm -rf "$notices_work"
             echo "FAIL: the tarball does not carry exactly one $name in the extension's documentation" >&2; exit 1
         fi
-        tar -xzOf "$1" "$(cat "$notices_work/found")" > "$notices_work/$name"
+        tar -xzOf "$1" "$(cat "$notices_work/found")" > "$notices_work/$name" \
+            || { rm -rf "$notices_work"; echo "FAIL: $name cannot be read from the tarball" >&2; exit 1; }
     done
     named=$(sed -n '3s/^The locked dependency set of the module names the \([1-9][0-9]*\) third-party Rust crates below\.$/\1/p' \
         "$notices_work/lakehouse-third-party-notices.txt")

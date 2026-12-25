@@ -169,7 +169,13 @@ class NoticesTest(unittest.TestCase):
         self.assertEqual(calls[1], ["cargo", "metadata", "--format-version", "1", "--locked",
                                     "--filter-platform", "test-triple"])
 
+    def test_a_licence_text_cannot_pass_for_an_entry(self):
+        self.tree.add("tricky", "MIT", {"LICENSE": "text\nLicence: not an entry\n"})
+        self.tree.link("pgdatalake-core", [("tricky", None)])
+        self.refused("opens like an entry's licence line")
+
     def test_the_library_notices_are_the_toolchains_file(self):
+        self.assertEqual(notices.LIBRARY_NOTICES, Path("share/doc/rust/COPYRIGHT-library.html"))
         root = Path(self.dir.name) / "sysroot"
         with self.assertRaises(ValueError):
             notices.library_notices(root)
@@ -200,6 +206,25 @@ class NoticesTest(unittest.TestCase):
                                                    "--library-out", str(out) + ".html"]), 1)
         finally:
             notices.cargo_metadata = original
+        self.assertFalse(out.exists())
+        self.assertFalse(Path(str(out) + ".html").exists())
+
+    def test_a_toolchain_without_library_notices_writes_nothing(self):
+        out = Path(self.dir.name) / "out.txt"
+        self.tree.add("one", "MIT", {"LICENSE": "x\n"})
+        self.tree.link("pgdatalake-core", [("one", None)])
+        saved = notices.cargo_metadata, notices.sysroot
+        notices.cargo_metadata = lambda _: {"packages": self.tree.packages,
+                                             "resolve": {"nodes": self.tree.nodes},
+                                             "workspace_members": self.tree.members}
+        notices.sysroot = lambda _: Path(self.dir.name) / "no-sysroot"
+        try:
+            import contextlib
+            with open(os.devnull, "w") as quiet, contextlib.redirect_stderr(quiet):
+                self.assertEqual(notices.main(["--manifest-dir", self.dir.name, "--out", str(out),
+                                               "--library-out", str(out) + ".html"]), 1)
+        finally:
+            notices.cargo_metadata, notices.sysroot = saved
         self.assertFalse(out.exists())
         self.assertFalse(Path(str(out) + ".html").exists())
 
@@ -264,6 +289,7 @@ class TarballCheckTest(unittest.TestCase):
             "a prefixed name": [(DOC + "not-lakehouse-third-party-notices.txt", GOOD), (html, "h")],
             "header only": [(txt, GOOD.split("x 1")[0]), (html, "h")],
             "fewer entries than counted": [(txt, GOOD.replace("x 1\nLicence: MIT\n", "", 1)), (html, "h")],
+            "more entries than counted": [(txt, GOOD + "y 1\nLicence: MIT\n"), (html, "h")],
             "count line elsewhere": [(txt, "\n" + GOOD), (html, "h")],
             "count of zero": [(txt, GOOD.replace("names the 2", "names the 0").replace("Licence: MIT\n", "")), (html, "h")],
             "empty library file": [(txt, GOOD), (html, "")],

@@ -35,7 +35,7 @@ Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens o
 Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
 
 - `lakehouse-third-party-notices.txt` lists the third-party crates the locked dependency set names for the module, each with its licence expression and every licence, copying and notice file found in its package. The list is longer than what the module links: it keeps crates used only while building and a few optional ones the build does not compile.
-- `lakehouse-rust-library-notices.html` is the Rust toolchain's own notices of the standard library, which the module also links.
+- `lakehouse-rust-library-notices.html` is the Rust toolchain's own notices of the standard library, which the module also links, copied as the toolchain ships it. It is not checked against what the toolchain builds into the library: for toolchain 1.100.0 it does not name the `addr2line` and `object` crates, which are built in and are in neither file.
 
 These files are what the build can collect; they are not a legal review, and no one has yet judged them sufficient for redistribution. They do not cover PostgreSQL or the base image's own packages, whose notices are those the base image carries. Generating them reads the whole locked dependency set, so the build fetches a few crates it does not compile and needs the network for that.
 

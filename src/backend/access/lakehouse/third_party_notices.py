@@ -8,9 +8,10 @@ package. Crates used only by tests are left out. Crates used only to build
 (build scripts, procedural macros) and optional dependencies the build does
 not compile are kept, so the list is longer than what the module links.
 
-The second is the toolchain's own notices of the Rust standard library and
-the crates built into it, which the module also links and which the locked
-set does not name. It is copied as the toolchain ships it.
+The second is the toolchain's own notices of the Rust standard library, which
+the module also links and which the locked set does not name. It is copied as
+the toolchain ships it, and it is not checked against what the toolchain
+builds into the library: for 1.100.0 it does not name `addr2line` or `object`.
 
 It fails, writing nothing, when a crate has no licence expression, when an
 expression names a licence this file does not list, when a crate carries no
@@ -132,8 +133,8 @@ def render(packages, read=read_text):
         "are optional dependencies that the build does not compile. Each entry gives",
         "the crate's licence expression and every licence, copying and notice file",
         "found in its package. The Rust standard library, which the module also",
-        "links, has its notices in lakehouse-rust-library-notices.html beside this",
-        "file.",
+        "links, has the notices its toolchain ships in",
+        "lakehouse-rust-library-notices.html beside this file.",
         "",
     ]
     for package, expression, texts in entries:
@@ -147,7 +148,11 @@ def render(packages, read=read_text):
                     f"Version 2.0, stands in this file under {apache_at}.", ""]
         for entry, text in texts:
             out += ["", f"--- {entry} ---", "", text.rstrip("\r\n"), ""]
-    return "\n".join(out) + "\n"
+    text = "\n".join(out) + "\n"
+    # The package check counts these lines against the first line's number.
+    if len(re.findall(r"^Licence: ", text, flags=re.M)) != len(entries):
+        raise ValueError("a licence text has a line that opens like an entry's licence line")
+    return text
 
 
 def library_notices(sysroot):
