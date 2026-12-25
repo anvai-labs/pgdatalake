@@ -467,7 +467,7 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
   failure to read. Among those are a catalog that refuses the caller's
   token, a listing the store denies, a user mapping without the storage
   keys the store needs, and a listed key the storage client cannot take
-  (an empty or dot segment): the last is a lasting state of the bucket
+  (an empty or dot segment, or a control character): the last is a lasting state of the bucket
   that reads as a failure, where the same name in a manifest is `0A000`. An infinite `older_than` or one with a
   negative field (`'1 day -1 hour'` too), a `max_objects` outside 1 to
   1,000,000 and a NULL argument are refused with `22023` before any
@@ -480,7 +480,7 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
 - **Not yet.** A foreign table on a bound read server is refused with
   `0A000`: the bound observation keeps neither the metadata location nor a
   storage handle for the walk. The stock package does not carry the
-  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: each runs to its answer or to the catalog client's timeout of 30 s, two of them come before the first point a cancel is seen, and the table's lock is held meanwhile. A termination and a fast shutdown wait as a cancel does.
+  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: a cancel, a termination or a fast shutdown waits for the one in flight, and for any that follow it before the first fetch, with the table's lock held. A call does not return to PostgreSQL between its steps, so until it ends its backend also takes no part in an operation that waits for every backend, such as `DROP DATABASE` of another database.
 
 ## Acceptance
 
