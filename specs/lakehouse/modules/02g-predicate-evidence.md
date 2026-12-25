@@ -298,16 +298,28 @@ same authorized cache. Unsupported, noncanonical or truncated encodings
 retain the group. A denied or failed read fails the scan.
 
 A well-formed filter can still lack values of its group, and would then
-lose rows. Arrow for Go wrote such filters from 18.3, its first release with
-filters, to 18.7, for columns given as dictionary arrays: empty ones, and
-ones that hold a part of the values. 18.8.0 is right. Two checks stand
-against that. A group is kept when its filter does not hold both bounds of
-the group, which are values of it. No filter is read when the file names
-Arrow for Go before 18.8 as its writer, or as an earlier writer under
-`original.created.by`, where parquet-java keeps those names. A filter that
-is wrong, holds both bounds and comes in a file that does not name its
-writer cannot be told from a right one. Trust in the writer and immutable
-data stay a prerequisite for using statistics. For a foreign table
+lose rows. Two libraries wrote such filters, empty or half-filled: Arrow for Go
+18.3 to 18.7 for columns given as dictionary arrays, and
+`github.com/parquet-go/parquet-go` 0.31 to 0.32 for a column that outgrows its
+dictionary. The filters themselves do not show it. So a filter decides only
+when all of these hold, and otherwise its group is read:
+
+- The file names a writer whose filters of whole numbers were compared with
+  the values of its files, in a release from the first one found right:
+  `parquet-rs` 60.1.0, which writes ours, `parquet-cpp-arrow` 24.0.0,
+  `parquet-mr` 1.14.4, `DuckDB` 1.4.0, Arrow for Go 18.8.0 and parquet-go
+  0.33.0. So does every writer listed under `original.created.by`, where
+  parquet-java names the writers of row groups it copied. A file without a name,
+  or with one that cannot be compared, is not trusted. A writer joins the list
+  with such a comparison.
+- The filter holds both bounds of the group, which are values of it.
+- The column has no dot in its name. parquet-java before the fix of its issue
+  3826 can give the column `a.b` the filter of the field `b` in `a`.
+
+What remains is a wrong filter with both bounds in it, in a file that names a
+trusted writer: a tool copied it without the name of its writer, the file takes
+a name that is not its own, or a later release breaks. The name is not proof.
+Trust in the writer and immutable data stay a prerequisite for using statistics. For a foreign table
 `lakehouse.rowgroup_pruning = off` reads every group.
 
 Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
