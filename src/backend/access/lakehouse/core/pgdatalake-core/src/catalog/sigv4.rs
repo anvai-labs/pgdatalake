@@ -58,6 +58,15 @@ impl SigV4 {
 const AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 const AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 
+/// The key a request of one day, region and service is signed with.
+fn signing_key(secret: &str, day: &str, region: &str, service: &str) -> Vec<u8> {
+    let mut key = mac(format!("AWS4{secret}").as_bytes(), day);
+    for part in [region, service, "aws4_request"] {
+        key = mac(&key, part);
+    }
+    key
+}
+
 impl SigV4 {
     /// The session token without white space at its ends; an empty or blank
     /// one is no token, and is neither signed nor sent.
@@ -120,13 +129,12 @@ impl RequestAuthorizer for SigV4 {
             "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
             hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
         );
-        let mut key = mac(
-            format!("AWS4{}", self.credentials.secret_access_key).as_bytes(),
+        let key = signing_key(
+            &self.credentials.secret_access_key,
             day,
+            &self.region,
+            &self.service,
         );
-        for part in [self.region.as_str(), self.service.as_str(), "aws4_request"] {
-            key = mac(&key, part);
-        }
         let signature = hex(&mac(&key, &to_sign));
 
         let secret = |value: String, what: &str| {
@@ -306,10 +314,12 @@ mod tests {
     // ("Examples of how to derive a signing key for Signature Version 4").
     #[test]
     fn the_signing_key_is_the_published_one() {
-        let mut key = mac(b"AWS4wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20150830");
-        for part in ["us-east-1", "iam", "aws4_request"] {
-            key = mac(&key, part);
-        }
+        let key = signing_key(
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "20150830",
+            "us-east-1",
+            "iam",
+        );
         assert_eq!(
             hex(&key),
             "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"

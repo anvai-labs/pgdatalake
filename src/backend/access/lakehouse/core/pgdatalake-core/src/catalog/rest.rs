@@ -101,7 +101,8 @@ pub(crate) fn authorized(
     authorized_as(auth, request, |e| e.to_string())
 }
 
-/// [`authorized`] for the commit, whose errors never carried the URL.
+/// [`authorized`] for the commit, where the HTTP client's own errors leave
+/// the URL out.
 #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
 pub(crate) fn authorized_without_url(
     auth: &dyn RequestAuthorizer,
