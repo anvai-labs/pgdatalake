@@ -128,30 +128,32 @@ types, and collations whose semantics the byte-order pruner can model:
   plan skips most of what a plan for the values would. It skips less where that
   plan would fold more: a comparison with a NULL, and what `greatest`, `least`,
   a `CASE`, an element of an array or the cast of an array to another type
-  makes of parameters, tell the reader nothing. Neither does a value of more
-  than 1 MiB. Of a condition that turns out false the reader is told what the
-  plan knew. `AND` and `OR` within a condition stop at the part that decides
-  them. The conditions that the `AND` of the `WHERE` clause joins are each
-  worked out, also when one of them is false. A part that is NULL counts as
-  false there, but not where an expression asks for the truth of the `AND` or
-  `OR` itself, as `(b OR $1) IS NULL` does. A condition with a value that
-  raises an error is not sent with its values: PostgreSQL raises the error if
-  it comes to it, which it does not behind a guard or in a scan that is not
-  run. A scan that begins in parallel mode, such as that of a function the
-  leader of a parallel statement calls, cannot catch the error. There only a
-  condition whose values are constants and parameters is sent with them. A
-  parameter without a value, such as a field of a PL/pgSQL record that is not
-  assigned, counts as one that raises an error. A value that depends on a row,
-  a join or a subquery, a volatile function and a function that is not built in
+  makes of parameters, tell the reader nothing. Neither does a text of more
+  than 1 MiB, be it such a value or a constant. Of a condition that turns out
+  false the reader is told what the plan knew. `AND` and `OR` within a
+  condition stop at the part that decides them. The conditions that the `AND`
+  of the `WHERE` clause joins are each worked out, also when one of them is
+  false. A part that is NULL counts as false there, but not where an expression
+  asks for the truth of the `AND` or `OR` itself, as `(b OR $1) IS NULL` does.
+  A condition with a value that raises an error is not sent with its values:
+  PostgreSQL raises the error if it comes to it, which it does not behind a
+  guard or in a scan that is not run. A scan that begins in parallel mode, such
+  as that of a function the leader of a parallel statement calls, cannot catch
+  the error. There only a condition whose values are constants and parameters
+  is sent with them. A parameter without a value, such as a field of a PL/pgSQL
+  record that is not assigned, counts as one that raises an error. A value that
+  depends on a row, a join or a subquery, a volatile function, a function that
+  is not built in and a value of a type that is not built in, such as a domain,
   stay local. The values are those of the start. A boolean column compared with
   a parameter (`f = $1`) stays local, though `f = true` is sent. PostgreSQL
-  works a value out again for each row it checks. So where a setting changes
-  between the `DECLARE` of a cursor over `current_setting(…)` and a `FETCH`, a
-  row has to match with both values. The same holds for a function that asks
-  for the privileges of the current user, such as `pg_has_role`, in a cursor
-  that a `SECURITY DEFINER` function opens for its caller. `CURRENT_USER`,
-  `CURRENT_ROLE`, `USER`, `CURRENT_SCHEMA` and the functions `current_schema`
-  and `current_schemas` stay local for that reason. A managed table with such a
+  works a value out again for each row it checks. A cursor reads its rows in
+  later statements, when a setting, the current user or the time of the
+  statement may be another. In a cursor, that of a PL/pgSQL `FOR` loop over a
+  query included, only what cannot change is therefore sent: parameters,
+  `now()` as a `timestamptz`, and what immutable functions make of them.
+  `current_date` depends on the time zone and is not among them. A client that
+  reads an unnamed portal in portions counts as a plain statement.
+  `statement_timestamp()` stays local everywhere. A managed table with such a
   condition may be planned as a `CustomScan` even where the condition turns out
   to be one that is not sent. `EXPLAIN` without `ANALYZE` shows the predicate
   of a managed table as planned; for a foreign table it shows none.

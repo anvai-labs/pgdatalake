@@ -39,6 +39,7 @@
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "utils/typcache.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -1154,6 +1155,9 @@ plain_decimal(const char *text)
 
 static char *TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid);
 
+/* A longer text is not sent: escaped, it could outgrow what a string holds. */
+#define MAX_TEXT_BYTES (1024 * 1024)
+
 /* The most parts of one OR or IN that the reader is asked to try. */
 #define MAX_ALTERNATIVES 64
 
@@ -1226,7 +1230,8 @@ translate_prefix(OpExpr *op, bool is_like, TupleDesc tupdesc)
 
 	if (name == NULL || con->constisnull || con->consttype != TEXTOID ||
 		(((Var *) column)->vartype != TEXTOID && ((Var *) column)->vartype != VARCHAROID) ||
-		GetDatabaseEncoding() != PG_UTF8 || !collation_is_deterministic(op->inputcollid))
+		GetDatabaseEncoding() != PG_UTF8 || !collation_is_deterministic(op->inputcollid) ||
+		toast_raw_datum_size(con->constvalue) > MAX_TEXT_BYTES)
 		return NULL;
 	initStringInfo(&prefix);
 	for (p = TextDatumGetCString(con->constvalue); *p; p++)
@@ -1680,7 +1685,9 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 					 * explicit COLLATE overrides that, and so does a constant
 					 * of a type with another collation, such as name.
 					 */
-					if (GetDatabaseEncoding() != PG_UTF8)
+					if (GetDatabaseEncoding() != PG_UTF8 ||
+						(typid != NAMEOID &&
+						 toast_raw_datum_size(con->constvalue) > MAX_TEXT_BYTES))
 						return NULL;
 					ordering = strcmp(json_op, "eq") != 0;
 					if (ordering)
@@ -1833,26 +1840,44 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
  * statement, now(), current_date, and what built-in functions that are not
  * volatile make of them. The plan holds them as expressions, so the reader is
  * told of such a condition when its scan begins.
+ *
+ * PostgreSQL works them out again for each row it checks, and a cursor reads
+ * its rows in later statements. By then a setting, the current user or the
+ * time of the statement may be another. In a cursor only what cannot change is
+ * fixed: parameters, the start of the transaction, and what immutable
+ * functions make of them.
  */
+typedef struct FixContext
+{
+	PlanState  *ps;
+	bool		in_cursor;
+} FixContext;
+
+/*
+ * Does the scan that begins now belong to a cursor? Those that DECLARE, a
+ * function or a client opens have a name and are listed in pg_cursors. The
+ * portal of a plain statement has no name, and that of EXECUTE is not listed.
+ * A worker has no portal; a cursor that is read in portions starts none.
+ */
+static bool
+scan_in_cursor(void)
+{
+	return ActivePortal != NULL && ActivePortal->visible && ActivePortal->name[0] != '\0';
+}
+
 static bool
 function_may_vary(Oid funcid, void *context)
 {
-	switch (funcid)
-	{
-			/*
-			 * A cursor that a SECURITY DEFINER function opens is read by
-			 * another user than the one its scan began with.
-			 */
-		case F_CURRENT_USER:
-#ifdef F_GETPGUSERNAME
-		case F_GETPGUSERNAME:
-#endif
-		case F_CURRENT_SCHEMA:
-		case F_CURRENT_SCHEMAS:
-			return true;
-		default:
-			return funcid >= FirstNormalObjectId || func_volatile(funcid) == PROVOLATILE_VOLATILE;
-	}
+	bool		in_cursor = ((FixContext *) context)->in_cursor;
+	char		volatility;
+
+	/* A client's Bind starts the scan, and its Execute is a later statement. */
+	if (funcid >= FirstNormalObjectId || funcid == F_STATEMENT_TIMESTAMP)
+		return true;
+	if (funcid == F_NOW || funcid == F_TRANSACTION_TIMESTAMP)
+		return false;
+	volatility = func_volatile(funcid);
+	return in_cursor ? volatility != PROVOLATILE_IMMUTABLE : volatility == PROVOLATILE_VOLATILE;
 }
 
 static bool
@@ -1863,7 +1888,9 @@ not_fixed_walker(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Param:
-			return ((Param *) node)->paramkind != PARAM_EXTERN;
+			if (((Param *) node)->paramkind != PARAM_EXTERN)
+				return true;
+			break;
 		case T_FuncExpr:
 			if (((FuncExpr *) node)->funcretset)
 				return true;
@@ -1874,8 +1901,15 @@ not_fixed_walker(Node *node, void *context)
 			if (((OpExpr *) node)->opretset)
 				return true;
 			break;
-		case T_Const:
 		case T_List:
+			return expression_tree_walker(node, not_fixed_walker, context);
+		case T_SQLValueFunction:
+			if (((FixContext *) context)->in_cursor &&
+				((SQLValueFunction *) node)->op != SVFOP_CURRENT_TIMESTAMP &&
+				((SQLValueFunction *) node)->op != SVFOP_CURRENT_TIMESTAMP_N)
+				return true;
+			break;
+		case T_Const:
 		case T_ScalarArrayOpExpr:
 		case T_BoolExpr:
 		case T_RelabelType:
@@ -1885,31 +1919,21 @@ not_fixed_walker(Node *node, void *context)
 		case T_BooleanTest:
 		case T_CoalesceExpr:
 			break;
-		case T_SQLValueFunction:
-			switch (((SQLValueFunction *) node)->op)
-			{
-				case SVFOP_CURRENT_ROLE:
-				case SVFOP_CURRENT_USER:
-				case SVFOP_USER:
-				case SVFOP_CURRENT_SCHEMA:
-					return true;	/* see function_may_vary() */
-				default:
-					break;
-			}
-			break;
 		default:
 			return true;
 	}
-	if (check_functions_in_node(node, function_may_vary, context))
+	/* The input of a domain runs its checks, which can be anyone's function. */
+	if (exprType(node) >= FirstNormalObjectId ||
+		check_functions_in_node(node, function_may_vary, context))
 		return true;
 	return expression_tree_walker(node, not_fixed_walker, context);
 }
 
 static bool
-is_fixed_value(Node *node)
+is_fixed_value(Node *node, FixContext *context)
 {
 	return node != NULL && !IsA(node, Const) && !IsA(node, List) &&
-		!not_fixed_walker(node, NULL);
+		!not_fixed_walker(node, context);
 }
 
 static bool
@@ -1917,22 +1941,22 @@ has_fixed_value_walker(Node *node, void *context)
 {
 	if (node == NULL || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan))
 		return false;
-	if (is_fixed_value(node))
+	if (is_fixed_value(node, context))
 		return true;
 	return expression_tree_walker(node, has_fixed_value_walker, context);
 }
 
 /*
- * Does a condition hold a value the statement fixes when it starts?
+ * Does a condition hold a value the statement fixes when it starts? A plan is
+ * made for a cursor and a plain statement alike.
  */
 bool
 lakehouse_has_start_value(List *clauses)
 {
-	return has_fixed_value_walker((Node *) clauses, NULL);
-}
+	FixContext	context = {NULL, false};
 
-/* A longer value is not sent: its text could outgrow what a string holds. */
-#define MAX_START_VALUE_BYTES (1024 * 1024)
+	return has_fixed_value_walker((Node *) clauses, &context);
+}
 
 /*
  * `node` with each such value as a constant. An AND or OR that is only partly
@@ -1942,11 +1966,11 @@ lakehouse_has_start_value(List *clauses)
 static Node *
 fix_values_mutator(Node *node, void *context)
 {
-	PlanState  *ps = (PlanState *) context;
+	PlanState  *ps = ((FixContext *) context)->ps;
 
 	if (node == NULL || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan))
 		return node;
-	if (is_fixed_value(node))
+	if (is_fixed_value(node, context))
 	{
 		ExprState  *state = ExecInitExpr((Expr *) node, ps);
 		int16		typlen;
@@ -1956,9 +1980,6 @@ fix_values_mutator(Node *node, void *context)
 
 		get_typlenbyval(exprType(node), &typlen, &typbyval);
 		value = ExecEvalExprSwitchContext(state, ps->ps_ExprContext, &isnull);
-		if (!isnull && typlen == -1 &&
-			toast_raw_datum_size(value) > MAX_START_VALUE_BYTES)
-			return node;
 		if (!isnull)
 			value = datumCopy(value, typbyval, typlen);
 		return (Node *) makeConst(exprType(node), exprTypmod(node), exprCollation(node),
@@ -1976,17 +1997,17 @@ fix_values_mutator(Node *node, void *context)
  * holds only as long as nothing but AND and OR stands above it.
  */
 static Node *
-fix_condition(Node *node, PlanState *ps)
+fix_condition(Node *node, FixContext *context)
 {
 	bool		either = is_orclause(node);
 	List	   *parts = NIL;
 	ListCell   *lc;
 
 	if (!either && !is_andclause(node))
-		return fix_values_mutator(node, ps);
+		return fix_values_mutator(node, context);
 	foreach(lc, ((BoolExpr *) node)->args)
 	{
-		Node	   *part = fix_condition(lfirst(lc), ps);
+		Node	   *part = fix_condition(lfirst(lc), context);
 
 		if (IsA(part, Const))
 		{
@@ -2034,12 +2055,14 @@ has_value(const Param *param, ParamListInfo params)
 static bool
 may_raise_walker(Node *node, void *context)
 {
+	FixContext *fix = (FixContext *) context;
+
 	if (node == NULL)
 		return false;
 	switch (nodeTag(node))
 	{
 		case T_Param:
-			if (!has_value((Param *) node, (ParamListInfo) context))
+			if (!has_value((Param *) node, fix->ps->state->es_param_list_info))
 				return true;
 			break;
 		case T_Const:
@@ -2057,7 +2080,7 @@ may_raise_walker(Node *node, void *context)
 		case T_OpExpr:
 		case T_ScalarArrayOpExpr:
 			/* The scan does not work it out when a column takes part. */
-			if (is_fixed_value(node))
+			if (is_fixed_value(node, fix))
 				return true;
 			break;
 		default:
@@ -2074,14 +2097,14 @@ may_raise_walker(Node *node, void *context)
  * condition, and raises the error when it comes to it.
  */
 static Node *
-fix_condition_quietly(Node *clause, PlanState *ps)
+fix_condition_quietly(Node *clause, FixContext *fix)
 {
 	MemoryContext context = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
 	Node	   *volatile fixed = clause;
 
-	if (!may_raise_walker(clause, ps->state->es_param_list_info))
-		return fix_condition(clause, ps);
+	if (!may_raise_walker(clause, fix))
+		return fix_condition(clause, fix);
 
 	/*
 	 * To end a subtransaction moves the command counter, which is an error in
@@ -2095,7 +2118,7 @@ fix_condition_quietly(Node *clause, PlanState *ps)
 	MemoryContextSwitchTo(context);
 	PG_TRY();
 	{
-		fixed = fix_condition(clause, ps);
+		fixed = fix_condition(clause, fix);
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(context);
 		CurrentResourceOwner = owner;
@@ -2130,15 +2153,16 @@ lakehouse_start_predicate_json(PlanState *ps, TupleDesc tupdesc)
 {
 	List	   *fixed = NIL;
 	ListCell   *lc;
+	FixContext	context = {ps, scan_in_cursor()};
 
-	if (!lakehouse_has_start_value(ps->plan->qual))
+	if (!has_fixed_value_walker((Node *) ps->plan->qual, &context))
 		return NULL;
 	foreach(lc, ps->plan->qual)
 	{
 		Node	   *clause = lfirst(lc);
 
-		if (has_fixed_value_walker(clause, NULL))
-			clause = fix_condition_quietly(clause, ps);
+		if (has_fixed_value_walker(clause, &context))
+			clause = fix_condition_quietly(clause, &context);
 
 		/*
 		 * A clause that is true says nothing of a row. One that is not lets

@@ -24,8 +24,9 @@ Pins:
      of UTF-8 too, and agree with the heap table for every pattern. Under a
      collation that takes different texts for equal, and for a char(n) column,
      whose blanks a stored text lacks, they stay with PostgreSQL.
-  6. What names the current user or schema stays with PostgreSQL: a cursor may
-     be read by another user than the one who opened it.
+  6. A cursor returns the rows of a heap table when a setting, the user or the
+     time has changed since it was opened. Parameters and now() skip files in
+     it, and in a plain statement so does what depends on a setting.
   7. A varchar column is compared like a text column, but not when it is
      declared with a length: a longer stored text is an error of the scan.
 
@@ -208,6 +209,8 @@ def reaches(db, tables):
         ("a = greatest($1, 1)", "(int)", "(3)"),
         ("a = ($1)[1]", "(int[])", "('{3}')"),
         ("a = CASE WHEN $1 = 1 THEN 3 ELSE 4 END", "(int)", "(1)"),
+        # The scan may begin in an earlier message of a client than it runs in.
+        ("a = 3 + extract(epoch FROM statement_timestamp() - statement_timestamp())::int", "", ""),
         # More than 1 MiB; the last one below is sent.
         ("t = repeat($1, 1100000)", "(text)", "('x')"),
     ]:
@@ -223,10 +226,11 @@ def reaches(db, tables):
         assert got[:2] == base.scan(db, plain, "a IN (3, 4)")[:2] != (0, 0), (table, got)
         got = scan(db, table, "t = repeat($1, 1000000)", "(text)", "('x')")
         assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 1100000)", "(text)", "('x')"), (table, got)
-        # PostgreSQL checks each row by the setting at the FETCH, the scan by that at its start.
-        rows = sql(db, SERIAL + f"SET foo.k = '05'; BEGIN; DECLARE c CURSOR FOR SELECT t FROM {table} "
-                   "WHERE t >= 'k' || current_setting('foo.k'); SET foo.k = '03'; FETCH ALL FROM c; COMMIT").split()
-        assert rows and min(rows) >= "k05", (table, rows)
+    # The limit holds for a constant as well.
+    for column, table in (("t", "spread"), ("w", "words"), ("w", "words_varchar")):
+        for condition in ("{} = repeat('x', {})", "{} LIKE repeat('x', {}) || '%'"):
+            sent, kept = (base.scan(db, table, condition.format(column, n))[0] for n in (1000000, 1100000))
+            assert sent > 0 == kept, (table, condition, sent, kept)
 
 
 NO_CACHE = "SET lakehouse.instance_cache = off; "
@@ -240,7 +244,7 @@ def data_gets(db, table, calls, text):
 
 
 def stored_values(db, tables, calls):
-    """A value read from a table is a pointer of a few bytes: its text counts."""
+    """The limit speaks of the text, not of the few bytes a stored one is read as."""
     sql(db, """CREATE TABLE stored (n int, v text);
                INSERT INTO stored SELECT n, repeat('x', n) FROM unnest('{1000000,1100000}'::int[]) n;""")
     # The files of the other tables have no bounds, and not every PyArrow marks those of a row group exact.
@@ -253,23 +257,59 @@ def stored_values(db, tables, calls):
         assert sent < kept, (table, sent, kept)
 
 
-def other_users(db, tables):
-    """A cursor opened as one user, along one search path, and read as another."""
-    for asked in ("CURRENT_USER = 'pg_monitor'", "CURRENT_ROLE = 'pg_monitor'", "USER = 'pg_monitor'",
-                  "pg_catalog.\"current_user\"() = 'pg_monitor'", "CURRENT_SCHEMA = 'pg_catalog'",
-                  "pg_catalog.current_schema() = 'pg_catalog'",
-                  "pg_catalog.current_schemas(false) = '{pg_catalog}'::name[]"):
-        found = {}
-        for table in ("heap", *tables):
-            found[table] = sql(db, SERIAL + f"""
-                CREATE OR REPLACE FUNCTION opened() RETURNS refcursor LANGUAGE plpgsql SECURITY DEFINER
-                    SET search_path = public AS $$
-                    DECLARE c refcursor := 'c'; BEGIN
-                        OPEN c FOR SELECT i FROM {table} WHERE a = 5 AND {asked} OR a = 9 AND NOT {asked};
-                        RETURN c; END $$;
-                SET ROLE pg_monitor; SET search_path = pg_catalog;
-                BEGIN; SELECT 'c' = public.opened()::text; FETCH ALL FROM c; COMMIT""").split()[1:]
-            assert found[table] and sorted(found[table]) == sorted(found["heap"]), (table, asked, found)
+def cursors(db, tables, calls):
+    """A cursor opened as one user with some settings, and read later as
+    another with others: each row counts by what holds when it is read."""
+    asks = ["CURRENT_USER = 'pg_monitor'", "USER = 'pg_monitor'", "pg_catalog.\"current_user\"() = 'pg_monitor'",
+            "CURRENT_SCHEMA = 'pg_catalog'", "pg_catalog.current_schemas(false) = '{pg_catalog}'::name[]",
+            "current_setting('foo.k') = '03'", "extract(hour FROM now()::timestamp - now() AT TIME ZONE 'UTC') = 5",
+            "LOCALTIMESTAMP - now() AT TIME ZONE 'UTC' = '5 hours'", "'01/02/2020'::text::date = date '2020-02-01'",
+            "statement_timestamp() - now() > '1 s'", "NOT pg_has_role('pg_read_all_data', 'member')"]
+    if sql(db, "SELECT count(*) FROM pg_proc WHERE proname = 'getpgusername'") == "1":
+        asks.append("getpgusername() = 'pg_monitor'")
+    rows = {}
+    for table in ("heap", *tables):
+        text = "".join(f"OPEN c{n} FOR SELECT i FROM {table} WHERE a = 5 AND {asked} OR a = 9 AND NOT ({asked}); "
+                       for n, asked in enumerate(asks))
+        names = "".join(f"c{n} refcursor := 'c{n}'; " for n in range(len(asks)))
+        rows[table] = sql(db, SERIAL + f"""
+            CREATE OR REPLACE FUNCTION opened() RETURNS void LANGUAGE plpgsql SECURITY DEFINER
+                SET search_path = public SET foo.k = '05' SET timezone = 'UTC' SET datestyle = 'ISO, MDY'
+                AS $$ DECLARE {names} BEGIN {text} END $$;
+            SET foo.k = '03'; SET timezone = '<x>-5'; SET datestyle = 'ISO, DMY';
+            SET ROLE pg_monitor; SET search_path = pg_catalog;
+            BEGIN; SELECT public.opened(); SELECT FROM pg_sleep(1.1);
+            """ + "".join(f"SELECT 'c{n}'; FETCH ALL FROM c{n}; " for n in range(len(asks))) + "COMMIT").split()
+        assert sorted(rows[table]) == sorted(rows["heap"]), (table, asks, rows)
+    # Every cursor sees the later value, so that each of these can fail.
+    late = sql(db, "SELECT i FROM heap WHERE a = 5").split()
+    assert late and all(rows["heap"].count(i) == len(asks) for i in late), (asks, rows["heap"])
+    for table in (t for t in tables if t.endswith("spread")):
+        # EXPLAIN loads the library, whose settings then exist.
+        start = f"EXPLAIN SELECT FROM {table}; SET foo.n = 5; "
+        def gets(value, how):
+            query = f"SELECT i FROM {table} WHERE a = {value}"
+            return data_gets(db, table, calls, start + how.format(query))
+        plain, bound, executed = "{};", "{} \\bind \\g\n", "PREPARE q AS {}; EXECUTE q"
+        cursor = "BEGIN; DECLARE c CURSOR FOR {}; FETCH ALL FROM c; COMMIT"
+        setting, moment = "current_setting('foo.n')::int", "5 + extract(epoch FROM now() - CURRENT_TIMESTAMP)::int"
+        few = gets("5", plain)
+        assert few == gets(setting, plain) == gets(setting, bound) == gets(setting, executed), (table, few)
+        assert few == gets(moment, cursor), table
+        assert few < gets(setting, cursor), table
+        given = "DO $$ DECLARE n int := 5; r record; BEGIN FOR r IN SELECT i FROM " + table + " WHERE a = n LOOP END LOOP; END $$"
+        assert few == data_gets(db, table, calls, start + given), table
+
+
+def domain_checks(db, tables):
+    """A text that is read as a domain runs the function of its check."""
+    sql(db, """CREATE SEQUENCE checked;
+               CREATE FUNCTION counted(int) RETURNS bool LANGUAGE sql AS 'SELECT nextval(''checked'') > 0';
+               CREATE DOMAIN checked_int AS int CHECK (counted(VALUE));""")
+    for table in tables:
+        sql(db, SERIAL + GENERIC + f"PREPARE q(bool, text) AS SELECT count(*) FROM {table} WHERE $1 AND "
+            "a = cardinality($2::checked_int[]); EXECUTE q(false, '{1,2}')")
+        assert sql(db, "SELECT is_called FROM checked") == "f", table
 
 
 def errors(db, tables):
@@ -458,7 +498,8 @@ if __name__ == "__main__":
                         tables.append(f"managed_{table}")
                 reaches(name, tables)
                 errors(name, tables)
-                other_users(name, tables)
+                cursors(name, tables, calls)
+                domain_checks(name, tables)
                 stored_values(name, tables, calls)
                 in_parallel_mode(name, tables, calls)
                 in_latin1(name, endpoint)
