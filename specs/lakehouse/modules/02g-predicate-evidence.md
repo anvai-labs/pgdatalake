@@ -295,9 +295,20 @@ Require one span no larger than 64 KiB and at most one quarter of that
 column's compressed payload. These are conservative engineering limits,
 not measured optima. No offset-only header chase. Read once through the
 same authorized cache. Unsupported, noncanonical or truncated encodings
-retain the group. A denied or failed read fails the scan. A structurally
-valid but dishonest filter cannot be detected by probing it. Trust in the
-writer and immutable data is a prerequisite for using statistics.
+retain the group. A denied or failed read fails the scan.
+
+A well-formed filter can still lack values of its group, and would then
+lose rows. Arrow for Go wrote such filters from 18.3, its first release with
+filters, to 18.7, for columns given as dictionary arrays: empty ones, and
+ones that hold a part of the values. 18.8.0 is right. Two checks stand
+against that. A group is kept when its filter does not hold both bounds of
+the group, which are values of it. No filter is read when the file names
+Arrow for Go before 18.8 as its writer, or as an earlier writer under
+`original.created.by`, where parquet-java keeps those names. A filter that
+is wrong, holds both bounds and comes in a file that does not name its
+writer cannot be told from a right one. Trust in the writer and immutable
+data stay a prerequisite for using statistics. For a foreign table
+`lakehouse.rowgroup_pruning = off` reads every group.
 
 Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
 in `src/backend/access/lakehouse/core`. Measured fixture counters below

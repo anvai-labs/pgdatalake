@@ -3,7 +3,7 @@
 use super::{ParquetMetaData, ParquetRangePath, RangedReader, StorageError};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::datatypes::{DataType, Schema};
-use parquet::{basic::Type, bloom_filter::Sbbf};
+use parquet::{basic::Type, bloom_filter::Sbbf, file::metadata::ColumnChunkMetaData};
 use std::ops::Range;
 
 const MAX_SPAN: u64 = 64 * 1024;
@@ -90,6 +90,46 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
     (encoded == data).then_some(bloom)
 }
 
+/// Whether a library named here wrote filters that lack values of the column.
+/// Arrow for Go names itself `parquet-go version 18.7.0`. Before 18.8.0 it left
+/// out the values of dictionary arrays, and nothing in such a file says so.
+fn lacks_values(created_by: &str) -> bool {
+    created_by.lines().any(|name| {
+        let Some(version) = name.trim().strip_prefix("parquet-go version") else {
+            return false;
+        };
+        let mut numbers = version.trim().split('.').map(str::parse::<u32>);
+        match (numbers.next(), numbers.next(), numbers.next()) {
+            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_))) => (major, minor) < (18, 8),
+            _ => true,
+        }
+    })
+}
+
+/// Whether this file, or one its row groups were copied from, has a writer
+/// whose filters lack values. parquet-java keeps the names of the writers
+/// before it under this key, one a line.
+fn distrusted(md: &ParquetMetaData) -> bool {
+    let file = md.file_metadata();
+    let before = file.key_value_metadata().into_iter().flatten();
+    before
+        .filter(|entry| entry.key == "original.created.by")
+        .filter_map(|entry| entry.value.as_deref())
+        .chain(file.created_by())
+        .any(lacks_values)
+}
+
+/// Whether the filter holds both bounds of its group. They are values of the
+/// group, so a filter without them lacks values. A group without bounds, or
+/// with shortened ones, is kept like one whose filter is wrong.
+fn holds_bounds(filter: &Sbbf, column: &ColumnChunkMetaData) -> bool {
+    column.statistics().is_some_and(|bounds| {
+        [bounds.min_bytes_opt(), bounds.max_bytes_opt()]
+            .iter()
+            .all(|bound| bound.is_some_and(|value| filter.check(value)))
+    })
+}
+
 pub(super) fn prune(
     ranged: &RangedReader,
     md: &ParquetMetaData,
@@ -115,13 +155,17 @@ pub(super) fn prune(
     let Some((span, blocks)) = ranges(md, keep, index, footer, physical) else {
         return Ok(());
     };
+    if distrusted(md) {
+        return Ok(());
+    }
     let bytes = ranged.fetch(span, ParquetRangePath::Coalesced)?;
     let mut blocks = blocks.into_iter();
-    keep.retain(|_| {
+    keep.retain(|&group| {
         let Some(filter) = blocks
             .next()
             .and_then(|block| bytes.get(block))
             .and_then(decode)
+            .filter(|filter| holds_bounds(filter, md.row_group(group).column(index)))
         else {
             return true;
         };

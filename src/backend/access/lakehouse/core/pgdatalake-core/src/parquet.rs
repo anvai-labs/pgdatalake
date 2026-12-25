@@ -10670,6 +10670,158 @@ mod pos_delete_applicability_tests {
         assert_eq!(group_ranges, vec![expected]);
     }
 
+    /// Two files of Arrow for Go 18.7.0 itself; `main.go` beside them wrote them.
+    /// The filters of one are empty, those of the other lack 98 alone.
+    #[test]
+    fn the_bloom_filters_of_arrow_for_go_18_7_do_not_decide() {
+        for (name, bytes) in [
+            (
+                "empty",
+                &include_bytes!("../tests/fixtures/arrow_go_18_7/empty.parquet")[..],
+            ),
+            (
+                "half",
+                &include_bytes!("../tests/fixtures/arrow_go_18_7/half.parquet")[..],
+            ),
+        ] {
+            let fixture = RangeFixture::new(bytes.to_vec());
+            for value in [98_i64, 100] {
+                let mut rows = ParquetRows::open_internal(
+                    &fixture.io,
+                    "data",
+                    &["n"],
+                    RowDeletes::default(),
+                    Some(&ScanPredicate::Eq {
+                        field: "n".into(),
+                        value: value.into(),
+                    }),
+                    Box::leak(Box::new(BlockCache::new(0))),
+                    None,
+                )
+                .unwrap();
+                let mut found = 0;
+                while let Some(view) = rows.next_batch().unwrap() {
+                    found += view.live_idx.len();
+                }
+                let want = if (name, value) == ("half", 98) { 2 } else { 20 };
+                assert_eq!(found, want, "{name} {value}");
+            }
+        }
+    }
+
+    /// A filter that lacks values of its group must not drop rows. Arrow for Go
+    /// left out the values of dictionary arrays before 18.8.0, some or all.
+    #[test]
+    fn a_bloom_filter_that_lacks_values_does_not_decide() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::bloom_filter::Sbbf;
+        use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        // Four groups, each with 0, 20, up to 1,260 in 32 rows, whose filters
+        // hold the values of `held` only.
+        let file = |writer: &str, origin: Option<&str>, held: &[i64]| {
+            let a = Int64Array::from_iter_values((0..8192).map(|n| n % 64 * 20));
+            let batch = RecordBatch::try_from_iter([("a", Arc::new(a) as ArrayRef)]).unwrap();
+            let origin = origin.map(|names| {
+                let key = "original.created.by".to_owned();
+                vec![KeyValue::new(key, names.to_owned())]
+            });
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2048))
+                .set_dictionary_enabled(false)
+                .set_bloom_filter_enabled(true)
+                .set_bloom_filter_max_ndv(128)
+                .set_bloom_filter_fpp(0.00001)
+                .set_bloom_filter_position(BloomFilterPosition::End)
+                .set_created_by(writer.to_owned())
+                .set_key_value_metadata(origin)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            let mut bytes = writer.into_inner().unwrap();
+            let metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
+                .unwrap();
+            for group in metadata.row_groups() {
+                let start = group.column(0).bloom_filter_offset().unwrap() as usize;
+                let length = group.column(0).bloom_filter_length().unwrap() as usize;
+                let block = &mut bytes[start..start + length];
+                // The header is shorter than the smallest filter.
+                let bits = length - (1 << length.ilog2());
+                block[bits..].fill(0);
+                let mut filter = Sbbf::from_bytes(block).unwrap();
+                for value in held {
+                    filter.insert(value);
+                }
+                let mut changed = Vec::new();
+                filter.write(&mut changed).unwrap();
+                block.copy_from_slice(&changed);
+            }
+            RangeFixture::new(bytes)
+        };
+        let read = |fixture: &RangeFixture, value: i64| {
+            let mut rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["a"],
+                RowDeletes::default(),
+                Some(&ScanPredicate::Eq {
+                    field: "a".into(),
+                    value: value.into(),
+                }),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            (rows.row_groups_pruned, found)
+        };
+        let all: Vec<i64> = (0..64).map(|n| n * 20).collect();
+        let without = |left_out: &[i64]| -> Vec<i64> {
+            let kept = all.iter().filter(|value| !left_out.contains(value));
+            kept.copied().collect()
+        };
+        // 780 is in every group. 778 is in none and within their bounds.
+        for (writer, origin, held, absent) in [
+            ("any", None, all.clone(), 4),
+            // The filter contradicts the bounds of its group.
+            ("any", None, vec![], 0),
+            ("any", None, without(&[0, 780]), 0),
+            ("any", None, without(&[1260, 780]), 0),
+            // It does not. The name of the writer is all there is to go by.
+            ("parquet-go version 18.7.0", None, without(&[780]), 0),
+            ("parquet-go version 18.7.0", None, all.clone(), 0),
+            ("parquet-go version 9.0.0", None, all.clone(), 0),
+            ("parquet-go version 18.8.0-SNAPSHOT", None, all.clone(), 0),
+            ("parquet-go version", None, all.clone(), 0),
+            ("parquet-go version 18.8.0", None, all.clone(), 4),
+            ("parquet-go version 18.10.1", None, all.clone(), 4),
+            ("parquet-go version 19.0.0", None, all.clone(), 4),
+            // Another library of that name.
+            (
+                "github.com/parquet-go/parquet-go version 0.27.0(build x)",
+                None,
+                all.clone(),
+                4,
+            ),
+            // A copy of row groups, with the names of the writers before it.
+            ("copy", Some("parquet-go version 18.7.0"), all.clone(), 0),
+            ("copy", Some("a\nparquet-go version 18.7.0"), all.clone(), 0),
+            ("copy", Some("a\nparquet-go version 18.9.0"), all.clone(), 4),
+        ] {
+            let fixture = file(writer, origin, &held);
+            let case = (writer, origin, held.len());
+            assert_eq!(read(&fixture, 780), (0, 128), "{case:?}");
+            assert_eq!(read(&fixture, 778).0, absent, "{case:?}");
+        }
+    }
+
     /// The Bloom filters of one column say nothing about the other part of an
     /// OR, and decide beside it below an AND.
     #[test]
