@@ -1974,8 +1974,29 @@ fix_condition(Node *node, PlanState *ps)
 }
 
 /*
+ * Can `param` be read without an error? The one who supplies the parameters
+ * may find no value for one: PL/pgSQL raises an error for a field of a record
+ * that is not assigned or has no such field. A speculative fetch says so.
+ */
+static bool
+has_value(const Param *param, ParamListInfo params)
+{
+	ParamExternData workspace;
+	ParamExternData *found;
+
+	if (param->paramkind != PARAM_EXTERN || params == NULL ||
+		param->paramid <= 0 || param->paramid > params->numParams)
+		return false;
+	if (params->paramFetch != NULL)
+		found = params->paramFetch(params, param->paramid, true, &workspace);
+	else
+		found = &params->params[param->paramid - 1];
+	return found->ptype == param->paramtype;
+}
+
+/*
  * Can working out the fixed values of `node` raise an error? Reading a
- * parameter cannot; of a function nothing is known.
+ * parameter that has a value cannot; of a function nothing is known.
  */
 static bool
 may_raise_walker(Node *node, void *context)
@@ -1985,11 +2006,13 @@ may_raise_walker(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Param:
+			if (!has_value((Param *) node, (ParamListInfo) context))
+				return true;
+			break;
 		case T_Const:
 		case T_Var:
 		case T_List:
 		case T_RelabelType:
-		case T_SQLValueFunction:
 		case T_NullTest:
 		case T_BooleanTest:
 		case T_BoolExpr:
@@ -2024,7 +2047,7 @@ fix_condition_quietly(Node *clause, PlanState *ps)
 	ResourceOwner owner = CurrentResourceOwner;
 	Node	   *volatile fixed = clause;
 
-	if (!may_raise_walker(clause, NULL))
+	if (!may_raise_walker(clause, ps->state->es_param_list_info))
 		return fix_condition(clause, ps);
 
 	/*

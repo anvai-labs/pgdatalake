@@ -214,6 +214,24 @@ def errors(db, tables):
         raising = f"PREPARE q(int) AS SELECT count(*) FROM {table} WHERE a < 24 / $1; EXECUTE q(0)"
         for plan in (SERIAL, PARALLEL):
             sql(db, plan + GENERIC + raising, error="22012")
+        for types, values, condition in (("bool, text", "false, 'x'", "a = $2::int"),
+                                         ("bool, int[], int[]", "false, '{1}', '{2,3}'", "a = ANY (ARRAY[$2, $3])")):
+            kept = f"PREPARE q({types}) AS SELECT count(*) FROM {table} WHERE $1 AND {condition}; EXECUTE q({values})"
+            assert sql(db, SERIAL + GENERIC + kept) == "0", (table, condition)
+        # To read a field of a record that has none is an error, too. The first
+        # call gives the field its type.
+        five = sql(db, "SELECT count(*) FROM heap WHERE a = 5")
+        for asked in ("SELECT count(*) INTO n FROM {} WHERE given = 1 AND a = r.a",
+                      "n := CASE WHEN given = 1 THEN (SELECT count(*) FROM {} WHERE a = r.a) ELSE 0 END"):
+            for t in ("heap", table):
+                got = sql(db, SERIAL + GENERIC + f"""
+                    CREATE OR REPLACE FUNCTION pick(given int) RETURNS bigint LANGUAGE plpgsql AS $$
+                    DECLARE r record; n bigint; BEGIN
+                        IF given = 1 THEN SELECT 5 AS a INTO r; ELSIF given = 2 THEN SELECT 5 AS other INTO r; END IF;
+                        {asked.format(t)};
+                        RETURN n; END $$;
+                    SELECT pick(1); SELECT pick(0); SELECT pick(2);""").split()
+                assert got == [five, "0", "0"], (t, asked, got)
         # Seconds of work with a check for a cancel in it.
         slow = f"PREPARE q(int) AS SELECT count(*) FROM {table} WHERE m < factorial($1); EXECUTE q(30000)"
         sql(db, SERIAL + GENERIC + "SET statement_timeout = '300ms'; " + slow, error="57014")
@@ -229,7 +247,9 @@ def in_parallel_mode(db, tables, calls):
         for n, (condition, values, want) in enumerate((("a = $1", "(5)", "a = 5"), ("a = $1 + 1", "(4)", "a = 5"),
                                                        ("a < 24 / $1", "(0)", None))):
             calls.clear()
+            # EXPLAIN loads the library, which cannot take its settings in parallel mode.
             text = PARALLEL + GENERIC + NO_CACHE + f"""
+                EXPLAIN SELECT FROM {table};
                 CREATE OR REPLACE FUNCTION probe(int) RETURNS bigint STABLE PARALLEL RESTRICTED LANGUAGE plpgsql AS
                     'BEGIN IF $1 = 0 THEN RETURN 0; END IF; RETURN (SELECT count(*) FROM {table} WHERE {condition}); END';
                 CREATE TABLE made_{table}_{n} AS SELECT g, probe{values} AS n FROM big WHERE g % 5000 = 0;

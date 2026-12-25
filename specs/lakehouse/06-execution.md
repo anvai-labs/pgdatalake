@@ -133,16 +133,19 @@ types, and collations whose semantics the byte-order pruner can model:
   which it does not behind a guard or in a scan that is not run. A scan that
   begins in parallel mode, such as that of a function the leader of a parallel
   statement calls, cannot catch the error. There only a condition whose values
-  cannot raise one is sent with them: parameters, `current_date` and its like. A value
-  that depends on a row, a join or a subquery, a volatile function and a
-  function that is not built in stay local. The values are those of the
-  start: a cursor over `current_setting(…)` does not see a setting that changes
-  between its `DECLARE` and a `FETCH`, as PostgreSQL's own choice of partitions
-  at the start does not. A managed table with such a condition may be planned
-  as a `CustomScan` even where the condition turns out to be one that is not
-  sent. `EXPLAIN` without `ANALYZE` shows the predicate of a managed table as
-  planned; for a foreign table it shows none. Capture-bound managed tables and a scan with a
-  restriction pushed from a shared CTE keep the planned predicate.
+  are constants and parameters is sent with them. A parameter without a value,
+  such as a field of a PL/pgSQL record that is not assigned, counts as one that
+  raises an error. A value that depends on a row, a join or a subquery, a
+  volatile function and a function that is not built in stay local. The values
+  are those of the start. A boolean column compared with a parameter (`f = $1`)
+  stays local, though `f = true` is sent. A cursor over `current_setting(…)`
+  does not see a setting that changes between its `DECLARE` and a `FETCH`, as
+  PostgreSQL's own choice of partitions at the start does not. A managed table
+  with such a condition may be planned as a `CustomScan` even where the
+  condition turns out to be one that is not sent. `EXPLAIN` without `ANALYZE`
+  shows the predicate of a managed table as planned; for a foreign table it
+  shows none. Capture-bound managed tables and a scan with a restriction pushed
+  from a shared CTE keep the planned predicate.
 - **Beginnings of texts.** `LIKE` and `^@` against a constant are sent as the
   range of the texts that begin with what stands before the first `%` or `_`:
   from that text up to the same text with its last character raised by one
