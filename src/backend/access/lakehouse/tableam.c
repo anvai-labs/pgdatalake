@@ -6583,7 +6583,16 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 static bool
 lakehouse_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 {
-	return false;
+	/*
+	 * The planner builds no TID scan of a managed table (managed_ctid.c), so
+	 * this is WHERE CURRENT OF, or a function that takes a ctid. "No such
+	 * row" would be a wrong answer.
+	 */
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: a row of a managed table cannot be looked up by its ctid"),
+			 errhint("WHERE CURRENT OF needs such a lookup. Select the row by a key or by its other columns.")));
+	return false;				/* unreachable */
 }
 
 static void
@@ -7396,6 +7405,7 @@ _PG_init(void)
 		install_lakehouse_count_exec();
 		lakehouse_stats_provider_init();
 		install_lakehouse_managed_scan();
+		install_lakehouse_managed_ctid();
 		install_lakehouse_managed_identity();
 		install_lakehouse_managed_ddl();
 		install_lakehouse_telemetry();

@@ -396,7 +396,7 @@ without parallelism for that execution; inside a parallel-aware parent the
 leader is merely one participant, so no "workers idle, leader serial"
 fallback exists. A serial managed read outside every `Gather` is not a reason
 to run without workers, in the main plan, an init plan or a sub plan. It may be
-a `CustomScan` or a plain scan (the access method's sequential, sample or TID
+a `CustomScan` or a plain scan (the access method's sequential or sample
 scan). It opens
 at its first fetch, inside the parallel section, and the leader alone reads it
 while the workers read the parallel part. One that execution never reaches is

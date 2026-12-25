@@ -1,8 +1,10 @@
 """Exercise rollback-only COW DML with several live scans of one attached table."""
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from uuid import uuid4
 
 from publication_fixture import HDR, MEM, SEG, sql
@@ -21,6 +23,176 @@ def refuses(run, command):
         raise AssertionError(f"expected SQLSTATE 55000 from {command}") from exc
     run("ROLLBACK TO attempt")
     run("RELEASE attempt")
+
+
+def ctid_conditions(run, select_rows, fanout):
+    """A read by ctid finds the row that has it, whatever the plan; a write
+    does not use its target's ctid, which may name another row by then."""
+    rows = run(select_rows)
+    own = "SELECT ctid FROM events WHERE score = 0"
+    # the shapes for which core builds a TID scan, and their answers
+    reads = [
+        ("SELECT score FROM events WHERE ctid = '(0,1)'", ["20"]),
+        (f"SELECT ctid FROM events WHERE ctid = ANY (ARRAY['(0,1)', '({fanout},3)']::tid[]) ORDER BY 1",
+         ["(0,1)", f"({fanout},3)"]),
+        (f"SELECT count(*) FROM events WHERE ctid BETWEEN '({fanout},1)' AND '({fanout},2)'", ["2"]),
+        ("SELECT count(*) FROM events WHERE ctid > '(0,1)'", ["3"]),
+        (f"SELECT count(*) FROM events WHERE ctid IN ({own})", ["2"]),
+        ("SELECT count(*) FROM events a JOIN events b ON a.ctid = b.ctid", ["4"]),
+        ("SELECT count(b.score) FROM events a LEFT JOIN events b ON a.ctid = b.ctid AND a.score = 0", ["2"]),
+        ("SELECT score FROM events WHERE ctid = (SELECT min(ctid) FROM events)", ["20"]),
+        ("SELECT score FROM events WHERE ctid = '(0,9)'", []),
+    ]
+    for settings in ([], ["enable_hashjoin", "enable_mergejoin", "enable_seqscan"]):
+        run("SAVEPOINT plans")
+        for name in settings:
+            run(f"SET LOCAL {name} = off")
+        for query, answer in reads:
+            plan = "\n".join(run("EXPLAIN (COSTS OFF) " + query))
+            assert "Tid" not in plan, plan
+            got = run(query)
+            assert got == answer, (settings, query, got)
+        run("PREPARE by_ctid(tid) AS SELECT score FROM events WHERE ctid = $1")
+        for mode in ("force_custom_plan", "force_generic_plan"):
+            run(f"SET LOCAL plan_cache_mode = {mode}")
+            assert run("EXECUTE by_ctid('(0,1)')") == ["20"], mode
+        run("DEALLOCATE by_ctid")
+        run("ROLLBACK TO plans")
+        run("RELEASE plans")
+
+    run("CREATE TEMP TABLE saved AS SELECT '(0,1)'::tid AS row_id, 20 AS score")
+    wheres = [
+        "ctid = '(0,1)'",
+        "score = 20 OR '(0,1)' = ctid",
+        "ctid <> '(0,1)'",
+        "ctid IS NOT DISTINCT FROM '(0,1)'",
+        "ctid = ANY (ARRAY['(0,1)']::tid[])",
+        "ctid > '(0,1)'",
+        "(ctid, 0) < ('(0,2)', 0)",
+        "tideq(ctid, '(0,1)')",
+        "greatest(ctid, '(0,1)')::text = '(0,1)'",
+        "CASE ctid WHEN '(0,1)' THEN true ELSE false END",
+        "array_position(ARRAY['(0,1)']::tid[], ctid) IS NOT NULL",
+        # values of another table, a list or an array
+        "ctid IN (SELECT row_id FROM saved)",
+        "ctid = (SELECT row_id FROM saved)",
+        "ctid IN (VALUES ('(0,1)'::tid), ('(0,2)'::tid))",
+        "ctid IN (SELECT unnest(ARRAY['(0,1)']::tid[]))",
+        # inside a sub query, flattened by the planner or not
+        "EXISTS (SELECT 1 FROM saved s WHERE s.row_id = events.ctid)",
+        "EXISTS (SELECT 1 FROM saved s WHERE s.row_id = events.ctid OFFSET 0)",
+        "(SELECT count(*) FROM saved s WHERE s.row_id = events.ctid) > 0",
+        "(SELECT events.ctid = '(0,1)')",
+        "(SELECT (SELECT count(*) FROM saved s WHERE s.row_id = events.ctid)) > 0",
+        # one that core turns into a semi-join over a lateral sub query
+        "score IN (SELECT s.score FROM saved s WHERE s.row_id = events.ctid LIMIT 1)",
+        "score >= ANY (SELECT max(s.score) FROM saved s WHERE s.row_id = events.ctid)",
+        "score IN (VALUES (CASE WHEN events.ctid = '(0,1)' THEN 20 END), (-1))",
+        "score IN (SELECT x FROM generate_series(20, CASE WHEN events.ctid = '(0,1)' THEN 20 ELSE 0 END) x)",
+        # a ctid the statement reads itself
+        f"ctid IN ({own})",
+        "ctid = (SELECT max(ctid) FROM events)",
+        f"ctid = '(0,1)' OR ctid IN ({own})",
+    ]
+
+    def refused(command):
+        run("SAVEPOINT attempt")
+        try:
+            run(command, "0A000")
+        except AssertionError as exc:
+            raise AssertionError(f"expected SQLSTATE 0A000 from {command}") from exc
+        run("ROLLBACK TO attempt")
+        run("RELEASE attempt")
+
+    for where in wheres:
+        refused(f"DELETE FROM events WHERE {where}")
+        refused(f"UPDATE events SET score = 99 WHERE {where}")
+        refused(f"EXPLAIN DELETE FROM events WHERE {where}")
+    refused("UPDATE events SET score = CASE WHEN ctid = '(0,1)' THEN 99 ELSE score END")
+    refused("UPDATE events SET (score) = (SELECT 99 FROM saved s WHERE s.row_id = events.ctid)")
+    refused("UPDATE events SET (score) = (SELECT CASE WHEN count(*) = 1 THEN 99 END FROM saved s "
+            "WHERE s.row_id = events.ctid)")
+    refused("DELETE FROM events e USING saved s WHERE e.ctid = s.row_id")
+    refused("DELETE FROM events a USING events b WHERE a.score = b.score AND a.ctid < b.ctid")
+    refused(f"WITH old AS MATERIALIZED ({own}) DELETE FROM events USING old WHERE events.ctid = old.ctid")
+    refused("MERGE INTO events e USING saved s ON e.ctid = s.row_id WHEN MATCHED THEN DELETE")
+    refused("MERGE INTO events e USING saved s ON true WHEN MATCHED AND (SELECT e.ctid = s.row_id) THEN DELETE")
+    refused("MERGE INTO events e USING saved s ON true WHEN MATCHED THEN "
+            "UPDATE SET score = CASE (SELECT e.ctid) WHEN s.row_id THEN 99 END")
+    run("CREATE TEMP VIEW as_view AS SELECT * FROM events WHERE ctid = '(0,1)'")
+    run("CREATE TEMP VIEW barrier WITH (security_barrier) AS SELECT * FROM events WHERE ctid = '(0,1)'")
+    run("CREATE TEMP VIEW shown AS SELECT ctid AS place, score FROM events")
+    refused("DELETE FROM as_view")
+    refused("DELETE FROM barrier")
+    refused("MERGE INTO shown e USING saved s ON true WHEN MATCHED AND e.place = '(0,1)' THEN DELETE")
+    for ty, where in (("tid", "ctid = $1"), ("tid", "(ctid, 0) <= ($1, 0)"), ("tid[]", "ctid = ANY ($1)")):
+        run(f"PREPARE remembered({ty}) AS DELETE FROM events WHERE {where}")
+        for mode in ("force_custom_plan", "force_generic_plan"):
+            run(f"SET LOCAL plan_cache_mode = {mode}")
+            refused("EXECUTE remembered(" + ("'(0,1)')" if ty == "tid" else "'{\"(0,1)\"}')"))
+        run("DEALLOCATE remembered")
+    run("SET LOCAL plan_cache_mode = auto")
+    refused("DO $$ DECLARE r record; BEGIN FOR r IN SELECT ctid AS t FROM events LOOP "
+            "DELETE FROM events WHERE ctid = r.t; END LOOP; END $$")
+    # The cursor form needs the lookup the access method lacks.
+    run("DECLARE here CURSOR FOR SELECT score FROM events")
+    run("FETCH 1 FROM here")
+    refused("DELETE FROM events WHERE CURRENT OF here")
+    run("CLOSE here")
+
+    refused("WITH gone AS (DELETE FROM events WHERE ctid = '(0,1)' RETURNING score) SELECT * FROM gone")
+
+    # Not refused: the cast to text, in a sub query too, another system column,
+    # and RETURNING, which shows a placeholder.
+    in_text = "s.row_id::text = events.ctid::text"
+    for where in ("ctid::text = '(0,1)'",
+                  f"(SELECT count(*) FROM saved s WHERE {in_text}) > 0",
+                  f"EXISTS (SELECT 1 FROM saved s WHERE {in_text} OFFSET 0)",
+                  f"score = -5 OR EXISTS (SELECT 1 FROM saved s WHERE {in_text})",
+                  f"tableoid = 'events'::regclass AND score IN (SELECT s.score FROM saved s WHERE {in_text} LIMIT 1)"):
+        run("SAVEPOINT attempt")
+        got = run(f"DELETE FROM events WHERE {where} RETURNING ctid, score")
+        assert got == ["(4294967295,0)|20"], (where, got)
+        assert "(0,1)|20" not in run(select_rows), where
+        run("ROLLBACK TO attempt")
+        run("RELEASE attempt")
+    # Nor, when planned: the ctid of another reading of the table (which fails
+    # with 55000 as any second scan does), a read by an INSERT, and a target
+    # that is not managed.
+    for command in ("DELETE FROM events e USING events o WHERE o.ctid = '(0,1)' AND e.score = o.score",
+                    "DELETE FROM events WHERE score IN (SELECT score FROM saved WHERE ctid = '(0,1)')",
+                    "INSERT INTO events SELECT score FROM events WHERE ctid = '(0,1)'"):
+        run("EXPLAIN " + command)
+    run("DELETE FROM saved USING events WHERE events.ctid = '(0,1)' AND saved.row_id = events.ctid")
+    assert run("SELECT count(*) FROM saved") == ["0"]
+    run("DROP VIEW as_view, barrier, shown")
+    run("DROP TABLE saved")
+    assert run(select_rows) == rows
+
+
+def ctid_child_replaced(db, run, role, rows):
+    """A managed table that takes the place of a heap partition while the
+    write waits for a lock is refused like any other."""
+    sql(db, """
+        CREATE TABLE top (score bigint) PARTITION BY LIST (score);
+        CREATE TABLE mid PARTITION OF top DEFAULT PARTITION BY LIST (score);
+        CREATE TABLE cold_heap PARTITION OF mid DEFAULT;
+    """)
+    with login(db, role) as other:
+        pid = other("SELECT pg_backend_pid()")[0]
+        run("BEGIN")
+        run("ALTER TABLE mid DETACH PARTITION cold_heap")
+        with ThreadPoolExecutor(1) as pool:
+            write = pool.submit(other, "DELETE FROM top WHERE ctid = '(0,1)'", "0A000")
+            deadline = time.monotonic() + 30
+            while run(f"SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT granted") != ["1"]:
+                assert not write.done() and time.monotonic() < deadline, "the write did not wait"
+                time.sleep(0.02)
+            run("ALTER TABLE mid ATTACH PARTITION events DEFAULT")
+            run("COMMIT")
+            write.result(60)
+    sql(db, "ALTER TABLE mid DETACH PARTITION events; DROP TABLE top, cold_heap")
+    assert run("SELECT score FROM events ORDER BY ctid") == rows
 
 
 def exercise(db, directory):
@@ -169,13 +341,25 @@ def exercise(db, directory):
             run("BEGIN")
             controls(run)
             run("ROLLBACK")
+
+            # The same ctid names another row under the other snapshot.
+            by_ctid = "SELECT score FROM events WHERE ctid = '(0,1)'"
+            point_to("parent.json")
+            assert run(by_ctid) == ["0"]
+            point_to("metadata.json")
+            assert run(by_ctid) == ["20"]
+            run("BEGIN")
+            ctid_conditions(run, select_rows, fanout)
+            run("ROLLBACK")
+            ctid_child_replaced(db, run, role, run("SELECT score FROM events ORDER BY ctid"))
         assert sql(db, select_rows).splitlines() == head_rows
         assert sql(db, LEDGER) == "0|0|0|0"
         assert all(method in {"GET", "HEAD"} for method, _ in calls), calls
         print(json.dumps({"case": "managed-scan-origin", "parent": parent_pin,
                           "head": head["snapshot-id"], "portal_sqlstate": "55000",
                           "sorted_self_join_sqlstate": "55000", "nested_scan_sqlstate": "55000",
-                          "sequential_spi_sqlstate": "00000", "ledger_rows": 0, "origin_writes": 0}))
+                          "sequential_spi_sqlstate": "00000",
+                          "ctid_reads_exact": True, "ctid_write_sqlstate": "0A000", "ledger_rows": 0, "origin_writes": 0}))
 
 
 if __name__ == "__main__":
