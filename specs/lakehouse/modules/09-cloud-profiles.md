@@ -38,6 +38,25 @@ The first core OSS target is a reproducible self-hosted stock PostgreSQL FDW pil
 
 *(Amended 2026-12-22: the owner chose AWS Glue Data Catalog Iceberg REST with S3 as the first profile qualified beyond the local fixtures, ahead of the xCatalog and second-server rows. It is the R1 profile of the [release trains](../12-roadmap.md#release-trains). The other rows keep their order and wait for a request.)*
 
+**The AWS Glue REST profile, what exists (2026-12-25).** The steps toward it land one at a time.
+
+| Step | State |
+|---|---|
+| A catalog request is authorized by a request authorizer, and Signature Version 4 is one (`catalog/rest.rs`, `catalog/sigv4.rs`). | Landed. Every request of the catalog client that carried a bearer token goes through the authorizer; a bearer token is the other one. |
+| A server or user mapping can ask for signing. | Not started. No SQL option reaches the signer: every catalog a table names is still authorized by a bearer token. |
+| A session token and vended table credentials for the object store; region and virtual-host addressing for S3. | Not started. |
+| A run against a real AWS account. | Not started. It needs an account and a role for CI. |
+
+What the signer does and does not do:
+
+- It signs the method, the path as sent encoded once more, the query as sent in sorted order, the `host`, `x-amz-date` and (for a temporary credential) `x-amz-security-token` headers, and the SHA-256 of the body. It adds no `x-amz-content-sha256` header.
+- It is checked against the published signing key and the `get-vanilla` and `post-vanilla` requests of the AWS test suite, against three requests signed by botocore, and by an origin that signs again what it received.
+- It takes the credentials it is given. It reads no environment, file or instance metadata and refreshes nothing; a credential that expires fails at the catalog.
+- A query value is signed as sent. One with a `+`, which the list request's page token could hold, is not qualified against AWS.
+- A redirect the client follows carries the first request's signature. AWS does not redirect these requests.
+- The scoped reader's metadata-pointer request (`ScopedCatalogReader`) still takes a bearer token only.
+- It has never been run against AWS.
+
 The order above is a proposal. A committed pilot can move a managed profile ahead of other candidates once the Lakekeeper read gate is green. Use separate support cells for pinned read, discovery, conditional object creation, append, ambiguous-commit recovery and mutations. Open-source server tests cover the versions and settings actually exercised. Record managed provider evidence for the account class, cloud, region, table type and auth/storage mode exercised. Publishing a marketplace listing requires a supported core profile plus license, tenancy, onboarding, billing and operational acceptance for that marketplace.
 
 ### FDW and managed-cut compatibility

@@ -615,17 +615,14 @@ impl PostCommit for RestCatalog {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError> {
-        let token = self
-            .tokens
-            .token()
-            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
-        let sent = self
-            .commit_client()?
-            .post(url)
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send();
+        let sent = super::rest::authorized(
+            &*self.auth,
+            self.commit_client()?
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload),
+        )?
+        .send();
         // Sent, whatever the outcome (a lost reply may still have
         // committed): no backend of the instance uses a table answer kept
         // before (spec 23 §4, "Table answers across statements").

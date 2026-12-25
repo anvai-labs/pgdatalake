@@ -2,7 +2,9 @@
 //!
 //! M1 slice 1: `GET /v1/config`. Auth model: bearer token from a
 //! `TokenProvider` (`OAuth2` client-credentials flow with proactive refresh
-//! lands in the next slice; `SigV4` profiles after that).
+//! lands in the next slice; `SigV4` profiles after that). Since module 09b's
+//! first step a request is authorized by a [`RequestAuthorizer`]: a bearer
+//! token, or a signature over the request (`super::sigv4`).
 
 use std::error::Error;
 use std::io;
@@ -25,6 +27,94 @@ pub trait TokenProvider: Send + Sync {
     /// that cannot produce a usable token errors the request instead of
     /// degrading to an empty (or stale-expired) bearer (13-review #6).
     fn token(&self) -> Result<String, RestError>;
+}
+
+/// What a request shows the party that authorizes it: everything a
+/// signature can cover. The query is part of the URL.
+pub struct RequestView<'a> {
+    pub method: &'a str,
+    pub url: &'a reqwest::Url,
+    pub body: &'a [u8],
+}
+
+/// Authorizes each catalog request by the headers it adds to it: a bearer
+/// token, or a signature over the request (`super::sigv4`). Called once per
+/// request, after its URL, query and body are final.
+pub trait RequestAuthorizer: Send + Sync {
+    fn headers(
+        &self,
+        request: &RequestView<'_>,
+    ) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, RestError>;
+}
+
+/// `Authorization: Bearer …` from a [`TokenProvider`].
+pub struct Bearer(pub Box<dyn TokenProvider>);
+
+impl RequestAuthorizer for Bearer {
+    fn headers(
+        &self,
+        _: &RequestView<'_>,
+    ) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, RestError> {
+        let token = self
+            .0
+            .token()
+            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| RestError::Http("token provider: the token is not header text".into()))?;
+        value.set_sensitive(true);
+        Ok(vec![(reqwest::header::AUTHORIZATION, value)])
+    }
+}
+
+/// The headers `auth` adds to a built request.
+fn added_headers(
+    auth: &dyn RequestAuthorizer,
+    built: &reqwest::blocking::Request,
+) -> Result<reqwest::header::HeaderMap, RestError> {
+    Ok(auth
+        .headers(&RequestView {
+            method: built.method().as_str(),
+            url: built.url(),
+            body: built
+                .body()
+                .and_then(reqwest::blocking::Body::as_bytes)
+                .unwrap_or(&[]),
+        })?
+        .into_iter()
+        .collect())
+}
+
+/// `request` with the headers its authorizer adds. Everything a signature
+/// covers must be set on the builder before this call.
+pub(crate) fn authorized(
+    auth: &dyn RequestAuthorizer,
+    request: reqwest::blocking::RequestBuilder,
+) -> Result<reqwest::blocking::RequestBuilder, RestError> {
+    let (client, built) = request.build_split();
+    let mut built = built.map_err(|e| RestError::Http(e.without_url().to_string()))?;
+    let added = added_headers(auth, &built)?;
+    built.headers_mut().extend(added);
+    Ok(reqwest::blocking::RequestBuilder::from_parts(client, built))
+}
+
+/// [`authorized`] for the asynchronous client.
+#[cfg(feature = "host-integration")]
+fn authorized_async(
+    auth: &dyn RequestAuthorizer,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::RequestBuilder, RestError> {
+    let (client, built) = request.build_split();
+    let mut built = built.map_err(|e| RestError::Http(e.without_url().to_string()))?;
+    let added = auth.headers(&RequestView {
+        method: built.method().as_str(),
+        url: built.url(),
+        body: built
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .unwrap_or(&[]),
+    })?;
+    built.headers_mut().extend(added);
+    Ok(reqwest::RequestBuilder::from_parts(client, built))
 }
 
 /// Static bearer token (env-provided or pre-fetched); the trivial provider.
@@ -263,7 +353,7 @@ impl ScopedCatalogReader {
 #[derive(Clone)]
 pub struct RestCatalog {
     pub(crate) endpoint: String,
-    pub(crate) tokens: Arc<dyn TokenProvider>,
+    pub(crate) auth: Arc<dyn RequestAuthorizer>,
     pub(crate) inner: reqwest::blocking::Client,
     // Reads follow approved redirects. Commit POSTs may be sent only once.
     scoped: bool,
@@ -347,9 +437,18 @@ impl std::error::Error for RestError {}
 
 impl RestCatalog {
     pub fn new(endpoint: &str, tokens: Box<dyn TokenProvider>) -> Result<Self, RestError> {
+        Self::with_authorizer(endpoint, Arc::new(Bearer(tokens)))
+    }
+
+    /// A catalog whose requests `auth` authorizes: a bearer token or a
+    /// request signature.
+    pub fn with_authorizer(
+        endpoint: &str,
+        auth: Arc<dyn RequestAuthorizer>,
+    ) -> Result<Self, RestError> {
         Self::with_read_client(
             endpoint,
-            tokens,
+            auth,
             reqwest::blocking::Client::builder().redirect(same_origin_redirect_policy()),
             false,
         )
@@ -362,7 +461,7 @@ impl RestCatalog {
     ) -> Result<Self, RestError> {
         Self::with_read_client(
             endpoint,
-            tokens,
+            Arc::new(Bearer(tokens)),
             reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
@@ -373,13 +472,13 @@ impl RestCatalog {
 
     fn with_read_client(
         endpoint: &str,
-        tokens: Box<dyn TokenProvider>,
+        auth: Arc<dyn RequestAuthorizer>,
         client: reqwest::blocking::ClientBuilder,
         scoped: bool,
     ) -> Result<Self, RestError> {
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
-            tokens: tokens.into(),
+            auth,
             scoped,
             #[cfg(feature = "host-integration")]
             commit_client: Arc::default(),
@@ -461,14 +560,7 @@ impl RestCatalog {
         prefix: Option<&str>,
     ) -> Result<reqwest::blocking::Response, RestError> {
         let url = table_url(&self.endpoint, namespace, table, prefix);
-        let resp = self
-            .inner
-            .get(&url)
-            .bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            )
+        let resp = authorized(&*self.auth, self.inner.get(&url))?
             .send()
             .map_err(|e| RestError::Http(e.to_string()))?;
         meter::record(CatalogCall::LoadTable);
@@ -501,13 +593,7 @@ impl RestCatalog {
     ) -> Result<super::types::LoadTableResult, RestError> {
         let prefix = self.current_prefix();
         let url = table_url(&self.endpoint, namespace, table, prefix.as_deref());
-        let token = self
-            .tokens
-            .token()
-            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
-        let resp = client
-            .get(&url)
-            .bearer_auth(token)
+        let resp = authorized_async(&*self.auth, client.get(&url))?
             .send()
             .await
             .map_err(|e| RestError::Http(e.to_string()))?;
@@ -563,15 +649,13 @@ impl RestCatalog {
         let mut page_token: Option<String> = None;
         let mut seen_tokens = std::collections::HashSet::new();
         for page in 0..MAX_PAGES {
-            let mut req = self.inner.get(&base).bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            );
+            let mut req = self.inner.get(&base);
             if let Some(tok) = &page_token {
                 req = req.query(&[("page-token", tok)]);
             }
-            let resp = req.send().map_err(|e| RestError::Http(e.to_string()))?;
+            let resp = authorized(&*self.auth, req)?
+                .send()
+                .map_err(|e| RestError::Http(e.to_string()))?;
             meter::record(CatalogCall::ListTables);
             check_table_status(resp.status(), &base, self.scoped)?;
 
@@ -618,18 +702,15 @@ impl RestCatalog {
             prefix.as_ref().map_or_default(|p| format!("/{p}"))
         );
         let body = format!("{{\"namespace\": [{ns_json}]}}");
-        let resp = self
-            .inner
-            .post(&url)
-            .bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .map_err(|e| RestError::Http(e.to_string()))?;
+        let resp = authorized(
+            &*self.auth,
+            self.inner
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+        )?
+        .send()
+        .map_err(|e| RestError::Http(e.to_string()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::CONFLICT {
             return Err(RestError::Conflict(format!(
@@ -670,17 +751,14 @@ impl RestCatalog {
             "schema": schema,
             "properties": {},
         });
-        let sent = self
-            .inner
-            .post(&url)
-            .bearer_auth(
-                self.tokens
-                    .token()
-                    .map_err(|e| RestError::Http(format!("token provider: {e}")))?,
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&payload).map_err(|e| RestError::Http(e.to_string()))?)
-            .send();
+        let sent = authorized(
+            &*self.auth,
+            self.inner
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&payload).map_err(|e| RestError::Http(e.to_string()))?),
+        )?
+        .send();
         // A table created by this instance: no backend uses an answer kept
         // before (spec 23 §4, "Table answers across statements").
         #[cfg(feature = "host-integration")]
@@ -725,14 +803,20 @@ impl RestCatalog {
             use std::fmt::Write as _;
             let _ = write!(url, "?warehouse={}", urlencoding::encode(w));
         }
-        let token = self
-            .tokens
-            .token()
-            .map_err(|e| RestError::Http(format!("token provider: {e}")))?;
+        // Authorized once: a retried configuration request carries the same
+        // headers, as it carried the same token.
+        let added = added_headers(
+            &*self.auth,
+            &self
+                .inner
+                .get(&url)
+                .build()
+                .map_err(|e| RestError::Http(e.without_url().to_string()))?,
+        )?;
         let resp = send_config(CATALOG_REQUEST_TIMEOUT, |remaining| {
             self.inner
                 .get(&url)
-                .bearer_auth(&token)
+                .headers(added.clone())
                 .timeout(remaining)
                 .send()
         })
@@ -1098,7 +1182,7 @@ mod tests {
             drop(closed);
             let catalog = RestCatalog::with_read_client(
                 "http://catalog.test",
-                Box::new(StaticToken("fixture-token".into())),
+                Arc::new(Bearer(Box::new(StaticToken("fixture-token".into())))),
                 reqwest::blocking::Client::builder()
                     .no_proxy()
                     .dns_resolver(resolver.clone()),
