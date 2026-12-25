@@ -45,6 +45,9 @@ Pins:
      core's test statistics_speak_only_for_values_the_host_compares does.)
   6. An xid column stays local against an integer constant.
   7. A comparison whose collation PostgreSQL cannot determine raises its error.
+  8. The bounds of a row group exclude it although the file does not call them
+     exact, as in files of Spark. PyArrow marks them from version 22 on: the
+     marks are then set to false in the finished file.
 
 With --require-icu a build without ICU fails instead of skipping its cases.
 """
@@ -104,6 +107,22 @@ COLLATIONS = [
 ]
 
 
+WORDS = sorted(k for _, table_rows in FILES for k, _ in table_rows if k is not None)
+# Of the four row groups with two words each, those that can hold a match.
+GROUPS = [("k = 'banana'", 1), ("k = 'b'", 1), ("k = 'zzz'", 1), ("k = '0'", 0), ("k < 'b'", 2), ("k > 'd'", 1),
+          ("k >= 'cherry'", 2), ("k <= 'Apple'", 1), ("k IN ('Apple', 'cherry')", 2), ("k <> 'banana'", 4)]
+
+
+def without_marks(parquet):
+    """The same file, whose text bounds no longer say that they are exact."""
+    for word in WORDS[::2]:
+        # The minimum, two marks that are true, and the end of the statistics.
+        least = bytes([len(word.encode())]) + word.encode()
+        parquet = parquet.replace(least + b"\x11\x11\0", least + b"\x12\x12\0")
+        assert least + (b"\x12\x12\0" if int(pa.__version__.split(".")[0]) >= 22 else b"\0") in parquet, word
+    return parquet
+
+
 def build_table(root: Path, namespace: str):
     fields = [pruning.fid("k", pa.string(), 1), pruning.fid("i", pa.int32(), 2)]
     ice = [{"id": 1, "name": "k", "required": False, "type": "string"},
@@ -131,13 +150,17 @@ def build_table(root: Path, namespace: str):
     everything = [row for _, table_rows in FILES for row in table_rows]
     one_file = [("one.parquet", [pa.array([k for k, _ in everything], type=pa.string()),
                                  pa.array([i for _, i in everything], type=pa.int32())], None)]
-    for table, parts in (("txt", (fields, ice, files)), ("one", (fields, ice, one_file)), ("other", (other_fields, other_ice, other_files))):
+    groups = [("groups.parquet", [pa.array(WORDS), pa.array(range(len(WORDS)), type=pa.int32())], None)]
+    for table, parts in (("groups", (fields, ice, groups, 2)), ("txt", (fields, ice, files)), ("one", (fields, ice, one_file)), ("other", (other_fields, other_ice, other_files))):
         directory = root / table
         directory.mkdir()
         location = f"s3://warehouse/{namespace}/{table}"
         pruning.write_iceberg_table(directory, location, uuid4(), *parts)
         for path in directory.iterdir():
-            objects[f"/warehouse/{namespace}/{table}/{path.name}"] = path.read_bytes()
+            content = path.read_bytes()
+            if path.name == "groups.parquet":
+                content = without_marks(content)
+            objects[f"/warehouse/{namespace}/{table}/{path.name}"] = content
         objects[f"/v1/enrolled/namespaces/{namespace}/tables/{table}"] = json.dumps({
             "metadata-location": f"{location}/metadata.json",
             "metadata": json.loads((directory / "metadata.json").read_bytes()),
@@ -169,13 +192,18 @@ def rows(db, table, predicate):
     return sql(db, f"SELECT coalesce(string_agg(i::text, ',' ORDER BY i), '') FROM {table} WHERE {predicate}")
 
 
-def files(db, table, predicate):
+def scan_report(db, table, predicate):
     plan = json.loads(sql(db, SERIAL + f"EXPLAIN (ANALYZE, FORMAT JSON) "
                             f"SELECT i FROM {table} WHERE {predicate}"))[0]["Plan"]
     scans = [n for n in pruning.iter_plans(plan) if "Iceberg files examined" in n]
     assert len(scans) == 1, ("one foreign scan was expected", plan)
+    return scans[0]
+
+
+def files(db, table, predicate):
+    scan = scan_report(db, table, predicate)
     # The report names every file of the plan as examined and the pruned ones apart.
-    return int(scans[0]["Iceberg files examined"]), int(scans[0].get("Iceberg files pruned", 0))
+    return int(scan["Iceberg files examined"]), int(scan.get("Iceberg files pruned", 0))
 
 
 def exercise(db, kind, endpoint, namespace, default_ordered):
@@ -283,6 +311,16 @@ def exercise(db, kind, endpoint, namespace, default_ordered):
     # xid = int4 compares unsigned, the reader signed: -1 is the largest xid.
     assert rows(db, "h_typed", "x = -1") == "0"
     assert rows(db, "f_typed", "x = -1") == "0", "an xid column was compared as a signed integer"
+
+    sql(db, f"CREATE FOREIGN TABLE f_groups (k text COLLATE \"C\", i int) "
+            f"SERVER catalog OPTIONS (table '{namespace}.groups'); "
+            f"CREATE TABLE h_groups (k text COLLATE \"C\", i int); INSERT INTO h_groups VALUES "
+            + ", ".join(f"({sql_literal(k)}, {i})" for i, k in enumerate(WORDS)) + ";")
+    for predicate, kept in GROUPS:
+        assert rows(db, "f_groups", predicate) == rows(db, "h_groups", predicate), predicate
+        scan = scan_report(db, "f_groups", predicate)
+        found = [int(scan[f"Iceberg row groups {what}"]) for what in ("examined", "pruned")]
+        assert found == [4, 4 - kept], (predicate, "row groups examined and pruned", found, "kept", kept)
 
     # The witnesses of pin 1: under each of these comparisons the heap table
     # holds a row that the byte comparison leaves out.

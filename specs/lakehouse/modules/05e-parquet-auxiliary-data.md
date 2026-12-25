@@ -48,7 +48,7 @@ not a promise that it is built.
 | Section | We write | We read | Gap |
 |---|---|---|---|
 | Bounds in the footer: whole numbers, booleans, dates, timestamps, decimals stored as integers | yes | yes, any writer | none |
-| The same, text | yes, cut at 64 bytes, exact when not cut | only when marked exact | **R2** |
+| The same, text | yes, cut at 64 bytes, exact when not cut | yes, of any writer that declares the order, but one faulty range of releases | none (**R2**) |
 | The same, decimals stored as bytes | yes | only when marked exact | kept: older releases of one writer got them wrong |
 | The same, floating point | yes, in the IEEE 754 total order | no | the reader must know the order and the count of NaN, and keep the group of a file without them |
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
@@ -65,41 +65,34 @@ not a promise that it is built.
 and up to 8 MiB for the filters of one column in a file. It comes in a pull
 request of its own, and [02g](02g-predicate-evidence.md) states what is merged.
 
-**R2 is the largest gap for files of others.** The writer that Spark and
+**R2 closed the largest gap for files of others.** The writer that Spark and
 Iceberg Java use, parquet-java, fills `min_value` and `max_value` and does not
-set the newer marks that say they are exact. PyArrow 20 does not either. The
-reader's library takes a missing mark as "not exact" for text and bytes, and
-our rule then drops the bounds. Measured with one file of four groups in order,
-for one value:
-
-| Written by | Groups skipped by a `bigint` | By a text |
-|---|---:|---:|
-| our writer's library | 3 of 4 | 3 of 4 |
-| PyArrow 20 | 3 of 4 | **0 of 4** |
+set the newer marks that say they are exact. PyArrow does so from version 22 on.
+The reader's library takes a missing mark as "not exact" for text and bytes, and
+our rule dropped the bounds: of four row groups in order, a condition on a
+`bigint` skipped three and one on text none.
 
 The format defines `min_value` and `max_value` as limits of the values in the
-column's own order, whether shortened or not. So for a text column they can
-exclude a group without the mark. The reader checks two things in the file:
+column's own order, whether shortened or not. So for a text column they exclude
+a group without the mark, and with one that says "not exact", as our own library
+writes for a text it cut. The reader checks two things in the file:
 
 1. It declares the type-defined order for that column.
 2. The values come from these fields and not from the older `min` and `max`.
 
 A third cannot be checked. A writer that shortens an upper bound has to raise
-it, and without the mark a file does not show whether it did. **R2 trusts the
-format there.** A writer that broke this rule would make the scan lose rows, so
-R2 starts with a search for releases known to have done it, and the reader
-ignores the bounds of those by name.
+it, and without the mark a file does not show whether it did. **The reader
+trusts the format there**, except for releases known to have written wrong
+limits. A search of the trackers of the common writers on 2026-12-25 found one:
+Apache Arrow for Go before 18.7.0 (`parquet-go version …`) [kept text bounds in
+memory it had given back](https://github.com/apache/arrow-go/pull/917). Its text
+bounds are ignored, marked or not. A program that used it and wrote a name of
+its own into the file cannot be told apart. The tracker of cuDF could not be
+searched.
 
-This changes a rule the reader has kept on purpose: the row "exact group min and
-max" of [02g](02g-predicate-evidence.md) keeps a group on an inexact bound, and
-R2 amends it for text. It covers a missing mark and one that is present and
-false. Our own library writes the second kind for a text it cut, and raises the
-upper bound.
-
-R2 is a step of its own. Its tests need shortened bounds, which parquet-java and
-PyArrow do not produce by default: a maximum cut and raised, one cut inside a
-character of several bytes, one that cannot be raised, and a group whose
-matching row lies between the cut text and the full one.
+The reader compares the bounds as bytes and never reads them as text, so a
+maximum cut inside a character still orders. [02g](02g-predicate-evidence.md)
+states the rule beside the others.
 
 ## What a file of ours carries today
 
@@ -290,7 +283,7 @@ counts as in order by its bytes alone.
 |---|---|---|
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
 | R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
-| R2 | The reader uses text bounds that are not marked exact, as described above | the search for faulty releases |
+| R2 | Done: the reader uses text bounds that are not marked exact, as described above | nothing |
 | W2 | Bloom filters by property and option, with the rules above | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
