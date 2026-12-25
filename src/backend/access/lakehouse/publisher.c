@@ -36,6 +36,7 @@
 
 #include "lakehouse_tableam.h"
 #include "publish_policy.h"
+#include "remote_commits.h"
 #include "pg_datalake_core.h"
 
 
@@ -1467,7 +1468,7 @@ restart:
 								refuse_certified_target(rel);
 							if (failure != PgDatalakeCommitFailure_AlreadyCommitted)
 								ereport(ERROR,
-										(errcode(lakehouse_commit_errcode(entry)),
+										(errcode(lakehouse_commit_failure(entry->ws, NULL)),
 										 errmsg("lakehouse: publisher commit failed: %s",
 												errbuf)));
 

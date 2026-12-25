@@ -629,8 +629,7 @@ impl CatalogClient {
         let loc = crate::storage::parse_location(&st.location)?;
         let io = crate::storage::StorageIo::open(&loc, Some(&st.s3))?;
 
-        let mut last_generated_snapshot_id = 0i64;
-        let resp = self
+        let landed = self
             .rest
             .commit_with_retry(
                 namespace,
@@ -793,8 +792,6 @@ impl CatalogClient {
                             crate::catalog::publication::hex_digest(written.manifest_list_digest));
                         summary.insert("removed-files-size".into(),input_bytes.to_string());
                     }
-                    last_generated_snapshot_id = snapshot_id;
-
                     let updates = vec![
                         TableUpdate::AddSnapshot {
                             snapshot: written.snapshot.clone(),
@@ -826,25 +823,17 @@ impl CatalogClient {
                 if deleted.is_empty() { retries } else { 0 },
                 std::time::Duration::from_millis(50),
             );
-        let resp = match resp {
-            Ok(resp) => resp,
-            Err(RestError::AlreadyCommitted(id)) => {
-                return Ok(AppendOutcome::AlreadyCommitted(id));
-            }
-            Err(RestError::SegmentOverlap(id)) => return Ok(AppendOutcome::Overlap(id)),
-            Err(e) => {
-                return Err(match e {
-                    RestError::Conflict(m) => StorageError::Conflict(m),
-                    RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
-                    RestError::CertifiedTarget(m) => StorageError::CertifiedTarget(m),
-                    other => StorageError::Config(other.to_string()),
-                });
-            }
-        };
-        Ok(AppendOutcome::Committed(
-            resp.metadata_location,
-            last_generated_snapshot_id,
-        ))
+        match landed {
+            Ok((location, id)) => Ok(AppendOutcome::Committed(location, id)),
+            Err(RestError::AlreadyCommitted(id)) => Ok(AppendOutcome::AlreadyCommitted(id)),
+            Err(RestError::SegmentOverlap(id)) => Ok(AppendOutcome::Overlap(id)),
+            Err(e) => Err(match e {
+                RestError::Conflict(m) => StorageError::Conflict(m),
+                RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
+                RestError::CertifiedTarget(m) => StorageError::CertifiedTarget(m),
+                other => StorageError::Config(other.to_string()),
+            }),
+        }
     }
 
     /// Create the remote Iceberg table (managed CREATE, slice 27c):
@@ -2052,6 +2041,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (location, data_path) = overwrite_fixture(dir.path(), true);
         let metadata = overwrite_metadata_file(dir.path(), &location);
+        let inline: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(metadata.trim_start_matches("file://")).unwrap())
+                .unwrap();
         let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let endpoint = format!("http://{}", server.server_addr());
         let listener = server.clone();
@@ -2068,7 +2060,8 @@ mod tests {
                     tiny_http::Response::from_string(r#"{"defaults":{},"overrides":{}}"#)
                 } else {
                     tiny_http::Response::from_string(
-                        serde_json::json!({"metadata-location": metadata}).to_string(),
+                        serde_json::json!({"metadata-location": metadata, "metadata": inline})
+                            .to_string(),
                     )
                 };
                 req.respond(response).unwrap();

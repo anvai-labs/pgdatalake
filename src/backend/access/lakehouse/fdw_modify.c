@@ -65,6 +65,7 @@
 #include "lakehouse.h"
 #include "lakehouse_fdw.h"
 #include "lakehouse_rowcodec.h"
+#include "remote_commits.h"
 
 int			lakehouse_commit_retries = 3;
 int			lakehouse_direct_stage_max_size = 256 * 1024;
@@ -174,24 +175,6 @@ static void lakehouse_fdw_stream_row(LakehouseFdwWriteEntry *entry, Datum *value
 static void lakehouse_fdw_switch_to_streamed(LakehouseFdwWriteEntry *entry);
 static void lakehouse_fdw_take_row(LakehouseFdwWriteEntry *entry, TupleTableSlot *slot);
 
-/*
- * SQLSTATE of the writer's LAST commit failure (the managed path's
- * lakehouse_commit_errcode mapping, for a session this file owns).
- */
-static int
-lakehouse_fdw_commit_errcode(WriteSession *ws)
-{
-	switch (pg_datalake_write_last_commit_failure(ws))
-	{
-		case PgDatalakeCommitFailure_Conflict:
-			return ERRCODE_T_R_SERIALIZATION_FAILURE;
-		case PgDatalakeCommitFailure_Unknown:
-			return ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN;
-		default:
-			return ERRCODE_CONNECTION_EXCEPTION;
-	}
-}
-
 static void
 lakehouse_fdw_write_register_callbacks(void)
 {
@@ -200,20 +183,6 @@ lakehouse_fdw_write_register_callbacks(void)
 	RegisterXactCallback(lakehouse_fdw_write_xact_callback, NULL);
 	RegisterSubXactCallback(lakehouse_fdw_write_subxact_callback, NULL);
 	fdw_write_callbacks_registered = true;
-}
-
-/*
- * Rendering, rollover and cancellation can also raise ERROR after earlier
- * tables committed. Cover the whole commit loop without changing SQLSTATE.
- */
-static void
-lakehouse_fdw_committed_context(void *arg)
-{
-	StringInfo	committed = (StringInfo) arg;
-
-	if (committed->len > 0)
-		errcontext("Direct appends to foreign table(s) %s were already committed to their Iceberg tables in this transaction and stay committed.",
-				   committed->data);
 }
 
 /*
@@ -267,7 +236,6 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 
 	if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PARALLEL_PRE_COMMIT)
 	{
-		StringInfoData committed;
 		ErrorContextCallback context;
 		LakehouseFdwWriteEntry **entries;
 		int			nentries;
@@ -299,11 +267,11 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 			entries[k] = sort;
 		}
 
-		initStringInfo(&committed);
-		context.callback = lakehouse_fdw_committed_context;
-		context.arg = &committed;
-		context.previous = error_context_stack;
-		error_context_stack = &context;
+		/*
+		 * Rendering, rollover and cancellation can also raise ERROR after
+		 * earlier tables committed: the context covers the whole loop.
+		 */
+		lakehouse_remote_commits_begin(&context);
 		for (e = 0; e < nentries; e++)
 		{
 			char		errbuf[1024];
@@ -358,7 +326,8 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 										   errbuf, sizeof(errbuf));
 			if (loc == NULL)
 			{
-				int			sqlstate = lakehouse_fdw_commit_errcode(entry->ws);
+				const char *hint;
+				int			sqlstate = lakehouse_commit_failure(entry->ws, &hint);
 
 				if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
 					CHECK_FOR_INTERRUPTS();
@@ -368,22 +337,15 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 						 errmsg("lakehouse: direct append to foreign table \"%s\" failed: %s",
 								entry->relname,
 								errbuf[0] != '\0' ? errbuf : "unknown error"),
-						 sqlstate == ERRCODE_T_R_SERIALIZATION_FAILURE ?
-						 errhint("Another writer moved the table faster than the retries allowed; retry the transaction.") :
-						 sqlstate == ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN ?
-						 errhint("The catalog may have committed this append; check the Iceberg table's history before retrying.") :
-						 0));
+						 hint ? errhint("%s", hint) : 0));
 			}
 			pg_datalake_write_commit_result_free(loc);
 			elog(DEBUG1, "lakehouse: direct append committed to foreign table \"%s\": " INT64_FORMAT " rows, snapshot " INT64_FORMAT,
 				 entry->relname, nrows,
 				 pg_datalake_write_last_snapshot_id(entry->ws));
-			if (committed.len > 0)
-				appendStringInfoString(&committed, ", ");
-			appendStringInfoString(&committed, entry->relname);
+			lakehouse_remote_commit_landed(entry->relname);
 		}
-		error_context_stack = context.previous;
-		pfree(committed.data);
+		lakehouse_remote_commits_end(&context);
 		pfree(entries);
 	}
 

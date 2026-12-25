@@ -130,8 +130,15 @@ feature error (M3).
   bounded by `lakehouse.metadata_ttl`; remote-committed data becomes visible then.
   This is the same guarantee class as every other multi-system Iceberg writer.
 - catalog commit fails after retries: transaction aborts; data files orphaned.
-  **No partial commit ever exists remotely** — that is Iceberg's core guarantee
-  and we rely on it.
+  **No table is ever committed in part** — that is Iceberg's core guarantee
+  and we rely on it. A transaction that wrote several tables commits them one
+  after another, so the ones before the failure stay committed. The error names
+  them, managed and foreign alike, and a conflict is then `40003` and not
+  `40001`: a client may repeat a transaction on `40001`, and these tables would
+  get its changes twice. This covers failures at a catalog. A serialization
+  failure that PostgreSQL itself raises after the catalog commits, at
+  `SERIALIZABLE`, is still `40001`. *(2026-12-25; until then such a conflict was
+  `40001`.)*
 
 *(M2 slice 29, 2026-11-20 — MERGE needs no new AM code.)* `MERGE INTO`
 decomposes entirely through the slice-28 DML contract: matched UPDATEs/
@@ -224,7 +231,8 @@ same-transaction table truncated under a savepoint reaches the same callback
 and is told apart from CREATE by its `pg_class` row already existing (CREATE
 has none yet at callback time).
 `cow` commits an overwrite snapshot that deletes every live base file and adds
-none at `PRE_COMMIT` (`AssertRefSnapshotId`; a concurrent writer is `40001`).
+none at `PRE_COMMIT` (`AssertRefSnapshotId`; a concurrent writer is `40001`, or
+`40003` once another table of the transaction is committed).
 `staged` removes the table's unpublished ledger rows with a plain MVCC
 `DELETE` inside the truncating transaction (older snapshots keep them,
 `ROLLBACK` and `ROLLBACK TO SAVEPOINT` restore them, the publisher never

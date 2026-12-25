@@ -160,4 +160,15 @@ the table's own location root and the store surface is constrained:
 - **Typed conflicts (implemented):** REST 409s surface as
   `RestError::Conflict` -> `StorageError::Conflict` -> FFI err_kind=1;
   callers branch on the KIND — never by searching messages for
-  "409" (create_remote's string search is gone).
+  "409" (create_remote's string search is gone). A 409 for a commit is a
+  conflict, which an append may plan again, only when its error type says
+  that nothing was applied: `CommitFailedException` (the REST
+  specification), or `CatalogCommitConflicts` and `ConcurrentUpdateError`
+  (Lakekeeper: a requirement that does not hold, and another commit that
+  landed meanwhile). Any other 409 leaves the outcome unknown (`40003`), as
+  a proxy or a catalog may send one while an earlier copy of the request is
+  still at work. The type speaks for the copy it answers: if a proxy sent the
+  request twice and the first copy landed, the second is refused because of
+  it. So after a conflict the writer reads the table before it plans again or
+  reports `40001`. If the table has a snapshot it sent, the commit landed; if
+  the table cannot be read, the outcome is unknown.

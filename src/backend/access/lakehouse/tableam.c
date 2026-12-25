@@ -101,6 +101,7 @@
 #include "lakehouse_tid.h"
 #include "managed_credentials.h"
 #include "read_planning.h"
+#include "remote_commits.h"
 #include "scan_helper_admission.h"
 
 /*
@@ -699,8 +700,8 @@ lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 	/*
 	 * Enumerate the base snapshot's live files.  cow: the scan resolves to
 	 * the current ref and matches_scan proves it equals the write session's
-	 * base (a moved ref is 40001, never a wrong delete).  staged: the scan is
-	 * pinned to the ledger base; a write session on a different head fails
+	 * base (a moved ref is an error, never a wrong delete).  staged: the scan
+	 * is pinned to the ledger base; a write session on a different head fails
 	 * the same proof.
 	 */
 	{
@@ -723,16 +724,22 @@ lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 		PG_TRY();
 		{
 			if (!pg_datalake_write_matches_scan(entry->ws, scan))
+			{
+				bool		staged = prep->expected_base > 0;
+				const char *hint;
+				int			sqlstate = lakehouse_repeatable_failure(staged ? ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE :
+																	ERRCODE_T_R_SERIALIZATION_FAILURE,
+																	staged ? "Publication is in progress; retry once the publisher has caught up." :
+																	"Another writer moved the table; retry the transaction.",
+																	&hint);
+
 				ereport(ERROR,
-						prep->expected_base > 0
-						? errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
-						: errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-						prep->expected_base > 0
-						? errmsg("lakehouse: cannot truncate a staged table whose published base is behind the catalog")
-						: errmsg("lakehouse: TRUNCATE source snapshot changed concurrently"),
-						prep->expected_base > 0
-						? errdetail("Publication is in progress; retry once the publisher has caught up.")
-						: 0);
+						(errcode(sqlstate),
+						 staged ?
+						 errmsg("lakehouse: cannot truncate a staged table whose published base is behind the catalog") :
+						 errmsg("lakehouse: TRUNCATE source snapshot changed concurrently"),
+						 hint ? errhint("%s", hint) : 0));
+			}
 			tasks = pg_datalake_scan_task_count(scan);
 			appendStringInfoChar(&prep->del, '[');
 			for (i = 0; i < tasks; i++)
@@ -789,11 +796,18 @@ lakehouse_truncate_commit(LakehouseTruncatePrepared *prep)
 		loc = pg_datalake_write_commit_overwrite(entry->ws, prep->del.data, 0,
 												 errbuf, sizeof(errbuf));
 		if (loc == NULL)
+		{
+			const char *hint;
+			int			sqlstate = lakehouse_commit_failure(entry->ws, &hint);
+
 			ereport(ERROR,
-					(errcode(lakehouse_commit_errcode(entry)),
+					(errcode(sqlstate),
 					 errmsg("lakehouse: TRUNCATE commit failed: %s",
-							errbuf[0] != '\0' ? errbuf : "unknown error")));
+							errbuf[0] != '\0' ? errbuf : "unknown error"),
+					 hint ? errhint("%s", hint) : 0));
+		}
 		pg_datalake_write_commit_result_free(loc);
+		lakehouse_remote_commit_landed(get_rel_name(entry->relid));
 		new_base = pg_datalake_write_last_snapshot_id(entry->ws);
 	}
 
@@ -915,9 +929,13 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 		/*
 		 * doc 07 §2 steps 2-3: flush + build commit + commitTable with
 		 * bounded retry. An error here aborts the transaction (the ABORT
-		 * callback then frees the sessions) — no partial commit ever exists
-		 * remotely (Iceberg's core guarantee).
+		 * callback then frees the sessions). No table is ever committed in
+		 * part, but tables committed before the error stay committed.
 		 */
+		ErrorContextCallback context;
+
+		lakehouse_remote_commits_begin(&context);
+
 		/*
 		 * P3 regression fix: hash_seq_search is INVALIDATED by work done
 		 * mid-iteration (the capture's SPI runs hash operations); the old
@@ -1200,15 +1218,20 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 													   errbuf, sizeof(errbuf));
 					if (loc == NULL)
 					{
+						const char *hint;
+						int			sqlstate = lakehouse_commit_failure(entry->ws, &hint);
+
 						if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
 							CHECK_FOR_INTERRUPTS();
 						ereport(ERROR,
-								(errcode(lakehouse_commit_errcode(entry)),
+								(errcode(sqlstate),
 								 errmsg("lakehouse: managed commit failed for %s: %s",
 										get_rel_name(entry->relid) ? get_rel_name(entry->relid) : "?",
-										errbuf)));
+										errbuf),
+								 hint ? errhint("%s", hint) : 0));
 					}
 					pg_datalake_write_commit_result_free(loc);
+					lakehouse_remote_commit_landed(get_rel_name(entry->relid));
 				}
 			}
 
@@ -1283,6 +1306,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 				}
 			}
 		}						/* staged_list collection scope */
+		lakehouse_remote_commits_end(&context);
 	}
 
 	/*

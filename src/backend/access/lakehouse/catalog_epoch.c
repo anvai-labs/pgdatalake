@@ -22,11 +22,11 @@
  * backend) keeps no answer and moves only its own count.
  *
  * A change whose outcome is unknown (no reply, a timeout, a 5xx, a
- * redirect, a success that cannot be read, a 409 that is not a
- * CommitFailedException, as a race of two writers may get) may still be
- * applied later: until the ceiling of lakehouse.table_max_age has passed,
- * reading returns a value no kept answer matches, so no backend keeps or
- * uses one.
+ * redirect, a success that cannot be read, a 409 whose type does not say
+ * that nothing was applied, a table that cannot be read after a 409) may
+ * still be applied later: until the ceiling of lakehouse.table_max_age has
+ * passed, reading returns a value no kept answer matches, so no backend keeps
+ * or uses one.
  *
  *-------------------------------------------------------------------------
  */

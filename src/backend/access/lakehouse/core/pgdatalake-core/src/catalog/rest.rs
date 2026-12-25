@@ -408,10 +408,11 @@ pub enum RestError {
     NotFound(String),
     /// Explicit authentication or authorization refusal from a scoped load.
     Denied(String),
-    /// commitTable returned 409 `CommitFailedException` — a requirement we
-    /// sent failed server-side (concurrent commit won). The ONLY retryable
-    /// error class (doc 03 §5): `commit_with_retry` re-plans from a fresh
-    /// loadTable; everything else aborts the transaction.
+    /// commitTable returned a 409 whose type says that nothing was applied: a
+    /// requirement we sent failed server-side, or another commit won while the
+    /// catalog handled ours. The ONLY retryable error class (doc 03 §5):
+    /// `commit_with_retry` re-plans from a fresh loadTable; everything else
+    /// aborts the transaction.
     Conflict(String),
     CommitStateUnknown(String),
     /// Spec 15 §4.3.2: the freshly loaded base carries a snapshot stamped by
