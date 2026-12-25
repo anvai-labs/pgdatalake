@@ -1001,7 +1001,7 @@ zero new mechanism. Alignment:
 | Ranged `ChunkReader` over the BlockCache — footer + column-chunk reads fetch ranges, not whole files | **P0b** (next) | the 13-review perf #1 fix; cache-backed so EXPLAIN is genuinely GET-free |
 | Page indexes fetched once and cached per (path, index-range) | **P0b2** | selective scans then prune PAGES (not just row groups) using cached indexes + §6.2's keying; range-request planning via `scan_plan` |
 | Bloom filters (eq-predicate pruning) | **M4, writer-gated** | parquet bloom filters only exist if the WRITER emits them — enabling is a writer-format decision (§6.5 below) with a downstream-decoder gate |
-| ALP floating-point encoding | **M4, writer-gated** | compact lossless fp; ENABLE only after pyiceberg + Trino decode ALP files byte-identically (60's ALP is new — downstream-reader validation is the precondition, not the default) |
+| ALP floating-point encoding | **M4, writer-gated** | compact lossless fp; ENABLE only after PyIceberg with Arrow and Iceberg Java decode ALP files byte-identically (60's ALP is new — downstream-reader validation is the precondition, not the default) |
 | INT96 legacy timestamp statistics conversion (60.1) | passive win | relevant to FK/legacy imports later; no fork work |
 
 Keying rule for both new byte classes: same

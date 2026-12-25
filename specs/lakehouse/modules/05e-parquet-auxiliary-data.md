@@ -92,10 +92,14 @@ ignores the bounds of those by name.
 
 This changes a rule the reader has kept on purpose: the row "exact group min and
 max" of [02g](02g-predicate-evidence.md) keeps a group on an inexact bound, and
-R2 amends it for text. It is a step of its own. Its tests need shortened bounds,
-which neither writer above produces by default: a maximum cut and raised, one
-cut inside a character of several bytes, one that cannot be raised, and a group
-whose matching row lies between the cut text and the full one.
+R2 amends it for text. It covers a missing mark and one that is present and
+false. Our own library writes the second kind for a text it cut, and raises the
+upper bound.
+
+R2 is a step of its own. Its tests need shortened bounds, which parquet-java and
+PyArrow do not produce by default: a maximum cut and raised, one cut inside a
+character of several bytes, one that cannot be raised, and a group whose
+matching row lies between the cut text and the full one.
 
 ## What a file of ours carries today
 
@@ -104,7 +108,7 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 
 | Data | Written | Used by our reader |
 |---|---|---|
-| Minimum and maximum in the manifest | whole numbers, floats, dates, times, timestamps and text; not booleans, decimals, binary or UUID | files |
+| Minimum and maximum in the manifest | whole numbers, floats, dates, times, timestamps and text; not booleans, decimals, binary or UUID | files, by whole numbers, dates, timestamps and text |
 | The same in the footer | every column | row groups, by the types above |
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
 | Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | no |
@@ -155,9 +159,9 @@ and 2% more. Its receipt comes with that pull request.
    default of the library.
 3. **Bloom filters per column, off unless asked for.** Take Iceberg's own
    properties, and a local option for tables that have none.
-4. **The writer stays within the reader's limits.** Both take them from one
-   place. Files that are open when a column proves too small for its filter may
-   still carry one the reader leaves alone, which costs space and nothing else.
+4. **The writer knows the reader's limits.** Both take them from one place. The
+   writer leaves out a filter it knows to be too large for its column. What it
+   learns too late, or cannot know, costs space and nothing else.
    The reader uses any valid filter within the limits, whoever wrote it.
 5. **A sort order is declared only when the writer saw it hold.**
 
@@ -200,11 +204,16 @@ and a probe with an unpadded constant would be a false absence.
   the limit there, later files of the same writer leave its filter out. The
   first file keeps it, and it can be the only one. In a file of few rows every
   filter exceeds the limit: 32 bytes and a header are the least there is.
-- **Whole file.** The filters of one column take at most what the reader takes
-  in a file: 64 KiB today, 8 MiB with the reader work in progress. W2 therefore
-  waits for that work. A target of 4 GiB can have more groups than 8 MiB
-  allows. Resolve this from the target when the file is opened, since a filter
-  cannot be dropped later.
+- **Whole file.** The writer has no limit here, because it cannot keep one: the
+  number of groups is not known when a file is opened. The second review of this
+  module wrote a file with the default target of 128 MiB and a filter on `id`
+  alone. It had 19 groups and 10.0 MB of filters, more than the 8 MiB the reader
+  work in progress takes in one read. The reader therefore has to take a part of
+  them, which is R1 below. W2 waits for it.
+- **One group.** A file with a single group gains from a filter only if the
+  reader asks for it. Today it asks when 2 to 1,024 groups are left after the
+  bounds. The reader work in progress also asks for a single one whose column
+  holds at least 1 MiB. Below that the filter is not read.
 - **Memory.** Filters at the end stay in memory until the file closes. Charge
   them to the writer's bound, which 05d lists.
 - **Rollover.** The encoded size of the open file does not show them. Add them
@@ -213,15 +222,25 @@ and a probe with an unpadded constant would be a false absence.
   for integers, the bytes without a length for text. In a database that is not
   UTF-8 the text is converted first, as 05d requires.
 
-### Several columns with filters
+### When one read does not cover the filters
 
 The library puts the filters of one group side by side, for all columns. One
 read for one column then spans the filters of the others as well. In the
 measured file that is 5.6 MB for `id`, far above a quarter of its payload, so
-the reader would use none of them. The reader has to fetch each group's filter
-alone when the whole span is too large and a filter is large enough to be worth
-a request. That belongs to the reader and comes before the writer offers more
-than one column.
+the reader would use none of them. Many groups have the same effect, as the 19
+above show.
+
+R1 lets the reader use a part. While one read covers all groups within the
+limits, nothing changes. Otherwise it reads the filters in several runs, each of
+neighbouring groups and as long as the limits allow, down to one group's filter
+alone. It stops at 8 MiB or a quarter of the payload for the column in total. A
+run is worth a request only if the pages it can save cost more, so a small
+filter is never fetched alone. A group whose filter was not read stays undecided
+and is read.
+
+This amends the rule "never issue one speculative GET per group" of
+[02d](02d-embedded-published-reader.md): a request for one group's filter is
+allowed when it passes that comparison of costs. The rule stands for all others.
 
 ### Sort order
 
@@ -256,8 +275,8 @@ counts as in order by its bytes alone.
 | Step | Content | Needs |
 |---|---|---|
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
-| R1 | The reader fetches filters group by group when the span is too large | text and larger filters in the reader |
-| R2 | The reader uses text bounds without the exact mark, as described above | the search for faulty releases |
+| R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large | text and larger filters in the reader |
+| R2 | The reader uses text bounds that are not marked exact, as described above | the search for faulty releases |
 | W2 | Bloom filters by property and option, with the rules above | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
@@ -283,10 +302,14 @@ independent of the five.
    implementation of the filter, not the library that wrote it, checks the same
    bytes.
 5. **Bounded.** One distinct value, all distinct values, a group of one row, a
-   narrow `int4` column, and a 4 GiB target. A filter over the limit is in no
-   file opened after the first group showed it, and the reader leaves the ones
-   before alone. File sizes stay within the tolerance 05d has today.
-6. **Off is off.** Without the option, files are byte for byte what they were.
+   narrow `int4` column, and targets of 128 MiB (the default) and 4 GiB. With
+   the default target and a filter on a `bigint` in no order, the reader skips
+   groups by it. A filter above a quarter of its payload is in no file opened
+   after the first group showed it, and the reader leaves the ones before alone.
+   File sizes stay within the tolerance 05d has today.
+6. **Off is off.** Without a filter option, W2 leaves files byte for byte what
+   they were. W3 changes files whose rows are in order, and only their footer
+   and manifest entry.
 7. **Kept.** A rewrite of a file keeps the filters the table asks for.
 8. **Cost.** Encoding time, peak memory and file size with 0, 1 and 4 filters,
    at most three samples per arm, on the hosts 05d names.
