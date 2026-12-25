@@ -355,7 +355,9 @@ mod tests {
             );
             let epoch = table_answers::shared_epoch();
             std::thread::spawn(move || {
-                let release = holds.recv().unwrap();
+                let release = holds
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("a request for the manifest");
                 epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 release.send(()).unwrap();
             })
@@ -390,6 +392,36 @@ mod tests {
         commit.join().unwrap();
         crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
         assert_eq!(backend.read(), (4, 0), "the concurrent checks ended");
+    }
+
+    /// A table replaced between its planning and its run: the check planning
+    /// made serves the old `metadata.json`, and the list that is gone sends
+    /// the statement to the catalog, as the missing metadata did.
+    #[test]
+    fn a_table_replaced_after_planning_is_loaded_again() {
+        for age in [AGE_ON, Duration::ZERO] {
+            for answers in [AGE_ON, Duration::ZERO] {
+                let origin = started(1);
+                let mut backend = Backend::new(&origin, ReuseMetadata::Auto, age);
+                table_answers::set_max_age(answers);
+                scope::enter_plan_as(false);
+                origin.stats_named("", "secret-a", "events").unwrap();
+                scope::leave_plan();
+                origin.point(DEFAULT_ROUTE, UNIQUE_V2);
+                origin.remove(&object_path(UNIQUE));
+                origin.remove(&object_path(LIST));
+                scope::enter(500);
+                scope::adopt_plan_loads();
+                crate::reuse::meter::begin_capture();
+                let read = origin.try_scan_in(DEFAULT_KEY, "secret-a");
+                let loads = crate::reuse::meter::end_capture().load_table;
+                scope::leave(500);
+                assert_eq!(read.map(|(at, _)| at).unwrap(), 43, "{age:?} {answers:?}");
+                assert_eq!(loads, 1, "{age:?} {answers:?}");
+                assert_eq!(backend.run(false, "secret-a").0, Ok(43));
+                table_answers::set_max_age(Duration::ZERO);
+            }
+        }
     }
 
     /// The catalog's answer still decides which metadata is read.

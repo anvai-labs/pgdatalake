@@ -592,7 +592,10 @@ the direct count always did. PostgreSQL takes such a statement's snapshot
 at the DECLARE or the Bind. The answers end with the statement, at the
 latest with its transaction.
 A pointer whose metadata can no longer be read is loaded afresh, whatever
-the error; a failure a fresh load cannot cure (refused storage
+the error. *(Amended 2026-12-24: so is a table that cannot be planned at that
+pointer, a manifest list or a manifest gone among the reasons. The table may
+have been replaced since the planning, and stored metadata served without a
+request ([§6](#checks-that-count-for-a-while--2026-12-24)) does not show it.)* A failure a fresh load cannot cure (refused storage
 credentials, a corrupt file) thus costs one more load-table request and a
 second read, and the second error is the one reported. Data files expired
 between the planning and the first fetch fail the read as they would fail
@@ -811,8 +814,9 @@ the request that returned the answer was sent.
 planned from a kept answer (its metadata or manifests are gone, or its
 metadata lacks the snapshot the selector names), or when the kept schema
 lacks a column of a name the scan reads, the answer is dropped and the table is loaded
-and planned once more in the same statement. The catalog's own answer is
-final. A table whose local definition names a column the catalog's schema
+and planned once more in the same statement. An answer to the statement's
+own request is final; one its planning cycle received is not, when the table
+cannot be planned from it. A table whose local definition names a column the catalog's schema
 does not have therefore costs one load-table request in each statement that
 reads that column. When an earlier scan of the statement already planned
 from the kept answer, only a scan that names its snapshot by id is planned
@@ -1212,12 +1216,16 @@ the table at its first fetch; any other count over a foreign table is a
 scan like any other, and takes that answer at executor start. A plan run
 again visits the catalog as before.)* *(Amended 2026-12-22: within
 `lakehouse.table_max_age` either may use the load-table answer the backend
-kept instead, §4, "Table answers across statements".)* Within a handle the normal block cache
+kept instead, §4, "Table answers across statements".)* *(Amended 2026-12-24:
+within `lakehouse.validation_max_age` a check that this backend made under
+the same credentials, planning's included, stands for a new one of a manifest
+and of a uniquely named `metadata.json`; the manifest list is asked about by
+every handle, [below](#checks-that-count-for-a-while--2026-12-24).)* Within a handle the normal block cache
 can satisfy subsequent reads.
 
 On paths where small responses stall, compare `reuse_metadata = auto_prefix`
 with the default `auto`. This is a transport choice. Each retained eligible
-object still costs one GET on a match. Use the same length rule as
+object that is asked about still costs one GET on a match. Use the same length rule as
 [21a](modules/21a-instance-ranges.md#choosing-the-validation-range).
 Request bytes 0 through 2047 for lengths above 2048, otherwise byte zero.
 Empty objects require a whole read. Budget 2047 additional response bytes
@@ -1270,9 +1278,12 @@ A check of the other objects counts only while all of these hold.
   `SELECT` only"). Writes, and what reads beside a transaction's own writes,
   ask for every object.
 - **It was made for the same storage credentials, endpoint and key.**
-- **Nothing dropped the backend's kept answers since** (§4: a statement that
-  fails while it is planned, started or run, or an answer that did not
-  serve), and the setting has not changed.
+- **Nothing has gone wrong since, and the setting is the same.** Each of
+  these ends every check: a statement that fails while it is planned, started
+  or run; a table answer that did not serve; a change of
+  `lakehouse.validation_max_age`, of `lakehouse.cache_catalog_config` or of
+  `lakehouse.catalog_config_ttl`. A change of `lakehouse.table_max_age` drops
+  the kept answers (§4) and no check.
 
 The catalog's answer still decides which metadata is read, so a new pointer
 is followed at once. The setting costs this: a storage policy that comes to
@@ -1404,8 +1415,9 @@ that probe again.
 **How a validated entry meets the block cache** (`reuse/validate.rs`). The
 validator sits where the metadata reads were: `metadata.json` in the
 statement's observation (`CatalogClient::observe`), through
-`reuse::validate::read_pointer_target`, and the manifest list and each
-manifest in `plan_snapshot`, through `reuse::validate::read`. With the
+`reuse::validate::read_pointer_target`, and in `plan_snapshot` the manifest
+list, through `reuse::validate::read_list`, and each manifest, through
+`reuse::validate::read`. With the
 setting off, or through a handle without an authority, each is the read it
 was: a manifest list and a manifest the cached read of spec 15 §6.2;
 `metadata.json` the uncached read of spec 15 §2a's correction, a GET on
