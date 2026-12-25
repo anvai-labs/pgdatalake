@@ -171,17 +171,14 @@ mod tests {
     fn a_check_counts_for_the_age_and_a_read_it_saved_does_not_renew_it() {
         for mode in MODES {
             let origin = started(1);
-            let mut backend = Backend::new(&origin, mode, Duration::from_secs(2));
+            let mut backend = Backend::new(&origin, mode, AGE_ON);
             assert_eq!(backend.read(), (0, 0), "{mode:?}: the cold read");
-            let filled = Instant::now();
-            while filled.elapsed() < Duration::from_millis(1200) {
-                let read = backend.read();
-                if filled.elapsed() < Duration::from_millis(1200) {
-                    assert_eq!(read, (1, 2), "{mode:?}");
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            std::thread::sleep(Duration::from_millis(2100).saturating_sub(filled.elapsed()));
+            std::thread::sleep(Duration::from_millis(200));
+            let saved = Instant::now();
+            assert_eq!(backend.read(), (1, 2), "{mode:?}");
+            // shorter than since the fetch, longer than since the read it
+            // saved; set here without ending the checks, as a clock would
+            AGE.with(|age| age.set(saved.elapsed() + Duration::from_millis(100)));
             assert_eq!(backend.read(), (3, 0), "{mode:?}: past the age");
             set_max_age(AGE_ON);
             assert_eq!(backend.read(), (3, 0), "{mode:?}: a new age starts anew");
@@ -422,6 +419,74 @@ mod tests {
                 table_answers::set_max_age(Duration::ZERO);
             }
         }
+    }
+
+    /// A backend whose planning cycle loaded the table, which another engine
+    /// then moved on, in statement `n`: `scans` and the loads they made.
+    fn planned_then_moved<T>(
+        answers: Duration,
+        n: u64,
+        scans: impl FnOnce(&Origin) -> T,
+    ) -> (T, u64) {
+        let origin = started(1);
+        let _backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
+        table_answers::set_max_age(answers);
+        scope::enter_plan_as(false);
+        origin.stats_named("", "secret-a", "events").unwrap();
+        scope::leave_plan();
+        origin.point(DEFAULT_ROUTE, UNIQUE_V2);
+        scope::enter(n);
+        scope::adopt_plan_loads();
+        crate::reuse::meter::begin_capture();
+        let did = scans(&origin);
+        let loads = crate::reuse::meter::end_capture().load_table;
+        scope::leave(n);
+        table_answers::set_max_age(Duration::ZERO);
+        (did, loads)
+    }
+
+    /// The first scan read the planned pointer. A second one that needs what
+    /// only the new metadata has (a tag set since) fails: one statement never
+    /// reads two snapshots of a table.
+    #[test]
+    fn a_second_scan_at_a_planned_pointer_does_not_move() {
+        use crate::storage::StorageError;
+        for answers in [AGE_ON, Duration::ZERO] {
+            let ((first, second), loads) = planned_then_moved(answers, 501, |origin| {
+                let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+                let scan = |tagged: bool| {
+                    client
+                        .observe_and_plan(&["analytics"], "events", false, &[], |read| {
+                            let plan = read.plan(None, None)?;
+                            if tagged && plan.snapshot_id != 43 {
+                                return Err(StorageError::NotFound("the tag".into()));
+                            }
+                            Ok(plan.snapshot_id)
+                        })
+                        .map(|(_, snapshot)| snapshot)
+                };
+                (scan(false), scan(true))
+            });
+            assert_eq!(first.unwrap(), 42, "{answers:?}");
+            assert!(second.is_err(), "{answers:?}: {second:?}");
+            assert_eq!(loads, 0, "{answers:?}");
+        }
+    }
+
+    /// A read the host cancelled says nothing about the planned pointer.
+    #[test]
+    fn a_cancelled_read_at_a_planned_pointer_is_not_loaded_again() {
+        use crate::storage::StorageError;
+        let (read, loads) = planned_then_moved(Duration::ZERO, 502, |origin| {
+            origin
+                .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                .observe_and_plan(&["analytics"], "events", false, &[], |_| {
+                    Err::<(), _>(StorageError::ReadInterrupted)
+                })
+                .map(|_| ())
+        });
+        assert!(matches!(read, Err(StorageError::ReadInterrupted)));
+        assert_eq!(loads, 0);
     }
 
     /// The catalog's answer still decides which metadata is read.

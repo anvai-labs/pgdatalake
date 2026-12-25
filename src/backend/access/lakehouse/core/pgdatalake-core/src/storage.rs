@@ -1559,8 +1559,9 @@ pub fn fetch_metadata(
     // Manifests/manifest-lists/DV puffins are content-unique and cached.
     // The scan path reads it through `reuse::validate::read_pointer_target`
     // instead, which with `lakehouse.reuse_metadata` off is this same
-    // uncached GET, and with `validate` asks the provider before serving
-    // bytes it holds (spec 23 §6). The write path reads it here.
+    // uncached GET, and with it on asks the provider before serving bytes
+    // it holds, unless an earlier check of a uniquely named object still
+    // counts (spec 23 §6). The write path reads it here.
     parse_metadata(io.get_bytes(metadata_location_key)?)
 }
 

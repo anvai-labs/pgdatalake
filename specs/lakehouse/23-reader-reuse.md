@@ -283,7 +283,9 @@ Three rules make the reuse tiers satisfy them:
 
 - **R1 — a shared handle only removes re-reads.** A key or range not yet
   read in the handle's context is always a cache miss and always reaches the
-  provider. Sharing one handle inside a statement removes no provider
+  provider, except a manifest or a uniquely named `metadata.json` whose
+  earlier check still counts ([§6](#checks-that-count-for-a-while--2026-12-24)).
+  Sharing one handle inside a statement removes no provider
   decision for an object that statement has not read.
 - **R2 — a scope serves only its statement, and only while that statement
   runs.** It is entered before the previous `ExecutorStart` hook and left
@@ -401,7 +403,9 @@ since 2026-12-18 the load-table answer may be the one the statement's own
 planning cycle received in the same client message, moments before or, for
 a scan that opens at its first fetch, earlier; and since 2026-12-22 the
 load-table answer may be one the backend kept within
-`lakehouse.table_max_age`, "Table answers across statements"; see below), and nothing that
+`lakehouse.table_max_age`, "Table answers across statements"; see below;
+and since 2026-12-24 stored metadata may be served by a check made within
+`lakehouse.validation_max_age`, [§6](#checks-that-count-for-a-while--2026-12-24)), and nothing that
 runs between a cursor's fetches changes what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
@@ -485,7 +489,8 @@ or on, empties it: off, no walk routes by an older answer; on again, what
 it held may be old. What a statement does for itself is unchanged: its
 first scan of a table loads the table (or takes the answer its own
 planning cycle received, or one the backend kept, below) and reads the metadata and the manifests
-afresh ("What changes for rows" above).
+through its own handle, afresh but for what an earlier check covers ("What
+changes for rows" above).
 
 A kept answer can go stale, and two rules bound that. A load-table request
 that fails drops what the backend kept. When it failed under a
@@ -819,7 +824,7 @@ own request is final; one its planning cycle received is not, when the table
 cannot be planned from it. A table whose local definition names a column the catalog's schema
 does not have therefore costs one load-table request in each statement that
 reads that column. When an earlier scan of the statement already planned
-from the kept answer, only a scan that names its snapshot by id is planned
+from the kept answer, or from the one its planning cycle received, only a scan that names its snapshot by id is planned
 again; any other, one of a tag or a time included, would read another
 snapshot than the earlier scan did, so its error stands. What only the rows
 show fails the statement as well: a column another engine replaced under
@@ -1128,7 +1133,7 @@ exactly what it was, pinned by the same tests. The setting is a per-scan
 snapshot taken when the scan's plan is prepared: a parallel worker opens
 its files with the leader's value, which the exported plan carries (§4),
 and a scan opened outside the executor reads it too. Rows, plans and
-digests do not depend on it (I2). A first read of any object still reaches
+digests do not depend on it (I2). A first read of any data file still reaches
 the provider (I1, R1): the footer's tail range stands where the HEAD
 stood. Bound and scoped reads open their objects as the seam in §4 says.
 The format 2 deletion-vector path and the Parquet delete files, read
@@ -1258,8 +1263,9 @@ before. The common catalogs and engines write a UUID into the name.
 **The manifest list is always asked about.** Each handle that reads a table
 sends one small request for the snapshot's manifest list, whatever its age.
 An engine that expires a snapshot deletes that list, so a statement that
-reads from a kept table answer still finds out, and loads the table again
-(§4, "A kept answer fails no read"). The same request carries the reader's
+starts from a kept table answer, or from the one its planning received,
+still finds out, and loads the table again (§4, "A kept answer fails no
+read"). The same request carries the reader's
 credentials, so a revoked storage grant is refused in the next statement,
 one that the manifests alone could answer included. A table without a
 snapshot has no list: within the age a statement reads it as empty and asks
@@ -1280,7 +1286,9 @@ A check of the other objects counts only while all of these hold.
 - **It was made for the same storage credentials, endpoint and key.**
 - **Nothing has gone wrong since, and the setting is the same.** Each of
   these ends every check: a statement that fails while it is planned, started
-  or run; a table answer that did not serve; a change of
+  or run; a load-table request that fails, although the statement then
+  follows a moved route and succeeds; a table answer that did not serve; a
+  change of
   `lakehouse.validation_max_age`, of `lakehouse.cache_catalog_config` or of
   `lakehouse.catalog_config_ttl`. A change of `lakehouse.table_max_age` drops
   the kept answers (§4) and no check.
@@ -1290,8 +1298,9 @@ is followed at once. The setting costs this: a storage policy that comes to
 refuse `metadata.json` or a manifest but not the list is seen for them once
 the age has passed, and so is either object deleted alone. An engine that
 deletes a snapshot's files before its list leaves a short time in which the
-list still answers; a statement that reads from a kept answer then can fail
-at a deleted data file (§4), and the next one asks.
+list still answers. A statement that starts then from a kept answer, or from
+the one its planning received, can fail at a deleted data file (§4), at any
+`lakehouse.table_max_age`; the next one asks.
 
 Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
 write epoch (§4) and always ask. `validations_skipped` in
@@ -1317,7 +1326,9 @@ Bound reads, replacement, per-open handles, ordinary cold reads,
                            mismatch -> discard -> checked whole read
 
 Stop a window at an unknown spec, invalid path, different handle,
-duplicate key, handle hit or missing eligible validator. Use the same
+duplicate key, handle hit, missing eligible validator, or a manifest whose
+earlier check still counts ([above](#checks-that-count-for-a-while--2026-12-24)),
+which needs no request. Use the same
 partition spec index for admission and decoding. If the table omits
 all specs, [spec 06](06-execution.md) admits only implicit ID zero.
 Check every child against the table root before issuing its GET. Only overlap
@@ -1370,7 +1381,9 @@ either of its arms.
 **Explicit validate mode.** A handle's first read of a metadata object it reads
 through an unbound S3 location (`metadata.json`, a manifest list, a
 manifest) is, when an earlier statement through the same principal stored
-that object, a one-byte conditional GET: `GET` with `Range: bytes=0-0` and
+that object and no check of it still counts
+([above](#checks-that-count-for-a-while--2026-12-24)), a one-byte conditional
+GET: `GET` with `Range: bytes=0-0` and
 `If-None-Match: <etag>`, signed with the handle's credentials. A 304 serves
 the stored bytes; a 206 fetches the whole object again and replaces the
 entry; 401 and 403 fail closed and drop the entry; 404 drops it and raises
@@ -1926,8 +1939,9 @@ reuse S1's assembled scan inventory as though it were S2's.
 On the current automatic S3 path, the first observation of qualified manifest
 bytes fetches the body. A later independent opening can still send a one-byte
 GET for that body. `reuse_metadata = off` turns off cross-statement metadata
-reuse and can fetch the full body again. A future manifest access lease would
-bound how long a successful access check may be reused. The Parquet shadow
+reuse and can fetch the full body again. *(Amended 2026-12-24:
+`lakehouse.validation_max_age` bounds how long a successful check is reused,
+and within it that GET is not sent, [§6](#checks-that-count-for-a-while--2026-12-24).)* The Parquet shadow
 does not change any manifest request. The [append fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
 exercises a catalog commit that carries one manifest forward and adds another.
 
@@ -1956,6 +1970,9 @@ request price, so on the rig the transport choice is a latency choice only.
 Cross-statement reuse validates before it serves (R3): a handle's first read
 of an object it did not read itself costs one provider request under its own
 credentials, and the stored bytes are served only on that request's answer.
+*(Amended 2026-12-24: within `lakehouse.validation_max_age` the answer to an
+earlier request serves for manifests and a uniquely named `metadata.json`,
+[§6](#checks-that-count-for-a-while--2026-12-24).)*
 Today that request is a one-byte ranged GET (`auto`) or a 2 KiB `If-Match`
 range (`auto_prefix`). It establishes two things at once:
 

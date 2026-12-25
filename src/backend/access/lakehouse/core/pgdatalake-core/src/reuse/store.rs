@@ -6,7 +6,8 @@
 //! them with, so a later statement can ask the provider
 //! whether they are still the object's. The validator requires a matching
 //! prefix in automatic modes, or a qualified 304 in explicit
-//! validate mode (R3).
+//! validate mode (R3), or an earlier check that still counts
+//! (`super::metadata_age`).
 //!
 //! An entry belongs to one principal, the storage authority a handle was
 //! opened for (endpoint, region, access key and secret, as a digest), its
@@ -29,7 +30,9 @@ pub(crate) use crate::storage::identity::Authority;
 pub(crate) enum ReuseMetadata {
     /// Nothing: every handle fetches every metadata object whole.
     Off,
-    /// A handle's first read of a stored object asks the provider first.
+    /// A handle's first read of a stored object asks the provider first,
+    /// unless an earlier check still counts (`metadata_age`), here and in
+    /// the two modes below.
     #[cfg(feature = "host-integration")]
     Validate,
     /// Verify actual one-byte body access and the returned identity.

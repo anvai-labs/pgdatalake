@@ -272,7 +272,12 @@ timeline
   §4, "Table answers across statements"). This one alters rows, so it
   departs from I2 as well, for that one setting and by the same decision: a
   plain `SELECT` within the age does not see another engine's commit, and
-  nothing else is altered. The invariant binds every later setting.
+  nothing else is altered.
+  *(2026-12-24)* A fifth, by the owner's decision of 2026-12-22:
+  `lakehouse.validation_max_age`, 300 s by default, takes effect for stored
+  manifests and uniquely named `metadata.json` ([spec 23](23-reader-reuse.md)
+  §6), and departs from I1 for them. The invariant binds every later
+  setting.
 
 ## 3. Slice A (LANDED): provider-origin attribution
 

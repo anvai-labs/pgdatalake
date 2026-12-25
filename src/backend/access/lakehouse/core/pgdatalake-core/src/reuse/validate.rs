@@ -1,8 +1,9 @@
 //! The validator of stored metadata (specs/lakehouse/23-reader-reuse.md §6;
 //! spec 21 §6.2.1). With `lakehouse.reuse_metadata = validate` a handle's
 //! first read of a stored object is a one-byte conditional GET, and the
-//! stored bytes are served only on its 304 (I1, R3), or, for `metadata.json`
-//! and manifests, while an earlier check counts (`super::metadata_age`).
+//! stored bytes are served only on its 304 (I1, R3), or, for a uniquely named
+//! `metadata.json` and manifests, while an earlier check counts
+//! (`super::metadata_age`).
 //!
 //! What each answer to the probe means:
 //!
@@ -114,8 +115,8 @@ fn validated(
     checks: Checks,
 ) -> Result<Vec<u8>, StorageError> {
     // The store does not depend on the cache: with the cache off nothing is
-    // kept under the handle, and every read of a stored object is its own
-    // probe.
+    // kept under the handle, and every read of a stored object that no
+    // earlier check covers is its own probe.
     if !cache::enabled() {
         return fetch(io, authority, key, checks).map(|(bytes, _)| bytes);
     }
