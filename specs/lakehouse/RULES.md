@@ -525,6 +525,17 @@ every tagged release.
 Skipping any step voids the checkpoint: the milestone is not done, the release
 does not ship, and the next milestone does not start.
 
+**Third-party notices (owner, 2026-12-24).** A release artifact and a
+container image carry one file of third-party notices: the licence text and
+attribution of every third-party crate the shipped module is built from,
+generated in CI from the locked dependency set (`Cargo.lock`) and never
+written by hand. A release that ships a built artifact or an image does not
+ship without it. This rule adds to the
+notices [module 06a](modules/06a-release-contract.md) asks an artifact to
+retain and replaces none of them. Neither the generator nor a check for it
+exists yet; both are owed before the next release that ships a built
+artifact or an image.
+
 ## 10. Cloud and runtime evidence
 
 Classify each claim in a test receipt by where the behavior was observed.
