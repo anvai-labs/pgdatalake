@@ -14,7 +14,8 @@ Pins:
      parameter, a list of them, an array, and what now() and current_date make.
   3. A value that raises an error raises it only where PostgreSQL comes to it:
      not behind a guard, wherever that stands, and not in a scan that is not
-     run. A statement that is cancelled while a value is worked out ends. A
+     run. In parallel mode, where the error could not be caught, such a value
+     is left to PostgreSQL. A statement that is cancelled while a value is worked out ends. A
      condition that a volatile or a user's function takes part in stays with
      PostgreSQL.
   4. A condition whose own truth is asked for, as in (f OR $1) IS NULL, keeps
@@ -24,7 +25,7 @@ Pins:
      collation that takes different texts for equal, and for a char(n) column,
      whose blanks a stored text lacks, they stay with PostgreSQL.
   6. A varchar column is compared like a text column, but not when it is
-     declared with a length, which can cut the values it gives.
+     declared with a length: a longer stored text is an error of the scan.
 
 The nondeterministic collation needs ICU and PostgreSQL 18, which gave LIKE to
 such collations; with --require-icu a build without them fails.
@@ -33,6 +34,7 @@ import importlib.util
 import json
 import os
 import random
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +42,7 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(__file__))
-from publication_fixture import sql_recorded as sql  # noqa: E402
+from publication_fixture import PSQL, RECORDED_STATS, sql_recorded as sql  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "conditions", Path(__file__).with_name("condition-pushdown-check.py"))
@@ -53,7 +55,7 @@ CONDITIONS = 200
 # In the order of their bytes; the sixth to eighth end at the edges of UTF-8.
 WORDS = ["", "a", "a%b", "a\\b", "a_b", "ab", "abc", "ab\ud7ff", "ab\ue000", "ab\U0010ffff", "ab\U0010ffffz",
          "ac", "b", "ba  ", "\u00e9a", "\u00e9b", "\U0010ffff", "\U0010ffffa", None, None]
-PATTERNS = ["", "%", "_", "a%", "ab%", "ab_", "abc", "a\\%%", "a\\_%", "a\\\\%", "ab\ud7ff%", "ab\ue000%", "ab\U0010ffff%",
+PATTERNS = ["", "%", "_", "a\\b", "a%", "ab%", "ab_", "abc", "a\\%%", "a\\_%", "a\\\\%", "ab\ud7ff%", "ab\ue000%", "ab\U0010ffff%",
             "\U0010ffff%", "\u00e9%", "\u00e9_", "a%c", "%b", "ba%", "ba  ", "z%", "ab\\c", "a_c%"]
 
 
@@ -202,6 +204,9 @@ def reaches(db, tables):
             assert scan(db, table, condition, types, values)[:2] == (0, 0), (table, condition)
 
 
+NO_CACHE = "SET lakehouse.instance_cache = off; "
+
+
 def errors(db, tables):
     for table in tables:
         unused = f"SELECT CASE WHEN $1 = 0 THEN 7 ELSE (SELECT count(*) FROM {table} WHERE a < 24 / $1) END"
@@ -212,6 +217,30 @@ def errors(db, tables):
         # Seconds of work with a check for a cancel in it.
         slow = f"PREPARE q(int) AS SELECT count(*) FROM {table} WHERE m < factorial($1); EXECUTE q(30000)"
         sql(db, SERIAL + GENERIC + "SET statement_timeout = '300ms'; " + slow, error="57014")
+
+
+def in_parallel_mode(db, tables, calls):
+    """A scan that begins in the leader of a parallel statement, which cannot
+    end a subtransaction once the statement has used its command ID."""
+    sql(db, "CREATE TABLE big AS SELECT g FROM generate_series(1, 20000) g; ANALYZE big")
+    for table in tables:
+        sent = []
+        # The one that is sent goes first: no cache holds what it must not ask for.
+        for n, (condition, values, want) in enumerate((("a = $1", "(5)", "a = 5"), ("a = $1 + 1", "(4)", "a = 5"),
+                                                       ("a < 24 / $1", "(0)", None))):
+            calls.clear()
+            text = PARALLEL + GENERIC + NO_CACHE + f"""
+                CREATE OR REPLACE FUNCTION probe(int) RETURNS bigint STABLE PARALLEL RESTRICTED LANGUAGE plpgsql AS
+                    'BEGIN IF $1 = 0 THEN RETURN 0; END IF; RETURN (SELECT count(*) FROM {table} WHERE {condition}); END';
+                CREATE TABLE made_{table}_{n} AS SELECT g, probe{values} AS n FROM big WHERE g % 5000 = 0;
+                SELECT DISTINCT n FROM made_{table}_{n};"""
+            result = subprocess.run(PSQL + ["-d", db], input=RECORDED_STATS + text, capture_output=True, text=True, timeout=35)
+            expected = "0" if want is None else sql(db, f"SELECT count(*) FROM heap WHERE {want}").strip()
+            assert result.returncode == 0 and "WARNING" not in result.stderr, (table, condition, result.stderr)
+            assert result.stdout.split()[-1:] == [expected], (table, condition, result.stdout, expected)
+            folder = f"/warehouse/{db}/{table.removeprefix('managed_')}/"
+            sent.append(sum(m == "GET" and path.startswith(folder) and path.endswith(".parquet") for m, path in calls))
+        assert 0 < sent[0] < sent[1], (table, sent)
 
 
 def texts(db):
@@ -284,7 +313,7 @@ if __name__ == "__main__":
             objects[f"/v1/enrolled/namespaces/{name}/tables/words"] = json.dumps({
                 "metadata-location": f"{location}/metadata.json",
                 "metadata": json.loads((root / "words" / "metadata.json").read_bytes())}).encode()
-            with base.pruning.delayed_origins(objects, {}) as (endpoint, _calls):
+            with base.pruning.delayed_origins(objects, {}) as (endpoint, calls):
                 columns = ", ".join(f"{c} {COLUMNS[c][2]}" for c in COLUMNS) + ", i int"
                 value = lambda r, c: "NULL" if r[c] is None else literal(c, r[c])
                 heap = ", ".join(f"({', '.join(value(r, c) for c in COLUMNS)}, {n})" for n, r in enumerate(rows))
@@ -316,6 +345,7 @@ if __name__ == "__main__":
                         tables.append(f"managed_{table}")
                 reaches(name, tables)
                 errors(name, tables)
+                in_parallel_mode(name, tables, calls)
                 checked = texts(name)
                 helpers = sql(name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'").strip() == "1"
                 rng = random.Random(23)

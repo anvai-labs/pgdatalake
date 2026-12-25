@@ -130,7 +130,10 @@ types, and collations whose semantics the byte-order pruner can model:
   but not where an expression asks for the truth of the `AND` or `OR` itself,
   as `(b OR $1) IS NULL` does. A condition with a value that raises an error is
   not sent with its values: PostgreSQL raises the error if it comes to it,
-  which it does not behind a guard or in a scan that is not run. A value
+  which it does not behind a guard or in a scan that is not run. A scan that
+  begins in parallel mode, such as that of a function the leader of a parallel
+  statement calls, cannot catch the error. There only a condition whose values
+  cannot raise one is sent with them: parameters, `current_date` and its like. A value
   that depends on a row, a join or a subquery, a volatile function and a
   function that is not built in stay local. The values are those of the
   start: a cursor over `current_setting(…)` does not see a setting that changes
@@ -149,8 +152,8 @@ types, and collations whose semantics the byte-order pruner can model:
   a wildcard, a `char(n)` column, `NOT LIKE` and `ILIKE` stay local.
 - **`varchar` columns.** PostgreSQL compares them as `text` through a cast that
   changes no byte, and the reader sees through it. A column declared with a
-  length stays local, as the values it gives can be shorter than the stored
-  ones. *(Superseded 2026-12-24: the cast kept every comparison of such a
+  length stays local: a stored text that is longer is an error of the scan,
+  which a comparison in the reader could hide. *(Superseded 2026-12-24: the cast kept every comparison of such a
   column local.)*
 - **Collation rules**: ordering (`< <= > >=`) pushes only under collations
   PostgreSQL itself compares by bytes: those whose locale is `C` or

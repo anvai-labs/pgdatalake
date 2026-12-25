@@ -1186,7 +1186,8 @@ column_name_json(Node *node, TupleDesc tupdesc)
 /*
  * A column as a comparison names it. PostgreSQL compares a varchar column as
  * text and says so with a cast that changes no byte. A column declared with a
- * length is left under its cast, for the values it gives can be cut.
+ * length is left under its cast: a stored text that is longer is an error of
+ * the scan, which a comparison in the reader could hide.
  */
 static Node *
 compared_column(Node *node, TupleDesc tupdesc)
@@ -1973,6 +1974,43 @@ fix_condition(Node *node, PlanState *ps)
 }
 
 /*
+ * Can working out the fixed values of `node` raise an error? Reading a
+ * parameter cannot; of a function nothing is known.
+ */
+static bool
+may_raise_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	switch (nodeTag(node))
+	{
+		case T_Param:
+		case T_Const:
+		case T_Var:
+		case T_List:
+		case T_RelabelType:
+		case T_SQLValueFunction:
+		case T_NullTest:
+		case T_BooleanTest:
+		case T_BoolExpr:
+			break;
+		case T_ArrayExpr:
+			if (((ArrayExpr *) node)->multidims)
+				return true;
+			break;
+		case T_OpExpr:
+		case T_ScalarArrayOpExpr:
+			/* The scan does not work it out when a column takes part. */
+			if (is_fixed_value(node))
+				return true;
+			break;
+		default:
+			return true;
+	}
+	return expression_tree_walker(node, may_raise_walker, context);
+}
+
+/*
  * The condition with its values fixed, or as it was when one of them raises an
  * error. The scan may stand where PostgreSQL would never have come to that
  * value: under a condition on parameters alone, which is checked above the
@@ -1985,6 +2023,17 @@ fix_condition_quietly(Node *clause, PlanState *ps)
 	MemoryContext context = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
 	Node	   *volatile fixed = clause;
+
+	if (!may_raise_walker(clause, NULL))
+		return fix_condition(clause, ps);
+
+	/*
+	 * To end a subtransaction moves the command counter, which is an error in
+	 * parallel mode once the statement has used its command ID, as CREATE
+	 * TABLE AS has.
+	 */
+	if (IsInParallelMode())
+		return clause;
 
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(context);
