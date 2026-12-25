@@ -87,7 +87,7 @@ reason of the latest pass:
 |---|---|
 | `parallel plan` | The statement was planned with PostgreSQL workers |
 | `parallelism limit` | One of the two settings above, or fewer than three CPUs |
-| `capture-bound table`, `staged table` | The scan adds rows only this backend can see |
+| `capture-bound table`, `staged table` | The scan adds rows that are not in the files |
 | `uncommitted changes` | This transaction inserted, deleted or truncated here |
 | `memory budget` | `lakehouse.memory_budget` is on |
 | `bound read` | The read has a storage root of its own |

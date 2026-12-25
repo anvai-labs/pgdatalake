@@ -12,9 +12,9 @@ immutable task list).  Observable contract:
     without a pushed predicate;
   * the fake REST catalog sees exactly the leader's loadTable — one, however
     many workers ran;
-  * a staged table, and any managed shape the CustomScan declines (a system
-    column reference), never gets a parallel plan: core's partial SeqScan
-    over this AM would fail at executor start instead of running;
+  * a managed shape the CustomScan declines (a system column reference) never
+    gets a parallel plan: core's partial SeqScan over this AM would fail at
+    executor start instead of running;
   * a statement in which a managed table carries state only the leader can
     see — this transaction's staged rows or tombstones, a truncate intent —
     runs WITHOUT parallelism for that execution (even when its plan holds a
@@ -1431,9 +1431,9 @@ def exercise(db, directory):
                                            planned, loads)
         receipt["reuse_scope_composes_on_and_off"] = True
 
-        # 2. Staged tables and declined shapes stay serial under the same
-        #    settings — and run.  (Before this slice core's partial SeqScan
-        #    was planned for them and failed at executor start: 0A000.)
+        # 2. Declined shapes stay serial under the same settings, and run.
+        #    (Before this slice core's partial SeqScan was planned for them and
+        #    failed at executor start: 0A000.)  A staged table gets workers.
         sql(db, f"""
             CREATE TABLE evst (score bigint, label text) USING lakehouse WITH (write_mode='staged');
             SELECT lakehouse.attach_table('evst', '{db}.evst', 'catalog');
@@ -1486,7 +1486,7 @@ def exercise(db, directory):
         receipt["managed_published_cursor_isolation"] = True
 
         staged_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*), sum(score) FROM evst")
-        assert "Gather" not in staged_plan, staged_plan
+        assert "Gather" in staged_plan, staged_plan
         assert sql(db, PARALLEL + "SELECT count(*), sum(score) FROM evst") == "3|6"
         ctid_plan = sql(db, PARALLEL + "EXPLAIN (COSTS OFF) SELECT count(*) FROM events WHERE ctid::text IS NOT NULL")
         assert "Gather" not in ctid_plan, ctid_plan

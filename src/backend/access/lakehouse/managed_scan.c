@@ -53,25 +53,35 @@ static bool lakehouse_managed_scan_registered = false;
 /*
  * Leader-to-worker state of a parallel managed scan (spec 22 follow-up
  * Slice 2).  The leader opens its scan once at executor start and exports
- * the planned read into `plan`; every process — the leader included — then
- * claims whole tasks from `next_task`, so each file is read exactly once.
+ * the planned read into `plan`, for a staged table when this state is sized;
+ * every process — the leader included — then claims whole tasks from
+ * `next_task`, so each file is read exactly once.
  *
- * A parallel pass is only ever started for a plain base read with no state
- * the leader alone can see: the ExecutorRun hook below runs the statement
- * without parallelism otherwise (see lakehouse_managed_exec_run), so there
- * is no execution-time fallback here — inside a parallel-aware parent the
- * leader is merely one participant, and "workers idle, leader scans
- * serially" would break the parent's protocol or, with leader participation
- * off, read nothing at all.
+ * A parallel pass is only ever started for a read of files, and of a staged
+ * table's committed segments, with no state the leader alone can see: the
+ * ExecutorRun hook below runs the statement without parallelism otherwise
+ * (see lakehouse_managed_exec_run), so there is no execution-time fallback
+ * here — inside a parallel-aware parent the leader is merely one
+ * participant, and "workers idle, leader scans serially" would break the
+ * parent's protocol or, with leader participation off, read nothing at all.
  */
 typedef struct LakehouseManagedShared
 {
 	pg_atomic_uint32 next_task;
+	pg_atomic_uint32 next_segment;	/* of a staged table's ledger */
+	uint32		n_segments;
+	bool		staged;
 	LakehouseJoinFilterShared join; /* the runtime join filter's block */
 	CommandId	attach_cid;		/* the leader's open read the attach row here */
 	Size		plan_len;
-	char		plan[FLEXIBLE_ARRAY_MEMBER];
+	char		plan[FLEXIBLE_ARRAY_MEMBER];	/* then the segment ids */
 } LakehouseManagedShared;
+
+static inline Size
+shared_segments_offset(Size plan_len)
+{
+	return MAXALIGN(offsetof(LakehouseManagedShared, plan) + plan_len + 1);
+}
 
 typedef struct LakehouseManagedScanState
 {
@@ -96,6 +106,8 @@ typedef struct LakehouseManagedScanState
 	LakehouseHelperPlan helper_plan;
 	LakehouseManagedShared *shared; /* DSM state, once the plan is parallel */
 	char	   *plan_json;		/* leader: its exported plan */
+	bool		staged;			/* leader: segments are shared too */
+	LakehouseSegmentClaim segments;
 
 } LakehouseManagedScanState;
 
@@ -301,7 +313,6 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	bool		narrows;
 	bool		parallel_ok;
 	bool		bound;
-	bool		staged;
 	bool		appendrel_member;
 
 	if (prev_set_rel_pathlist_hook)
@@ -410,11 +421,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 * A staged table reads its published files and then the rows not yet
 	 * published (install_staged_read).  Columns and predicate narrow the
 	 * files; the other rows meet the quals in the executor, like every row.
-	 * They keep the scan serial: the process that opens it reads them, and no
-	 * worker gets them (lakehouse_table_needs_serial_read).
+	 * Workers claim both kinds (LakehouseSegmentClaim).
 	 */
-	staged = !bound && lakehouse_rel_is_staged_write_mode(pgrel);
-
 	for (i = 0; i < tupdesc->natts; i++)
 	{
 		if (!TupleDescAttr(tupdesc, i)->attisdropped)
@@ -454,7 +462,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	 */
 	narrows = pred_json != NULL ||
 		(projection_attrs != NIL && list_length(projection_attrs) < n_visible);
-	parallel_ok = !bound && !staged && !appendrel_member && rel->consider_parallel &&
+	parallel_ok = !bound && !appendrel_member && rel->consider_parallel &&
 		bms_is_empty(rel->lateral_relids) && !root->parse->hasModifyingCTE;
 	if (!narrows && !parallel_ok)
 	{
@@ -821,8 +829,8 @@ managed_owns(PlanState *node)
  * one under row security or an alternate permission role, and never one
  * with state only the leader can see.  It asks
  * lakehouse_table_needs_serial_read, the ExecutorRun hook's rule: rows this
- * transaction staged, tombstones, a truncate intent, a staged-mode read and
- * a capture-bound cut.  The plug takes that rule whole, by design.  Whether
+ * transaction staged, tombstones, a truncate intent and a capture-bound cut;
+ * and it refuses the staged mode, whose read adds rows of the ledger.  Whether
  * pruning is sound beside an overlay or a certified pin is not proved; the
  * plug widens only with a test.  A scan already observed as the build of a
  * join is no probe.
@@ -837,6 +845,7 @@ managed_may_take_part(PlanState *node)
 		!rel->rd_rel->relrowsecurity &&
 		!state->uses_checked_role &&
 		state->join.build_hook == NULL &&
+		!lakehouse_rel_is_staged_write_mode(rel) &&
 		!lakehouse_table_needs_serial_read(RelationGetRelid(rel));
 }
 
@@ -960,12 +969,13 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	 * A parallel plan (spec 22 follow-up Slice 2): the LEADER opens its scan
 	 * now, at executor start.  The planned read has to be in shared memory
 	 * before the workers launch.  This is the only catalog load of the plan:
-	 * workers import the exported plan.  Plain EXPLAIN still opens nothing; a
-	 * worker opens nothing here either (it has no leader plan until core
-	 * hands over the shared state).  Unlike the serial node, a parallel plan
-	 * therefore opens at executor start even for LIMIT 0 — and when the
-	 * ExecutorRun hook then runs the statement without parallelism, the scan
-	 * opened here is simply read serially.
+	 * workers import the exported plan.  A staged table loads nothing yet,
+	 * its read is planned when the shared memory is sized.  Plain EXPLAIN
+	 * still opens nothing; a worker opens nothing here either (it has no
+	 * leader plan until core hands over the shared state).  Unlike the serial
+	 * node, a parallel plan therefore opens at executor start even for LIMIT
+	 * 0 — and when the ExecutorRun hook then runs the statement without
+	 * parallelism, the scan opened here is simply read serially.
 	 *
 	 * A serial plan opens here for no one.  It keeps its first-demand open
 	 * (lakehouse_managed_scan_next), in a run with workers too.
@@ -1000,6 +1010,16 @@ lakehouse_managed_scan_next(ScanState *node)
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("lakehouse: a managed scan cannot run in a parallel worker without the leader's plan")));
 		if (state->scan == NULL)
+		{
+			LakehouseManagedShared *shared = state->shared;
+
+			if (shared->staged)
+			{
+				state->segments.next = &shared->next_segment;
+				state->segments.count = shared->n_segments;
+				state->segments.ids = (const int64 *)
+					((char *) shared + shared_segments_offset(shared->plan_len));
+			}
 			state->scan = lakehouse_begin_managed_worker_scan(
 															  node->ss_currentRelation,
 															  node->ps.state->es_snapshot,
@@ -1007,7 +1027,9 @@ lakehouse_managed_scan_next(ScanState *node)
 															  state->projection_attrs,
 															  state->shared->plan,
 															  state->shared->attach_cid,
-															  &state->shared->next_task);
+															  &state->shared->next_task,
+															  &state->segments);
+		}
 		lakehouse_scan_set_join_filter(state->scan, &state->join);
 	}
 
@@ -1129,9 +1151,10 @@ lakehouse_managed_explain_custom_scan(CustomScanState *node,
  * Parallel execution (spec 22 follow-up Slice 2).  Core runs these hooks for
  * a parallel_aware CustomScan from inside the Gather's first execution,
  * before it launches the workers: Estimate and Initialize in the leader,
- * then InitializeWorker in each worker.  The leader's scan (and with it the
- * exported plan) exists since BeginCustomScan; nothing here may take a latest
- * snapshot, which core refuses in parallel mode.
+ * then InitializeWorker in each worker.  The leader's scan exists since
+ * BeginCustomScan, and with it the exported plan, except for a staged table,
+ * whose plan Estimate makes.  Nothing here may take a latest snapshot, which
+ * core refuses in parallel mode.
  */
 static Size
 lakehouse_managed_estimate_dsm(CustomScanState *node, ParallelContext *pcxt)
@@ -1139,14 +1162,23 @@ lakehouse_managed_estimate_dsm(CustomScanState *node, ParallelContext *pcxt)
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
 
 	Assert(state->scan != NULL);
-	return offsetof(LakehouseManagedShared, plan) +
-		(state->plan_json != NULL ? strlen(state->plan_json) : 0) + 1;
+
+	/*
+	 * A staged read is installed on demand, for a serial run at its first
+	 * row.  Its plan and its segments are known from here on.
+	 */
+	state->staged = lakehouse_scan_list_segments(state->scan, &state->segments);
+	if (state->staged)
+		state->plan_json = lakehouse_managed_export_plan(state);
+	return add_size(shared_segments_offset(state->plan_json != NULL ? strlen(state->plan_json) : 0),
+					mul_size(sizeof(int64), state->segments.count));
 }
 
 /*
- * The leader's planned read for its workers.  NULL means "no session": the
- * leader serves nothing either (an explicit no-snapshot plan), so the
- * workers get an empty plan and idle.  An export failure is loud.
+ * The leader's planned read for its workers.  NULL means "no session": there
+ * are no files to read (an explicit no-snapshot plan, or a staged table with
+ * nothing published), so the workers get an empty plan and serve the staged
+ * segments, if any.  An export failure is loud.
  */
 static char *
 lakehouse_managed_export_plan(LakehouseManagedScanState *state)
@@ -1174,9 +1206,9 @@ lakehouse_managed_initialize_dsm(CustomScanState *node,
 	LakehouseManagedShared *shared = (LakehouseManagedShared *) coordinate;
 
 	/*
-	 * The ExecutorRun hook admits only plain base reads into parallel mode;
-	 * anything else is a bug that would otherwise read differently in the
-	 * leader and the workers.
+	 * The ExecutorRun hook admits no read with rows that only the leader can
+	 * see into parallel mode; one that got here is a bug that would otherwise
+	 * read differently in the leader and the workers.
 	 */
 	lakehouse_managed_check_parallel(state);
 
@@ -1187,6 +1219,17 @@ lakehouse_managed_initialize_dsm(CustomScanState *node,
 	else
 		shared->plan[0] = '\0';
 	pg_atomic_init_u32(&shared->next_task, 0);
+	pg_atomic_init_u32(&shared->next_segment, 0);
+	shared->staged = state->staged;
+	shared->n_segments = state->segments.count;
+	if (state->staged)
+	{
+		if (state->segments.count > 0)
+			memcpy((char *) shared + shared_segments_offset(shared->plan_len),
+				   state->segments.ids, sizeof(int64) * state->segments.count);
+		state->segments.next = &shared->next_segment;
+		lakehouse_scan_share_segments(state->scan, &state->segments);
+	}
 	state->shared = shared;
 	lakehouse_join_filter_dsm_init(&state->join, &shared->join);
 	lakehouse_scan_set_claim(state->scan, &shared->next_task);
@@ -1210,15 +1253,15 @@ lakehouse_managed_reinitialize_dsm(CustomScanState *node,
 
 	lakehouse_managed_check_parallel(state);
 	pg_atomic_write_u32(&shared->next_task, 0);
+	pg_atomic_write_u32(&shared->next_segment, 0);
 	state->shared = shared;
 	lakehouse_join_filter_dsm_init(&state->join, &shared->join);
 	lakehouse_scan_set_claim(state->scan, &shared->next_task);
 }
 
 /*
- * The leader's scan must be a plain base read with nothing the leader alone
- * can see: a session-backed read (no staged-mode install, no capture-bound
- * cut) and no staged rows, tombstones or truncate intent in this
+ * The leader's scan must have nothing the leader alone can see: no
+ * capture-bound cut, and no staged rows, tombstones or truncate intent in this
  * transaction.
  */
 static void
@@ -1298,8 +1341,8 @@ lakehouse_managed_node_report(PlanState *node, LakehouseScanReport *report)
  * with a row limit) to run without parallelism rather than resume it with
  * workers (standard_ExecutorRun: "Parallel mode only supports complete
  * execution of a plan"), so no row is asked for after this point in
- * parallel mode.  The leader's scan is detached from the counter; should it
- * ever run again, it reads on its own.
+ * parallel mode.  The leader's scan is detached from the counters of tasks
+ * and segments; should it ever run again, it reads all of both on its own.
  */
 static void
 lakehouse_managed_shutdown(CustomScanState *node)
@@ -1308,7 +1351,11 @@ lakehouse_managed_shutdown(CustomScanState *node)
 
 	lakehouse_join_filter_dsm_shutdown(&state->join);
 	if (state->scan != NULL)
+	{
 		lakehouse_scan_set_claim(state->scan, NULL);
+		lakehouse_scan_unshare_segments(state->scan);
+	}
+	state->segments.next = NULL;
 	state->shared = NULL;
 	lakehouse_origin_stats_flush();
 }
@@ -1356,9 +1403,8 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  *
  *  - A managed CustomScan, parallel-aware or serial, allows workers unless its
  *    table carries state only the leader can see (this transaction's staged
- *    rows, tombstones or a truncate intent), or is not a plain base read at
- *    execution time (the session GUC switched a reloption-less table to
- *    staged; a cached plan outlives the state it was planned in).  Inside a
+ *    rows, tombstones or a truncate intent), or is capture-bound at execution
+ *    time (a cached plan outlives the state it was planned in).  Inside a
  *    parallel-aware parent the leader is merely one participant: there is no
  *    "leader reads serially while workers idle".
  *  - A plain managed scan (the TableAM's sequential or sample scan) above

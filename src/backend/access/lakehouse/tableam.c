@@ -2511,11 +2511,14 @@ typedef struct LakehouseTableScanDescData
 	int			n_delta;
 	int			delta_pos;
 	bool		delta_loaded;
+	LakehouseSegmentClaim segments; /* parallel: a few at a time instead */
 
 	/*
 	 * legacy staged read (spec 15 §3.4, #149): published base + unpublished
 	 * delta, installed at the FIRST getnextslot — demand-time, like the
-	 * managed cut — so the scan's registered snapshot decides both halves
+	 * managed cut — so the scan's registered snapshot decides both halves.
+	 * A parallel read installs it when its shared memory is sized
+	 * (lakehouse_scan_list_segments), under the same snapshot.
 	 */
 	bool		staged_lazy;
 	bool		staged_installed;
@@ -2680,8 +2683,11 @@ lookup_scan_for_dml(Oid relid)
 }
 
 static void load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc);
-static void load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc);
-static void install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc);
+static void load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc,
+											const LakehouseSegmentClaim *only);
+static bool claim_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc);
+static void install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc,
+								LakehouseSegmentClaim *list);
 static void lakehouse_admit_managed_cut(LakehouseTableScanDesc scan);
 static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 
@@ -2780,12 +2786,13 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	/*
 	 * Staged write mode (a table-level WITH (write_mode='staged') or the
 	 * session GUC): no remote session at scan_begin. The view is installed at
-	 * the first getnextslot by install_staged_read — the published base
-	 * pinned to the ledger's newest published snapshot plus the unpublished
-	 * delta, both decided under ONE statement snapshot (see there). Before
-	 * #149 this was a delta-only bypass: once publish_staged flipped the
-	 * segments the table read as EMPTY forever, with its rows sitting in the
-	 * catalog (ds3 pilot, usage_events_mirror).
+	 * the first getnextslot, or when a parallel read sizes its shared memory,
+	 * by install_staged_read — the published base pinned to the ledger's
+	 * newest published snapshot plus the unpublished delta, both decided
+	 * under ONE statement snapshot (see there). Before #149 this was a
+	 * delta-only bypass: once publish_staged flipped the segments the table
+	 * read as EMPTY forever, with its rows sitting in the catalog (ds3 pilot,
+	 * usage_events_mirror).
 	 */
 	{
 		int			wm = lakehouse_rel_write_mode(rel);
@@ -2833,6 +2840,15 @@ lakehouse_slot_callbacks(Relation rel)
 	return &TTSOpsHeapTuple;
 }
 
+static void
+drop_delta_segments(LakehouseTableScanDesc scan)
+{
+	for (int i = 0; i < scan->n_delta; i++)
+		pg_datalake_delta_rows_close(scan->delta_rows[i]);
+	scan->n_delta = 0;
+	scan->delta_pos = 0;
+}
+
 /* Also runs when an ERROR discards the executor context before EndScan. */
 static void
 lakehouse_scan_release(void *arg)
@@ -2845,8 +2861,7 @@ lakehouse_scan_release(void *arg)
 		pg_datalake_managed_read_observation_drop(&scan->read_observation);
 	lakehouse_batch_source_close(&scan->source);
 	pg_datalake_scan_free(scan->session);
-	for (int i = 0; i < scan->n_delta; i++)
-		pg_datalake_delta_rows_close(scan->delta_rows[i]);
+	drop_delta_segments(scan);
 }
 
 /* `leader_attach_cid` is for a plan importer, a parallel worker, alone. */
@@ -2931,8 +2946,8 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		 * the read server of the querying user.
 		 *
 		 * A parallel worker never comes here (spec 22 follow-up Slice 2):
-		 * capture-bound relations are not parallel-safe, and SPI plus
-		 * GetLatestSnapshot are illegal in a worker.  Its session is the
+		 * capture-bound relations are not parallel-safe, and
+		 * GetLatestSnapshot is refused in a worker.  Its session is the
 		 * leader's exported plan, imported by the caller.
 		 */
 		if (lookup_capture_binding(RelationGetRelid(rel), &binding))
@@ -2999,8 +3014,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	 * decode above runs in a worker too (reloptions and the attach ledger
 	 * under a copied snapshot — no SPI): the worker needs the checked
 	 * role's storage credentials for the import, because the plan carries
-	 * none.  No staged overlay in a worker: a staged table is never
-	 * parallel-safe.
+	 * none.
 	 */
 	lakehouse_scan_common_setup(scan, rel, NULL, worker);
 	if (worker)
@@ -3046,7 +3060,8 @@ lakehouse_begin_managed_custom_scan(Relation rel, Snapshot snapshot,
  * Build a managed scan in a PARALLEL WORKER for the CustomScan provider
  * (spec 22 follow-up Slice 2).  No catalog request and no SPI: the caller
  * hands the leader's exported plan, which becomes this worker's session, and
- * the command the leader's open read the attach row at.
+ * the command the leader's open read the attach row at.  A staged table with
+ * nothing published has no plan, only segments.
  */
 TableScanDesc
 lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
@@ -3054,7 +3069,8 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 									List *projection_attrs,
 									const char *plan_json,
 									CommandId attach_cid,
-									pg_atomic_uint32 *claim_next)
+									pg_atomic_uint32 *claim_next,
+									const LakehouseSegmentClaim *segments)
 {
 	LakehouseTableScanDesc scan;
 	TableScanDesc base;
@@ -3068,11 +3084,21 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	base = lakehouse_scan_begin_common(rel, snapshot, 0, NULL, NULL,
 									   SO_TYPE_SEQSCAN, pred_json,
 									   projection_attrs, true, false, attach_cid);
+	scan = (LakehouseTableScanDesc) base;
+	if (segments->next != NULL)
+	{
+		scan->staged_lazy = true;
+		scan->staged_installed = true;
+		lakehouse_scan_share_segments(base, segments);
+	}
 	if (plan_json == NULL || plan_json[0] == '\0')
+	{
+		if (scan->staged_lazy)
+			return base;
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("lakehouse: parallel worker started without the leader's scan plan")));
-	scan = (LakehouseTableScanDesc) base;
+	}
 
 	/*
 	 * The plan carries no credentials — it lives in shared memory — so
@@ -3119,42 +3145,33 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
  * Must a scan of this table stay out of a parallel section RIGHT NOW (spec 22
  * follow-up Slice 2)?  The ExecutorRun hook in managed_scan.c asks this
  * before the executor enters parallel mode.  True when this transaction
- * holds rows only the leader can see — staged rows, tombstones, a truncate
- * intent — or when the read is not a plain base read at execution time: a
- * staged-mode read adds the unpublished ledger delta through SPI, and a
- * capture-bound read plans its cut through admission under fresh snapshots.
+ * holds rows only the leader can see (staged rows, tombstones, a truncate
+ * intent), or when the table is capture-bound: that read plans its cut through
+ * admission under fresh snapshots.  The unpublished segments of a staged table
+ * are committed rows that every process can read (LakehouseSegmentClaim).
  */
 bool
 lakehouse_table_needs_serial_read(Oid relid)
 {
 	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
-	Relation	rel;
-	bool		staged;
 
 	if (entry != NULL &&
 		(entry->staged_rows > 0 || entry->n_tomb_files > 0 ||
 		 entry->truncate_pending))
 		return true;
-	if (lakehouse_rel_is_capture_bound(relid))
-		return true;
-	rel = relation_open(relid, AccessShareLock);
-	staged = lakehouse_rel_is_staged_write_mode(rel);
-	relation_close(rel, AccessShareLock);
-	return staged;
+	return lakehouse_rel_is_capture_bound(relid);
 }
 
 /*
  * Can this scan be served by several processes right now (spec 22 follow-up
- * Slice 2)?  Only a plain session-backed read qualifies: every process
- * claims whole tasks of the leader's exported plan.  A staged-mode read adds
- * the unpublished ledger delta through SPI (leader-only state), a
- * capture-bound read plans its cut through admission, and this transaction's
- * own staged rows, tombstones or truncate intent live only in the leader —
- * so any of those keeps the statement out of parallel mode altogether (the
- * ExecutorRun hook decides that before the run).  This predicate is the
- * guard at DSM initialization and at every rescan: a parallel pass is
- * started only for a plain base read, and anything else arriving here would
- * be read two different ways.
+ * Slice 2)?  Every process claims whole tasks of the leader's exported plan,
+ * and whole segments of a staged table's ledger.  A capture-bound read plans
+ * its cut through admission, and this transaction's own staged rows,
+ * tombstones or truncate intent live only in the leader, so any of those keeps
+ * the statement out of parallel mode altogether (the ExecutorRun hook decides
+ * that before the run).  This predicate is the guard at DSM initialization and
+ * at every rescan: anything else arriving here would be read two different
+ * ways.
  */
 bool
 lakehouse_scan_parallel_capable(TableScanDesc bscan)
@@ -3162,13 +3179,54 @@ lakehouse_scan_parallel_capable(TableScanDesc bscan)
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
 	LakehouseWriteEntry *entry = scan->entry;
 
-	if (scan->session == NULL || scan->staged_lazy || scan->capture_bound)
+	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
 		return false;
 	if (entry != NULL &&
 		(entry->staged_rows > 0 || entry->n_tomb_files > 0 ||
 		 entry->truncate_pending))
 		return false;
 	return true;
+}
+
+/*
+ * Install a staged read for several processes: pin its published base and list
+ * its unpublished segments, whose rows are left to whoever claims them.  False
+ * for a table that is not staged.  The list lives as long as the scan.
+ */
+bool
+lakehouse_scan_list_segments(TableScanDesc bscan, LakehouseSegmentClaim *segments)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	if (!scan->staged_lazy)
+		return false;
+	Assert(!scan->staged_installed);
+	install_staged_read(scan, RelationGetDescr(bscan->rs_rd), segments);
+	return true;
+}
+
+/* Read the segments this process claims of a shared list, and no others. */
+void
+lakehouse_scan_share_segments(TableScanDesc bscan, const LakehouseSegmentClaim *segments)
+{
+	((LakehouseTableScanDesc) bscan)->segments = *segments;
+}
+
+/*
+ * The shared list goes away.  Should this scan be read again, it reads every
+ * segment on its own, under the snapshot it has.
+ */
+void
+lakehouse_scan_unshare_segments(TableScanDesc bscan)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	if (scan->segments.next == NULL)
+		return;
+	drop_delta_segments(scan);
+	if (scan->segments.count > 0)
+		scan->delta_loaded = false;
+	memset(&scan->segments, 0, sizeof(scan->segments));
 }
 
 static uint64
@@ -3352,14 +3410,17 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
 
 	/*
-	 * Rewind the existing scan without resolving another Iceberg pin or
-	 * reloading the staged payloads from the ledger.
+	 * Rewind the existing scan without resolving another Iceberg pin.  A
+	 * serial scan keeps the staged payloads it loaded; a parallel one drops
+	 * the segments it claimed, and the next pass claims and reads anew.
 	 */
 	scan->rescan_calls++;
 	lakehouse_batch_source_rewind(&scan->source);
 	scan->batch_cursor = 0;
 	scan->staged_pos = 0;
 	scan->delta_pos = 0;
+	if (scan->segments.next != NULL)
+		drop_delta_segments(scan);
 	for (int i = 0; i < scan->n_delta; i++)
 		pg_datalake_delta_rows_rewind(scan->delta_rows[i]);
 }
@@ -3437,7 +3498,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 		if (scan->capture_bound && !scan->cut_installed)
 			install_managed_cut(scan, tupdesc);
 		if (scan->staged_lazy && !scan->staged_installed)
-			install_staged_read(scan, tupdesc);
+			install_staged_read(scan, tupdesc, NULL);
 	}
 
 	/*
@@ -3452,7 +3513,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 		 * ExecutorStart. Check the descriptor before it produces build keys
 		 * or accepts a bound.
 		 */
-		if (!lakehouse_scan_parallel_capable(bscan))
+		if (scan->staged_lazy || !lakehouse_scan_parallel_capable(bscan))
 			lakehouse_join_filter_retire(scan->join);
 		else
 			lakehouse_join_filter_pull(scan->join, tupdesc);
@@ -3512,14 +3573,16 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				 * staged mode: committed unpublished delta segments next
 				 * (MVCC visibility via the SPI snapshot)
 				 */
-				if (lakehouse_write_mode == LAKEHOUSE_WRITE_MODE_STAGED ||
+				if (scan->segments.next != NULL ||
+					lakehouse_write_mode == LAKEHOUSE_WRITE_MODE_STAGED ||
 					scan->opts.write_mode == LAKEHOUSE_WRITE_MODE_STAGED)
 				{
 					char		delta_err[1024];
 
 					if (!scan->delta_loaded)
 						load_delta_segments(scan, tupdesc);
-					while (scan->delta_pos < scan->n_delta)
+					while (scan->delta_pos < scan->n_delta ||
+						   claim_delta_segments(scan, tupdesc))
 					{
 						DeltaRowsHandle *h = scan->delta_rows[scan->delta_pos];
 
@@ -3733,25 +3796,48 @@ load_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
 	SPI_connect();
 	PushActiveSnapshot(scan->rs_base.rs_snapshot);
-	load_delta_segments_in_snapshot(scan, tupdesc);
+	load_delta_segments_in_snapshot(scan, tupdesc, NULL);
 	PopActiveSnapshot();
 	SPI_finish();
 }
 
-/* Caller has connected SPI and pushed the snapshot the delta must be read under. */
-static void
-load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
+/*
+ * Parallel: take the next unclaimed segments in place of those this process
+ * has served.  Few at a time, so that no process is left with most of them;
+ * more when there are many, to save queries.
+ */
+static bool
+claim_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
-	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
-	char	   *schema_json = lakehouse_build_schema_json(tupdesc);
-	int			ret;
-	int			i;
-	LakehouseOwnerScope owner;
+	LakehouseSegmentClaim mine = scan->segments;
+	uint32		take = Max(1, Min(64, mine.count / 64));
+	uint32		first;
 
-	scan->delta_loaded = true;
-	scan->delta_rows = NULL;
-	scan->n_delta = 0;
-	scan->delta_pos = 0;
+	if (mine.next == NULL)
+		return false;
+	first = pg_atomic_fetch_add_u32(mine.next, take);
+	if (first >= mine.count)
+		return false;
+	mine.ids += first;
+	mine.count = Min(take, mine.count - first);
+	drop_delta_segments(scan);
+	SPI_connect();
+	PushActiveSnapshot(scan->rs_base.rs_snapshot);
+	load_delta_segments_in_snapshot(scan, tupdesc, &mine);
+	PopActiveSnapshot();
+	SPI_finish();
+	return true;
+}
+
+/*
+ * Query the unpublished segments of a table, all or those of `only`, in the
+ * caller's SPI connection and active snapshot.
+ */
+static void
+read_segments(const char *columns, Oid relid, const LakehouseSegmentClaim *only)
+{
+	int			ret;
+	LakehouseOwnerScope owner;
 
 	/*
 	 * The ledger is internal state of the table, not of the querying role: a
@@ -3770,11 +3856,23 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 		initStringInfo(&sql);
 		appendStringInfo(&sql,
-						 "SELECT seg_id, payload FROM lakehouse.lakehouse_delta_segments"
+						 "SELECT %s FROM lakehouse.lakehouse_delta_segments"
 						 " WHERE relid = %u AND NOT published AND authority_id IS NULL"
-						 " ORDER BY seg_id",
-						 (unsigned) relid);
-		ret = SPI_execute(sql.data, true, 0);
+						 "%s ORDER BY seg_id",
+						 columns, (unsigned) relid, only != NULL ? " AND seg_id = ANY ($1)" : "");
+		if (only != NULL)
+		{
+			Oid			type = INT8ARRAYOID;
+			Datum	   *ids = palloc_array(Datum, only->count);
+			Datum		array;
+
+			for (uint32 i = 0; i < only->count; i++)
+				ids[i] = Int64GetDatum(only->ids[i]);
+			array = PointerGetDatum(construct_array_builtin(ids, only->count, INT8OID));
+			ret = SPI_execute_with_args(sql.data, 1, &type, &array, NULL, true, 0);
+		}
+		else
+			ret = SPI_execute(sql.data, true, 0);
 	}
 	PG_FINALLY();
 	{
@@ -3788,6 +3886,35 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: could not read staged delta segments for relation %u (SPI %d)",
 						(unsigned) relid, ret)));
+}
+
+/*
+ * Open the rows of the unpublished segments, all or those of `only`.  The caller
+ * has connected SPI and pushed the snapshot they must be read under.
+ */
+static void
+load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc,
+								const LakehouseSegmentClaim *only)
+{
+	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
+	char	   *schema_json = lakehouse_build_schema_json(tupdesc);
+	int			i;
+
+	scan->delta_loaded = true;
+	if (scan->delta_rows != NULL)
+		pfree(scan->delta_rows);
+	scan->delta_rows = NULL;
+	scan->n_delta = 0;
+	scan->delta_pos = 0;
+
+	read_segments("seg_id, payload", relid, only);
+
+	/* A claimed segment that is gone must not read as one without rows. */
+	if (only != NULL && SPI_processed != only->count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("lakehouse: found " UINT64_FORMAT " of %u staged segments of relation %u",
+						SPI_processed, only->count, (unsigned) relid)));
 	if (SPI_processed > 0)
 	{
 		scan->delta_rows =
@@ -3834,9 +3961,31 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 }
 
+/* The ids of the segments a parallel read shares out, in place of their rows. */
+static void
+list_delta_segments(LakehouseTableScanDesc scan, LakehouseSegmentClaim *list)
+{
+	int64	   *ids;
+
+	read_segments("seg_id", RelationGetRelid(scan->rs_base.rs_rd), NULL);
+	ids = MemoryContextAlloc(GetMemoryChunkContext(scan),
+							 mul_size(sizeof(int64), Max(SPI_processed, 1)));
+	for (uint64 i = 0; i < SPI_processed; i++)
+	{
+		bool		isnull;
+
+		ids[i] = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i],
+											 SPI_tuptable->tupdesc, 1, &isnull));
+	}
+	list->ids = ids;
+	list->count = SPI_processed;
+	scan->delta_loaded = true;
+}
+
 /*
  * install_staged_read (spec 15 §3.4, #149): the legacy staged read = published
- * base + unpublished delta, installed at the first getnextslot.
+ * base + unpublished delta, installed at the first getnextslot, or, for a
+ * parallel read, when the leader sizes the shared state.
  *
  * The base is the relation's newest published snapshot, its pointer
  * managed_tables.base_snapshot_id (set by the publisher, adopt_base and a
@@ -3867,9 +4016,13 @@ load_delta_segments_in_snapshot(LakehouseTableScanDesc scan, TupleDesc tupdesc)
  * newest id, and a staged reader stays on the ledger base until the next
  * publish records a newer snapshot (mixed COW + staged writes on one relation
  * are not a supported shape).
+ *
+ * A parallel read asks for the list of the unpublished segments in place of
+ * their rows (LakehouseSegmentClaim).
  */
 static void
-install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
+install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc,
+					LakehouseSegmentClaim *list)
 {
 	Oid			relid = RelationGetRelid(scan->rs_base.rs_rd);
 	int64		base = 0;
@@ -3877,6 +4030,8 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	bool		pinned = scan->opts.snapshot_id != NULL;
 
 	scan->staged_installed = true;
+	if (list != NULL)
+		memset(list, 0, sizeof(*list));
 
 	if (!pinned)
 	{
@@ -3918,7 +4073,10 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 						base = DatumGetInt64(d);
 				}
 			}
-			load_delta_segments_in_snapshot(scan, tupdesc);
+			if (list == NULL)
+				load_delta_segments_in_snapshot(scan, tupdesc, NULL);
+			else
+				list_delta_segments(scan, list);
 		}
 		PG_FINALLY();
 		{
@@ -6820,7 +6978,7 @@ lakehouse_scan_row_count(LakehouseTableScanDesc lscan, TupleDesc tupdesc)
 	 * these handles and leak them).
 	 */
 	if (lscan->staged_lazy && !lscan->staged_installed)
-		install_staged_read(lscan, tupdesc);
+		install_staged_read(lscan, tupdesc, NULL);
 
 	if (lscan->session != NULL)
 	{

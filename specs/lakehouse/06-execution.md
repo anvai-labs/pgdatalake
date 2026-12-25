@@ -391,8 +391,9 @@ forces a plan that was already executed or is asked to stop early to run
 without parallelism. On the managed face an `ExecutorRun` hook applies the
 same lever — a statement that holds a managed table with state only
 the leader can see (staged rows, tombstones, a truncate intent) or a
-non-base read shape at execution time (staged mode, a bound cut), runs
-without parallelism for that execution; inside a parallel-aware parent the
+bound cut at execution time, runs without parallelism for that execution (the
+committed rows of a staged table are no such state: workers claim its ledger
+segments as they claim files, spec 15); inside a parallel-aware parent the
 leader is merely one participant, so no "workers idle, leader serial"
 fallback exists. A serial managed read outside every `Gather` is not a reason
 to run without workers, in the main plan, an init plan or a sub plan. It may be

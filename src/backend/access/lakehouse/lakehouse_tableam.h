@@ -231,13 +231,31 @@ extern bool lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts);
 extern void install_lakehouse_managed_ddl(void);
 extern int	lakehouse_rel_write_mode(Relation rel);
 extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
+
+/*
+ * The ledger segments that a parallel read of a staged table shares out, as it
+ * shares out files.  The leader lists the ids under the statement's snapshot;
+ * every process claims some and reads their rows under the same snapshot.  No
+ * counter: the scan is not parallel, or its table is not staged.
+ */
+typedef struct LakehouseSegmentClaim
+{
+	pg_atomic_uint32 *next;		/* the first segment nobody claimed */
+	uint32		count;
+	const int64 *ids;
+} LakehouseSegmentClaim;
+
+extern bool lakehouse_scan_list_segments(TableScanDesc scan, LakehouseSegmentClaim *segments);
+extern void lakehouse_scan_share_segments(TableScanDesc scan, const LakehouseSegmentClaim *segments);
+extern void lakehouse_scan_unshare_segments(TableScanDesc scan);
 extern TableScanDesc lakehouse_begin_managed_worker_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,
 														 List *projection_attrs,
 														 const char *plan_json,
 														 CommandId attach_cid,
-														 pg_atomic_uint32 *claim_next);
+														 pg_atomic_uint32 *claim_next,
+														 const LakehouseSegmentClaim *segments);
 extern CommandId lakehouse_scan_attach_cid(TableScanDesc scan);
 extern char *lakehouse_export_scan_plan(TableScanDesc scan, bool *has_session,
 										char *errbuf, size_t errlen);

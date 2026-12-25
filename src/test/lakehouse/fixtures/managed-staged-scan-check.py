@@ -5,9 +5,11 @@ yet published, and rows of the running transaction. Every answer is compared
 with a heap table that got the same rows. Runs against the loopback catalog and
 store of fdw-direct-write-check.py.
 """
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
 import re
+import time
 
 from publication_fixture import sql
 
@@ -15,6 +17,8 @@ writes = import_module("fdw-direct-write-check")
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
 PARALLEL = ("SET max_parallel_workers_per_gather = 4; SET parallel_setup_cost = 0; "
             "SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; ")
+# Every row that such a statement returns was read by a worker.
+WORKERS = PARALLEL + "SET parallel_leader_participation = off; "
 ANALYZE = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
 MANAGED = "Custom Scan (LakehouseManagedScan)"
 
@@ -31,6 +35,7 @@ QUERIES = {
     "a filter that is not pushed": "SELECT score FROM {0} WHERE length(label) = 4 AND score % 2 = 0",
     "a join": "SELECT a.score, b.label FROM {0} a JOIN {0} b USING (score) WHERE a.score IN (5, 500, 3005)",
     "a correlated read": "SELECT o.score, (SELECT count(*) FROM {0} i WHERE i.score = o.score) FROM {0} o WHERE o.score IN (500, 3001)",
+    "a repeated read": "SELECT g, count(score), sum(score) FROM generate_series(1, 3) g LEFT JOIN {0} ON true GROUP BY g",
     "every column": "SELECT * FROM {0}",
 }
 
@@ -42,7 +47,7 @@ def insert(low, high, label):
 
 def answers(db, setup, table, rollback):
     """Every query's rows in one session, after `setup`."""
-    parts = [setup] + [f"\\echo == {name}\n" + q.format(table) + ";" for name, q in QUERIES.items()]
+    parts = [setup, "SET enable_material = off;"] + [f"\\echo == {name}\n" + q.format(table) + ";" for name, q in QUERIES.items()]
     out = sql(db, "\n".join(parts) + ("\nROLLBACK;" if rollback else ""))
     found = {}
     for part in out.split("== ")[1:]:
@@ -50,6 +55,53 @@ def answers(db, setup, table, rollback):
         found[name] = sorted(rows)
     assert list(found) == list(QUERIES), list(found)
     return found
+
+
+def wait(c, query):
+    deadline = time.monotonic() + 30
+    while int(c.sql(query)) == 0:
+        assert time.monotonic() < deadline, query
+        time.sleep(0.05)
+
+
+def hold(c):
+    """Hold the lock that held() waits for, until the table "released" exists or for 30 s."""
+    c.sql("""SELECT pg_advisory_lock(4711);
+             DO $$ BEGIN
+                 FOR i IN 1..600 LOOP
+                     EXIT WHEN to_regclass('released') IS NOT NULL;
+                     PERFORM pg_sleep(0.05);
+                 END LOOP;
+             END $$""")
+
+
+def publish_during_read(c, publish):
+    """The workers of a read start; before they read, another session publishes the table's segments."""
+    # Opening a table after the wait makes the worker take in what changed meanwhile.
+    c.sql("""CREATE TABLE other();
+             CREATE FUNCTION held() RETURNS boolean LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
+             BEGIN PERFORM pg_advisory_xact_lock_shared(4711); PERFORM FROM other; RETURN true; END $$""")
+    count = "SELECT count(*), sum(score) FROM {0}"
+    read = WORKERS + count.format("st") + " WHERE held()"
+    # held() is a one-time filter: a worker meets it after its start, and before its scan.
+    assert "One-Time Filter: held()" in c.sql(WORKERS + "EXPLAIN " + count.format("st") + " WHERE held()")
+    waiting = ("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' "
+               "AND l.objid = 4711 AND NOT l.granted AND a.backend_type = 'parallel worker' AND a.datname = current_database()")
+    for then in ("", "; ALTER TABLE st SET (write_mode = 'cow')"):
+        for table in ("st", "plain"):
+            c.sql("".join(f"INSERT INTO {table} VALUES ({low}, 'held', 0.5);\n" for low in range(5001, 5010)))
+        with ThreadPoolExecutor(2) as pool:
+            lock = pool.submit(hold, c)
+            wait(c, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4711 AND granted")
+            got = pool.submit(c.sql, read)
+            wait(c, waiting)
+            published = int(c.sql(publish + then).splitlines()[0])
+            c.sql("CREATE TABLE released()")
+            assert published > 0
+            lock.result()
+            assert got.result() == c.sql(count.format("plain")), (then, got.result())
+        c.sql("DROP TABLE released")
+    c.sql("ALTER TABLE st SET (write_mode = 'staged')")
 
 
 def check(c):
@@ -64,8 +116,10 @@ def check(c):
 
     # Nothing published: the answer is the local rows, and the catalog is not asked.
     write(1, 1000, "base")
+    c.sql("ANALYZE st")
     c.resets()
-    assert answers(c.db, SERIAL, "st", False) == answers(c.db, SERIAL, "plain", False)
+    for settings in (SERIAL, PARALLEL, WORKERS):
+        assert answers(c.db, settings, "st", False) == answers(c.db, SERIAL, "plain", False), settings
     assert not c.origin["loads"], c.origin["loads"]
     publish = "SELECT lakehouse.publish_staged('st')"
     assert int(c.sql(publish)) == 1
@@ -73,18 +127,22 @@ def check(c):
         write(low, low + 999, "base")
         assert int(c.sql(publish)) == 1
     # Not published: one segment inside the files' ranges, one above them.
+    # Enough of them that a process claims several at a time.
     write(491, 510, "late")
     write(3001, 3010, "late")
+    for table in ("st", "plain"):
+        c.sql("".join(f"INSERT INTO {table} VALUES ({low}, 'tiny', 0.5);\n" for low in range(4001, 4201)))
 
+    c.sql("ANALYZE st")
     want = answers(c.db, SERIAL, "plain", False)
     assert all(want[name] for name in QUERIES if name != "nothing"), want
-    for settings in (SERIAL, PARALLEL):
+    for settings in (SERIAL, PARALLEL, WORKERS):
         assert answers(c.db, settings, "st", False) == want, settings
     # and rows of this transaction, which only it can see
     own = "BEGIN; " + insert(495, 505, "mine") + insert(3006, 3007, "mine")
     mine = answers(c.db, SERIAL + own.format("plain"), "plain", True)
     assert mine != want
-    for settings in (SERIAL, PARALLEL):
+    for settings in (SERIAL, PARALLEL, WORKERS):
         assert answers(c.db, settings + own.format("st"), "st", True) == mine, settings
 
     # A cursor reads backwards if it was declared so, and refuses otherwise.
@@ -103,7 +161,8 @@ def check(c):
     for name in ("one file and other rows", "no file, only other rows", "one column",
                  "a filter on a column not returned"):
         text = c.sql(PARALLEL + ANALYZE + QUERIES[name].format("st"))
-        assert MANAGED in text and "Seq Scan" not in text and "Gather" not in text, text
+        assert "Parallel " + MANAGED in text and "Seq Scan" not in text, text
+        assert int(re.search(r"Workers Launched: (\d+)", text)[1]) > 0, text
         projection = json.loads(re.search(r"Lakehouse Projection: (\[.*?\])", text)[1])
         pruned = re.search(r"Iceberg files pruned: (\d+)", text)
         seen[name] = (projection, int(pruned[1]) if pruned else 0)
@@ -111,6 +170,25 @@ def check(c):
                     "no file, only other rows": (["score"], 3),
                     "one column": (["f"], 0),
                     "a filter on a column not returned": (["score", "label", "f"], 2)}, seen
+
+    # Every query of the comparison above had workers, and no row of the leader's.
+    for name, query in QUERIES.items():
+        text = c.sql("SET enable_material = off; " + WORKERS + ANALYZE + query.format("st"))
+        launched = re.findall(r"Workers Launched: (\d+)", text)
+        assert "Parallel " + MANAGED in text and launched and "0" not in launched, (name, text)
+
+    # The ledger is the table's own: a reader without rights to it gets every
+    # row from the workers, through a view of the owner.
+    role = f"reader_{c.db}"
+    c.sql(f"CREATE ROLE {role}; CREATE VIEW st_view AS SELECT * FROM st; GRANT SELECT ON st_view TO {role}")
+    try:
+        writes.expect_error(c.db, f"SET ROLE {role}; SELECT count(*) FROM lakehouse.lakehouse_delta_segments", "42501", "permission denied")
+        query = f"SET ROLE {role}; " + WORKERS + "{0}SELECT count(*), sum(score) FROM {1}"
+        assert c.sql(query.format("", "st_view")) == c.sql("SELECT count(*), sum(score) FROM plain")
+        text = c.sql(query.format(ANALYZE, "st_view"))
+        assert "Parallel " + MANAGED in text and "Workers Launched: 0" not in text, text
+    finally:
+        c.sql(f"DROP VIEW st_view; DROP ROLE {role}")
 
     # The setting decides for a table without the option, when a plan runs and
     # not when it was made: with it the unpublished rows are read as well.
@@ -120,10 +198,11 @@ def check(c):
     query = "SELECT count(*), sum(score) FROM st2 WHERE score BETWEEN 391 AND 410"
     modes = [("staged", "21|8410"), ("cow", "20|8010")]
     for first, second in (modes, modes[::-1]):
-        got = c.sql(PARALLEL + "SET plan_cache_mode = force_generic_plan; "
+        got = c.sql(WORKERS + "SET plan_cache_mode = force_generic_plan; "
                     f"SET lakehouse.write_mode = '{first[0]}'; PREPARE q AS {query}; EXECUTE q; "
                     f"SET lakehouse.write_mode = '{second[0]}'; EXECUTE q").splitlines()
         assert got == [first[1], second[1]], (first, second, got)
+    publish_during_read(c, publish)
     c.report(case="managed-staged-scan", queries=len(QUERIES), plans=seen)
 
 
