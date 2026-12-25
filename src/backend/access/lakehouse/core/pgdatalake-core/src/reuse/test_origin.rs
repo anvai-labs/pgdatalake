@@ -506,6 +506,12 @@ fn serve_object(
     let e_tag = etag(object);
     if let Some(answer) = answer {
         return match answer {
+            // held or not, a condition that holds is answered as such
+            Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..)
+                if !revoked && if_none_match.is_some_and(|tag| tag == e_tag) =>
+            {
+                (304, Vec::new(), None, Some(e_tag))
+            }
             Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..) | Answer::Additional(..) => {
                 ranged(object, byte_range, Some(e_tag))
             }

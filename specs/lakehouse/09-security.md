@@ -204,12 +204,12 @@ that is not a validator's never serves stored bytes. With the setting off
 (default) nothing crosses a statement.
 
 *(Amended 2026-12-24.)* On PostgreSQL 19 and in the fork a recent answer of
-the provider stands for a new one within `lakehouse.validation_max_age` (300
-seconds by default, ten minutes at most in effect), for the same credentials
-and for plain `SELECT`s only
+the provider for `metadata.json` or a manifest stands for a new one within
+`lakehouse.validation_max_age` (300 seconds by default, ten minutes at most
+in effect), for the same credentials and for plain `SELECT`s only
 ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
-A storage grant revoked meanwhile is therefore seen late for metadata objects:
-a statement may still learn a table's schema, file names and column bounds
-from stored bytes, and a result that metadata alone answers. Data files are
-still decided by the provider for every handle. Set the age to zero where a
-revocation must take effect in the next statement.
+Each handle still asks about the snapshot's manifest list and every data
+file, so a revoked grant is refused in the next statement. A policy that
+refuses only `metadata.json` or single manifests is seen for those once the
+age has passed. Any role may set the age for itself: it is a cost setting,
+not an access control.

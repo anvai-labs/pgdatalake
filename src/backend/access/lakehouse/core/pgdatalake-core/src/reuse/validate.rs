@@ -1,7 +1,8 @@
 //! The validator of stored metadata (specs/lakehouse/23-reader-reuse.md §6;
 //! spec 21 §6.2.1). With `lakehouse.reuse_metadata = validate` a handle's
 //! first read of a stored object is a one-byte conditional GET, and the
-//! stored bytes are served only on its 304 (I1, R3).
+//! stored bytes are served only on its 304 (I1, R3), or, for `metadata.json`
+//! and manifests, while an earlier check counts (`super::metadata_age`).
 //!
 //! What each answer to the probe means:
 //!
@@ -18,7 +19,7 @@
 //!
 //! The mode cuts bytes and parse time, not requests: a stored object still
 //! costs one small request per handle that reads it, unless an earlier one
-//! still counts (`super::metadata_age`, `lakehouse.validation_max_age`).
+//! still counts.
 
 use std::sync::Arc;
 
@@ -27,16 +28,38 @@ use super::store::{self, Authority, Event, Held};
 use crate::cache;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo, Validation};
 
-/// Read the whole metadata object `key` through `io`: a manifest list or a
-/// manifest, whose names are content-unique. With the setting off, or
+/// Read the whole manifest list `key` through `io`. It is asked about under
+/// every handle, whatever checks count: an engine that expires a snapshot
+/// deletes its list and the data files only it names, so the provider's
+/// answer shows that what the stored bytes lead to is still there, and that
+/// these credentials may still read the table (spec 23 §6).
+pub(crate) fn read_list(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
+    read_as(io, key, Checks::Asked)
+}
+
+/// Read the whole metadata object `key` through `io`: a manifest, whose name
+/// is content-unique. With the setting off, or
 /// through a handle that carries no storage authority, this is the read of
 /// spec 15 §6.2: the handle's block cache, then a whole-object GET.
 pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
+    read_as(io, key, Checks::Count)
+}
+
+/// Whether an earlier check may stand for one of this read.
+#[derive(Clone, Copy)]
+enum Checks {
+    /// Within `lakehouse.validation_max_age` ([`metadata_age::counts`]).
+    Count,
+    /// Never: the provider is asked.
+    Asked,
+}
+
+fn read_as(io: &StorageIo, key: &str, checks: Checks) -> Result<Vec<u8>, StorageError> {
     match io
         .reuse_authority()
         .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
     {
-        Some(authority) => validated(io, authority, key),
+        Some(authority) => validated(io, authority, key, checks),
         None => cache::cached_get_bytes(io, key),
     }
 }
@@ -55,24 +78,29 @@ pub(crate) fn read_pointer_target(io: &StorageIo, key: &str) -> Result<Vec<u8>, 
         .reuse_authority()
         .filter(|_| store::enabled() && (!store::automatic() || cache::enabled()))
     {
-        Some(authority) => validated(io, authority, key),
+        Some(authority) => validated(io, authority, key, Checks::Count),
         None => io.get_bytes(key),
     }
 }
 
-fn validated(io: &StorageIo, authority: &Authority, key: &str) -> Result<Vec<u8>, StorageError> {
+fn validated(
+    io: &StorageIo,
+    authority: &Authority,
+    key: &str,
+    checks: Checks,
+) -> Result<Vec<u8>, StorageError> {
     // The store does not depend on the cache: with the cache off nothing is
     // kept under the handle, and every read of a stored object is its own
     // probe.
     if !cache::enabled() {
-        return fetch(io, authority, key).map(|(bytes, _)| bytes);
+        return fetch(io, authority, key, checks).map(|(bytes, _)| bytes);
     }
     // This handle's block cache first: what it already read of the object it
     // fetched itself or validated in this statement. A hit is no request.
     if let Some(bytes) = cache::global().held_bytes(io, key) {
         return Ok(bytes);
     }
-    fetch_miss(cache::global(), io, authority, key)
+    fetch_miss(cache::global(), io, authority, key, checks)
 }
 
 fn fetch_miss(
@@ -80,8 +108,9 @@ fn fetch_miss(
     io: &StorageIo,
     authority: &Authority,
     key: &str,
+    checks: Checks,
 ) -> Result<Vec<u8>, StorageError> {
-    let (bytes, fetched) = fetch(io, authority, key)?;
+    let (bytes, fetched) = fetch(io, authority, key, checks)?;
     cache.keep_bytes(io, key, &bytes, fetched);
     Ok(bytes)
 }
@@ -91,11 +120,14 @@ fn fetch(
     io: &StorageIo,
     authority: &Authority,
     key: &str,
+    checks: Checks,
 ) -> Result<(Vec<u8>, bool), StorageError> {
     match store::global().held(authority, key) {
         Held::Unqualified => plain(io, key).map(|bytes| (bytes, true)),
         Held::Absent => fetch_and_keep(io, authority, key),
-        Held::Stored { bytes, proof, .. } if metadata_age::counts(proof) => {
+        Held::Stored { bytes, proof, .. }
+            if matches!(checks, Checks::Count) && metadata_age::counts(proof) =>
+        {
             store::record(Event::Skip);
             Ok((copy_validated(&bytes), false))
         }

@@ -1194,7 +1194,8 @@ impl CatalogClient {
         // metadata.json, the pointer's target (spec 23 §6): with the setting
         // off a GET on every read, as `fetch_metadata` reads it; with
         // `lakehouse.reuse_metadata = validate` the provider is asked, for
-        // one byte, before bytes an earlier statement stored are served.
+        // one byte, before bytes an earlier statement stored are served,
+        // unless an earlier check of them still counts.
         let bytes = crate::reuse::validate::read_pointer_target(&io, &location)?;
         let md = crate::storage::parse_metadata(bytes)?;
         let observation =

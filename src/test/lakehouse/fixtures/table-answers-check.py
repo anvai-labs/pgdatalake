@@ -15,8 +15,8 @@ ledger (lakehouse.request_stats()).
   the long-lived backend reads it in its next statement.
 - Changing the setting drops what was kept.
 - Within lakehouse.validation_max_age (spec 23 §6) a statement also sends the
-  object store no check of the metadata it stored, whether or not the catalog
-  was asked; a commit of this instance, a statement that writes, and the age
+  object store no check of the metadata it stored but the manifest list's,
+  whether or not the catalog was asked; a commit of this instance, a statement that writes, and the age
   at zero bring the checks back.
 
 The CI clusters run at the default age. A fixture that pins per-statement
@@ -73,8 +73,9 @@ def metadata_checks(run, name, receipt):
         first = checks()
         assert first == zero, ("a new age starts with a check", table_age, zero, first)
         within = checks()
-        assert within == (0, data, sent), (
-            "a recent check of metadata stands for a new one, and data files are still checked",
+        assert within == (1, data, sent - 1), (
+            "a recent check of metadata.json and the manifests stands for a new one; the "
+            "manifest list and the data files are still checked",
             table_age, zero, within)
         receipt[f"checks_table_age_{table_age}"] = {"zero": zero, "within": within}
     # The catalog is asked every time now (table_max_age = 0): what a commit
@@ -82,12 +83,13 @@ def metadata_checks(run, name, receipt):
     sql(name, "INSERT INTO events SELECT x FROM generate_series(211, 215) x")
     after = checks()
     # Planning checks each manifest the commit carried forward and fetches the
-    # rest; what it checked or fetched stands for the executor's reads.
+    # rest; what it checked or fetched stands for the executor's reads, which
+    # ask about the list alone.
     carried = sent - 2
-    assert after == (carried, 0, carried + 3) or after == (carried, data, carried + 3), (
+    assert after in ((carried + 1, 0, carried + 2), (carried + 1, data, carried + 2)), (
         "another backend's commit ends the checks", carried, data, after)
     again = checks()
-    assert again[0] == 0 and again[2] > 0, again
+    assert again[0] == 1 and again[2] > 0, again
     # A volatile function makes the statement one that asks.
     asks = checks("SELECT count(k) FROM events WHERE random() >= 0")
     assert asks[0] > 0 and asks[2] == 0, ("a statement that asks", asks)

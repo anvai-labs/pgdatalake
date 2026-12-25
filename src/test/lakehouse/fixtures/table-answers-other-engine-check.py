@@ -204,7 +204,11 @@ def expired_files(t):
     t.keep()
     trino(f"ALTER TABLE {t.remote} EXECUTE optimize; "
           "SET SESSION iceberg.expire_snapshots_min_retention = '0s'; "
-          f"ALTER TABLE {t.remote} EXECUTE expire_snapshots(retention_threshold => '0s')")
+          f"ALTER TABLE {t.remote} EXECUTE expire_snapshots(retention_threshold => '0s'); "
+          # expire_snapshots may leave the data files: a read of them would
+          # then succeed by files that a complete expiry deletes
+          "SET SESSION iceberg.remove_orphan_files_min_retention = '0s'; "
+          f"ALTER TABLE {t.remote} EXECUTE remove_orphan_files(retention_threshold => '0s')")
     query = f"SELECT count(k), sum(k) FROM {t.name}"
     assert t.run(query) == ["4|10"], "files the kept pointer names were expired"
     t.served(query, ["4|10"])

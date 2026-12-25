@@ -233,11 +233,15 @@ lakehouse_instance_cache_guc_init(void)
 							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
 	DefineCustomIntVariable("lakehouse.validation_max_age",
-							"How long an earlier check of stored table metadata stands for a new one, in seconds.",
-							LAKEHOUSE_IF_ANSWERS_KEPT("Within it a SELECT that may use kept table answers reads stored metadata.json, manifest lists and manifests without asking the object store, "
-													  "for at most ten minutes. Any commit this instance sends ends every check at once; a revoked storage grant can go unseen for metadata for this long. "
-													  "Zero asks for each. ")
-							"Data files are always checked. The validation age study measures this window.",
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+							"How long an earlier check of a table's stored metadata.json or manifest stands for a new one, in seconds.",
+							"Within it, for at most ten minutes, a SELECT that may use kept table answers reads them without asking the object store. "
+							"Any commit this instance sends ends every check at once. The manifest list and the data files are always checked. "
+							"Zero asks for each object. The validation age study measures this window.",
+#else
+							"Maximum age of a successful retained-data validation, in seconds.",
+							"Every check is still sent: the validation age study alone measures this window.",
+#endif
 							&validation_max_age, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
 							0, INT_MAX, PGC_USERSET, GUC_UNIT_S, NULL, assign_validation_max_age, NULL);
 	DefineCustomBoolVariable("lakehouse.validation_age_shadow",

@@ -1,6 +1,6 @@
 //! Bounded checks for one manifest walk (spec 23 §6). Only signed
 //! prefixes overlap. Refill, handle publication and decoding stay ordered.
-use super::{accepted, copy_validated, fetch_and_keep, fetch_miss, read};
+use super::{accepted, copy_validated, fetch_and_keep, fetch_miss, read, Checks};
 use crate::cache;
 use crate::reuse::{
     metadata_age::{self, Proof},
@@ -72,7 +72,7 @@ impl<'a> Window<'a> {
         let Some(checked) = self.ready.pop_front() else {
             return match hit {
                 Some(bytes) => Ok(bytes),
-                None => fetch_miss(self.cache, io, authority, key),
+                None => fetch_miss(self.cache, io, authority, key, Checks::Count),
             };
         };
         if checked.key != key || !Arc::ptr_eq(&checked.scope, &io.scope_id) {

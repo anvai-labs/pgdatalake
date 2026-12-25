@@ -99,10 +99,12 @@ def main():
             # reuse setting: a Parquet open sends no HEAD, and the scans of one
             # table inside one statement share one walk. A statement with two
             # scans of `events` therefore fetches no metadata object again and
-            # sends no HEAD either. Parallel workers have scopes of their own,
+            # sends no HEAD either. Checks of stored metadata are not kept
+            # (lakehouse.validation_max_age = 0): each is counted. Parallel workers have scopes of their own,
             # so the planner is kept serial: the shape is one statement's.
             defaults = sql(name, """
                 SET max_parallel_workers_per_gather = 0;
+                SET lakehouse.validation_max_age = 0;
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;
                 SELECT head_gets, whole_gets, range_gets, range_bytes

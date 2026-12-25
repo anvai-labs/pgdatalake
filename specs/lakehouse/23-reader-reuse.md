@@ -294,8 +294,10 @@ Three rules make the reuse tiers satisfy them:
   pointer is re-read every statement, except where the backend keeps the
   table's answer within `lakehouse.table_max_age` and no commit of this
   instance has been sent since ([§4](#table-answers-across-statements--2026-12-22)).
-  A conditional GET decides whether cached bytes may be reused. A refusal
-  fails closed.
+  A conditional GET decides whether cached bytes may be reused; for
+  `metadata.json` and manifests one sent within
+  `lakehouse.validation_max_age` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)).
+  A refusal fails closed.
 
 ## 4. Slice 1 — statement scope (implemented)
 
@@ -551,7 +553,8 @@ answers to the cached plan that runs next.
 
 A statement that adopted them takes each answer once, when its first scan
 of that table opens, and reads `metadata.json` at that pointer through its
-own handle: every first read still reaches the provider (I1). A foreign
+own handle: every first read still reaches the provider (I1), except where
+an earlier check counts ([§6](#checks-that-count-for-a-while--2026-12-24)). A foreign
 scan of rows opens at executor start, and so does the parallel-aware
 leader of a managed scan; a serial managed scan opens at its first fetch,
 and so does a foreign table's whole-table count. A count the count path
@@ -1234,12 +1237,20 @@ disablement, admission and eviction policies unchanged.
 ### Checks that count for a while · 2026-12-24
 
 Within `lakehouse.validation_max_age` (300 seconds by default) of the last
-request that showed a stored metadata object current, a read serves the
-stored bytes and sends no request. It covers `metadata.json`, manifest lists
-and manifests, in every `lakehouse.reuse_metadata` mode. Data files are not
-covered: each handle still checks them with the provider.
+request that showed a stored `metadata.json` or manifest current, a read
+serves the stored bytes and sends no request, in every mode of
+`lakehouse.reuse_metadata` that stores metadata (`off` stores none).
 
-A check counts only while all of these hold.
+**The manifest list is always asked about.** Each handle that reads a table
+sends one small request for the snapshot's manifest list, whatever its age.
+An engine that expires a snapshot deletes that list, so a statement that
+reads from a kept table answer still finds out, and loads the table again
+(§4, "A kept answer fails no read"). The same request carries the reader's
+credentials, so a revoked storage grant is refused in the next statement,
+one that the manifests alone could answer included. Data files are checked by
+each handle as before.
+
+A check of the other objects counts only while all of these hold.
 
 - **It is young enough.** The age runs from the moment before the request was
   sent, a fetch or a validation. A read it saved does not renew it. The age
@@ -1251,15 +1262,17 @@ A check counts only while all of these hold.
   `SELECT` only"). Writes, and what reads beside a transaction's own writes,
   ask for every object.
 - **It was made for the same storage credentials, endpoint and key.**
-- **No statement has failed since, and no kept answer was dropped for not
-  serving.** Changing the setting ends them too.
+- **Nothing dropped the backend's kept answers since** (§4: a statement that
+  fails while it is planned, started or run, or an answer that did not
+  serve), and the setting has not changed.
 
 The catalog's answer still decides which metadata is read, so a new pointer
-is followed at once. What the setting costs is that a revoked storage grant
-is not seen for metadata until the age has passed (I1): a statement that
-needs metadata alone, such as a count the manifests answer, still succeeds.
-One that reads a data file is refused at once, as before. `metadata.json` rewritten in
-place under one name, which Iceberg does not do, is seen as late.
+is followed at once. The setting costs this: a storage policy that comes to
+refuse `metadata.json` or a manifest but not the list is seen for them once
+the age has passed, and so is either object rewritten or deleted alone under
+its name, which Iceberg does not do. An engine that deletes a snapshot's
+files before its list leaves a short time in which the list still answers; a
+statement that reads then can fail, and the next one asks.
 
 Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
 write epoch (§4) and always ask. `validations_skipped` in
@@ -1347,7 +1360,8 @@ is unqualified for conditional requests: the plain fetch follows and the
 object is never filled again. No other answer serves stored bytes.
 
 The mode cuts bytes and parse time, not request count. Each stored object
-still costs one request per handle that reads it, a one-byte probe where it
+still costs one request per handle that reads it (but see
+[§6](#checks-that-count-for-a-while--2026-12-24)), a one-byte probe where it
 was a whole GET; the catalog walk is unchanged, and the catalog pointer is
 re-read by every statement (R3), so another engine's commit is a plain walk
 of the objects it names. *(Amended 2026-12-22: unless the backend keeps the
@@ -1402,7 +1416,7 @@ to a later read of the same statement, as the other two kinds are. That is
 one snapshot per statement (§4, "What changes for rows"): every scan of a
 statement observes the table as its first scan did, and the statement's
 first read of the pointer's target reached the provider, by its fetch or by
-its probe. A client that binds no statement (a token provider's) leaves no
+its probe, or an earlier probe still counted ([§6](#checks-that-count-for-a-while--2026-12-24)). A client that binds no statement (a token provider's) leaves no
 observation in the scope and walks again inside the statement, through the
 statement's handle: its second walk reads the pointer's target from that
 handle, and sees the first walk's snapshot. The next statement's first read
@@ -1411,7 +1425,7 @@ what the provider serves now.
 
 **The store is independent of `lakehouse.cache_enabled`.** With the cache
 off nothing is kept under the handle, so every read of a stored object is
-its own probe. Under the statement scope the scans after the first of one
+its own probe, where no earlier one counts. Under the statement scope the scans after the first of one
 table plan from the shared observation and read its manifest list and
 manifest again: three scans of a one-manifest table make seven probes where
 the cache on makes three (one per object, and two more per later scan),
@@ -2499,9 +2513,9 @@ ordinary PostgreSQL attachment: it only chose a window of the validation-age
 study, and "A numeric preference alone never authorizes cross-statement data
 reuse" covered metadata too. §6's "one small request per handle" for every
 stored metadata object held in every statement. Both still hold with the
-setting at zero, and for data files at any setting. For metadata the owner
-decided otherwise on 2026-12-22: at 300 seconds by default a recent check
-stands for a new one ([§6](#checks-that-count-for-a-while--2026-12-24)).
+setting at zero, and for data files and manifest lists at any setting. For
+`metadata.json` and manifests the owner decided otherwise on 2026-12-22: at
+300 seconds by default a recent check stands for a new one ([§6](#checks-that-count-for-a-while--2026-12-24)).
 
 ## Superseded · 2026-12-22
 

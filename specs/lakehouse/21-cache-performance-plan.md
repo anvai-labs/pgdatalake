@@ -247,9 +247,9 @@ timeline
   (HTTP 403) even if byte-identical content was recently read by a
   previously-authorized handle. The provider-revocation regression
   test is the pin; no slice may weaken it.
-  *(2026-12-24)* For stored table metadata alone, a decision the provider
+  *(2026-12-24)* For stored `metadata.json` and manifests alone, a decision the provider
   made within `lakehouse.validation_max_age` stands for a new one, by the
-  owner's decision of 2026-12-22 (the Superseded section). Data files keep I1.
+  owner's decision of 2026-12-22 (the Superseded section). Manifest lists and data files keep I1.
 - **I2 (planner neutrality)**: cache/reuse changes are execution-level
   only — they never alter plans, rows, or results. Exact result digests
   must be identical across configs.
@@ -1709,7 +1709,7 @@ demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
 
-2026-12-24 · I1 held for every object until this date. `lakehouse.validation_max_age` now lets a check of stored `metadata.json`, manifest lists and manifests stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)). With the setting at zero, and for data files at any setting, I1 is as it was.
+2026-12-24 · I1 held for every object until this date. `lakehouse.validation_max_age` now lets a check of stored `metadata.json` and manifests stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)). With the setting at zero, and for manifest lists and data files at any setting, I1 is as it was.
 
 2026-12-17 · The attribution note asked for five paired samples per arm, the pinned-control gate for a lower five-pair median, the receipts list allowed percentile claims at 100 samples per arm, and the rebaseline asked for at least three samples. RULES §10 caps each at three samples per arm, with median and range only.
 

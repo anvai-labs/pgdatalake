@@ -6,8 +6,11 @@
 //! bytes current, it need not: a [`Proof`] says when that request was about
 //! to be sent, and [`counts`] is the one place that decides.
 //!
-//! It covers what `reuse::validate` reads: `metadata.json`, manifest lists
-//! and manifests. Data files are checked as before. The rules are those of
+//! It covers `metadata.json` and manifests. The manifest list is asked about
+//! by every handle: its answer shows that the snapshot was not expired and
+//! that the credentials still read the table (`validate::read_list`), so what
+//! is served beside it fails no read that asking would have saved. Data files
+//! are checked as before. The rules are those of
 //! `reuse::table_answers`: only a statement a kept answer may serve, only
 //! under the epoch the proof was taken in, and only where the host registered
 //! one. A proof is never renewed by a read it saved.
@@ -91,8 +94,8 @@ mod tests {
     use crate::reuse::store::{self, Counters, ModeOverride, ReuseMetadata};
     use crate::reuse::table_answers;
     use crate::reuse::test_origin::{
-        object_path, table_objects, table_objects_with, Origin, DEFAULT_KEY, DEFAULT_ROUTE,
-        DEFAULT_WAREHOUSE, METADATA, METADATA_V2,
+        object_path, table_objects, table_objects_with, Answer, Origin, DEFAULT_KEY, DEFAULT_ROUTE,
+        DEFAULT_WAREHOUSE, LIST, MANIFEST, METADATA, METADATA_V2,
     };
 
     const AGE_ON: Duration = Duration::from_secs(300);
@@ -156,7 +159,7 @@ mod tests {
             while filled.elapsed() < Duration::from_millis(1200) {
                 let read = backend.read();
                 if filled.elapsed() < Duration::from_millis(1200) {
-                    assert_eq!(read, (0, 3), "{mode:?}");
+                    assert_eq!(read, (1, 2), "{mode:?}");
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -166,7 +169,7 @@ mod tests {
             assert_eq!(backend.read(), (3, 0), "{mode:?}: a new age starts anew");
             assert_eq!(
                 backend.read(),
-                (0, 3),
+                (1, 2),
                 "{mode:?}: a check counts as a fetch does"
             );
         }
@@ -187,10 +190,10 @@ mod tests {
         let origin = Origin::start(table_objects(), METADATA);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
-        assert_eq!(backend.read(), (0, 3));
+        assert_eq!(backend.read(), (1, 2));
         table_answers::moved();
         assert_eq!(backend.read(), (3, 0));
-        assert_eq!(backend.read(), (0, 3));
+        assert_eq!(backend.read(), (1, 2));
         // one of unknown outcome holds them off altogether
         table_answers::unsettled();
         assert_eq!(backend.read(), (3, 0));
@@ -217,7 +220,7 @@ mod tests {
             "beside the transaction's own writes"
         );
         scope::set_asking(false);
-        assert_eq!(backend.read(), (0, 3));
+        assert_eq!(backend.read(), (1, 2));
         scope::set_mode(ReuseScope::Off);
         assert_eq!(backend.read(), (3, 0), "a statement that shares nothing");
         scope::set_mode(ReuseScope::Statement);
@@ -233,7 +236,7 @@ mod tests {
         let failed: fn() = table_answers::clear_all;
         let dropped: fn() = || table_answers::forget(&[0; 32]);
         for end in [failed, dropped] {
-            assert_eq!(backend.read(), (0, 3));
+            assert_eq!(backend.read(), (1, 2));
             end();
             assert_eq!(backend.read(), (3, 0));
         }
@@ -258,28 +261,77 @@ mod tests {
         assert_eq!(did.validations_skipped, 0);
     }
 
-    /// The price of the setting: a revoked grant is seen when the check no
-    /// longer counts, and the refusal then ends it.
+    /// The list is asked about by every handle, so a revoked grant and an
+    /// expired snapshot are seen by the next statement.
     #[test]
-    fn a_revoked_grant_is_seen_at_the_next_check() {
-        let origin = Origin::start(table_objects(), METADATA);
-        let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
+    fn a_revoked_grant_or_an_expired_list_is_seen_by_the_next_statement() {
+        for mode in MODES {
+            let origin = Origin::start(table_objects(), METADATA);
+            let mut backend = Backend::new(&origin, mode, AGE_ON);
+            backend.read();
+            assert_eq!(backend.read(), (1, 2), "{mode:?}");
+            origin.revoke(true);
+            let (result, did) = backend.run(false, "secret-a");
+            assert!(result.is_err(), "{mode:?}: {result:?}");
+            assert_eq!(did.auth_failures, 1, "{mode:?}");
+            origin.revoke(false);
+            assert_eq!(backend.read(), (0, 2), "{mode:?}: the list is fetched");
+            origin.remove(&object_path(LIST));
+            let (result, _) = backend.run(false, "secret-a");
+            assert!(result.is_err(), "{mode:?}: {result:?}");
+        }
+    }
+
+    /// A commit sent while a check or a fetch is out ends it: its age and its
+    /// epoch are those of the moment before it was sent.
+    #[test]
+    fn a_commit_during_a_check_ends_it() {
+        extern "C" fn go_on() -> bool {
+            false
+        }
+        let commit_during = |origin: &Origin| {
+            let (held, holds) = std::sync::mpsc::channel();
+            origin.script(
+                &object_path(MANIFEST),
+                Answer::HoldFor(Duration::from_secs(10), held),
+            );
+            let epoch = table_answers::shared_epoch();
+            std::thread::spawn(move || {
+                let release = holds.recv().unwrap();
+                epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                release.send(()).unwrap();
+            })
+        };
+        for mode in MODES {
+            let origin = Origin::start(table_objects(), METADATA);
+            let mut backend = Backend::new(&origin, mode, AGE_ON);
+            let commit = commit_during(&origin);
+            assert_eq!(backend.read(), (0, 0), "{mode:?}: the fetch");
+            commit.join().unwrap();
+            let commit = commit_during(&origin);
+            assert_eq!(backend.read(), (3, 0), "{mode:?}: the fetch ended");
+            commit.join().unwrap();
+            assert_eq!(backend.read(), (3, 0), "{mode:?}: the check ended");
+            assert_eq!(backend.read(), (1, 2), "{mode:?}");
+        }
+        // the concurrent walk
+        let origin = Origin::start(table_objects_with(2), METADATA);
+        let mut backend = Backend::new(&origin, ReuseMetadata::AutoPrefix, AGE_ON);
         backend.read();
-        origin.revoke(true);
-        assert_eq!(backend.read(), (0, 3));
         end_all();
-        let (result, did) = backend.run(false, "secret-a");
-        assert!(result.is_err());
-        assert_eq!(did.auth_failures, 1);
-        let (result, did) = backend.run(false, "secret-a");
-        assert!(result.is_err(), "the entry went with the refusal");
-        assert_eq!(did.validations_skipped, 0);
-        origin.revoke(false);
-        assert_eq!(
-            backend.read().0,
-            2,
-            "metadata.json is fetched, the rest checked"
-        );
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(4);
+        let commit = commit_during(&origin);
+        scope::as_statement(100, || {
+            origin
+                .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                .observe(&["analytics"], "events")
+                .unwrap()
+                .plan_interruptible(None, None, Some(go_on))
+                .unwrap();
+        });
+        commit.join().unwrap();
+        crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
+        assert_eq!(backend.read(), (4, 0), "the concurrent checks ended");
     }
 
     /// The catalog's answer still decides which metadata is read.
@@ -295,7 +347,7 @@ mod tests {
         origin.point(DEFAULT_ROUTE, METADATA_V2);
         assert_eq!(
             backend.read(),
-            (0, 2),
+            (1, 1),
             "the manifests it carries are not asked for"
         );
         assert!(origin
@@ -329,10 +381,10 @@ mod tests {
             let did = store::end_capture();
             (files, did.validate_gets, did.validations_skipped)
         };
-        assert_eq!(walk(100), (5, 0, 7));
+        assert_eq!(walk(100), (5, 1, 6));
         end_all();
         assert_eq!(walk(101), (5, 7, 0));
-        assert_eq!(walk(102), (5, 0, 7), "the concurrent checks count too");
+        assert_eq!(walk(102), (5, 1, 6), "the concurrent checks count too");
         crate::ffi::pg_datalake_core_manifest_validation_set_width(1);
     }
 }
