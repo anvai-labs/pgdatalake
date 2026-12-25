@@ -190,6 +190,17 @@ def check(c):
     finally:
         c.sql(f"DROP VIEW st_view; DROP ROLE {role}")
 
+    # A parameter leaves out the files its value would, and no row from elsewhere.
+    ask = "one file and other rows"
+    query = QUERIES[ask].replace("400", "$1").replace("510", "$2")
+    generic = "SET plan_cache_mode = force_generic_plan; PREPARE q(bigint, bigint) AS " + query.format("st") + "; "
+    for settings in (SERIAL, WORKERS):
+        text = c.sql(settings + generic + ANALYZE + "EXECUTE q(400, 510)")
+        assert MANAGED in text and "Iceberg files pruned: 2" in text and "$1" in text, text
+        assert (settings == WORKERS) == ("Parallel " + MANAGED in text), text
+        assert sorted(c.sql(settings + generic + "EXECUTE q(400, 510)").splitlines()) == want[ask]
+        assert sorted(c.sql(settings + generic + own.format("st") + "EXECUTE q(400, 510); ROLLBACK").splitlines()) == mine[ask]
+
     # The setting decides for a table without the option, when a plan runs and
     # not when it was made: with it the unpublished rows are read as well.
     c.sql(f"CREATE TABLE st2(score bigint, label text, f float8) USING lakehouse; "
