@@ -17,7 +17,8 @@ It fails, writing nothing, when a crate has no licence expression, when an
 expression names a licence this file does not list, when a crate carries no
 licence file and is not named in WITHOUT_FILE, when a licence file is not
 UTF-8, when a line of a licence text opens like an entry's licence line (the
-package check counts those), or when the toolchain ships no library notices.
+package check counts those), when a field of an entry's heading holds a line
+break, or when the toolchain ships no library notices.
 """
 import argparse
 import json
@@ -154,6 +155,13 @@ def render(packages, read=read_text):
     alike = [f"{package['name']} {package['version']}: a line of {entry} opens like an entry's licence line"
              for package, _, texts in entries for entry, text in texts
              if re.search(r"^Licence: ", text, flags=re.M)]
+    # Nor may a field of an entry's own heading: each is written on one line.
+    alike += [f"{package['name']} {package['version']}: its {field} holds a line break"
+              for package, expression, _ in entries
+              for field, value in (("name", package["name"]), ("version", package["version"]),
+                                   ("licence expression", expression),
+                                   ("repository", package.get("repository") or ""))
+              if "\n" in value or "\r" in value]
     if alike:
         raise ValueError("\n".join(alike))
     return "\n".join(out) + "\n"

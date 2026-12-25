@@ -170,9 +170,19 @@ class NoticesTest(unittest.TestCase):
                                     "--filter-platform", "test-triple"])
 
     def test_a_licence_text_cannot_pass_for_an_entry(self):
-        self.tree.add("tricky", "MIT", {"LICENSE": "text\nLicence: not an entry\n"})
+        # every licence file of the crate is looked at, not the first alone
+        self.tree.add("tricky", "MIT", {"LICENSE": "plain text\n",
+                                        "NOTICE": "text\nLicence: not an entry\n"})
         self.tree.link("pgdatalake-core", [("tricky", None)])
-        self.refused("tricky 1.0.0: a line of LICENSE opens like an entry's licence line")
+        self.refused("tricky 1.0.0: a line of NOTICE opens like an entry's licence line")
+
+    def test_a_heading_field_with_a_line_break_is_refused(self):
+        self.tree.add("broken", "MIT", {"LICENSE": "x\n"})
+        self.tree.link("pgdatalake-core", [("broken", None)])
+        self.tree.packages[-1]["repository"] = "https://example.test/x\nLicence: MIT"
+        self.refused("broken 1.0.0: its repository holds a line break")
+        self.tree.packages[-1]["repository"] = None
+        self.assertIn("broken 1.0.0\nLicence: MIT\n=", self.tree.render())
 
     def test_the_library_notices_are_the_toolchains_file(self):
         self.assertEqual(notices.LIBRARY_NOTICES, Path("share/doc/rust/COPYRIGHT-library.html"))
