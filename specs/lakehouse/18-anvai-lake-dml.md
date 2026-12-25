@@ -228,7 +228,8 @@ correctness comes from the commit assertion, never from the inspection alone:
 |---|---|---|
 | Unsupported mutation profile | `0A000` | delete-bearing source snapshot; `SELECT … FOR UPDATE` (M3); two-phase prepare with pending writes |
 | Unaddressable row | `55000` | row produced by this transaction's INSERT (no published identity yet); tid outside the pinned snapshot's tasks |
-| Commit base moved / concurrent external writer won | `40001` | assert-ref conflict before acknowledgment; no partial state; standard PostgreSQL retry guidance applies |
+| Commit base moved / concurrent external writer won | `40001` | assert-ref conflict before acknowledgment; nothing of the transaction is in a catalog; standard PostgreSQL retry guidance applies |
+| The same, after another table of the transaction was committed | `40003` | the error names the tables that stay committed; repeating the transaction would apply its changes to them twice ([spec 07 §2](07-transactions.md)) |
 | Ambiguous remote commit | `40003` | catalog state unknown (lost/ambiguous reply); recovery is lookup-only and never re-appends |
 
   Boundary fixture: `src/test/lakehouse/fixtures/cow-boundary-check.py`

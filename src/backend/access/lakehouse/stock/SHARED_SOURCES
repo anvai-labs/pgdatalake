@@ -10,6 +10,7 @@ catalog_epoch.c
 instance_cache.c
 batch_fill.c
 row_builder.c
+remote_commits.c
 lakehouse_sql.c
 file_inventory.c
 rewrite_data_files.c

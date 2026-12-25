@@ -351,8 +351,8 @@ pub trait CommitCatalog {
         identity: PublicationIdentity,
     ) -> Result<PreparedPublication, RestError>;
 
-    /// Send one commit proposal. Only a 409 carrying a catalog requirement
-    /// failure permits replanning. Ambiguous outcomes require reconciliation.
+    /// Send one commit proposal. Only a 409 whose type says that nothing was
+    /// applied permits replanning. Ambiguous outcomes require reconciliation.
     fn commit_table(
         &self,
         namespace: &[&str],
@@ -367,7 +367,10 @@ pub trait CommitCatalog {
     /// replay of stale requirements. `max_retries` bounds total attempts
     /// AFTER the first (SQL: `lakehouse.commit_retries`, default 3, for
     /// append commits; the caller passes 0 for overwrites, which never retry);
-    /// `backoff` sleeps between attempts (tests pass ZERO).
+    /// `backoff` sleeps between attempts (tests pass ZERO). Every conflict,
+    /// the last one included, is followed by a look at the table: if it has a
+    /// snapshot this call sent, that one landed and nothing more is sent.
+    /// Returns the table's metadata location and the snapshot's id.
     fn commit_with_retry<F>(
         &self,
         namespace: &[&str],
@@ -375,7 +378,7 @@ pub trait CommitCatalog {
         plan: F,
         max_retries: u32,
         backoff: Duration,
-    ) -> Result<CommitTableResponse, RestError>
+    ) -> Result<(String, i64), RestError>
     where
         F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>;
 }
@@ -538,20 +541,52 @@ impl CommitCatalog for RestCatalog {
         mut plan: F,
         max_retries: u32,
         backoff: Duration,
-    ) -> Result<CommitTableResponse, RestError>
+    ) -> Result<(String, i64), RestError>
     where
         F: FnMut(&LoadTableResult) -> Result<(Vec<TableRequirement>, Vec<TableUpdate>), RestError>,
     {
-        let mut attempt = 0u32;
+        // The snapshots sent so far, and the conflict the last was refused with.
+        let mut sent = Vec::new();
+        let mut refused = None;
         loop {
-            let loaded = self.load_table(namespace, table)?;
+            let loaded = self.load_table(namespace, table);
+            let loaded = if sent.is_empty() {
+                loaded?
+            } else {
+                // an answer without the metadata shows no snapshot, ours or not
+                loaded
+                    .and_then(|table| match table.metadata {
+                        Some(_) => Ok(table),
+                        None => Err(RestError::Decode("the answer has no metadata".into())),
+                    })
+                    .map_err(|e| {
+                        // a kept answer may lack the commit, as after a lost reply
+                        crate::reuse::table_answers::unsettled();
+                        RestError::CommitStateUnknown(format!(
+                            "no look at the table after a 409: {e}"
+                        ))
+                    })?
+            };
+            if let Some(id) = landed(&loaded, &sent) {
+                return Ok((loaded.metadata_location, id));
+            }
+            if let Some(conflict) = refused.take_if(|_| sent.len() > max_retries as usize) {
+                return Err(conflict);
+            }
             let (requirements, updates) = plan(&loaded)?;
+            let id = updates
+                .iter()
+                .find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id),
+                    _ => None,
+                })
+                .ok_or_else(|| RestError::Decode("commit without a snapshot".into()))?;
             match self.commit_table(namespace, table, &requirements, &updates) {
-                Ok(resp) => return Ok(resp),
-                Err(e @ RestError::Conflict(_)) if attempt < max_retries => {
-                    let _ = e;
-                    attempt += 1;
-                    if !backoff.is_zero() {
+                Ok(resp) => return Ok((resp.metadata_location, id)),
+                Err(e @ RestError::Conflict(_)) => {
+                    sent.push(id);
+                    refused = Some(e);
+                    if sent.len() <= max_retries as usize && !backoff.is_zero() {
                         std::thread::sleep(backoff);
                     }
                 }
@@ -559,6 +594,20 @@ impl CommitCatalog for RestCatalog {
             }
         }
     }
+}
+
+/// The one of `sent`, snapshots refused with a conflict, that the table has
+/// after all. The reply speaks for one copy of a request: when something on
+/// the way sent it twice and the first copy landed, the second is refused
+/// because of the first.
+fn landed(table: &LoadTableResult, sent: &[i64]) -> Option<i64> {
+    table
+        .metadata
+        .as_ref()?
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .find(|id| sent.contains(id))
 }
 
 /// The one place that sends a commit.
@@ -579,6 +628,18 @@ trait PostCommit {
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError>;
 }
+
+/// The error types by which a catalog says, with a 409, that it applied
+/// nothing of the copy of a commit it answers: the one of the Iceberg REST
+/// specification, and the two Lakekeeper sends, for a requirement that does
+/// not hold and for another commit that landed while it handled this one. Any
+/// other 409 leaves the outcome unknown: a proxy or a catalog may answer so
+/// while an earlier copy of the same request is still at work.
+const NOT_APPLIED: [&str; 3] = [
+    "CommitFailedException",
+    "CatalogCommitConflicts",
+    "ConcurrentUpdateError",
+];
 
 impl PostCommit for RestCatalog {
     fn commit_url(&self, namespace: &[&str], table: &str, prefix: Option<&str>) -> String {
@@ -634,7 +695,7 @@ impl PostCommit for RestCatalog {
                 error: Some(detail),
             }) = resp.json::<ErrorWire>()
             {
-                if detail.kind == "CommitFailedException" {
+                if NOT_APPLIED.contains(&detail.kind.as_str()) {
                     return Err(RestError::Conflict(detail.message));
                 }
             }
@@ -913,6 +974,39 @@ mod tests {
             resp.metadata_location,
             "s3://w/t/metadata/00002-xyz.metadata.json"
         );
+    }
+
+    /// A 409 is a conflict, which may be planned again, only when its type
+    /// says that nothing was applied.
+    #[test]
+    fn a_conflict_reply_is_known_by_its_type() {
+        for (kind, conflict) in [
+            ("CommitFailedException", true),
+            ("CatalogCommitConflicts", true),
+            ("ConcurrentUpdateError", true),
+            ("RequestInProgress", false),
+            ("AlreadyExistsException", false),
+            ("", false),
+        ] {
+            let body = format!(r#"{{"error": {{"message": "m", "type": "{kind}", "code": 409}}}}"#);
+            let mock = Mock::new(vec![(409, body.leak())]);
+            let (requirements, updates) = append_plan(&load_result(100));
+            let result = mock
+                .catalog()
+                .commit_table(&["ns"], "t", &requirements, &updates);
+            mock.join();
+            match result {
+                Err(RestError::Conflict(m)) => {
+                    assert!(conflict && m == "m", "{kind}: {m}");
+                    assert!(!crate::reuse::table_answers::held(), "{kind}");
+                }
+                Err(RestError::CommitStateUnknown(_)) => {
+                    assert!(!conflict, "{kind}");
+                    assert!(crate::reuse::table_answers::held(), "{kind}");
+                }
+                other => panic!("{kind}: {other:?}"),
+            }
+        }
     }
 
     /// 409 + `CommitFailedException` classifies as Conflict (retryable),
@@ -1599,7 +1693,7 @@ mod tests {
         ]);
 
         let mut bases = Vec::new();
-        let resp = mock
+        let landed = mock
             .catalog()
             .commit_with_retry(
                 &["analytics"],
@@ -1630,9 +1724,69 @@ mod tests {
             reqs[3].2
         );
         assert_eq!(
-            resp.metadata_location,
-            "s3://w/t/metadata/00002-xyz.metadata.json"
+            landed,
+            ("s3://w/t/metadata/00002-xyz.metadata.json".to_string(), 201)
         );
+    }
+
+    /// A conflict speaks for one copy of a request. When the table has a
+    /// snapshot this call sent, the commit landed: nothing more is sent,
+    /// whether tries are left or not, and an older try's snapshot counts too.
+    /// Without a look at the table the outcome is unknown.
+    #[test]
+    fn a_conflict_after_the_commit_landed_is_a_success() {
+        let table = |id| -> (u16, &'static str) {
+            (200, serde_json::to_string(&load_result(id)).unwrap().leak())
+        };
+        let conflict: (u16, &'static str) = (409, conflict_body().leak());
+        // ours, 101, below another writer's commit
+        let mut below = load_result(200);
+        below
+            .metadata
+            .as_mut()
+            .unwrap()
+            .snapshots
+            .insert(0, snap(101, Some(100)));
+        let below: (u16, &'static str) = (200, serde_json::to_string(&below).unwrap().leak());
+        let mut bare = load_result(101);
+        bare.metadata = None;
+        let bare: (u16, &'static str) = (200, serde_json::to_string(&bare).unwrap().leak());
+        for (replies, retries, expected) in [
+            (vec![table(100), conflict, table(101)], 0, Some(101)),
+            (vec![table(100), conflict, table(101)], 3, Some(101)),
+            (vec![table(100), conflict, below], 0, Some(101)),
+            (vec![table(100), conflict, below], 3, Some(101)),
+            (
+                vec![table(100), conflict, table(200), conflict, table(101)],
+                1,
+                Some(101),
+            ),
+            (vec![table(100), conflict, (500, "")], 0, None),
+            (vec![table(100), conflict, (500, "")], 3, None),
+            (vec![table(100), conflict, bare], 0, None),
+            (vec![table(100), conflict, bare], 3, None),
+        ] {
+            let requests = replies.len();
+            let mock = Mock::new(replies);
+            let result = mock.catalog().commit_with_retry(
+                &["ns"],
+                "t",
+                |l| Ok(append_plan(l)),
+                retries,
+                Duration::ZERO,
+            );
+            mock.join();
+            assert_eq!(mock.requests().len(), requests);
+            assert_eq!(crate::reuse::table_answers::held(), expected.is_none());
+            match (result, expected) {
+                (Ok((location, id)), Some(landed)) => {
+                    assert_eq!(id, landed);
+                    assert!(location.ends_with("-abc.metadata.json"), "{location}");
+                }
+                (Err(RestError::CommitStateUnknown(_)), None) => {}
+                (other, _) => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Retries are bounded: a permanently-conflicting commit exhausts the
@@ -1640,12 +1794,14 @@ mod tests {
     /// ERROR, staged files orphaned, orphan GC cleans up).
     #[test]
     fn commit_with_retry_exhausts_budget() {
-        // max_retries=2 -> 3 attempts = 3x(GET loadTable + POST 409)
+        // max_retries=2 -> 3 attempts = 3x(GET loadTable + POST 409), and a
+        // last look at the table
         let mut script = Vec::new();
         for _ in 0..3 {
             script.push((200, serde_json::to_string(&load_result(100)).unwrap()));
             script.push((409, conflict_body()));
         }
+        script.push((200, serde_json::to_string(&load_result(100)).unwrap()));
         let script = script
             .into_iter()
             .map(|(s, b)| (s, Box::leak(b.into_boxed_str()) as &str))
@@ -1668,7 +1824,7 @@ mod tests {
             RestError::Conflict(m) => assert!(m.contains("has changed"), "{m}"),
             other => panic!("expected Conflict after exhaustion, got {other}"),
         }
-        assert_eq!(mock.requests().len(), 6, "3 reload+commit attempts");
+        assert_eq!(mock.requests().len(), 7, "3 reload+commit attempts, 1 look");
     }
 
     /// `AssertRefSnapshotId` with `snapshot_id=None` serializes an explicit

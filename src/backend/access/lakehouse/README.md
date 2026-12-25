@@ -205,8 +205,9 @@ Outcome codes: `0A000` unsupported profile (delete-bearing source snapshot,
 `SELECT … FOR UPDATE`, two-phase); `55000` unaddressable row (inserted in
 this transaction, or committed-unpublished under staged append); `40001`
 the commit base moved — the concurrent external writer wins, no partial
-state; `40003` ambiguous remote commit
-(lookup-only recovery, never re-appends). Routing-by-inspection ("does the
+state; `40003` ambiguous remote commit (lookup-only recovery, never
+re-appends), or a moved base after another table of the transaction was
+committed. Routing-by-inspection ("does the
 row live in the base or in staged rows?") decides *which* subsystem handles
 the row; the commit assertion decides whether it *may* — a pre-read alone
 is TOCTOU-unsafe.

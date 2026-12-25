@@ -794,14 +794,12 @@ the request that returned the answer was sent.
   again; a session that loads it by `session_preload_libraries` is refused,
   and can connect once there is.
 - A commit of unknown outcome (no reply, a timeout, a 5xx, a redirect, a
-  success that cannot be read, or a 409 that is not a
-  `CommitFailedException`): the catalog may still apply it after the count
-  moved. Until the setting's ceiling (600 s) has passed since it was sent,
-  no backend of the instance keeps or uses any answer. The catalog the
-  tests use gives such a 409 to one of two commits that race on a table, so
-  an instance whose writers often race on one keeps answers seldom; that
-  costs requests and changes no result. A commit the catalog applies later still than that can go
-  unseen for up to the age.
+  success that cannot be read, a 409 whose type does not say that nothing was
+  applied, 04 §7 names those that do, or a table that cannot be read after a
+  409): the catalog may still apply it after the count moved. Until the
+  setting's ceiling (600 s) has passed since it was sent, no backend of the
+  instance keeps or uses any answer. A commit the catalog applies later still
+  than that can go unseen for up to the age.
 - A fresh answer that names another pointer than one kept for the same
   table, under any storage credentials of the same catalog and token, drops
   those answers; when one of them could still have been used, it moves the

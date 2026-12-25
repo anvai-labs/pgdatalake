@@ -54,10 +54,16 @@ def write_origin(objects, tables, hooks):
       delay_config        seconds to stall the next GET /v1/config (once)
       move_main_before    {table: snapshot id} a concurrent writer's append
                           lands on `main` before this table's first commit,
-                          which is answered 409 CommitFailedException
+                          which is answered 409 with conflict_type
       conflict_always     tables whose every commit is answered 409
+      conflict_type       the error type of those 409 answers
       fail_status         {table: http status} answered, nothing applied
       drop_reply          tables whose commit is applied but answered 504
+      fail_loads          tables whose every load is answered 503
+      moved_by_loads      tables that another writer appends to after every
+                          answer to a load of them
+      sent_twice          tables whose commit is applied and answered with the
+                          conflict that its second copy meets
     """
     # the metadata document of each table, by its object-store path
     state = {name: {"pointer": t["pointer"],
@@ -65,6 +71,7 @@ def write_origin(objects, tables, hooks):
                     "generation": 0} for name, t in tables.items()}
     posts, puts, loads = [], [], []
     hooks = dict(hooks or {})
+    hooks.setdefault("conflict_type", "CommitFailedException")
 
     def foreign_snapshot(md, snapshot_id):
         """A concurrent writer's (empty) append on top of md's current head."""
@@ -75,6 +82,22 @@ def write_origin(objects, tables, hooks):
                 "schema-id": cur.get("schema-id", 0), "timestamp-ms": 2,
                 "manifest-list": cur["manifest-list"],
                 "summary": {"operation": "append"}}
+
+    def move_main(st, md, snapshot_id):
+        fs = foreign_snapshot(md, snapshot_id)
+        md["snapshots"].append(fs)
+        md["current-snapshot-id"] = fs["snapshot-id"]
+        md["refs"] = {"main": {"type": "branch", "snapshot-id": fs["snapshot-id"]}}
+        md["last-sequence-number"] = fs["sequence-number"]
+        new_metadata(st, md)
+
+    def new_metadata(st, md):
+        """Every commit writes a metadata document of its own."""
+        st["metadata"] = json.dumps(md).encode()
+        st["generation"] += 1
+        base, _, ext = st["pointer"].rpartition(".")
+        st["pointer"] = f"{base}-v{st['generation']}.{ext}"
+        objects["/" + st["pointer"].split("://", 1)[1]] = st["metadata"]
 
     class Origin(BaseHTTPRequestHandler):
         def reply(self, status, body, ctype=None):
@@ -91,7 +114,7 @@ def write_origin(objects, tables, hooks):
 
         def conflict(self, message):
             self.reply(409, json.dumps({"error": {
-                "type": "CommitFailedException", "message": message}}).encode(),
+                "type": hooks["conflict_type"], "message": message}}).encode(),
                 "application/json")
 
         def commit(self, name, body):
@@ -104,13 +127,7 @@ def write_origin(objects, tables, hooks):
                 return self.reply(code, b"")
             move = hooks.get("move_main_before")
             if move and name in move:
-                fs = foreign_snapshot(md, move.pop(name))
-                md["snapshots"].append(fs)
-                md["current-snapshot-id"] = fs["snapshot-id"]
-                md["refs"] = {"main": {"type": "branch",
-                                       "snapshot-id": fs["snapshot-id"]}}
-                md["last-sequence-number"] = fs["sequence-number"]
-                st["metadata"] = json.dumps(md).encode()
+                move_main(st, md, move.pop(name))
                 return self.conflict("requirement failed: main was moved by another writer")
             if name in hooks.get("conflict_always", ()):
                 return self.conflict("requirement failed: main was moved by another writer")
@@ -124,11 +141,7 @@ def write_origin(objects, tables, hooks):
                                        "snapshot-id": snap["snapshot-id"]}}
                 md["snapshots"] = md.get("snapshots", []) + [snap]
                 md["last-sequence-number"] = int(md.get("last-sequence-number", 0)) + 1
-                st["metadata"] = json.dumps(md).encode()
-                st["generation"] += 1
-                base, _, ext = st["pointer"].rpartition(".")
-                st["pointer"] = f"{base}-v{st['generation']}.{ext}"
-                objects["/" + st["pointer"].split("://", 1)[1]] = st["metadata"]
+                new_metadata(st, md)
             if callback := hooks.pop("before_success", None):
                 callback(st)
             if cancel := hooks.pop("cancel_after_post", None):
@@ -136,6 +149,8 @@ def write_origin(objects, tables, hooks):
                 return self.reply(504, b"")
             if name in hooks.get("drop_reply", ()):
                 return self.reply(504, b"")
+            if name in hooks.get("sent_twice", ()):
+                return self.conflict("requirement failed: main was moved by the first copy")
             self.reply(200, json.dumps({
                 "metadata-location": st["pointer"],
                 "metadata": json.loads(st["metadata"])}).encode(),
@@ -170,9 +185,13 @@ def write_origin(objects, tables, hooks):
                          if self.path == t["route"]), None)
             if name is not None:
                 loads.append(name)
+                if name in hooks.get("fail_loads", ()):
+                    return self.reply(503, b"")
                 data = json.dumps({
                     "metadata-location": state[name]["pointer"],
                     "metadata": json.loads(state[name]["metadata"])}).encode()
+                if name in hooks.get("moved_by_loads", ()):
+                    move_main(state[name], json.loads(state[name]["metadata"]), 7_000_000 + len(loads))
             elif self.path in objects:
                 data = objects[self.path]
             else:
@@ -542,13 +561,21 @@ def f4_conflict(c):
     try:
         # the GUC bounds the attempts after the first: the default 3 → four
         # POSTs, one retry → two, zero → one
-        for setting, attempts in (("", 1 + 3), ("SET lakehouse.commit_retries = 1; ", 2),
-                                  ("SET lakehouse.commit_retries = 0; ", 1)):
+        # Lakekeeper names its two conflicts itself; a 409 of any other type
+        # leaves the outcome unknown and is not sent again
+        for setting, attempts, kind, state in (
+                ("", 1 + 3, "CatalogCommitConflicts", "40001"),
+                ("", 1 + 3, "ConcurrentUpdateError", "40001"),
+                ("", 1, "RequestInProgress", "40003"),
+                ("", 1 + 3, "CommitFailedException", "40001"),
+                ("SET lakehouse.commit_retries = 1; ", 2, "CommitFailedException", "40001"),
+                ("SET lakehouse.commit_retries = 0; ", 1, "CommitFailedException", "40001")):
             c.resets()
+            c.origin["hooks"]["conflict_type"] = kind
             expect_error(c.db, f"{setting}BEGIN; INSERT INTO ev VALUES (3002, 'never'); COMMIT",
-                         "40001", "direct append to foreign table \"ev\" failed")
+                         state, "direct append to foreign table \"ev\" failed")
             posts = c.snapshot_posts("events")
-            assert len(posts) == attempts, (setting or "default", [p["requirements"] for p in posts])
+            assert len(posts) == attempts, (setting or "default", kind, [p["requirements"] for p in posts])
     finally:
         c.origin["hooks"]["conflict_always"] = set()
     posts = c.snapshot_posts("events")
@@ -734,7 +761,8 @@ def f10_two_tables(c):
     err = expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (8001, 'a'); "
                              "INSERT INTO ev_b VALUES (8002, 'b'); COMMIT", "40003",
                        "direct append to foreign table \"ev_b\" failed",
-                       "foreign table(s) ev were already committed")
+                       "table(s) ev were already committed",
+                       "may have applied this commit too", "Do not repeat the transaction")
     c.origin["hooks"]["fail_status"] = {}
     a_snaps = [u["snapshot"] for req in c.snapshot_posts("events")
                for u in req["updates"] if u["action"] == "add-snapshot"]
@@ -763,7 +791,7 @@ def f10_two_tables(c):
             expect_error(c.db, f"BEGIN; INSERT INTO {first} VALUES (8100, 'first'); "
                          f"INSERT INTO {second} VALUES (8200, 'second'); COMMIT", "40003",
                          f'direct append to foreign table "{second}" failed',
-                         f"foreign table(s) {first} were already committed")
+                         f"table(s) {first} were already committed")
             assert current_snapshot(c.origin, stays) != before, (first, second)
     # a failure at the FIRST table commits nothing and names nothing
     a, b = pairs[0]
@@ -785,11 +813,119 @@ def f10_two_tables(c):
     c.origin["hooks"]["fail_prefix"] = "/" + c.locations["eventsb"].split("://", 1)[1] + "/"
     expect_error(c.db, "BEGIN; INSERT INTO ev VALUES (104, 'first'); "
                  "INSERT INTO ev_b SELECT i, 'second' FROM generate_series(1,16384) i; COMMIT",
-                 "22000", "could not stage row", "foreign table(s) ev were already committed")
+                 "22000", "could not stage row", "table(s) ev were already committed")
     del c.origin["hooks"]["fail_prefix"]
     assert len(c.snapshot_posts("events")) == 1 and not c.snapshot_posts("eventsb")
     c.sql("ALTER FOREIGN TABLE ev_b OPTIONS (DROP parquet_row_group_rows, DROP parquet_compression)")
     c.report(case="f10-second-table-fails", committed="ev", ordered_pairs=len(pairs))
+
+
+def f10_conflicts(c, stock):
+    """F10 with a conflict: 40001 says that nothing happened, so it is only for
+    a transaction that has no table committed yet. Two managed tables, or one of
+    each face, commit in an order of their own, so each pair meets both ends.
+    And a conflict that answers the second copy of a commit is a success."""
+    hooks, tables = c.origin["hooks"], ("events", "eventsb")
+    kept = {t: dict(c.origin["state"][t]) for t in tables}
+    names = {("foreign", "events"): "ev", ("foreign", "eventsb"): "ev_b"}
+    if not stock:
+        for t in tables:
+            names["managed", t] = f"cow_{t}"
+            c.sql(f"CREATE TABLE cow_{t}(score bigint, label text) USING lakehouse "
+                  f"WITH(write_mode='cow'); SELECT lakehouse.attach_table("
+                  f"'cow_{t}', '{c.db}.{t}', 'fdwcat')")
+
+    def insert(name):
+        return f"INSERT INTO {name} VALUES (8300, 'conflict'); "
+
+    faces = ("foreign",) if stock else ("foreign", "managed")
+    for pair in [(f, g) for f in faces for g in faces]:
+        name = {t: names[f, t] for f, t in zip(pair, tables)}
+        cases = [("".join(map(insert, name.values())))]
+        if pair == ("managed", "managed"):
+            cases.append("TRUNCATE " + ", ".join(name.values()) + "; ")
+        for body in cases:
+            seen = []
+            for fails, other in (tables, tables[::-1]):
+                if "TRUNCATE" in body:  # an empty table has nothing to commit
+                    c.sql("".join(map(insert, name.values())))
+                before = current_snapshot(c.origin, other)
+                hooks["conflict_always"] = {fails}
+                # the session's next transaction writes the refused table alone:
+                # nothing is left of the first one's list
+                try:
+                    err = c.sql(f"\\set ON_ERROR_STOP off\nBEGIN; {body}COMMIT;\n\\set ON_ERROR_STOP on\n"
+                                f"\\warn second\n{insert(name[fails])}")
+                except RuntimeError as e:
+                    err = str(e)
+                hooks["conflict_always"] = set()
+                first, _, second = err.partition("second\n")
+                stays = current_snapshot(c.origin, other) != before
+                seen.append(stays)
+                for text, committed in ((first, stays), (second, False)):
+                    where = (pair, fails, stays, err)
+                    assert f"ERROR:  {'40003' if committed else '40001'}:" in text, where
+                    assert "main was moved" in text, where
+                    assert (f"table(s) {name[other]} were already committed" in text) == committed, where
+                    assert ("Do not repeat the transaction" in text) == committed, where
+                    assert ("retry the transaction" in text) != committed, where
+            assert sorted(seen) == [False, True], (pair, body, seen)
+    # every table that is committed is named
+    c.sql(f"CREATE FOREIGN TABLE ev_a2 (score bigint, label text) SERVER fdwcat "
+          f"OPTIONS (table '{c.ns}.events', writable 'true')")
+    hooks["conflict_always"] = {"eventsb"}
+    expect_error(c.db, f"BEGIN; {insert('ev')}{insert('ev_a2')}{insert('ev_b')}COMMIT", "40003",
+                 "table(s) ev, ev_a2 were already committed")
+    hooks["conflict_always"] = set()
+    hooks["fail_status"] = {"eventsb": 400}
+    expect_error(c.db, f"BEGIN; {insert('ev')}{insert('ev_b')}COMMIT", "08000",
+                 "table(s) ev were already committed", "Do not repeat the transaction")
+    hooks["fail_status"] = {}
+    c.sql("DROP FOREIGN TABLE ev_a2")
+    if not stock:
+        # TRUNCATE refuses a table that moved between its loads, and a staged
+        # one whose published base is not the newest
+        c.sql(f"CREATE TABLE staged_b(score bigint, label text) USING lakehouse "
+              f"WITH(write_mode='staged'); SELECT lakehouse.attach_table('staged_b', '{c.db}.eventsb', 'fdwcat'); "
+              "SELECT lakehouse.adopt_base('staged_b')")
+        for table, state, words in (("cow_eventsb", "40001", "source snapshot changed concurrently"),
+                                    ("staged_b", "55000", "published base is behind the catalog")):
+            hooks["moved_by_loads"] = {"eventsb"}
+            for first in ("", insert("ev"), insert("cow_events")):
+                before = current_snapshot(c.origin, "events")
+                err = expect_error(c.db, f"BEGIN; {first}TRUNCATE {table}; COMMIT",
+                                   "40003" if first else state, words)
+                assert (current_snapshot(c.origin, "events") != before) == bool(first), (table, first)
+                assert ("Do not repeat the transaction" in err) == bool(first), err
+                assert ("were already committed" in err) == bool(first), err
+            hooks["moved_by_loads"] = set()
+        # an error that is not about a commit says it too
+        hooks["fail_loads"] = {"eventsb"}
+        expect_error(c.db, f"BEGIN; {insert('ev')}TRUNCATE cow_eventsb; COMMIT", "08000", "could not reach the catalog",
+                     "table(s) ev were already committed", "Do not repeat the transaction")
+        del hooks["fail_loads"]
+        c.sql("DROP TABLE staged_b")
+    hooks["sent_twice"] = {"events"}
+    for face in faces:
+        name = names[face, "events"]
+        for statement in [insert(name)] + ([f"TRUNCATE {name}; "] if face == "managed" else []):
+            for retries in (0, 3):
+                c.resets()
+                rows = int(c.sql(f"SELECT count(*) FROM {name}"))
+                c.sql(f"SET lakehouse.commit_retries = {retries}; {statement}")
+                [post] = c.snapshot_posts("events")
+                [snap] = [u["snapshot"] for u in post["updates"] if u["action"] == "add-snapshot"]
+                assert current_snapshot(c.origin, "events") == snap["snapshot-id"]
+                left = rows + 1 if "INSERT" in statement else 0
+                assert int(c.sql(f"SELECT count(*) FROM {name}")) == left, (statement, retries, rows)
+                if not left:
+                    break  # an empty table truncates to itself
+    del hooks["sent_twice"]
+    for t in tables:
+        c.origin["state"][t].update(kept[t])
+    if not stock:
+        c.sql("DROP TABLE cow_events, cow_eventsb")
+    c.report(case="f10-conflict-after-a-landed-commit", faces=faces)
 
 
 def f11_canary(c):
@@ -1821,6 +1957,7 @@ def exercise(db, directory, stock, latin=False, only=None):
         f8_lost_reply(c)
         f9_dump(c)
         f10_two_tables(c)
+        f10_conflicts(c, stock)
         f11_canary(c)
         f3_rollover(c, stock)
         b_cases(c, stock)

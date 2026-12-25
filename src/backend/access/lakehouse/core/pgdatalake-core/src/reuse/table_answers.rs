@@ -230,9 +230,10 @@ pub(crate) fn moved() {
 }
 
 /// A change this process sent has an unknown outcome (no reply, a timeout, a
-/// 5xx, a redirect, a success that cannot be read, a 409 that is not a
-/// `CommitFailedException`): the catalog may still apply it later. No backend
-/// of the instance keeps or uses an answer until [`MAX_AGE`] has passed.
+/// 5xx, a redirect, a success that cannot be read, a 409 whose type does not
+/// say that nothing was applied, a table that cannot be read after a 409): the
+/// catalog may still apply it later. No backend of the instance keeps or uses
+/// an answer until [`MAX_AGE`] has passed.
 pub(crate) fn unsettled() {
     if let Some(hooks) = HOOKS.get() {
         (hooks.bump)(true);
