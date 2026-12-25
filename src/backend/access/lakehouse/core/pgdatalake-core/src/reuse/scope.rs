@@ -25,7 +25,7 @@ pub(crate) use super::identity::{bound_handle_key, fingerprint, handle_key};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::catalog::metadata::{Schema, TableMetadata};
@@ -83,6 +83,8 @@ pub(crate) struct PlannedLoad {
     /// statement, [`PointerSource::Planned`] when the catalog gave it to this
     /// cycle.
     pub(crate) source: PointerSource,
+    /// The manifest lists of the snapshots the cycle planned at the pointer.
+    pub(crate) lists: Vec<String>,
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
@@ -111,7 +113,23 @@ struct Scope {
     /// for tables no walk has reached yet (`crate::catalog_batch`). A walk
     /// takes its table's answer once, instead of asking the catalog.
     batched: BTreeMap<[u8; 32], BatchedLoad>,
+    /// The manifest lists checked before their scans opened, by handle and
+    /// key ([`confirm_list`]).
+    confirmed: BTreeMap<(Arc<str>, String), Confirmed>,
 }
+
+/// A stored manifest list the provider confirmed for the statement.
+struct Confirmed {
+    e_tag: Arc<str>,
+    /// Just before the request was sent.
+    at: Instant,
+}
+
+/// How long a list's early check stands for its scan's own. A scan that
+/// opens later asks: the answer is what tells it that another engine expired
+/// the snapshot, and a portal, a cursor or a join's later input may open long
+/// after the statement started.
+pub(crate) const CONFIRMED_FOR: Duration = Duration::from_secs(2);
 
 /// One table's load-table answer from a batch (`crate::catalog_batch`), as
 /// the table's walk would have received it: the catalog's answer or its
@@ -245,6 +263,7 @@ impl Scope {
             handles: BTreeMap::new(),
             loads: BTreeMap::new(),
             batched: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
         }
     }
 }
@@ -492,11 +511,12 @@ pub(crate) fn remember_plan_load(
     if in_a_statement() || !plan_open() {
         return;
     }
-    let load = Arc::new(PlannedLoad {
+    let mut load = PlannedLoad {
         pointer,
         s3,
         source,
-    });
+        lists: Vec::new(),
+    };
     with_plan(|scope| {
         // The backend keeps what an earlier walk of this cycle received. A
         // later walk of the same table finds it kept, but the catalog gave
@@ -505,7 +525,92 @@ pub(crate) fn remember_plan_load(
             source.is_kept() && !had.source.is_kept() && had.pointer == load.pointer
         });
         if !ours && scope.loads.len() < CAPACITY {
-            scope.loads.insert(key, load);
+            // the lists of the other snapshots the cycle planned at the pointer
+            if let Some(had) = scope.loads.get(&key) {
+                if had.pointer == load.pointer {
+                    load.lists.clone_from(&had.lists);
+                }
+            }
+            scope.loads.insert(key, Arc::new(load));
+        }
+    });
+}
+
+/// Note that the cycle planned a snapshot whose manifest list is `list` for
+/// the table under `key`, while the table's load is still at `pointer`.
+pub(crate) fn note_plan_list(key: &[u8; 32], pointer: &str, list: &str) {
+    if !batch_open() || list.is_empty() {
+        return;
+    }
+    with_plan(|scope| {
+        if let Some(load) = scope.loads.get_mut(key).and_then(Arc::get_mut) {
+            if load.pointer == pointer && !load.lists.iter().any(|had| had == list) {
+                load.lists.push(list.to_string());
+            }
+        }
+    });
+}
+
+/// The manifest lists the plan of the running statement was made from, with
+/// their tables' storage options: those of the loads it adopted and may use.
+pub(crate) fn adopted_lists() -> Vec<(String, S3Options)> {
+    if !in_a_statement() {
+        return Vec::new();
+    }
+    let ask = must_ask();
+    with_scope(|scope| {
+        scope
+            .loads
+            .values()
+            .filter(|load| !(load.source.is_kept() && ask))
+            .flat_map(|load| {
+                load.lists
+                    .iter()
+                    .map(|list| (list.clone(), load.s3.clone()))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The provider confirmed, by a request sent just after `at`, that the
+/// stored list `key` under `handle` is still the one tagged `e_tag`.
+pub(crate) fn confirm_list(handle: &Arc<str>, key: &str, e_tag: &Arc<str>, at: Instant) {
+    with_scope(|scope| {
+        let confirmed = Confirmed {
+            e_tag: Arc::clone(e_tag),
+            at,
+        };
+        scope
+            .confirmed
+            .insert((Arc::clone(handle), key.to_string()), confirmed);
+    });
+}
+
+/// Whether the running statement checked the list a moment ago
+/// ([`CONFIRMED_FOR`]) and found it tagged `e_tag`. It says so once.
+pub(crate) fn take_confirmed_list(handle: &Arc<str>, key: &str, e_tag: &str) -> bool {
+    with_scope(|scope| {
+        if scope.confirmed.is_empty() {
+            return false;
+        }
+        scope
+            .confirmed
+            .remove(&(Arc::clone(handle), key.to_string()))
+            .is_some_and(|had| *had.e_tag == *e_tag && had.at.elapsed() < CONFIRMED_FOR)
+    })
+    .unwrap_or(false)
+}
+
+/// Make every confirmation of the running statement `by` older.
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) fn age_confirmed_lists(by: Duration) {
+    with_scope(|scope| {
+        for had in scope.confirmed.values_mut() {
+            had.at = had
+                .at
+                .checked_sub(by)
+                .expect("the clock is older than that");
         }
     });
 }

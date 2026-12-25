@@ -752,9 +752,61 @@ of M table lookups answered together in X ms (C at a time)`.
 
 What remains serial: the metadata and manifests a walk reads when the
 backend's statistics memo does not hold its table, and the executor's own
-first observation of each table; the executor batch is the next step.
+first observation of each table, except the check of its manifest list
+(2026-12-25, below).
 [Batch](../../src/backend/access/lakehouse/core/pgdatalake-core/src/catalog_batch.rs) ·
 [Host](../../src/backend/access/lakehouse/fdw_stats.c)
+
+### The manifest lists of one statement · 2026-12-25
+
+With table answers kept and recent checks counting
+([§6](#checks-that-count-for-a-while--2026-12-24)), what a repeated statement
+still asks before its first data file is one small request per table, for the
+table's manifest list. Each scan sent its own when it opened, one after
+another.
+
+**What changes.** A statement that adopts its planning's answers checks the
+manifest lists of those tables together, at most
+`lakehouse.catalog_concurrency` at a time, before its executor starts
+(`reader_scope.c`; `reuse/validate/lists.rs`). A planning cycle notes with
+each answer the list of the snapshot it planned, from its walk or from the
+statistics memo. A scan of the statement that opens within two seconds of the
+check of its list, through the same handle, uses the stored list the provider
+confirmed and sends no request of its own. A scan that opens later asks.
+
+**What does not change.** Every handle still asks about every list it reads:
+the request is the scan's own, through the statement's handle, with its
+credentials and the same comparison. Only its moment moves, from the scan's
+opening to at most two seconds before it. A list that is gone, has changed or
+cannot be checked is left to its scan, which asks again and fails, or loads
+the table again, as before.
+
+**Why two seconds.** The answer about the list is what tells a scan that
+another engine expired the snapshot, so that it loads the table again. A
+portal bound earlier, a cursor, or a scan that waits for another input of its
+join may open long after the statement started, and must still find out:
+`table-answers-other-engine-check.py` (`expired_after_planning_two`) expires
+both tables between a portal's Bind and its Execute. What remains is an expiry
+that falls between the early check and a scan that opens within those two
+seconds. That read fails on a data file that is gone, as one does whose files
+expire just after its scan opened.
+
+**Which lists.** Those the backend stored earlier, with
+`lakehouse.reuse_metadata` in an automatic mode and the block cache on. A list
+that must be fetched is fetched by its scan. A kept answer that the statement
+may not use names no list. Fewer than two lists, a concurrency of 1, a
+statement that adopted nothing (a cached plan run again, a bare `EXPLAIN`, a
+parallel worker) and a bound or scoped table send nothing early.
+
+**What it can cost.** One small request for each list whose scan never opens,
+such as a scan in a branch the executor does not reach, or opens later than
+two seconds after the check, and one for each list whose check failed, because
+its scan repeats it. The host's interrupt
+probe ends the wave as it ends a catalog batch. DEBUG1 reports it:
+`lakehouse: checked N manifest lists together (C at a time)`.
+No time is claimed here: none has been measured.
+[Wave](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate/lists.rs) ·
+[Host](../../src/backend/access/lakehouse/reader_scope.c)
 
 ### Table answers across statements · 2026-12-22
 
@@ -1281,7 +1333,9 @@ can answer it with other content (§1), so every handle asks about it as
 before. The common catalogs and engines write a UUID into the name.
 
 **The manifest list is always asked about.** Each handle that reads a table
-sends one small request for the snapshot's manifest list, whatever its age.
+sends one small request for the snapshot's manifest list, whatever its age;
+a statement over several tables may send them together (§4, "The manifest
+lists of one statement").
 An engine that expires a snapshot deletes that list, so a statement that
 starts from a kept table answer, or from the one its planning received,
 still finds out, and loads the table again (§4, "A kept answer fails no

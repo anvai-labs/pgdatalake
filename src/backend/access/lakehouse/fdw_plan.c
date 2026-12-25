@@ -624,7 +624,8 @@ lakehouse_fdw_plan_guc_init(void)
 	DefineCustomIntVariable("lakehouse.catalog_concurrency",
 							"Maximum table lookups one statement has in flight at once.",
 							"When a query level over several lakehouse tables is planned, their catalog lookups are sent together, this many at a time; "
-							"each table's statistics walk then takes its answer. The requests are the walks' own. One sends them one after another.",
+							"each table's statistics walk then takes its answer. When the plan runs, the checks of its tables' stored manifest lists are sent together too. "
+							"The requests are the walks' and the scans' own. One sends them one after another.",
 							&lakehouse_catalog_concurrency,
 							PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT, 1, PG_DATALAKE_CATALOG_CONCURRENCY_MAX,
 							PGC_USERSET, 0, NULL, NULL, NULL);

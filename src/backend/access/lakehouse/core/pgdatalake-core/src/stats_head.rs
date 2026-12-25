@@ -53,6 +53,8 @@ pub struct TableStats {
     /// recreated is another table, whatever pointer it answers.
     pub table_uuid: Uuid,
     pub snapshot_id: i64,
+    /// That snapshot's manifest list, for the statement that runs the plan.
+    pub manifest_list: String,
     /// The data files' record count.
     pub rows: i64,
     /// Per schema field, in schema order: the field's name and its metrics.
@@ -65,6 +67,7 @@ pub(crate) fn compose(
     schema: &Schema,
     metadata_location: String,
     table_uuid: Uuid,
+    manifest_list: String,
 ) -> TableStats {
     let files: Vec<&crate::manifest::DataFile> =
         plan.tasks.iter().map(|t| &t.entry.data_file).collect();
@@ -80,6 +83,7 @@ pub(crate) fn compose(
         metadata_location,
         table_uuid,
         snapshot_id: plan.snapshot_id,
+        manifest_list,
         rows,
         fields,
     }
@@ -286,6 +290,7 @@ mod tests {
             metadata_location: pointer.into(),
             table_uuid: UUID,
             snapshot_id,
+            manifest_list: String::new(),
             rows: snapshot_id,
             fields: Vec::new(),
         }

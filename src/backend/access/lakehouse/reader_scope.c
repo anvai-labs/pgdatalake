@@ -668,10 +668,30 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 	PG_END_TRY();
 }
 
+/*
+ * Every scan asks the provider about its table's manifest list. Those of the
+ * plan the statement adopted are known here: send their checks together.
+ */
+static void
+check_plan_lists(void)
+{
+	int			sent;
+
+	sent = pg_datalake_core_plan_lists_check(lakehouse_catalog_concurrency,
+											 lakehouse_read_interrupted);
+	if (sent < 0)
+		CHECK_FOR_INTERRUPTS();
+	else if (sent > 0)
+		ereport(DEBUG1,
+				(errmsg("lakehouse: checked %d manifest lists together (%d at a time)",
+						sent, lakehouse_catalog_concurrency)));
+}
+
 static void
 reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 {
 	uint64		statement = 0;
+	bool		adopted = false;
 
 	/*
 	 * Enter the statement's scope before the executor starts, running: a scan
@@ -696,7 +716,10 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	 * received (spec 23 §4); any other executor start ends them.
 	 */
 	if (statement != 0 && lakehouse_plan_is_fresh(queryDesc->plannedstmt))
+	{
 		pg_datalake_core_plan_loads_adopt();
+		adopted = true;
+	}
 	else
 	{
 		(void) lakehouse_plan_is_fresh(NULL);
@@ -704,6 +727,8 @@ reader_scope_exec_start(QueryDesc *queryDesc, int eflags)
 	}
 	PG_TRY();
 	{
+		if (adopted && lakehouse_catalog_concurrency > 1)
+			check_plan_lists();
 		if (prev_scope_start_hook)
 			prev_scope_start_hook(queryDesc, eflags);
 		else
