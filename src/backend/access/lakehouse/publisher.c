@@ -257,8 +257,8 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
-	ret = SPI_execute("SELECT count(*) FROM pg_stat_activity"
-					  " WHERE backend_type = 'lakehouse publisher'",
+	ret = SPI_execute("SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity"
+					  " WHERE backend_type OPERATOR(pg_catalog.=) 'lakehouse publisher'",
 					  true, 0);
 	if (ret == SPI_OK_SELECT && SPI_processed > 0)
 	{
@@ -386,6 +386,9 @@ lakehouse_publisher_main(Datum main_arg)
 	pqsignal(SIGTERM, publisher_sigterm);
 	BackgroundWorkerUnblockSignals();
 	BackgroundWorkerInitializeConnection(dbname, NULL, 0);
+
+	/* as in autovacuum: the queries of the worker use a fixed search_path */
+	SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_SUSET, PGC_S_OVERRIDE);
 
 	while (!got_sigterm)
 	{
@@ -779,21 +782,17 @@ flip_published(Oid relid, int64 snap, const char *ids_csv, int expected,
 static int
 internal_exec(const char *table, const char *sql, bool read_only)
 {
-	Oid			save_userid;
-	int			save_sec_context;
+	LakehouseOwnerScope owner;
 	volatile int ret = -1;
 
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(capture_table_owner(table),
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_RESTRICTED_OPERATION);
+	lakehouse_enter_owner(&owner, table);
 	PG_TRY();
 	{
 		ret = SPI_execute(sql, read_only, 0);
 	}
 	PG_FINALLY();
 	{
-		SetUserIdAndSecContext(save_userid, save_sec_context);
+		lakehouse_leave_owner(&owner);
 	}
 	PG_END_TRY();
 	return ret;
@@ -864,7 +863,7 @@ ledger_identity(void)
 	bool		isnull;
 	Datum		id;
 
-	ret = SPI_execute("SELECT lakehouse.ledger_identity()::text", false, 0);
+	ret = SPI_execute("SELECT lakehouse.ledger_identity()::pg_catalog.text", false, 0);
 	if (ret != SPI_OK_SELECT || SPI_processed != 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_IO_ERROR),
@@ -1547,7 +1546,10 @@ publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
 {
 	Relation	rel = table_open(relid, AccessShareLock);
 	LakehouseWriteEntry *entry = palloc(sizeof(*entry));
+	int			guc_level = NewGUCNestLevel();
 
+	/* the queries of a publish use a fixed search_path, whoever calls it */
+	RestrictSearchPath();
 	*entry = *get_write_entry(rel);
 	entry->ws = NULL;
 	PG_TRY();
@@ -1559,6 +1561,7 @@ publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
 		if (entry->ws != NULL)
 			pg_datalake_write_free(entry->ws);
 		pfree(entry);
+		AtEOXact_GUC(false, guc_level);
 	}
 	PG_END_TRY();
 	table_close(rel, AccessShareLock);

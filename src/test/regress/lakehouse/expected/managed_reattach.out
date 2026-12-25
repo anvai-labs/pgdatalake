@@ -58,7 +58,7 @@ SELECT count(*) FROM reattach_u;
 ERROR:  managed table reattach_u has no lakehouse identity
 DETAIL:  A managed table reads and writes through the identity lakehouse.attach_table records for it; a logical restore does not carry that row.
 HINT:  SELECT lakehouse.attach_table('reattach_u'::regclass, 'namespace.table_name', 'server_name');
-CONTEXT:  SQL statement "SELECT count(*) FROM public.reattach_u"
+CONTEXT:  SQL statement "SELECT pg_catalog.count(*) FROM public.reattach_u"
 -- One call: the record is attached with its own server, and the ledger's
 -- identity kept (it holds segments).  The tables of other tests are
 -- attached already and skipped silently.

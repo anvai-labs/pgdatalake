@@ -170,6 +170,7 @@ echo "remote tables created: $REMTBL_IN, $REMTBL_OUT (0 snapshots each) OK"
 psql_run -q <<EOF
 DROP TABLE IF EXISTS pub_scope_in CASCADE;
 DROP TABLE IF EXISTS pub_scope_out CASCADE;
+DROP OPERATOR IF EXISTS public.= (oid, integer);
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
 DROP FOREIGN DATA WRAPPER IF EXISTS pubscope_wrapper CASCADE;
 CREATE FOREIGN DATA WRAPPER pubscope_wrapper
@@ -181,6 +182,10 @@ CREATE SERVER pubscope_srv FOREIGN DATA WRAPPER pubscope_wrapper
 CREATE USER MAPPING FOR CURRENT_USER SERVER pubscope_srv
     OPTIONS (s3_access_key 'lakehouse-test',
              s3_secret_key 'lakehouse-test-password');
+-- the worker's queries use a fixed search_path and never meet this operator
+CREATE OR REPLACE FUNCTION public.pub_scope_trap(oid, integer) RETURNS boolean LANGUAGE plpgsql AS
+    'BEGIN RAISE EXCEPTION ''an internal query used the session''''s search_path''; END';
+CREATE OPERATOR public.= (FUNCTION = public.pub_scope_trap, LEFTARG = oid, RIGHTARG = integer);
 -- the ONLY difference between the two tables is the opt-in
 CREATE TABLE pub_scope_in (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged', auto_publish = 'on');
@@ -258,6 +263,7 @@ echo "manual publish_staged drains the unset table: 1 append of 1 record OK"
 
 psql_run -q <<EOF
 DROP TABLE pub_scope_in, pub_scope_out CASCADE;
+DROP FUNCTION public.pub_scope_trap CASCADE;
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
 EOF
 rest drop "$REMTBL_IN"

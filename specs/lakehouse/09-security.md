@@ -108,7 +108,14 @@ schema dumps, and plain catalog reads. Therefore:
   is read as the LEDGER table's owner (the extension owner, not the user
   table's owner) under a local user switch with restricted operations, so
   a grantee without privileges on the `lakehouse` schema can still select
-  through a view. Both faces now resolve identity identically. In a
+  through a view. Every query of a scan, a write or the publisher that runs as the
+  owner of an internal table goes through one switch
+  (`lakehouse_enter_owner`), which also fixes `search_path` to
+  `pg_catalog, pg_temp`, as core does for maintenance commands. The scan
+  statistics and the telemetry have a switch of their own that does the same.
+  The publisher worker and a publish by hand fix the path too, and a query
+  in the C code that runs as its caller names `pg_catalog` itself.
+  Both faces now resolve identity identically. In a
   parallel scan (spec 22 follow-up Slice 2) the leader's exported plan
   deliberately carries no object-store credentials — it lives in shared
   memory — so a worker resolves the checked role's `USER MAPPING` itself

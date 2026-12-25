@@ -202,6 +202,18 @@ extern void lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishi
 extern void open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 extern void register_publisher_worker(void);
 extern Oid	capture_table_owner(const char *name);
+
+/* What lakehouse_leave_owner restores. */
+typedef struct LakehouseOwnerScope
+{
+	Oid			userid;
+	int			sec_context;
+	int			guc_level;
+} LakehouseOwnerScope;
+
+extern void lakehouse_enter_owner(LakehouseOwnerScope *scope, const char *table);
+extern void lakehouse_change_owner(const LakehouseOwnerScope *scope, const char *table);
+extern void lakehouse_leave_owner(const LakehouseOwnerScope *scope);
 extern void install_lakehouse_managed_scan(void);
 extern void install_lakehouse_managed_ctid(void);
 extern void install_lakehouse_managed_trigger(void);
