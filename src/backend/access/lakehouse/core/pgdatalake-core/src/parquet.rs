@@ -8772,6 +8772,12 @@ mod tests {
         ] {
             assert_eq!(far(&file(order, None), false, false), unknown);
             assert_eq!(far(&file(order, None), true, false), no);
+            for (min, max) in [(true, false), (false, true)] {
+                let one = bounds(b"a", b"b", false, false)
+                    .with_min_is_exact(min)
+                    .with_max_is_exact(max);
+                assert_eq!(truth(&file(order, None), one, "eq", "z"), unknown);
+            }
         }
         assert_eq!(far(&file(Some(typed), None), false, false), no);
 
