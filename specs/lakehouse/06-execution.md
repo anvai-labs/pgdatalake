@@ -472,7 +472,11 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 - **partition columns** (planner-aware, auto-detected from spec),
 - **Parquet column statistics** (NDV/min/max/null-count),
 - **Iceberg SortOrder** (range-scan benefit, merge-friendly compaction),
-- v2: secondary index properties via Puffin `bloom` filters per column.
+- **Parquet Bloom filters** in the data file, for equality on whole numbers
+  ([02g](modules/02g-predicate-evidence.md)); writing them is proposed in
+  [05e](modules/05e-parquet-auxiliary-data.md). *(Superseded 2026-12-25: filters
+  per column in Puffin side files. A side file needs its own invalidation, and
+  the standard place in the data file serves every engine.)*
 
 `CREATE INDEX` on a USING lakehouse FORMAT iceberg table → ERROR with hint listing the above.
 `ANALYZE` refreshes pg_statistic from Parquet metadata + sample rows (doc 08).
