@@ -293,6 +293,69 @@ def check_cursor_identity(db, headers):
         run("ROLLBACK")
 
 
+def check_row_memory(db):
+    """A scan keeps the values of one row, not of every row it has returned."""
+    login = import_module("scoped-read-check").login
+    # This one has published nothing: its rows come from the ledger.
+    sql(db, f"""
+        CREATE TABLE waiting (score bigint, label text) USING lakehouse WITH (write_mode='staged');
+        SELECT lakehouse.attach_table('waiting', '{db}.events', 'catalog');
+        INSERT INTO waiting SELECT g, 'waiting' FROM generate_series(1, 60000) g;
+    """)
+    used = "SELECT sum(total_bytes) FROM pg_backend_memory_contexts"
+    with login(db, os.environ["PGUSER"]) as run:
+        for table in ("events", "waiting"):
+            run("BEGIN")
+            run(SERIAL + f"DECLARE c CURSOR FOR SELECT label FROM {table}")
+            run("MOVE 10 FROM c")
+            before = int(run(used)[0])
+            run("MOVE 50000 FROM c")
+            grown = int(run(used)[0]) - before
+            assert grown < 512 * 1024, (table, grown)
+            assert len(run("FETCH 1 FROM c")) == 1, table
+            run("COMMIT")
+    sql(db, "DROP TABLE waiting")
+
+
+def check_builder_released(db):
+    """ANALYZE of a parent table reads every child in one memory context: what a
+    child's reader needed is gone when the next step runs."""
+    login = import_module("scoped-read-check").login
+    sql(db, f"""
+        CREATE FUNCTION left_over(bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
+        BEGIN
+            IF EXISTS (SELECT FROM pg_backend_memory_contexts WHERE name LIKE 'lakehouse row%') THEN
+                RAISE EXCEPTION 'a row builder is left';
+            END IF;
+            RETURN $1;
+        END $$;
+        CREATE TABLE sampled (LIKE events) PARTITION BY RANGE (score);
+        CREATE FOREIGN TABLE sampled_foreign PARTITION OF sampled FOR VALUES FROM (minvalue) TO (0)
+            SERVER catalog OPTIONS (table '{db}.events');
+        ALTER TABLE sampled ATTACH PARTITION events DEFAULT;
+        CREATE STATISTICS sampled_probe ON (left_over(score)) FROM sampled;
+    """)
+    with login(db, os.environ["PGUSER"]) as run:
+        run("SET default_statistics_target = 1")
+        run("ANALYZE sampled")
+        assert run("SELECT count(*) FROM pg_stats_ext_exprs WHERE statistics_name = 'sampled_probe'") == ["1"]
+    sql(db, "ALTER TABLE sampled DETACH PARTITION events; DROP TABLE sampled; DROP FUNCTION left_over")
+
+
+def check_every_batch_judged(db):
+    """A value too large for its column is an error in a later batch too: how a
+    column is converted is chosen for each batch."""
+    login = import_module("scoped-read-check").login
+    sql(db, f"CREATE FOREIGN TABLE narrow (score smallint) SERVER catalog OPTIONS (table '{db}.events')")
+    with login(db, os.environ["PGUSER"]) as run:
+        run("BEGIN")
+        run(SERIAL + "DECLARE c CURSOR FOR SELECT score FROM narrow")
+        assert len(run("FETCH 10 FROM c")) == 10
+        run("MOVE ALL FROM c", "22003")
+        run("ROLLBACK")
+    sql(db, "DROP FOREIGN TABLE narrow")
+
+
 def check_cursor_overlay(db, calls, route, total):
     """A matched pair of updates changes neither COUNT nor SUM."""
     last = total - 1
@@ -393,6 +456,9 @@ def exercise(db, directory):
         serial_pushed = sql(db, SERIAL + PUSHED)
         assert serial_pushed.split("|")[0] == str(per_label), serial_pushed
 
+        check_row_memory(db)
+        check_every_batch_judged(db)
+        check_builder_released(db)
         check_cursor_identity(db, auth_headers)
         receipt["cursor_checked_role_across_rescan"] = True
         check_cursor_overlay(db, calls, route, total)

@@ -113,7 +113,7 @@ foreign_columns_native(PlanState *node)
 
 	for (int i = 0; i < desc->natts; i++)
 	{
-		if (scan->slot_index[i] >= 0 &&
+		if (scan->row.slot_index[i] >= 0 &&
 			!lakehouse_join_filter_column_native(TupleDescAttr(desc, i)->atttypid))
 			return false;
 	}

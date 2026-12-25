@@ -31,8 +31,8 @@ row and batch decoding, including equality-delete matching. A hint on a
 physical INT64 remains insufficient to bind an Iceberg date by field ID.
 
 The reader hoists Arrow array downcasts out of per-row loops, and the scan
-fills its slot with `ExecStoreVirtualTuple` over the compact projected-column
-list (`proj_attnos`) in a per-row `row_cxt` arena instead of forming a heap
+fills its slot with `ExecStoreVirtualTuple` over the compact list of the columns
+read, in memory that holds one row (`row_builder.c`), instead of forming a heap
 tuple across all table attributes. Datums live until the executor's next
 fetch, as they did before. Two things a virtual slot changes for a lakehouse
 foreign table: reading a transaction system column (`xmin`, `cmin`, `xmax`,

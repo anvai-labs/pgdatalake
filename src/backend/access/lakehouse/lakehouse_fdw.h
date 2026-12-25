@@ -19,6 +19,7 @@
 #include "reader_quals.h"
 #include "batch_fill.h"
 #include "batch_source.h"
+#include "row_builder.h"
 #include "scan_report.h"
 #include "lib/stringinfo.h"
 
@@ -90,13 +91,11 @@ typedef struct LakehouseExecState
 	PgDatalakeCacheStats cache_at_begin;	/* block-cache counters at Begin */
 	LakehouseSlotProfile slot_profile;
 	uint64		rescan_calls;
-	int			projected_fields;
 	LakehouseReadPolicy policy; /* the settings at Begin */
 
 	/* The runtime join filter (join_filter.c), this scan's own. */
 	LakehouseJoinFilter join;
 	LakehouseFileOpen file_open;
-	char	   *projection_csv; /* visible attribute names, comma-joined */
 
 	/*
 	 * THIS node's parallel coordination (13-review #7): per-executor-node,
@@ -112,19 +111,13 @@ typedef struct LakehouseExecState
 	 * serialization and filled from another.
 	 */
 	char	   *plan_json;
-	int			natts;
-	FmgrInfo   *in_funcs;		/* per visible attribute */
-	Oid		   *typioparams;
-	int		   *slot_index;		/* attribute slot per projection column */
-	int		   *proj_attnos;	/* compact list of projected attribute indices */
+	LakehouseRowBuilder row;
 
 	/*
 	 * The next live row of the source's batch. Datums are built directly from
 	 * its columns (batch_fill.c).
 	 */
 	uint64		batch_cursor;
-	LakehouseBatchMap *maps;	/* per visible attribute */
-	MemoryContext row_cxt;		/* per-row varlena arena for virtual slots */
 
 	LakehouseJoinCounts *capture;
 	bool		capture_eof;

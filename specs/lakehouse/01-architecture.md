@@ -259,6 +259,10 @@ in that directory is authoritative. In outline:
   managed and the foreign scan both read through it.
   `helper_source.c` is an optional provider behind it that decodes on CPU
   helper threads. The scan above does not know which one served a batch.
+- `row_builder.c` turns a batch into the values of a row: the columns read, the
+  conversion of each and the memory of the current row. The managed scan, the
+  foreign scan and foreign `ANALYZE` each hold a builder and delegate to it. A
+  row's visibility, TID and slot stay with the reader.
 - `agg_pullup.c`, `count_exists.c`, `reader_quals.c`, `cte_pivot.c`,
   `grouped_membership.c` and `planner_rewrites.c` are the planner rewrites.
 

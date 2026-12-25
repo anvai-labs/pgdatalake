@@ -1920,7 +1920,7 @@ bool
 lakehouse_scan_projection_exact(LakehouseExecState *scan, TupleDesc desc)
 {
 	return lakehouse_session_projection_exact(scan->session, desc,
-											  scan->proj_attnos, scan->projected_fields);
+											  scan->row.attnos, scan->row.ncolumns);
 }
 
 /*
