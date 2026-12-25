@@ -25,6 +25,7 @@ pub(crate) use super::identity::{bound_handle_key, fingerprint, handle_key};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::catalog::metadata::{Schema, TableMetadata};
@@ -78,9 +79,10 @@ thread_local! {
 pub(crate) struct PlannedLoad {
     pub(crate) pointer: String,
     pub(crate) s3: S3Options,
-    /// Whether the backend had kept it from an earlier statement, and the
-    /// catalog did not give it to this cycle.
-    pub(crate) kept: bool,
+    /// [`PointerSource::Kept`] when the backend had kept it from an earlier
+    /// statement, [`PointerSource::Planned`] when the catalog gave it to this
+    /// cycle.
+    pub(crate) source: PointerSource,
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
@@ -135,15 +137,23 @@ pub(crate) struct CatalogBootstrap {
     pub(crate) rest: RestCatalog,
 }
 
-/// Where a statement had the pointer it observed a table at.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where a statement had the pointer it observed a table at. An answer to
+/// another request than the statement's own carries the time that request was
+/// about to be sent, so its age is never understated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PointerSource {
     /// The catalog's answer to the statement's own request.
     Asked,
     /// The catalog's answer to the planning cycle: as old as the plan.
-    Planned,
+    Planned(Instant),
     /// An answer the backend had kept.
-    Kept,
+    Kept(Instant),
+}
+
+impl PointerSource {
+    pub(crate) fn is_kept(self) -> bool {
+        matches!(self, Self::Kept(_))
+    }
 }
 
 /// One table as a statement observed it.
@@ -173,13 +183,17 @@ impl TableObservation {
     /// Whether the catalog may name a newer pointer: this one came from an
     /// answer the backend had kept.
     pub(crate) fn kept(&self) -> bool {
-        self.source == PointerSource::Kept
+        self.source.is_kept()
     }
 
     /// Whether the statement asked the catalog for the pointer itself. The
     /// table may have been replaced since any other answer.
     pub(crate) fn asked(&self) -> bool {
         self.source == PointerSource::Asked
+    }
+
+    pub(crate) fn source(&self) -> PointerSource {
+        self.source
     }
 
     pub(crate) fn schema(&self) -> Result<Schema, StorageError> {
@@ -469,11 +483,20 @@ pub(crate) fn leave_plan() {
 /// the table's observation key (spec 23 §4): only in a sharing planning
 /// cycle the host runs with no statement running, the one that plans the
 /// statement that starts next.
-pub(crate) fn remember_plan_load(key: [u8; 32], pointer: String, s3: S3Options, kept: bool) {
+pub(crate) fn remember_plan_load(
+    key: [u8; 32],
+    pointer: String,
+    s3: S3Options,
+    source: PointerSource,
+) {
     if in_a_statement() || !plan_open() {
         return;
     }
-    let load = Arc::new(PlannedLoad { pointer, s3, kept });
+    let load = Arc::new(PlannedLoad {
+        pointer,
+        s3,
+        source,
+    });
     with_plan(|scope| {
         if scope.loads.len() < CAPACITY {
             scope.loads.insert(key, load);
@@ -531,7 +554,7 @@ pub(crate) fn adopt_plan_loads() {
         if scope.writes {
             // its plan was made as a writing one's, which keeps none; this
             // does not depend on the host having said so twice
-            scope.loads.retain(|_, load| !load.kept);
+            scope.loads.retain(|_, load| !load.source.is_kept());
         }
     });
 }
@@ -552,7 +575,7 @@ pub(crate) fn take_plan_load(key: &[u8; 32]) -> Option<Arc<PlannedLoad>> {
     }
     with_scope(|scope| scope.loads.remove(key))
         .flatten()
-        .filter(|load| !(load.kept && must_ask()))
+        .filter(|load| !(load.source.is_kept() && must_ask()))
 }
 
 /// The sharing scope of the planning cycles the host is in, if it shares.

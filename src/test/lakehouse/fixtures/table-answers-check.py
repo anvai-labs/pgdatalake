@@ -14,6 +14,7 @@ ledger (lakehouse.request_stats()).
   another backend or from the backend itself) ends every kept answer at once:
   the long-lived backend reads it in its next statement.
 - Changing the setting drops what was kept.
+- EXPLAIN ANALYZE says where each scan had its table's answer, and its age.
 - Within lakehouse.validation_max_age (spec 23 §6) a statement also sends the
   object store no check of the metadata it stored but the manifest list's,
   whether or not the catalog was asked; a commit of this instance, a statement that writes, and the age
@@ -110,6 +111,36 @@ def metadata_checks(run, name, receipt):
     run("RESET lakehouse.validation_max_age")
 
 
+def explained_answers(run, receipt):
+    """What EXPLAIN ANALYZE says of where a scan had its table's answer."""
+    def answer(statement="SELECT k FROM events", options="ANALYZE"):
+        lines = run(f"EXPLAIN ({options}, FORMAT JSON) {statement}")
+        node = json.loads("\n".join(lines))[0]["Plan"]
+        while "Plans" in node:
+            node = node["Plans"][0]
+        assert node["Node Type"] == "Foreign Scan", node
+        return node.get("Iceberg table answer"), node.get("Iceberg table answer age")
+
+    run("SET lakehouse.table_max_age = 0")
+    planned = answer()
+    assert planned[0] == "planned" and 0 <= planned[1] < 300_000, planned
+    # A plan made earlier: its later runs ask the catalog themselves.
+    run("SET plan_cache_mode = force_generic_plan")
+    run("PREPARE again AS SELECT k FROM events")
+    run("EXECUTE again")
+    fetched = answer("EXECUTE again")
+    assert fetched == ("fetched", None), fetched
+    run("RESET plan_cache_mode")
+    run("SET lakehouse.table_max_age = '5min'")
+    assert answer()[0] == "planned", "a new age starts with nothing kept"
+    run("SELECT pg_sleep(1.1)")
+    cached = answer()
+    assert cached[0] == "cached" and 1_100 <= cached[1] < 300_000, cached
+    assert answer(options="ANALYZE, TIMING OFF") == ("cached", None)
+    assert answer(options="VERBOSE") == (None, None), "only a run has an answer"
+    receipt["explain"] = {"planned": planned[0], "fetched": fetched[0], "cached": cached[0]}
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the table answers fixture requires Python assertions")
@@ -187,6 +218,7 @@ def main():
                                       "fresh": fresh[1], "after_other_backend": after[1],
                                       "after_own_commit": own[1]}
                 metadata_checks(run, name, receipt)
+                explained_answers(run, receipt)
             print(json.dumps(receipt), flush=True)
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")

@@ -74,6 +74,13 @@ struct LakehouseScanReport
 	uint64		files_pruned;
 	uint64		tasks;
 
+	/*
+	 * Where the scan had its table's catalog answer, and, for a planned or
+	 * cached one, its age when the scan opened (spec 23, section 4).
+	 */
+	PgDatalakeTableAnswer table_answer;
+	uint64		table_answer_age_ms;
+
 	/* What the run did. */
 	bool		counts_rescans;
 	uint64		rescan_calls;
@@ -101,7 +108,10 @@ extern void lakehouse_scan_report_explain_counts(const LakehouseScanReport *repo
 extern void lakehouse_scan_report_explain_join(const LakehouseScanReport *report,
 											   ExplainState *es);
 
-/* The files examined and pruned, and the task count. */
+/*
+ * The files examined and pruned, the task count, and under ANALYZE where the
+ * table's catalog answer came from.
+ */
 extern void lakehouse_scan_report_explain_plan(const LakehouseScanReport *report,
 											   ExplainState *es);
 

@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::catalog::metadata::SnapshotSelector;
 use crate::catalog::rest::{RestCatalog, RestError, StaticToken, TokenProvider};
@@ -310,7 +311,7 @@ impl TableReader {
         keep: Option<[u8; 32]>,
     ) -> Result<(LoadTableResult, S3Options, Arc<TableObservation>), StorageError> {
         let observed = self.observation_key(namespace, table);
-        let kept = observed.as_ref().is_some_and(table_answers::holds);
+        let kept = observed.as_ref().and_then(table_answers::held_since);
         let (lt, s3) = self.load(namespace, table)?;
         let source = Self::kept_or_asked(kept);
         match Self::observe_loaded(&lt.metadata_location, &s3, keep, source) {
@@ -321,7 +322,7 @@ impl TableReader {
                 if let Some(observed) = observed.as_ref() {
                     table_answers::forget(observed);
                 }
-                if !kept {
+                if kept.is_none() {
                     return Err(error);
                 }
                 let (lt, s3) = self.load(namespace, table)?;
@@ -445,14 +446,10 @@ impl TableReader {
         Ok(config)
     }
 
-    /// The source of a load's pointer: the answer the backend had `kept`, or
-    /// the catalog's.
-    fn kept_or_asked(kept: bool) -> scope::PointerSource {
-        if kept {
-            scope::PointerSource::Kept
-        } else {
-            scope::PointerSource::Asked
-        }
+    /// The source of a load's pointer: the answer the backend had `kept`
+    /// since then, or the catalog's.
+    fn kept_or_asked(kept: Option<Instant>) -> scope::PointerSource {
+        kept.map_or(scope::PointerSource::Asked, scope::PointerSource::Kept)
     }
 
     /// The table as this statement observed it, from a load already made:
@@ -496,20 +493,15 @@ impl TableReader {
         // (spec 23 §4); the metadata is read here all the same. A pointer
         // that cannot be read any more is asked for afresh.
         if let Some(planned) = key.as_ref().and_then(scope::take_plan_load) {
-            let source = if planned.kept {
-                scope::PointerSource::Kept
-            } else {
-                scope::PointerSource::Planned
-            };
             if let Ok(observation) =
-                Self::observe_loaded(&planned.pointer, &planned.s3, key, source)
+                Self::observe_loaded(&planned.pointer, &planned.s3, key, planned.source)
             {
                 return Ok(observation);
             }
             // No check of stored metadata counts any more (spec 23 §6), and
             // the backend's own copy may still name the same pointer.
             crate::reuse::metadata_age::end_all();
-            if let Some(key) = key.as_ref().filter(|_| planned.kept) {
+            if let Some(key) = key.as_ref().filter(|_| planned.source.is_kept()) {
                 table_answers::forget(key);
             }
         }
@@ -584,12 +576,18 @@ impl TableReader {
         let batched = self
             .observation_key(namespace, table)
             .and_then(|observed| scope::take_batched_load(&observed));
-        // whether the answer below is one the backend kept, not one the
+        // since when the backend has kept the answer below; none for one the
         // catalog gives now
-        let was_kept = batched.is_none()
-            && self
-                .observation_key(namespace, table)
-                .is_some_and(|observed| table_answers::holds(&observed));
+        let was_kept = if batched.is_none() {
+            self.observation_key(namespace, table)
+                .and_then(|observed| table_answers::held_since(&observed))
+        } else {
+            None
+        };
+        // what the catalog gives this cycle is no older than this
+        let asked_at = batched
+            .as_ref()
+            .map_or_else(Instant::now, |batched| batched.asked.at());
         let (lt, s3) = match batched {
             Some(batched) => match batched.answer {
                 Ok(lt) => {
@@ -628,7 +626,11 @@ impl TableReader {
         // pointer and the storage options. It reads the metadata itself, so
         // the answer's copy of the metadata is not kept.
         if let Some(observed) = self.observation_key(namespace, table) {
-            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone(), was_kept);
+            let source = was_kept.map_or(
+                scope::PointerSource::Planned(asked_at),
+                scope::PointerSource::Kept,
+            );
+            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone(), source);
         }
         // A catalog that carries the metadata in its answer names the table
         // here; one that does not leaves the pointer to decide.
@@ -656,12 +658,14 @@ impl TableReader {
                 if let Some(observed) = self.observation_key(namespace, table) {
                     table_answers::forget(&observed);
                 }
-                if !was_kept {
+                if was_kept.is_none() {
                     return Err(error);
                 }
+                let asked_at = Instant::now();
                 let (lt, s3, observation) = self.load_observed(namespace, table, None)?;
                 if let Some(observed) = self.observation_key(namespace, table) {
-                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3, false);
+                    let source = scope::PointerSource::Planned(asked_at);
+                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3, source);
                 }
                 let plan = observation.plan(selector, None)?;
                 (lt, observation, plan)

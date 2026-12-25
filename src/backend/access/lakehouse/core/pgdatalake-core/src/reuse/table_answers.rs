@@ -107,6 +107,13 @@ pub(crate) struct Asked {
     config_until: Instant,
 }
 
+impl Asked {
+    /// When the request was about to be sent.
+    pub(crate) fn at(&self) -> Instant {
+        self.at
+    }
+}
+
 /// Note what [`remember`] needs, before the request is sent, for the catalog
 /// `catalog` (the lookup's statement key).
 ///
@@ -382,7 +389,14 @@ fn usable(key: &[u8; 32]) -> Option<(String, S3Options)> {
 
 /// Whether a usable answer is kept for `key` (see [`answer`]).
 pub(crate) fn holds(key: &[u8; 32]) -> bool {
-    usable(key).is_some()
+    held_since(key).is_some()
+}
+
+/// When the request behind the usable answer kept for `key` was about to be
+/// sent, or `None` when no usable answer is kept.
+pub(crate) fn held_since(key: &[u8; 32]) -> Option<Instant> {
+    usable(key)?;
+    KEPT.with(|map| map.borrow().get(key).map(|kept| kept.born))
 }
 
 /// Drop the answer kept for `key`: its pointer could not be read, or the
@@ -1089,6 +1103,50 @@ mod tests {
             assert_eq!((read.unwrap(), counters), (43, run));
             // the next round's plan receives its own
             clear();
+        }
+    }
+
+    /// What `EXPLAIN` says of a scan's answer: the statement's own request,
+    /// its planning's, or a kept one, the last two with the time just before
+    /// the request that gave them, also when a plan hands a kept one over.
+    #[test]
+    fn a_scan_knows_where_its_answer_came_from() {
+        use scope::PointerSource::{Asked, Kept, Planned};
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        let source = |id: u64, planned: bool| {
+            if planned {
+                scope::enter_plan();
+                origin.stats_named("", "secret-a", "events").unwrap();
+                scope::leave_plan();
+            }
+            scope::enter(id);
+            if planned {
+                scope::adopt_plan_loads();
+            }
+            let source = origin
+                .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+                .observe(&["analytics"], "events")
+                .map(|observation| observation.source());
+            scope::leave(id);
+            source.unwrap()
+        };
+        assert_eq!(source(100, false), Asked);
+        clear();
+        let before = Instant::now();
+        let first = source(101, true);
+        let after = Instant::now();
+        let Planned(at) = first else {
+            panic!("the planning cycle asked: {first:?}")
+        };
+        assert!(before <= at && at <= after);
+        // kept since that request, whichever way it reaches the scan
+        for planned in [false, true] {
+            let next = source(102, planned);
+            let Kept(at) = next else {
+                panic!("kept from an earlier statement: {next:?}")
+            };
+            assert!(before <= at && at <= after, "planned {planned}");
         }
     }
 
