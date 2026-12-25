@@ -3,6 +3,9 @@
 **2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
 Physical layout and index evidence inform reads across table formats.
 
+**2026-12-25 · Proposed [auxiliary data](05e-parquet-auxiliary-data.md).**
+Bloom filters by property, observed sort order, and what a file carries today.
+
 **Boundary · 2026-12-13.** This emission contract is the starting point
 for the proposed [Anvai Lake I/O Writer](06a-release-contract.md). Keep
 one implementation across host write paths. The Reader kit cannot qualify
