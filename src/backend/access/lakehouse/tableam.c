@@ -41,9 +41,11 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_trigger.h"
 #include "foreign/foreign.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
+#include "commands/trigger.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/storage_xlog.h"
 #include "catalog/storage.h"
@@ -6051,8 +6053,10 @@ static void
 lakehouse_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 					   uint32 options, BulkInsertStateData *bistate)
 {
-	LakehouseWriteEntry *entry = get_write_entry(rel);
+	LakehouseWriteEntry *entry;
 
+	lakehouse_check_row_triggers(rel, TRIGGER_TYPE_INSERT);
+	entry = get_write_entry(rel);
 	slot_getallattrs(slot);
 
 	/*
@@ -6097,6 +6101,7 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	if (nslots <= 0)
 		return;
 
+	lakehouse_check_row_triggers(rel, TRIGGER_TYPE_INSERT);
 	entry = get_write_entry(rel);
 	if (entry->write_mode != LAKEHOUSE_WRITE_MODE_STAGED)
 		open_write_session(entry, tupdesc);
@@ -6128,6 +6133,7 @@ lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 					   uint32 options, Snapshot snapshot, Snapshot crosscheck,
 					   bool wait, TM_FailureData *tmfd)
 {
+	lakehouse_check_row_triggers(rel, TRIGGER_TYPE_DELETE);
 	if (managed_v3_tombstone)
 	{
 		LakehouseTableScanDesc scan = lookup_scan_for_dml(RelationGetRelid(rel));
@@ -6175,6 +6181,7 @@ lakehouse_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 {
 	LakehouseWriteEntry *entry;
 
+	lakehouse_check_row_triggers(rel, TRIGGER_TYPE_UPDATE);
 	slot_getallattrs(slot);
 	capture_tombstone(rel, otid);
 	entry = get_write_entry(rel);
@@ -6569,6 +6576,8 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 																	  pg_datalake_rows_col_text(rows, pcol));
 				slot->tts_isnull[k] = false;
 			}
+			/* a recheck compares it, and may store it (EvalPlanQual) */
+			slot->tts_tid = *tid;
 			lakehouse_store_slot(slot, rel);
 		}
 	}
@@ -7406,6 +7415,7 @@ _PG_init(void)
 		lakehouse_stats_provider_init();
 		install_lakehouse_managed_scan();
 		install_lakehouse_managed_ctid();
+		install_lakehouse_managed_trigger();
 		install_lakehouse_managed_identity();
 		install_lakehouse_managed_ddl();
 		install_lakehouse_telemetry();

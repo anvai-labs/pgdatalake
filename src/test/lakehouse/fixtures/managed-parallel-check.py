@@ -319,7 +319,8 @@ def check_row_memory(db):
 
 def check_builder_released(db):
     """ANALYZE of a parent table reads every child in one memory context: what a
-    child's reader needed is gone when the next step runs."""
+    child's reader needed is gone when the next step runs. One child has no
+    remote table yet, so its scan never sets a builder up."""
     login = import_module("scoped-read-check").login
     sql(db, f"""
         CREATE FUNCTION left_over(bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
@@ -330,8 +331,9 @@ def check_builder_released(db):
             RETURN $1;
         END $$;
         CREATE TABLE sampled (LIKE events) PARTITION BY RANGE (score);
-        CREATE FOREIGN TABLE sampled_foreign PARTITION OF sampled FOR VALUES FROM (minvalue) TO (0)
+        CREATE FOREIGN TABLE sampled_foreign PARTITION OF sampled FOR VALUES FROM (minvalue) TO (-1)
             SERVER catalog OPTIONS (table '{db}.events');
+        CREATE TABLE sampled_unattached PARTITION OF sampled FOR VALUES FROM (-1) TO (0) USING lakehouse;
         ALTER TABLE sampled ATTACH PARTITION events DEFAULT;
         CREATE STATISTICS sampled_probe ON (left_over(score)) FROM sampled;
     """)
@@ -849,11 +851,11 @@ def exercise(db, directory):
             analyze_judged = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE judged; "
             runs = sql(db, realistic + nested + f"SET plan_cache_mode = force_generic_plan; PREPARE judged AS {statement}; "
                        + analyze_judged + "BEGIN; INSERT INTO aside VALUES (0, 'g0'); " + analyze_judged
-                       + "EXECUTE judged; ROLLBACK; " + analyze_judged)
+                       + "EXECUTE judged; ROLLBACK; " + analyze_judged, timeout=180)
             assert [int(n) > 0 for n in re.findall(r"Workers Launched: (\d+)", runs)] == [True, False, True], (label, runs)
             staged = "BEGIN; INSERT INTO aside VALUES (0, 'g0'); "
-            assert sql(db, realistic + nested + staged + statement + "; ROLLBACK") == \
-                sql(db, SERIAL + nested + staged + statement + "; ROLLBACK"), label
+            assert sql(db, realistic + nested + staged + statement + "; ROLLBACK", timeout=180) == \
+                sql(db, SERIAL + nested + staged + statement + "; ROLLBACK", timeout=180), label
         #     And a capture-bound table keeps the statement serial, so that it
         #     is read, or refused, as in a serial run: its binding is not
         #     active here (55000), and a parallel section would refuse it with

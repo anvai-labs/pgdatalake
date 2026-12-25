@@ -487,16 +487,16 @@ def exercise(db, adapter, endpoint, requests, catalog_replies, role, restart_dir
         message = refused(db, statement, "42703", "does not exist")
         assert "tombstone" not in message, message
     assert not requests, requests
-    # The guard decides the constraint's type: a CHECK and a FOREIGN KEY,
-    # the only other kinds a capture-bound table can hold (NOT VALID; a
-    # validated one needs the table scan the bound path refuses, an index
-    # the access method refuses), are added and dropped with the tombstone
-    # still pending.
+    # The guard decides the constraint's type: a CHECK and a FOREIGN KEY, the
+    # only other kinds a capture-bound table can hold (the CHECK NOT VALID, as
+    # a validated one needs the table scan the bound path refuses; the key NOT
+    # ENFORCED, as the access method refuses an enforced one, and an index),
+    # are added and dropped with the tombstone still pending.
     sql(db, """
         BEGIN;
         CREATE TABLE events_heap (id bigint PRIMARY KEY);
         ALTER TABLE events ADD CONSTRAINT events_check CHECK (id >= 0) NOT VALID;
-        ALTER TABLE events ADD CONSTRAINT events_fk FOREIGN KEY (id) REFERENCES events_heap (id) NOT VALID;
+        ALTER TABLE events ADD CONSTRAINT events_fk FOREIGN KEY (id) REFERENCES events_heap (id) NOT ENFORCED;
         ALTER TABLE events DROP CONSTRAINT events_check;
         ALTER TABLE events DROP CONSTRAINT events_fk;
         ROLLBACK;
