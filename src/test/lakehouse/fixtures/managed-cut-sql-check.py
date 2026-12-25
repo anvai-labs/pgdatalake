@@ -13,7 +13,7 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 from publication_fixture import HDR, SEG, sql
@@ -527,7 +527,10 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                             waiter("BEGIN")
                             waiter("SET LOCAL lock_timeout = '400ms'")
                             waiter("SAVEPOINT refused")
+                            waited = monotonic()
                             waiter("SELECT count(*) FROM events", sqlstate="55P03")
+                            # it waited for its timeout: it did not fail at once
+                            assert monotonic() - waited >= 0.4, monotonic() - waited
                             waiter("ROLLBACK TO refused")
                             remover("COMMIT")
                             assert waiter("SELECT count(*) FROM events") == ["3"]

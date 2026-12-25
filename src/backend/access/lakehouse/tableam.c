@@ -4333,9 +4333,8 @@ retention_key(const pg_uuid_t *table_uuid, int64 pin)
  * removal that takes the key exclusively waits for this cut or is refused.
  *
  * The lock belongs to the top transaction whatever owner is current. Taken
- * under the current owner it would end when the subtransaction that took it
- * rolls back, also when a cursor first fetched inside that subtransaction
- * took it, while the module asks for the hold to the end of the transaction.
+ * under the current owner it could end with the rollback of a subtransaction,
+ * while the module asks for the hold to the end of the transaction.
  */
 static void
 hold_retention_key(const pg_uuid_t *table_uuid, int64 pin)
