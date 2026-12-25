@@ -39,7 +39,7 @@ vpath %.c $(lake_dir)
 $(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h pg_compat.h lakehouse_fdw.h batch_fill.h batch_source.h cte_pivot.h cte_pred_pushdown.h read_planning.h type_matrix.h join_filter.h reader_quals.h)
 $(shlib): $(archive)
 # A dependency of its own: the list above is one line that every new shared module edits.
-$(OBJS) $(OBJS:.o=.bc): $(lake_dir)/scan_report.h
+$(OBJS) $(OBJS:.o=.bc): $(lake_dir)/scan_report.h $(lake_dir)/row_builder.h
 $(header) $(archive) &: $(shell find $(lake_dir)/core/pgdatalake-core/src $(lake_dir)/core/anvai-io-contracts/src $(lake_dir)/core/anvai-io-plan/src $(lake_dir)/core/anvai-io-writer/src -name '*.rs') \
     $(lake_dir)/core/anvai-io-contracts/Cargo.toml \
     $(lake_dir)/core/anvai-io-writer/Cargo.toml $(lake_dir)/core/anvai-io-plan/Cargo.toml \

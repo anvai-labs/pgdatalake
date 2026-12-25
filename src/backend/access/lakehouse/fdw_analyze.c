@@ -21,8 +21,7 @@
  * This keeps maintenance bounded but cannot infer unseen key domains.
  * Report coverage separately from the visible row count.
  *
- * Data materialization mirrors lakehouse_BeginForeignScan (batch_fill
- * fast path with input-function fallback) — byte-identical text semantics.
+ * The values of a row come from row_builder.c, as in a scan.
  *
  * Failure contract: same fail-fast class as OpenSession (doc 03 §5) — an
  * unreachable endpoint ereports at elevel and ANALYZE reports the failure
@@ -41,8 +40,6 @@
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
-#include "utils/json.h"
-#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/sampling.h"
@@ -91,56 +88,6 @@ lakehouse_analyze_guc_init(void)
 							ANALYZE_BUDGET_DEFAULT_MB, ANALYZE_BUDGET_MIN_MB,
 							ANALYZE_BUDGET_MAX_MB,
 							PGC_USERSET, 0, NULL, NULL, NULL);
-}
-
-static void analyze_setup_column_map(Relation rel,
-									 FmgrInfo **in_funcs, Oid **typioparams,
-									 int **slot_index, LakehouseBatchMap **maps,
-									 char **projection_json);
-
-/*
- * Build the per-attribute input plumbing and the JSON projection exactly
- * like BeginForeignScan does (attribute order, escape_json per name,
- * dropped attributes mapped to -1).
- */
-static void
-analyze_setup_column_map(Relation rel,
-						 FmgrInfo **in_funcs, Oid **typioparams,
-						 int **slot_index, LakehouseBatchMap **maps,
-						 char **projection_json)
-{
-	TupleDesc	tupdesc = RelationGetDescr(rel);
-	StringInfoData proj;
-	int			proj_col = 0;
-
-	*in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
-	*typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
-	*slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
-	*maps = (LakehouseBatchMap *) palloc0(tupdesc->natts *
-										  sizeof(LakehouseBatchMap));
-
-	initStringInfo(&proj);
-	appendStringInfoChar(&proj, '[');
-	for (int i = 0; i < tupdesc->natts; i++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-
-		if (attr->attisdropped)
-		{
-			(*slot_index)[i] = -1;
-			continue;
-		}
-		if (proj_col > 0)
-			appendStringInfoChar(&proj, ',');
-		escape_json(&proj, NameStr(attr->attname));
-		(*slot_index)[i] = proj_col++;
-		getTypeInputInfo(attr->atttypid,
-						 &(*in_funcs)[i].fn_oid,
-						 &(*typioparams)[i]);
-		fmgr_info((*in_funcs)[i].fn_oid, &(*in_funcs)[i]);
-	}
-	appendStringInfoChar(&proj, ']');
-	*projection_json = proj.data;
 }
 
 /*
@@ -250,66 +197,30 @@ analyze_select_files(uint64 ntasks, const uint64 *task_bytes,
 	return selected;
 }
 
-/*
- * Fill the Datums for surviving row `r` (a batch-local position),
- * exactly as lakehouse_BeginForeignScan fills a slot.
- */
-static void
-analyze_fill_values(TupleDesc tupdesc, const PgDatalakeRowBatch *batch,
-					uint32 r, const int *slot_index,
-					const LakehouseBatchMap *maps, FmgrInfo *in_funcs,
-					const Oid *typioparams, RowsHandle *rh, uint64 task,
-					Datum *row_values, bool *row_nulls)
+/* The file ANALYZE is reading, for the text of a cell. */
+typedef struct AnalyzeFile
 {
-	for (int i = 0; i < tupdesc->natts; i++)
-	{
-		int			pcol = slot_index[i];
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-		const PgDatalakeBatchColumn *col;
+	RowsHandle *rows;
+	uint64		task;
+} AnalyzeFile;
 
-		if (pcol < 0)
-		{
-			row_values[i] = PointerGetDatum(NULL);
-			row_nulls[i] = true;
-			continue;
-		}
-		col = &batch->cols[pcol];
-		if (col->nulls[r])
-		{
-			row_values[i] = PointerGetDatum(NULL);
-			row_nulls[i] = true;
-			continue;
-		}
-		if (maps[i].target != LAKE_FAST_NONE)
-		{
-			row_values[i] =
-				lakehouse_batch_col_datum(&maps[i], col, r, attr->attname.data);
-			row_nulls[i] = false;
-		}
-		else
-		{
-			char		cell_err[1024];
-			const char *text;
+static const char *
+analyze_cell_text(void *reader, int column, uint32 row)
+{
+	AnalyzeFile *file = reader;
+	char		err[1024];
+	const char *text;
 
-			cell_err[0] = '\0';
-			text = pg_datalake_rows_batch_cell_text(rh, pcol, r,
-													cell_err,
-													sizeof(cell_err));
+	err[0] = '\0';
+	text = pg_datalake_rows_batch_cell_text(file->rows, column, row, err, sizeof(err));
 
-			if (text == NULL)
-				ereport(ERROR,
-						(errcode(lakehouse_rows_error_sqlstate(cell_err, ERRCODE_DATA_EXCEPTION)),
-						 errmsg("lakehouse: ANALYZE row read failed in task %llu: %s",
-								(unsigned long long) task,
-								cell_err[0] != '\0' ? cell_err : "unknown error")));
-			row_values[i] =
-				lakehouse_input_utf8(&in_funcs[i],
-									 text,
-									 typioparams[i],
-									 attr->atttypmod);
-			row_nulls[i] = false;
-		}
-	}
+	if (text == NULL)
+		ereport(ERROR,
+				(errcode(lakehouse_rows_error_sqlstate(err, ERRCODE_DATA_EXCEPTION)),
+				 errmsg("lakehouse: ANALYZE row read failed in task %llu: %s",
+						(unsigned long long) file->task,
+						err[0] != '\0' ? err : "unknown error")));
+	return text;
 }
 
 /*
@@ -326,18 +237,13 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 	LakehouseOptions opts;
 	ScanSession *volatile session = NULL;
 	RowsHandle *volatile rh = NULL;
-	FmgrInfo   *in_funcs;
-	Oid		   *typioparams;
-	int		   *slot_index;
-	LakehouseBatchMap *maps;
+	LakehouseRowBuilder builder;
 	Datum	   *row_values;
 	bool	   *row_nulls;
-	char	   *projection_json;
 	char		errbuf[1024];
 	AnalyzeSample *sample;
 	ReservoirStateData reservoir;
 	double		skip = -1;
-	MemoryContext scratch;
 	MemoryContext caller = CurrentMemoryContext;
 	bool	   *selected = NULL;
 	uint64		ntasks;
@@ -364,7 +270,6 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 	Assert(targrows > 0);
 	sample = palloc_array(AnalyzeSample, targrows);
 	reservoir_init_selection_state(&reservoir, targrows);
-	scratch = AllocSetContextCreate(caller, "lakehouse ANALYZE row", ALLOCSET_SMALL_SIZES);
 
 	PG_TRY();
 	{
@@ -398,8 +303,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 				selected = analyze_select_files(ntasks, task_bytes, total_bytes, budget_bytes);
 		}
 
-		analyze_setup_column_map(rel, &in_funcs, &typioparams, &slot_index,
-								 &maps, &projection_json);
+		lakehouse_row_builder_init(&builder, tupdesc, NULL, caller);
 		row_values = (Datum *) palloc0(tupdesc->natts * sizeof(Datum));
 		row_nulls = (bool *) palloc0(tupdesc->natts * sizeof(bool));
 
@@ -421,7 +325,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 				cache_configured = true;
 			}
 			rh = lakehouse_open_admitted_file(session, task,
-											  projection_json, NULL, errbuf, sizeof(errbuf));
+											  builder.projection, NULL, errbuf, sizeof(errbuf));
 			CHECK_FOR_INTERRUPTS();
 			if (rh == NULL)
 				ereport(ERROR,
@@ -435,6 +339,7 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			{
 				int			nst;
 				uint32		cursor = 0;
+				AnalyzeFile file;
 
 				CHECK_FOR_INTERRUPTS();
 				errbuf[0] = '\0';
@@ -448,15 +353,9 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 				if (nst == 1)
 					break;
 
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					int			pcol = slot_index[i];
-
-					if (pcol >= 0)
-						lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-												   &batch.cols[pcol], batch.rows,
-												   &in_funcs[i], typioparams[i], &maps[i]);
-				}
+				file.rows = rh;
+				file.task = task;
+				lakehouse_row_builder_set_batch(&builder, tupdesc, &batch, analyze_cell_text, &file);
 
 				while (cursor < batch.live_count)
 				{
@@ -485,14 +384,9 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 						heap_freetuple(sample[slot].tuple);
 					}
 
-					/* Release pass-by-reference inputs on every replacement. */
-					MemoryContextSwitchTo(scratch);
-					analyze_fill_values(tupdesc, &batch, batch.live_idx[cursor],
-										slot_index, maps, in_funcs, typioparams,
-										rh, task, row_values, row_nulls);
-					MemoryContextSwitchTo(caller);
+					lakehouse_row_builder_fill(&builder, tupdesc, batch.live_idx[cursor],
+											   row_values, row_nulls);
 					sample[slot].tuple = heap_form_tuple(tupdesc, row_values, row_nulls);
-					MemoryContextReset(scratch);
 					sample[slot].position = live_seen++;
 					cursor++;
 				}
@@ -501,6 +395,8 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 			pg_datalake_rows_close(rh);
 			rh = NULL;
 		}
+		/* One ANALYZE of a parent table samples many children. */
+		lakehouse_row_builder_free(&builder);
 	}
 	PG_FINALLY();
 	{
@@ -511,7 +407,6 @@ lakehouse_AcquireSampleRows(Relation rel, int elevel,
 		lakehouse_origin_stats_flush();
 	}
 	PG_END_TRY();
-	MemoryContextDelete(scratch);
 	qsort(sample, nrows, sizeof(AnalyzeSample), analyze_sample_cmp);
 	for (int i = 0; i < nrows; i++)
 		rows[i] = sample[i].tuple;

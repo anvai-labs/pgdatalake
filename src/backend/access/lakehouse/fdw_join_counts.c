@@ -252,7 +252,7 @@ lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint6
 	ForeignScan *scan = (ForeignScan *) node->ss.ps.plan;
 	PlannedStmt *stmt = node->ss.ps.state->es_plannedstmt;
 	Relation	rel = node->ss.ss_currentRelation;
-	int			n = state->projected_fields;
+	int			n = state->row.ncolumns;
 	Form_pg_attribute attrs[2] = {NULL, NULL};
 	LakehouseJoinCounts *c;
 	MemoryContext old;
@@ -275,7 +275,7 @@ lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint6
 		return;
 	for (int i = 0; i < n; i++)
 	{
-		Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(rel), state->proj_attnos[i]);
+		Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(rel), state->row.attnos[i]);
 
 		if (attr->attgenerated || (attr->atttypid != INT2OID &&
 								   attr->atttypid != INT4OID && attr->atttypid != INT8OID))
@@ -300,16 +300,16 @@ lakehouse_capture_batch(LakehouseExecState *state)
 
 	if (c->overflow)
 		return;
-	if (state->rescan_calls || state->source.batch.n_cols != state->projected_fields ||
+	if (state->rescan_calls || state->source.batch.n_cols != state->row.ncolumns ||
 		state->source.batch.live_count > (uint64) (PG_INT64_MAX - c->live))
 	{
 		c->overflow = true;
 		return;
 	}
-	for (int i = 0; i < state->projected_fields; i++)
+	for (int i = 0; i < state->row.ncolumns; i++)
 	{
 		if (state->source.batch.cols[i].kind != LAKE_BATCH_INT64 ||
-			state->maps[state->proj_attnos[i]].target == LAKE_FAST_NONE)
+			state->row.maps[state->row.attnos[i]].target == LAKE_FAST_NONE)
 		{
 			c->overflow = true;
 			return;

@@ -325,8 +325,12 @@ consumers.)*
   note in 13-review §Perf-3); the ABI now carries `start_abs` and the
   consumers split local/absolute by construction.
 - Lifetimes: batch pointers are valid until the next batch call or
-  close; varlena results are palloc'd per row (same lifetime model as
-  the input functions they replaced).
+  close. The by-reference values of a row live in the row builder's own memory
+  context (`row_builder.c`) until the next row is asked for, on both faces. So
+  the memory of a scan does not grow with the rows it reads.
+  *(Superseded 2026-12-25: a managed scan allocated these values for each row in
+  its caller's context, as the input functions did. In a custom scan that
+  context lives as long as the query, so every row's values were kept.)*
 - Measured (500K×4-col managed table, same hardware): aggregate scan
   465 → 145 ms (~3.2×); full row materialization 0.69 → 0.31 s; FDW
   aggregate process-wall 0.51 → 0.18 s (~2.9×). Remaining hot-path cost

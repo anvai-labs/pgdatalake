@@ -90,6 +90,7 @@
 
 #include "batch_fill.h"
 #include "batch_source.h"
+#include "row_builder.h"
 #include "lakehouse_tableam.h"
 #include "publish_policy.h"
 #include "cte_stats_hook.h"
@@ -2435,11 +2436,7 @@ typedef struct LakehouseTableScanDescData
 	 * of this access method. The source asks it at each task step.
 	 */
 	LakehouseJoinFilter *join;
-	char	   *projection_csv;
-	int			natts;
-	FmgrInfo   *in_funcs;
-	Oid		   *typioparams;
-	int		   *slot_index;
+	LakehouseRowBuilder row;
 
 	/*
 	 * own-writes overlay: staged rows of THIS txn (entry == NULL when the
@@ -2450,7 +2447,6 @@ typedef struct LakehouseTableScanDescData
 
 	/* The next live row of source.batch (typed: no per-row renderer here). */
 	uint64		batch_cursor;
-	LakehouseBatchMap *maps;	/* per visible attribute */
 	LakehouseSlotProfile slot_profile;
 
 	/*
@@ -2695,55 +2691,11 @@ lakehouse_cut_prepare_projection(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 static void
 lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
-	StringInfoData proj;
-	bool		first_col = true;
-	int			i;
-
-	scan->natts = tupdesc->natts;
-	scan->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
-	scan->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
-	scan->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
-	scan->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
+	lakehouse_row_builder_init(&scan->row, tupdesc, scan->projection_bms,
+							   GetMemoryChunkContext(scan));
 	scan->source.valid = false;
-
-	/*
-	 * projection: visible attribute names, in attribute order — a counted
-	 * JSON ARRAY, not comma-separated: column names may contain commas
-	 * (13-review #8b)
-	 */
-	initStringInfo(&proj);
-	appendStringInfoChar(&proj, '[');
-	for (i = 0; i < tupdesc->natts; i++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-
-		if (attr->attisdropped ||
-			(scan->projection_bms != NULL &&
-			 !bms_is_member(i + 1, scan->projection_bms)))
-		{
-			scan->slot_index[i] = -1;
-			continue;
-		}
-		if (!first_col)
-			appendStringInfoChar(&proj, ',');
-		escape_json(&proj, NameStr(attr->attname)); /* emits its own quotes */
-		first_col = false;
-		getTypeInputInfo(attr->atttypid,
-						 &scan->in_funcs[i].fn_oid,
-						 &scan->typioparams[i]);
-		fmgr_info(scan->in_funcs[i].fn_oid, &scan->in_funcs[i]);
-	}
-	appendStringInfoChar(&proj, ']');
-	{
-		int			proj_col = 0;
-
-		for (i = 0; i < tupdesc->natts; i++)
-			if (scan->slot_index[i] >= 0)
-				scan->slot_index[i] = proj_col++;
-	}
-	scan->projection_csv = proj.data;
-	scan->source.projection = proj.data;
-	scan->opts.projection_json = proj.data;
+	scan->source.projection = scan->row.projection;
+	scan->opts.projection_json = scan->row.projection;
 }
 
 static void
@@ -3106,7 +3058,6 @@ lakehouse_begin_managed_worker_scan(Relation rel, Snapshot snapshot,
 	lakehouse_batch_source_bind(&scan->source, session);
 	pg_datalake_scan_file_open_configure(session, scan->file_open.requested);
 	lakehouse_scan_set_claim(base, claim_next);
-	/* The batch map/in_funcs are built lazily by the first batch. */
 	return base;
 }
 
@@ -3316,9 +3267,9 @@ lakehouse_managed_scan_report(TableScanDesc bscan, const LakehouseReadPolicy *at
 	report->counts_row_groups = true;
 	lakehouse_scan_report_source(report, &scan->source);
 	report->file_open = scan->file_open;
-	if (scan->slot_index != NULL)
+	if (scan->row.slot_index != NULL)
 		lakehouse_scan_report_columns(report, RelationGetDescr(scan->rs_base.rs_rd),
-									  scan->slot_index);
+									  scan->row.slot_index);
 	if (scan->join != NULL)
 		lakehouse_scan_report_join(report, scan->join, scan->join->join_retried_unpruned);
 	return scan->session != NULL;
@@ -3332,6 +3283,7 @@ lakehouse_scan_end(TableScanDesc bscan)
 	lakehouse_slot_profile_flush(&scan->slot_profile);
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(scan), &scan->cleanup);
 	lakehouse_scan_release(scan);
+	lakehouse_row_builder_free(&scan->row);
 	if (scan->rs_base.rs_flags & SO_TEMP_SNAPSHOT)
 		UnregisterSnapshot(scan->rs_base.rs_snapshot);
 	RelationDecrementReferenceCount(scan->rs_base.rs_rd);
@@ -3398,8 +3350,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
 	Relation	rel = scan->rs_base.rs_rd;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
-	int			i;
 	instr_time	slot_start;
+	MemoryContext oldcxt;
 
 	/* ScanDirection ignored: files iterate in stored order only */
 
@@ -3526,9 +3478,12 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 							ExecClearTuple(slot);
 							lakehouse_overlay_tid(scan, slot);
 							slot_start = lakehouse_slot_profile_start();
+							/* As the builder does: only one row is kept. */
+							MemoryContextReset(scan->row.row_cxt);
+							oldcxt = MemoryContextSwitchTo(scan->row.row_cxt);
 							for (k2 = 0; k2 < tupdesc->natts; k2++)
 							{
-								int			pcol = scan->slot_index[k2];
+								int			pcol = scan->row.slot_index[k2];
 								int			cur_dcol;
 
 								if (TupleDescAttr(tupdesc, k2)->attisdropped)
@@ -3547,12 +3502,11 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 									continue;
 								}
 								slot->tts_values[k2] =
-									lakehouse_input_utf8(&scan->in_funcs[k2],
-														 pg_datalake_delta_rows_col_text(h, cur_dcol),
-														 scan->typioparams[k2],
-														 TupleDescAttr(tupdesc, k2)->atttypmod);
+									lakehouse_row_builder_from_text(&scan->row, tupdesc, k2,
+																	pg_datalake_delta_rows_col_text(h, cur_dcol));
 								slot->tts_isnull[k2] = false;
 							}
+							MemoryContextSwitchTo(oldcxt);
 							lakehouse_store_slot(slot, rel);
 							lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 							return true;
@@ -3564,19 +3518,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			}
 
 			scan->batch_cursor = 0;
-			for (i = 0; i < tupdesc->natts; i++)
-			{
-				int			pcol = scan->slot_index[i];
-
-				if (pcol < 0)
-					continue;
-				lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-										   &scan->source.batch.cols[pcol],
-										   scan->source.batch.rows,
-										   &scan->in_funcs[i],
-										   scan->typioparams[i],
-										   &scan->maps[i]);
-			}
+			lakehouse_row_builder_set_source(&scan->row, tupdesc, &scan->source);
 		}
 
 		{
@@ -3625,36 +3567,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 */
 			lakehouse_encode_tid(&slot->tts_tid, scan->source.task, r);
 			slot_start = lakehouse_slot_profile_start();
-			for (i = 0; i < tupdesc->natts; i++)
-			{
-				int			pcol = scan->slot_index[i];
-
-				if (pcol < 0 || scan->source.batch.cols[pcol].nulls[lr])
-				{
-					slot->tts_values[i] = PointerGetDatum(NULL);
-					slot->tts_isnull[i] = true;
-					continue;
-				}
-				if (scan->maps[i].target != LAKE_FAST_NONE)
-				{
-					slot->tts_values[i] =
-						lakehouse_batch_col_datum(&scan->maps[i],
-												  &scan->source.batch.cols[pcol], lr,
-												  TupleDescAttr(tupdesc, i)->attname.data);
-				}
-				else
-				{
-					const char *text;
-
-					text = lakehouse_batch_source_cell_text(&scan->source, pcol, lr);
-
-					slot->tts_values[i] =
-						lakehouse_input_utf8(&scan->in_funcs[i], text,
-											 scan->typioparams[i],
-											 TupleDescAttr(tupdesc, i)->atttypmod);
-				}
-				slot->tts_isnull[i] = false;
-			}
+			lakehouse_row_builder_fill(&scan->row, tupdesc, lr,
+									   slot->tts_values, slot->tts_isnull);
 			lakehouse_store_slot(slot, rel);
 			lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 			scan->batch_cursor++;
@@ -6612,7 +6526,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 		return false;
 
 	errbuf[0] = '\0';
-	rows = lakehouse_open_admitted_file(scan->session, task_idx, scan->projection_csv, NULL,
+	rows = lakehouse_open_admitted_file(scan->session, task_idx, scan->row.projection, NULL,
 										errbuf, sizeof(errbuf));
 	if (rows == NULL)
 		ereport(ERROR,
@@ -6643,7 +6557,7 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 			ExecClearTuple(slot);
 			for (k = 0; k < tupdesc->natts; k++)
 			{
-				int			pcol = scan->slot_index[k];
+				int			pcol = scan->row.slot_index[k];
 
 				if (pcol < 0 || pg_datalake_rows_col_null(rows, pcol))
 				{
@@ -6651,10 +6565,8 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 					slot->tts_isnull[k] = true;
 					continue;
 				}
-				slot->tts_values[k] = lakehouse_input_utf8(&scan->in_funcs[k],
-														   pg_datalake_rows_col_text(rows, pcol),
-														   scan->typioparams[k],
-														   TupleDescAttr(tupdesc, k)->atttypmod);
+				slot->tts_values[k] = lakehouse_row_builder_from_text(&scan->row, tupdesc, k,
+																	  pg_datalake_rows_col_text(rows, pcol));
 				slot->tts_isnull[k] = false;
 			}
 			lakehouse_store_slot(slot, rel);

@@ -35,7 +35,6 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/tuplestore.h"
-#include "utils/json.h"
 #include "port/atomics.h"
 
 #include "lakehouse_fdw.h"
@@ -176,10 +175,9 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	LakehouseExecState *state;
 	ForeignScan *fscan = (ForeignScan *) node->ss.ps.plan;
 	List	   *projection_attrs = NIL;
-	ListCell   *next_attr;
+	ListCell   *lc;
+	Bitmapset  *projection = NULL;
 	TupleDesc	tupdesc;
-	StringInfoData proj;
-	int			proj_col = 0;
 	uint64		before;
 
 	/* An upper COUNT scan has no base relation or input tuple. */
@@ -226,59 +224,16 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 				   ((ForeignScan *) node->ss.ps.plan)->checkAsUser, &opts);
 
 	state = lakehouse_create_foreign_scan_state(node);
-	state->natts = tupdesc->natts;
-	state->in_funcs = (FmgrInfo *) palloc0(tupdesc->natts * sizeof(FmgrInfo));
-	state->typioparams = (Oid *) palloc0(tupdesc->natts * sizeof(Oid));
-	state->slot_index = (int *) palloc0(tupdesc->natts * sizeof(int));
-	state->proj_attnos = (int *) palloc0(tupdesc->natts * sizeof(int));
-	state->maps = (LakehouseBatchMap *) palloc0(tupdesc->natts * sizeof(LakehouseBatchMap));
-	state->row_cxt = AllocSetContextCreate(node->ss.ps.state->es_query_cxt,
-										   "lakehouse scan row",
-										   ALLOCSET_SMALL_SIZES);
-
-	/*
-	 * Attribute positions are in relation order. Use a JSON array for column
-	 * names, including those containing commas.
-	 */
 	if (list_length(fscan->fdw_private) >= 3)
 		projection_attrs = lthird(fscan->fdw_private);
 	if (list_length(fscan->fdw_private) >= 4)
 		state->exact_proof = pstrdup(strVal(lfourth(fscan->fdw_private)));
 	if (list_length(fscan->fdw_private) >= 5)
 		state->exact_rest = pstrdup(strVal(list_nth(fscan->fdw_private, 4)));
-	next_attr = list_head(projection_attrs);
-	initStringInfo(&proj);
-	appendStringInfoChar(&proj, '[');
-	for (int i = 0; i < tupdesc->natts; i++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-		bool		projected = projection_attrs == NIL;
-
-		if (next_attr != NULL && lfirst_int(next_attr) == i + 1)
-		{
-			projected = true;
-			next_attr = lnext(projection_attrs, next_attr);
-		}
-		if (attr->attisdropped || !projected)
-		{
-			state->slot_index[i] = -1;
-			continue;
-		}
-		if (proj_col > 0)
-			appendStringInfoChar(&proj, ',');
-		escape_json(&proj, NameStr(attr->attname));
-		state->proj_attnos[proj_col] = i;
-		state->slot_index[i] = proj_col++;
-		getTypeInputInfo(attr->atttypid,
-						 &state->in_funcs[i].fn_oid,
-						 &state->typioparams[i]);
-		fmgr_info(state->in_funcs[i].fn_oid, &state->in_funcs[i]);
-	}
-	appendStringInfoChar(&proj, ']');
-
-	state->projection_csv = proj.data;
-	state->source.projection = proj.data;
-	state->projected_fields = proj_col;
+	foreach(lc, projection_attrs)
+		projection = bms_add_member(projection, lfirst_int(lc));
+	lakehouse_row_builder_init(&state->row, tupdesc, projection, node->ss.ps.state->es_query_cxt);
+	state->source.projection = state->row.projection;
 	lakehouse_read_policy_capture(&state->policy);
 
 	/*
@@ -325,7 +280,7 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	/* predicate_json must be set on opts BEFORE OpenSession (slice 15) */
 	if (state->predicate_json != NULL)
 		state->opts.predicate_json = state->predicate_json;
-	state->opts.projection_json = state->projection_csv;
+	state->opts.projection_json = state->row.projection;
 
 	/*
 	 * A PARALLEL-AWARE foreign scan makes no catalog request in a worker: its
@@ -540,7 +495,6 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 	LakehouseBatchSource *source = &state->source;
 	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
 	TupleDesc	tupdesc;
-	MemoryContext oldcxt;
 	instr_time	slot_start;
 	uint32		row;
 
@@ -579,20 +533,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		}
 		state->join.preserve_first_slot = false;
 		state->batch_cursor = 0;
-		/* per-batch fast/fallback decision for every attribute */
-		for (int i = 0; i < tupdesc->natts; i++)
-		{
-			int			pcol = state->slot_index[i];
-
-			if (pcol < 0)
-				continue;
-			lakehouse_batch_map_column(TupleDescAttr(tupdesc, i),
-									   &source->batch.cols[pcol],
-									   source->batch.rows,
-									   &state->in_funcs[i],
-									   state->typioparams[i],
-									   &state->maps[i]);
-		}
+		lakehouse_row_builder_set_source(&state->row, tupdesc, source);
 		if (state->capture)
 			lakehouse_capture_batch(state);
 	}
@@ -600,32 +541,7 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 	slot_start = lakehouse_slot_profile_start();
 	row = source->batch.live_idx[state->batch_cursor];
 	ExecClearTuple(slot);
-	MemoryContextReset(state->row_cxt);
-	oldcxt = MemoryContextSwitchTo(state->row_cxt);
-	memset(slot->tts_isnull, true, tupdesc->natts * sizeof(bool));
-
-	for (int p = 0; p < state->projected_fields; p++)
-	{
-		int			i = state->proj_attnos[p];
-		int			pcol = state->slot_index[i];
-		const PgDatalakeBatchColumn *col = &source->batch.cols[pcol];
-
-		if (col->nulls[row])
-			continue;
-		if (state->maps[i].target != LAKE_FAST_NONE)
-			slot->tts_values[i] =
-				lakehouse_batch_col_datum(&state->maps[i], col, row,
-										  TupleDescAttr(tupdesc, i)->attname.data);
-		else
-			/* PG19 input functions take writable strings. */
-			slot->tts_values[i] =
-				lakehouse_input_utf8(&state->in_funcs[i],
-									 lakehouse_batch_source_cell_text(source, pcol, row),
-									 state->typioparams[i],
-									 TupleDescAttr(tupdesc, i)->atttypmod);
-		slot->tts_isnull[i] = false;
-	}
-	MemoryContextSwitchTo(oldcxt);
+	lakehouse_row_builder_fill(&state->row, tupdesc, row, slot->tts_values, slot->tts_isnull);
 	state->batch_cursor++;
 	ExecStoreVirtualTuple(slot);
 	lakehouse_slot_profile_record(&state->slot_profile, slot_start);
@@ -643,7 +559,7 @@ lakehouse_foreign_scan_report(ForeignScanState *node, LakehouseScanReport *repor
 	report->face = "foreign";
 	report->policy = state->policy;
 	lakehouse_scan_report_columns(report, RelationGetDescr(node->ss.ss_currentRelation),
-								  state->slot_index);
+								  state->row.slot_index);
 	report->counts_rescans = true;
 	report->rescan_calls = state->rescan_calls;
 	lakehouse_scan_report_source(report, &state->source);
