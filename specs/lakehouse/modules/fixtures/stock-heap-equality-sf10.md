@@ -31,7 +31,8 @@ no row on either side, and 20 of the 103 results hold one row.
   `CREATE TABLE ... AS SELECT * FROM` the foreign table, analyzed, with no
   index: 191,496,668 rows at SF10 and 19,501,555 at SF1.
 - **SF1.** The same server, build, runner and settings, over the SF1 tables
-  of the same catalog. Their snapshot IDs were not recorded.
+  of the same catalog. Their snapshot IDs were read once, after the SF1 passes,
+  and are in the data file; nothing was read before, so the SF1 pin is not shown.
 - **Statements.** Both sides ran the same SQL text; only `search_path`
   differed. Two workers per gather, 256 MB of `work_mem`, JIT off. No time was
   recorded, and the result files hold neither a cap nor an elapsed time: the
@@ -52,7 +53,7 @@ A statement did not run once per side. The passes were:
 | First | SF10 | both | 300 s | 103 each | 101 foreign, 89 native |
 | Second native | SF10 | native | 7200 s | `query1`, `query4`, `query6`, `query11`, `query14`, then `query15` | `query6`, `query14` |
 | Third native | SF10 | native | 3600 s | `query17`, `query33`, `query35`, `query38`, `query68`, `query85`, `query98`, `query99` | `query33`, `query35`, `query68`, `query85` |
-| Later foreign attempts | SF10 | foreign | 3000 to 4000 s | `query4`, `query11` | none |
+| Later foreign attempts, two passes | SF10 | foreign | between 3000 and 4000 s; which cap each attempt had was not kept | `query4`, `query11` | none |
 | SF1 | SF1 | both | 1800 s | the 14 without a native result in the first pass | 14 foreign, 12 native |
 | Second native at SF1 | SF1 | native | 7000 s | `query14`, `query15` | both |
 
@@ -91,9 +92,10 @@ it is the stock package, the two-worker setting or the load on the machine.
   100 statements both hold.
 - **Row order is not checked.** The digest sorts the rows. Ties at a `LIMIT`
   were not judged by the [result reference](../08c-tpcds-hotspots.md#returned-values-and-performance-qualification);
-  every pair of complete results is an equal multiset.
+  every pair of complete results has an equal digest.
 - **The pin rests on 22 of 24 snapshot IDs.** The IDs were read with
-  `lakehouse.table_health` before the native copies were filled, and again
+  `lakehouse.table_health` before the first pass (by the author's account
+  before the native copies were filled; no result file shows that order), and again
   after the last foreign SF10 statement; 22 are unchanged. For `inventory` and
   `ship_mode` the second call was refused ("could not resolve the file
   inventory"; SQLSTATE `0A000` was seen for `inventory`, and not looked at

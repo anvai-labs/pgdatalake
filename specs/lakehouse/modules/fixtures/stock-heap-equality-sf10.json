@@ -1826,5 +1826,31 @@
   "web_sales": "9170420233320273276",
   "web_site": "5470357211137517483"
  },
- "sf1": "same server, build, runner and settings; tables of the same catalog; their snapshot IDs were not recorded"
+ "sf1": "same server, build, runner and settings; tables of the same catalog",
+ "sf1_snapshot_ids_read_once": {
+  "call_center": "634166912292932263",
+  "catalog_page": "4998353828712696590",
+  "catalog_returns": "8684654245507181785",
+  "catalog_sales": "6059338192992041751",
+  "customer": "5193264106202867402",
+  "customer_address": "5169322683372603122",
+  "customer_demographics": "8119105408540993045",
+  "date_dim": "242371473853207646",
+  "household_demographics": "6428878948320504111",
+  "income_band": "1119683430834741682",
+  "inventory": "8401915521470334795",
+  "item": "3190359019823815426",
+  "promotion": "6007107089569150735",
+  "reason": "6225549278108064641",
+  "ship_mode": "1105668074319814363",
+  "store": "5444327322360448210",
+  "store_returns": "235351724663645658",
+  "store_sales": "7550140865775105066",
+  "time_dim": "4646668519965340775",
+  "warehouse": "7949276520151604853",
+  "web_page": "1829014840836911774",
+  "web_returns": "4557700234123965001",
+  "web_sales": "7346893877444957780",
+  "web_site": "7387484638645448771"
+ }
 }
