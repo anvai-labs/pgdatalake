@@ -548,7 +548,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/timestamp-pushdown-check.py
           python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
           python3 src/test/lakehouse/fixtures/condition-pushdown-check.py
-          python3 src/test/lakehouse/fixtures/start-value-pushdown-check.py
+          python3 src/test/lakehouse/fixtures/start-value-pushdown-check.py --require-icu
           # the managed face takes the same runtime join filter: its twin of
           # the fixture above, and the two faces mixed
           python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py

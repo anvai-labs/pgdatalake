@@ -132,8 +132,13 @@ types, and collations whose semantics the byte-order pruner can model:
   not sent with its values: PostgreSQL raises the error if it comes to it,
   which it does not behind a guard or in a scan that is not run. A value
   that depends on a row, a join or a subquery, a volatile function and a
-  function that is not built in stay local. `EXPLAIN` without `ANALYZE` shows
-  the predicate as planned. Capture-bound managed tables and a scan with a
+  function that is not built in stay local. The values are those of the
+  start: a cursor over `current_setting(…)` does not see a setting that changes
+  between its `DECLARE` and a `FETCH`, as PostgreSQL's own choice of partitions
+  at the start does not. A managed table with such a condition may be planned
+  as a `CustomScan` even where the condition turns out to be one that is not
+  sent. `EXPLAIN` without `ANALYZE` shows the predicate of a managed table as
+  planned; for a foreign table it shows none. Capture-bound managed tables and a scan with a
   restriction pushed from a shared CTE keep the planned predicate.
 - **Beginnings of texts.** `LIKE` and `^@` against a constant are sent as the
   range of the texts that begin with what stands before the first `%` or `_`:
@@ -141,7 +146,7 @@ types, and collations whose semantics the byte-order pruner can model:
   code point. A pattern without a wildcard is an equality. This needs a
   deterministic collation and a UTF-8 database, but not a byte-ordered one:
   both operators compare characters by their bytes. A pattern that begins with
-  a wildcard, `NOT LIKE` and `ILIKE` stay local.
+  a wildcard, a `char(n)` column, `NOT LIKE` and `ILIKE` stay local.
 - **`varchar` columns.** PostgreSQL compares them as `text` through a cast that
   changes no byte, and the reader sees through it. A column declared with a
   length stays local, as the values it gives can be shorter than the stored

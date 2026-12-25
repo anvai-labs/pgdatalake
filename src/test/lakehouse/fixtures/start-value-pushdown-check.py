@@ -14,14 +14,20 @@ Pins:
      parameter, a list of them, an array, and what now() and current_date make.
   3. A value that raises an error raises it only where PostgreSQL comes to it:
      not behind a guard, wherever that stands, and not in a scan that is not
-     run. A condition that a volatile or a user's function takes part in stays
-     with PostgreSQL.
+     run. A statement that is cancelled while a value is worked out ends. A
+     condition that a volatile or a user's function takes part in stays with
+     PostgreSQL.
   4. A condition whose own truth is asked for, as in (f OR $1) IS NULL, keeps
      the difference between NULL and false.
   5. LIKE and ^@ skip files by the text before the first wildcard, at the ends
-     of UTF-8 too, and agree with the heap table for every pattern.
+     of UTF-8 too, and agree with the heap table for every pattern. Under a
+     collation that takes different texts for equal, and for a char(n) column,
+     whose blanks a stored text lacks, they stay with PostgreSQL.
   6. A varchar column is compared like a text column, but not when it is
      declared with a length, which can cut the values it gives.
+
+The nondeterministic collation needs ICU and PostgreSQL 18, which gave LIKE to
+such collations; with --require-icu a build without them fails.
 """
 import importlib.util
 import json
@@ -203,6 +209,9 @@ def errors(db, tables):
         raising = f"PREPARE q(int) AS SELECT count(*) FROM {table} WHERE a < 24 / $1; EXECUTE q(0)"
         for plan in (SERIAL, PARALLEL):
             sql(db, plan + GENERIC + raising, error="22012")
+        # Seconds of work with a check for a cancel in it.
+        slow = f"PREPARE q(int) AS SELECT count(*) FROM {table} WHERE m < factorial($1); EXECUTE q(30000)"
+        sql(db, SERIAL + GENERIC + "SET statement_timeout = '300ms'; " + slow, error="57014")
 
 
 def texts(db):
@@ -226,6 +235,23 @@ def texts(db):
                 left = base.scan(db, table, f"w LIKE {quoted(pattern)}")[2]
                 assert left <= WORDS.count(None), (table, pattern, left)
         assert base.scan(db, table, "w LIKE '%b'")[:2] == (0, 0)
+    padded = [f"w {op} {quoted(p)}" for op in ("LIKE", "^@") for p in PATTERNS + ["ab  ", "b   ", "ab %"]]
+    assert base.answers(db, "heap_char", ["w LIKE 'ab  '"], SERIAL) != ["none"]
+    for c, want, got in zip(padded, base.answers(db, "heap_char", padded, SERIAL),
+                            base.answers(db, "words_char", padded, SERIAL)):
+        assert got == want, ("words_char", c, got, want)
+        checked += 1
+    icu = sql(db, "SELECT count(*) > 0 AND current_setting('server_version_num')::int >= 180000 "
+              "FROM pg_collation WHERE collprovider = 'i'").strip() == "t"
+    assert icu or "--require-icu" not in sys.argv, "this build should have ICU"
+    if icu:
+        sql(db, "CREATE COLLATION folds (provider = icu, locale = 'und-u-ks-level2', deterministic = false)")
+        folded = [f"w LIKE {quoted(p)} COLLATE folds" for p in ("AB%", "ab%", "ABC", "\u00c9%")]
+        assert "none" not in base.answers(db, "heap_words", folded, SERIAL)
+        for c, want, got in zip(folded, base.answers(db, "heap_words", folded, SERIAL),
+                                base.answers(db, "words", folded, SERIAL)):
+            assert got == want, ("folds", c, got, want)
+            checked += 1
     assert pruned > 0
     sql(db, SERIAL + "SELECT count(*) FROM words WHERE w LIKE 'ab\\'", error="22025")
     return checked
@@ -275,6 +301,8 @@ if __name__ == "__main__":
                     CREATE FOREIGN TABLE one ({columns}) SERVER catalog OPTIONS (table '{name}.one');
                     CREATE TABLE heap_words (w text, i int); INSERT INTO heap_words VALUES {words};
                     CREATE TABLE heap_short (w varchar(4), i int); INSERT INTO heap_short VALUES {words};
+                    CREATE TABLE heap_char (w char(4), i int); INSERT INTO heap_char VALUES {words};
+                    CREATE FOREIGN TABLE words_char (w char(4), i int) SERVER catalog OPTIONS (table '{name}.words');
                     CREATE FOREIGN TABLE words (w text, i int) SERVER catalog OPTIONS (table '{name}.words');
                     CREATE FOREIGN TABLE words_varchar (w varchar, i int) SERVER catalog OPTIONS (table '{name}.words');
                     CREATE FOREIGN TABLE words_short (w varchar(4), i int) SERVER catalog OPTIONS (table '{name}.words');

@@ -455,7 +455,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	/*
 	 * The serial CustomScan is offered only when projection or predicate
-	 * pruning actually narrows the work compared to a full SeqScan — a
+	 * pruning narrows the work compared to a full SeqScan, or may do so once
+	 * a value is known that the statement fixes when it starts — a
 	 * full-width scan without quals keeps the plain SeqScan.  The parallel
 	 * twin is offered whenever the statement can run in parallel, narrowed or
 	 * not: it is the only way a managed table executes with workers, and its

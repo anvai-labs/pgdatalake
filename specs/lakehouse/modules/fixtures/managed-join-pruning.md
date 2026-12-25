@@ -67,8 +67,9 @@ The driver's logical reads from the object store fell with the files: 812 GETs o
   2026-12-22. A file inside the range is read even
   when it holds no key, as the fixture shows with three hundred single-key
   files.
-- **Other scan paths.** A full-width serial read without an eligible pushed
-  predicate uses the access method's sequential scan. A pushed predicate can
+- **Other scan paths.** A full-width serial read with neither an eligible
+  pushed predicate nor, since 2026-12-25, a condition with a value fixed at the
+  start uses the access method's sequential scan. Either can
   enable a full-width `CustomScan` that participates in the filter.
   A parallel-aware join
   without DSM keeps ordinary coverage on both faces, including the fixture's
