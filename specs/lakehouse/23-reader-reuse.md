@@ -556,6 +556,13 @@ drop the answers and forget the cycle (`reader_scope.c`): a plan made
 before an error that a DO block or a procedure caught never hands its
 answers to the cached plan that runs next.
 
+*(2026-12-25)* A cycle may walk one table more than once: for two foreign
+tables of one remote table, or for two snapshots of it. With table answers
+kept (below), the later walk finds the first one's answer kept by the backend.
+It stays the cycle's own answer while the pointer is the same, so a run that
+must ask takes it, as it does after a single walk. Before, the later walk
+turned it into a kept answer, which such a run refuses.
+
 A statement that adopted them takes each answer once, when its first scan
 of that table opens, and reads `metadata.json` at that pointer through its
 own handle: every first read still reaches the provider (I1), except where
@@ -982,6 +989,18 @@ configuration's.
 
 **Trace.** `lakehouse.request_stats()` counts the kept answers used,
 `table_answers_used`: each one is a load-table request not sent.
+*(2026-12-25)* `EXPLAIN ANALYZE` names each scan's own: `Iceberg table answer`
+is `fetched` when the statement asked the catalog itself, `planned` when its
+planning did, once or for several scans of the table, and `cached` when the
+backend had kept the answer from before that, also where the plan handed that
+one over. For the last two `Iceberg table answer age` gives the milliseconds
+from just before that load-table request was sent to the scan's opening;
+`TIMING OFF` leaves it out. Scans of one statement that share an observation
+share its source. The line is the leader's. These print none: a plain
+`EXPLAIN`, a bound scan, a managed table's certified cut, a managed table read
+by PostgreSQL's own `Seq Scan` (as a serial read of every column with no
+pushed condition is), a managed scan that never opened, and a `count(*)` answered without
+a scan.
 
 **Tests.** The core's tests (`reuse/table_answers.rs`) pin:
 - a kept answer to no catalog request, and an age of zero to the old shape;

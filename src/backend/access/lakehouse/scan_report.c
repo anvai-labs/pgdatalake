@@ -50,6 +50,22 @@ lakehouse_scan_report_explain_plan(const LakehouseScanReport *report,
 	if (report->files_pruned > 0)
 		ExplainPropertyInteger("Iceberg files pruned", NULL, (int64) report->files_pruned, es);
 	ExplainPropertyInteger("Iceberg scan tasks", NULL, (int64) report->tasks, es);
+
+	/*
+	 * Only a run's own: a plain EXPLAIN opens its scan apart from the run it
+	 * describes, which may find another answer.  The age is a time, so TIMING
+	 * OFF leaves it out.
+	 */
+	if (es->analyze && report->table_answer != TableAnswerNone)
+	{
+		bool		fetched = report->table_answer == TableAnswerFetched;
+
+		ExplainPropertyText("Iceberg table answer",
+							fetched ? "fetched" :
+							report->table_answer == TableAnswerPlanned ? "planned" : "cached", es);
+		if (es->timing && !fetched)
+			ExplainPropertyUInteger("Iceberg table answer age", "ms", report->table_answer_age_ms, es);
+	}
 }
 
 char *
@@ -102,6 +118,8 @@ lakehouse_scan_report_source(LakehouseScanReport *report,
 		report->files_examined = before;
 		report->files_pruned = after < before ? before - after : 0;
 		report->queue = pg_datalake_scan_file_open_stats(source->session);
+		report->table_answer = pg_datalake_scan_table_answer(source->session,
+															 &report->table_answer_age_ms);
 	}
 }
 

@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::catalog::metadata::SnapshotSelector;
 use crate::catalog::rest::{RestCatalog, RestError, StaticToken, TokenProvider};
@@ -62,6 +63,37 @@ pub(crate) struct TableReader {
     /// tell which scans may share. `None` for a token provider, whose token
     /// is not known here: such a client shares nothing.
     statement_key: Option<[u8; 32]>,
+}
+
+/// One table's load-table answer, with the storage options its catalog
+/// configuration merged, and where it came from.
+pub(crate) struct LoadedTable {
+    pub(crate) answer: LoadTableResult,
+    pub(crate) s3: S3Options,
+    /// Just before the request that gave it was sent.
+    at: Instant,
+    /// Whether the backend had kept it.
+    kept: bool,
+}
+
+impl LoadedTable {
+    /// The source for the statement that made this load itself.
+    fn source(&self) -> scope::PointerSource {
+        if self.kept {
+            scope::PointerSource::Kept(self.at)
+        } else {
+            scope::PointerSource::Asked
+        }
+    }
+
+    /// The source for the statement whose planning made this load.
+    fn planned_source(&self) -> scope::PointerSource {
+        if self.kept {
+            scope::PointerSource::Kept(self.at)
+        } else {
+            scope::PointerSource::Planned(self.at)
+        }
+    }
 }
 
 /// What [`TableReader::plan_statistics`] ends with.
@@ -258,7 +290,7 @@ impl TableReader {
             return first.map(|plan| (observation, plan));
         }
         let keep = key.filter(|_| !shared);
-        let (_, _, observation) = self.load_observed(namespace, table, keep)?;
+        let (_, observation) = self.load_observed(namespace, table, keep)?;
         let plan = plan(&observation)?;
         Ok((observation, plan))
     }
@@ -266,17 +298,18 @@ impl TableReader {
     /// The table's load-table answer with the storage options its config
     /// merged: the load-table request every walk pays, and the configuration
     /// request of a walk that finds none where it looks.
-    fn load(
-        &self,
-        namespace: &[&str],
-        table: &str,
-    ) -> Result<(LoadTableResult, S3Options), StorageError> {
+    fn load(&self, namespace: &[&str], table: &str) -> Result<LoadedTable, StorageError> {
         // The backend's answer for this table, while it is young enough and
         // no write of this instance has moved the epoch since (spec 23 §4,
         // "Table answers across statements"): no request at all.
         let observed = self.observation_key(namespace, table);
-        if let Some((pointer, s3)) = observed.as_ref().and_then(table_answers::answer) {
-            return Ok((table_answers::as_load(pointer), s3));
+        if let Some((pointer, s3, at)) = observed.as_ref().and_then(table_answers::answer) {
+            return Ok(LoadedTable {
+                answer: table_answers::as_load(pointer),
+                s3,
+                at,
+                kept: true,
+            });
         }
         let (config, asked) = self.lent_config()?;
         let noted = self.asking();
@@ -288,7 +321,12 @@ impl TableReader {
                         table_answers::remember(observed, identity, &lt, &config, &s3, noted);
                     }
                 }
-                Ok((lt, s3))
+                Ok(LoadedTable {
+                    answer: lt,
+                    s3,
+                    at: noted.at(),
+                    kept: false,
+                })
             }
             Err(error) => {
                 if let Some(observed) = observed.as_ref() {
@@ -308,32 +346,33 @@ impl TableReader {
         namespace: &[&str],
         table: &str,
         keep: Option<[u8; 32]>,
-    ) -> Result<(LoadTableResult, S3Options, Arc<TableObservation>), StorageError> {
-        let observed = self.observation_key(namespace, table);
-        let kept = observed.as_ref().is_some_and(table_answers::holds);
-        let (lt, s3) = self.load(namespace, table)?;
-        let source = Self::kept_or_asked(kept);
-        match Self::observe_loaded(&lt.metadata_location, &s3, keep, source) {
-            Ok(observation) => Ok((lt, s3, observation)),
-            Err(error) => {
-                // a pointer that cannot be read is never kept; one that was
-                // kept is asked for again, one the catalog just gave is not
-                if let Some(observed) = observed.as_ref() {
-                    table_answers::forget(observed);
-                }
-                if !kept {
-                    return Err(error);
-                }
-                let (lt, s3) = self.load(namespace, table)?;
-                let observation = Self::observe_loaded(
-                    &lt.metadata_location,
-                    &s3,
-                    keep,
-                    scope::PointerSource::Asked,
-                )?;
-                Ok((lt, s3, observation))
-            }
+    ) -> Result<(LoadedTable, Arc<TableObservation>), StorageError> {
+        let loaded = self.load(namespace, table)?;
+        let error = match Self::observe_loaded(
+            &loaded.answer.metadata_location,
+            &loaded.s3,
+            keep,
+            loaded.source(),
+        ) {
+            Ok(observation) => return Ok((loaded, observation)),
+            Err(error) => error,
+        };
+        // a pointer that cannot be read is never kept; one that was kept is
+        // asked for again, one the catalog just gave is not
+        if let Some(observed) = self.observation_key(namespace, table) {
+            table_answers::forget(&observed);
         }
+        if !loaded.kept {
+            return Err(error);
+        }
+        let loaded = self.load(namespace, table)?;
+        let observation = Self::observe_loaded(
+            &loaded.answer.metadata_location,
+            &loaded.s3,
+            keep,
+            loaded.source(),
+        )?;
+        Ok((loaded, observation))
     }
 
     /// What a walk does when the catalog refused or did not know its table:
@@ -347,7 +386,7 @@ impl TableReader {
         table: &str,
         error: &RestError,
         asked: bool,
-    ) -> Result<(LoadTableResult, S3Options), StorageError> {
+    ) -> Result<LoadedTable, StorageError> {
         let key = self.statement_key;
         // a refused or missing table: whatever this backend learned of the
         // catalog is not trusted by the next statement, and no check of
@@ -367,8 +406,14 @@ impl TableReader {
             return Err(StorageError::Config(error.to_string()));
         };
         self.share(key, &config);
+        let at = Instant::now();
         match self.rest.load_table(namespace, table) {
-            Ok(lt) => Ok((lt, self.s3_client.merged(&config))),
+            Ok(answer) => Ok(LoadedTable {
+                answer,
+                s3: self.s3_client.merged(&config),
+                at,
+                kept: false,
+            }),
             Err(error) => {
                 Self::forget(key);
                 Err(StorageError::Config(error.to_string()))
@@ -445,16 +490,6 @@ impl TableReader {
         Ok(config)
     }
 
-    /// The source of a load's pointer: the answer the backend had `kept`, or
-    /// the catalog's.
-    fn kept_or_asked(kept: bool) -> scope::PointerSource {
-        if kept {
-            scope::PointerSource::Kept
-        } else {
-            scope::PointerSource::Asked
-        }
-    }
-
     /// The table as this statement observed it, from a load already made:
     /// metadata.json read at the load's metadata pointer, as `fetch_metadata`
     /// reads it.
@@ -496,25 +531,20 @@ impl TableReader {
         // (spec 23 §4); the metadata is read here all the same. A pointer
         // that cannot be read any more is asked for afresh.
         if let Some(planned) = key.as_ref().and_then(scope::take_plan_load) {
-            let source = if planned.kept {
-                scope::PointerSource::Kept
-            } else {
-                scope::PointerSource::Planned
-            };
             if let Ok(observation) =
-                Self::observe_loaded(&planned.pointer, &planned.s3, key, source)
+                Self::observe_loaded(&planned.pointer, &planned.s3, key, planned.source)
             {
                 return Ok(observation);
             }
             // No check of stored metadata counts any more (spec 23 §6), and
             // the backend's own copy may still name the same pointer.
             crate::reuse::metadata_age::end_all();
-            if let Some(key) = key.as_ref().filter(|_| planned.kept) {
+            if let Some(key) = key.as_ref().filter(|_| planned.source.is_kept()) {
                 table_answers::forget(key);
             }
         }
         self.load_observed(namespace, table, key)
-            .map(|(_, _, observation)| observation)
+            .map(|(_, observation)| observation)
     }
 
     /// What a lookup notes before its load-table request, for the answer it
@@ -584,13 +614,7 @@ impl TableReader {
         let batched = self
             .observation_key(namespace, table)
             .and_then(|observed| scope::take_batched_load(&observed));
-        // whether the answer below is one the backend kept, not one the
-        // catalog gives now
-        let was_kept = batched.is_none()
-            && self
-                .observation_key(namespace, table)
-                .is_some_and(|observed| table_answers::holds(&observed));
-        let (lt, s3) = match batched {
+        let loaded = match batched {
             Some(batched) => match batched.answer {
                 Ok(lt) => {
                     if let Some(observed) = self.observation_key(namespace, table) {
@@ -605,7 +629,12 @@ impl TableReader {
                             );
                         }
                     }
-                    (lt, batched.s3)
+                    LoadedTable {
+                        answer: lt,
+                        s3: batched.s3,
+                        at: batched.asked.at(),
+                        kept: false,
+                    }
                 }
                 // Another walk of this cycle has renewed the configuration
                 // since the batch asked (it followed a moved route): this
@@ -628,12 +657,17 @@ impl TableReader {
         // pointer and the storage options. It reads the metadata itself, so
         // the answer's copy of the metadata is not kept.
         if let Some(observed) = self.observation_key(namespace, table) {
-            scope::remember_plan_load(observed, lt.metadata_location.clone(), s3.clone(), was_kept);
+            scope::remember_plan_load(
+                observed,
+                loaded.answer.metadata_location.clone(),
+                loaded.s3.clone(),
+                loaded.planned_source(),
+            );
         }
         // A catalog that carries the metadata in its answer names the table
         // here; one that does not leaves the pointer to decide.
-        let table_uuid = lt.metadata.as_ref().map(|m| m.table_uuid);
-        if let Some(known) = known(&lt.metadata_location, table_uuid) {
+        let table_uuid = loaded.answer.metadata.as_ref().map(|m| m.table_uuid);
+        if let Some(known) = known(&loaded.answer.metadata_location, table_uuid) {
             return Ok(StatisticsWalk::Known(known));
         }
         // A kept answer whose pointer cannot be read any more, or whose
@@ -641,34 +675,39 @@ impl TableReader {
         // and walk the table afresh. A pointer the catalog has just given
         // that cannot be read fails the walk, and is not kept either.
         let first = Self::observe_loaded(
-            &lt.metadata_location,
-            &s3,
+            &loaded.answer.metadata_location,
+            &loaded.s3,
             None,
-            Self::kept_or_asked(was_kept),
+            loaded.source(),
         )
         .and_then(|observation| {
             let plan = observation.plan(selector, None)?;
             Ok((observation, plan))
         });
-        let (lt, observation, plan) = match first {
-            Ok((observation, plan)) => (lt, observation, plan),
+        let (loaded, observation, plan) = match first {
+            Ok((observation, plan)) => (loaded, observation, plan),
             Err(error) => {
                 if let Some(observed) = self.observation_key(namespace, table) {
                     table_answers::forget(&observed);
                 }
-                if !was_kept {
+                if !loaded.kept {
                     return Err(error);
                 }
-                let (lt, s3, observation) = self.load_observed(namespace, table, None)?;
+                let (loaded, observation) = self.load_observed(namespace, table, None)?;
                 if let Some(observed) = self.observation_key(namespace, table) {
-                    scope::remember_plan_load(observed, lt.metadata_location.clone(), s3, false);
+                    scope::remember_plan_load(
+                        observed,
+                        loaded.answer.metadata_location.clone(),
+                        loaded.s3.clone(),
+                        loaded.planned_source(),
+                    );
                 }
                 let plan = observation.plan(selector, None)?;
-                (lt, observation, plan)
+                (loaded, observation, plan)
             }
         };
         Ok(StatisticsWalk::Planned(Box::new(PlannedWalk {
-            pointer: lt.metadata_location,
+            pointer: loaded.answer.metadata_location,
             observation,
             plan,
         })))

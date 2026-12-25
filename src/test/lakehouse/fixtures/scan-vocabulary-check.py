@@ -7,7 +7,8 @@ under one set of names.  This pins, on one query run
 on each face, that:
 
   1. the shared facts carry the same names and the same values on both
-     faces: the files examined, the task count, and the join filter's lines
+     faces: the files examined, the task count, where the table's catalog
+     answer came from, and the join filter's lines
      (the files skipped by the join are 8 or 9 on each face: a serial hash
      join may pull one probe tuple before its build);
   2. the plan-side line is one line, `Lakehouse Projection`, with the same
@@ -56,7 +57,8 @@ COLUMNS = {
     "fact": "d_date_sk int, item_sk bigint, sale_date date, amt int, pad text",
     "dim_date": "d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int",
 }
-SHARED = ("Iceberg files examined", "Iceberg scan tasks", "Iceberg rescan calls")
+SHARED = ("Iceberg files examined", "Iceberg scan tasks", "Iceberg rescan calls",
+          "Iceberg table answer")
 JOIN = ("Iceberg observed join keys", "Iceberg completed join bound",
         "Iceberg retried empty bound probe", "Iceberg files skipped by join")
 MANAGED_OLD = ("Lakehouse Scan Tasks", "Lakehouse Files Examined", "Lakehouse Files Pruned",

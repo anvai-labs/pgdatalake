@@ -552,6 +552,9 @@ errors are absent from the local query tree.
 
 ## 5. GUCs
 
+**[Every setting, with its default, limits and who may set it](modules/02i-settings-reference.md)**
+(2026-12-25).
+
 **[TPC-DS SF100 configuration and verification](../../scripts/perf/sf100.md)**
 (2026-12-15). Both `reuse_metadata` and `manifest_validation_concurrency`
 are user-settable. A role or database default can select the workload

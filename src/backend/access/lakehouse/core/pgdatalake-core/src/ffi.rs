@@ -273,9 +273,23 @@ pub struct ScanSession {
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
     column_stats: std::collections::BTreeMap<i64, ColumnStat>,
+    /// Where the scan had its table's catalog answer, and that answer's age
+    /// when the scan opened. `None` for a scan that is not given one: a bound
+    /// or managed read, a parallel worker's import.
+    table_answer: Option<(crate::reuse::scope::PointerSource, std::time::Duration)>,
 }
 
 impl ScanSession {
+    /// Record where the scan had its table's catalog answer, as of now.
+    fn answered_by(mut self, source: Option<crate::reuse::scope::PointerSource>) -> Self {
+        use crate::reuse::scope::PointerSource::{Asked, Kept, Planned};
+        self.table_answer = source.map(|source| match source {
+            Asked => (source, std::time::Duration::ZERO),
+            Planned(at) | Kept(at) => (source, at.elapsed()),
+        });
+        self
+    }
+
     fn read_options<'a>(
         &self,
         read_interrupt: Option<extern "C" fn() -> bool>,
@@ -341,6 +355,7 @@ impl ScanSession {
                 .collect(),
             column_stats,
             read,
+            table_answer: None,
         }
     }
 
@@ -740,7 +755,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                     .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
             )
         };
-        let (read, fallback_used) = if let Some(binding) = unsafe { binding.as_ref() } {
+        let (read, fallback_used, source) = if let Some(binding) = unsafe { binding.as_ref() } {
             // The planning stats never prove a bound scan.
             let predicate = if guard.is_some() {
                 own_predicate
@@ -770,7 +785,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                     read_interrupt,
                 )?
                 .prepare()?;
-            (read, guard.is_some())
+            (read, guard.is_some(), None)
         } else {
             let client = TableReader::new(&endpoint, &warehouse, &token, &s3)?;
             let explicit = s3.endpoint.is_some()
@@ -825,14 +840,14 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             )?
             .with_static_data_grant(explicit)
             .with_guarded_row_groups(shared);
-            (read, fallback_used)
+            (read, fallback_used, Some(observation.source()))
         };
         if let Some(guard) = guard {
             if !guard.fallback_used.is_null() {
                 unsafe { guard.fallback_used.write(fallback_used) };
             }
         }
-        Ok(ScanSession::from_read_plan(read))
+        Ok(ScanSession::from_read_plan(read).answered_by(source))
     });
     let session = result.unwrap_or_else(|panic| {
         let msg = if let Some(s) = panic.downcast_ref::<&str>() {
@@ -2378,6 +2393,46 @@ pub unsafe extern "C" fn pg_datalake_scan_files_after_pruning(session: *mut Scan
     match unsafe { session.as_ref() } {
         Some(s) => s.read.plan().files_after_pruning as u64,
         None => 0,
+    }
+}
+
+/// Where a scan had its table's catalog answer (spec 23 §4).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgDatalakeTableAnswer {
+    /// The scan records none: a bound or managed read, or a worker's import.
+    TableAnswerNone = 0,
+    /// The statement asked the catalog itself.
+    TableAnswerFetched = 1,
+    /// The planning of this statement asked the catalog.
+    TableAnswerPlanned = 2,
+    /// The backend had kept it from an earlier statement.
+    TableAnswerCached = 3,
+}
+
+/// Where the scan had its table's catalog answer. For a planned or cached
+/// one, `age_ms` receives its age when the scan opened, counted from just
+/// before its request was sent; otherwise zero.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`;
+/// `age_ms` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_table_answer(
+    session: *const ScanSession,
+    age_ms: *mut u64,
+) -> PgDatalakeTableAnswer {
+    use crate::reuse::scope::PointerSource::{Asked, Kept, Planned};
+    let answer = unsafe { session.as_ref() }.and_then(|s| s.table_answer);
+    let age = answer.map_or(0, |(_, age)| {
+        u64::try_from(age.as_millis()).unwrap_or(u64::MAX)
+    });
+    unsafe { age_ms.write(age) };
+    match answer {
+        None => PgDatalakeTableAnswer::TableAnswerNone,
+        Some((Asked, _)) => PgDatalakeTableAnswer::TableAnswerFetched,
+        Some((Planned(_), _)) => PgDatalakeTableAnswer::TableAnswerPlanned,
+        Some((Kept(_), _)) => PgDatalakeTableAnswer::TableAnswerCached,
     }
 }
 
