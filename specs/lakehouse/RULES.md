@@ -525,6 +525,13 @@ every tagged release.
 Skipping any step voids the checkpoint: the milestone is not done, the release
 does not ship, and the next milestone does not start.
 
+**Third-party notices (owner, 2026-12-24).** A release artifact and a
+container image carry one file of third-party notices: the licence text and
+attribution of every crate in the locked dependency set, generated in CI
+from `Cargo.lock` and never written by hand. A release without it does not
+ship. Neither the generator nor a check for it exists yet; both are owed
+before the first tagged release.
+
 ## 10. Cloud and runtime evidence
 
 Classify each claim in a test receipt by where the behavior was observed.

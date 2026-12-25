@@ -17,7 +17,8 @@
 
 ## Design proposal (2026-12-22)
 
-*(Status: proposed, awaiting the owner's confirmation. No code exists for
+*(Status: the owner confirmed the recommendation on 2026-12-24: a trigger
+outbox first, logical decoding as the next source. No code exists for
 this module, and under the [release trains](../12-roadmap.md#release-trains)
 none starts before train R2 passes its gate. This section does not set the
 gate of train R3. It recommends a source mechanism for item 1 above, lists
