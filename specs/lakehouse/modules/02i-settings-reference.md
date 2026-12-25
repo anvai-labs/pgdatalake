@@ -1,0 +1,137 @@
+# 02i: every setting of the extension
+
+*(2026-12-25)* The 73 settings the server defines, with their defaults and
+limits, as `pg_settings` reports them in the fork. What a setting is for, and
+what it costs, is in the owning spec; the ones most often changed are in
+[02 §5](../02-sql-surface.md#5-gucs). Every name below carries the prefix
+`lakehouse.`.
+
+**Who may set it** is PostgreSQL's own word: `user` any session, `superuser` a
+superuser or a role granted `SET` on it, `sighup` the server's configuration on
+reload, `postmaster` the server's configuration at start, `internal` nobody.
+
+**In the stock package** (`anvai_lake_fdw`, PostgreSQL 19) 58 of them exist,
+with the same defaults but two: `cte_pivot` and `cte_predicate_pushdown` are off
+there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
+`publish_database`, `publish_max_delay`, `publish_max_lag`,
+`publish_target_bytes`, `publisher_enabled`, `scan_helper_server_limit`,
+`scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
+`telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`. On
+PostgreSQL 17 and 18 `table_max_age` and `validation_max_age` keep nothing
+([06n](06n-pg-compat.md)).
+
+`validation_max_age` accepts a longer age than the reader honours for stored
+metadata, which is ten minutes at most
+([spec 23](../23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
+
+| Setting | Default | Values | Who may set it | What it does |
+|---|---|---|---|---|
+| `agg_pullup` | on | on, off | user | Enable eligible correlated aggregate and count-existence rewrites. |
+| `analyze_budget_mb` | 64 | 1 to 1048576 | user | Target data size in MiB for sampling a lakehouse foreign table. |
+| `cache_catalog_config` | on | on, off | user | Whether a backend keeps each catalog's configuration response from one statement to the next. |
+| `cache_enabled` | on | on, off | user | Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters). |
+| `cache_max_bytes` | 256 MB | 32768 to 4194304 kB | user | Byte cap of the per-backend immutable-object read cache (spec 15 §6.2). |
+| `catalog_concurrency` | 8 | 1 to 32 | user | Maximum table lookups one statement has in flight at once. |
+| `catalog_config_ttl` | 600000 ms | 0 to 600000 ms | user | Maximum time to reuse a REST catalog configuration across statements. |
+| `commit_retries` | 3 | 0 to 20 | user | commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict. |
+| `cross_execution_cache` | 64 MB | 0 to 4194304 kB | superuser | Private memory budget for validated Parquet ranges. |
+| `cte_pivot` | on | on, off | user | Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3). |
+| `cte_predicate_pushdown` | on | on, off | user | Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 02). |
+| `cte_stats_hook` | on | on, off | user | Synthesize planner statistics for multiply-referenced CTE discriminator and group-key columns (planning input only — changes cost estimates, never rows). |
+| `decode_batch_rows` | 1024 | 1024 to 131072 | superuser | Target rows in a Parquet decode batch for new scans. |
+| `direct_stage_max_size` | 256 MB | 0 to 1048576 kB | user | Memory a direct append may stage in the transaction before streaming rows into the writer. |
+| `disk_cache_max_bytes` | 4096 MB | 0 to 4194304 kB | superuser | Maximum private Parquet spill per backend on Linux. |
+| `file_open_concurrency` | 1 | 1 to 32 | user | Request concurrent Parquet file opens on continued demand in a scoped Iceberg scan. |
+| `file_open_server_limit` | 4 | 1 to 1024 | postmaster | Maximum simultaneous Iceberg data-file opens across this PostgreSQL instance. |
+| `group_estimates` | off | on, off | user | Collect and use paired integer statistics for grouped distinct counts. |
+| `grouped_membership` | auto | off, auto, force | user | Group integer self-joins used only for positive key membership on pinned Iceberg tables. |
+| `instance_cache` | on | on, off | superuser | Share validated Parquet ranges across this PostgreSQL instance on Linux. |
+| `instance_cache_dirs` | (empty) | text | superuser | Disk directories for the instance's Parquet range cache. |
+| `instance_cache_memory` | 512 MB | 0 to 1073741824 kB | postmaster | Memory budget for the instance's Parquet range cache. |
+| `join_count_capture` | off | on, off | superuser | Collect join counts during complete serial foreign scans. |
+| `join_count_estimates` | off | on, off | superuser | Size eligible integer joins before grouping using complete frequencies. |
+| `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
+| `join_key_pruning` | on | on, off | superuser | Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan. |
+| `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
+| `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |
+| `memory_budget` | off | on, off | postmaster | Enable the tracked lakehouse memory budget. |
+| `memory_execution_reserve` | 0.25 | 0 to 0.9 | sighup | Share of lakehouse.memory_total that retention may never take. |
+| `memory_total` | 0 kB | 0 to 2147483647 kB | sighup | Hard cap for tracked lakehouse memory (0 admits no retention). |
+| `nestloop_guard` | on | on, off | user | Avoid unmaterialized Nested Loop rescans over remote lakehouse inner inputs when safer join strategies exist. |
+| `parallel_small_ranges` | off | on, off | user | Overlap bounded small Parquet ranges requested for one batch. |
+| `parquet_compression` | zstd | zstd, snappy, uncompressed | user | Compression codec for Parquet data. |
+| `parquet_range_gap_bytes` | 16384 | 0 to 65536 | superuser | Maximum extra bytes between demanded Parquet ranges in a continued row group. |
+| `parquet_row_group_rows` | 262144 | 1 to 1048576 | user | Maximum rows in one Parquet row group. |
+| `parquet_row_group_size` | 32 MB | 1 to 131072 kB | user | Uncompressed byte budget of one Parquet row group. |
+| `parquet_whole_group_threshold_bps` | 10000 | 0 to 10000 | superuser | Allow whole row-group reads above this compressed-byte coverage in basis points. |
+| `plan_rows_max` | 1e+12 | 1 to 1e+15 | superuser | Sanity clamp on metadata-derived row estimates. |
+| `plan_rows_mode` | default | default, metadata | superuser | Foreign-table row estimates when dynamic statistics are inactive (lakehouse.stats_source = recorded, or before the planner hook loads): "default" uses local statistics, "metadata" enables operator remote estimates. |
+| `plan_rows_scale` | 1 | 0.0001 to 1e+06 | superuser | Multiplier applied to metadata-derived row estimates (per-profile L1 calibration, spec 19 §6.5). |
+| `publish_database` | postgres | text | postmaster | Database the publisher worker connects to. |
+| `publish_max_delay` | 3600 s | -1 to 2592000 s | sighup | Longest a committed staged segment waits before the publisher takes its table. |
+| `publish_max_lag` | 30 s | 0 to 2147483 s | superuser | Fallback scan interval of the staged-delta publisher. |
+| `publish_target_bytes` | 128 MB | -1 to 4194304 kB | sighup | Unpublished payload size at which the publisher takes a table before its age deadline. |
+| `publisher_enabled` | on | on, off | postmaster | Run the staged-delta publisher background worker (spec 15 §4). |
+| `range_prefetch_concurrency` | 4 | 1 to 16 | user | Maximum concurrent bounded Parquet range-window requests per open file after continuation. |
+| `range_validation_prefix` | off | on, off | superuser | Use a 2 KiB conditional range to validate cached Parquet data on larger objects. |
+| `read_coalescing` | on | on, off | user | Coalesce adjacent Parquet ranges for eligible FDW batches. |
+| `read_profile` | off | on, off | superuser | Collect backend-local timing and Parquet range diagnostics. |
+| `read_window_growth` | budgeted | off, on, auto, budgeted, bulk | user | Choose bounded Parquet read windows. Bulk favors full scans and can read ahead on the first file. |
+| `reuse_max_bytes` | 64 MB | 0 to 2147483647 B | user | The byte cap of the per-backend store of metadata objects that lakehouse.reuse_metadata = validate serves from; past it the entry used longest ago is dropped. |
+| `reuse_metadata` | auto | off, validate, auto, auto_prefix | user | Choose automatic S3 metadata validation, explicit conditional validation, or off. |
+| `reuse_scope` | statement | off, statement | user | What a statement's scans may share when reading: "off" reuses nothing; "statement" lets scans inside one statement share the catalog's answer, the metadata and one storage handle. |
+| `rowgroup_pruning` | on | on, off | user | Enable predicate-based file and row-group pruning and eligible projection paths on certified managed cuts. Rows are rechecked locally. |
+| `scan_helper_server_limit` | 32 | 1 to 2147483647 | postmaster | Maximum simultaneous lakehouse CPU helpers across this instance. |
+| `scan_helpers` | 0 | 0 to 1024 | user | Requested CPU helpers per experimental lakehouse scan. |
+| `scan_parallelism` | 4 | 0 to 1025 | user | Maximum lakehouse scan decoders: the leader with its workers, or helpers alone. |
+| `scan_stats_sample_rate` | 0 | 0 to 1 | superuser | Fraction of eligible scans recorded in lakehouse.table_stats and column_stats. |
+| `skip_file_head` | on | on, off | user | Open Parquet data and deletion-vector files at the length the manifest declares, without a HEAD (spec 23 §5). A length that differs is an error. |
+| `stats_memo_tables` | 64 | 0 to 65536 | user | Tables whose planner statistics this backend keeps. |
+| `stats_source` | dynamic | recorded, dynamic | user | Planner statistics of lakehouse foreign and managed tables. |
+| `table_max_age` | 300 s | 0 to 600 s | user | Maximum time a backend uses a table's catalog answer across statements. |
+| `target_file_size` | 128 MB | 32768 to 4194304 kB | user | Target size of one written data file. |
+| `telemetry` | off | on, off | superuser | Capture per-statement lakehouse query telemetry into lakehouse.query_stats. |
+| `telemetry_max_rows` | 100000 | 0 to 2147483647 | superuser | Row target for periodic pruning of lakehouse.query_stats (0 disables pruning). |
+| `telemetry_plan_rows` | off | on, off | superuser | Include estimated and actual rows and loops for joins and foreign scans. |
+| `telemetry_storage_attempts` | off | on, off | superuser | Include scoped S3 HTTP attempts in lakehouse query telemetry. |
+| `transport_pool` | off | on, off | user | Reuse direct S3 connections for scoped object reads. |
+| `validation_age_shadow` | off | on, off | superuser | Observe fixed 300- and 600-second Parquet validation windows in this backend. |
+| `validation_age_stats` | (empty) | text | internal | Backend-local counters for the active validation age study. |
+| `validation_max_age` | 300 s | 0 to 2147483647 s | user | How long an earlier check of a table's stored metadata stands for a new one, in seconds. |
+| `write_mode` | cow | cow, staged | user | Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15). |
+
+## PostgreSQL settings a lakehouse query depends on
+
+Defaults and limits are PostgreSQL's own.
+
+| Setting | Default | Limits | Who may set it | Why it matters here |
+|---|---|---|---|---|
+| `work_mem` | 4 MB | 64 kB to 2147483647 kB | user | Memory of each sort, and with `hash_mem_multiplier` of each hash, in every process that runs one. A join or aggregate over a large scan spills to disk below what it needs |
+| `hash_mem_multiplier` | 2 | 1 to 1000 | user | Multiplies `work_mem` for hash joins and hash aggregates |
+| `max_parallel_workers_per_gather` | 2 | 0 to 1024 | user | Workers one parallel scan may ask for. `lakehouse.scan_parallelism` bounds the scan's decoders besides, the leader included |
+| `max_parallel_workers` | 8 | 0 to 1024 | user | Parallel workers of the whole server at once |
+| `max_worker_processes` | 8 | 0 to 262143 | postmaster | Background processes of the server, parallel workers included |
+| `plan_cache_mode` | auto | auto, force_generic_plan, force_custom_plan | user | A generic plan is made once: its later runs take no answer from a planning cycle |
+| `shared_preload_libraries` | (empty) | text | postmaster | Load the extension here for the settings above marked `postmaster` |
+
+## Refreshing this page
+
+Run this in a session that has loaded the library, and replace the first
+table's rows with its output (`psql -XqAt`). A change that adds a setting, or
+changes a default or a limit, updates its row.
+
+```sql
+SELECT format('| `%s` | %s | %s | %s | %s |',
+              substr(name, 11),
+              CASE WHEN boot_val = '' OR boot_val IS NULL THEN '(empty)'
+                   WHEN unit IN ('B', 'kB', '8kB', 'MB') AND boot_val <> '0'
+                       THEN pg_size_pretty(boot_val::bigint * pg_size_bytes(CASE WHEN unit ~ '^\d' THEN unit ELSE '1' || unit END))
+                   WHEN unit IS NOT NULL THEN boot_val || ' ' || unit
+                   ELSE boot_val END,
+              CASE WHEN vartype = 'enum' THEN array_to_string(enumvals, ', ')
+                   WHEN vartype = 'bool' THEN 'on, off'
+                   WHEN min_val IS NULL THEN 'text'
+                   ELSE min_val || ' to ' || max_val || coalesce(' ' || unit, '') END,
+              context, replace(short_desc, '|', '\|'))
+  FROM pg_settings WHERE name LIKE 'lakehouse.%' ORDER BY name COLLATE "C";
+```
