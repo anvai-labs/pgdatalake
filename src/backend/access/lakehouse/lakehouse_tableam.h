@@ -23,6 +23,7 @@ typedef struct LakehouseTombFile
 	char	   *path;			/* base-snapshot file URI (mcxt-owned) */
 	uint64	   *rows;			/* 0-based row indexes, sorted ascending */
 	SubTransactionId *row_subids;	/* owning subxact per tombstone */
+	CommandId  *row_cids;		/* the command that made it */
 	int			nrows;
 	int			rows_cap;
 	int64		record_count;	/* identity of the DELETED manifest entry */
@@ -117,6 +118,7 @@ typedef struct LakehouseWriteEntry
 	Datum	   *staged_values;
 	bool	   *staged_isnull;
 	SubTransactionId *staged_subids;	/* owning subxact per staged row */
+	CommandId  *staged_cids;	/* the command that wrote it */
 	int			staged_rows;
 	int			natts;
 	TupleDesc	tupdesc;

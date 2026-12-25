@@ -96,7 +96,20 @@ a **tombstone** `(file path, row index)` in the transaction's per-relation
 write state. Reads in the same transaction filter tombstoned rows (read-your-
 deletes); staged new rows ride the existing own-writes overlay and remain
 sub-xact prunable (tombstones carry per-row subxact ids too — a rolled-back
-DELETE never rewrites a file). At PRE-COMMIT, before the staged-row push:
+DELETE never rewrites a file). *(2026-12-25.)* Each staged row and each
+tombstone also carries the command that made it, and a scan honours only those
+older than its snapshot's command, as for a heap: a statement does not read its
+own rows, and an open cursor stays as it was. A row that this transaction
+deleted before is `TM_SelfModified`. An `UPDATE` or `DELETE` that meets a row
+twice therefore changes it once, `MERGE` raises `21000`, and all three raise
+`27000` when the row was changed before the statement opened its scan, as by a
+statement trigger. A function that changes the table while the scan is open,
+called for each row or in `score = (SELECT f())`, is refused with `55000`, as
+before. Two parts of one statement that change the same
+table (`WITH d AS (DELETE …) DELETE …`) are refused with `55000` too, because
+two scans could have found the row. Since this change that includes a second
+part whose every row the first had already deleted; before, it skipped those
+rows (`managed-own-writes-check.py`). At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
    (never the catalog's current snapshot: that would race a concurrent
