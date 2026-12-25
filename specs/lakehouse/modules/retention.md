@@ -9,7 +9,7 @@ removal is deleting.
 
 | Piece | Today |
 |---|---|
-| The hold | Not taken. `install_managed_cut` selects a pin and opens objects under no advisory lock. |
+| The hold | Taken by the capture-bound cut (2026-12-25): `install_managed_cut` (`tableam.c`) takes the shared lock on `retention_key(table_uuid, pin)` once the pin is selected and before it plans the pin, under the top transaction's owner. Nothing takes the key exclusively yet, so the hold excludes no one until a removal exists. The plain managed base read, the staged managed read and the FDW read take no hold. |
 | `LD000` / `LD001` | Registered in `errcodes.txt`. `retention_unproved` is not raised, because no profile source exists. |
 | Absent and version-mismatch read outcomes | In `PgDatalakeReadStatus`, appended. A storage 404 maps to absent, and a failed observation to its own outcome. A refused precondition does not map to version mismatch yet: `StorageError::Precondition` also carries local integrity and transport failures, so it stays `ReadUnavailable` until the storage layer separates a provider 412 from the rest. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
@@ -385,7 +385,7 @@ Removal is the last step, and each step before it lands with its own tests.
 |---|---|---|
 | 1 | The enumeration, the listing and the candidates, in the Rust core. Read-only. | Landed with this section (2026-12-22). |
 | 2 | A read-only SQL report of orphan candidates for a table its owner names. | Landed 2026-12-24 as extension 0.8, in the fork: [the report](#the-orphan-candidate-report). Not for a bound read server, and not in the stock package. |
-| 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | Not started. |
+| 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | The hold landed 2026-12-25, with the first Acceptance case except the direct inspection of the acquisition owner, which is shown by behaviour only, and the inline expiry, which needs a removal. The two refusals on the task-open and row-read paths are not started. |
 | 4 | The publication key on every writer, the durable reservations and the maintenance fence of [Publication and orphan removal](#publication-and-orphan-removal). | Not started. |
 | 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
 | 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 3, 4 and 5, and a proof that the swept paths belong to the table. |
@@ -480,7 +480,7 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
 - **Not yet.** A foreign table on a bound read server is refused with
   `0A000`: the bound observation keeps neither the metadata location nor a
   storage handle for the walk. The stock package does not carry the
-  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: a cancel, a termination or a fast shutdown waits for the one in flight, and for any that follow it before the first fetch, with the table's lock held. A call does not return to PostgreSQL between its steps, so until it ends its backend also takes no part in an operation that waits for every backend, such as `DROP DATABASE` of another database.
+  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: a cancel, a termination or a fast shutdown waits for the one in flight, and for any that follow it before the next fetch, with the table's lock held. A call does not return to PostgreSQL between its steps, so until it ends its backend also takes no part in an operation that waits for every backend, such as `DROP DATABASE` of another database.
 
 ## Acceptance
 
@@ -572,10 +572,12 @@ an object without a proof and `LD001` when the provider refuses the
 precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
-The lock, delete-without-key, outage and denied-read cases are red today;
-the removal, key-ordering, key-taking-path and profile cases are blocked,
-and `WITH HOLD` is unqualified: no test in the tree covers it. No lock is
-taken.
+The lock case is green for the capture-bound cut since 2026-12-25
+(`managed-cut-sql-check.py`), without the direct inspection of the
+acquisition owner and without the inline expiry. The delete-without-key,
+outage and denied-read cases are red today; the removal, key-ordering,
+key-taking-path and profile cases are blocked, and `WITH HOLD` is
+unqualified: no test in the tree covers it.
 
 ## Superseded · 2026-12-22
 

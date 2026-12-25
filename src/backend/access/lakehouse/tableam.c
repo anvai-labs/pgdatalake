@@ -48,6 +48,8 @@
 #include "catalog/storage_xlog.h"
 #include "catalog/storage.h"
 #include "commands/vacuum.h"
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "lib/ilist.h"
@@ -63,8 +65,10 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "tcop/tcopprot.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgroids.h"
@@ -4297,6 +4301,63 @@ load_managed_v3_tombstone(LakehouseTableScanDesc scan)
 }
 
 /*
+ * The key of a cut's hold (module retention, "The hold"): the first 64 bits,
+ * big-endian, of SHA-256(0x01 || table UUID || pin as 8 big-endian bytes).
+ */
+static int64
+retention_key(const pg_uuid_t *table_uuid, int64 pin)
+{
+	pg_cryptohash_ctx *ctx = pg_cryptohash_create(PG_SHA256);
+	uint8		input[1 + UUID_LEN + sizeof(int64)];
+	uint8		digest[PG_SHA256_DIGEST_LENGTH];
+	uint64		key = 0;
+
+	input[0] = 0x01;
+	memcpy(input + 1, table_uuid->data, UUID_LEN);
+	for (int i = 0; i < 8; i++)
+		input[1 + UUID_LEN + i] = (uint8) ((uint64) pin >> (56 - 8 * i));
+	if (ctx == NULL ||
+		pg_cryptohash_init(ctx) < 0 ||
+		pg_cryptohash_update(ctx, input, sizeof(input)) < 0 ||
+		pg_cryptohash_final(ctx, digest, sizeof(digest)) < 0)
+		elog(ERROR, "could not compute the retention key of a managed cut");
+	pg_cryptohash_free(ctx);
+	for (int i = 0; i < 8; i++)
+		key = (key << 8) | digest[i];
+	return (int64) key;
+}
+
+/*
+ * Hold the selected pin to the end of the transaction: a shared advisory
+ * lock on its key, as pg_advisory_xact_lock_shared(bigint) would take, so a
+ * removal that takes the key exclusively waits for this cut or is refused.
+ *
+ * The lock belongs to the top transaction whatever owner is current. Taken
+ * under the current owner it could end with the rollback of a subtransaction,
+ * while the module asks for the hold to the end of the transaction.
+ */
+static void
+hold_retention_key(const pg_uuid_t *table_uuid, int64 pin)
+{
+	int64		key = retention_key(table_uuid, pin);
+	ResourceOwner previous = CurrentResourceOwner;
+	LOCKTAG		tag;
+
+	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
+						 (uint32) ((uint64) key >> 32), (uint32) key, 1);
+	CurrentResourceOwner = TopTransactionResourceOwner;
+	PG_TRY();
+	{
+		(void) LockAcquire(&tag, ShareLock, false, false);
+	}
+	PG_FINALLY();
+	{
+		CurrentResourceOwner = previous;
+	}
+	PG_END_TRY();
+}
+
+/*
  * Demand-time managed cut (plan step 5), the joined scan:
  *
  * 1. observe the enrolled catalog (the ONLY catalog contact) under the
@@ -5026,6 +5087,14 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		memcpy(scan->cut_overlay_ids, overlay_ids, sizeof(int64) * n_overlay);
 		scan->n_cut_overlay = n_overlay;
 	}
+
+	/*
+	 * The hold, taken once the pin is selected and before the pin is planned:
+	 * step 6 opens its manifest list. One read of the pin can come before it:
+	 * when the pin is a pending head that step 2 proved, the proof read its
+	 * manifest list (module retention, "The hold").
+	 */
+	hold_retention_key(&scan->admission.table_uuid, scan->cut_pin);
 
 	/* ---- 5. verify + load the overlay payloads (statement snapshot) ---- */
 	schema_json = lakehouse_build_schema_json(tupdesc);

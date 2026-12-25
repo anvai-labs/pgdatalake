@@ -807,8 +807,8 @@ before loading bytes.
 The executor must copy selected payloads into scan-owned memory and verify
 SHA-256 of each copied payload against the sealed expected digest before
 emitting any row. Rescans use the retained copy. The C executor also needs
-to consume the shared [bounded observation](01-catalog-storage.md) and secure
-the transaction-scoped hold of [retention](retention.md). Reanchoring beyond retained history needs a
+to consume the shared [bounded observation](01-catalog-storage.md). It takes
+the transaction-scoped hold of [retention](retention.md) since 2026-12-25. Reanchoring beyond retained history needs a
 durable membership checkpoint. Before enabling expiry, serialize every
 binding and anchor mutation including initial enrollment under the UUID
 publication key and revalidate after acquisition. Online re-anchoring
@@ -1091,7 +1091,7 @@ statement begins inside a parallel section is refused. The parallel-aware
 CustomScan opens its leader scan at executor start, inside `ExecutorStart`,
 where the identity lookup answers from the statement being started.
 Receipt:
-`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object hold of [retention](retention.md) still needs implementation and qualification; a portal that outlives its transaction reads the tuplestore and opens no object. Separate telemetry for compatibility refusal, origin timeout and oversized proof is unchanged by this slice.
+`managed_identity` (regress). Eligible bound COUNT now uses the same cut and the ordinary scan fallback. The retained object hold of [retention](retention.md) is taken by the cut since 2026-12-25; its two refusals, and its qualification against a removal, are still owed; a portal that outlives its transaction reads the tuplestore and opens no object. Separate telemetry for compatibility refusal, origin timeout and oversized proof is unchanged by this slice.
 
 Use a v2 Lakekeeper table with parent pin `P` containing `[10]`. Hold one
 PostgreSQL snapshot before both source commits and another between them.
