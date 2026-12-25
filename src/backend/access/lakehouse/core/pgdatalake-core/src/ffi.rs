@@ -57,6 +57,7 @@ use crate::read_policy::ReadPreferences;
 use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
 pub use crate::stats_head::PgDatalakeStatsHead;
+use crate::table_reader::{names_snapshot, TableReader};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -771,7 +772,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                 .prepare()?;
             (read, guard.is_some())
         } else {
-            let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
+            let client = TableReader::new(&endpoint, &warehouse, &token, &s3)?;
             let explicit = s3.endpoint.is_some()
                 && s3.access_key_id.is_some()
                 && s3.secret_access_key.is_some();
@@ -795,7 +796,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             let (observation, plan) = client.observe_and_plan(
                 &ns_levels,
                 &table,
-                crate::session::names_snapshot(selector.as_ref()),
+                names_snapshot(selector.as_ref()),
                 &columns,
                 |observation| {
                     observation.plan_interruptible(
@@ -4398,6 +4399,14 @@ pub const PG_DATALAKE_TABLE_MAX_AGE_MAX: i32 = 600;
 /// remembers what it observed of no more, so another scan of one past them
 /// could ask the catalog for a table it had read from a kept answer.
 pub const PG_DATALAKE_STATEMENT_TABLES_MAX: i32 = 256;
+
+// The Reader's limits as the host sees them are these.
+const _: () = {
+    use crate::reuse::{scope, table_answers};
+    assert!(scope::CAPACITY == PG_DATALAKE_STATEMENT_TABLES_MAX as usize);
+    assert!(table_answers::MAX_AGE.as_secs() == PG_DATALAKE_TABLE_MAX_AGE_MAX as u64);
+    assert!(table_answers::DEFAULT_AGE.as_secs() == PG_DATALAKE_TABLE_MAX_AGE_DEFAULT as u64);
+};
 
 /// How long this backend keeps each table's load-table answer across its
 /// statements (spec 23 §4, "Table answers across statements";
@@ -9391,7 +9400,7 @@ unsafe fn inventory_plan(
         Ok((plan, target))
     } else {
         let _scope = crate::reuse::scope::implicit();
-        let client = CatalogClient::new(&endpoint, &warehouse, &token, &s3)?;
+        let client = TableReader::new(&endpoint, &warehouse, &token, &s3)?;
         let selector = (input.snapshot_id != 0).then_some(SnapshotSelector::Id {
             value: input.snapshot_id,
         });
@@ -9414,7 +9423,7 @@ unsafe fn inventory_plan(
         let walked = client.observe_and_plan(
             &levels,
             &table,
-            crate::session::names_snapshot(selector.as_ref()),
+            names_snapshot(selector.as_ref()),
             &[],
             |read| {
                 unavailable.set(!valid(read.metadata()));

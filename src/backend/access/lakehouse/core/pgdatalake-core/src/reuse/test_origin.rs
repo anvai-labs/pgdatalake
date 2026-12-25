@@ -12,6 +12,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::catalog::metadata::SnapshotSelector;
 use crate::reuse::meter::RequestCounters;
 use crate::session::{CatalogClient, S3ClientOptions};
+use crate::table_reader::TableReader;
 
 pub(crate) const TABLE: &str = "s3://fixture/table";
 pub(crate) const METADATA: &str = "s3://fixture/table/metadata/00000-x.metadata.json";
@@ -224,6 +225,10 @@ impl Origin {
                 {
                     // a scripted catalog failure
                     (*status, Vec::new(), None, None)
+                } else if let (true, Some(Answer::Body(body))) = (path.starts_with("/v1/"), &answer)
+                {
+                    // a scripted catalog answer
+                    (200, body.clone(), None, None)
                 } else if path == "/v1/config" {
                     let warehouse = query
                         .split('&')
@@ -366,7 +371,7 @@ impl Origin {
         let _serial = crate::stats_head::test_serial();
         crate::reuse::meter::begin_capture();
         let walked = self
-            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
+            .host_client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, token, secret)
             .stats_head(&["analytics"], table, None, [7; 32]);
         let counters = crate::reuse::meter::end_capture();
         walked.ok().map(|_| counters)
@@ -422,26 +427,38 @@ impl Origin {
         self.revoked.store(revoked, Ordering::SeqCst);
     }
 
+    /// The storage options a client of this origin is made with.
+    fn options(&self, access_key: &str, secret: &str) -> S3ClientOptions {
+        S3ClientOptions {
+            endpoint: Some(self.endpoint.clone()),
+            region: Some("us-east-1".into()),
+            access_key_id: Some(access_key.into()),
+            secret_access_key: Some(secret.into()),
+            path_style: true,
+        }
+    }
+
     pub(crate) fn client_in(
         &self,
         warehouse: &str,
         access_key: &str,
         token: &str,
         secret: &str,
+    ) -> TableReader {
+        let s3 = self.options(access_key, secret);
+        TableReader::new(&self.endpoint, warehouse, token, &s3).unwrap()
+    }
+
+    /// The host's client, for its writes and its statistics.
+    pub(crate) fn host_client_in(
+        &self,
+        warehouse: &str,
+        access_key: &str,
+        token: &str,
+        secret: &str,
     ) -> CatalogClient {
-        CatalogClient::new(
-            &self.endpoint,
-            warehouse,
-            token,
-            &S3ClientOptions {
-                endpoint: Some(self.endpoint.clone()),
-                region: Some("us-east-1".into()),
-                access_key_id: Some(access_key.into()),
-                secret_access_key: Some(secret.into()),
-                path_style: true,
-            },
-        )
-        .unwrap()
+        let s3 = self.options(access_key, secret);
+        CatalogClient::new(&self.endpoint, warehouse, token, &s3).unwrap()
     }
 
     /// One scan of `analytics.events` in `warehouse`, through a client of

@@ -123,8 +123,10 @@ stage_slot, tombstones, PRE_COMMIT rewrite
     end
 
     subgraph RUST["pgdatalake-core (Rust, single ffi.rs boundary)"]
+        TABLES["table_reader.rs
+find, load and plan a table"]
         SESSION["session.rs
-scan plan, commit_append
+commit_append, statistics
 lost-update liveness"]
         CATALOG["catalog/ and anvai-io-contracts
 REST client, v2+v3 metadata
@@ -162,9 +164,12 @@ S3 / ADLS / GCS / SeaweedFS"]
     SCAN --> BF
     SCAN --> FFI
     WRT --> FFI
+    FFI --> TABLES
     FFI --> SESSION
+    SESSION --> TABLES
+    TABLES --> CATALOG
+    TABLES --> PLAN
     SESSION --> CATALOG
-    SESSION --> PLAN
     PLAN --> PQ
     PLAN --> PUF
     PLAN --> MAN

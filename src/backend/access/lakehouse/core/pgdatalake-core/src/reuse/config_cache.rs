@@ -11,9 +11,9 @@
 //! their life on its own schedule, and the client cannot see it. A kept
 //! configuration is used for [`MAX_AGE`] at most. A table the
 //! catalog refuses or no longer knows under it drops it, and the walk asks
-//! again at once (`session.rs`, `load`): a catalog that moved its route is
+//! again at once (`table_reader.rs`, `load`): a catalog that moved its route is
 //! followed within the statement. Nothing here is keyed by less than the
-//! client's own [`statement key`](crate::session::CatalogClient): another
+//! client's own [`statement key`](crate::table_reader::TableReader): another
 //! token, another warehouse or another endpoint never finds it.
 //!
 //! The memory belongs to the thread that asks the catalog, which under
@@ -364,7 +364,7 @@ mod tests {
         }
     }
 
-    // CatalogClient::load wraps the REST error in StorageError::Config.
+    // TableReader::load wraps the REST error in StorageError::Config.
     // Compare the complete missing-table answer, including its route.
     fn reports_missing_table(error: &StorageError, endpoint: &str) -> bool {
         let expected = crate::catalog::rest::RestError::NotFound(format!(

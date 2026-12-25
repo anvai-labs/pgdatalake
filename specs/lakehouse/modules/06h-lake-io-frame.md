@@ -541,7 +541,8 @@ A module may use the ones before it. Nothing points back.
 
 ```text
 contracts, plan -> manifest -> memory -> storage -> cache -> read root
-  -> catalog -> reuse -> parquet -> scan -> read binding -> published reader
+  -> catalog -> reuse -> parquet -> scan -> table reader -> read binding
+  -> published reader
   -> host: ffi, session, scan helpers, statistics head, managed tables,
      publication, writers
 ```
@@ -555,7 +556,8 @@ catalog and no scan plan. These upward references need no port, because
 code moves instead:
 
 * The catalog request meter moves from `reuse` to `catalog`.
-* Planning a retained table observation moves from `reuse` to `scan`.
+* Planning a retained table observation moves from `reuse` to the table
+  reader.
 * The published inventory stores any serializable plan and names no type
   of `scan`.
 * Admission of a published plan moves from the read binding to the
@@ -745,10 +747,9 @@ two F5 tests are missing: the bound on double charging for a sort over
 many batches, and one that shows directly that retained output never
 reaches the 21a ledger.
 
-Four of the code moves listed under [module order](#module-order) are still
-to be made: the catalog request meter, planning a retained observation, the
-memory report and `cache::clear`. Two
-value types also have to move down, and nothing above names them:
+Three of the code moves listed under [module order](#module-order) are still
+to be made: the catalog request meter, the memory report and
+`cache::clear`. Two value types also have to move down, and nothing above names them:
 `ReadInterrupt`, which `memory` takes from `storage`, and
 `JoinPruningStats`, which the read binding takes from the published reader.
 
@@ -813,6 +814,28 @@ may contain unsafe code. Rust refuses that for a type of another crate. The
 type now belongs to the scan helpers, the only code that sends it to another
 thread. Parquet returns the plain columns in `BatchParts`. The link counts
 stay as they were.
+
+**Table reader, 2026-12-25.** The owner lifted the freeze for one more step.
+`CatalogClient` in `session` held two jobs: to find, load and plan a table,
+and to write one. The first is Reader work, so it is now `TableReader` in the
+module `table_reader`, with `host-integration` like `session`. It alone knows
+the order in which a walk asks the statement, the planning cycle, the answers
+the backend kept and the catalog, and when it must ask once more.
+
+* `CatalogClient` keeps its public methods and holds a `TableReader`.
+* Planner statistics take their plan from `TableReader::plan_statistics`.
+  Composing and remembering them stays in the host.
+* A batch of lookups hands each answer over through `PendingLookup`.
+* Planning a retained observation has moved out of `reuse`.
+* #590 had made `reuse` compare its limits with constants of `ffi`. The
+  checks are now in `ffi`, so again no Reader module names a host module
+  outside its tests.
+
+The scan of links that point back, run again: 10 links in 37 places on the
+base, which #590 and later changes had raised, and 8 links in 31 places now.
+Without the feature it still finds 8 in 19 places. `session` and
+`catalog_batch` named `reuse` in 61 places and now name it in one.
+Everything else stays frozen.
 
 **To respect when resuming.**
 

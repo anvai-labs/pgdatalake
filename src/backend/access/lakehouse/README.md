@@ -95,7 +95,7 @@ values can make the estimate inaccurate.
 | `ffi/native_send.rs` | Publication append proposal/submission FFI |
 | `managed_visibility/` | `ancestry.rs` (certified pin chain), `pending.rs` (`prove_pending_head`: verifies an authorized publication against fresh metadata; cumulative segment IDs **only** when the attempt equals the certified head) |
 | `catalog/segment_note.rs` | The note a published snapshot carries about its ledger segments: its two forms, its size and the batch that follows from it |
-| `scan.rs` / `session.rs` | Pin-scoped scan planning, delete resolution, catalog/storage session client |
+| `scan.rs` / `table_reader.rs` / `session.rs` | Pin-scoped scan planning and delete resolution, the reads of one catalog's tables, and the host's client that adds the writes |
 | `writer.rs` / `snapshot_write.rs` | Staged append payload assembly (sealed segments) and prepared snapshot proposals |
 | `publication_claim.rs` / `publication_transport.rs` / `publication_worker.rs` | Claim records and their catalog trait, single-attempt HTTP transport, and the worker loop behind the reply-loss barrier |
 

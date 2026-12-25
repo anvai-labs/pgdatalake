@@ -4,7 +4,7 @@ Extend the bound observation through the proposed [catalog discovery and resolut
 
 Use the [per-cloud adapter contracts](09-cloud-profiles.md) for authority, credential rotation, conditional creates and real-profile release tests.
 
-**Read** [shared contracts](00-integration-contracts.md). **Own** Rust `catalog/`, `storage.rs`, `cache.rs` and the remote table resolution/commit portions of `session.rs`. Reuse its existing client for Lakekeeper. The SQL package owns mapping selection, the reader owns interpretation of Iceberg files, and the publisher owns durable retry decisions.
+**Read** [shared contracts](00-integration-contracts.md). **Own** Rust `catalog/`, `storage.rs`, `cache.rs` and the remote table resolution in `table_reader.rs` and the commit portions of `session.rs`. Reuse its existing client for Lakekeeper. The SQL package owns mapping selection, the reader owns interpretation of Iceberg files, and the publisher owns durable retry decisions.
 
 The admitted table identity, snapshot and table format version feed the
 kernel's [versioned metadata reader](02f-file-reader-dispatch.md#versioned-metadata-and-shared-physical-decoding).

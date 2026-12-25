@@ -536,8 +536,8 @@ into the walk's client; the catalog's copy of the metadata is not kept —
 under the key an executor's
 observation of the table is kept under: the catalog endpoint, warehouse
 and token, the storage credentials, and the namespace and table
-(`session.rs`, `stats_head`; `scope.rs`, `remember_plan_load`). Only a
-sharing planning cycle run with no statement running keeps them. When its
+(`table_reader.rs`, `plan_statistics`; `scope.rs`, `remember_plan_load`).
+Only a sharing planning cycle run with no statement running keeps them. When its
 outermost cycle ends they are pending, and the next executor to start
 either adopts them or drops them (`reader_scope.c`). It adopts them only
 when all three of these hold (`fdw_stats.c`, `lakehouse_plan_is_fresh`):
@@ -1436,7 +1436,7 @@ that probe again.
 
 **How a validated entry meets the block cache** (`reuse/validate.rs`). The
 validator sits where the metadata reads were: `metadata.json` in the
-statement's observation (`CatalogClient::observe`), through
+statement's observation (`TableReader::observe`), through
 `reuse::validate::read_pointer_target`, and in `plan_snapshot` the manifest
 list, through `reuse::validate::read_list`, and each manifest, through
 `reuse::validate::read`. With the

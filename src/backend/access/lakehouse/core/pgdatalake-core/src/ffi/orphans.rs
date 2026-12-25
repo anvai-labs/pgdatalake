@@ -12,11 +12,11 @@ use crate::read_root::{ReadError, SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLIN
 use crate::retention::{
     list_table_objects, orphan_candidates, reachable_objects, TableObject, WalkLimits,
 };
-use crate::session::{CatalogClient, S3ClientOptions};
 use crate::storage::{
     expand_metadata_bounded, parse_location, BoundedReadErrors, Location, ReadInterruptProbe,
-    S3Options, StorageError,
+    S3ClientOptions, S3Options, StorageError,
 };
+use crate::table_reader::TableReader;
 
 /// The most one manifest list or manifest may hold, and how long one may
 /// take. A table with a larger one is refused, as a walk over its object
@@ -87,7 +87,7 @@ fn fetch(
 /// Where the catalog says the table's current metadata file is. Always a
 /// catalog request, never a kept answer.
 fn current_metadata(
-    client: &CatalogClient,
+    client: &TableReader,
     levels: &[&str],
     table: &str,
 ) -> Result<(String, S3Options), ReadError> {
@@ -160,7 +160,7 @@ unsafe fn candidates(
         path_style: true,
     };
     let _scope = crate::reuse::scope::implicit();
-    let client = CatalogClient::new(
+    let client = TableReader::new(
         &text(input.endpoint),
         &text(input.warehouse),
         &text(input.token),
