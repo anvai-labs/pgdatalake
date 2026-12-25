@@ -209,14 +209,16 @@ def exercise(db, reader, directory):
         # statement reads the table twice, for the planner's statistics and
         # for the executor's scan. A backend asks the catalog's configuration
         # once; the executor starts from the pointer the planner received and
-        # asks for it afresh only when its target cannot be read.
+        # asks for it afresh only when its target cannot be read or the
+        # table cannot be planned from it.
         config = "/v1/config?warehouse=smoke"
         with absent(listing):
             mark = len(calls)
             sql(db, "EXPLAIN SELECT score FROM unpinned")
             assert [path for _, path in calls[mark:]] == [config, route, metadata, listing], calls[mark:]
             check("unbound/absent-manifest-list", "08000",
-                  [config, route, metadata, listing, metadata, listing], "could not plan scan")
+                  [config, route, metadata, listing, metadata, listing, route, listing],
+                  "could not plan scan")
         with absent(metadata):
             check("unbound/absent-metadata", "08000",
                   [config, route, metadata, metadata, route, metadata], "could not plan scan")
