@@ -517,7 +517,7 @@ class ReadPlanningAstTest(unittest.TestCase):
                   '\t  struct Holder *box, int n)\n{\n\t%s\n}\n')
         writes = ('p->workers = 2;', '(*p).workers++;', '++(*p).workers;', 'p->workers += 2;',
                   'p[n].small = true;', '(p++)->workers = 1;', 'v.workers = 2;', 'box->shape.workers--;',
-                  'box->ref->workers = 2;')
+                  'box->ref->workers = 2;', '(p->workers) = 2;')
         whole = ('*p = *s;', '*(p) = *s;', 'p[0] = *s;', '*p++ = *s;', 'v = *s;', 'box->shape = *s;',
                  '*(LakehousePartialShape *) (void *) p = *s;', '*(n ? s : p) = *s;')
         initializers = ('LakehousePartialShape local = *s; (void) local;',
@@ -532,6 +532,51 @@ class ReadPlanningAstTest(unittest.TestCase):
                         problems = self.check(face, source + helper % statement)
                         self.assertEqual(len(problems), 1, problems)
                         self.assertIn(fragment, problems[0])
+
+    def test_partial_shape_uses_the_actual_header_record(self):
+        tail = ('\nvoid\nprobe(LakehousePartialShape *p, LakehousePartialShape *s)\n'
+                '{ (*p).workers++; *p = *s; LakehousePartialShape local = *s; (void) local; }\n')
+        shadow = ('\nvoid\nprobe(void)\n{\n#include "shadow/read_planning.h"\n'
+                  ' struct LakehousePartialShape other = {0};\n other.workers = 2;\n}\n')
+        fragments = ('writes workers', 'assigns a whole', 'initializes local')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for prelude in ('struct LakehousePartialShape;\n',
+                            'typedef struct LakehousePartialShape LakehousePartialShape;\n',
+                            '#include "forward.h"\n'):
+                with self.subTest(face=face, prelude=prelude):
+                    problems = self.check(face, prelude + source + tail,
+                                          {'forward.h': 'struct LakehousePartialShape;\n'})
+                    self.assertEqual(len(problems), 3, problems)
+                    self.assert_flagged(problems, *fragments)
+            with self.subTest(face=face, spelling='unrelated same-named header'):
+                self.assertEqual(self.check(face, source + shadow, {
+                    'shadow/read_planning.h': 'struct LakehousePartialShape { int workers; };\n'}), [])
+            for tag in ('PartialShapeData', ''):
+                with self.subTest(face=face, tag=tag):
+                    model = MODEL.replace('typedef struct LakehousePartialShape {', f'typedef struct {tag} {{')
+                    self.assertNotEqual(model, MODEL)
+                    problems = self.check(face, source + tail, {'read_planning.h': model})
+                    self.assertEqual(len(problems), 3, problems)
+                    self.assert_flagged(problems, *fragments)
+                    (self.dir / 'read_planning.h').write_text(MODEL)
+
+    def test_missing_partial_shape_type_fails_closed(self):
+        model = MODEL.replace('LakehousePartialShape', 'RenamedShape')
+        source = MANAGED.replace('LakehousePartialShape', 'RenamedShape')
+        self.assertEqual(self.check('managed_scan.c', source, {'read_planning.h': model}), [
+            'managed_scan.c: read_planning.h declares no LakehousePartialShape, '
+            'so writes to it cannot be checked [ast]'])
+
+    def test_partial_shape_initializers_at_file_scope_and_in_headers(self):
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face, scope='file'):
+                problems = self.check(face, source + '\nstatic LakehousePartialShape kept = {8, true};\n')
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn('initializes kept, a LakehousePartialShape', problems[0])
+            with self.subTest(face=face, scope='header'):
+                # Only the face is judged; a header is read for its types.
+                self.assertEqual(self.check(face, source + '\n#include "kept.h"\n', {
+                    'kept.h': 'static LakehousePartialShape kept = {8, true};\n'}), [])
 
     def test_partial_shape_reads_and_rebinding_stay_clean(self):
         helper = ('\nstruct Counter { int workers; };\nstruct Holder { LakehousePartialShape *ref; };\nvoid\n'

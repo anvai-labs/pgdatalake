@@ -157,6 +157,7 @@ class Face:
         self.model_header = self.real(model_header or Path(self.path).with_name(MODEL_HEADER))
         self.kind = cindex.CursorKind
         self.problems = []
+        self.shape_record = self.model_typedef_record(SHAPE_TYPE)
 
     # -- cursor helpers -------------------------------------------------
 
@@ -195,10 +196,8 @@ class Face:
         return declaration.spelling == COST_TYPE and self.declared_in_model(declaration)
 
     def is_shape(self, declaration):
-        """The model header's record, not a face's own type of the same name."""
-        if declaration is None or not self.declared_in_model(declaration):
-            return False
-        return declaration.spelling == SHAPE_TYPE
+        """The model header's record, not another type of the same name."""
+        return declaration is not None and declaration.canonical == self.shape_record
 
     def is_shape_value(self, expr):
         """A shape itself; a pointer to one may be rebound."""
@@ -301,14 +300,19 @@ class Face:
     def check(self):
         found = {function.spelling: function for function in self.functions()}
         self.check_renames()
-        model_record = self.model_cost_record()
+        model_record = self.model_typedef_record(COST_TYPE)
         self.check_model_values(found, model_record)
         self.check_model_addresses(model_record)
         self.check_path_cost_copies()
-        self.check_shape_initializers()
+        if self.shape_record is None:
+            self.problems.append(f"{self.name}: {MODEL_HEADER} declares no {SHAPE_TYPE}, "
+                                 f"so writes to it cannot be checked [ast]")
+        else:
+            self.check_shape_initializers()
+            for function in found.values():
+                self.check_shape_writes(function)
         for function in found.values():
             self.check_writes(function)
-            self.check_shape_writes(function)
             self.check_model_calls(function)
             self.check_foreign_paths(function)
         for entry, calls in ENTRY_POINTS[self.name].items():
@@ -370,11 +374,11 @@ class Face:
                     self.problems.append(f"{self.where(cursor)}: writes member {member[0]} of a "
                                          f"{COST_TYPE} [ast]")
 
-    def model_cost_record(self):
+    def model_typedef_record(self, name):
         # The typedef in the actual model header fixes the record identity
         # even if its first tag declaration was in another file.
         for cursor in self.tu.cursor.get_children():
-            if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == COST_TYPE:
+            if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == name:
                 location = cursor.location.file
                 if location is not None and self.real(location.name) == self.model_header:
                     return cursor.underlying_typedef_type.get_canonical().get_declaration().canonical
