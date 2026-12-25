@@ -922,9 +922,9 @@ check_capture_fence(Oid relid, bool bound, const pg_uuid_t *binding_id, bool rem
 
 static LakehouseTombFile *tomb_file_get(LakehouseWriteEntry *entry,
 										const char *path, bool create);
-static void tomb_file_add_row(LakehouseWriteEntry *entry,
-							  LakehouseTombFile *tf, uint64 rowidx);
-static bool tomb_file_has_row(const LakehouseTombFile *tf, uint64 rowidx);
+static CommandId tomb_file_add_row(LakehouseWriteEntry *entry, LakehouseTombFile *tf,
+								   uint64 rowidx, CommandId cid);
+static CommandId tomb_file_row_cid(const LakehouseTombFile *tf, uint64 rowidx);
 void		open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 static char *build_projection_json(TupleDesc tupdesc);
 static void ensure_in_funcs(LakehouseWriteEntry *entry);
@@ -1100,7 +1100,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 											 errmsg("lakehouse: COW rewrite read failed in %s: %s",
 													tf->path,
 													nst_err[0] != '\0' ? nst_err : "unknown error")));
-								if (!tomb_file_has_row(tf, src_row))
+								if (tomb_file_row_cid(tf, src_row) == InvalidCommandId)
 								{
 									int			k;
 									bool		first_col = true;
@@ -2222,6 +2222,7 @@ get_write_entry(Relation rel)
 		entry->staged_values = NULL;
 		entry->staged_isnull = NULL;
 		entry->staged_subids = NULL;
+		entry->staged_cids = NULL;
 		entry->staged_rows = 0;
 		entry->natts = 0;
 		entry->tupdesc = NULL;
@@ -2345,6 +2346,7 @@ tomb_file_get(LakehouseWriteEntry *entry, const char *path, bool create)
 		tf->path = pstrdup(path);
 		tf->rows = NULL;
 		tf->row_subids = NULL;
+		tf->row_cids = NULL;
 		tf->nrows = 0;
 		tf->rows_cap = 0;
 		tf->record_count = 0;
@@ -2355,10 +2357,13 @@ tomb_file_get(LakehouseWriteEntry *entry, const char *path, bool create)
 	return tf;
 }
 
-/* Record a tombstoned row (sorted insert; duplicates are idempotent). */
-static void
+/*
+ * Record a tombstoned row (sorted insert).  InvalidCommandId if it is new; for
+ * one recorded before nothing changes, and the command that did it is returned.
+ */
+static CommandId
 tomb_file_add_row(LakehouseWriteEntry *entry, LakehouseTombFile *tf,
-				  uint64 rowidx)
+				  uint64 rowidx, CommandId cid)
 {
 	MemoryContext old = MemoryContextSwitchTo(entry->mcxt);
 	int			lo = 0;
@@ -2376,7 +2381,7 @@ tomb_file_add_row(LakehouseWriteEntry *entry, LakehouseTombFile *tf,
 	if (lo < tf->nrows && tf->rows[lo] == rowidx)
 	{
 		MemoryContextSwitchTo(old);
-		return;
+		return tf->row_cids[lo];
 	}
 	if (tf->nrows == tf->rows_cap)
 	{
@@ -2388,19 +2393,26 @@ tomb_file_add_row(LakehouseWriteEntry *entry, LakehouseTombFile *tf,
 			? (SubTransactionId *) palloc(tf->rows_cap * sizeof(SubTransactionId))
 			: (SubTransactionId *) repalloc(tf->row_subids,
 											tf->rows_cap * sizeof(SubTransactionId));
+		tf->row_cids = tf->row_cids == NULL
+			? (CommandId *) palloc(tf->rows_cap * sizeof(CommandId))
+			: (CommandId *) repalloc(tf->row_cids, tf->rows_cap * sizeof(CommandId));
 	}
 	memmove(&tf->rows[lo + 1], &tf->rows[lo],
 			(tf->nrows - lo) * sizeof(uint64));
 	memmove(&tf->row_subids[lo + 1], &tf->row_subids[lo],
 			(tf->nrows - lo) * sizeof(SubTransactionId));
+	memmove(&tf->row_cids[lo + 1], &tf->row_cids[lo],
+			(tf->nrows - lo) * sizeof(CommandId));
 	tf->rows[lo] = rowidx;
 	tf->row_subids[lo] = GetCurrentSubTransactionId();
+	tf->row_cids[lo] = cid;
 	tf->nrows++;
 	MemoryContextSwitchTo(old);
+	return InvalidCommandId;
 }
 
-static bool
-tomb_file_has_row(const LakehouseTombFile *tf, uint64 rowidx)
+static CommandId
+tomb_file_row_cid(const LakehouseTombFile *tf, uint64 rowidx)
 {
 	int			lo = 0;
 	int			hi = tf->nrows;
@@ -2414,7 +2426,7 @@ tomb_file_has_row(const LakehouseTombFile *tf, uint64 rowidx)
 		else
 			hi = mid;
 	}
-	return lo < tf->nrows && tf->rows[lo] == rowidx;
+	return lo < tf->nrows && tf->rows[lo] == rowidx ? tf->row_cids[lo] : InvalidCommandId;
 }
 
 /* Record the file identity carried into the DELETED manifest entry. */
@@ -3426,6 +3438,19 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 }
 
 /*
+ * Does this scan see what command "cid" of this transaction wrote or deleted?
+ * As for a heap: only what was done before its snapshot was taken. So a
+ * statement does not read its own rows, and an open cursor stays as it was.
+ */
+static inline bool
+own_write_visible(LakehouseTableScanDesc scan, CommandId cid)
+{
+	Snapshot	snapshot = scan->rs_base.rs_snapshot;
+
+	return snapshot == NULL || !IsMVCCSnapshot(snapshot) || cid < snapshot->curcid;
+}
+
+/*
  * ANALYZE copies sampled rows to heap tuples (ExecCopySlotHeapTuple ->
  * heap_form_tuple), which asserts on an ItemPointer that is not "valid".
  * Overlay rows (own staged writes, unpublished deltas) are deliberately
@@ -3544,7 +3569,8 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 					bool	   *nulls = entry->staged_isnull +
 						(size_t) scan->staged_pos * entry->natts;
 
-					scan->staged_pos++;
+					if (!own_write_visible(scan, entry->staged_cids[scan->staged_pos++]))
+						continue;
 					ExecClearTuple(slot);
 					lakehouse_overlay_tid(scan, slot);
 					slot_start = lakehouse_slot_profile_start();
@@ -3669,7 +3695,9 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 													  scan->source.file,
 													  false);
 
-				if (tf != NULL && tomb_file_has_row(tf, r))
+				CommandId	cid = tf != NULL ? tomb_file_row_cid(tf, r) : InvalidCommandId;
+
+				if (cid != InvalidCommandId && own_write_visible(scan, cid))
 				{
 					scan->batch_cursor++;
 					continue;
@@ -5500,7 +5528,8 @@ lakehouse_managed_read_cut_evidence(PG_FUNCTION_ARGS)
  * the committed snapshot (13-review blocker #3).
  */
 static void
-stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc)
+stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc,
+		   CommandId writer)
 {
 	int			j;
 	MemoryContext old;
@@ -5543,6 +5572,7 @@ stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc)
 			palloc(tupdesc->natts * sizeof(bool) * 64);
 		entry->staged_subids = (SubTransactionId *)
 			palloc(sizeof(SubTransactionId) * 64);
+		entry->staged_cids = (CommandId *) palloc(sizeof(CommandId) * 64);
 	}
 	else if (entry->staged_rows % 64 == 0)
 	{
@@ -5558,9 +5588,13 @@ stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc)
 			repalloc(entry->staged_subids,
 					 sizeof(SubTransactionId) *
 					 (entry->staged_rows + 64));
+		entry->staged_cids = (CommandId *)
+			repalloc(entry->staged_cids,
+					 sizeof(CommandId) * (entry->staged_rows + 64));
 	}
 	entry->staged_subids[entry->staged_rows] =
 		GetCurrentSubTransactionId();
+	entry->staged_cids[entry->staged_rows] = writer;
 	for (j = 0; j < tupdesc->natts; j++)
 	{
 		entry->staged_values[(size_t) entry->staged_rows * tupdesc->natts + j] =
@@ -5591,10 +5625,15 @@ check_cow_scan(ScanSession *session)
  * (base file, rowidx), record it + the file's DELETED-entry identity.
  * The write session opens here too — a DELETE-only transaction still
  * commits an (overwrite) snapshot and must fail fast on bad credentials.
+ *
+ * A row this transaction deleted before is TM_SelfModified, with the command
+ * that did it: the executor skips a row its own command changed already, and
+ * raises an error for one that a function or trigger of the command changed.
  */
-static void
-capture_tombstone(Relation rel, ItemPointer tid)
+static TM_Result
+capture_tombstone(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *tmfd)
 {
+	CommandId	deleted_by;
 	LakehouseWriteEntry *entry;
 	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
 	uint64		task_idx;
@@ -5642,8 +5681,14 @@ capture_tombstone(Relation rel, ItemPointer tid)
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 				 errmsg("lakehouse: copy-on-write source changed between scan and write")));
 	tf = tomb_file_get(entry, row.file_path, true);
-	tomb_file_add_row(entry, tf, row.row_position);
+	deleted_by = tomb_file_add_row(entry, tf, row.row_position, cid);
 	tomb_file_note_meta(tf, row.record_count, row.file_size_in_bytes);
+	if (deleted_by == InvalidCommandId)
+		return TM_Ok;
+	tmfd->ctid = *tid;
+	tmfd->xmax = GetCurrentTransactionId();
+	tmfd->cmax = deleted_by;
+	return TM_SelfModified;
 }
 
 /* The ledger stores UTF-8 JSON bytes. Binding bytea directly preserves JSON escapes. */
@@ -6215,7 +6260,7 @@ lakehouse_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	 */
 	if (entry->write_mode != LAKEHOUSE_WRITE_MODE_STAGED)
 		open_write_session(entry, RelationGetDescr(rel));
-	stage_slot(entry, slot, RelationGetDescr(rel));
+	stage_slot(entry, slot, RelationGetDescr(rel), cid);
 }
 
 static void
@@ -6258,7 +6303,7 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	for (int i = 0; i < nslots; i++)
 	{
 		slot_getallattrs(slots[i]);
-		stage_slot(entry, slots[i], tupdesc);
+		stage_slot(entry, slots[i], tupdesc, cid);
 	}
 }
 
@@ -6271,9 +6316,10 @@ lakehouse_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
  * Every other managed table takes the copy-on-write path of slice 28:
  * tombstone (file, rowidx) in this transaction's write entry
  * (capture_tombstone, LakehouseTombFile), the rewrite + commit happen at
- * PRE-COMMIT, and the row vanishes from THIS transaction's reads
- * immediately via the COW tombstone filter in scan_getnextslot. TM_Ok
- * always: Iceberg has no concurrent-tuple visibility to conflict with
+ * PRE-COMMIT, and the COW tombstone filter in scan_getnextslot hides the
+ * row from the later commands of this transaction; the running command and
+ * an open cursor go on seeing it. A row deleted before is TM_SelfModified,
+ * any other TM_Ok: Iceberg has no concurrent-tuple visibility to conflict with
  * (snapshot isolation is enforced at COMMIT by AssertRefSnapshotId — a
  * conflicting concurrent writer aborts the transaction, not the row).
  */
@@ -6313,8 +6359,7 @@ lakehouse_tuple_delete(Relation rel, ItemPointer tid, CommandId cid,
 			return TM_Ok;
 		}
 	}
-	capture_tombstone(rel, tid);
-	return TM_Ok;
+	return capture_tombstone(rel, tid, cid, tmfd);
 }
 
 /*
@@ -6329,14 +6374,17 @@ lakehouse_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 					   LockTupleMode *lockmode, TU_UpdateIndexes *update_indexes)
 {
 	LakehouseWriteEntry *entry;
+	TM_Result	result;
 
 	lakehouse_check_row_triggers(rel, TRIGGER_TYPE_UPDATE);
 	slot_getallattrs(slot);
-	capture_tombstone(rel, otid);
-	entry = get_write_entry(rel);
-	stage_slot(entry, slot, RelationGetDescr(rel));
-	*lockmode = LockTupleExclusive;
 	*update_indexes = TU_None;
+	result = capture_tombstone(rel, otid, cid, tmfd);
+	if (result != TM_Ok)
+		return result;
+	entry = get_write_entry(rel);
+	stage_slot(entry, slot, RelationGetDescr(rel), cid);
+	*lockmode = LockTupleExclusive;
 	return TM_Ok;
 }
 
@@ -7368,6 +7416,7 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 					entry->staged_isnull[(size_t) i * entry->natts + k];
 			}
 			entry->staged_subids[w] = entry->staged_subids[i];
+			entry->staged_cids[w] = entry->staged_cids[i];
 			w++;
 		}
 		entry->staged_rows = w;
@@ -7397,6 +7446,7 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 						continue;	/* owned by the aborted subxact tree */
 					tf->rows[rw] = tf->rows[r];
 					tf->row_subids[rw] = tf->row_subids[r];
+					tf->row_cids[rw] = tf->row_cids[r];
 					rw++;
 				}
 				tf->nrows = rw;
