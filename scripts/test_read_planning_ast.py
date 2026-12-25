@@ -511,6 +511,44 @@ class ReadPlanningAstTest(unittest.TestCase):
             with self.subTest(face=face):
                 self.assertEqual(self.check(face, source + tail), [])
 
+    def test_partial_shape_is_written_only_by_the_model(self):
+        helper = ('\nstruct Holder { LakehousePartialShape shape; LakehousePartialShape *ref; };\nvoid\n'
+                  'probe(LakehousePartialShape *p, LakehousePartialShape *s, LakehousePartialShape v,\n'
+                  '\t  struct Holder *box, int n)\n{\n\t%s\n}\n')
+        writes = ('p->workers = 2;', '(*p).workers++;', '++(*p).workers;', 'p->workers += 2;',
+                  'p[n].small = true;', '(p++)->workers = 1;', 'v.workers = 2;', 'box->shape.workers--;',
+                  'box->ref->workers = 2;')
+        whole = ('*p = *s;', '*(p) = *s;', 'p[0] = *s;', '*p++ = *s;', 'v = *s;', 'box->shape = *s;',
+                 '*(LakehousePartialShape *) (void *) p = *s;', '*(n ? s : p) = *s;')
+        initializers = ('LakehousePartialShape local = *s; (void) local;',
+                        'LakehousePartialShape local = {0}; (void) local;',
+                        'typedef LakehousePartialShape Alias; Alias local = {2, true}; (void) local;')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for statements, fragment in ((writes, 'of a LakehousePartialShape'),
+                                         (whole, 'assigns a whole LakehousePartialShape'),
+                                         (initializers, 'initializes local, a LakehousePartialShape')):
+                for statement in statements:
+                    with self.subTest(face=face, statement=statement):
+                        problems = self.check(face, source + helper % statement)
+                        self.assertEqual(len(problems), 1, problems)
+                        self.assertIn(fragment, problems[0])
+
+    def test_partial_shape_reads_and_rebinding_stay_clean(self):
+        helper = ('\nstruct Counter { int workers; };\nstruct Holder { LakehousePartialShape *ref; };\nvoid\n'
+                  'probe(LakehousePartialShape *p, LakehousePartialShape *s, struct Counter *c,\n'
+                  '\t  struct Holder *box, int n)\n{\n\t%s\n}\n')
+        for statement in ('p = s;', '(p) = s;', 'p += 2;', '++p;', 'p--;', 'box->ref = s;',
+                          'LakehousePartialShape *local = p; (void) local;',
+                          'LakehousePartialShape local; (void) lakehouse_read_partial_shape(0, &local);',
+                          'n = p->workers;', 'n = (p++)->workers;', 'n = n++ * p->workers;',
+                          '(void) (p->workers == 2);', 'c->workers = 2;',
+                          '{ struct Counter *p = c; p->workers++; (*p).workers = 3; *p = *c; }',
+                          '{ typedef struct { int workers; } LakehousePartialShape;'
+                          ' LakehousePartialShape own = {0}; own.workers = 2; }'):
+            for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+                with self.subTest(face=face, statement=statement):
+                    self.assertEqual(self.check(face, source + helper % statement), [])
+
     def test_faithful_spellings_stay_clean(self):
         # Spellings the lexical guard trades against: real calls through
         # wrappers, grouping and typedef shadows must pass here.
@@ -571,6 +609,12 @@ class RealFaceAstTest(unittest.TestCase):
              "writes rows of a RelOptInfo"),
             ("fdw_plan.c", "cost.startup_cost, cost.total_cost,", "cost.startup_cost, 1e9,",
              "passes create_foreignscan_path costs"),
+            ("managed_scan.c", "\t\tlakehouse_read_cost_partial(&ppath->path, rel, cost, &shape);\n",
+             "\t\tshape.workers *= 2;\n\t\tlakehouse_read_cost_partial(&ppath->path, rel, cost, &shape);\n",
+             "of a LakehousePartialShape"),
+            ("fdw_plan.c", "\t\tlakehouse_read_cost_partial(&partial->path, baserel, cost, &shape);\n",
+             "\t\tshape.workers++;\n\t\tlakehouse_read_cost_partial(&partial->path, baserel, cost, &shape);\n",
+             "of a LakehousePartialShape"),
         )
         for name, old, new, fragment in injections:
             with self.subTest(fragment=fragment):

@@ -21,6 +21,8 @@ For each face (the guard's ENTRY_POINTS) it fails when:
     written through a member, or exposed by taking its address or a member's address;
   - rows, pages or tuples of a RelOptInfo is written, or a whole Path or
     RelOptInfo is assigned;
+  - a LakehousePartialShape is initialized, assigned whole or written through a
+    member (only lakehouse_read_partial_shape fills it);
   - lakehouse_read_cost is called with anything but `x->rows` and `x->pages`
     of one pointer parameter `x` of its function;
   - create_foreignscan_path is given costs other than the startup_cost and
@@ -47,13 +49,14 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_read_planning import ENTRY_POINTS, LAKE, MODEL, PARTIAL_COST  # noqa: E402
+from check_read_planning import ENTRY_POINTS, LAKE, MODEL, PARTIAL_COST, PARTIAL_SHAPE  # noqa: E402
 
 COST_FIELDS = ("startup_cost", "total_cost")
 INPUT_FIELDS = ("rows", "pages", "tuples")
 WHOLE_RECORDS = ("Path", "RelOptInfo")
 MODEL_HEADER = "read_planning.h"
 COST_TYPE = "LakehouseReadCost"
+SHAPE_TYPE = "LakehousePartialShape"
 # CXUnaryOperatorKind in clang-c/Index.h (libclang 18.1.1).
 UNARY_ADDRESS_OF = 5
 UNARY_DEREFERENCE = 6
@@ -191,6 +194,16 @@ class Face:
         declaration = type_.get_canonical().get_declaration()
         return declaration.spelling == COST_TYPE and self.declared_in_model(declaration)
 
+    def is_shape(self, declaration):
+        """The model header's record, not a face's own type of the same name."""
+        if declaration is None or not self.declared_in_model(declaration):
+            return False
+        return declaration.spelling == SHAPE_TYPE
+
+    def is_shape_value(self, expr):
+        """A shape itself; a pointer to one may be rebound."""
+        return expr is not None and self.is_shape(expr.type.get_canonical().get_declaration())
+
     def writes(self, root):
         """Yield (target, operator, value, cursor), using the parsed operator
         even when an include fragment or macro supplied its spelling."""
@@ -292,8 +305,10 @@ class Face:
         self.check_model_values(found, model_record)
         self.check_model_addresses(model_record)
         self.check_path_cost_copies()
+        self.check_shape_initializers()
         for function in found.values():
             self.check_writes(function)
+            self.check_shape_writes(function)
             self.check_model_calls(function)
             self.check_foreign_paths(function)
         for entry, calls in ENTRY_POINTS[self.name].items():
@@ -582,6 +597,26 @@ class Face:
             if op == "=" and whole in WHOLE_RECORDS:
                 self.problems.append(f"{self.where(cursor)}: assigns a whole {whole}, which sets "
                                      f"its costs or the model's inputs unnamed [ast]")
+
+    def check_shape_initializers(self):
+        initializer = self.ci.conf.lib.clang_Cursor_getVarDeclInitializer
+        for decl in self.tu.cursor.walk_preorder():
+            if (decl.kind == self.kind.VAR_DECL and self.in_face(decl) and self.is_shape_value(decl)
+                    and initializer(decl) is not None):
+                self.problems.append(f"{self.where(decl)}: initializes {decl.spelling}, a {SHAPE_TYPE}; "
+                                     f"only {PARTIAL_SHAPE} fills it [ast]")
+
+    def check_shape_writes(self, function):
+        for target, op, _, cursor in self.writes(function):
+            target = self.unwrap(target)
+            if self.is_shape_value(target):
+                self.problems.append(f"{self.where(cursor)}: assigns a whole {SHAPE_TYPE}; "
+                                     f"only {PARTIAL_SHAPE} fills it [ast]")
+            elif target is not None and target.kind == self.kind.MEMBER_REF_EXPR:
+                field = target.referenced
+                if field is not None and self.is_shape(field.semantic_parent):
+                    self.problems.append(f"{self.where(cursor)}: writes {field.spelling} ('{op}') of a "
+                                         f"{SHAPE_TYPE}; only {PARTIAL_SHAPE} fills it [ast]")
 
     def is_model_member(self, value, field, function):
         member = self.member(value)
