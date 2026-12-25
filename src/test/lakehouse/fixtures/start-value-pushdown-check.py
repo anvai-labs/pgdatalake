@@ -242,7 +242,7 @@ def texts(db):
         assert got == want, ("words_char", c, got, want)
         checked += 1
     icu = sql(db, "SELECT count(*) > 0 AND current_setting('server_version_num')::int >= 180000 "
-              "FROM pg_collation WHERE collprovider = 'i'").strip() == "t"
+              "FROM pg_collation WHERE collname = 'und-x-icu'").strip() == "t"
     assert icu or "--require-icu" not in sys.argv, "this build should have ICU"
     if icu:
         sql(db, "CREATE COLLATION folds (provider = icu, locale = 'und-u-ks-level2', deterministic = false)")
