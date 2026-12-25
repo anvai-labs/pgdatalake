@@ -471,6 +471,35 @@ class ReadPlanningAstTest(unittest.TestCase):
                 self.assertEqual(self.check(face, source + shadow, {
                     'shadow/read_planning.h': 'struct LakehouseReadCost { Cost total_cost; };\n'}), [])
 
+    def test_model_cost_rules_use_the_actual_header_record(self):
+        tail = ('\nvoid\nprobe(LakehouseReadCost *p, LakehouseReadCost value)\n'
+                '{ (*p).total_cost += 1; value = *p; LakehouseReadCost local = *p; (void) local; }\n')
+        shadow = ('\nvoid\nprobe(void)\n{\n#include "shadow/read_planning.h"\n'
+                  ' struct LakehouseReadCost other = {0}, copy;\n other.kept = 1;\n copy = other;\n}\n')
+        fragments = ('writes member total_cost', "writes value ('=')", 'initializes local')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for prelude in ('struct LakehouseReadCost;\n',
+                            'typedef struct LakehouseReadCost LakehouseReadCost;\n',
+                            '#include "forward.h"\n'):
+                with self.subTest(face=face, prelude=prelude):
+                    forward = {'forward.h': 'struct LakehouseReadCost;\n'}
+                    self.assertEqual(self.check(face, prelude + source, forward), [])
+                    problems = self.check(face, prelude + source + tail, forward)
+                    self.assertEqual(len(problems), 3, problems)
+                    self.assert_flagged(problems, *fragments)
+            with self.subTest(face=face, spelling='unrelated same-named header'):
+                self.assertEqual(self.check(face, source + shadow, {
+                    'shadow/read_planning.h': 'struct LakehouseReadCost { Cost kept; };\n'}), [])
+            for tag in ('ReadCostData', ''):
+                with self.subTest(face=face, tag=tag):
+                    model = MODEL.replace('typedef struct LakehouseReadCost {', f'typedef struct {tag} {{')
+                    self.assertNotEqual(model, MODEL)
+                    self.assertEqual(self.check(face, source, {'read_planning.h': model}), [])
+                    problems = self.check(face, source + tail)
+                    self.assertEqual(len(problems), 3, problems)
+                    self.assert_flagged(problems, *fragments)
+                    (self.dir / 'read_planning.h').write_text(MODEL)
+
     def test_model_cost_member_address_at_file_scope(self):
         tail = ('\n#define ADDRESS(x) (&(x))\nstatic struct { LakehouseReadCost cost; } cached;\n'
                 'Cost *alias = ADDRESS(cached.cost.total_cost);\n')
@@ -560,12 +589,45 @@ class ReadPlanningAstTest(unittest.TestCase):
                     self.assert_flagged(problems, *fragments)
                     (self.dir / 'read_planning.h').write_text(MODEL)
 
-    def test_missing_partial_shape_type_fails_closed(self):
-        model = MODEL.replace('LakehousePartialShape', 'RenamedShape')
-        source = MANAGED.replace('LakehousePartialShape', 'RenamedShape')
-        self.assertEqual(self.check('managed_scan.c', source, {'read_planning.h': model}), [
-            'managed_scan.c: read_planning.h declares no LakehousePartialShape, '
+    def test_missing_model_record_fails_closed(self):
+        shape = MODEL.replace('LakehousePartialShape', 'RenamedShape')
+        self.assertEqual(self.check('managed_scan.c', MANAGED.replace('LakehousePartialShape', 'RenamedShape'),
+                                    {'read_planning.h': shape}), [
+            'managed_scan.c: read_planning.h declares no LakehousePartialShape record, '
             'so writes to it cannot be checked [ast]'])
+        # The tag is in the model header and its typedef in another file.
+        typedef = 'typedef struct LakehouseReadCost LakehouseReadCost;\n'
+        cost = MODEL.replace('typedef struct LakehouseReadCost {', '#include "t.h"\nstruct LakehouseReadCost {'
+                             ).replace('} LakehouseReadCost;', '};')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face):
+                self.assert_flagged(self.check(face, source, {'read_planning.h': cost, 't.h': typedef}),
+                                    f'{face}: read_planning.h declares no LakehouseReadCost record, '
+                                    'so writes to it cannot be checked [ast]')
+
+    def test_model_typedef_of_a_pointer_fails_closed(self):
+        # Every pointer type shares one empty declaration, so it identifies nothing.
+        tail = '\nvoid\nprobe(Path *path, Path *other)\n{ path->total_cost = other->total_cost; }\n'
+        cost = MODEL.replace('} LakehouseReadCost;', '} *LakehouseReadCost;')
+        shape = MODEL.replace('} LakehousePartialShape;', '} *LakehousePartialShape;')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face, type='cost'):
+                problems = self.check(face, source.replace('cost.', 'cost->') + tail, {'read_planning.h': cost})
+                self.assert_flagged(problems, 'declares no LakehouseReadCost record',
+                                    'sets total_cost from a value that is not the same member')
+                self.assertFalse(any('outside a function' in problem for problem in problems), problems)
+            with self.subTest(face=face, type='shape'):
+                self.assertEqual(self.check(face, source, {'read_planning.h': shape}), [
+                    f'{face}: read_planning.h declares no LakehousePartialShape record, '
+                    'so writes to it cannot be checked [ast]'])
+
+    def test_parenthesized_model_cost_member_write(self):
+        tail = '\nvoid\nprobe(LakehouseReadCost value)\n{ ((value).total_cost) = 1; }\n'
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            with self.subTest(face=face):
+                problems = self.check(face, source + tail)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn('writes member total_cost of a LakehouseReadCost', problems[0])
 
     def test_partial_shape_initializers_at_file_scope_and_in_headers(self):
         for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):

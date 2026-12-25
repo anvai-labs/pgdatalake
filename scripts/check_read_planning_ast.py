@@ -157,6 +157,7 @@ class Face:
         self.model_header = self.real(model_header or Path(self.path).with_name(MODEL_HEADER))
         self.kind = cindex.CursorKind
         self.problems = []
+        self.cost_record = self.model_typedef_record(COST_TYPE)
         self.shape_record = self.model_typedef_record(SHAPE_TYPE)
 
     # -- cursor helpers -------------------------------------------------
@@ -191,9 +192,18 @@ class Face:
         declaration = type_.get_canonical().get_declaration()
         return declaration.spelling if declaration is not None else ""
 
+    def is_cost_record(self, declaration):
+        """The model header's record, not another type of the same name."""
+        return (declaration is not None and self.cost_record is not None
+                and declaration.canonical == self.cost_record)
+
     def is_cost_type(self, type_):
-        declaration = type_.get_canonical().get_declaration()
-        return declaration.spelling == COST_TYPE and self.declared_in_model(declaration)
+        return self.is_cost_record(type_.get_canonical().get_declaration())
+
+    def is_cost_member(self, cursor):
+        target = self.unwrap(cursor)
+        field = target.referenced if target is not None and target.kind == self.kind.MEMBER_REF_EXPR else None
+        return field is not None and self.is_cost_record(field.semantic_parent)
 
     def is_shape(self, declaration):
         """The model header's record, not another type of the same name."""
@@ -300,14 +310,14 @@ class Face:
     def check(self):
         found = {function.spelling: function for function in self.functions()}
         self.check_renames()
-        model_record = self.model_typedef_record(COST_TYPE)
-        self.check_model_values(found, model_record)
-        self.check_model_addresses(model_record)
+        self.check_model_values(found)
+        self.check_model_addresses(self.cost_record)
         self.check_path_cost_copies()
-        if self.shape_record is None:
-            self.problems.append(f"{self.name}: {MODEL_HEADER} declares no {SHAPE_TYPE}, "
-                                 f"so writes to it cannot be checked [ast]")
-        else:
+        for type_name, record in ((COST_TYPE, self.cost_record), (SHAPE_TYPE, self.shape_record)):
+            if record is None:
+                self.problems.append(f"{self.name}: {MODEL_HEADER} declares no {type_name} record, "
+                                     f"so writes to it cannot be checked [ast]")
+        if self.shape_record is not None:
             self.check_shape_initializers()
             for function in found.values():
                 self.check_shape_writes(function)
@@ -341,13 +351,12 @@ class Face:
             return False
         return decl.semantic_parent is not None and decl.semantic_parent == function
 
-    def check_model_values(self, found, model_record):
+    def check_model_values(self, found):
         for value in self.tu.cursor.walk_preorder():
             if value.kind not in (self.kind.COMPOUND_LITERAL_EXPR, self.kind.VAR_DECL) or not self.in_face(value):
                 continue
             if value.kind == self.kind.COMPOUND_LITERAL_EXPR:
-                if (model_record is not None
-                        and value.type.get_canonical().get_declaration().canonical == model_record):
+                if self.is_cost_type(value.type):
                     self.problems.append(f"{self.where(value)}: constructs a {COST_TYPE} compound literal [ast]")
                 continue
             if not self.is_cost_type(value.type):
@@ -370,7 +379,7 @@ class Face:
                                              f"('{op}'), and a {COST_TYPE} is assigned only by "
                                              f"= {MODEL}(...) [ast]")
                 member = self.member(target)
-                if member and member[1] == COST_TYPE:
+                if member and self.is_cost_member(target):
                     self.problems.append(f"{self.where(cursor)}: writes member {member[0]} of a "
                                          f"{COST_TYPE} [ast]")
 
@@ -381,7 +390,10 @@ class Face:
             if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == name:
                 location = cursor.location.file
                 if location is not None and self.real(location.name) == self.model_header:
-                    return cursor.underlying_typedef_type.get_canonical().get_declaration().canonical
+                    record = cursor.underlying_typedef_type.get_canonical().get_declaration()
+                    # Pointers and scalars share one empty declaration, which would match any other.
+                    return (record.canonical if record.kind in (self.kind.STRUCT_DECL, self.kind.UNION_DECL)
+                            else None)
         return None
 
     def choose_expr_values(self, cursor):
@@ -588,7 +600,7 @@ class Face:
     def check_writes(self, function):
         for target, op, value, cursor in self.writes(function):
             member = self.member(target)
-            if member and member[0] in COST_FIELDS and member[1] != COST_TYPE:
+            if member and member[0] in COST_FIELDS and not self.is_cost_member(target):
                 if op != "=":
                     self.problems.append(f"{self.where(cursor)}: changes {member[0]} with '{op}' [ast]")
                 elif not self.is_model_member(value, member[0], function):
