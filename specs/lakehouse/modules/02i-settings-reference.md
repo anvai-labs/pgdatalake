@@ -2,7 +2,8 @@
 
 *(2026-12-25)* The 73 settings the fork defines when it preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
-reports them. What a setting is for, and
+reports them. One more, `debug_publish_batch_files`, is for tests only and is
+hidden from that view. What a setting is for, and
 what it costs, is in the owning spec; the ones most often changed are in
 [02 §5](../02-sql-surface.md#5-gucs). Every name below carries the prefix
 `lakehouse.`.
