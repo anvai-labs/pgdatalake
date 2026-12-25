@@ -517,6 +517,23 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                         assert holds(db, pids[between_r]) == []
                         # with its last holder gone the key is free
                         assert sql(db, f"SELECT pg_try_advisory_xact_lock({retention_key(table, parent)[2]})") == "t"
+                        assert pin == int(parent), (pin, parent)
+                        # A cut that meets an exclusive holder of its key
+                        # waits for it: lock_timeout ends the wait, and once
+                        # the holder is gone the same transaction reads.
+                        with login(db, owner) as remover, login(db, reader) as waiter:
+                            remover("BEGIN")
+                            remover(f"SELECT pg_advisory_xact_lock({signed})")  # the key of `pin`, which a new reader selects
+                            waiter("BEGIN")
+                            waiter("SET LOCAL lock_timeout = '400ms'")
+                            waiter("SAVEPOINT refused")
+                            waiter("SELECT count(*) FROM events", sqlstate="55P03")
+                            waiter("ROLLBACK TO refused")
+                            remover("COMMIT")
+                            assert waiter("SELECT count(*) FROM events") == ["3"]
+                            assert json.loads(waiter("SELECT lakehouse.managed_read_cut_evidence()")[0])["pin"] == pin
+                            waiter("COMMIT")
+                        print(json.dumps({"case": "retention-hold-wait", "pin": pin}), flush=True)
 
                         # Denied and expired scans decline with zero origin
                         # requests.

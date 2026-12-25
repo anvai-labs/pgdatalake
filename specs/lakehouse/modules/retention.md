@@ -385,7 +385,7 @@ Removal is the last step, and each step before it lands with its own tests.
 |---|---|---|
 | 1 | The enumeration, the listing and the candidates, in the Rust core. Read-only. | Landed with this section (2026-12-22). |
 | 2 | A read-only SQL report of orphan candidates for a table its owner names. | Landed 2026-12-24 as extension 0.8, in the fork: [the report](#the-orphan-candidate-report). Not for a bound read server, and not in the stock package. |
-| 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | The hold landed 2026-12-25, with the first Acceptance case except the owner inspection and the inline expiry, which need a removal. The two refusals on the task-open and row-read paths are not started. |
+| 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | The hold landed 2026-12-25, with the first Acceptance case except the direct inspection of the acquisition owner, which is shown by behaviour only, and the inline expiry, which needs a removal. The two refusals on the task-open and row-read paths are not started. |
 | 4 | The publication key on every writer, the durable reservations and the maintenance fence of [Publication and orphan removal](#publication-and-orphan-removal). | Not started. |
 | 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
 | 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 3, 4 and 5, and a proof that the swept paths belong to the table. |
@@ -572,10 +572,12 @@ an object without a proof and `LD001` when the provider refuses the
 precondition. No profile source exists, so this case cannot run until the
 slice that defines one lands.
 
-The lock, delete-without-key, outage and denied-read cases are red today;
-the removal, key-ordering, key-taking-path and profile cases are blocked,
-and `WITH HOLD` is unqualified: no test in the tree covers it. No lock is
-taken.
+The lock case is green for the capture-bound cut since 2026-12-25
+(`managed-cut-sql-check.py`), without the direct inspection of the
+acquisition owner and without the inline expiry. The delete-without-key,
+outage and denied-read cases are red today; the removal, key-ordering,
+key-taking-path and profile cases are blocked, and `WITH HOLD` is
+unqualified: no test in the tree covers it.
 
 ## Superseded · 2026-12-22
 

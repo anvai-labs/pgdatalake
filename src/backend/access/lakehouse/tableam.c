@@ -4333,8 +4333,9 @@ retention_key(const pg_uuid_t *table_uuid, int64 pin)
  * removal that takes the key exclusively waits for this cut or is refused.
  *
  * The lock belongs to the top transaction whatever owner is current. Taken
- * under a subtransaction or a portal it would end with a savepoint's
- * rollback or with the cursor, while the transaction can still fetch.
+ * under the current owner it would end when the subtransaction that took it
+ * rolls back, also when a cursor first fetched inside that subtransaction
+ * took it, while the module asks for the hold to the end of the transaction.
  */
 static void
 hold_retention_key(const pg_uuid_t *table_uuid, int64 pin)
@@ -5089,8 +5090,10 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	}
 
 	/*
-	 * The hold, taken once the pin is selected and before anything of the pin
-	 * is opened: step 6 opens its manifest list.
+	 * The hold, taken once the pin is selected and before the pin is planned:
+	 * step 6 opens its manifest list. One read of the pin can come before it:
+	 * when the pin is a pending head that step 2 proved, the proof read its
+	 * manifest list (module retention, "The hold").
 	 */
 	hold_retention_key(&scan->admission.table_uuid, scan->cut_pin);
 
