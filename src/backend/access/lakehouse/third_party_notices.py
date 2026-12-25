@@ -16,7 +16,8 @@ builds into the library: for 1.100.0 it does not name `addr2line` or `object`.
 It fails, writing nothing, when a crate has no licence expression, when an
 expression names a licence this file does not list, when a crate carries no
 licence file and is not named in WITHOUT_FILE, when a licence file is not
-UTF-8, or when the toolchain ships no library notices.
+UTF-8, when a line of a licence text opens like an entry's licence line (the
+package check counts those), or when the toolchain ships no library notices.
 """
 import argparse
 import json
@@ -148,11 +149,14 @@ def render(packages, read=read_text):
                     f"Version 2.0, stands in this file under {apache_at}.", ""]
         for entry, text in texts:
             out += ["", f"--- {entry} ---", "", text.rstrip("\r\n"), ""]
-    text = "\n".join(out) + "\n"
-    # The package check counts these lines against the first line's number.
-    if len(re.findall(r"^Licence: ", text, flags=re.M)) != len(entries):
-        raise ValueError("a licence text has a line that opens like an entry's licence line")
-    return text
+    # The package check counts the entries' licence lines against the first
+    # line's number, so no licence text may hold a line that opens like one.
+    alike = [f"{package['name']} {package['version']}: a line of {entry} opens like an entry's licence line"
+             for package, _, texts in entries for entry, text in texts
+             if re.search(r"^Licence: ", text, flags=re.M)]
+    if alike:
+        raise ValueError("\n".join(alike))
+    return "\n".join(out) + "\n"
 
 
 def library_notices(sysroot):

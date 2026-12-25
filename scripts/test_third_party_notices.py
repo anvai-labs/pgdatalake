@@ -172,7 +172,7 @@ class NoticesTest(unittest.TestCase):
     def test_a_licence_text_cannot_pass_for_an_entry(self):
         self.tree.add("tricky", "MIT", {"LICENSE": "text\nLicence: not an entry\n"})
         self.tree.link("pgdatalake-core", [("tricky", None)])
-        self.refused("opens like an entry's licence line")
+        self.refused("tricky 1.0.0: a line of LICENSE opens like an entry's licence line")
 
     def test_the_library_notices_are_the_toolchains_file(self):
         self.assertEqual(notices.LIBRARY_NOTICES, Path("share/doc/rust/COPYRIGHT-library.html"))
@@ -275,6 +275,17 @@ class TarballCheckTest(unittest.TestCase):
         self.assertEqual(self.check([(DOC + "lakehouse-third-party-notices.txt", big),
                                      (DOC + "lakehouse-rust-library-notices.html", "<html/>" * 20000),
                                      ("usr/lib/postgresql/19/lib/anvai_lake_fdw.so", "so")]), (0, ""))
+
+    def test_a_file_that_is_no_tarball_is_refused_and_nothing_is_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "package.tar.gz"
+            path.write_text("not a tarball")
+            done = subprocess.run(["sh", "scripts/stock_package.sh", "notices", str(path)],
+                                  cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+                                  env={**os.environ, "TMPDIR": tmp})
+            self.assertEqual(done.returncode, 1)
+            self.assertTrue(done.stderr.rstrip().endswith("FAIL: the tarball cannot be listed"), done.stderr)
+            self.assertEqual(os.listdir(tmp), ["package.tar.gz"])
 
     def test_refusals(self):
         txt, html = DOC + "lakehouse-third-party-notices.txt", DOC + "lakehouse-rust-library-notices.html"
