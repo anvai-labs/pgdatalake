@@ -297,8 +297,8 @@ if [ "$OLD_SQL" = "1" ]; then
     [ "$(grep -c "retrying after its backoff\|could not record" "$SERVER_LOG" || true)" = "0" ] \
         || { echo "FAIL: at extension 0.5 the worker tried to keep a record"; exit 1; }
     psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
-    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.8" ] \
-        || { echo "FAIL: the extension did not update to 0.8"; exit 1; }
+    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.9" ] \
+        || { echo "FAIL: the extension did not update to 0.9"; exit 1; }
     deadline=$(( $(date +%s) + 20 ))
     while [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state
             WHERE relid = $BROKEN_RELID AND consecutive_failures > 0")" = "0" ]; do

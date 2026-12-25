@@ -35,7 +35,8 @@ $$;
 -- 2026-12-18; 0.4 with lakehouse--0.3--0.4.sql, 2026-12-18; 0.5 with
 -- lakehouse--0.4--0.5.sql, 2026-12-19; 0.6 with lakehouse--0.5--0.6.sql,
 -- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23; 0.8 with
--- lakehouse--0.7--0.8.sql, 2026-12-24); bump it in the same commit that adds
+-- lakehouse--0.7--0.8.sql, 2026-12-24; 0.9 with lakehouse--0.8--0.9.sql,
+-- 2026-12-25); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -337,5 +338,15 @@ SELECT p.oid::regprocedure AS function, p.provolatile, p.proretset,
        has_function_privilege('public', p.oid, 'EXECUTE') AS public_may_execute
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'lakehouse' AND p.proname = 'orphan_candidates';
+
+-- 0.9 (doc 09): every SQL or PL/pgSQL function whose body is read when it runs
+-- uses a fixed search_path that ends in pg_temp. The procedure ends
+-- transactions, which a SET clause forbids, and sets the path itself
+SELECT p.oid::regprocedure AS function, p.proconfig
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_language l ON l.oid = p.prolang
+ WHERE n.nspname = 'lakehouse' AND l.lanname IN ('sql', 'plpgsql') AND p.prosqlbody IS NULL
+   AND NOT coalesce(p.proconfig[1] ~ '^search_path=pg_catalog, (lakehouse, )?pg_temp$', false)
+ ORDER BY 1::text;
 
 DROP EXTENSION lakehouse;

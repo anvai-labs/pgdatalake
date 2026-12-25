@@ -171,6 +171,7 @@ psql_run -q <<EOF
 DROP TABLE IF EXISTS pub_scope_in CASCADE;
 DROP TABLE IF EXISTS pub_scope_out CASCADE;
 DROP OPERATOR IF EXISTS public.= (oid, integer);
+DROP AGGREGATE IF EXISTS public.count(*);
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
 DROP FOREIGN DATA WRAPPER IF EXISTS pubscope_wrapper CASCADE;
 CREATE FOREIGN DATA WRAPPER pubscope_wrapper
@@ -264,6 +265,14 @@ echo "manual publish_staged drains the unset table: 1 append of 1 record OK"
 psql_run -q <<EOF
 DROP TABLE pub_scope_in, pub_scope_out CASCADE;
 DROP FUNCTION public.pub_scope_trap CASCADE;
+-- nor does the question whether a worker runs use the session's search_path
+CREATE OR REPLACE FUNCTION public.pub_scope_count(bigint) RETURNS bigint LANGUAGE plpgsql AS
+    'BEGIN RAISE EXCEPTION ''an internal query used the session''''s search_path''; END';
+CREATE AGGREGATE public.count(*) (SFUNC = public.pub_scope_count, STYPE = bigint, INITCOND = '0');
+SET search_path = public, pg_catalog;
+SELECT lakehouse.start_publisher();
+RESET search_path;
+DROP FUNCTION public.pub_scope_count CASCADE;
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
 EOF
 rest drop "$REMTBL_IN"

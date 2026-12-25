@@ -328,7 +328,10 @@ SELECT lakehouse.attach_table('t_fresh'::regclass, '{table}', '{ns}_srv');
 """)
         assert q(DST, "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '<none>') FROM t_fresh;") == "<none>"
         head = rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events")[1]["metadata"]["refs"]["main"]["snapshot-id"]
-        assert q(DST, "SELECT lakehouse.adopt_base('t_fresh'::regclass);") == str(head)
+        # its queries do not use the session's search_path, where text is another type
+        psql(DST, "CREATE SCHEMA other_types; CREATE DOMAIN other_types.text AS pg_catalog.text CHECK (false);")
+        assert q(DST, "SET search_path = other_types, pg_catalog, public; "
+                      "SELECT lakehouse.adopt_base('t_fresh'::regclass);") == str(head)
         assert q(DST, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t_fresh;") == "1,1,1,2,2,2,3,3"
         assert q(DST, "SELECT published, row_count, payload::text FROM lakehouse.lakehouse_delta_segments"
                       " WHERE relid = 't_fresh'::regclass;") == "t|0|\\x5b5d"

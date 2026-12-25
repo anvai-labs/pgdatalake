@@ -131,7 +131,7 @@ def query(sql, error=None, db=DATABASE):
 def check(url, requests):
     default = query("SELECT default_version FROM pg_available_extensions WHERE name='lakehouse'")
     fork = not default.endswith("-fdw")
-    version = "0.8" if fork else "0.1-fdw"
+    version = "0.9" if fork else "0.1-fdw"
     assert query("CREATE EXTENSION lakehouse; SELECT extversion FROM pg_extension "
                  "WHERE extname='lakehouse'") == version
     assert query("SELECT to_regprocedure('lakehouse.refresh_distinct(regclass,text[],integer)') IS NOT NULL") == "t"
