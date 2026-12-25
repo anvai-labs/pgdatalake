@@ -1147,9 +1147,10 @@ These are local correctness checks only. Hosted placement remains open.
 
 ### 2026-12-25 · stock reader against native copies at SF10
 
-[One run](modules/fixtures/stock-heap-equality-sf10.md) compared the 103
-TPC-DS statements on stock PostgreSQL 19: 95 return the same row count and
-typed digest on the Iceberg foreign tables and on native copies at SF10, the
-other 8 were compared at SF1 only and are equal there, and none differs. The
+[A comparison](modules/fixtures/stock-heap-equality-sf10.md) of the 103
+TPC-DS statement files on stock PostgreSQL 19: 95 return the same row count
+and typed digest on the Iceberg foreign tables and on native copies at SF10,
+the other 8 were compared at SF1 only and are equal there, and no pair of
+complete results differs. The
 native copies were filled through the extension's own full scans, so this is
 not an independent reference, and the R1 gate stays open.
