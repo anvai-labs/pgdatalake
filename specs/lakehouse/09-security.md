@@ -115,6 +115,10 @@ schema dumps, and plain catalog reads. Therefore:
   statistics and the telemetry have a switch of their own that does the same.
   The publisher worker and a publish by hand fix the path too, and a query
   in the C code that runs as its caller names `pg_catalog` itself.
+  Every function of the extension whose SQL or PL/pgSQL body is read when it
+  runs has a fixed `search_path` that starts with `pg_catalog` and ends in
+  `pg_temp` (extension 0.9). The procedure `authorize_publication_send` sets it
+  in its body. `version.sql` checks them all.
   Both faces now resolve identity identically. In a
   parallel scan (spec 22 follow-up Slice 2) the leader's exported plan
   deliberately carries no object-store credentials — it lives in shared

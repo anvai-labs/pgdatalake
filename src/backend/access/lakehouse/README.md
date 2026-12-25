@@ -129,7 +129,9 @@ overlay (04b, "A lost tail on a bound table"), and 0.6
 backoff rule and the `lakehouse.publication_status` view (04c), and 0.7
 (`lakehouse--0.6--0.7.sql`) shows each table's own publish policy there and in
 `lakehouse.publish_policy()`, and 0.8 (`lakehouse--0.7--0.8.sql`) adds the
-read-only `lakehouse.orphan_candidates()` report (module retention, step 2). A
+read-only `lakehouse.orphan_candidates()` report (module retention, step 2),
+and 0.9 (`lakehouse--0.8--0.9.sql`) gives the last SQL functions the fixed
+`search_path` that the others have (doc 09). A
 library older than 0.7 knows neither the two
 options nor the wider range of the instance's settings, and cannot open a table
 that sets one: before going back, reset them on the tables, the servers and the
