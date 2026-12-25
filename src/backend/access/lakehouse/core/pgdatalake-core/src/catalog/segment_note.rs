@@ -5,7 +5,7 @@
 //! which segments already landed. A note lists the segments and holds digests
 //! of their content, because a rewound ledger issues an id again for other
 //! rows (module 03). It stays in every later `metadata.json`, so it has a
-//! budget, and the budget is what limits a publish batch.
+//! budget, which limits a publish batch, as its data files do.
 //!
 //! Up to [`PLAIN_SEGMENTS`] segments the note lists each id and one digest per
 //! segment. Above that it stores the ids as steps and one digest per

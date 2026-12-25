@@ -430,17 +430,21 @@ impl CatalogClient {
             .map_err(|e| crate::storage::StorageError::Config(e.to_string()))
     }
 
-    /// Module 03, "the published base": the newest of `ids` by `main`'s
-    /// ancestry, from one table load; 0 when none of them is in it.
+    /// Module 03, "the published base": the newest of `landed` and `base` by
+    /// `main`'s ancestry, from one table load; 0 when one of `landed` is not
+    /// in it.
     pub fn newest_snapshot(
         &self,
         st: &TableWriteState,
         namespace: &[&str],
         table: &str,
-        ids: &[i64],
+        landed: &[i64],
+        base: i64,
     ) -> Result<i64, crate::storage::StorageError> {
         let md = self.resolve_metadata(st, namespace, table)?;
-        Ok(crate::catalog::publication::newest_snapshot(&md, ids))
+        Ok(crate::catalog::publication::newest_snapshot(
+            &md, landed, base,
+        ))
     }
 
     /// Spec 15 §4.3.2 (#201): is this table a certified publication target

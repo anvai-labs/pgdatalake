@@ -625,17 +625,28 @@ pub fn main_head(md: &crate::catalog::metadata::TableMetadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// The newest of `ids` by `main`'s ancestry (module 03, "the published
-/// base"): the first of them met walking from the head. Snapshot ids are
-/// not ordered across engines — minted from the clock by this stack's
-/// legacy publish, at random by the bound transports and other engines —
-/// so ancestry is the only order. 0 when none of them is in the ancestry.
+/// The newest of `landed`, the snapshots that hold a publish's rows, and of
+/// `base`, the base until now, by `main`'s ancestry (module 03, "the
+/// published base"): the first of them met walking from the head. Snapshot
+/// ids are not ordered across engines — minted from the clock by this stack's
+/// legacy publish, at random by the bound transports and other engines — so
+/// ancestry is the only order. 0 when one of `landed` is not in the ancestry:
+/// a reader at any base would miss its rows. `base` need not be in it.
 #[must_use]
-pub fn newest_snapshot(md: &crate::catalog::metadata::TableMetadata, ids: &[i64]) -> i64 {
-    main_ancestry(md)
+pub fn newest_snapshot(
+    md: &crate::catalog::metadata::TableMetadata,
+    landed: &[i64],
+    base: i64,
+) -> i64 {
+    let main: Vec<i64> = main_ancestry(md)
         .into_iter()
         .map(|snapshot| snapshot.snapshot_id)
-        .find(|id| ids.contains(id))
+        .collect();
+    if landed.iter().any(|id| !main.contains(id)) {
+        return 0;
+    }
+    main.into_iter()
+        .find(|id| *id == base || landed.contains(id))
         .unwrap_or(0)
 }
 
@@ -1081,8 +1092,8 @@ mod legacy_marker_tests {
 
     /// Module 03, "the published base": the newest of a set is decided by
     /// ancestry, never by the numeric order of ids — 43 is newer than 42
-    /// and both are newer than 41, whatever their size; a set with no
-    /// member in the ancestry has none.
+    /// and both are newer than 41, whatever their size. A set with a member
+    /// that is not in the ancestry has none, whatever the base until now is.
     #[test]
     fn newest_snapshot_follows_the_ancestry_not_the_ids() {
         let mut md = metadata();
@@ -1091,12 +1102,15 @@ mod legacy_marker_tests {
         md.snapshots[1].parent_snapshot_id = Some(900);
         md.snapshots[2].parent_snapshot_id = Some(md.snapshots[1].snapshot_id);
         md.current_snapshot_id = Some(md.snapshots[2].snapshot_id);
-        assert_eq!(newest_snapshot(&md, &[900, 43, 44]), 44);
-        assert_eq!(newest_snapshot(&md, &[900, 43]), 43);
-        assert_eq!(newest_snapshot(&md, &[900]), 900);
-        assert_eq!(newest_snapshot(&md, &[900, 1, 2]), 900);
-        assert_eq!(newest_snapshot(&md, &[1, 2]), 0);
-        assert_eq!(newest_snapshot(&md, &[]), 0);
+        assert_eq!(newest_snapshot(&md, &[900, 43, 44], 0), 44);
+        assert_eq!(newest_snapshot(&md, &[900, 43], 0), 43);
+        assert_eq!(newest_snapshot(&md, &[900], 0), 900);
+        assert_eq!(newest_snapshot(&md, &[900], 43), 43);
+        assert_eq!(newest_snapshot(&md, &[43], 900), 43);
+        assert_eq!(newest_snapshot(&md, &[900], 1), 900);
+        assert_eq!(newest_snapshot(&md, &[900, 1], 0), 0);
+        assert_eq!(newest_snapshot(&md, &[1, 900], 0), 0);
+        assert_eq!(newest_snapshot(&md, &[1], 44), 0);
     }
 
     /// Rule 4: exactly one carrier with BOTH keys in ancestry.

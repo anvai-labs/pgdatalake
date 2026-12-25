@@ -37,6 +37,21 @@ SHOW lakehouse.cache_max_bytes;
  256MB
 (1 row)
 
+-- The files after which a batch of a publish ends: only a superuser's tests lower it.
+SHOW lakehouse.debug_publish_batch_files;
+ lakehouse.debug_publish_batch_files 
+-------------------------------------
+ 256
+(1 row)
+
+SET lakehouse.debug_publish_batch_files = 257;
+ERROR:  257 is outside the valid range for parameter "lakehouse.debug_publish_batch_files" (1 .. 256)
+CREATE ROLE regress_gucs_reader;
+SET ROLE regress_gucs_reader;
+SET lakehouse.debug_publish_batch_files = 1;
+ERROR:  permission denied to set parameter "lakehouse.debug_publish_batch_files"
+RESET ROLE;
+DROP ROLE regress_gucs_reader;
 -- Scan helper requests default off. Only preload can set the host limit.
 DO $$ BEGIN
     IF current_setting('lakehouse.scan_helpers') <> '0'

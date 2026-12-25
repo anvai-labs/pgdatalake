@@ -2471,14 +2471,15 @@ pub struct WriteSession {
     failed_flush_rows: Option<usize>,
     repair: Option<rewrite::Prepared>,
     file_seq: usize,
-    publishing: bool,
+    /// The files after which the publisher ends a batch; `None` outside a publish.
+    publish_batch_files: Option<usize>,
     /// snapshot id of the LAST successful commit (P4 ledger)
     last_snapshot_id: i64,
     last_commit_failure: PgDatalakeCommitFailure,
     /// Spec 15 §4.3.1: the operation marker the next append commit stamps and
     /// checks against every freshly loaded base. Set by the C publisher
-    /// before emitting, kept until it clears it (the post-commit verify
-    /// reads it back). `None` for unmarked commits (COW overwrite).
+    /// after it has sent the rows, kept until it clears it (the post-commit
+    /// verify reads it back). `None` for unmarked commits (COW overwrite).
     marker: Option<crate::catalog::publication::LegacyMarker>,
     /// The ledger this session publishes for: named before the first rule-1
     /// lookup, inherited by every marker armed after it, and kept after a
@@ -2689,7 +2690,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
                 failed_flush_rows: None,
                 repair: None,
                 file_seq: 0,
-                publishing: false,
+                publish_batch_files: None,
                 last_snapshot_id: 0,
                 last_commit_failure: PgDatalakeCommitFailure::Other,
                 marker: None,
@@ -3071,7 +3072,10 @@ impl<'de> serde::de::Visitor<'de> for SegmentRows<'_> {
     }
 }
 
-/// An ordered member of a marker. Only commit drains the final tail.
+/// An ordered member of a marker. Only commit drains the final tail. The
+/// caller ends a batch when it has `batch_files` files
+/// ([`pg_datalake_publish_files`]); a snapshot of more than twice as
+/// many is refused.
 ///
 /// # Safety
 /// `ws` is live and the payload is readable for exactly `len` bytes.
@@ -3080,6 +3084,7 @@ pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
     ws: *mut WriteSession,
     payload: *const u8,
     len: usize,
+    batch_files: usize,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
@@ -3092,7 +3097,7 @@ pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
     }
     let bytes = unsafe { std::slice::from_raw_parts(payload, len) };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ws.publishing = true;
+        ws.publish_batch_files = Some(batch_files);
         let mut parser = serde_json::Deserializer::from_slice(bytes);
         parser
             .deserialize_seq(SegmentRows(ws))
@@ -3105,6 +3110,16 @@ pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
         return false;
     }
     true
+}
+
+/// How many data files the session has closed for its next commit. The caller
+/// ends a batch of a publish by it.
+///
+/// # Safety
+/// `ws` must be a live handle or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_datalake_publish_files(ws: *const WriteSession) -> usize {
+    unsafe { ws.as_ref() }.map_or(0, |ws| ws.flushed.len())
 }
 
 /// Snapshot id of the LAST successful commit on this session (P4
@@ -3237,9 +3252,10 @@ pub unsafe extern "C" fn pg_datalake_write_certified_target(
 }
 
 /// Spec 15 §4.3.1 rule 2: how many of the `count` segments `ids`, ascending,
-/// the next batch takes: as many as the note of its snapshot has room for.
-/// Zero for no segments. `group_size` receives how many segments share one
-/// content digest in that batch.
+/// the next batch may take: as many as the note of its snapshot has room for.
+/// It takes fewer when its files fill the snapshot first
+/// ([`pg_datalake_publish_files`]). Zero for no segments. `group_size`
+/// receives how many segments share one content digest in that batch.
 ///
 /// # Safety
 /// `ids` must point to `count` readable values, or `count` be 0; `group_size`
@@ -3443,17 +3459,19 @@ pub unsafe extern "C" fn pg_datalake_write_find_published(
     )
 }
 
-/// Module 03, "the published base": the newest of `snapshot_ids_csv` by
-/// `main`'s ancestry, from one table load; 0 when none of them is in it,
-/// -1 on error (message in `err_buf`). The publisher names a relation's
-/// base by ancestry, never by the numeric order of ids.
+/// Module 03, "the published base": the newest of `landed_csv`, the snapshots
+/// that hold a publish's rows, and of `base`, the base until now (0 for none),
+/// by `main`'s ancestry, from one table load; 0 when one of `landed_csv` is
+/// not in it, -1 on error (message in `err_buf`). The publisher names a
+/// relation's base by ancestry, never by the numeric order of ids.
 ///
 /// # Safety
-/// `ws` must be a live handle; `snapshot_ids_csv` a valid C string.
+/// `ws` must be a live handle; `landed_csv` a valid C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pg_datalake_write_newest_snapshot(
     ws: *mut WriteSession,
-    snapshot_ids_csv: *const c_char,
+    landed_csv: *const c_char,
+    base: i64,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> i64 {
@@ -3463,7 +3481,7 @@ pub unsafe extern "C" fn pg_datalake_write_newest_snapshot(
             unsafe { set_err(err_buf, err_len, "write newest snapshot: NULL session") };
             return -1;
         };
-        let ids: Vec<i64> = unsafe { read_c_str(snapshot_ids_csv) }
+        let ids: Vec<i64> = unsafe { read_c_str(landed_csv) }
             .unwrap_or_default()
             .split(',')
             .filter_map(|part| part.trim().parse::<i64>().ok())
@@ -3475,7 +3493,7 @@ pub unsafe extern "C" fn pg_datalake_write_newest_snapshot(
         let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
         match ws
             .client
-            .newest_snapshot(&ws.state, &ns_refs, &ws.table, &ids)
+            .newest_snapshot(&ws.state, &ns_refs, &ws.table, &ids, base)
         {
             Ok(newest) => newest,
             Err(e) => {
@@ -4776,26 +4794,38 @@ fn flush_writer_buffer(ws: &mut WriteSession) -> Result<(), String> {
     result
 }
 
-/// The data files one published snapshot may hold.
-const BATCH_FILES: usize = 256;
-
-/// What an operator reads when a batch needs more. The target closes most
-/// files; in a wide table with small row groups the writer's bound on column
-/// chunks does, and there only larger row groups help. The advice comes before
-/// the fact because the row stream's position is appended to the text.
-const BATCH_FILES_EXCEEDED: &str = "publication file limit exceeded before marker commit (raise \
-     the table's target_file_size, or parquet_row_group_rows and parquet_row_group_size where \
-     small row groups keep its files small): the batch needs more than 256 data files";
+/// Whether a publication that holds `closed` files for its next snapshot, and
+/// has made `made` in all, may store one more. The manifest is built in memory,
+/// so a snapshot has a limit: twice `batch_files`. The publisher ends a batch
+/// after the segment that brings it to `batch_files`, and a segment goes into
+/// one snapshot whole. So a segment that needs no more than that always fits,
+/// with the file it finishes for the segments before it.
+///
+/// The error is what an operator reads when a segment needs more. The target
+/// closes most files; in a wide table with small row groups the writer's bound
+/// on column chunks does, and there only larger row groups help. The advice
+/// comes before the fact because the row stream's position is appended.
+fn admit_file(batch_files: usize, closed: usize, made: usize) -> Result<(), String> {
+    let limit = 2 * batch_files;
+    if closed >= limit {
+        return Err(format!(
+            "publication file limit exceeded before marker commit (raise the table's \
+             target_file_size, or parquet_row_group_rows and parquet_row_group_size where small \
+             row groups keep its files small): the snapshot needs more than {limit} data files"
+        ));
+    }
+    if made >= 4096 {
+        return Err("publication file limit exceeded before marker commit".into());
+    }
+    Ok(())
+}
 
 fn store_encoded(
     ws: &mut WriteSession,
     encoded: crate::writer::emission::Encoded,
 ) -> Result<(), String> {
-    if ws.publishing && ws.flushed.len() >= BATCH_FILES {
-        return Err(BATCH_FILES_EXCEEDED.into());
-    }
-    if ws.publishing && ws.file_seq >= 4096 {
-        return Err("publication file limit exceeded before marker commit".into());
+    if let Some(batch_files) = ws.publish_batch_files {
+        admit_file(batch_files, ws.flushed.len(), ws.file_seq)?;
     }
     let data_dir = if ws.key_prefix.is_empty() {
         "data".to_owned()
@@ -5707,18 +5737,22 @@ pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
 mod tests {
     use super::*;
 
-    /// A refused batch names each setting that can help, and the limit it
-    /// states is the one that is applied.
+    /// The 513th file of a snapshot is refused, by naming each setting that can
+    /// help, and the 4,097th of a publication.
     #[test]
-    fn the_file_limit_names_the_settings_that_help() {
-        for setting in [
+    fn a_publication_stops_at_its_file_limits() {
+        assert_eq!(admit_file(256, 511, 511), Ok(()));
+        let refused = admit_file(256, 512, 512).unwrap_err();
+        for part in [
             "target_file_size",
             "parquet_row_group_rows",
             "parquet_row_group_size",
+            "more than 512 data files",
         ] {
-            assert!(BATCH_FILES_EXCEEDED.contains(setting), "{setting}");
+            assert!(refused.contains(part), "{part}");
         }
-        assert!(BATCH_FILES_EXCEEDED.ends_with(&format!("more than {BATCH_FILES} data files")));
+        assert_eq!(admit_file(256, 0, 4095), Ok(()));
+        assert!(admit_file(256, 0, 4096).is_err());
     }
 
     /// A host probe that never asks to stop.
@@ -5756,6 +5790,7 @@ mod tests {
                 ws,
                 bytes.as_ptr(),
                 bytes.len(),
+                256,
                 err.as_mut_ptr(),
                 err.len(),
             )

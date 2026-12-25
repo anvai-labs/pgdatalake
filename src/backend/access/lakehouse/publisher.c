@@ -720,8 +720,9 @@ sleep_cycle:
  *           identity, module 03);
  *   rule 2  the rest is committed under a marker derived from the set's
  *           content (operation id = digest prefix, the input digest, the
- *           segments and digests of them, the ledger id; as many segments
- *           per snapshot as the note has room for, segment_note.rs);
+ *           segments and digests of them, the ledger id), as many segments
+ *           per snapshot as its note has room for (segment_note.rs) and
+ *           its files allow (emit_members);
  *   rule 3  the commit inspects EVERY freshly loaded base before proposing:
  *           the same marker there means an earlier attempt of this set
  *           landed (finalize against it, never commit again); an
@@ -739,8 +740,8 @@ sleep_cycle:
  * and each ledger emits its own snapshots.
  *
  * Returns the count of segments published (emitted or reconciled) and, when
- * anything was, the snapshot the last batch landed in. Same failures as
- * before, unchanged.
+ * anything was, the published base: the newest snapshot, which has the rows of
+ * all of them.
  */
 #define LAKEHOUSE_PUBLISH_RESTARTS_MAX 3
 
@@ -806,10 +807,9 @@ internal_exec(const char *table, const char *sql, bool read_only)
  * not commit in order, snapshot ids are not ordered across engines (this
  * stack's legacy publish mints them from the clock, the bound transports
  * and other engines at random), so neither numbers the rows by publish
- * time. Set at the end of every publish (the last committed snapshot, or
- * after a reconciliation-only cycle the newest of the carriers and the
- * current base by ancestry), by adopt_base (the head), and re-pointed by
- * a truncate with every published row. The caller has SPI connected.
+ * time. Set at the end of every publish (publish_base), by adopt_base (the
+ * head), and re-pointed by a truncate with every published row. The caller
+ * has SPI connected.
  */
 static void
 set_published_base(Oid relid, int64 snapshot)
@@ -828,6 +828,26 @@ set_published_base(Oid relid, int64 snapshot)
 						(unsigned) relid)));
 }
 
+/* The snapshots one publish flipped rows to, in that order. */
+typedef struct PublishedSnapshots
+{
+	int64	   *ids;
+	int			n;
+	bool		committed;		/* it committed the last one, and not only
+								 * found it */
+} PublishedSnapshots;
+
+static void
+note_snapshot(PublishedSnapshots *snapshots, int64 id, bool committed)
+{
+	if (snapshots->ids == NULL)
+		snapshots->ids = palloc_object(int64);
+	else
+		snapshots->ids = repalloc_array(snapshots->ids, int64, snapshots->n + 1);
+	snapshots->ids[snapshots->n++] = id;
+	snapshots->committed = committed;
+}
+
 /* Comma-separated id list of `ids[0..n)` in a palloc'd string. */
 static char *
 seg_csv(const int64 *ids, int n)
@@ -838,6 +858,47 @@ seg_csv(const int64 *ids, int n)
 	for (int i = 0; i < n; i++)
 		appendStringInfo(&out, "%s%lld", i ? "," : "", (long long) ids[i]);
 	return out.data;
+}
+
+/*
+ * Set the base to the newest of these and of the current base, by ancestry,
+ * and return it; 0 when nothing was published. A snapshot that was only found
+ * can be older than one committed before it, and another client can have moved
+ * main back since any of them was verified. A reader at the new base would
+ * then miss rows the ledger calls published, so the publish fails.
+ */
+static int64
+publish_base(LakehouseWriteEntry *entry, Oid relid, PublishedSnapshots *snapshots)
+{
+	bool		present;
+	int64		base;
+	char		errbuf[1024];
+
+	if (snapshots->n == 0)
+		return 0;
+	/* one snapshot, committed and verified on the head */
+	if (snapshots->n == 1 && snapshots->committed)
+	{
+		set_published_base(relid, snapshots->ids[0]);
+		return snapshots->ids[0];
+	}
+	base = lakehouse_managed_base_pointer(relid, &present);
+	errbuf[0] = '\0';
+	base = pg_datalake_write_newest_snapshot(entry->ws, seg_csv(snapshots->ids, snapshots->n),
+											 present ? base : 0, errbuf, sizeof(errbuf));
+	if (base < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_IO_ERROR),
+				 errmsg("lakehouse: publisher could not order the base"
+						" against its carriers: %s", errbuf)));
+	if (base == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("lakehouse: a snapshot of this publish is no longer on the table's main branch"),
+				 errdetail("Another client moved the branch meanwhile. The rows stay unpublished here."),
+				 errhint("Publish again.")));
+	set_published_base(relid, base);
+	return base;
 }
 
 /*
@@ -906,8 +967,10 @@ refuse_certified_target(Relation rel)
 /*
  * Fetch a single locked member at a time. Rust consumes its array one
  * row at a time, carrying the unfinished file across member boundaries.
+ * Returns how many of the members were sent: all of them, or those up to the
+ * one that filled the snapshot with files.
  */
-static void
+static int
 emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 			 int64 *ids, int count)
 {
@@ -919,8 +982,9 @@ emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 	Portal		cursor = SPI_cursor_open_with_args(NULL, sql, 0, NULL, NULL, NULL,
 												   true, 0);
 	char		errbuf[1024];
+	int			sent = 0;
 
-	for (int i = 0; i < count; i++)
+	while (sent < count)
 	{
 		bool		isnull;
 		Datum		id;
@@ -932,7 +996,7 @@ emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 		if (SPI_processed != 1)
 			elog(ERROR, "lakehouse: publisher lost a locked segment");
 		id = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-		if (isnull || DatumGetInt64(id) != ids[i])
+		if (isnull || DatumGetInt64(id) != ids[sent])
 			elog(ERROR, "lakehouse: publisher member changed");
 		raw = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
 		if (isnull)
@@ -940,19 +1004,25 @@ emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 		payload = DatumGetByteaPP(raw);
 		if (!pg_datalake_publish_segment_bytes(entry->ws,
 											   (const uint8 *) VARDATA_ANY(payload),
-											   VARSIZE_ANY_EXHDR(payload), errbuf, sizeof(errbuf)))
+											   VARSIZE_ANY_EXHDR(payload),
+											   lakehouse_debug_publish_batch_files,
+											   errbuf, sizeof(errbuf)))
 		{
 			CHECK_FOR_INTERRUPTS();
 			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 							errmsg("lakehouse: publisher emission failed for segment %lld: %s",
-								   (long long) ids[i], errbuf)));
+								   (long long) ids[sent], errbuf)));
 		}
 		if ((Pointer) payload != DatumGetPointer(raw))
 			pfree(payload);
 		SPI_freetuptable(SPI_tuptable);
+		sent++;
+		if (pg_datalake_publish_files(entry->ws) >= lakehouse_debug_publish_batch_files)
+			break;
 	}
 	SPI_cursor_close(cursor);
 	pfree(sql);
+	return sent;
 }
 
 static void
@@ -960,7 +1030,7 @@ publish_locked(Relation rel, LakehouseWriteEntry *entry, int *published_count_ou
 {
 	Oid			relid = RelationGetRelid(rel);
 	int			published_count = 0;
-	int64		snapshot_id = 0;
+	PublishedSnapshots snapshots = {0};
 	int			restarts = 0;
 	bool		configured = false;
 	int			ret;
@@ -988,11 +1058,6 @@ restart:
 			int		   *remaining;
 			char	   *ledger_id;
 			bool		do_restart = false;
-			bool		emitted = false;
-			int64		base = 0;
-			int64	   *carriers = NULL;
-			int			n_carriers = 0;
-			bool		base_present;
 			int			n_claimed = 0;
 			int			n_remaining = 0;
 
@@ -1235,11 +1300,7 @@ restart:
 
 					if (gsnap < 0)
 						continue;	/* consumed by an earlier group */
-					/* the carriers this cycle flipped to, for the base */
-					if (carriers == NULL)
-						carriers = palloc(sizeof(int64) * n_found);
-					if (n_carriers == 0 || carriers[n_carriers - 1] != gsnap)
-						carriers[n_carriers++] = gsnap;
+					note_snapshot(&snapshots, gsnap, false);
 					initStringInfo(&group);
 					for (int k = g; k < n_found; k++)
 					{
@@ -1253,7 +1314,6 @@ restart:
 					flip_published(relid, gsnap, group.data, n_group,
 								   "reconciliation");
 					published_count += n_group;
-					snapshot_id = gsnap;
 				}
 				/* drop the reconciled segments from the emission set */
 				for (int i = 0; i < n_claimed; i++)
@@ -1271,41 +1331,7 @@ restart:
 				if (!reconciled[i])
 					remaining[n_remaining++] = i;
 			if (n_remaining == 0)
-			{
-				/*
-				 * everything was already published: the base is the newest of
-				 * the carriers this cycle flipped to and the current pointer
-				 * by ancestry -- a carrier may be older or newer than the
-				 * pointer (a lost flip of an earlier attempt, or of one that
-				 * landed after the last publish)
-				 */
-				if (n_carriers > 0)
-				{
-					int64		current;
-					int64	   *candidates;
-					int			n_candidates = n_carriers;
-
-					base = lakehouse_managed_base_pointer(relid, &base_present);
-					current = base_present ? base : 0;
-					base = 0;
-					candidates = (int64 *) palloc(sizeof(int64) * (n_carriers + 1));
-					memcpy(candidates, carriers, sizeof(int64) * n_carriers);
-					if (current > 0)
-						candidates[n_candidates++] = current;
-					base = pg_datalake_write_newest_snapshot(entry->ws,
-															 seg_csv(candidates,
-																	 n_candidates),
-															 errbuf, sizeof(errbuf));
-					if (base < 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_IO_ERROR),
-								 errmsg("lakehouse: publisher could not order the base"
-										" against its carriers: %s", errbuf)));
-					if (base > 0)
-						set_published_base(relid, base);
-				}
-				goto done;
-			}
+				goto done;		/* everything was already published */
 
 			if (!configured)
 			{
@@ -1335,8 +1361,22 @@ restart:
 
 					n_batch = pg_datalake_publish_batch(chunk_ids, n_remaining - start,
 														&group_size);
-					n_chunk = (int) n_batch;
-					chunk = seg_csv(chunk_ids, n_chunk);
+					chunk = seg_csv(chunk_ids, (int) n_batch);
+
+					/*
+					 * Send the rows first: the files they fill can end the
+					 * batch early, and its marker names only what it sent.
+					 */
+					n_chunk = emit_members(entry, relid, chunk, chunk_ids,
+										   (int) n_batch);
+					if (n_chunk < n_batch)
+					{
+						n_batch = pg_datalake_publish_batch(chunk_ids, n_chunk,
+															&group_size);
+						Assert(n_batch == n_chunk);
+						pfree(chunk);
+						chunk = seg_csv(chunk_ids, n_chunk);
+					}
 
 					/*
 					 * the content-derived input digest, computed where the
@@ -1399,12 +1439,11 @@ restart:
 					pfree(digest);
 					pfree(segment_digests);
 
-					emit_members(entry, relid, chunk, chunk_ids, n_chunk);
-
 					{
 						char	   *loc;
 						int64		snap_id;
 						int64		verified;
+						bool		committed = false;
 
 						/*
 						 * The batch's segments were committed by other
@@ -1481,6 +1520,7 @@ restart:
 						{
 							snap_id = pg_datalake_write_last_snapshot_id(entry->ws);
 							pg_datalake_write_commit_result_free(loc);
+							committed = true;
 						}
 
 						/*
@@ -1512,29 +1552,21 @@ restart:
 						 */
 						flip_published(relid, snap_id, chunk, n_chunk, "ledger");
 						published_count += n_chunk;
-						snapshot_id = snap_id;
-						emitted = true;
+						note_snapshot(&snapshots, snap_id, committed);
 					}
 				}
 			}
 			if (do_restart)
 				goto restart;
-
-			/*
-			 * the base is the last snapshot this cycle committed: built on
-			 * the head, it descends from every carrier reconciled above
-			 */
-			if (emitted)
-				set_published_base(relid, snapshot_id);
 		}
 	}
 done:
+	*snapshot_id_out = publish_base(entry, relid, &snapshots);
 	PopActiveSnapshot();
 	SPI_finish();
 	MemoryContextSwitchTo(cb_ctx);
 
 	*published_count_out = published_count;
-	*snapshot_id_out = snapshot_id;
 }
 
 /*

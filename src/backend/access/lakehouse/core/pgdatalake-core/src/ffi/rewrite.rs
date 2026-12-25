@@ -588,7 +588,7 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
         reply(result, result_len, err, err_len, invalid, || {
             let ws = ws.as_mut().ok_or_else(|| invalid("missing write handle"))?;
             if ws.repair.is_some()
-                || ws.publishing
+                || ws.publish_batch_files.is_some()
                 || ws.file_seq != 0
                 || ws.writer.num_rows() != 0
                 || source <= 0

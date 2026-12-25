@@ -236,10 +236,9 @@ and says nothing of pending work.
 - **Claim caps by bytes and rows.** A publish still takes all of a table's
   pending segments, as many to a snapshot as its
   [note](../15-staged-writes-and-caching.md#431-legacy-publish-protocol-content-derived-operation-marker)
-  has room for: thousands of small commits make one file. The writer holds at
-  most 256 data files to one snapshot, so a batch that encodes to more is
-  refused, with an error that names the settings that help. Ending a batch
-  when that budget is full is a later slice. A byte cap needs a measurement of
+  has room for: thousands of small commits make one file. A snapshot also ends
+  when it has 256 data files, and the next one takes the segments left
+  (2026-12-24; until then the publish was refused). A byte cap needs a measurement of
   the emitter's memory first.
 - **Backpressure.** Refusing new work before `COMMIT` when pending bytes, WAL
   or disk pass a reserve is [module 04's](04-staged-publisher.md#eligibility-small-files-and-backpressure)
