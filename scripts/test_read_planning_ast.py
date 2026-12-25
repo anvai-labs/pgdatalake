@@ -471,6 +471,35 @@ class ReadPlanningAstTest(unittest.TestCase):
                 self.assertEqual(self.check(face, source + shadow, {
                     'shadow/read_planning.h': 'struct LakehouseReadCost { Cost total_cost; };\n'}), [])
 
+    def test_model_cost_rules_use_the_actual_header_record(self):
+        tail = ('\nvoid\nprobe(LakehouseReadCost *p, LakehouseReadCost value)\n'
+                '{ (*p).total_cost += 1; value = *p; LakehouseReadCost local = *p; (void) local; }\n')
+        shadow = ('\nvoid\nprobe(void)\n{\n#include "shadow/read_planning.h"\n'
+                  ' struct LakehouseReadCost other = {0}, copy;\n other.kept = 1;\n copy = other;\n}\n')
+        fragments = ('writes member total_cost', "writes value ('=')", 'initializes local')
+        for face, source in (('managed_scan.c', MANAGED), ('fdw_plan.c', FDW)):
+            for prelude in ('struct LakehouseReadCost;\n',
+                            'typedef struct LakehouseReadCost LakehouseReadCost;\n',
+                            '#include "forward.h"\n'):
+                with self.subTest(face=face, prelude=prelude):
+                    forward = {'forward.h': 'struct LakehouseReadCost;\n'}
+                    self.assertEqual(self.check(face, prelude + source, forward), [])
+                    problems = self.check(face, prelude + source + tail, forward)
+                    self.assertEqual(len(problems), 3, problems)
+                    self.assert_flagged(problems, *fragments)
+            with self.subTest(face=face, spelling='unrelated same-named header'):
+                self.assertEqual(self.check(face, source + shadow, {
+                    'shadow/read_planning.h': 'struct LakehouseReadCost { Cost kept; };\n'}), [])
+            for tag in ('ReadCostData', ''):
+                with self.subTest(face=face, tag=tag):
+                    model = MODEL.replace('typedef struct LakehouseReadCost {', f'typedef struct {tag} {{')
+                    self.assertNotEqual(model, MODEL)
+                    self.assertEqual(self.check(face, source, {'read_planning.h': model}), [])
+                    problems = self.check(face, source + tail)
+                    self.assertEqual(len(problems), 3, problems)
+                    self.assert_flagged(problems, *fragments)
+                    (self.dir / 'read_planning.h').write_text(MODEL)
+
     def test_model_cost_member_address_at_file_scope(self):
         tail = ('\n#define ADDRESS(x) (&(x))\nstatic struct { LakehouseReadCost cost; } cached;\n'
                 'Cost *alias = ADDRESS(cached.cost.total_cost);\n')
