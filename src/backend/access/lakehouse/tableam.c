@@ -7280,6 +7280,7 @@ int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 
 int			lakehouse_publish_max_lag = 30; /* s */
 bool		lakehouse_publisher_enabled = true;
+int			lakehouse_debug_publish_batch_files = LAKEHOUSE_PUBLISH_BATCH_FILES;
 char	   *lakehouse_publish_database = NULL;	/* default: "postgres" */
 
 static const struct config_enum_entry lakehouse_write_mode_options[] = {
@@ -7326,6 +7327,17 @@ _PG_init(void)
 							30, 0, PG_INT32_MAX / 1000,
 							PGC_SUSET,
 							GUC_UNIT_S,
+							NULL, NULL, NULL);
+
+	/* a real batch of 256 files takes minutes to write: tests lower it */
+	DefineCustomIntVariable("lakehouse.debug_publish_batch_files",
+							"Data files after which a batch of a publish ends.",
+							"For tests.",
+							&lakehouse_debug_publish_batch_files,
+							LAKEHOUSE_PUBLISH_BATCH_FILES,
+							1, LAKEHOUSE_PUBLISH_BATCH_FILES,
+							PGC_SUSET,
+							GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
 
 	/*

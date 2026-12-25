@@ -32,6 +32,13 @@ typedef struct LakehouseTombFile
 /* publisher worker knobs (GUCs defined + registered in tableam.c _PG_init) */
 extern int	lakehouse_publish_max_lag;
 extern bool lakehouse_publisher_enabled;
+
+/*
+ * A batch of a publish ends after the segment that brings its data files to
+ * this many.  A snapshot may have twice as many (admit_file in ffi.rs).
+ */
+#define LAKEHOUSE_PUBLISH_BATCH_FILES 256
+extern int	lakehouse_debug_publish_batch_files;
 extern char *lakehouse_publish_database;
 
 /* publisher scope: true only for a lakehouse relation WITH (auto_publish = on) */

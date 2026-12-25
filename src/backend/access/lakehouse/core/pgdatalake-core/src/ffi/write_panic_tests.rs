@@ -148,6 +148,7 @@ fn reading_the_catalog_for_a_publication_reports_a_panic() {
             faulted(POINT, |err, len| pg_datalake_write_newest_snapshot(
                 ws,
                 ids.as_ptr(),
+                0,
                 err,
                 len
             )),

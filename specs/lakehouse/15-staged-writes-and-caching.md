@@ -239,8 +239,8 @@ managed cut's precedent — in READ COMMITTED a fresh snapshot taken at the firs
 row would break cursor semantics and per-statement cross-table consistency),
 the relation's published base — `managed_tables.base_snapshot_id` since
 2026-12-10 (extension 1.38: an explicit pointer the publisher sets to the
-snapshot it committed, or after a reconciliation-only cycle to the newest of
-the carriers and the current base by ancestry; no rule over the published
+newest, by ancestry, of the snapshots the publish committed or found already
+landed and of the current base, and returns; no rule over the published
 segments orders them by publish time, since segment ids are minted at
 staging and need not commit in order and snapshot ids are minted from the
 clock here and at random elsewhere). A relation without a pointer falls
@@ -511,7 +511,7 @@ line named the fix (Superseded, below).
    from its content, so any publisher of the same set derives the same
    marker. The input digest is SHA-256 over the sorted `(seg_id, octet_length
    (payload), sha256(payload))` triples, computed in SQL from the ledger
-   rows at selection time — legacy rows carry no stored payload digest, and
+   rows of the segments the batch sent, once they are sent — legacy rows carry no stored payload digest, and
    the payload bytea of a ledger row is identical for every selector, so the
    digest is deterministic across publishers; its cost is one pass over the
    payload bytes, the same order as the emission read. The snapshot summary
@@ -537,16 +537,17 @@ line named the fix (Superseded, below).
    snapshot. `segment_note.rs` writes and reads both, and gives rule 1 one
    model for all notes: groups of segments, each judged whole.
 
-   The writer holds at most 256 data files to one snapshot, whatever the
-   batch's size. A batch that encodes to more files is refused before its
-   commit, and the publish fails there. Batches before it in the same publish
-   are in the catalog already; the next publish reconciles them by rule 1. The
+   A batch also ends after the segment that brings it to 256 data files, about
+   32 GiB at the default file size; the next batch takes the segments left,
+   under its own marker. A segment goes into one snapshot whole, so a snapshot
+   can hold more than 256 files, and at most 512. Only a segment that needs
+   more than 256 by itself can exceed that. The publish then fails before that
+   snapshot's commit, and so does every retry until the files are larger. The
    error names what helps: a larger `target_file_size`, or larger row groups
    (`parquet_row_group_rows`, `parquet_row_group_size`) for a wide table whose
    files close at the writer's bound of 32,768 column chunks, whatever their
-   target. Until 2026-12-23 a batch held at most 256 segments, so the same rows
-   could go out as several snapshots of fewer files each. A batch now reaches
-   the limit at about 32 GiB with the default file size.
+   target. Batches before a failed one are in the catalog already; the next
+   publish reconciles them by rule 1.
 3. **Every attempt checks its own base.** The legacy commit reloads the
    table on every attempt and derives its `main` assertion from that fresh
    base, so the check must run on every attempt — the first one included, not
@@ -579,14 +580,20 @@ in `main`'s ancestry, and only then runs the flip (rule 4 of the contract:
 completion after remote verification). The flip groups by target snapshot —
 segments reconciled by rule 1 take the snapshot that already holds them, the
 emitted remainder takes the new one — and keeps today's exact-cardinality
-check per group. A
+check per group. Last, a publish that used more than one snapshot, or found its only
+one already landed, reads the table once more and names the base (§3.4). If
+another client has moved `main` back and one of the snapshots is no longer on
+it, the publish fails with `40001` and nothing is flipped: a reader at any
+base would miss that snapshot's rows. The next publish finds the snapshots
+that are on `main` by rule 1 and sends the other rows again. A
 publish restarts at rule 1 at most 3 times on `Overlap` (a publisher that
 keeps losing the race is an error, not a loop). The manual paths and the
 worker share the core, so `publish_staged`, `publish_table` and the
 `auto_publish` worker all get the protocol.
 
-**The marker lives exactly as long as its batch.** It is armed before a
-batch's emission and dropped after its verify — and on every other exit,
+**The marker lives from the end of a batch's emission to its verify.** The
+rows are sent first, because the files they fill can end the batch, and only
+then is the marker armed for the segments sent. It is dropped after the verify — and on every other exit,
 errors included. A publish that fails inside a caught subtransaction leaves
 the transaction (and its write session) alive, and that transaction's own
 commit would otherwise run under the dead marker: a copy-on-write or direct
@@ -633,7 +640,7 @@ the orphan-objects crash row below stands — they are unreferenced and never
 committed. Bound: reconciliation sees the snapshots still in the table
 metadata; the fork expires no snapshots today, and any future expiry (fork
 or catalog side) must run after reconciliation of that table's open
-publishes.
+publishes, one that is still running included.
 
 A segment id alone does not make a carrier ours (2026-12-17). A ledger
 whose history was rewound under its identity (an archive restore, or a
@@ -1232,6 +1239,19 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-24 · §4.3.1 rule 2 refused a batch that encoded to more than 256 data
+files, and a set of small segments that did could not be published at all
+without larger files. A batch now ends there and the next one goes on. Until
+2026-12-23 a batch held at most 256 segments, so the limit was rarely met.
+For this the rows are sent before the digest is computed and the marker armed;
+until then both came first.
+
+2026-12-25 · §3.4 set the published base to the last snapshot a publish
+committed or found, and to the newest by ancestry only when it committed none;
+`publish_table` returned the last one too. A later batch can find its segments
+in a snapshot that landed late and is older than the one an earlier batch
+committed, and both would have named the older.
 
 2026-12-17 · §4.3.1 listed a crash under asynchronous commit among the ways
 a ledger's history is rewound under its identity. The legacy publisher now

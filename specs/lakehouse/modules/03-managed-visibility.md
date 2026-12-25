@@ -431,8 +431,8 @@ pins what follows (CI):
   publish with nothing staged is a no-op.** A staged table reads the
   published base its pointer names — `managed_tables.base_snapshot_id`
   (extension 1.38: the publisher sets it at the end of every publish to the
-  snapshot it committed, or after a reconciliation-only cycle to the
-  newest of the carriers and the current base by ancestry; `adopt_base`
+  newest, by ancestry, of the snapshots that publish committed or found
+  already landed and of the current base; `adopt_base`
   and a truncate move it too). An explicit pointer, because no rule over
   the ledger's published segments orders them by publish time: segment ids
   are minted at staging and need not commit in order (a lower id can be

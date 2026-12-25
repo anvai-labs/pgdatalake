@@ -13,6 +13,14 @@ SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
 SHOW lakehouse.cache_max_bytes;
+-- The files after which a batch of a publish ends: only a superuser's tests lower it.
+SHOW lakehouse.debug_publish_batch_files;
+SET lakehouse.debug_publish_batch_files = 257;
+CREATE ROLE regress_gucs_reader;
+SET ROLE regress_gucs_reader;
+SET lakehouse.debug_publish_batch_files = 1;
+RESET ROLE;
+DROP ROLE regress_gucs_reader;
 -- Scan helper requests default off. Only preload can set the host limit.
 DO $$ BEGIN
     IF current_setting('lakehouse.scan_helpers') <> '0'

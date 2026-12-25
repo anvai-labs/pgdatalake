@@ -53,6 +53,11 @@ table after each recovery:
                           segment staged under synchronous_commit = off is
                           flushed to disk before the publisher sends it, so a
                           crash cannot lose rows the catalog already holds.
+                          N. a set that needs more data files than a batch
+                          takes (256, lowered here) goes out as several
+                          snapshots, split between segments; the reply to the
+                          second is lost, and the next publish reconciles both
+                          by their notes.
 
 Environment: PGHOST/PGPORT/PGUSER/PGDATABASE/PSQL for a postgres with the
 lakehouse extension (created here); the docker fixture stack (Lakekeeper on
@@ -78,6 +83,20 @@ def rest(path):
         conn.request("GET", path)
         reply = conn.getresponse()
         return reply.status, json.loads(reply.read() or b"null")
+    finally:
+        conn.close()
+
+
+def move_main(route, snapshot_id):
+    """What another client does that sets main to an older snapshot."""
+    conn = http.client.HTTPConnection(*CATALOG, timeout=20)
+    try:
+        conn.request("POST", route, json.dumps({"requirements": [], "updates": [
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch",
+             "snapshot-id": snapshot_id}]}), {"Content-Type": "application/json"})
+        reply = conn.getresponse()
+        assert reply.status == 200, (reply.status, reply.read())
+        reply.read()
     finally:
         conn.close()
 
@@ -114,7 +133,7 @@ def psql(sql, check=True, db=None):
 
 
 class Gateway(BaseHTTPRequestHandler):
-    """Forwards to Lakekeeper; rewrites or holds the FIRST commit POST per the
+    """Forwards to Lakekeeper; rewrites, holds or refuses a commit POST per the
     scenario. `state` is a dict shared with the test thread."""
     state = {}
 
@@ -169,18 +188,32 @@ class Gateway(BaseHTTPRequestHandler):
                 # catalog: the publisher is blocked on this reply
                 st["flushed_at_send"].append(
                     psql("SELECT pg_current_wal_flush_lsn();").stdout.strip())
-            if st["posts"] == 1 and st["scenario"] == "lose_first":
+            if st["posts"] == {"lose_first": 1, "lose_second": 2}.get(st["scenario"]):
                 status, body = self._upstream(self.command, payload, headers)
                 st["landed"].append(status)
                 if 200 <= status < 300:
                     status, body = 504, b""     # landed; the client never learns
                 self._reply(status, body)
                 return
-            if st["posts"] == 1 and st["scenario"] == "hold_first":
+            if st["posts"] == 2 and st["scenario"] == "back_before_second":
+                move_main(self.path, st["back_to"])
+                self._reply(409, b'{"error": {"type": "CommitFailedException", "message": "main moved", "code": 409}}')
+                return
+            if st["posts"] == 2 and st["scenario"] == "refuse_second":
+                self._reply(400, b"{}")
+                return
+            if st["posts"] == 2 and st["scenario"] == "land_before_second":
+                # attempt 1 lands under the first commit of attempt 2, which
+                # is told of the conflict and builds on it
+                st["landed"].append(self._upstream("POST", st["held"][1], st["held"][2])[0])
+                self._reply(409, b'{"error": {"type": "CommitFailedException", "message": "main moved", "code": 409}}')
+                return
+            if st["posts"] == 1 and st["scenario"] in ("hold_first", "land_before_second"):
                 st["held"] = (self.path, payload, dict(headers))
                 self._reply(504, b"")           # client aborts; POST not forwarded
                 return
-        if is_table_get and st["held"] and not st["held_forwarded"]:
+        if (is_table_get and st["scenario"] == "hold_first" and st["held"]
+                and not st["held_forwarded"]):
             st["table_gets_after_hold"] += 1
             if st["table_gets_after_hold"] >= 2:
                 # attempt 2's reconcile lookup: answer with the OLD head, THEN
@@ -192,6 +225,15 @@ class Gateway(BaseHTTPRequestHandler):
                 self._reply(status, body)
                 return
         status, body = self._upstream(self.command, payload, headers)
+        if is_table_get and st["scenario"] == "rolled_back":
+            st["table_gets"] += 1
+            if st["table_gets"] >= st["roll_back_at"]:
+                # as if another client had moved main back to its first snapshot
+                table = json.loads(body)
+                first = min(table["metadata"]["snapshots"], key=lambda s: s["sequence-number"])["snapshot-id"]
+                table["metadata"]["current-snapshot-id"] = first
+                table["metadata"]["refs"]["main"]["snapshot-id"] = first
+                body = json.dumps(table).encode()
         self._reply(status, body)
 
 
@@ -200,6 +242,7 @@ def run_gateway(scenario, table_path):
         "scenario": scenario, "table_path": table_path, "posts": 0,
         "landed": [], "held": None, "held_forwarded": False,
         "table_gets_after_hold": 0, "stripped": 0, "flushed_at_send": [],
+        "table_gets": 0, "roll_back_at": 0,
     }
     server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -207,9 +250,10 @@ def run_gateway(scenario, table_path):
     return server, Gateway.state
 
 
-def setup(namespace, port, table, db=None, staged=True):
+def setup(namespace, port, table, db=None, staged=True, extra=(), options=""):
     """FDW + server + one local table `{namespace}_t` attached to `table`."""
-    with_clause = " WITH (write_mode = 'staged')" if staged else ""
+    with_clause = f" WITH (write_mode = 'staged'{options})" if staged else ""
+    columns = "".join(f", {c} int" for c in extra)
     psql(f"""
 CREATE EXTENSION IF NOT EXISTS lakehouse;
 CREATE FOREIGN DATA WRAPPER {namespace} HANDLER lakehouse.lakehouse_fdw_handler;
@@ -218,7 +262,7 @@ CREATE SERVER {namespace}_srv FOREIGN DATA WRAPPER {namespace} OPTIONS
      s3_endpoint 'http://localhost:9000');
 CREATE USER MAPPING FOR CURRENT_USER SERVER {namespace}_srv OPTIONS
     (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
-CREATE TABLE {namespace}_t (id bigint, val text) USING lakehouse{with_clause};
+CREATE TABLE {namespace}_t (id bigint, val text{columns}) USING lakehouse{with_clause};
 SELECT lakehouse.attach_table('{namespace}_t'::regclass, '{table}', '{namespace}_srv');
 """, db=db)
 
@@ -236,8 +280,9 @@ def ledger(namespace, db=None):
     return out
 
 
-def create_remote_table(prefix, ns, name="events"):
-    """Namespace `ns` (created if absent) with table `name` (id bigint, val text)."""
+def create_remote_table(prefix, ns, name="events", extra=()):
+    """Namespace `ns` (created if absent) with table `name` (id bigint, val
+    text, and the integer columns `extra`)."""
     conn = http.client.HTTPConnection(*CATALOG, timeout=20)
     status, _body = rest(f"/catalog/v1/{prefix}/namespaces/{ns}")
     if status == 404:
@@ -250,7 +295,8 @@ def create_remote_table(prefix, ns, name="events"):
         assert 200 <= status < 300, status
     schema = {"type": "struct", "fields": [
         {"id": 1, "name": "id", "type": "long", "required": False},
-        {"id": 2, "name": "val", "type": "string", "required": False}]}
+        {"id": 2, "name": "val", "type": "string", "required": False},
+        *({"id": 3 + i, "name": c, "type": "int", "required": False} for i, c in enumerate(extra))]}
     conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables",
                  json.dumps({"name": name, "schema": schema,
                              "properties": {"format-version": "2"},
@@ -647,6 +693,228 @@ def main():
         drop_local(ns)
         drop_remote_table(prefix, ns)
 
+    def lake_rows(namespace):
+        """The same through a foreign table of one column, which reads no other."""
+        return psql(f"CREATE FOREIGN TABLE {namespace}_f (id bigint) SERVER {namespace}_srv"
+                    f" OPTIONS (table '{namespace}.events');"
+                    f"SELECT count(*) || '/' || count(DISTINCT id) FROM {namespace}_f;"
+                    f"DROP FOREIGN TABLE {namespace}_f;").stdout.strip()
+
+    # ------------------------------------------------------------ N
+    # A snapshot's files fill before its note does: the batch ends after the
+    # segment that brings it to 256 files, here to 6. A file closes at 32,768
+    # column chunks, so 1,502 columns in row groups of one row make a file of 21
+    # rows, and each segment here is two files: three segments, then two.
+    ns = "lpmn_" + uuid.uuid4().hex[:10]
+    wide = [f"c{i}" for i in range(1500)]
+    create_remote_table(prefix, ns, extra=wide)
+    gateway, state = run_gateway("lose_second", f"/namespaces/{ns}/tables/events")
+    try:
+        setup(ns, gateway.server_port, f"{ns}.events", extra=wide,
+              options=", parquet_row_group_rows = 1, parquet_compression = 'uncompressed'")
+        psql("SET lakehouse.write_mode = 'staged';\n" + "\n".join(
+            f"INSERT INTO {ns}_t (id) SELECT generate_series({42 * i + 1}, {42 * i + 42});" for i in range(5)))
+        psql(f"ALTER DATABASE {os.environ['PGDATABASE']} SET lakehouse.debug_publish_batch_files = 6;")
+        ids = [l.split(":")[0] for l in ledger(ns)]
+        assert len(ids) == 5, ids
+        sqlstate = publish_expecting_unknown(f"{ns}_t")
+        assert sqlstate == "40003" and state["posts"] == 2, (sqlstate, state["posts"])
+        snaps = snapshots_of(ns)
+        assert [(s["summary"]["pgdatalake.segment-ids"], s["summary"]["added-data-files"], s["summary"]["added-records"])
+                for s in snaps] == [(",".join(ids[:3]), "6", "126"), (",".join(ids[3:]), "4", "84")], \
+            [s["summary"] for s in snaps]
+        assert all(":false:" in l for l in ledger(ns)), ledger(ns)
+        run = psql(f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert "do not match" not in run.stderr and state["posts"] == 2, (run.stderr, state["posts"])
+        assert ledger(ns) == [f"{seg}:true:{snaps[i >= 3]['snapshot-id']}" for i, seg in enumerate(ids)], ledger(ns)
+        # through a foreign table of the one column: the staged table's scan
+        # reads all 1,502, with a request for each column chunk
+        rows = lake_rows(ns)
+        assert rows == "210/210", rows
+        results.append("N: five segments of two files, six files to a batch -> two snapshots split between segments; the second's reply lost, "
+                       "both reconciled by their notes, nothing committed twice")
+    finally:
+        psql(f"ALTER DATABASE {os.environ['PGDATABASE']} RESET lakehouse.debug_publish_batch_files;")
+        gateway.shutdown()
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # N2: a split publish commits a snapshot and then finds the rest already
+    # landed by an earlier attempt, in an older snapshot: the table reads the
+    # newer. The rest is one batch, adopted as it is, or it would be cut in two,
+    # which overlaps the older snapshot and restarts the publish. Segment ids
+    # need not commit in order, so the first attempt can miss segment 1; here it
+    # is marked published for that time.
+    for how, spans in (("adopts", [(1, 42), (43, 43)]), ("restarts and finds", [(1, 42), (43, 84), (85, 85)])):
+        ns = "lpmn_" + uuid.uuid4().hex[:10]
+        create_remote_table(prefix, ns, extra=wide)
+        gateway, state = run_gateway("land_before_second", f"/namespaces/{ns}/tables/events")
+        try:
+            setup(ns, gateway.server_port, f"{ns}.events", extra=wide,
+                  options=", parquet_row_group_rows = 1, parquet_compression = 'uncompressed'")
+            psql("SET lakehouse.write_mode = 'staged';\n" + "\n".join(
+                f"INSERT INTO {ns}_t (id) SELECT generate_series({a}, {b});" for a, b in spans))
+            first, *others = (l.split(":")[0] for l in ledger(ns))
+            hidden = "UPDATE lakehouse.lakehouse_delta_segments SET published = {} WHERE seg_id = " + first + ";"
+            psql(hidden.format("true"))
+            assert publish_expecting_unknown(f"{ns}_t") == "40003"
+            psql(hidden.format("false"))
+            receipt = psql("SET lakehouse.debug_publish_batch_files = 1;"
+                           f"SELECT snapshot_id FROM lakehouse.publish_table('{ns}_t'::regclass);").stdout.strip()
+            snaps = snapshots_of(ns)
+            assert state["landed"] == [200], state["landed"]
+            assert [s["summary"]["pgdatalake.segment-ids"] for s in snaps] == [",".join(others), first], snaps
+            older, newer = (s["snapshot-id"] for s in snaps)
+            assert ledger(ns) == [f"{first}:true:{newer}"] + [f"{o}:true:{older}" for o in others], ledger(ns)
+            base = psql("SELECT base_snapshot_id FROM lakehouse.managed_tables"
+                        f" WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+            assert base == receipt == str(newer), (base, receipt, older, newer)
+            results.append(f"N2: a split publish commits, then {how} an older snapshot -> the table reads the newer, and publish_table returns it")
+        finally:
+            gateway.shutdown()
+            drop_local(ns)
+            drop_remote_table(prefix, ns)
+
+    # N4: the base never goes back. The table has a published base; the flip of
+    # its first segment is lost, and an attempt for the second lands late.
+    ns = "lpmn_" + uuid.uuid4().hex[:10]
+    create_remote_table(prefix, ns)
+    gateway, state = run_gateway("pass", f"/namespaces/{ns}/tables/events")
+    try:
+        setup(ns, gateway.server_port, f"{ns}.events")
+
+        def base_of():
+            return psql("SELECT base_snapshot_id FROM lakehouse.managed_tables"
+                        f" WHERE relid = '{ns}_t'::regclass;").stdout.strip()
+
+        def lose_first_flip():
+            psql("UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+                 f" WHERE seg_id = {ledger(ns)[0].split(':')[0]};")
+
+        stage(ns, [(1, "one")])
+        first = publish_table_receipt(f"{ns}_t")[1]
+        stage(ns, [(2, "two")])
+        state.update(scenario="land_before_second", posts=0)
+        assert publish_expecting_unknown(f"{ns}_t") == "40003"
+        lose_first_flip()
+        receipt = publish_table_receipt(f"{ns}_t")
+        second = str(snapshots_of(ns)[-1]["snapshot-id"])
+        assert state["landed"] == [200] and len(snapshots_of(ns)) == 2 and second != first, snapshots_of(ns)
+        assert receipt == ["2", second, "published"] and base_of() == second, (receipt, base_of(), first, second)
+        lose_first_flip()
+        receipt = publish_table_receipt(f"{ns}_t")
+        assert receipt == ["1", second, "published"] and base_of() == second, (receipt, base_of(), first, second)
+        assert rows_seen(ns) == "2/2", rows_seen(ns)
+        # main moves back to the first snapshot while the publish runs, and the
+        # second is gone from it when the base is named, in the last read of the
+        # table: nothing is published, whatever the base was
+        first_id, second_id = (l.split(":")[0] for l in ledger(ns))
+        for base, pending in (("NULL", [second_id]), (first, [second_id]), ("NULL", [first_id, second_id])):
+            lost = ("UPDATE lakehouse.lakehouse_delta_segments SET published = false, published_snapshot_id = NULL"
+                    f" WHERE seg_id IN ({','.join(pending)});"
+                    f"UPDATE lakehouse.managed_tables SET base_snapshot_id = {base} WHERE relid = '{ns}_t'::regclass;")
+            receipt = [str(len(pending)), second, "published"]
+            psql(lost)
+            state.update(scenario="rolled_back", table_gets=0, roll_back_at=1000)
+            assert publish_table_receipt(f"{ns}_t") == receipt
+            psql(lost)
+            before = ledger(ns)
+            state.update(table_gets=0, roll_back_at=state["table_gets"])
+            assert publish_expecting_unknown(f"{ns}_t") == "40001", (base, pending)
+            assert ledger(ns) == before and base_of() == base.replace("NULL", ""), (ledger(ns), before, base_of())
+            state.update(scenario="pass")
+            assert publish_table_receipt(f"{ns}_t") == receipt and base_of() == second
+            assert rows_seen(ns) == "2/2", rows_seen(ns)
+        # a base that another client took off main (with row 2) stops no publish
+        # whose own snapshot is on it
+        move_main(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events", int(first))
+        stage(ns, [(3, "three")])
+        state.update(scenario="lose_first", posts=0)
+        assert publish_expecting_unknown(f"{ns}_t") == "40003" and base_of() == second
+        state.update(scenario="pass")
+        third = str(snapshots_of(ns)[-1]["snapshot-id"])
+        assert publish_table_receipt(f"{ns}_t") == ["1", third, "published"] and base_of() == third
+        assert third != second and rows_seen(ns) == "2/2", (second, third, rows_seen(ns))
+        results.append("N4: an old segment reconciled again, alone or beside a late landing -> the base stays at the newest; main moved back meanwhile -> an error, the segment stays pending; "
+                       "a base off main -> a lost reply is found all the same")
+    finally:
+        gateway.shutdown()
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # N5: main moved back while a split publish runs, which commits all of its
+    # snapshots itself: seen by its last read of the table, with both snapshots
+    # off main; then before the second commit, which lands on the older head.
+    ns = "lpmn_" + uuid.uuid4().hex[:10]
+    create_remote_table(prefix, ns, extra=wide)
+    gateway, state = run_gateway("rolled_back", f"/namespaces/{ns}/tables/events")
+    try:
+        setup(ns, gateway.server_port, f"{ns}.events", extra=wide,
+              options=", parquet_row_group_rows = 1, parquet_compression = 'uncompressed'")
+
+        def split_publish(start):
+            psql("SET lakehouse.write_mode = 'staged';\n" + "\n".join(
+                f"INSERT INTO {ns}_t (id) SELECT generate_series({a}, {a + 41});" for a in (start, start + 42)))
+            state.update(table_gets=0)
+            return psql("\\set VERBOSITY sqlstate\nSET lakehouse.debug_publish_batch_files = 1;\n"
+                        f"SELECT snapshot_id FROM lakehouse.publish_table('{ns}_t'::regclass);", check=False)
+
+        state.update(roll_back_at=1000)
+        done = split_publish(1)
+        assert done.returncode == 0 and len(snapshots_of(ns)) == 2, (done.stderr, len(snapshots_of(ns)))
+        state.update(roll_back_at=state["table_gets"])
+        failed = split_publish(100)
+        assert failed.returncode and "40001" in failed.stderr, failed.stderr
+        assert [l.split(":")[1] for l in ledger(ns)] == ["true", "true", "false", "false"], ledger(ns)
+        state.update(scenario="pass")
+        assert publish_table_receipt(f"{ns}_t")[::2] == ["2", "published"] and len(snapshots_of(ns)) == 4
+        rows = lake_rows(ns)
+        assert rows == "168/168", rows
+        state.update(scenario="back_before_second", posts=0, back_to=snapshots_of(ns)[-1]["snapshot-id"])
+        failed = split_publish(200)
+        assert failed.returncode and "40001" in failed.stderr, failed.stderr
+        assert len(snapshots_of(ns)) == 6, len(snapshots_of(ns))
+        assert [l.split(":")[1] for l in ledger(ns)] == ["true"] * 4 + ["false"] * 2, ledger(ns)
+        state.update(scenario="pass")
+        assert publish_table_receipt(f"{ns}_t")[::2] == ["2", "published"]
+        rows = lake_rows(ns)
+        assert rows == "252/252", rows
+        results.append("N5: main moved back while a split publish runs -> an error, and the next publish finds what is on main and sends the rest")
+    finally:
+        gateway.shutdown()
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # N3: a set whose note would be compact, cut by its files to batches whose
+    # notes are plain: each gets one digest a segment.
+    ns = "lpmn_" + uuid.uuid4().hex[:10]
+    create_remote_table(prefix, ns, extra=wide)
+    try:
+        setup(ns, CATALOG[1], f"{ns}.events", extra=wide,
+              options=", parquet_row_group_rows = 1, parquet_compression = 'uncompressed'")
+        psql("SET lakehouse.write_mode = 'staged'; SET synchronous_commit = off;\n"
+             + "\n".join(f"INSERT INTO {ns}_t (id) VALUES ({i});" for i in range(1, 281)))
+        psql("SET lakehouse.debug_publish_batch_files = 8;"
+             f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        notes = [s["summary"] for s in snapshots_of(ns)]
+        assert [(n["added-records"], n["pgdatalake.segment-digests"].count(",") + 1) for n in notes] \
+            == [("168", 168), ("112", 112)], notes
+        results.append("N3: 280 segments cut by their files -> two plain notes with one digest a segment")
+        # Twice as many files as end a batch are the most of a snapshot: a
+        # segment of three does not fit where one ends a batch.
+        psql(f"SET lakehouse.write_mode = 'staged'; INSERT INTO {ns}_t (id) SELECT generate_series(1001, 1063);")
+        run = psql("SET lakehouse.debug_publish_batch_files = 1;"
+                   f"SELECT lakehouse.publish_table('{ns}_t'::regclass);", check=False)
+        assert run.returncode and "the snapshot needs more than 2 data files" in run.stderr, run.stderr
+        assert len(snapshots_of(ns)) == 2 and ledger(ns)[-1].endswith(":false:-"), ledger(ns)[-1]
+        psql("SET lakehouse.debug_publish_batch_files = 2;"
+             f"SELECT lakehouse.publish_table('{ns}_t'::regclass);")
+        assert snapshots_of(ns)[-1]["summary"]["added-records"] == "63", snapshots_of(ns)[-1]["summary"]
+        results.append("N3b: a segment that needs more files than a snapshot may have is refused, and stays pending")
+    finally:
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
     # ------------------------------------------------------------ H
     # a publish that fails with its marker armed must leave no marker behind.
     # Caught in a subtransaction, a partial publication must leave the
@@ -657,8 +925,9 @@ def main():
     ns = "lpml_" + uuid.uuid4().hex[:10]
     table = f"{ns}.events"
     create_remote_table(prefix, ns)
+    gateway, state = run_gateway("refuse_second", f"/namespaces/{ns}/tables/events")
     try:
-        setup(ns, CATALOG[1], table, staged=False)
+        setup(ns, gateway.server_port, table, staged=False)
         stage(ns, [(1, "one")])
         published, s_h1, outcome = publish_table_receipt(f"{ns}_t")
         assert (published, outcome) == ("1", "published"), (published, s_h1, outcome)
@@ -669,18 +938,15 @@ def main():
         assert len(led) == 3 and led[1].endswith(":false:-"), led
         seg2 = led[1].split(":")[0]
         seg3 = led[2].split(":")[0]
-        payload = psql(f"SELECT encode(payload, 'hex') FROM lakehouse.lakehouse_delta_segments "
-                       f"WHERE relid = '{ns}_t'::regclass AND seg_id = {seg3};").stdout.strip()
-        # one transaction: a direct-mode row, a ledger row made unparsable so
-        # the publish fails AT EMISSION (marker armed), the failure caught
-        psql(f"""BEGIN;
+        # one transaction: a direct-mode row, and a publish whose commit the
+        # catalog refuses, so it fails with its marker armed; the failure caught
+        run = psql(f"""BEGIN;
 SET LOCAL lakehouse.write_mode = 'cow';
 INSERT INTO {ns}_t VALUES (99, 'ninety-nine');
-UPDATE lakehouse.lakehouse_delta_segments SET payload = '\\x00'
- WHERE relid = '{ns}_t'::regclass AND seg_id = {seg3};
 DO $do$ BEGIN PERFORM lakehouse.publish_table('{ns}_t'::regclass);
               EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'caught: %', SQLERRM; END $do$;
 COMMIT;""")
+        assert "caught: lakehouse: publisher commit failed" in run.stderr and state["posts"] == 3, (run.stderr, state["posts"])
         snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
         assert len(snaps) == 2, sorted(snaps)          # the direct-mode row landed
         cow = snaps[max(snaps)]
@@ -688,8 +954,6 @@ COMMIT;""")
         assert "pgdatalake.segment-ids" not in cow["summary"], cow["summary"]
         assert ledger(ns) == [f"{seg1}:true:{s_h1}", f"{seg2}:false:-", f"{seg3}:false:-"], ledger(ns)
         # the segment still publishes, under its own marker
-        psql(f"UPDATE lakehouse.lakehouse_delta_segments SET payload = decode('{payload}', 'hex')"
-             f" WHERE relid = '{ns}_t'::regclass AND seg_id = {seg3};")
         published, s_h3, outcome = publish_table_receipt(f"{ns}_t")
         assert (published, outcome) == ("2", "published"), (published, s_h3, outcome)
         snaps = {s["snapshot-id"]: s for s in remote_table(prefix, ns, "events")["metadata"]["snapshots"]}
@@ -699,6 +963,7 @@ COMMIT;""")
         assert rows == "1,2,3,99", rows
         results.append("H: a publish failing with its marker armed (caught in a subtransaction) -> the transaction's own commit carries no marker, the segment still publishes")
     finally:
+        gateway.shutdown()
         drop_local(ns)
         drop_remote_table(prefix, ns)
 
