@@ -2437,8 +2437,33 @@ fn truth_of(holds: Option<bool>) -> RgTruth {
     }
 }
 
-/// AND-tree over leaf truths; OR (when added to the vocabulary) composes
-/// by dual.
+/// Can a row group hold a row whose `field` is NULL, or one where it is not?
+/// A writer that gives no count decides nothing. The caller admits only files
+/// of flat columns, where each row has one value or NULL.
+fn rg_null_truth(
+    field: &str,
+    want_null: bool,
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    names: &[&str],
+) -> RgTruth {
+    let nulls = names
+        .iter()
+        .position(|name| !name.is_empty() && *name == field)
+        .and_then(|index| rg.columns().get(index))
+        .and_then(parquet::file::metadata::ColumnChunkMetaData::statistics)
+        .and_then(parquet::file::statistics::Statistics::null_count_opt)
+        .and_then(|nulls| i64::try_from(nulls).ok());
+    match nulls {
+        Some(nulls) if nulls <= rg.num_rows() => truth_of(Some(if want_null {
+            nulls > 0
+        } else {
+            nulls < rg.num_rows()
+        })),
+        _ => RgTruth::Unknown,
+    }
+}
+
+/// AND and OR over leaf truths.
 fn rg_pred_truth(
     pred: &ScanPredicate,
     rg: &parquet::file::metadata::RowGroupMetaData,
@@ -2458,6 +2483,23 @@ fn rg_pred_truth(
             }
             t
         }
+        P::Or(v) => {
+            let mut t = if v.is_empty() {
+                RgTruth::Unknown
+            } else {
+                RgTruth::NoMatch
+            };
+            for p in v {
+                match rg_pred_truth(p, rg, names) {
+                    RgTruth::Match => return RgTruth::Match,
+                    RgTruth::Unknown => t = RgTruth::Unknown,
+                    RgTruth::NoMatch => {}
+                }
+            }
+            t
+        }
+        P::IsNull { field } => rg_null_truth(field, true, rg, names),
+        P::NotNull { field } => rg_null_truth(field, false, rg, names),
         P::IntegerIn { field, keys } => {
             let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, names) else {
                 return RgTruth::Unknown;
@@ -3172,6 +3214,8 @@ pub struct ParquetRows {
     pub(crate) row_groups_total: usize,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
+    /// The file gave a row, whether or not a condition or a delete drops it.
+    pub(crate) read_rows: bool,
     num_rows_in_current: usize,
     /// Absolute position of the current row within the FILE (position
     /// deletes are file-scoped, doc 07).
@@ -3272,6 +3316,7 @@ impl ParquetRows {
             row_groups_total: 0,
             row_filter: None,
             num_rows_in_current: 0,
+            read_rows: false,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
             eq_col_indices: Vec::new(),
@@ -3777,15 +3822,15 @@ impl ParquetRows {
                 .count();
             WindowBudget::for_projection(io.read_window_growth, leaf_count, io.range_ceiling()).map(
                 |mut budget| {
-                    // In an unfiltered (or pruning-only) single row group, each
-                    // selected chunk is consumed in order. Once continuation is
+                    // In a single row group each selected chunk is consumed in
+                    // order. Conditions run on decoded batches and do not change
+                    // that. Once continuation is
                     // observed (batch 1+ of file 1, or at open on a later file),
                     // fill an existing slot in one request instead of repeating
                     // 8 KiB header and 64 KiB growth-probe GETs — for both narrow
                     // (1..=4 leaves) and wide (5..=64 leaves) projections.
                     budget.fill_on_continued_miss = budget.slots >= 1
                         && builder.metadata().num_row_groups() == 1
-                        && predicate.is_none_or(ScanPredicate::is_pruning_only)
                         && deletes.positions.is_empty()
                         && deletes.equality.is_empty()
                         && deletes.deletion_vector.is_none();
@@ -3858,22 +3903,14 @@ impl ParquetRows {
         }
         let coalescing_projection = (!budgeted && (io.read_coalescing || io.parallel_small_ranges))
             .then(|| proj_mask.clone());
-        let continued = if !budgeted
+        let continued_projection = (!budgeted
             && io.group_read_policy.enabled(io.read_coalescing)
-            && predicate.is_none()
             && deletes.positions.is_empty()
             && deletes.equality.is_empty()
             && deletes.deletion_vector.is_none()
-            && builder.metadata().num_row_groups() > 1
-        {
-            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
-            metadata.ok().and_then(|metadata| {
-                group_ranges::continued_groups(&ranged, metadata, proj_mask.clone())
-            })
-        } else {
-            None
-        };
+            && builder.metadata().num_row_groups() > 1)
+            .then(|| proj_mask.clone());
+        let mut kept_groups = None;
         // parquet 60.1 builds a default list of all groups when we omit
         // with_row_groups. Reserve one full list before either allocation.
         // Budgeted reads use the ordinary reader and no Arrow row filters.
@@ -3969,6 +4006,9 @@ impl ParquetRows {
                 row_groups_pruned = md.num_row_groups() - keep.len();
                 if row_groups_pruned > 0 {
                     selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
+                    if continued_projection.is_some() {
+                        kept_groups = Some(keep.clone());
+                    }
                     builder.with_row_groups(keep)
                 } else {
                     builder
@@ -3979,6 +4019,13 @@ impl ParquetRows {
         } else {
             builder
         };
+
+        let continued = continued_projection.and_then(|mask| {
+            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
+            let kept = kept_groups.unwrap_or_else(|| (0..row_groups_total).collect());
+            group_ranges::continued_groups(&ranged, metadata.ok()?, mask, kept)
+        });
 
         // P0b3: the reader is stored LAZILY — row groups decode on demand
         // as the consumer walks rows (early termination skips the rest).
@@ -4141,6 +4188,7 @@ impl ParquetRows {
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(Self {
             num_rows_in_current: 0,
+            read_rows: false,
             batches: match selected_rows {
                 Some(rows) => BatchSource::Pruned(batches, rows),
                 None => BatchSource::Reading(batches),
@@ -4218,6 +4266,7 @@ impl ParquetRows {
         let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
         Ok(Self {
             num_rows_in_current: 0,
+            read_rows: false,
             batches: BatchSource::Reading(batches),
             current: None,
             row: 0,
@@ -4290,6 +4339,7 @@ impl ParquetRows {
         };
         self.batch_start_abs = start;
         self.num_rows_in_current = batch.num_rows();
+        self.read_rows |= batch.num_rows() != 0;
         self.current = Some(batch);
         self.row = 0;
         Ok(true)
@@ -8495,6 +8545,81 @@ mod tests {
         );
     }
 
+    /// A row group goes by its NULL counts only where the writer gives one that
+    /// fits it, and by an OR only when every part of it excludes the group.
+    #[test]
+    fn null_counts_and_alternatives_decide_for_row_groups() {
+        use parquet::basic::Type as Physical;
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::file::statistics::Statistics;
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let column = Type::primitive_type_builder("a", Physical::INT32);
+        let fields = vec![Arc::new(column.build().unwrap())];
+        let group = Type::group_type_builder("schema").with_fields(fields);
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(group.build().unwrap())));
+        let row_group = |bounds: Option<(i32, i32)>, nulls: Option<Option<u64>>| {
+            let mut chunk = ColumnChunkMetaData::builder(schema.column(0));
+            if let Some(nulls) = nulls {
+                let (min, max) = bounds.unzip();
+                chunk = chunk.set_statistics(Statistics::int32(min, max, None, nulls, false));
+            }
+            RowGroupMetaData::builder(schema.clone())
+                .set_num_rows(10)
+                .set_column_metadata(vec![chunk.build().unwrap()])
+                .build()
+                .unwrap()
+        };
+        let truth = |group: &RowGroupMetaData, text: &str| {
+            let predicate = serde_json::from_str(text).unwrap();
+            let predicate = crate::scan::predicate_from_json(&predicate).unwrap();
+            rg_pred_truth(&predicate, group, &["a"])
+        };
+        let (yes, no, unknown) = (RgTruth::Match, RgTruth::NoMatch, RgTruth::Unknown);
+        let (null, value) = (
+            r#"{"op":"is_null","field":"a"}"#,
+            r#"{"op":"not_null","field":"a"}"#,
+        );
+        for (nulls, is_null, not_null) in [
+            (Some(Some(0)), no, yes),
+            (Some(Some(3)), yes, yes),
+            (Some(Some(10)), yes, no),
+            (Some(Some(11)), unknown, unknown),
+            (Some(None), unknown, unknown),
+            (None, unknown, unknown),
+        ] {
+            let group = row_group(None, nulls);
+            assert_eq!(truth(&group, null), is_null, "{nulls:?}");
+            assert_eq!(truth(&group, value), not_null, "{nulls:?}");
+        }
+        let group = row_group(Some((5, 9)), Some(Some(0)));
+        let (below, inside, elsewhere) = (
+            r#"{"op":"lt","field":"a","value":5}"#,
+            r#"{"op":"eq","field":"a","value":7}"#,
+            r#"{"op":"eq","field":"b","value":7}"#,
+        );
+        for (parts, want) in [
+            (vec![below, null], no),
+            (vec![below, inside], yes),
+            (vec![inside, below], yes),
+            (vec![below, elsewhere], unknown),
+            (vec![elsewhere, below], unknown),
+            (vec![elsewhere, inside], yes),
+        ] {
+            let any = format!(r#"{{"or":[{}]}}"#, parts.join(","));
+            assert_eq!(truth(&group, &any), want, "{any}");
+        }
+        assert_eq!(
+            rg_pred_truth(&ScanPredicate::Or(vec![]), &group, &["a"]),
+            unknown
+        );
+        // A name taken out of the pruning map decides nothing.
+        let test = ScanPredicate::IsNull {
+            field: String::new(),
+        };
+        assert_eq!(rg_pred_truth(&test, &group, &[""]), unknown);
+    }
+
     /// A decimal's bounds in bytes count when the writer calls both exact. Some
     /// were cut short, and older writers ordered them wrongly.
     #[test]
@@ -10543,6 +10668,148 @@ mod pos_delete_applicability_tests {
             .filter(|r| r.start < expected.end && r.end > expected.start)
             .collect();
         assert_eq!(group_ranges, vec![expected]);
+    }
+
+    /// The Bloom filters of one column say nothing about the other part of an
+    /// OR, and decide beside it below an AND.
+    #[test]
+    fn a_bloom_filter_does_not_decide_for_the_other_part_of_an_or() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        let a = Int64Array::from_iter_values((0..8192).map(|n| n % 64 * 20));
+        let b =
+            Int64Array::from_iter_values((0..8192).map(
+                |n| {
+                    if n == 5000 {
+                        777
+                    } else {
+                        n % 1000 * 2
+                    }
+                },
+            ));
+        let batch =
+            RecordBatch::try_from_iter([("a", Arc::new(a) as ArrayRef), ("b", Arc::new(b) as _)])
+                .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2048))
+            .set_dictionary_enabled(false)
+            .set_column_bloom_filter_enabled("a".into(), true)
+            .set_column_bloom_filter_max_ndv("a".into(), 128)
+            .set_column_bloom_filter_fpp("a".into(), 0.00001)
+            .set_bloom_filter_position(BloomFilterPosition::End)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let fixture = RangeFixture::new(writer.into_inner().unwrap());
+        let equal = |field: &str, value: i64| ScanPredicate::Eq {
+            field: field.into(),
+            value: value.into(),
+        };
+        // No row has `a` = 778, which lies within the bounds of every group.
+        let parts = vec![equal("a", 778), equal("b", 777)];
+        for (predicate, want) in [
+            (equal("a", 778), (4, 0)),
+            (ScanPredicate::And(parts.clone()), (4, 0)),
+            (ScanPredicate::Or(parts), (0, 1)),
+        ] {
+            let mut rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["a", "b"],
+                RowDeletes::default(),
+                Some(&predicate),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            assert_eq!((rows.row_groups_pruned, found), want, "{predicate:?}");
+        }
+    }
+
+    /// A condition reads the groups it keeps as a scan without one reads all:
+    /// each after the first in one range, a pruned one not at all, and every
+    /// row at its position in the file.
+    #[test]
+    fn conditions_keep_the_reads_of_continued_groups() {
+        let bytes = advance_failure_fixture(5 * 1024);
+        let meta =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
+        assert_eq!(meta.metadata().num_row_groups(), 5);
+        let span = |group: usize| {
+            let group = meta.metadata().row_group(group);
+            let (start, _) = group.column(0).byte_range();
+            let (end, size) = group.column(1).byte_range();
+            start as usize..(end + size) as usize
+        };
+        let fixture = RangeFixture::new(bytes);
+        let mut io = fixture.io.clone();
+        io.read_coalescing = true;
+        let compare = |lower: bool, value: i64| {
+            let (field, value) = ("id".to_owned(), serde_json::json!(value));
+            if lower {
+                ScanPredicate::Ge { field, value }
+            } else {
+                ScanPredicate::Lt { field, value }
+            }
+        };
+        // Every group; without the first; without the middle one.
+        let all = ScanPredicate::Or(vec![compare(true, 1000), compare(false, 1000)]);
+        let tail = compare(true, 1024);
+        let sides = ScanPredicate::Or(vec![compare(false, 2048), compare(true, 3072)]);
+        for (predicate, kept) in [
+            (None, vec![0, 1, 2, 3, 4]),
+            (Some(&all), vec![0, 1, 2, 3, 4]),
+            (Some(&tail), vec![1, 2, 3, 4]),
+            (Some(&sides), vec![0, 1, 3, 4]),
+        ] {
+            let before = fixture.ranges().len();
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["id", "score"],
+                RowDeletes::default(),
+                predicate,
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &row in &view.live_idx {
+                    let position = view.start_abs + u64::from(row);
+                    assert_eq!(view.cols[0].i64s[row as usize], position as i64);
+                    got.push(position);
+                }
+            }
+            let want: Vec<u64> = kept
+                .iter()
+                .flat_map(|&group| group as u64 * 1024..(group as u64 + 1) * 1024)
+                .collect();
+            assert_eq!(got, want, "{predicate:?}");
+            let ranges = fixture.ranges()[before..].to_vec();
+            for group in 0..5 {
+                let span = span(group);
+                let read: Vec<_> = ranges
+                    .iter()
+                    .filter(|r| r.start < span.end && r.end > span.start)
+                    .collect();
+                if !kept.contains(&group) {
+                    assert!(read.is_empty(), "{predicate:?} {group} {read:?}");
+                } else if group == kept[0] {
+                    // The caller may stop after the first batch.
+                    assert_ne!(read, [&span], "{predicate:?} {group}");
+                } else {
+                    assert_eq!(read, [&span], "{predicate:?} {group}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -13156,12 +13423,20 @@ mod pos_delete_applicability_tests {
         );
 
         // File 2 (io.continued_file = true): 1 suffix footer GET + 3 column GETs = 4 total,
-        // both without predicate and with a PruningOnly join hint.
+        // without predicate, with a PruningOnly join hint and with a condition.
         let join_hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
             field: "c0".into(),
             value: serde_json::json!(0),
         }));
-        for pred in [None, Some(&join_hint)] {
+        // Conditions of the scan itself change nothing about it either.
+        let own = ScanPredicate::Or(vec![
+            ScanPredicate::IsNull { field: "c1".into() },
+            ScanPredicate::Ge {
+                field: "c0".into(),
+                value: serde_json::json!(0),
+            },
+        ]);
+        for pred in [None, Some(&join_hint), Some(&own)] {
             let cont_fix = RangeFixture::new(data.clone());
             let cont_cache = Box::leak(Box::new(BlockCache::new(0)));
             let mut cont_io = cont_fix

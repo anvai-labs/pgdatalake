@@ -347,21 +347,26 @@ payloads. A cold default first pull still gets the exact footer.
 The initial batch of a wide scan already reads prefixes of the projected
 chunks. Joining their full spans after that batch can download the prefixes
 again. Qualify the exact merge at the opening of a later requested file,
-after the Rust reader supplied live rows to PostgreSQL and observed EOF
-on an earlier file. PostgreSQL residual filters can still discard those rows.
-An abandoned file or one with no live rows supplies no continuation. Rewind
+after the Rust reader read rows of an earlier file and observed its EOF.
+The reader's own conditions, its deletes and PostgreSQL residual filters can
+discard all of those rows: a scan that went through a whole file without a
+match needs the next one. An abandoned file or one without rows supplies no
+continuation. *(Superseded 2026-12-24: a file whose rows the reader dropped
+supplied none, so a condition the reader knew cost more requests than one it
+did not.)* Rewind
 creates a fresh admission state. This does not authorize data reads on
 speculative footer lookahead.
 
 The PostgreSQL defaults are `lakehouse.read_window_growth=budgeted` and
 `lakehouse.read_coalescing=on`. On any later requested file (`continued_file`,
-after an earlier file delivered live rows to EOF), the reader also promotes its
+after an earlier file gave rows up to its EOF), the reader also promotes its
 `WindowBudget` immediately at open (eliminating the cold Batch-0 ramp-up while
 keeping file 1's `LIMIT 1` prefix unchanged) and, when `skip_file_head`
 provides a declared length `>= 128 KiB`, reads the last `16 KiB` in one
 speculative suffix GET (fetching only the missing non-overlapping prefix if
-metadata exceeds 16 KiB). On single-group scans without deletes or row-level
-reader predicates (`PruningOnly` join bounds remain eligible), both narrow
+metadata exceeds 16 KiB). On single-group scans without deletes, with or
+without reader predicates, which run on decoded batches (so a scan with one
+can fetch more bytes in fewer requests, as one without always could), both narrow
 (`1..=4` leaves) and wide (`5..=64` leaves) projections enable full-slot
 `fill_on_continued_miss` refills, and a later requested file can merge
 contiguous runs of two or more touching projected chunks (up to 2 MiB per run)

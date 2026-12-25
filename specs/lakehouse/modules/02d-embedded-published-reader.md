@@ -1134,8 +1134,10 @@ substitutes for a host recheck.
 | Positive BETWEEN | Two inclusive comparisons on the same field. PostgreSQL already lowers this form. Reject casts and unbound endpoints. |
 | Positive IN and integer = ANY | At most 64 non-null literals per list. Sort and deduplicate once. Search for the first candidate at or above the lower bound and compare it to the upper bound. A sparse hole can disqualify a group. Do not expand a cross product of independent sets. |
 | AND | All admitted constraints must remain possible. The reader permits up to 64 terms. A host can submit a separately proven necessary conjunct. |
-| OR, NOT, not-equal, NOT IN, NOT BETWEEN | Keep local. Future union or complement rules require complete branch coverage, SQL null behavior and three-valued truth tests. |
-| IS NULL, IS NOT NULL, IS DISTINCT FROM | Keep local until exact counts, missing columns, defaults, nested definition levels and delete coverage are proven. |
+| OR | A match stays possible while one branch can hold; a branch without evidence keeps the file, group or row. The [execution rules](../06-execution.md) limit its parts and levels. *(Superseded 2026-12-24: kept local.)* |
+| NOT, not-equal, NOT IN, NOT BETWEEN | Keep local. Future complement rules require complete branch coverage, SQL null behavior and three-valued truth tests. |
+| IS NULL, IS NOT NULL | Exact NULL counts of a file that cover every record, or of a row group. A missing column and a nested one have no evidence. *(Superseded 2026-12-24: kept local.)* |
+| IS DISTINCT FROM | Keep local. |
 | Boolean, date, time, timestamp, timestamp with zone, nanoseconds, decimal | Keep outside the new integer path. Separate codecs must prove epoch, units, timezone semantics, scale and precision without rounding. |
 | Float32 and float64 | Keep local until NaN, infinity, signed zero and host comparison semantics agree. |
 | String, binary, fixed, UUID, SQL enum, LIKE and prefix | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |

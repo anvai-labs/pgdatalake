@@ -239,7 +239,8 @@ def exercise(db, name, tag, declared, helpers):
                 got = rows(db, f"{shape}_{name}_{tag}", predicate, plan)
                 assert got == want, (name, shape, predicate, got, want)
                 checked += 1
-        if number in (3, 4, 5):
+        # PostgreSQL proves a comparison with NULL false without a scan.
+        if number == 5:
             assert scan(db, f"one_{name}_{tag}", predicate)[:2] == (0, 0), (name, predicate)
     return checked
 

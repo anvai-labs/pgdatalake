@@ -130,6 +130,9 @@ def write_iceberg_table(directory: Path, location: str, table_uuid,
                         decimal_as_integer=False):
     """Write an Iceberg v2 table from (file name, arrays, bounds-or-None) triples.
 
+    Bounds are the lower and the upper ones by field ID, and may go on with the
+    counts of values and of NULLs.
+
     `row_group_size` caps the rows a row group of a file holds, so that a file
     of few rows still has statistics of its own for each part of it.
     """
@@ -155,6 +158,8 @@ def write_iceberg_table(directory: Path, location: str, table_uuid,
         if bounds is not None:
             data_file["lower_bounds"] = [{"key": k, "value": v} for k, v in bounds[0].items()]
             data_file["upper_bounds"] = [{"key": k, "value": v} for k, v in bounds[1].items()]
+            for counted, counts in zip(("value_counts", "null_value_counts"), bounds[2:]):
+                data_file[counted] = [{"key": k, "value": v} for k, v in counts.items()]
         entries.append({
             "status": 1, "snapshot_id": 1, "sequence_number": 1, "file_sequence_number": 1,
             "data_file": data_file,

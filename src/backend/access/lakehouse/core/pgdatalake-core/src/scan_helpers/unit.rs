@@ -163,16 +163,18 @@ impl HelperPlan {
         file: u64,
         emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        self.run_admitted(file, false, |_, _| {}, emit)
+        self.run_admitted(file, false, |_, _| {}, emit).map(|_| ())
     }
 
+    /// Whether the file gave rows but none of them was left to emit: a caller
+    /// that waits for rows then needs the files after it too.
     pub(super) fn run_admitted(
         &self,
         file: u64,
         continued: bool,
         opened: impl FnOnce(RowGroupStats, u64),
         mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
-    ) -> Result<(), UnitError> {
+    ) -> Result<bool, UnitError> {
         // The cursor is local to the unwind boundary and is never resumed.
         catch_unwind(AssertUnwindSafe(|| {
             self.token.check()?;
@@ -196,12 +198,16 @@ impl HelperPlan {
                 pruned: rows.row_groups_pruned as u64,
             };
             opened(groups, self.read.task_bytes(file));
+            let mut emitted = false;
             loop {
                 self.token.check()?;
                 let batch = FileBatch::next(&mut rows, file)?;
                 self.token.check()?;
-                let Some(batch) = batch else { return Ok(()) };
+                let Some(batch) = batch else {
+                    return Ok(rows.read_rows && !emitted);
+                };
                 if !batch.live_idx.is_empty() {
+                    emitted = true;
                     emit(batch)?;
                 }
             }

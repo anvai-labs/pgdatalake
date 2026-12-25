@@ -2,8 +2,8 @@
  *
  * managed_scan.c
  *		CustomScan provider for managed `USING lakehouse` tables (spec 22
- *		Slice 4): pushes down column projection and conservative `Var op Const`
- *		Iceberg pruning predicates (reusing `lakehouse_build_predicate_json`
+ *		Slice 4): pushes down column projection and conservative Iceberg
+ *		pruning predicates (reusing `lakehouse_build_predicate_json`
  *		from fdw_plan.c) while retaining all scan clauses in `plan.qual` for
  *		exact local recheck over both the Iceberg base pin and the PG-visible
  *		staged delta overlay.
