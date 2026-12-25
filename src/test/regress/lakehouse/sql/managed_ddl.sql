@@ -280,7 +280,118 @@ DROP TABLE ddl_mp2;
 SELECT count(*) = 0 AS no_ledger_rows FROM lakehouse.lakehouse_delta_segments
     WHERE relid = :'mp2_oid';
 
+-- Core hands an AFTER ... FOR EACH ROW trigger its rows by looking up their
+-- ctids after the statement, which a managed table cannot do.  Such a trigger,
+-- and an enforced foreign key, is refused when it is created: on the table,
+-- for a constraint, and through a partitioned parent.
+CREATE TABLE ddl_tg (id int, g int) USING lakehouse WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('ddl_tg', 'ns.ddl_tg', 'ddl_srv');
+CREATE TABLE ddl_tg_seen (what text);
+CREATE FUNCTION ddl_tg_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO ddl_tg_seen SELECT TG_OP || ' ' || count(*) || ' rows, ids ' || string_agg(id::text, ',') FROM added;
+    RETURN NULL;
+END $$;
+CREATE FUNCTION ddl_tg_row() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO ddl_tg_seen VALUES (TG_WHEN || ' ' || NEW.id);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER t AFTER INSERT ON ddl_tg FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+CREATE TRIGGER t AFTER DELETE ON ddl_tg REFERENCING OLD TABLE AS added FOR EACH ROW EXECUTE FUNCTION ddl_tg_rows();
+CREATE CONSTRAINT TRIGGER t AFTER UPDATE ON ddl_tg DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+CREATE TABLE ddl_tg_key (id int PRIMARY KEY);
+ALTER TABLE ddl_tg ADD FOREIGN KEY (id) REFERENCES ddl_tg_key;
+ALTER TABLE ddl_tg ADD FOREIGN KEY (id) REFERENCES ddl_tg_key NOT VALID;
+CREATE TABLE ddl_tg_fk (id int REFERENCES ddl_tg_key) USING lakehouse;
+CREATE TABLE ddl_tg_top (id int, g int) PARTITION BY RANGE (id);
+ALTER TABLE ddl_tg_top ATTACH PARTITION ddl_tg DEFAULT;
+CREATE TRIGGER t AFTER INSERT ON ddl_tg_top FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+ALTER TABLE ddl_tg_top DETACH PARTITION ddl_tg;
+CREATE TRIGGER t AFTER INSERT ON ddl_tg_top FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+ALTER TABLE ddl_tg_top ATTACH PARTITION ddl_tg DEFAULT;
+CREATE TABLE ddl_tg_part PARTITION OF ddl_tg_top DEFAULT USING lakehouse;
+DROP TABLE ddl_tg_top;
+SELECT count(*) FROM pg_trigger WHERE tgrelid = 'ddl_tg'::regclass;
+-- A key that is not enforced has no trigger.
+ALTER TABLE ddl_tg ADD CONSTRAINT k FOREIGN KEY (id) REFERENCES ddl_tg_key NOT ENFORCED;
+ALTER TABLE ddl_tg ALTER CONSTRAINT k ENFORCED;
+ALTER TABLE ddl_tg DROP CONSTRAINT k;
+-- The access method of a partitioned table is only a default: with a heap
+-- partition alone it has its triggers and keys, until a managed one joins.
+CREATE TABLE ddl_tg_heap (id int PRIMARY KEY, g int) PARTITION BY RANGE (id) USING lakehouse;
+CREATE TABLE ddl_tg_heap1 PARTITION OF ddl_tg_heap FOR VALUES FROM (0) TO (100) USING heap;
+CREATE TRIGGER t AFTER INSERT ON ddl_tg_heap FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+ALTER TABLE ddl_tg_heap ADD FOREIGN KEY (g) REFERENCES ddl_tg_key;
+CREATE TABLE ddl_tg_refs (id int REFERENCES ddl_tg_heap);
+INSERT INTO ddl_tg_heap VALUES (7);
+INSERT INTO ddl_tg_refs VALUES (7);
+INSERT INTO ddl_tg_refs VALUES (8);
+DELETE FROM ddl_tg_seen RETURNING what;
+DROP TABLE ddl_tg_refs;
+ALTER TABLE ddl_tg_heap DROP CONSTRAINT ddl_tg_heap_pkey;
+CREATE TABLE ddl_tg_heap2 PARTITION OF ddl_tg_heap DEFAULT;
+DROP TABLE ddl_tg_heap;
+-- A statement trigger gets the rows as a set, and a BEFORE ROW trigger of an
+-- INSERT gets each at hand.
+CREATE TRIGGER t AFTER INSERT ON ddl_tg REFERENCING NEW TABLE AS added
+    FOR EACH STATEMENT EXECUTE FUNCTION ddl_tg_rows();
+CREATE TRIGGER late AFTER INSERT ON ddl_tg FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+CREATE TRIGGER b BEFORE INSERT ON ddl_tg FOR EACH ROW EXECUTE FUNCTION ddl_tg_row();
+INSERT INTO ddl_tg VALUES (1, 1), (2, 2);
+SELECT * FROM ddl_tg_seen;
+-- A table that has a refused trigger from before the rule (made here by
+-- turning the statement trigger into one) refuses every write of its kind,
+-- unless it is disabled or left out by the session's replication role.
+DROP TRIGGER b ON ddl_tg;
+BEGIN;
+SET LOCAL allow_system_table_mods = on;
+UPDATE pg_trigger SET tgtype = tgtype | 1, tgnewtable = NULL
+    WHERE tgrelid = 'ddl_tg'::regclass AND tgname = 't';
+ALTER TABLE ddl_tg DISABLE TRIGGER t;
+ALTER TABLE ddl_tg ENABLE TRIGGER t;
+COMMIT;
+INSERT INTO ddl_tg VALUES (3, 3);
+COPY ddl_tg FROM STDIN;
+4	4
+\.
+SET session_replication_role = replica;
+INSERT INTO ddl_tg VALUES (5, 5);
+ALTER TABLE ddl_tg ENABLE REPLICA TRIGGER t;
+INSERT INTO ddl_tg VALUES (0, 0);
+RESET session_replication_role;
+INSERT INTO ddl_tg VALUES (6, 6);
+ALTER TABLE ddl_tg ENABLE ALWAYS TRIGGER t;
+INSERT INTO ddl_tg VALUES (0, 0);
+SET session_replication_role = replica;
+INSERT INTO ddl_tg VALUES (0, 0);
+RESET session_replication_role;
+ALTER TABLE ddl_tg DISABLE TRIGGER t;
+INSERT INTO ddl_tg VALUES (7, 7);
+SELECT * FROM ddl_tg ORDER BY id;
+
+-- A hook that was there before the library's is still called: this one refuses
+-- what it sees.
+CREATE ROLE regress_ddl_tg;
+CREATE TABLE ddl_tg_other (id int);
+ALTER TABLE ddl_tg_other OWNER TO regress_ddl_tg;
+\c -
+LOAD 'test_oat_hooks';
+LOAD 'lakehouse';
+SET test_oat_hooks.deny_object_access = on;
+SET ROLE regress_ddl_tg;
+CREATE TRIGGER t AFTER INSERT ON ddl_tg_other FOR EACH STATEMENT EXECUTE FUNCTION ddl_tg_row();
+\c -
+DROP TABLE ddl_tg_other;
+DROP ROLE regress_ddl_tg;
+
 -- Teardown (dependents first; the regress database is shared).
+DROP TABLE ddl_tg;
+DROP TABLE ddl_tg_key;
+DROP TABLE ddl_tg_seen;
+DROP FUNCTION ddl_tg_rows();
+DROP FUNCTION ddl_tg_row();
 DROP TABLE ddl_heap;
 DROP VIEW ddl_view;
 DROP SEQUENCE ddl_seq;

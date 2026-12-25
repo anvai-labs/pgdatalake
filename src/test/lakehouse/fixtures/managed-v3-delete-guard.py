@@ -130,10 +130,10 @@ def exercise_local_delete(db, reader, binding, location, calls, route, restart, 
         # snapshots: the drop below needs a lock their open transactions hold.)
         sql(db, "CREATE FUNCTION v3_guard_noop() RETURNS trigger LANGUAGE plpgsql"
                 " AS $$ BEGIN RETURN NULL; END $$;"
-                " CREATE TRIGGER v3_guard_after AFTER INSERT ON managed FOR EACH ROW"
+                " CREATE TRIGGER v3_guard_insert BEFORE INSERT ON managed FOR EACH ROW"
                 " EXECUTE FUNCTION v3_guard_noop()")
         refused(db, f"SET lakehouse.managed_v3_tombstone = on; SET ROLE {reader}; {delete}", "0A000", "no triggers")
-        sql(db, "DROP TRIGGER v3_guard_after ON managed; DROP FUNCTION v3_guard_noop()")
+        sql(db, "DROP TRIGGER v3_guard_insert ON managed; DROP FUNCTION v3_guard_noop()")
         assert writer(row_query) == base
         old("BEGIN ISOLATION LEVEL REPEATABLE READ")
         assert old(row_query) == base

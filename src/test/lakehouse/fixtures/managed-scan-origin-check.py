@@ -143,7 +143,8 @@ def ctid_conditions(run, select_rows, fanout):
     refused("WITH gone AS (DELETE FROM events WHERE ctid = '(0,1)' RETURNING score) SELECT * FROM gone")
 
     # Not refused: the cast to text, in a sub query too, another system column,
-    # and RETURNING, which shows a placeholder.
+    # and RETURNING, which shows the ctid of a deleted row and a placeholder
+    # for a new one.
     in_text = "s.row_id::text = events.ctid::text"
     for where in ("ctid::text = '(0,1)'",
                   f"(SELECT count(*) FROM saved s WHERE {in_text}) > 0",
@@ -152,7 +153,7 @@ def ctid_conditions(run, select_rows, fanout):
                   f"tableoid = 'events'::regclass AND score IN (SELECT s.score FROM saved s WHERE {in_text} LIMIT 1)"):
         run("SAVEPOINT attempt")
         got = run(f"DELETE FROM events WHERE {where} RETURNING ctid, score")
-        assert got == ["(4294967295,0)|20"], (where, got)
+        assert got == ["(0,1)|20"], (where, got)
         assert "(0,1)|20" not in run(select_rows), where
         run("ROLLBACK TO attempt")
         run("RELEASE attempt")
@@ -165,6 +166,16 @@ def ctid_conditions(run, select_rows, fanout):
         run("EXPLAIN " + command)
     run("DELETE FROM saved USING events WHERE events.ctid = '(0,1)' AND saved.row_id = events.ctid")
     assert run("SELECT count(*) FROM saved") == ["0"]
+    for command, shown in (
+            ("UPDATE events SET score = 99 WHERE ctid::text = '(0,1)' RETURNING ctid, score", "(4294967295,0)|99"),
+            ("UPDATE events SET score = 99 WHERE ctid::text = '(0,1)' RETURNING old.ctid, old.score", "(0,1)|20"),
+            ("MERGE INTO events e USING (VALUES (1)) v(x) ON e.ctid::text = '(0,1)' WHEN MATCHED THEN DELETE "
+             "RETURNING e.ctid, score", "(0,1)|20")):
+        run("SAVEPOINT attempt")
+        got = run(command)
+        assert got == [shown], (command, got)
+        run("ROLLBACK TO attempt")
+        run("RELEASE attempt")
     run("DROP VIEW as_view, barrier, shown")
     run("DROP TABLE saved")
     assert run(select_rows) == rows
@@ -193,6 +204,80 @@ def ctid_child_replaced(db, run, role, rows):
             write.result(60)
     sql(db, "ALTER TABLE mid DETACH PARTITION events; DROP TABLE top, cold_heap")
     assert run("SELECT score FROM events ORDER BY ctid") == rows
+
+
+def row_trigger_from_before(db, run, select_rows):
+    """A table that got an AFTER ROW trigger before they were refused (made
+    here by turning a statement trigger into one) refuses the writes of its kind,
+    and no others."""
+    rows = run(select_rows)
+    for event, bit, writes in (("DELETE", 8, {"DELETE": "0A000", "UPDATE": "00000"}),
+                               ("UPDATE", 16, {"DELETE": "00000", "UPDATE": "0A000"})):
+        sql(db, f"""
+            CREATE FUNCTION old_style() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+            CREATE TRIGGER old_style AFTER {event} ON events FOR EACH STATEMENT EXECUTE FUNCTION old_style();
+            BEGIN;
+            SET LOCAL allow_system_table_mods = on;
+            UPDATE pg_trigger SET tgtype = {bit | 1} WHERE tgrelid = 'events'::regclass AND tgname = 'old_style';
+            ALTER TABLE events DISABLE TRIGGER old_style;
+            ALTER TABLE events ENABLE TRIGGER old_style;
+            COMMIT;
+        """)
+        for write, state in writes.items():
+            command = {"DELETE": "DELETE FROM events WHERE score = 20",
+                       "UPDATE": "UPDATE events SET score = 99 WHERE score = 20"}[write]
+            run("BEGIN")
+            if state == "00000":
+                run(command)
+            else:
+                run(command, state)
+            run("ROLLBACK")
+        sql(db, "DROP FUNCTION old_style() CASCADE")
+    assert run(select_rows) == rows
+
+
+def ctid_after_recheck(db, run, role, fanout):
+    """A write to a heap table that waited for another writer computes its row
+    again. The managed row it joined keeps its ctid, for conditions, for
+    stored values and in what it returns."""
+    sql(db, f"""
+        CREATE TABLE kept (id int PRIMARY KEY, n int, place tid);
+        INSERT INTO kept VALUES (1, 0, '(0,1)'), (2, 0, '({fanout},3)'), (3, 0, '(7,7)');
+    """)
+    joined = "FROM events e WHERE e.ctid::text = '(0,1)' AND kept.id = 1"
+    cases = [
+        # statement, its answer, what the table holds after it, and the place
+        # the row has until the other writer sets it to (0,1)
+        (f"UPDATE kept SET place = e.ctid, n = n + 10 {joined} RETURNING n, place, e.ctid, e.score",
+         ["11|(0,1)|(0,1)|20"], "1|11|(0,1)", "(0,1)"),
+        ("UPDATE kept SET n = n + 10 FROM events e WHERE kept.place = e.ctid AND kept.id = 1 RETURNING n",
+         ["11"], "1|11|(0,1)", "(0,1)"),
+        ("DELETE FROM kept USING events e WHERE (e.ctid::text = '(0,1)' OR n = 1) AND kept.place <> e.ctid"
+         " AND kept.id = 1 RETURNING n", [], "1|1|(0,1)", "(7,7)"),
+        ("SELECT n, e.ctid FROM kept, events e WHERE kept.id = 1 AND kept.place = e.ctid FOR UPDATE OF kept",
+         ["1|(0,1)"], "1|1|(0,1)", "(0,1)"),
+        ("MERGE INTO kept USING (SELECT ctid AS c FROM events WHERE ctid::text = '(0,1)') e ON kept.place = e.c"
+         " WHEN MATCHED THEN UPDATE SET n = n + 10 WHEN NOT MATCHED THEN INSERT VALUES (9, 9, e.c)",
+         [], "1|11|(0,1)", "(0,1)"),
+    ]
+    with login(db, role) as other:
+        pid = other("SELECT pg_backend_pid()")[0]
+        for statement, answer, holds, place in cases:
+            run(f"UPDATE kept SET n = 0, place = '{place}' WHERE id = 1")
+            run("BEGIN")
+            run("UPDATE kept SET n = 1, place = '(0,1)' WHERE id = 1")
+            with ThreadPoolExecutor(1) as pool:
+                write = pool.submit(other, statement)
+                deadline = time.monotonic() + 30
+                while run(f"SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT granted") != ["1"]:
+                    assert not write.done() and time.monotonic() < deadline, (statement, "did not wait")
+                    time.sleep(0.02)
+                run("COMMIT")
+                got = write.result(60)
+            assert got == answer, (statement, got)
+            left = run("SELECT * FROM kept WHERE id NOT IN (2, 3) ORDER BY id")
+            assert left == [holds], (statement, left)
+    sql(db, "DROP TABLE kept")
 
 
 def exercise(db, directory):
@@ -352,6 +437,8 @@ def exercise(db, directory):
             ctid_conditions(run, select_rows, fanout)
             run("ROLLBACK")
             ctid_child_replaced(db, run, role, run("SELECT score FROM events ORDER BY ctid"))
+            ctid_after_recheck(db, run, role, fanout)
+            row_trigger_from_before(db, run, select_rows)
         assert sql(db, select_rows).splitlines() == head_rows
         assert sql(db, LEDGER) == "0|0|0|0"
         assert all(method in {"GET", "HEAD"} for method, _ in calls), calls

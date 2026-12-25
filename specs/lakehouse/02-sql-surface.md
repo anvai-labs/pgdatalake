@@ -193,11 +193,14 @@ to another row, and rows not yet published share one placeholder. A query may
 use `ctid` in a condition, at the cost of a full scan. An `UPDATE`, `DELETE`
 or `MERGE` that uses the `ctid` of its target is refused (`0A000`), also
 through a parent of the table; select the rows by a key. `RETURNING ctid` is
-allowed, and shows a placeholder for these three commands. The `ctid`
+allowed, and shows a placeholder for a new row. The `ctid`
 cast to text is not refused, and is right only while the table has not changed.
-A write to another table that can wait for a concurrent one must not use the
-`ctid` of a managed row it reads.
 `WHERE CURRENT OF` is refused too. [Rules](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04), follow-up 10.
+
+A managed table takes no `AFTER ... FOR EACH ROW` trigger and no foreign
+key but a `NOT ENFORCED` one (`0A000`), also through a partitioned parent. Use an
+`AFTER ... FOR EACH STATEMENT` trigger, which gets the changed rows with
+`REFERENCING OLD TABLE` and `NEW TABLE`. [Rules](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04), follow-up 11.
 
 DROP: `DROP TABLE` on managed tables deletes catalog entry and (async) removes the
 Iceberg table from the catalog with `purge` semantics — governed by

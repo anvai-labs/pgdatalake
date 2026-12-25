@@ -12,9 +12,9 @@ HDR = "lakehouse.publication_claims"
 PSQL = [os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"]
 
 
-def sql(db, statement, error=None, app="ledger_check"):
+def sql(db, statement, error=None, app="ledger_check", timeout=35):
     result = subprocess.run(PSQL + ["-d", db], input=statement, capture_output=True,
-                            text=True, timeout=35, env=dict(os.environ, PGAPPNAME=app, PGCONNECT_TIMEOUT="5"))
+                            text=True, timeout=timeout, env=dict(os.environ, PGAPPNAME=app, PGCONNECT_TIMEOUT="5"))
     if error:
         assert result.returncode and f"ERROR:  {error}:" in result.stderr, result
     elif result.returncode:
