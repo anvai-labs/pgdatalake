@@ -1277,9 +1277,12 @@ A check of the other objects counts only while all of these hold.
 - **It is young enough.** The age runs from the moment before the request was
   sent, a fetch or a validation. A read it saved does not renew it. The age
   used is at most ten minutes, the ceiling of `lakehouse.table_max_age`.
-- **This instance has sent no commit since.** The write epoch of §4 ends
-  every check, and a commit of unknown outcome holds them off as it holds
-  table answers off.
+- **The instance's write epoch has not moved since** (§4, "What ends a kept
+  answer"). Each commit request or table creation this instance sends moves
+  it. So does a fresh catalog answer that shows another engine's commit to a
+  table whose kept answer could still have been used. Either ends every
+  check, of every table, in every backend. A commit of unknown outcome holds
+  checks off as it holds table answers off.
 - **The statement may use a kept answer** (§4, "A kept answer serves a plain
   `SELECT` only"). Writes, and what reads beside a transaction's own writes,
   ask for every object.

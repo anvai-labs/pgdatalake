@@ -62,18 +62,22 @@ equivalence. Run ANALYZE after changing a pin.
 
 The backend can retain manifest bytes read while collecting statistics.
 The executor rechecks them under [spec 23 §6](../23-reader-reuse.md#metadata-proof),
-even for a prepared plan. To isolate response size, vary `reuse_metadata`
-between `auto` and `auto_prefix` with the statistics source, data probe
+even for a prepared plan, unless their last check, planning's own included,
+[still counts](../23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)
+(`lakehouse.validation_max_age`, 2026-12-24). The manifest list is always
+rechecked. To isolate response size, set `lakehouse.validation_max_age = 0`
+and vary `reuse_metadata` between `auto` and `auto_prefix` with the statistics source, data probe
 setting, snapshot, cache state and projection held fixed. Use fresh
 backends to avoid a planner memo hit masking the second metadata walk.
-When comparing manifest validation widths, hold `auto_prefix` fixed.
+When comparing manifest validation widths, hold `auto_prefix` and an age of
+zero fixed.
 The statistics memo does not own the execution callback or schedule
 its later validation work ([spec 23](../23-reader-reuse.md#bounded-manifest-validation)).
 Since 2026-12-18 the statement that runs a plan first, in the client
 message that planned it, starts from the load-table answers the plan's
 statistics heads received ([spec 23 §4](../23-reader-reuse.md#from-a-plans-planning-cycle-to-the-statement-that-runs-it--2026-12-18));
-its executor still reads the metadata and rechecks retained manifests as
-above. A prepared plan run again, a statement started in a later client
+its executor still reads the metadata and rechecks what it retained as
+above, within the same age. A prepared plan run again, a statement started in a later client
 message than its planning, and the plan made before an error a
 subtransaction caught load afresh; a cursor's scan takes the answer when
 it opens: a serial managed scan at its first fetch, the leader of a

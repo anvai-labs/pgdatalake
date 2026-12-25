@@ -100,20 +100,59 @@ mod tests {
         DEFAULT_WAREHOUSE, LIST, MANIFEST, METADATA, METADATA_V2,
     };
 
-    /// `METADATA` and `METADATA_V2` under names no writer uses twice.
-    const UNIQUE: &str =
-        "s3://fixture/table/metadata/00000-0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a99.metadata.json";
-    const UNIQUE_V2: &str =
-        "s3://fixture/table/metadata/00001-7b1e2c3d-4f5a-4b6c-8d7e-9f0a1b2c3d4e.metadata.json";
+    /// The fixture's table, its two metadata versions under names no writer
+    /// uses twice. No other table has them: the statistics memo is the
+    /// process's, and serves planning at a pointer any test has planned at.
+    struct Table {
+        origin: Origin,
+        first: String,
+        second: String,
+    }
 
-    /// The fixture's table with `manifests` manifests, at [`UNIQUE`].
-    fn started(manifests: usize) -> Origin {
+    impl std::ops::Deref for Table {
+        type Target = Origin;
+        fn deref(&self) -> &Origin {
+            &self.origin
+        }
+    }
+
+    /// The fixture's table with `manifests` manifests, at its first version.
+    fn started(manifests: usize) -> Table {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TABLES: AtomicU64 = AtomicU64::new(0);
+        let table = TABLES.fetch_add(1, Ordering::Relaxed);
+        let name = |version: u64| {
+            format!(
+                "s3://fixture/table/metadata/{version:05}-0d7d1f6e-5e0c-4c0e-9f43-{table:012x}.metadata.json"
+            )
+        };
+        let (first, second) = (name(0), name(1));
         let mut objects = table_objects_with(manifests);
-        for (from, to) in [(METADATA, UNIQUE), (METADATA_V2, UNIQUE_V2)] {
+        for (from, to) in [(METADATA, &first), (METADATA_V2, &second)] {
             let bytes = objects[&object_path(from)].clone();
             objects.insert(object_path(to), bytes);
         }
-        Origin::start(objects, UNIQUE)
+        Table {
+            origin: Origin::start(objects, &first),
+            first,
+            second,
+        }
+    }
+
+    /// One planning cycle of the table. It must have read the metadata: else
+    /// the memo served it, and it left no check behind.
+    fn plan_once(origin: &Table) {
+        let mark = origin.mark();
+        scope::enter_plan_as(false);
+        origin.stats_named("", "secret-a", "events").unwrap();
+        scope::leave_plan();
+        assert!(
+            origin
+                .since(mark)
+                .iter()
+                .any(|served| served.path == object_path(&origin.first)),
+            "planning read no metadata"
+        );
     }
 
     const AGE_ON: Duration = Duration::from_secs(300);
@@ -257,6 +296,25 @@ mod tests {
         }
     }
 
+    /// The catalog moved the table's route: the load under the kept
+    /// configuration fails and the one after it succeeds. The statement
+    /// reads its rows, and every check has ended.
+    #[test]
+    fn a_failed_load_ends_every_check_although_the_route_is_followed() {
+        use crate::reuse::config_cache;
+        let origin = started(1);
+        let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
+        config_cache::set_enabled(true);
+        backend.read();
+        assert_eq!(backend.read(), (1, 2));
+        origin.drop_route(DEFAULT_ROUTE);
+        origin.set_prefix(DEFAULT_WAREHOUSE, Some("p2"));
+        origin.point("/v1/p2/namespaces/analytics/tables/events", &origin.first);
+        assert_eq!(backend.read(), (3, 0));
+        assert_eq!(backend.read(), (1, 2));
+        config_cache::set_enabled(false);
+    }
+
     /// A table dropped and created again under a reused metadata name: the
     /// name is asked about, so the new table is read at once.
     #[test]
@@ -291,6 +349,7 @@ mod tests {
             // the table's directory is reused with its name
             "0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a99/metadata/v3.metadata.json",
             "00000-0d7d1f6e-5e0c-4c0e-9f43-2a4d3c1b0a9.metadata.json",
+            "00000-0d7d1f6g-5e0c-4c0e-9f43-2a4d3c1b0a99.metadata.json",
             "00000-0d7d1f6e_5e0c_4c0e_9f43_2a4d3c1b0a99.metadata.json",
         ] {
             assert!(!names_one_content(name), "{name}");
@@ -391,6 +450,46 @@ mod tests {
         assert_eq!(backend.read(), (4, 0), "the concurrent checks ended");
     }
 
+    /// So does one sent while the bytes that a check found changed are
+    /// fetched.
+    #[test]
+    fn a_commit_during_the_fetch_after_a_check_ends_it() {
+        let origin = started(1);
+        let mut backend = Backend::new(&origin, ReuseMetadata::Validate, AGE_ON);
+        backend.read();
+        end_all();
+        let path = object_path(&origin.first);
+        let mut other = origin.object(&path).unwrap();
+        other.push(b'\n');
+        origin.replace(&path, other);
+        // the check, then the fetch
+        let (held, holds) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            origin.script(
+                &path,
+                Answer::HoldFor(Duration::from_secs(10), held.clone()),
+            );
+        }
+        let epoch = table_answers::shared_epoch();
+        let commit = std::thread::spawn(move || {
+            for commits in [0, 1] {
+                let release = holds
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("a request for the metadata");
+                epoch.fetch_add(commits, std::sync::atomic::Ordering::AcqRel);
+                release.send(()).unwrap();
+            }
+        });
+        assert_eq!(backend.read(), (3, 0), "the metadata is fetched again");
+        commit.join().unwrap();
+        assert_eq!(
+            backend.read(),
+            (2, 1),
+            "the fetch ended; the manifest was checked after the commit"
+        );
+        assert_eq!(backend.read(), (1, 2));
+    }
+
     /// A table replaced between its planning and its run: the check planning
     /// made serves the old `metadata.json`, and the list that is gone sends
     /// the statement to the catalog, as the missing metadata did.
@@ -401,11 +500,9 @@ mod tests {
                 let origin = started(1);
                 let mut backend = Backend::new(&origin, ReuseMetadata::Auto, age);
                 table_answers::set_max_age(answers);
-                scope::enter_plan_as(false);
-                origin.stats_named("", "secret-a", "events").unwrap();
-                scope::leave_plan();
-                origin.point(DEFAULT_ROUTE, UNIQUE_V2);
-                origin.remove(&object_path(UNIQUE));
+                plan_once(&origin);
+                origin.point(DEFAULT_ROUTE, &origin.second);
+                origin.remove(&object_path(&origin.first));
                 origin.remove(&object_path(LIST));
                 scope::enter(500);
                 scope::adopt_plan_loads();
@@ -431,10 +528,8 @@ mod tests {
         let origin = started(1);
         let _backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         table_answers::set_max_age(answers);
-        scope::enter_plan_as(false);
-        origin.stats_named("", "secret-a", "events").unwrap();
-        scope::leave_plan();
-        origin.point(DEFAULT_ROUTE, UNIQUE_V2);
+        plan_once(&origin);
+        origin.point(DEFAULT_ROUTE, &origin.second);
         scope::enter(n);
         scope::adopt_plan_loads();
         crate::reuse::meter::begin_capture();
@@ -473,6 +568,33 @@ mod tests {
         }
     }
 
+    /// The first scan needs what only the new metadata has, so the table is
+    /// loaded again; the scans after it read what that load answered, without
+    /// another one.
+    #[test]
+    fn the_scans_after_a_reload_read_the_reloaded_snapshot() {
+        use crate::storage::StorageError;
+        for answers in [AGE_ON, Duration::ZERO] {
+            let (read, loads) = planned_then_moved(answers, 503, |origin| {
+                let client = origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+                [true, false, true].map(|tagged| {
+                    client
+                        .observe_and_plan(&["analytics"], "events", false, &[], |read| {
+                            let plan = read.plan(None, None)?;
+                            if tagged && plan.snapshot_id != 43 {
+                                return Err(StorageError::NotFound("the tag".into()));
+                            }
+                            Ok(plan.snapshot_id)
+                        })
+                        .map(|(_, snapshot)| snapshot)
+                        .ok()
+                })
+            });
+            assert_eq!(read, [Some(43); 3], "{answers:?}");
+            assert_eq!(loads, 1, "{answers:?}");
+        }
+    }
+
     /// A read the host cancelled says nothing about the planned pointer.
     #[test]
     fn a_cancelled_read_at_a_planned_pointer_is_not_loaded_again() {
@@ -494,12 +616,12 @@ mod tests {
     fn a_moved_pointer_is_followed_at_once() {
         let origin = started(1);
         // a new pointer to metadata that carries the manifests forward
-        let same = origin.object(&object_path(UNIQUE)).unwrap();
-        origin.replace(&object_path(UNIQUE_V2), same);
+        let same = origin.object(&object_path(&origin.first)).unwrap();
+        origin.replace(&object_path(&origin.second), same);
         let mut backend = Backend::new(&origin, ReuseMetadata::Auto, AGE_ON);
         backend.read();
         let mark = origin.mark();
-        origin.point(DEFAULT_ROUTE, UNIQUE_V2);
+        origin.point(DEFAULT_ROUTE, &origin.second);
         assert_eq!(
             backend.read(),
             (1, 1),
@@ -508,7 +630,7 @@ mod tests {
         assert!(origin
             .since(mark)
             .iter()
-            .any(|served| served.is_whole_get() && served.path == object_path(UNIQUE_V2)));
+            .any(|served| served.is_whole_get() && served.path == object_path(&origin.second)));
     }
 
     /// The concurrent walk decides as the sequential one does.
