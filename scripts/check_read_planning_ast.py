@@ -313,10 +313,11 @@ class Face:
         self.check_model_values(found)
         self.check_model_addresses(self.cost_record)
         self.check_path_cost_copies()
-        if self.shape_record is None:
-            self.problems.append(f"{self.name}: {MODEL_HEADER} declares no {SHAPE_TYPE}, "
-                                 f"so writes to it cannot be checked [ast]")
-        else:
+        for type_name, record in ((COST_TYPE, self.cost_record), (SHAPE_TYPE, self.shape_record)):
+            if record is None:
+                self.problems.append(f"{self.name}: {MODEL_HEADER} declares no {type_name} record, "
+                                     f"so writes to it cannot be checked [ast]")
+        if self.shape_record is not None:
             self.check_shape_initializers()
             for function in found.values():
                 self.check_shape_writes(function)
@@ -389,7 +390,10 @@ class Face:
             if cursor.kind == self.kind.TYPEDEF_DECL and cursor.spelling == name:
                 location = cursor.location.file
                 if location is not None and self.real(location.name) == self.model_header:
-                    return cursor.underlying_typedef_type.get_canonical().get_declaration().canonical
+                    record = cursor.underlying_typedef_type.get_canonical().get_declaration()
+                    # Pointers and scalars share one empty declaration, which would match any other.
+                    return (record.canonical if record.kind in (self.kind.STRUCT_DECL, self.kind.UNION_DECL)
+                            else None)
         return None
 
     def choose_expr_values(self, cursor):
