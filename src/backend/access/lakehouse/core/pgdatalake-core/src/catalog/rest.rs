@@ -2,8 +2,8 @@
 //!
 //! M1 slice 1: `GET /v1/config`. Auth model: bearer token from a
 //! `TokenProvider` (`OAuth2` client-credentials flow with proactive refresh
-//! lands in the next slice; `SigV4` profiles after that). Since module 09b's
-//! first step a request is authorized by a [`RequestAuthorizer`]: a bearer
+//! lands in the next slice; `SigV4` profiles after that). Since the first
+//! step of module 09's AWS Glue profile a request is authorized by a [`RequestAuthorizer`]: a bearer
 //! token, or a signature over the request (`super::sigv4`).
 
 use std::error::Error;
@@ -66,33 +66,44 @@ impl RequestAuthorizer for Bearer {
     }
 }
 
-/// The headers `auth` adds to a built request.
+/// The headers `auth` adds to a request of this method, URL and body.
 fn added_headers(
     auth: &dyn RequestAuthorizer,
-    built: &reqwest::blocking::Request,
+    method: &reqwest::Method,
+    url: &reqwest::Url,
+    body: &[u8],
 ) -> Result<reqwest::header::HeaderMap, RestError> {
     Ok(auth
         .headers(&RequestView {
-            method: built.method().as_str(),
-            url: built.url(),
-            body: built
-                .body()
-                .and_then(reqwest::blocking::Body::as_bytes)
-                .unwrap_or(&[]),
+            method: method.as_str(),
+            url,
+            body,
         })?
         .into_iter()
         .collect())
 }
 
-/// `request` with the headers its authorizer adds. Everything a signature
-/// covers must be set on the builder before this call.
+/// A body that is not in memory cannot be shown to the authorizer and is
+/// refused: a signature over it would be a signature over nothing.
+fn not_in_memory() -> RestError {
+    RestError::Http("a request body that is not in memory cannot be authorized".into())
+}
+
+/// `request` with the headers its authorizer adds, each in place of a header
+/// of that name the request already had. Everything a signature covers must
+/// be set on the builder before this call. A request that does not build
+/// fails with the client's own text, as it did at send.
 pub(crate) fn authorized(
     auth: &dyn RequestAuthorizer,
     request: reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::RequestBuilder, RestError> {
     let (client, built) = request.build_split();
-    let mut built = built.map_err(|e| RestError::Http(e.without_url().to_string()))?;
-    let added = added_headers(auth, &built)?;
+    let mut built = built.map_err(|e| RestError::Http(e.to_string()))?;
+    let body = match built.body() {
+        Some(body) => body.as_bytes().ok_or_else(not_in_memory)?,
+        None => &[],
+    };
+    let added = added_headers(auth, built.method(), built.url(), body)?;
     built.headers_mut().extend(added);
     Ok(reqwest::blocking::RequestBuilder::from_parts(client, built))
 }
@@ -104,15 +115,12 @@ fn authorized_async(
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::RequestBuilder, RestError> {
     let (client, built) = request.build_split();
-    let mut built = built.map_err(|e| RestError::Http(e.without_url().to_string()))?;
-    let added = auth.headers(&RequestView {
-        method: built.method().as_str(),
-        url: built.url(),
-        body: built
-            .body()
-            .and_then(reqwest::Body::as_bytes)
-            .unwrap_or(&[]),
-    })?;
+    let mut built = built.map_err(|e| RestError::Http(e.to_string()))?;
+    let body = match built.body() {
+        Some(body) => body.as_bytes().ok_or_else(not_in_memory)?,
+        None => &[],
+    };
+    let added = added_headers(auth, built.method(), built.url(), body)?;
     built.headers_mut().extend(added);
     Ok(reqwest::RequestBuilder::from_parts(client, built))
 }
@@ -581,8 +589,8 @@ impl RestCatalog {
     }
 
     /// [`Self::load_table`] through the asynchronous `client`, so the lookups
-    /// of one statement can be in flight together. The route, prefix, bearer
-    /// token, status mapping and request count are the blocking request's:
+    /// of one statement can be in flight together. The route, prefix,
+    /// authorization, status mapping and request count are the blocking request's:
     /// one counted request per completed exchange.
     #[cfg(feature = "host-integration")]
     pub(crate) async fn load_table_async(
@@ -805,14 +813,10 @@ impl RestCatalog {
         }
         // Authorized once: a retried configuration request carries the same
         // headers, as it carried the same token.
-        let added = added_headers(
-            &*self.auth,
-            &self
-                .inner
-                .get(&url)
-                .build()
-                .map_err(|e| RestError::Http(e.without_url().to_string()))?,
-        )?;
+        let probe = self.inner.get(&url).build().map_err(|e| {
+            RestError::Http(format!("GET {}: {}", redact_url(&url), e.without_url()))
+        })?;
+        let added = added_headers(&*self.auth, probe.method(), probe.url(), &[])?;
         let resp = send_config(CATALOG_REQUEST_TIMEOUT, |remaining| {
             self.inner
                 .get(&url)
@@ -927,6 +931,73 @@ mod tests {
         assert!(
             msg.contains("crosses origins") || msg.contains("redirect"),
             "cross-origin redirect must be refused loudly: {msg}"
+        );
+    }
+
+    /// Both clients show the authorizer the method, URL and body of the
+    /// request they send.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn both_clients_show_the_authorizer_the_whole_request() {
+        struct Echo;
+        impl RequestAuthorizer for Echo {
+            fn headers(
+                &self,
+                request: &RequestView<'_>,
+            ) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, RestError>
+            {
+                let seen = format!(
+                    "{} {} {}",
+                    request.method,
+                    request.url,
+                    String::from_utf8_lossy(request.body)
+                );
+                Ok(vec![(
+                    reqwest::header::HeaderName::from_static("x-seen"),
+                    reqwest::header::HeaderValue::from_str(&seen).unwrap(),
+                )])
+            }
+        }
+        const URL: &str = "http://catalog.test/v1/x?a=1";
+        const SEEN: &str = "POST http://catalog.test/v1/x?a=1 body";
+        let blocking = authorized(
+            &Echo,
+            reqwest::blocking::Client::new().post(URL).body("body"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(blocking.headers()["x-seen"], SEEN);
+        let asynchronous = authorized_async(&Echo, reqwest::Client::new().post(URL).body("body"))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(asynchronous.headers()["x-seen"], SEEN);
+    }
+
+    /// The bearer header is hidden from debug output, and an authorizer's
+    /// header takes the place of one the request already had: an endpoint
+    /// with a user name sends the bearer token alone.
+    #[test]
+    fn the_bearer_header_is_sensitive_and_replaces_another() {
+        let client = reqwest::blocking::Client::new();
+        let auth = Bearer(Box::new(StaticToken("tok-123".into())));
+        let request = authorized(&auth, client.get("http://user:pass@catalog.test/v1/config"))
+            .unwrap()
+            .build()
+            .unwrap();
+        let sent: Vec<_> = request
+            .headers()
+            .get_all(reqwest::header::AUTHORIZATION)
+            .iter()
+            .collect();
+        assert_eq!(sent, ["Bearer tok-123"]);
+        assert!(sent[0].is_sensitive());
+
+        let refused = authorized(&auth, client.get("catalog.test:8181/v1/config")).unwrap_err();
+        assert!(
+            matches!(&refused, RestError::Http(text) if text.starts_with("builder error")),
+            "{refused}"
         );
     }
 

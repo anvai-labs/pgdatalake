@@ -1,4 +1,4 @@
-//! AWS Signature Version 4 for catalog requests (module 09b, the AWS Glue
+//! AWS Signature Version 4 for catalog requests (module 09, the AWS Glue
 //! Iceberg REST profile).
 //!
 //! A catalog behind AWS takes no bearer token: each request carries a
@@ -75,7 +75,11 @@ impl RequestAuthorizer for SigV4 {
         // The headers that are signed, in the order of their names.
         let mut signed = vec![("host", host), ("x-amz-date", stamp.clone())];
         if let Some(token) = &self.credentials.session_token {
-            signed.push(("x-amz-security-token", token.trim().to_string()));
+            // signed with each run of white space as one space
+            signed.push((
+                "x-amz-security-token",
+                token.split_whitespace().collect::<Vec<_>>().join(" "),
+            ));
         }
         let names = signed
             .iter()
@@ -171,14 +175,19 @@ fn host_header(url: &reqwest::Url) -> Option<String> {
     })
 }
 
-/// The path as it is signed for every service but S3: the path as sent,
-/// percent-encoded once more, so a `%` of the sent path becomes `%25`.
+/// The path as it is signed for every service but S3: the path as sent
+/// with each run of slashes as one, percent-encoded once more, so a `%` of
+/// the sent path becomes `%25`. The HTTP client has already resolved `.` and
+/// `..` segments.
 fn canonical_path(sent: &str) -> String {
     if sent.is_empty() {
         return "/".into();
     }
     let mut out = String::with_capacity(sent.len());
     for byte in sent.bytes() {
+        if byte == b'/' && out.ends_with('/') {
+            continue;
+        }
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
             out.push(char::from(byte));
         } else {
@@ -190,11 +199,14 @@ fn canonical_path(sent: &str) -> String {
 }
 
 /// The query as it is signed: its pairs as sent, in the order of their
-/// names and then their values, each with an `=`.
+/// names and then their values, each with an `=` (an empty pair is `=`).
+/// Nothing is decoded or encoded again.
 fn canonical_query(sent: &str) -> String {
+    if sent.is_empty() {
+        return String::new();
+    }
     let mut pairs: Vec<(&str, &str)> = sent
         .split('&')
-        .filter(|pair| !pair.is_empty())
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
         .collect();
     pairs.sort_unstable();
@@ -402,52 +414,111 @@ mod tests {
         assert_ne!(plain[1].1, temporary[1].1);
     }
 
-    // What reaches the origin is what was signed. The origin signs each
-    // request again from the method, target, Host header and body it
-    // received, and must arrive at the Authorization header it was sent.
-    #[cfg(feature = "host-integration")]
+    // Three classes of request that an implementation can sign in its own
+    // way, with the signatures botocore 1.41.5 gives: runs of slashes and a
+    // byte whose escape has a letter, empty query pairs, and a session token
+    // with runs of white space.
     #[test]
-    fn the_request_on_the_wire_is_the_one_that_was_signed() {
+    fn slashes_empty_pairs_and_token_white_space_sign_as_botocore_signs_them() {
+        const GLUE: &str = "https://glue.us-east-1.amazonaws.com/iceberg";
+        let signature = |signer: &SigV4, url: &str| {
+            let header = authorization(signer, "GET", url, b"");
+            header[header.len() - 64..].to_string()
+        };
+        let plain = signer("glue", None, EXAMPLE);
+        assert_eq!(
+            signature(&plain, &format!("{GLUE}/v1//namespaces/a*b//tables/")),
+            "dfb8d9eaaf712980c50ed6fe426630cf4a03f6a16ba6ddb097ab240158ce0cb5"
+        );
+        assert_eq!(
+            signature(&plain, &format!("{GLUE}/v1/config?b=2&&a=1&")),
+            "11ab5b4a77e5aabd8c876ee58a036f867fee26af32d4710894aae69cfb54829d"
+        );
+        assert_eq!(
+            signature(
+                &signer("glue", Some(" a  b\t c "), EXAMPLE),
+                &format!("{GLUE}/v1/config")
+            ),
+            "23d3b6fec698d69f6a2b04a462838f2c6f8dcfe191ecfc296171b855d42986e9"
+        );
+    }
+
+    #[test]
+    fn a_clock_before_1970_is_refused() {
+        let early = SigV4::at(
+            SigV4Credentials {
+                access_key_id: "AKIDEXAMPLE".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            },
+            "us-east-1",
+            "glue",
+            || UNIX_EPOCH - Duration::from_secs(1),
+        );
+        let url = reqwest::Url::parse("https://example.amazonaws.com/").unwrap();
+        assert!(early
+            .headers(&RequestView {
+                method: "GET",
+                url: &url,
+                body: b"",
+            })
+            .is_err());
+    }
+
+    /// One request as an origin received it.
+    #[cfg(feature = "host-integration")]
+    struct Received {
+        line: String,
+        host: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    #[cfg(feature = "host-integration")]
+    impl Received {
+        fn header(&self, name: &str) -> Vec<&str> {
+            self.headers
+                .iter()
+                .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect()
+        }
+    }
+
+    /// Every request site of the catalog client that an authorizer serves,
+    /// once each (the listing twice, for its second page), against a local
+    /// origin; `catalog` builds the client from the origin's endpoint. The
+    /// answers are not tables or namespaces: only the requests matter. An
+    /// origin that waits ten seconds for a request fails the test.
+    #[cfg(feature = "host-integration")]
+    fn every_site(
+        catalog: impl FnOnce(&str) -> crate::catalog::rest::RestCatalog,
+    ) -> Vec<Received> {
+        use crate::catalog::commit::CommitCatalog as _;
         use crate::catalog::rest::RestCatalog;
 
+        const REQUESTS: usize = 8;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/iceberg", server.server_addr());
         let origin = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..5 {
-                let mut request = server.recv().unwrap();
-                let header = |name: &str| {
-                    request
-                        .headers()
-                        .iter()
-                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                        .map(|h| h.value.as_str().to_string())
+            while seen.len() < REQUESTS {
+                let Some(mut request) = server.recv_timeout(Duration::from_secs(10)).unwrap()
+                else {
+                    break;
                 };
-                let (host, date, sent, token) = (
-                    header("host").unwrap(),
-                    header("x-amz-date").unwrap(),
-                    header("authorization").unwrap(),
-                    header("x-amz-security-token"),
-                );
+                let headers: Vec<(String, String)> = request
+                    .headers()
+                    .iter()
+                    .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
+                    .collect();
                 let mut body = Vec::new();
                 request.as_reader().read_to_end(&mut body).unwrap();
-                assert_eq!(date, "20150830T123600Z");
-                assert_eq!(token.as_deref(), Some("session-token"));
-                let again = authorization(
-                    &signer("glue", Some("session-token"), EXAMPLE),
-                    request.method().as_str(),
-                    &format!("http://{host}{}", request.url()),
-                    &body,
-                );
-                assert_eq!(sent, again, "{} {}", request.method(), request.url());
-                seen.push(format!(
-                    "{} {} {}",
-                    request.method(),
-                    request.url(),
-                    body.len()
-                ));
+                let line = format!("{} {} {}", request.method(), request.url(), body.len());
                 // the first page of the listing names a second one
-                let next = if request.url().ends_with("/tables") {
+                let next = if request.url().ends_with("/tables")
+                    && *request.method() == tiny_http::Method::Get
+                {
                     r#""p2""#
                 } else {
                     "null"
@@ -455,30 +526,118 @@ mod tests {
                 let _ = request.respond(tiny_http::Response::from_string(format!(
                     r#"{{"defaults": {{}}, "overrides": {{}}, "identifiers": [], "next-page-token": {next}}}"#
                 )));
+                let received = Received {
+                    line,
+                    host: headers
+                        .iter()
+                        .find(|(field, _)| field.eq_ignore_ascii_case("host"))
+                        .map(|(_, value)| value.clone())
+                        .unwrap(),
+                    headers,
+                    body,
+                };
+                seen.push(received);
             }
             seen
         });
 
-        let catalog = RestCatalog::with_authorizer(
-            &endpoint,
-            std::sync::Arc::new(signer("glue", Some("session-token"), EXAMPLE)),
-        )
-        .unwrap();
+        let catalog = catalog(&endpoint);
         catalog.fetch_config(Some("123:bucket/a b")).unwrap();
-        // the answers are not tables or namespaces: only the requests matter
         let _ = catalog.load_table(&["a", "b"], "t");
+        let _ = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(catalog.load_table_async(
+                &RestCatalog::batch_client().unwrap(),
+                &["a", "b"],
+                "u",
+            ));
         let _ = catalog.list_tables(&["a", "b"]);
         let _ = catalog.create_namespace(&["a", "b"]);
+        let schema =
+            serde_json::from_str(r#"{"type": "struct", "schema-id": 0, "fields": []}"#).unwrap();
+        let _ = catalog.create_table(&["a", "b"], "made", &schema);
+        let _ = catalog.commit_table(&["a", "b"], "t", &[], &[]);
+        let seen = origin.join().unwrap();
+        let lines: Vec<&str> = seen
+            .iter()
+            .map(|r| r.line.rsplit_once(' ').unwrap().0)
+            .collect();
         assert_eq!(
-            origin.join().unwrap(),
+            lines,
             [
-                "GET /iceberg/v1/config?warehouse=123%3Abucket%2Fa%20b 0",
-                "GET /iceberg/v1/namespaces/a%1Fb/tables/t 0",
-                "GET /iceberg/v1/namespaces/a%1Fb/tables 0",
-                "GET /iceberg/v1/namespaces/a%1Fb/tables?page-token=p2 0",
-                "POST /iceberg/v1/namespaces 24",
+                "GET /iceberg/v1/config?warehouse=123%3Abucket%2Fa%20b",
+                "GET /iceberg/v1/namespaces/a%1Fb/tables/t",
+                "GET /iceberg/v1/namespaces/a%1Fb/tables/u",
+                "GET /iceberg/v1/namespaces/a%1Fb/tables",
+                "GET /iceberg/v1/namespaces/a%1Fb/tables?page-token=p2",
+                "POST /iceberg/v1/namespaces",
+                "POST /iceberg/v1/namespaces/a%1Fb/tables",
+                "POST /iceberg/v1/namespaces/a%1Fb/tables/t",
             ]
         );
+        // the three POSTs carry a body, the GETs none
+        for request in &seen {
+            assert_eq!(
+                request.body.is_empty(),
+                request.line.starts_with("GET"),
+                "{}",
+                request.line
+            );
+        }
+        seen
+    }
+
+    // What reaches the origin is what was signed, at every site. The origin's
+    // record is signed again from the method, target, Host header and body
+    // it received, and must give the Authorization header that was sent.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn the_request_on_the_wire_is_the_one_that_was_signed() {
+        let seen = every_site(|endpoint| {
+            crate::catalog::rest::RestCatalog::with_authorizer(
+                endpoint,
+                std::sync::Arc::new(signer("glue", Some("session-token"), EXAMPLE)),
+            )
+            .unwrap()
+        });
+        for request in &seen {
+            let (method, target) = request.line.split_once(' ').unwrap();
+            let target = target.rsplit_once(' ').unwrap().0;
+            assert_eq!(request.header("x-amz-date"), ["20150830T123600Z"]);
+            assert_eq!(request.header("x-amz-security-token"), ["session-token"]);
+            assert_eq!(
+                request.header("authorization"),
+                [authorization(
+                    &signer("glue", Some("session-token"), EXAMPLE),
+                    method,
+                    &format!("http://{}{target}", request.host),
+                    &request.body,
+                )],
+                "{}",
+                request.line
+            );
+        }
+    }
+
+    // A bearer token reaches every site as one Authorization header.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn a_bearer_token_reaches_every_site() {
+        use crate::catalog::rest::{RestCatalog, StaticToken};
+
+        let seen = every_site(|endpoint| {
+            RestCatalog::new(endpoint, Box::new(StaticToken("tok-123".into()))).unwrap()
+        });
+        for request in &seen {
+            assert_eq!(
+                request.header("authorization"),
+                ["Bearer tok-123"],
+                "{}",
+                request.line
+            );
+        }
     }
 
     #[test]
