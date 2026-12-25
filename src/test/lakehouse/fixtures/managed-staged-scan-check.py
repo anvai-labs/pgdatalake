@@ -66,10 +66,11 @@ def wait(c, query):
 
 def hold(c):
     """Hold the lock that held() waits for, until the table "released" exists or for 30 s."""
+    # to_regclass() may keep its first answer for the rest of the block; a query looks again
     c.sql("""SELECT pg_advisory_lock(4711);
              DO $$ BEGIN
                  FOR i IN 1..600 LOOP
-                     EXIT WHEN to_regclass('released') IS NOT NULL;
+                     EXIT WHEN EXISTS (SELECT FROM pg_class WHERE relname = 'released');
                      PERFORM pg_sleep(0.05);
                  END LOOP;
              END $$""")

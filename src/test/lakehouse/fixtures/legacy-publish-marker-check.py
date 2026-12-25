@@ -226,6 +226,10 @@ class Gateway(BaseHTTPRequestHandler):
                 st["held_forwarded"] = True
                 self._reply(status, body)
                 return
+        if is_table_get and st["scenario"] == "land_before_third_load":
+            st["table_gets"] += 1
+            if st["table_gets"] == 3:
+                st["land"]()
         status, body = self._upstream(self.command, payload, headers)
         if is_table_get and st["scenario"] == "rolled_back":
             st["table_gets"] += 1
@@ -1427,7 +1431,7 @@ COMMIT;""")
         # A row that another session commits after the publish chose its rows stays.
         psql("""CREATE FUNCTION lh_test.no_base() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
                     FOR i IN 1..400 LOOP
-                        EXIT WHEN to_regclass('lh_test.staged') IS NOT NULL;
+                        EXIT WHEN EXISTS (SELECT FROM pg_class WHERE relname = 'staged' AND relnamespace = 'lh_test'::regnamespace);
                         PERFORM pg_sleep(0.05);
                     END LOOP;
                     RETURN NEW;
@@ -1450,6 +1454,39 @@ COMMIT;""")
                        " recorded base they stay, as certified, older published and newly staged rows always do")
     finally:
         psql("DROP FUNCTION IF EXISTS lh_test.no_base CASCADE; DROP TABLE IF EXISTS lh_test.staged;", check=False)
+        drop_local(ns)
+        drop_remote_table(prefix, ns)
+
+    # ------------------------------------------------------------ S
+    # a table that nobody has written to: TRUNCATE takes away what is staged
+    # and commits nothing. A first snapshot that another client commits between
+    # the loads of the write session (the second) and of the scan is refused
+    ns = "lpms_" + uuid.uuid4().hex[:10]
+    create_remote_table(prefix, ns)
+    gateway, state = run_gateway("pass", f"/namespaces/{ns}/tables/events")
+    try:
+        setup(ns, gateway.server_port, f"{ns}.events")
+        for mode in ("staged", "cow"):
+            psql(f"ALTER TABLE {ns}_t SET (write_mode = '{mode}');")
+            stage(ns, [(1, "one")]) if mode == "staged" else None
+            psql(f"BEGIN; TRUNCATE {ns}_t; COMMIT;")
+            assert psql(f"SELECT count(*) FROM {ns}_t;").stdout.strip() == "0"
+        assert not remote_table(prefix, ns, "events")["metadata"].get("snapshots")
+        psql(f"ALTER TABLE {ns}_t SET (write_mode = 'staged');")
+        stage(ns, [(2, "two")])
+        setup(f"{ns}o", CATALOG[1], f"{ns}.events")
+        stage(f"{ns}o", [(3, "three")])
+        state.update(scenario="land_before_third_load", table_gets=0,
+                     land=lambda: publish_table_receipt(f"{ns}o_t"))
+        out = psql(f"TRUNCATE {ns}_t;", check=False)
+        assert out.returncode and "TRUNCATE source snapshot changed concurrently" in out.stderr, out.stderr
+        state.update(scenario="pass")
+        assert publish_table_receipt(f"{ns}_t")[::2] == ["1", "published"]
+        assert psql(f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {ns}_t;").stdout.strip() == "2,3"
+        results.append("S: TRUNCATE of a table without a snapshot empties it and commits nothing; one that gets its first meanwhile is refused")
+    finally:
+        gateway.shutdown()
+        drop_local(f"{ns}o")
         drop_local(ns)
         drop_remote_table(prefix, ns)
 
