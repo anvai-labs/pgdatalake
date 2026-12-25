@@ -58,6 +58,7 @@ jobs:
               - 'src/test/lakehouse/**/*.h'
               - 'src/backend/access/lakehouse/meson.build'
               - 'src/backend/access/lakehouse/rust_build.py'
+              - 'src/backend/access/lakehouse/third_party_notices.py'
               - 'src/backend/access/lakehouse/stock/Makefile'
               - 'src/backend/access/lakehouse/stock/SHARED_SOURCES'
               - 'src/backend/access/lakehouse/core/**'

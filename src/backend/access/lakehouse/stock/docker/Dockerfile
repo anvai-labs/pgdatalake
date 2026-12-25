@@ -4,8 +4,8 @@
 #   docker build -f src/backend/access/lakehouse/stock/docker/Dockerfile -t anvai-lake:dev .
 #
 # The first stage compiles the extension against the PostgreSQL the official
-# image ships. The second stage is that image plus the three installed pieces:
-# the module, the control file and the SQL scripts.
+# image ships. The second stage is that image plus the installed pieces: the
+# module, the control file, the SQL scripts and the two notices files.
 #
 # The base image is pinned by digest (postgres:19 on Debian 13 when it was
 # taken). The Rust toolchain is the one core/rust-toolchain.toml names.
@@ -51,5 +51,6 @@ COPY --from=build /out/ /
 LABEL org.opencontainers.image.title="Anvai Lake stock package" \
       org.opencontainers.image.description="PostgreSQL 19 with the lakehouse extension: Iceberg tables through a foreign data wrapper" \
       org.opencontainers.image.source="https://github.com/anvai-labs/pgdatalake"
-# No licence label: the module links third-party Rust code whose notices this
-# image does not carry yet. It is not for redistribution (see the README).
+# No licence label: the module links third-party Rust code under many
+# licences. The notices the build can collect are installed with the package;
+# the README says what they cover and what they do not.
