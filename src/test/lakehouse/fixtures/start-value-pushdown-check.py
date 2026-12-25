@@ -211,8 +211,8 @@ def reaches(db, tables):
         ("a = CASE WHEN $1 = 1 THEN 3 ELSE 4 END", "(int)", "(1)"),
         # The scan may begin in an earlier message of a client than it runs in.
         ("a = 3 + extract(epoch FROM statement_timestamp() - statement_timestamp())::int", "", ""),
-        # More than 1 MiB; the last one below is sent.
-        ("t = repeat($1, 1100000)", "(text)", "('x')"),
+        # More than 64 KiB; the last one below is sent.
+        ("t = repeat($1, 66000)", "(text)", "('x')"),
     ]:
         for table in tables:
             assert scan(db, table, condition, types, values)[:2] == (0, 0), (table, condition)
@@ -224,12 +224,23 @@ def reaches(db, tables):
         # Nor does it lose what the plan knew of it.
         got = scan(db, table, "a >= $1 AND (a = 3 AND $2 = 'x' OR a = 4 AND $2 = 'y')", "(int, text)", "(0, 'z')")
         assert got[:2] == base.scan(db, plain, "a IN (3, 4)")[:2] != (0, 0), (table, got)
-        got = scan(db, table, "t = repeat($1, 1000000)", "(text)", "('x')")
-        assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 1100000)", "(text)", "('x')"), (table, got)
+        got = scan(db, table, "t = repeat($1, 65000)", "(text)", "('x')")
+        assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 66000)", "(text)", "('x')"), (table, got)
+    # A name has a fixed length and no header, whatever its first bytes look like.
+    for table in ("spread", "managed_spread"):
+        got = sql(db, SERIAL + GENERIC + f"PREPARE q(name) AS SELECT count(*) FROM {table} WHERE t = $1; "
+                  r"EXECUTE q(E'\x01\x01abc')")
+        assert got == "0", (table, got)
+    # Many texts that grow when they are escaped still fit into one predicate.
+    for table in ("spread", "managed_spread"):
+        got = sql(db, SERIAL + GENERIC + f"PREPARE q(text[]) AS SELECT count(*) FROM {table} WHERE t = ANY ($1) "
+                  "AND t >= ANY ($1) AND t <= ANY ($1); "
+                  r"EXECUTE q(array_fill(repeat(E'\x01', 1000000), ARRAY[60]))")
+        assert got == "0", (table, got)
     # The limit holds for a constant as well.
     for column, table in (("t", "spread"), ("w", "words"), ("w", "words_varchar")):
         for condition in ("{} = repeat('x', {})", "{} LIKE repeat('x', {}) || '%'"):
-            sent, kept = (base.scan(db, table, condition.format(column, n))[0] for n in (1000000, 1100000))
+            sent, kept = (base.scan(db, table, condition.format(column, n))[0] for n in (65000, 66000))
             assert sent > 0 == kept, (table, condition, sent, kept)
 
 
@@ -246,14 +257,14 @@ def data_gets(db, table, calls, text):
 def stored_values(db, tables, calls):
     """The limit speaks of the text, not of the few bytes a stored one is read as."""
     sql(db, """CREATE TABLE stored (n int, v text);
-               INSERT INTO stored SELECT n, repeat('x', n) FROM unnest('{1000000,1100000}'::int[]) n;""")
+               INSERT INTO stored SELECT n, repeat('x', n) FROM unnest('{65000,66000}'::int[]) n;""")
     # The files of the other tables have no bounds, and not every PyArrow marks those of a row group exact.
     for table in (t for t in tables if t.endswith("spread")):
         sql(db, f"""CREATE FUNCTION stored_{table}(asked int) RETURNS bigint LANGUAGE plpgsql AS $$
                     DECLARE long text; BEGIN
                         SELECT v INTO long FROM stored WHERE n = asked;
                         RETURN (SELECT count(*) FROM {table} WHERE t = long); END $$""")
-        sent, kept = (data_gets(db, table, calls, f"SELECT stored_{table}({n})") for n in (1000000, 1100000))
+        sent, kept = (data_gets(db, table, calls, f"SELECT stored_{table}({n})") for n in (65000, 66000))
         assert sent < kept, (table, sent, kept)
 
 

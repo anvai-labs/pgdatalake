@@ -129,7 +129,7 @@ types, and collations whose semantics the byte-order pruner can model:
   plan would fold more: a comparison with a NULL, and what `greatest`, `least`,
   a `CASE`, an element of an array or the cast of an array to another type
   makes of parameters, tell the reader nothing. Neither does a text of more
-  than 1 MiB, be it such a value or a constant. Of a condition that turns out
+  than 64 KiB, be it such a value or a constant. Of a condition that turns out
   false the reader is told what the plan knew. `AND` and `OR` within a
   condition stop at the part that decides them. The conditions that the `AND`
   of the `WHERE` clause joins are each worked out, also when one of them is
@@ -144,21 +144,27 @@ types, and collations whose semantics the byte-order pruner can model:
   record that is not assigned, counts as one that raises an error. A value that
   depends on a row, a join or a subquery, a volatile function, a function that
   is not built in and a value of a type that is not built in, such as a domain,
-  stay local. The values are those of the start. A boolean column compared with
-  a parameter (`f = $1`) stays local, though `f = true` is sent. PostgreSQL
-  works a value out again for each row it checks. A cursor reads its rows in
-  later statements, when a setting, the current user or the time of the
-  statement may be another. In a cursor, that of a PL/pgSQL `FOR` loop over a
-  query included, only what cannot change is therefore sent: parameters,
-  `now()` as a `timestamptz`, and what immutable functions make of them.
-  `current_date` depends on the time zone and is not among them. A client that
-  reads an unnamed portal in portions counts as a plain statement.
-  `statement_timestamp()` stays local everywhere. A managed table with such a
-  condition may be planned as a `CustomScan` even where the condition turns out
-  to be one that is not sent. `EXPLAIN` without `ANALYZE` shows the predicate
-  of a managed table as planned; for a foreign table it shows none.
-  Capture-bound managed tables and a scan with a restriction pushed from a
-  shared CTE keep the planned predicate.
+  stay local. A built-in function that is given the name of a type or table,
+  such as `pg_input_is_valid`, can still call the function of a domain check or
+  a view. The values are those of the start. A boolean column compared with a
+  parameter (`f = $1`) stays local, though `f = true` is sent. PostgreSQL works
+  a value out again for each row it checks. A cursor reads its rows in later
+  statements, when a setting, the current user or the time of the statement may
+  be another. In a cursor, that of a PL/pgSQL `FOR` loop over a query included,
+  only what cannot change is therefore sent: parameters, `now()` as a
+  `timestamptz`, and what immutable functions make of them. `current_date`
+  depends on the time zone and is not among them. A statement in a function
+  that the query of a cursor calls counts as part of the cursor, although it
+  may be run whole. The unnamed portal of a client counts as a plain statement,
+  and there a limit remains: where the client changes a setting or the user
+  between the `Bind` and the last `Execute` of that portal, rows that match
+  only with the new value can be missing. `statement_timestamp()` stays local
+  everywhere. A managed table with such a condition may be planned as a
+  `CustomScan` even where the condition turns out to be one that is not sent.
+  `EXPLAIN` without `ANALYZE` shows the predicate of a managed table as
+  planned; for a foreign table it shows none. Capture-bound managed tables and
+  a scan with a restriction pushed from a shared CTE keep the planned
+  predicate.
 - **Beginnings of texts.** `LIKE` and `^@` against a constant are sent as the
   range of the texts that begin with what stands before the first `%` or `_`:
   from that text up to the same text with its last character raised by one

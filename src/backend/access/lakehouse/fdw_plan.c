@@ -1155,8 +1155,11 @@ plain_decimal(const char *text)
 
 static char *TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid);
 
-/* A longer text is not sent: escaped, it could outgrow what a string holds. */
-#define MAX_TEXT_BYTES (1024 * 1024)
+/*
+ * A longer text is not sent: a list holds many, escaping makes each up to six
+ * times as long, and the whole predicate has to fit into one string.
+ */
+#define MAX_TEXT_BYTES (64 * 1024)
 
 /* The most parts of one OR or IN that the reader is asked to try. */
 #define MAX_ALTERNATIVES 64
@@ -1854,10 +1857,12 @@ typedef struct FixContext
 } FixContext;
 
 /*
- * Does the scan that begins now belong to a cursor? Those that DECLARE, a
+ * Does the scan begin while a cursor is opened or read? Those that DECLARE, a
  * function or a client opens have a name and are listed in pg_cursors. The
  * portal of a plain statement has no name, and that of EXECUTE is not listed.
- * A worker has no portal; a cursor that is read in portions starts none.
+ * A worker has no portal; a cursor that is read in portions starts none. A
+ * statement in a function that the query of a cursor calls counts too: it may
+ * be complete when the function returns, but this does not show here.
  */
 static bool
 scan_in_cursor(void)
