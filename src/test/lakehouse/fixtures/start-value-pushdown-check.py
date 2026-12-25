@@ -212,7 +212,7 @@ def reaches(db, tables):
         # The scan may begin in an earlier message of a client than it runs in.
         ("a = 3 + extract(epoch FROM statement_timestamp() - statement_timestamp())::int", "", ""),
         # More than 64 KiB; the last one below is sent.
-        ("t = repeat($1, 66000)", "(text)", "('x')"),
+        ("t = repeat($1, 65537)", "(text)", "('x')"),
     ]:
         for table in tables:
             assert scan(db, table, condition, types, values)[:2] == (0, 0), (table, condition)
@@ -224,8 +224,8 @@ def reaches(db, tables):
         # Nor does it lose what the plan knew of it.
         got = scan(db, table, "a >= $1 AND (a = 3 AND $2 = 'x' OR a = 4 AND $2 = 'y')", "(int, text)", "(0, 'z')")
         assert got[:2] == base.scan(db, plain, "a IN (3, 4)")[:2] != (0, 0), (table, got)
-        got = scan(db, table, "t = repeat($1, 65000)", "(text)", "('x')")
-        assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 66000)", "(text)", "('x')"), (table, got)
+        got = scan(db, table, "t = repeat($1, 65536)", "(text)", "('x')")
+        assert got == base.scan(db, plain, "t = 'xx'") != scan(db, table, "t = repeat($1, 65537)", "(text)", "('x')"), (table, got)
     # A name has a fixed length and no header, whatever its first bytes look like.
     for table in (t for t in tables if t.endswith("spread")):
         got = sql(db, SERIAL + GENERIC + f"PREPARE q(name) AS SELECT count(*) FROM {table} WHERE t = $1; "
@@ -239,8 +239,8 @@ def reaches(db, tables):
         assert got == "0", (table, got)
     # The limit holds for a constant as well.
     for column, table in (("t", "spread"), ("w", "words"), ("w", "words_varchar")):
-        for condition in ("{} = repeat('x', {})", "{} LIKE repeat('x', {}) || '%'"):
-            sent, kept = (base.scan(db, table, condition.format(column, n))[0] for n in (65000, 66000))
+        for condition in ("{} = repeat('x', {})", "{} LIKE repeat('x', {} - 1) || '%'"):
+            sent, kept = (base.scan(db, table, condition.format(column, n))[0] for n in (65536, 65537))
             assert sent > 0 == kept, (table, condition, sent, kept)
 
 
@@ -257,14 +257,14 @@ def data_gets(db, table, calls, text):
 def stored_values(db, tables, calls):
     """The limit speaks of the text, not of the few bytes a stored one is read as."""
     sql(db, """CREATE TABLE stored (n int, v text);
-               INSERT INTO stored SELECT n, repeat('x', n) FROM unnest('{65000,66000}'::int[]) n;""")
+               INSERT INTO stored SELECT n, repeat('x', n) FROM unnest('{65536,65537}'::int[]) n;""")
     # The files of the other tables have no bounds, and not every PyArrow marks those of a row group exact.
     for table in (t for t in tables if t.endswith("spread")):
         sql(db, f"""CREATE FUNCTION stored_{table}(asked int) RETURNS bigint LANGUAGE plpgsql AS $$
                     DECLARE long text; BEGIN
                         SELECT v INTO long FROM stored WHERE n = asked;
                         RETURN (SELECT count(*) FROM {table} WHERE t = long); END $$""")
-        sent, kept = (data_gets(db, table, calls, f"SELECT stored_{table}({n})") for n in (65000, 66000))
+        sent, kept = (data_gets(db, table, calls, f"SELECT stored_{table}({n})") for n in (65536, 65537))
         assert sent < kept, (table, sent, kept)
 
 
@@ -275,7 +275,10 @@ def cursors(db, tables, calls):
             "CURRENT_SCHEMA = 'pg_catalog'", "pg_catalog.current_schemas(false) = '{pg_catalog}'::name[]",
             "current_setting('foo.k') = '03'", "extract(hour FROM now()::timestamp - now() AT TIME ZONE 'UTC') = 5",
             "LOCALTIMESTAMP - now() AT TIME ZONE 'UTC' = '5 hours'", "'01/02/2020'::text::date = date '2020-02-01'",
-            "statement_timestamp() - now() > '1 s'", "NOT pg_has_role('pg_read_all_data', 'member')"]
+            "statement_timestamp() - now() > '1 s'", "NOT pg_has_role('pg_read_all_data', 'member')",
+            "txid_current_if_assigned() IS NOT NULL",
+            # PostgreSQL calls these immutable: the last two before version 19.
+            "quote_ident(word) = '\"x\"'", "third::text = '0.3'", "raw::text = 'x'"]
     if sql(db, "SELECT count(*) FROM pg_proc WHERE proname = 'getpgusername'") == "1":
         asks.append("getpgusername() = 'pg_monitor'")
     rows = {}
@@ -285,11 +288,14 @@ def cursors(db, tables, calls):
         names = "".join(f"c{n} refcursor := 'c{n}'; " for n in range(len(asks)))
         rows[table] = sql(db, SERIAL + f"""
             CREATE OR REPLACE FUNCTION opened() RETURNS void LANGUAGE plpgsql SECURITY DEFINER
-                SET search_path = public SET foo.k = '05' SET timezone = 'UTC' SET datestyle = 'ISO, MDY'
-                AS $$ DECLARE {names} BEGIN {text} END $$;
-            SET foo.k = '03'; SET timezone = '<x>-5'; SET datestyle = 'ISO, DMY';
+                SET search_path = public SET plan_cache_mode = force_generic_plan SET quote_all_identifiers = off
+                SET extra_float_digits = 1 SET bytea_output = hex SET foo.k = '05' SET timezone = 'UTC' SET datestyle = 'ISO, MDY'
+                AS $$ DECLARE {names} word text := 'x'; third float8 := 0.1::float8 + 0.2::float8;
+                    raw bytea := 'x'; BEGIN {text} END $$;
+            SET quote_all_identifiers = on; SET extra_float_digits = 0; SET bytea_output = escape; SET foo.k = '03'; SET timezone = '<x>-5'; SET datestyle = 'ISO, DMY';
             SET ROLE pg_monitor; SET search_path = pg_catalog;
             BEGIN; SELECT public.opened(); SELECT FROM pg_sleep(1.1);
+            DO $$ BEGIN PERFORM txid_current(); END $$;
             """ + "".join(f"SELECT 'c{n}'; FETCH ALL FROM c{n}; " for n in range(len(asks))) + "COMMIT").split()
         assert sorted(rows[table]) == sorted(rows["heap"]), (table, asks, rows)
     # Every cursor sees the later value, so that each of these can fail.
@@ -303,13 +309,15 @@ def cursors(db, tables, calls):
             return data_gets(db, table, calls, start + how.format(query))
         plain, bound, executed = "{};", "{} \\bind \\g\n", "PREPARE q AS {}; EXECUTE q"
         cursor = "BEGIN; DECLARE c CURSOR FOR {}; FETCH ALL FROM c; COMMIT"
-        setting, moment = "current_setting('foo.n')::int", "5 + extract(epoch FROM now() - CURRENT_TIMESTAMP)::int"
+        setting, moment = "current_setting('foo.n')::int", "5 + (now() IS NULL OR CURRENT_TIMESTAMP IS NULL)::int"
         few = gets("5", plain)
         assert few == gets(setting, plain) == gets(setting, bound) == gets(setting, executed), (table, few)
         assert few == gets(moment, cursor), table
         assert few < gets(setting, cursor), table
-        given = "DO $$ DECLARE n int := 5; r record; BEGIN FOR r IN SELECT i FROM " + table + " WHERE a = n LOOP END LOOP; END $$"
-        assert few == data_gets(db, table, calls, start + given), table
+        for value in ("n", "n::numeric::int + (today - today)"):
+            given = ("DO $$ DECLARE n int := 5; today date := '2020-01-01'; r record; BEGIN "
+                     f"FOR r IN SELECT i FROM {table} WHERE a = {value} LOOP END LOOP; END $$")
+            assert few == data_gets(db, table, calls, start + "SET plan_cache_mode = force_generic_plan; " + given), (table, value)
 
 
 def domain_checks(db, tables):

@@ -1234,7 +1234,7 @@ translate_prefix(OpExpr *op, bool is_like, TupleDesc tupdesc)
 	if (name == NULL || con->constisnull || con->consttype != TEXTOID ||
 		(((Var *) column)->vartype != TEXTOID && ((Var *) column)->vartype != VARCHAROID) ||
 		GetDatabaseEncoding() != PG_UTF8 || !collation_is_deterministic(op->inputcollid) ||
-		toast_raw_datum_size(con->constvalue) > MAX_TEXT_BYTES)
+		toast_raw_datum_size(con->constvalue) - VARHDRSZ > MAX_TEXT_BYTES)
 		return NULL;
 	initStringInfo(&prefix);
 	for (p = TextDatumGetCString(con->constvalue); *p; p++)
@@ -1690,7 +1690,7 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 					 */
 					if (GetDatabaseEncoding() != PG_UTF8 ||
 						(typid != NAMEOID &&
-						 toast_raw_datum_size(con->constvalue) > MAX_TEXT_BYTES))
+						 toast_raw_datum_size(con->constvalue) - VARHDRSZ > MAX_TEXT_BYTES))
 						return NULL;
 					ordering = strcmp(json_op, "eq") != 0;
 					if (ordering)
@@ -1847,8 +1847,8 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
  * PostgreSQL works them out again for each row it checks, and a cursor reads
  * its rows in later statements. By then a setting, the current user or the
  * time of the statement may be another. In a cursor only what cannot change is
- * fixed: parameters, the start of the transaction, and what immutable
- * functions make of them.
+ * fixed: parameters, the start of the transaction, and what functions of plain
+ * values make of them.
  */
 typedef struct FixContext
 {
@@ -1870,19 +1870,41 @@ scan_in_cursor(void)
 	return ActivePortal != NULL && ActivePortal->visible && ActivePortal->name[0] != '\0';
 }
 
+/*
+ * Immutable, and of types whose functions read no setting. PostgreSQL calls
+ * some functions of other types immutable that do: quote_ident(), the output
+ * of a float8 or a bytea before version 19, age() of a timestamptz.
+ */
+static bool
+is_plain_function(Oid funcid)
+{
+	Oid		   *types;
+	int			ntypes;
+	Oid			type = get_func_signature(funcid, &types, &ntypes);
+
+	for (int i = 0;; i++)
+	{
+		if (type != BOOLOID && type != INT2OID && type != INT4OID && type != INT8OID &&
+			type != NUMERICOID && type != DATEOID)
+			return false;
+		if (i == ntypes)
+			break;
+		type = types[i];
+	}
+	return func_volatile(funcid) == PROVOLATILE_IMMUTABLE;
+}
+
 static bool
 function_may_vary(Oid funcid, void *context)
 {
 	bool		in_cursor = ((FixContext *) context)->in_cursor;
-	char		volatility;
 
 	/* A client's Bind starts the scan, and its Execute is a later statement. */
 	if (funcid >= FirstNormalObjectId || funcid == F_STATEMENT_TIMESTAMP)
 		return true;
 	if (funcid == F_NOW || funcid == F_TRANSACTION_TIMESTAMP)
 		return false;
-	volatility = func_volatile(funcid);
-	return in_cursor ? volatility != PROVOLATILE_IMMUTABLE : volatility == PROVOLATILE_VOLATILE;
+	return in_cursor ? !is_plain_function(funcid) : func_volatile(funcid) == PROVOLATILE_VOLATILE;
 }
 
 static bool

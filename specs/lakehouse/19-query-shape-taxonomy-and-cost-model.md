@@ -113,8 +113,9 @@ a rewrite of the query tree can.
 | Any input under a Gather | A rescan stops the workers and starts new ones | One conditional request per object for each new worker handle | As above, in each worker |
 
 The reader receives no correlated parameter. The FDW qual translation has
-no `PARAM_EXEC` case, so every call reads the files that the inner's
-plan-time quals admit, and PostgreSQL then filters the correlation key.
+no `PARAM_EXEC` case, so every call reads the files that the inner's other
+quals admit, with the values the statement fixes when it starts, and
+PostgreSQL then filters the correlation key.
 A SubPlan call therefore never reads less than a full inner scan. This
 rules out the one case where a SubPlan could beat a grouped scan: a few
 outer rows over an inner that prunes by the key.
