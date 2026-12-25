@@ -35,25 +35,35 @@ contract. Neither side may count on a habit of the other.
 
 1. What it writes is valid for every reader of the format: the standard fields,
    the standard hash, and the column order that goes with the bounds.
-2. It leaves a section out rather than write one that is doubtful, for example
-   bounds of a floating-point column that holds only NaN.
+2. It leaves a section out rather than write one that is doubtful, by the rule
+   of the column order it declares. A floating-point column that holds only NaN
+   has no bounds under the older type-defined order. Under the IEEE 754 total
+   order, which our library declares, the format requires the smallest and
+   largest NaN, and our files have them.
 3. No file of ours needs a reader that knows its optional sections.
 
-"Fully" means each section of the format has a line below with a decision. It
-does not mean each one is built.
+Each optional section of a flat table has a line below. A line is a decision,
+not a promise that it is built.
 
 | Section | We write | We read | Gap |
 |---|---|---|---|
-| Bounds in the footer, whole numbers, booleans, dates, timestamps | yes | yes, any writer | none |
-| Bounds in the footer, text | yes, marked exact up to 64 bytes | only when marked exact | **R2** |
-| Bounds in the footer, decimals stored as bytes | yes | only when marked exact | kept: older releases of one writer got them wrong |
-| Bounds in the footer, floating point | yes | no | NaN needs the newer order and counts first |
+| Bounds in the footer: whole numbers, booleans, dates, timestamps, decimals stored as integers | yes | yes, any writer | none |
+| The same, text | yes, cut at 64 bytes, exact when not cut | only when marked exact | **R2** |
+| The same, decimals stored as bytes | yes | only when marked exact | kept: older releases of one writer got them wrong |
+| The same, floating point | yes, in the IEEE 754 total order | no | the reader must know the order and the count of NaN, and keep the group of a file without them |
+| The same, time, binary, UUID | yes | no | no condition on these types is pushed |
 | Null counts | yes | yes, a missing count is unknown | none |
-| Column index, offset index | yes | no | step 6 |
-| Bloom filters, whole numbers and text | no | step 4c, one read for a file | **W2**, **R1** |
+| Column index, offset index | yes | no | page skipping |
+| Bloom filters | no | whole numbers, up to 64 KiB in one read for a file | text and larger filters in the reader, then **R1**, **W2** |
 | Sorting columns | no | no | **W3** |
-| Page checksums | not checked | not checked | a separate decision on integrity |
-| Size statistics, histograms, distinct counts | not checked | no | estimates only |
+| Statistics in page headers | no | no | none, the page indexes replace them |
+| Page checksums | no | no | needs a feature of the library we do not build; integrity is a decision of its own |
+| Encoding statistics, size statistics and their histograms | yes | no | estimates and buffer sizes only |
+| Distinct counts | no | no | see "Not proposed" |
+
+"Text and larger filters" is reader work in progress: text beside whole numbers,
+and up to 8 MiB for the filters of one column in a file. It has a pull request
+of its own, and [02g](02g-predicate-evidence.md) states what is merged.
 
 **R2 is the largest gap for files of others.** The writer that Spark and
 Iceberg Java use, parquet-java, fills `min_value` and `max_value` and does not
@@ -69,11 +79,23 @@ for one value:
 
 The format defines `min_value` and `max_value` as limits of the values in the
 column's own order, whether shortened or not. So for a text column they can
-exclude a group without the mark, on three conditions: the file declares that
-order, the values come from these fields and not from the older `min` and
-`max`, and an upper bound cut in the middle was raised, which the format
-requires. This changes a rule the reader has kept on purpose, so it is a step of
-its own, with files of each writer below as its test.
+exclude a group without the mark. The reader checks two things in the file:
+
+1. It declares the type-defined order for that column.
+2. The values come from these fields and not from the older `min` and `max`.
+
+A third cannot be checked. A writer that shortens an upper bound has to raise
+it, and without the mark a file does not show whether it did. **R2 trusts the
+format there.** A writer that broke this rule would make the scan lose rows, so
+R2 starts with a search for releases known to have done it, and the reader
+ignores the bounds of those by name.
+
+This changes a rule the reader has kept on purpose: the row "exact group min and
+max" of [02g](02g-predicate-evidence.md) keeps a group on an inexact bound, and
+R2 amends it for text. It is a step of its own. Its tests need shortened bounds,
+which neither writer above produces by default: a maximum cut and raised, one
+cut inside a character of several bytes, one that cannot be raised, and a group
+whose matching row lies between the cut text and the full one.
 
 ## What a file of ours carries today
 
@@ -82,11 +104,11 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 
 | Data | Written | Used by our reader |
 |---|---|---|
-| Minimum and maximum of each column in the manifest | yes | files |
-| The same in the footer, exact up to 64 bytes of text | yes | row groups |
+| Minimum and maximum in the manifest | whole numbers, floats, dates, times, timestamps and text; not booleans, decimals, binary or UUID | files |
+| The same in the footer | every column | row groups, by the types above |
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
 | Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | no |
-| Bloom filters | no | row groups, for other writers' files |
+| Bloom filters | no | row groups of other writers' files, whole numbers only |
 | Declared sort order | no | no |
 
 So page skipping needs no change of the writer. The library writes both page
@@ -103,21 +125,26 @@ group at one wrong answer in 100:
 
 | Column | Payload | Filters | Share |
 |---|---:|---:|---:|
-| `uuid`, text, all distinct | 12.6 MB | 2.1 MB | 17% |
+| `pair`, text of 33 bytes, all distinct | 12.6 MB | 2.1 MB | 17% |
 | `id`, `bigint`, all distinct, no order | 9.4 MB | 2.1 MB | 22% |
 | `fk`, `int`, 100,000 values | 3.2 MB | 0.5 MB | 16% |
 | `cat`, text, 50 values | 0.4 MB | 320 bytes | 0.1% |
 | `seq`, `bigint`, in order | 2.1 MB | 2.1 MB | 100% |
 
-The file grows by 25%, and the encoder needs 0.26 s instead of 0.22 s (best of
+Each `pair` shares its second half with the next row, so it compresses better
+than an identifier would. The review of this module measured random 128-bit
+values in the form of a UUID instead: 21.0 MB of payload, filters of 10%, and a
+file 19% larger.
+
+The file above grows by 25%, and the encoder needs 0.26 s instead of 0.22 s (best of
 three, optimized build, other work on the machine). A column in order gains
 nothing: its bounds already decide. Filters on every column are therefore no
 option, and neither is a fixed size.
 
-What one saves, on another file, is measured with the reader's own change
-(step 4c of the filter work): an equality on a text that is in no group reads 3
-ranges and 1.1 MB instead of 322 and 45.6 MB. One that is in every group reads
-one range and 2% more.
+What one saves was measured with the reader work in progress named above, on
+another file of 45.6 MB: an equality on a text that is in no group reads 3 ranges
+and 1.1 MB instead of 322 and 45.6 MB. One that is in every group reads one range
+and 2% more. Its receipt comes with that pull request.
 
 ## Decision proposed
 
@@ -129,38 +156,55 @@ one range and 2% more.
 3. **Bloom filters per column, off unless asked for.** Take Iceberg's own
    properties, and a local option for tables that have none.
 4. **The writer stays within the reader's limits.** Both take them from one
-   place, so no file of ours carries a filter too costly to read. The reader
-   uses any valid filter within the limits, whoever wrote it.
+   place. Files that are open when a column proves too small for its filter may
+   still carry one the reader leaves alone, which costs space and nothing else.
+   The reader uses any valid filter within the limits, whoever wrote it.
 5. **A sort order is declared only when the writer saw it hold.**
 
 ### Options
 
 | Local name | Iceberg property | Default | Domain |
 |---|---|---|---|
-| `parquet_bloom_columns` | `write.parquet.bloom-filter-enabled.column.<name>` | none | flat columns of `int4`, `int8` and text types |
+| `parquet_bloom_columns` | `write.parquet.bloom-filter-enabled.column.<name>` | none | flat columns of `int4`, `int8`, `text` and `varchar` |
 | `parquet_bloom_fpp` | `write.parquet.bloom-filter-fpp.column.<name>` | 0.01 | 0.0001 through 0.1 |
 | none | `write.parquet.bloom-filter-ndv.column.<name>` | rows of a group | 1 through the rows of a group |
 | none | `write.parquet.bloom-filter-max-bytes` | 1 MiB | 32 bytes through 1 MiB |
 
 They resolve field by field in the order of
-[05d](05d-parquet-emission.md#policy). A column that is unknown or of another
-type is an error when it comes from the local option. From a table property it
-is passed over, because another engine may support more, and `EXPLAIN` or a
-notice names it.
+[05d](05d-parquet-emission.md#policy). For these options the way to treat what we
+cannot do differs from 05d, by the owner's second decision below:
+
+| Case | From the local option | From a table property |
+|---|---|---|
+| Unknown column, or one of another type | error before upload | passed over, with a notice |
+| Number outside the domain | error before upload | the nearest value inside, with a notice |
+| Not a number | error before upload | passed over, with a notice |
+
+Another engine may support more, and its tables stay writable. A notice names
+the property and comes once for a statement. Iceberg's
+`write.parquet.bloom-filter-adaptive-enabled` is passed over in the same way:
+the library shrinks each filter by itself.
+
+`char(n)` is excluded. Its values are stored with their padding, while
+PostgreSQL ignores that padding when it compares. No comparison on it is pushed,
+and a probe with an unpadded constant would be a false absence.
 
 ### Rules for a filter
 
 - **Place.** Behind the last row group. The library's default is behind each
   group, which our reader does not use: the filters would lie one group apart.
 - **Size.** At most a quarter of the column's compressed payload, the limit of
-  the reader. The library shrinks a filter to the values it holds. If a column
-  still exceeds the limit in the first group, which is
-  [the probe](05d-parquet-emission.md#group-and-file-boundaries), later files
-  of the same writer leave it out.
-- **Whole file.** The filters of one column take at most 8 MiB in a file, the
-  largest read the reader makes. A target of 4 GiB has more groups than that
-  allows. Resolve this when the file is opened, since a filter cannot be
-  dropped later.
+  the reader. The library shrinks a filter to the values it holds. The payload
+  is known only when [the first group](05d-parquet-emission.md#group-and-file-boundaries)
+  is encoded, and the choice is fixed when a file is opened. If a column exceeds
+  the limit there, later files of the same writer leave its filter out. The
+  first file keeps it, and it can be the only one. In a file of few rows every
+  filter exceeds the limit: 32 bytes and a header are the least there is.
+- **Whole file.** The filters of one column take at most what the reader takes
+  in a file: 64 KiB today, 8 MiB with the reader work in progress. W2 therefore
+  waits for that work. A target of 4 GiB can have more groups than 8 MiB
+  allows. Resolve this from the target when the file is opened, since a filter
+  cannot be dropped later.
 - **Memory.** Filters at the end stay in memory until the file closes. Charge
   them to the writer's bound, which 05d lists.
 - **Rollover.** The encoded size of the open file does not show them. Add them
@@ -173,7 +217,7 @@ notice names it.
 
 The library puts the filters of one group side by side, for all columns. One
 read for one column then spans the filters of the others as well. In the
-measured file that is 6.8 MB for `id`, far above a quarter of its payload, so
+measured file that is 5.6 MB for `id`, far above a quarter of its payload, so
 the reader would use none of them. The reader has to fetch each group's filter
 alone when the whole span is too large and a filter is large enough to be worth
 a request. That belongs to the reader and comes before the writer offers more
@@ -186,7 +230,8 @@ nothing. Three facts are kept apart:
 
 1. The order the owner wants, an Iceberg sort order of the table.
 2. The order of the rows in this file, which the writer can observe while it
-   encodes. It writes `sorting_columns` per group only when that held.
+   encodes. It writes `sorting_columns` per group only when that held, with the
+   direction and the place of the NULLs as they were seen.
 3. `sort_order_id` in the manifest, only when the whole file held to an order
    of the table.
 
@@ -211,21 +256,20 @@ counts as in order by its bytes alone.
 | Step | Content | Needs |
 |---|---|---|
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
-| R1 | The reader fetches filters group by group when the span is too large | step 4c merged |
-| R2 | The reader uses text bounds without the exact mark, on the three conditions above | nothing |
+| R1 | The reader fetches filters group by group when the span is too large | text and larger filters in the reader |
+| R2 | The reader uses text bounds without the exact mark, as described above | the search for faulty releases |
 | W2 | Bloom filters by property and option, with the rules above | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
 R2 comes first: it needs no new file and helps every table that Spark or
-Iceberg Java wrote. Reading the page indexes is step 6 of the filter work and
+Iceberg Java wrote. Reading the page indexes, to skip pages, is reader work
 independent of the five.
 
 ## Acceptance
 
 1. **Same rows.** For each write path (direct write, managed copy-on-write,
    publication): the rows with and without filters are equal in PyIceberg with
-   Arrow and in Iceberg Java. This is the gate of
-   [15 §6.5](../15-staged-writes-and-caching.md#65-migration-guardrails-from-the-parquetarrow-60-bump-2026-11-21).
+   Arrow and in Iceberg Java, the oracles of [the rules](../RULES.md), section 8.
 2. **Any writer, any section.** One set of rows written by our writer, by
    Iceberg Java and by PyArrow, each with a section present, absent, present in
    some groups only, cut short, and of an unknown kind. All give equal rows. A
@@ -233,13 +277,15 @@ independent of the five.
    of files, groups and requests show which sections were used.
 3. **No false absence.** Every value written is found through its filter: each
    type, the extremes, empty text, text beyond ASCII, NULL beside values,
-   several groups and files.
+   several groups and files. `char(n)` gets no filter, and a column with a
+   nondeterministic collation is never probed.
 4. **Used.** Our reader skips a group on a filter our writer made. A second
    implementation of the filter, not the library that wrote it, checks the same
    bytes.
-5. **Bounded.** The limits hold for one distinct value, all distinct values, a
-   group of one row, a narrow `int4` column, and a 4 GiB target. File sizes stay
-   within the tolerance 05d has today.
+5. **Bounded.** One distinct value, all distinct values, a group of one row, a
+   narrow `int4` column, and a 4 GiB target. A filter over the limit is in no
+   file opened after the first group showed it, and the reader leaves the ones
+   before alone. File sizes stay within the tolerance 05d has today.
 6. **Off is off.** Without the option, files are byte for byte what they were.
 7. **Kept.** A rewrite of a file keeps the filters the table asks for.
 8. **Cost.** Encoding time, peak memory and file size with 0, 1 and 4 filters,
@@ -251,5 +297,5 @@ independent of the five.
    the gain depends on the queries.
 2. A table property we cannot honour gives a notice, not an error, so that
    tables of other engines stay writable.
-3. R2 goes first, then page skipping (step 6), then W2. The first two need no
+3. R2 goes first, then page skipping, then W2. The first two need no
    change of our files.

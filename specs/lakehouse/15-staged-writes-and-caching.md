@@ -1054,8 +1054,9 @@ doesn't silently become a correctness hazard.
 - Rust toolchain floor for arrow-rs 60 is 1.88; we pin 1.100.0
   (rust-toolchain.toml) — bump toolchain only in a noted commit.
 - Writer-gated encodings (ALP, bloom filters) follow the v3-conformance
-  rule: no file-format capability ships until the fixture-stack readers
-  (pyiceberg, Trino) decode it byte-identically.
+  rule: no file-format capability ships until PyIceberg with Arrow and
+  Iceberg Java decode it byte-identically (the oracles of
+  [the rules](RULES.md), section 8).
 
 ### 6.6 Metadata elision for trivial aggregates (planned — P0b4)
 
