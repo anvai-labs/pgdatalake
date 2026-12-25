@@ -240,8 +240,8 @@ would let its old change rows outrank the new `r` rows.
 ### Where this departs from the brief above
 
 These become dated notes on the sentences concerned if the owner confirms the
-recommendation; until then the brief stands as written. *(Superseded
-2026-12-24: the owner confirmed. The dated notes on the brief's sentences and
+recommendation; until then the brief stands as written.
+*(Superseded 2026-12-24: the owner confirmed. The dated notes on the brief's sentences and
 on the module index are owed and not yet written; until they are, this
 section governs where the two differ.)*
 

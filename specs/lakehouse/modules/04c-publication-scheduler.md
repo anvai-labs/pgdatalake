@@ -4,7 +4,8 @@
 [roadmap](../12-roadmap.md#release-trains). All five slices of
 [Delivery](#delivery) have landed: the rule, the sleep, the backoff and the
 status view below are what the worker and extension 0.7 do. The
-[load drill](#the-load-drill) held the gate's bound at the default settings of
+[load drill](#the-load-drill) held the gate's bound of that day (the earlier
+measure of the [note below](#the-load-drill)) at the default settings of
 its day, a delay of 60 s; at the shortest delay (5 s, with a sleep of 5 s) it held it in one recorded
 run and went over it in two, for a cause not measured.
 
