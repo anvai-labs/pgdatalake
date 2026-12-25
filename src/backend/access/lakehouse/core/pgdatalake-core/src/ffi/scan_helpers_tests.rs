@@ -1150,6 +1150,42 @@ fn each_number_of_the_work_keeps_its_name() {
     assert_eq!(PgDatalakeScanHelperWork::from(&work), expected);
 }
 
+/// Only a task's own storage failure says anything about a file.
+#[test]
+fn a_helper_failure_that_is_no_task_failure_says_nothing_of_a_file() {
+    use super::scan_helpers::status_of;
+    use crate::read_root::{PgDatalakeReadStatus, TaskOpenError};
+    use crate::scan_helpers::UnitError;
+    use crate::storage::StorageError;
+    for error in [
+        UnitError::Cancelled,
+        UnitError::Panicked,
+        UnitError::InvalidLimits,
+        UnitError::InvalidGrant,
+        UnitError::Start(std::io::ErrorKind::NotFound),
+        UnitError::ByteOverflow,
+        UnitError::BatchTooLarge { bytes: 2, limit: 1 },
+        UnitError::Task(TaskOpenError::IndexOutOfRange(9)),
+        UnitError::Task(TaskOpenError::Storage(StorageError::Decode("bad".into()))),
+    ] {
+        assert_eq!(status_of(&error), PgDatalakeReadStatus::ReadUnavailable);
+    }
+    assert_eq!(
+        status_of(&UnitError::Task(TaskOpenError::Storage(
+            StorageError::NotFound("gone".into())
+        ))),
+        PgDatalakeReadStatus::ReadObjectAbsent
+    );
+}
+
+struct StopOnDrop(u64);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        Error::default().stop(self.0);
+    }
+}
+
 /// A file the store does not have, or refuses: the serial open and the
 /// helpers say which, and an open that succeeds says so again.
 #[test]
@@ -1217,6 +1253,8 @@ fn a_failed_open_says_what_the_store_said_about_the_file() {
         let mut err = Error::default();
         let id = err.begin(&session, c"[\"score\"]", None);
         assert_ne!(id, 0, "{}", err.text());
+        // A failed assertion must not leave the handle to the thread's end.
+        let _stop = StopOnDrop(id);
         assert_eq!(pg_datalake_scan_helpers_failure_status(id), ReadOk);
         let mut failed = None;
         for _ in 0..2 {

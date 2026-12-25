@@ -75,7 +75,7 @@ struct Scan {
 }
 
 /// What a helper failure says about the file it worked on.
-fn status_of(error: &UnitError) -> PgDatalakeReadStatus {
+pub(super) fn status_of(error: &UnitError) -> PgDatalakeReadStatus {
     match error {
         UnitError::Task(error) => error.status(),
         _ => PgDatalakeReadStatus::ReadUnavailable,

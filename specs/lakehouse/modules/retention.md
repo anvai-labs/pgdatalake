@@ -13,7 +13,7 @@ removal is deleting.
 | `LD000` / `LD001` | Registered in `errcodes.txt`. `retention_unproved` is not raised, because no profile source exists. |
 | Absent and version-mismatch read outcomes | In `PgDatalakeReadStatus`, appended. A storage 404 maps to absent, and a failed observation to its own outcome. A refused precondition does not map to version mismatch yet: `StorageError::Precondition` also carries local integrity and transport failures, so it stays `ReadUnavailable` until the storage layer separates a provider 412 from the rest. |
 | A conditional open | `get_bytes_with_meta` can bind a whole-object GET to an ETag, and `validate` binds a one-byte range probe to one; a ranged data read carries no version proof, and no profile requires one. |
-| What a missing object raises | Path-dependent. A bound FDW scan start (`fdw.c`) raises `LD001` for an absent manifest list or manifest, and `0A000` when the metadata object is absent; an unbound FDW scan start raises `08000` for either (`fdw.c`). A managed cut raises `0A000` when the metadata object is absent at its observe step, and `55000` when it plans over an absent manifest list or manifest (`tableam.c`). `55000` comes from the selection and exact-plan steps (`tableam.c`) and `08000` from FDW statistics planning (`fdw_stats.c`). A data file the store reports as not there raises `LD001` from the task open and from a row read of a scan, of either table kind, bound or not, with scan helpers or without (`batch_source.c`, `helper_source.c`), from the bound COUNT (`fdw_exec.c`) and from a foreign table's ANALYZE (`fdw_analyze.c`). Any other failure there keeps its code: `58030` from a task open, `22000` from a row read or from a foreign table's ANALYZE. The refresh of distinct statistics (`fdw_distinct.c`), the fetch of one row version and the rewrite at commit (`tableam.c`) do not ask what the store said and still raise `22000` or `58030` for an absent file. No managed step before the scan reaches `LD001`: the observe remap turns an absent metadata object into an observation failure, the exact-plan step raises `55000` over an absent manifest list or manifest, and the pending proof collapses its failures. A denied read and an outage are not told apart on the task-open and row-read paths yet. The [read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py) pins each of these on a loopback origin. |
+| What a missing object raises | Path-dependent. A bound FDW scan start (`fdw.c`) raises `LD001` for an absent manifest list or manifest, and `0A000` when the metadata object is absent; an unbound FDW scan start raises `08000` for either (`fdw.c`). A managed cut raises `0A000` when the metadata object is absent at its observe step, and `55000` when it plans over an absent manifest list or manifest (`tableam.c`). `55000` comes from the selection and exact-plan steps (`tableam.c`) and `08000` from FDW statistics planning (`fdw_stats.c`). A data file the store reports as not there raises `LD001` from the task open and from a row read of a scan, of either table kind, bound or not, with scan helpers or without (`batch_source.c`, `helper_source.c`), from the bound COUNT (`fdw_exec.c`) and from a foreign table's ANALYZE (`fdw_analyze.c`). Any other failure there keeps its code: `53400` when the memory budget cannot fund a read, otherwise `58030` from a task open and `22000` from a row read or from a foreign table's ANALYZE. On an unbound foreign scan this differs from the scan start, where an absent manifest list is still `08000`: that step does not tell absence from the rest yet. The refresh of distinct statistics (`fdw_distinct.c`), the fetch of one row version and the rewrite at commit (`tableam.c`) do not ask what the store said and still raise `22000` or `58030` for an absent file. No managed step before the scan reaches `LD001`: the observe remap turns an absent metadata object into an observation failure, the exact-plan step raises `55000` over an absent manifest list or manifest, and the pending proof collapses its failures. A denied read and an outage are not told apart on the task-open and row-read paths yet. The [read outcome fixture](../../../src/test/lakehouse/fixtures/read-outcome-check.py) pins these for an object that is absent before the statement starts, except the three paths that do not ask; it does not reach a row read on a loopback origin. |
 | A profile flag for version proof | No binding-record column and no profile source. Enrollment hardcodes `s3://`. |
 | An "unleased" receipt field | Does not exist. |
 | The enumeration of what a table references | In the Rust core, read-only (`retention.rs`): the walk of step 2 under [Maintenance](#maintenance), a complete listing under the table's location, and the listed objects that nothing references. `lakehouse.orphan_candidates()` reports them (extension 0.8, [the report](#the-orphan-candidate-report)); nothing deletes. See [Delivery order](#delivery-order). |
@@ -37,6 +37,11 @@ unpinned, has the same exposure: a pinned one names its snapshot explicitly
 (`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current
 snapshot at executor start, or the one a table answer the backend kept names
 (within `lakehouse.table_max_age`, 2026-12-22, spec 23 §4). Both are separate slices.
+
+One refusal reaches all of these reads since 2026-12-25, with no hold behind
+it: a data file the store reports as not there raises `retention_lost` at the
+task open or the row read (see Status). On a read that takes no hold, a retry
+is a new statement and nothing more.
 
 ## Why a lease row cannot be the hold
 
@@ -189,7 +194,8 @@ handle each answer what their last failure said of the file
 (`pg_datalake_scan_open_failure_status`, `pg_datalake_rows_failure_status`,
 `pg_datalake_scan_helpers_failure_status`), and the C code that raises the
 error asks them (`lakehouse_read_failure_sqlstate`). Only absence maps to
-`LD001` there; a denied read and every other failure keep the caller's code.
+`LD001` there; the memory budget keeps `53400`, and a denied read and every
+other failure keep the caller's code.
 The session is asked before its next open and a helper handle before its
 stop.
 
@@ -580,7 +586,11 @@ slice that defines one lands.
 
 The lock case is green for the capture-bound cut since 2026-12-25
 (`managed-cut-sql-check.py`), without the direct inspection of the
-acquisition owner and without the inline expiry. The delete-without-key,
+acquisition owner and without the inline expiry. The delete-without-key
+case raises `LD001` since 2026-12-25, but no test in the tree runs it as
+written above: the read outcome fixture removes the file before the
+statement and reaches only the task open, and a read that fails after the
+open is exercised by a C fixture and a unit test, not through SQL. The
 outage and denied-read cases are red today; the removal, key-ordering,
 key-taking-path and profile cases are blocked, and `WITH HOLD` is
 unqualified: no test in the tree covers it.
