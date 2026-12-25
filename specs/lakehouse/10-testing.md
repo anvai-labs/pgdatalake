@@ -87,6 +87,15 @@ kept volumes, and installs the collected tarball on a plain PostgreSQL
 image. It publishes nothing and its third-party images are pinned by
 digest in the compose file.
 
+It runs on a pull request that changes the stock package's own directory,
+the workflow or its two scripts, and on every `v*` tag. *(Superseded
+2026-12-24: it ran on any change under `src/backend/access/lakehouse`. The
+owner narrowed it because the runners are shared and an image build per pull
+request repeats what `stock-tests` already builds from the same sources.)* A
+change to the shared sources that breaks only under the image's toolchain is
+therefore found at the next run of this workflow and not in its own pull
+request.
+
 Include both sides of the C and Rust interface in the Rust inputs.
 Select C sources and headers under `src/backend/access/lakehouse` and
 `src/test/lakehouse`, including test doubles. Also select the backend

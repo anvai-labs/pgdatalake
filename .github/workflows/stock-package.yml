@@ -1,6 +1,8 @@
 # Stock package: image, quickstart and package artifacts.
 #
-# On a pull request that touches the package or its sources: build the image
+# On a pull request that touches the package's own files (the directory of
+# the stock package, this workflow, its two scripts) and on every release
+# tag: build the image
 # with the image's own toolchain, run the quickstart end to end, restart it on
 # its kept volumes, collect the artifacts and install the tarball on a plain
 # PostgreSQL image. Nothing is published: see "Package artifacts" in
@@ -11,10 +13,16 @@ on:
   pull_request:
     branches: [lakehouse-dev, main]
     paths:
-      - 'src/backend/access/lakehouse/**'
+      # The package's own files only. A change to the shared sources builds
+      # and tests the stock package in datalake-ci.yml (stock-tests) without
+      # the image; one that breaks only under the image's toolchain is found
+      # at the next run here (specs/lakehouse/10-testing.md).
+      - 'src/backend/access/lakehouse/stock/**'
       - '.github/workflows/stock-package.yml'
       - 'scripts/stock_package.sh'
       - 'scripts/reader_conformance.py'
+  push:
+    tags: ['v*']
   workflow_dispatch:
 
 concurrency:
