@@ -109,7 +109,7 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 | Data | Written | Used by our reader |
 |---|---|---|
 | Minimum and maximum in the manifest | whole numbers, floats, dates, times, timestamps and text; not booleans, decimals, binary or UUID | files, by whole numbers, dates, timestamps and text |
-| The same in the footer | every column | row groups, by the types above |
+| The same in the footer | every column | row groups, by whole numbers, booleans, dates, timestamps, text and decimals |
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
 | Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | no |
 | Bloom filters | no | row groups of other writers' files, whole numbers only |
@@ -160,8 +160,7 @@ and 2% more. Its receipt comes with that pull request.
 3. **Bloom filters per column, off unless asked for.** Take Iceberg's own
    properties, and a local option for tables that have none.
 4. **The writer knows the reader's limits.** Both take them from one place. The
-   writer leaves out a filter it knows to be too large for its column. What it
-   learns too late, or cannot know, costs space and nothing else.
+   writer leaves out a filter that is too large for its column, group by group.
    The reader uses any valid filter within the limits, whoever wrote it.
 5. **A sort order is declared only when the writer saw it hold.**
 
@@ -197,19 +196,22 @@ and a probe with an unpadded constant would be a false absence.
 
 - **Place.** Behind the last row group. The library's default is behind each
   group, which our reader does not use: the filters would lie one group apart.
-- **Size.** At most a quarter of the column's compressed payload, the limit of
-  the reader. The library shrinks a filter to the values it holds. The payload
-  is known only when [the first group](05d-parquet-emission.md#group-and-file-boundaries)
-  is encoded, and the choice is fixed when a file is opened. If a column exceeds
-  the limit there, later files of the same writer leave its filter out. The
-  first file keeps it, and it can be the only one. In a file of few rows every
-  filter exceeds the limit: 32 bytes and a header are the least there is.
-- **Whole file.** The writer has no limit here, because it cannot keep one: the
-  number of groups is not known when a file is opened. The second review of this
-  module wrote a file with the default target of 128 MiB and a filter on `id`
-  alone. It had 19 groups and 10.0 MB of filters, more than the 8 MiB the reader
-  work in progress takes in one read. The reader therefore has to take a part of
-  them, which is R1 below. W2 waits for it.
+- **Size.** At most a quarter of the column's compressed payload in the same
+  group, the limit of the reader. The library shrinks a filter to the values it
+  holds. Decide after a group is encoded and before it is written: the library's
+  `ArrowColumnChunk::close_mut` gives the compressed size and lets the caller
+  clear the filter. The writer uses `ArrowWriter` today, which offers no such
+  choice, so W2 moves it to the interface below that. The third review of this
+  module tried this with one column in order and one in none: no group kept a
+  filter for the first, all kept one for the second, and the file had 10.2 MB
+  instead of 11.8 MB.
+- **Small groups.** 32 bytes and a header are the least a filter takes, so a
+  group of few rows has none by the rule above.
+- **Whole file.** No limit. The second review wrote a file with the default
+  target of 128 MiB and a filter on `id` alone. It had 19 groups and 10.0 MB of
+  filters, more than the 8 MiB the reader work in progress takes in one read.
+  The writer could stop at that sum, but another reader may use the rest, and
+  ours can take a part, which is R1 below. W2 waits for it.
 - **One group.** A file with a single group gains from a filter only if the
   reader asks for it. Today it asks when 2 to 1,024 groups are left after the
   bounds. The reader work in progress also asks for a single one whose column
@@ -238,6 +240,10 @@ run is worth a request only if the pages it can save cost more, so a small
 filter is never fetched alone. A group whose filter was not read stays undecided
 and is read.
 
+The same holds for a group that has no filter. Today one such group makes the
+reader leave all filters of the file alone. By the size rule above the last,
+short group of a file often has none, so R1 has to decide the groups that do.
+
 This amends the rule "never issue one speculative GET per group" of
 [02d](02d-embedded-published-reader.md): a request for one group's filter is
 allowed when it passes that comparison of costs. The rule stands for all others.
@@ -250,7 +256,10 @@ nothing. Three facts are kept apart:
 1. The order the owner wants, an Iceberg sort order of the table.
 2. The order of the rows in this file, which the writer can observe while it
    encodes. It writes `sorting_columns` per group only when that held, with the
-   direction and the place of the NULLs as they were seen.
+   direction and the place of the NULLs as they were seen. The library takes this
+   from properties set when the file is opened, the same for every group. An
+   order seen while encoding needs another way into the footer, which W3 has to
+   find first.
 3. `sort_order_id` in the manifest, only when the whole file held to an order
    of the table.
 
@@ -282,7 +291,9 @@ counts as in order by its bytes alone.
 
 R2 comes first: it needs no new file and helps every table that Spark or
 Iceberg Java wrote. Reading the page indexes, to skip pages, is reader work
-independent of the five.
+independent of the five. The column index has no exact marks at all, so page
+skipping trusts shortened bounds as R2 does and uses the same list of faulty
+releases.
 
 ## Acceptance
 
@@ -302,17 +313,17 @@ independent of the five.
    implementation of the filter, not the library that wrote it, checks the same
    bytes.
 5. **Bounded.** One distinct value, all distinct values, a group of one row, a
-   narrow `int4` column, and targets of 128 MiB (the default) and 4 GiB. With
-   the default target and a filter on a `bigint` in no order, the reader skips
-   groups by it. A filter above a quarter of its payload is in no file opened
-   after the first group showed it, and the reader leaves the ones before alone.
-   File sizes stay within the tolerance 05d has today.
+   narrow `int4` column, and targets of 128 MiB (the default) and 4 GiB. No
+   group, the first of the first file included, has a filter above a quarter of
+   its column's payload. With the default target and a filter on a `bigint` in no
+   order, the reader skips groups by it. The filters count toward the target
+   size as the groups do.
 6. **Off is off.** Without a filter option, W2 leaves files byte for byte what
    they were. W3 changes files whose rows are in order, and only their footer
    and manifest entry.
 7. **Kept.** A rewrite of a file keeps the filters the table asks for.
 8. **Cost.** Encoding time, peak memory and file size with 0, 1 and 4 filters,
-   at most three samples per arm, on the hosts 05d names.
+   at most three samples per arm, by the two-host procedure 05d links.
 
 ## Decisions of the owner, 2026-12-25
 
