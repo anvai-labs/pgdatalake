@@ -624,9 +624,12 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 The shared reader supplies the 300-second default. For example,
 `SET LOCAL lakehouse.validation_max_age = '60s'` scopes a preference to
 a transaction and `RESET` restores the inherited value. Zero requests fresh
-validation. On ordinary PostgreSQL attachments, the age controls the
-configured window in the validation-age study. A new handle continues to
-check with the provider. With the study enabled, changing the age starts a
+validation. On PostgreSQL 19 and in the fork, a plain `SELECT` within the age
+reads stored `metadata.json`, manifest lists and manifests without asking the
+object store, for at most ten minutes, until this instance sends a commit. A
+revoked storage grant can go unseen for metadata that long. Data files are
+always checked with the provider ([rule](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
+The age also chooses the configured window of the validation-age study. With the study enabled, changing the age starts a
 new study. [Lease admission and host overrides](23-reader-reuse.md#host-validation-max-age).
 
 ## 6. Metadata views (`pg_lakehouse` schema)

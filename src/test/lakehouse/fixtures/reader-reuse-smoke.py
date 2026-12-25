@@ -69,11 +69,13 @@ VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_li
 # asks the catalog for its configuration and its table". `probe_config_memory`
 # turns it on and pins what it saves. Kept table answers (spec 23 §4,
 # lakehouse.table_max_age) are off for the same reason: each walk asks the
-# catalog for its table.
+# catalog for its table. So are checks of stored metadata that stand for later
+# ones (spec 23 §6, lakehouse.validation_max_age).
 SETTINGS = {
     "lakehouse.cache_enabled": "on",
     "lakehouse.cache_catalog_config": "off",
     "lakehouse.table_max_age": "0",
+    "lakehouse.validation_max_age": "0",
     "lakehouse.read_coalescing": "off",
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",

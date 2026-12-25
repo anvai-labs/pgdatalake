@@ -16,11 +16,13 @@
 //! | anything else, then a plain fetch that succeeds | the plain fetch | dropped; never filled |
 //! | anything else, then a plain fetch that fails | that error | kept: nothing was learned |
 //!
-//! The mode cuts bytes and parse time, not requests: every stored object
-//! still costs one small request per handle that reads it.
+//! The mode cuts bytes and parse time, not requests: a stored object still
+//! costs one small request per handle that reads it, unless an earlier one
+//! still counts (`super::metadata_age`, `lakehouse.validation_max_age`).
 
 use std::sync::Arc;
 
+use super::metadata_age::{self, Proof};
 use super::store::{self, Authority, Event, Held};
 use crate::cache;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo, Validation};
@@ -93,7 +95,11 @@ fn fetch(
     match store::global().held(authority, key) {
         Held::Unqualified => plain(io, key).map(|bytes| (bytes, true)),
         Held::Absent => fetch_and_keep(io, authority, key),
-        Held::Stored { bytes, e_tag } => probe(io, authority, key, &bytes, &e_tag),
+        Held::Stored { bytes, proof, .. } if metadata_age::counts(&proof) => {
+            store::record(Event::Skip);
+            Ok((copy_validated(&bytes), false))
+        }
+        Held::Stored { bytes, e_tag, .. } => probe(io, authority, key, &bytes, &e_tag),
     }
 }
 
@@ -119,6 +125,7 @@ fn fetch_and_keep(
     authority: &Authority,
     key: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
+    let proof = metadata_age::asking();
     let (bytes, meta) = whole(io, key)?;
     if let Some(e_tag) = meta
         .e_tag
@@ -129,6 +136,7 @@ fn fetch_and_keep(
             key,
             Arc::from(bytes.as_slice()),
             Arc::from(e_tag.as_str()),
+            proof,
         );
     }
     Ok((bytes, true))
@@ -154,6 +162,7 @@ fn accepted(
     bytes: &[u8],
     e_tag: &str,
     len: u64,
+    proof: Proof,
     reply: Result<(Vec<u8>, ObjectMetadata), StorageError>,
 ) -> Result<bool, StorageError> {
     match reply {
@@ -166,6 +175,7 @@ fn accepted(
             // The ledger counts the matched response even if a prior
             // manifest later fails and this body is never consumed.
             store::record(Event::Reuse);
+            store::global().prove(authority, key, e_tag, proof);
             return Ok(true);
         }
         Err(StorageError::Precondition(_)) if store::prefix_enabled() => {}
@@ -197,20 +207,23 @@ fn probe(
         // No reliance on 304, which can precede a provider's body permission check.
         let prefix = store::prefix_enabled();
         let len = crate::ValidationProbe::from_prefix(prefix).bytes(bytes.len() as u64);
+        let proof = metadata_age::asking();
         let reply = if prefix {
             io.read(io.validate_prefix(key, len, e_tag))
         } else {
             io.get_range_with_meta(key, 0, len)
         };
-        if accepted(authority, key, bytes, e_tag, len, reply)? {
+        if accepted(authority, key, bytes, e_tag, len, proof, reply)? {
             return Ok((copy_validated(bytes), false));
         }
         return fetch_and_keep(io, authority, key);
     }
     store::record(Event::Probe);
+    let proof = metadata_age::asking();
     match io.validate(key, e_tag) {
         Ok(Validation::NotModified) => {
             store::record(Event::Reuse);
+            store::global().prove(authority, key, e_tag, proof);
             Ok((copy_validated(bytes), false))
         }
         // The object is another one now: the 206 names its validator and
@@ -272,9 +285,16 @@ fn refetch(
     tag: &str,
     size: u64,
 ) -> Result<(Vec<u8>, bool), StorageError> {
+    let proof = metadata_age::asking();
     let fetched = match io.get_bytes_with_meta(key, Some(tag)) {
         Ok((bytes, meta)) if bytes.len() as u64 == size && meta.e_tag.as_deref() == Some(tag) => {
-            store::global().insert(authority, key, Arc::from(bytes.as_slice()), Arc::from(tag));
+            store::global().insert(
+                authority,
+                key,
+                Arc::from(bytes.as_slice()),
+                Arc::from(tag),
+                proof,
+            );
             store::record(Event::Discard);
             return Ok((bytes, true));
         }

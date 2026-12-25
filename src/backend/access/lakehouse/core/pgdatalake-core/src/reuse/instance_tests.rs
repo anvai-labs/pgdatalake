@@ -568,6 +568,7 @@ fn a_reader_holding_the_payload_keeps_its_credit_until_the_last_drop() {
         "object",
         std::sync::Arc::from(b"0123456789".as_slice()),
         std::sync::Arc::from("\"12345678901234567890123456789012\""),
+        crate::reuse::metadata_age::asking(),
     );
     assert_eq!(server.memory()["records"], 1);
     let Held::Stored { bytes: reader, .. } = store.held(&authority, "object") else {

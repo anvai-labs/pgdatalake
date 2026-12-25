@@ -11,6 +11,7 @@ pub(crate) mod authority;
 pub(crate) mod config_cache;
 pub(crate) mod identity;
 pub(crate) mod inventory;
+pub(crate) mod metadata_age;
 pub(crate) mod meter;
 #[cfg(feature = "host-integration")]
 pub(crate) mod scope;

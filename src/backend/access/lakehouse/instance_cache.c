@@ -116,6 +116,7 @@ assign_validation_age_shadow(bool enabled, void *extra)
 static void
 assign_validation_max_age(int seconds, void *extra)
 {
+	pg_datalake_metadata_max_age_set(seconds);
 	if (validation_age_shadow && seconds != validation_max_age)
 		pg_datalake_validation_shadow_configure(true, seconds);
 }
@@ -232,8 +233,11 @@ lakehouse_instance_cache_guc_init(void)
 							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
 	DefineCustomIntVariable("lakehouse.validation_max_age",
-							"Maximum age of a successful retained-data validation, in seconds.",
-							"Zero requests fresh validation. Plain foreign tables have no host-issued access lease; the shadow study measures this window.",
+							"How long an earlier check of stored table metadata stands for a new one, in seconds.",
+							LAKEHOUSE_IF_ANSWERS_KEPT("Within it a SELECT that may use kept table answers reads stored metadata.json, manifest lists and manifests without asking the object store, "
+													  "for at most ten minutes. Any commit this instance sends ends every check at once; a revoked storage grant can go unseen for metadata for this long. "
+													  "Zero asks for each. ")
+							"Data files are always checked. The validation age study measures this window.",
 							&validation_max_age, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
 							0, INT_MAX, PGC_USERSET, GUC_UNIT_S, NULL, assign_validation_max_age, NULL);
 	DefineCustomBoolVariable("lakehouse.validation_age_shadow",

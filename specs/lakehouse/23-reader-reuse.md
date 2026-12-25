@@ -277,7 +277,7 @@ I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
 (§9; spec 21's Superseded section has the entry), and so did
 `lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
-there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). I4 binds every later setting.
+there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). `lakehouse.validation_max_age` left it for table metadata on 2026-12-24, by the owner's decision of 2026-12-22, and departs from I1 for those objects within the age ([§6](#checks-that-count-for-a-while--2026-12-24)). I4 binds every later setting.
 
 Three rules make the reuse tiers satisfy them:
 
@@ -1027,8 +1027,8 @@ runs on a cluster of its own, and `fdw-direct-write-check.py`, whose
 lost-reply case holds too, runs after every fixture that needs a kept
 answer.
 
-What remains: the metadata objects read at a kept pointer are still
-validated (§6) when `lakehouse.validation_max_age` does not cover them.
+The metadata objects read at a kept pointer are validated ([§6](#checks-that-count-for-a-while--2026-12-24))
+when `lakehouse.validation_max_age` does not cover them.
 The executor batch is still the next step for a first statement.
 [Table answers](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/table_answers.rs) ·
 [Epoch](../../src/backend/access/lakehouse/catalog_epoch.c)
@@ -1230,6 +1230,41 @@ into a proof. Denied and missing objects evict
 and fail. Propagate interruption and transport errors. No stale fallback.
 Keep the default one-byte `auto`, explicit 304 `validate`, `off`, cache
 disablement, admission and eviction policies unchanged.
+
+### Checks that count for a while · 2026-12-24
+
+Within `lakehouse.validation_max_age` (300 seconds by default) of the last
+request that showed a stored metadata object current, a read serves the
+stored bytes and sends no request. It covers `metadata.json`, manifest lists
+and manifests, in every `lakehouse.reuse_metadata` mode. Data files are not
+covered: each handle still checks them with the provider.
+
+A check counts only while all of these hold.
+
+- **It is young enough.** The age runs from the moment before the request was
+  sent, a fetch or a validation. A read it saved does not renew it. The age
+  used is at most ten minutes, the ceiling of `lakehouse.table_max_age`.
+- **This instance has sent no commit since.** The write epoch of §4 ends
+  every check, and a commit of unknown outcome holds them off as it holds
+  table answers off.
+- **The statement may use a kept answer** (§4, "A kept answer serves a plain
+  `SELECT` only"). Writes, and what reads beside a transaction's own writes,
+  ask for every object.
+- **It was made for the same storage credentials, endpoint and key.**
+- **No statement has failed since, and no kept answer was dropped for not
+  serving.** Changing the setting ends them too.
+
+The catalog's answer still decides which metadata is read, so a new pointer
+is followed at once. What the setting costs is that a revoked storage grant
+is not seen for metadata until the age has passed (I1): a statement that
+needs metadata alone, such as a count the manifests answer, still succeeds.
+One that reads a data file is refused at once, as before. `metadata.json` rewritten in
+place under one name, which Iceberg does not do, is seen as late.
+
+Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
+write epoch (§4) and always ask. `validations_skipped` in
+`lakehouse.request_stats()` counts the requests not sent.
+[Rule](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/metadata_age.rs)
 
 ### Bounded manifest validation
 
@@ -1821,10 +1856,11 @@ Embedded Python accepts `ReaderCache(..., validation_max_age=seconds)`,
 budget. PostgreSQL exposes `lakehouse.validation_max_age` with ordinary
 system, role, session and transaction-local settings. Its default comes from
 the same core constant. The ordinary FDW and managed adapters have no
-host-issued data access lease. On them the setting selects the additional
+host-issued data access lease. On them the setting decides how long a check
+of table metadata counts ([§6](#checks-that-count-for-a-while--2026-12-24)), and selects the additional
 `hits_configured` and `conflicts_configured` window in the optional study;
-provider checks still run. A numeric preference alone never authorizes
-cross-statement data reuse.
+provider checks of data still run. A numeric preference alone never authorizes
+cross-statement reuse of data files.
 
 [Core policy and grant](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validation_lease.rs) ·
 [SQL setting](02-sql-surface.md#validation-max-age)
@@ -2455,6 +2491,17 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-24
+
+Until this date `lakehouse.validation_max_age` changed no request on an
+ordinary PostgreSQL attachment: it only chose a window of the validation-age
+study, and "A numeric preference alone never authorizes cross-statement data
+reuse" covered metadata too. §6's "one small request per handle" for every
+stored metadata object held in every statement. Both still hold with the
+setting at zero, and for data files at any setting. For metadata the owner
+decided otherwise on 2026-12-22: at 300 seconds by default a recent check
+stands for a new one ([§6](#checks-that-count-for-a-while--2026-12-24)).
 
 ## Superseded · 2026-12-22
 

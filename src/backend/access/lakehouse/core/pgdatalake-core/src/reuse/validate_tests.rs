@@ -46,6 +46,7 @@ fn ledger(
         validated_reuses,
         invalidated_discards,
         auth_failures,
+        ..Counters::default()
     }
 }
 
@@ -502,7 +503,7 @@ fn a_replaced_object_is_fetched_again_and_replaces_its_entry() {
     );
     assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
     match held(&origin, METADATA) {
-        Held::Stored { bytes, e_tag } => {
+        Held::Stored { bytes, e_tag, .. } => {
             assert_eq!(&*bytes, second.as_slice());
             assert_eq!(&*e_tag, test_origin::etag(&second));
         }
@@ -834,6 +835,7 @@ fn a_probe_to_an_unreachable_provider_counts_with_no_exchange() {
         &key(MANIFEST),
         Arc::from(bytes.as_slice()),
         Arc::from(e_tag.as_str()),
+        crate::reuse::metadata_age::asking(),
     );
     let store = object_store::aws::AmazonS3Builder::new()
         .with_bucket_name("fixture")

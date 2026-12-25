@@ -202,3 +202,14 @@ decided every read before (spec 21 I1). A 401 or 403 on that probe fails the
 statement and drops the entry; a 404 does the same as not-found; an answer
 that is not a validator's never serves stored bytes. With the setting off
 (default) nothing crosses a statement.
+
+*(Amended 2026-12-24.)* On PostgreSQL 19 and in the fork a recent answer of
+the provider stands for a new one within `lakehouse.validation_max_age` (300
+seconds by default, ten minutes at most in effect), for the same credentials
+and for plain `SELECT`s only
+([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
+A storage grant revoked meanwhile is therefore seen late for metadata objects:
+a statement may still learn a table's schema, file names and column bounds
+from stored bytes, and a result that metadata alone answers. Data files are
+still decided by the provider for every handle. Set the age to zero where a
+revocation must take effect in the next statement.

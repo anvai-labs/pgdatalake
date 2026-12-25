@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use super::metadata_age::Proof;
 pub(crate) use crate::storage::identity::Authority;
 
 /// What a statement may reuse from earlier statements (spec 23 §6). `root`,
@@ -163,6 +164,8 @@ impl std::ops::Deref for Funded {
 struct Entry {
     bytes: Funded,
     e_tag: Arc<str>,
+    /// The last request that showed the bytes current.
+    proof: Proof,
     tick: u64,
 }
 
@@ -199,7 +202,12 @@ pub(crate) enum Held {
     Unqualified,
     /// The bytes, and the strong `ETag` they were served with. The credit
     /// that funds them goes back when the last holder lets go.
-    Stored { bytes: Funded, e_tag: Arc<str> },
+    Stored {
+        bytes: Funded,
+        e_tag: Arc<str>,
+        /// The last request that showed the bytes current.
+        proof: Proof,
+    },
 }
 
 /// A bounded per-backend store of metadata objects, evicting the entry used
@@ -257,6 +265,7 @@ impl Store {
                 Held::Stored {
                     bytes: entry.bytes.clone(),
                     e_tag: Arc::clone(&entry.e_tag),
+                    proof: entry.proof,
                 }
             }
             None => Held::Absent,
@@ -276,6 +285,7 @@ impl Store {
         key: &str,
         bytes: Arc<[u8]>,
         e_tag: Arc<str>,
+        proof: Proof,
     ) {
         use crate::memory::front::Credit;
         let entry_key = EntryKey::new(authority, key);
@@ -325,10 +335,22 @@ impl Store {
             Entry {
                 bytes: Funded::new(bytes, budget),
                 e_tag,
+                proof,
                 tick,
             },
         );
         inner.used += cost;
+    }
+
+    /// The provider showed the bytes held under `e_tag` current. An entry
+    /// replaced meanwhile keeps its own proof.
+    pub(crate) fn prove(&self, authority: &Authority, key: &str, e_tag: &str, proof: Proof) {
+        let mut inner = self.lock();
+        if let Some(entry) = inner.map.get_mut(&EntryKey::new(authority, key)) {
+            if &*entry.e_tag == e_tag {
+                entry.proof = proof;
+            }
+        }
     }
 
     /// Drop what is held for `key`, if anything. Returns whether there was
@@ -467,6 +489,9 @@ pub struct Counters {
     pub invalidated_discards: u64,
     /// Probes answered 401 or 403. The entry is dropped and the read denied.
     pub auth_failures: u64,
+    /// Stored metadata served without a probe, an earlier one still counting
+    /// (`lakehouse.validation_max_age`).
+    pub validations_skipped: u64,
 }
 
 impl Counters {
@@ -476,6 +501,7 @@ impl Counters {
             Event::Reuse => self.validated_reuses += 1,
             Event::Discard => self.invalidated_discards += 1,
             Event::Denial => self.auth_failures += 1,
+            Event::Skip => self.validations_skipped += 1,
         }
     }
 
@@ -490,17 +516,21 @@ impl Counters {
                 .invalidated_discards
                 .saturating_sub(reset_at.invalidated_discards),
             auth_failures: self.auth_failures.saturating_sub(reset_at.auth_failures),
+            validations_skipped: self
+                .validations_skipped
+                .saturating_sub(reset_at.validations_skipped),
         }
     }
 }
 
-/// What one probe came to.
+/// What one probe came to, or that none was needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     Probe,
     Reuse,
     Discard,
     Denial,
+    Skip,
 }
 
 #[derive(Default)]

@@ -4076,6 +4076,9 @@ pub struct PgDatalakeRequestStats {
     /// Table answers kept across statements that a lookup used instead of
     /// a load-table request (spec 23 §4, `lakehouse.table_max_age`).
     pub table_answers_used: u64,
+    /// Stored metadata served without a probe (spec 23 §6,
+    /// `lakehouse.validation_max_age`).
+    pub validations_skipped: u64,
 }
 
 impl PgDatalakeRequestStats {
@@ -4096,6 +4099,7 @@ impl PgDatalakeRequestStats {
             auth_failures: reuse.auth_failures,
             // The export fills this in too.
             table_answers_used: 0,
+            validations_skipped: reuse.validations_skipped,
         }
     }
 }
@@ -4346,6 +4350,22 @@ pub const PG_DATALAKE_STATEMENT_TABLES_MAX: i32 = 256;
 pub extern "C" fn pg_datalake_table_answers_max_age_set(seconds: i32) {
     contained("table answer age", (), || {
         crate::reuse::table_answers::set_max_age(std::time::Duration::from_secs(
+            u64::try_from(seconds).unwrap_or(0),
+        ));
+    });
+}
+
+/// How long this backend takes an earlier check of a stored metadata object
+/// for a new one (spec 23 §6; `lakehouse.validation_max_age`), at most the
+/// ceiling of `lakehouse.table_max_age`. Zero always asks the provider.
+///
+/// # Safety
+/// No pointers; always safe.
+#[cfg(feature = "host-integration")]
+#[no_mangle]
+pub extern "C" fn pg_datalake_metadata_max_age_set(seconds: i32) {
+    contained("metadata validation age", (), || {
+        crate::reuse::metadata_age::set_max_age(std::time::Duration::from_secs(
             u64::try_from(seconds).unwrap_or(0),
         ));
     });
@@ -8705,6 +8725,7 @@ mod tests {
                 validated_reuses: 5,
                 invalidated_discards: 6,
                 auth_failures: 7,
+                validations_skipped: 9,
             },
             8,
         );
@@ -8717,9 +8738,10 @@ mod tests {
                 stats.validate_gets,
                 stats.validated_reuses,
                 stats.invalidated_discards,
-                stats.auth_failures
+                stats.auth_failures,
+                stats.validations_skipped
             ),
-            (1, 2, 3, 8, 4, 5, 6, 7)
+            (1, 2, 3, 8, 4, 5, 6, 7, 9)
         );
     }
 

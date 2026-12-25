@@ -176,6 +176,12 @@ fn open() -> bool {
     if !crate::reuse::scope::sharing_now() {
         return false;
     }
+    instance_open()
+}
+
+/// Whether this instance's commits can be told, and none of unknown outcome
+/// is being waited for.
+pub(crate) fn instance_open() -> bool {
     match HOOKS.get() {
         // the host's read returns a value no answer matches while held
         Some(_) => true,
@@ -268,6 +274,7 @@ impl Kept {
 /// for what a kept answer lacks (a column replaced under its old name), and
 /// the next one must not fail for the same reason.
 pub(crate) fn clear_all() {
+    super::metadata_age::end_all();
     KEPT.with(|map| map.borrow_mut().clear());
 }
 
@@ -379,6 +386,7 @@ pub(crate) fn holds(key: &[u8; 32]) -> bool {
 /// Drop the answer kept for `key`: its pointer could not be read, or the
 /// catalog refused or did not know the table.
 pub(crate) fn forget(key: &[u8; 32]) {
+    super::metadata_age::end_all();
     KEPT.with(|map| {
         map.borrow_mut().remove(key);
     });
