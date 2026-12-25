@@ -58,6 +58,18 @@ impl SigV4 {
 const AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 const AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 
+impl SigV4 {
+    /// The session token without white space at its ends; an empty or blank
+    /// one is no token, and is neither signed nor sent.
+    fn session_token(&self) -> Option<&str> {
+        self.credentials
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    }
+}
+
 impl RequestAuthorizer for SigV4 {
     fn headers(
         &self,
@@ -74,7 +86,7 @@ impl RequestAuthorizer for SigV4 {
 
         // The headers that are signed, in the order of their names.
         let mut signed = vec![("host", host), ("x-amz-date", stamp.clone())];
-        if let Some(token) = &self.credentials.session_token {
+        if let Some(token) = self.session_token() {
             // signed with each run of white space as one space
             signed.push((
                 "x-amz-security-token",
@@ -138,13 +150,10 @@ impl RequestAuthorizer for SigV4 {
                 )?,
             ),
         ];
-        if let Some(token) = &self.credentials.session_token {
+        if let Some(token) = self.session_token() {
             headers.push((
                 AMZ_SECURITY_TOKEN,
-                secret(
-                    token.trim().to_string(),
-                    "the session token is not header text",
-                )?,
+                secret(token.to_string(), "the session token is not header text")?,
             ));
         }
         Ok(headers)
@@ -443,6 +452,27 @@ mod tests {
         );
     }
 
+    // An empty or blank session token is no token: the signature is the one
+    // without it, and no token header is sent.
+    #[test]
+    fn a_blank_session_token_is_no_token() {
+        let url = "https://glue.us-east-1.amazonaws.com/iceberg/v1/config";
+        let without = authorization(&signer("glue", None, EXAMPLE), "GET", url, b"");
+        for blank in ["", "  \t"] {
+            let with = signer("glue", Some(blank), EXAMPLE);
+            assert_eq!(authorization(&with, "GET", url, b""), without);
+            let url = reqwest::Url::parse(url).unwrap();
+            let sent = with
+                .headers(&RequestView {
+                    method: "GET",
+                    url: &url,
+                    body: b"",
+                })
+                .unwrap();
+            assert!(sent.iter().all(|(name, _)| name != "x-amz-security-token"));
+        }
+    }
+
     #[test]
     fn a_clock_before_1970_is_refused() {
         let early = SigV4::at(
@@ -537,6 +567,16 @@ mod tests {
                     body,
                 };
                 seen.push(received);
+            }
+            // a request too many shows up as one more line
+            if let Ok(Some(extra)) = server.recv_timeout(Duration::from_millis(300)) {
+                seen.push(Received {
+                    line: format!("{} {} extra", extra.method(), extra.url()),
+                    host: String::new(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+                let _ = extra.respond(tiny_http::Response::from_string("{}"));
             }
             seen
         });

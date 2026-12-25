@@ -51,8 +51,9 @@ What the signer does and does not do:
 
 - It signs the method, the path as sent with each run of slashes as one and encoded once more, the query as sent in sorted order, the `host`, `x-amz-date` and (for a temporary credential) `x-amz-security-token` headers, and the SHA-256 of the body. It adds no `x-amz-content-sha256` header.
 - It is checked against the published signing key and the `get-vanilla` and `post-vanilla` requests of the AWS test suite, against six requests signed by botocore, and by an origin that signs again what it received at every request site.
+- An empty or blank session token is no token: it is neither signed nor sent.
 - It takes the credentials it is given. It reads no environment, file or instance metadata and refreshes nothing; a credential that expires fails at the catalog.
-- A query value is signed as the HTTP client sends it: a space as `+`, a `~` as `%7E`, a `*` as itself. A value with one of those three, which the list request's page token could hold, is not qualified against AWS.
+- A query value is signed as sent. The list request's page token is the one value the HTTP client encodes itself: a space as `+`, a `~` as `%7E`, a `*` as itself. A page token with one of those three is not qualified against AWS.
 - A redirect the client follows carries the first request's signature.
 - A header the authorizer adds takes the place of one of that name: an endpoint with a user name and password sends no `Basic` authorization beside it.
 - The scoped reader's metadata-pointer request (`ScopedCatalogReader`) still takes a bearer token only.

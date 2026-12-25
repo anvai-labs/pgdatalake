@@ -92,13 +92,31 @@ fn not_in_memory() -> RestError {
 /// `request` with the headers its authorizer adds, each in place of a header
 /// of that name the request already had. Everything a signature covers must
 /// be set on the builder before this call. A request that does not build
-/// fails with the client's own text, as it did at send.
+/// fails with the client's own text, its URL included, as the sites that
+/// call this printed it at send.
 pub(crate) fn authorized(
     auth: &dyn RequestAuthorizer,
     request: reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::RequestBuilder, RestError> {
+    authorized_as(auth, request, |e| e.to_string())
+}
+
+/// [`authorized`] for the commit, whose errors never carried the URL.
+#[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
+pub(crate) fn authorized_without_url(
+    auth: &dyn RequestAuthorizer,
+    request: reqwest::blocking::RequestBuilder,
+) -> Result<reqwest::blocking::RequestBuilder, RestError> {
+    authorized_as(auth, request, |e| e.without_url().to_string())
+}
+
+fn authorized_as(
+    auth: &dyn RequestAuthorizer,
+    request: reqwest::blocking::RequestBuilder,
+    unbuilt: impl FnOnce(reqwest::Error) -> String,
+) -> Result<reqwest::blocking::RequestBuilder, RestError> {
     let (client, built) = request.build_split();
-    let mut built = built.map_err(|e| RestError::Http(e.to_string()))?;
+    let mut built = built.map_err(|e| RestError::Http(unbuilt(e)))?;
     let body = match built.body() {
         Some(body) => body.as_bytes().ok_or_else(not_in_memory)?,
         None => &[],
@@ -994,11 +1012,69 @@ mod tests {
         assert_eq!(sent, ["Bearer tok-123"]);
         assert!(sent[0].is_sensitive());
 
+        // a request that does not build: the client's text, with the URL
+        // for every site but the commit
         let refused = authorized(&auth, client.get("catalog.test:8181/v1/config")).unwrap_err();
         assert!(
-            matches!(&refused, RestError::Http(text) if text.starts_with("builder error")),
+            matches!(&refused, RestError::Http(text)
+                if text == "builder error for url (catalog.test:8181/v1/config)"),
             "{refused}"
         );
+        let refused =
+            authorized_without_url(&auth, client.get("catalog.test:8181/v1/config")).unwrap_err();
+        assert!(
+            matches!(&refused, RestError::Http(text) if text == "builder error"),
+            "{refused}"
+        );
+
+        // a token that is not header text
+        let refused = authorized(
+            &Bearer(Box::new(StaticToken("a\nb".into()))),
+            client.get("http://catalog.test/v1/config"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&refused, RestError::Http(text)
+                if text == "token provider: the token is not header text"),
+            "{refused}"
+        );
+
+        // a body that is not in memory
+        let refused = authorized(
+            &auth,
+            client
+                .post("http://catalog.test/v1/x")
+                .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+                    b"body".to_vec(),
+                ))),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&refused, RestError::Http(text)
+                if text == "a request body that is not in memory cannot be authorized"),
+            "{refused}"
+        );
+    }
+
+    /// The asynchronous client replaces a header as the blocking one does.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn the_asynchronous_client_replaces_a_header_too() {
+        let auth = Bearer(Box::new(StaticToken("tok-123".into())));
+        let request = authorized_async(
+            &auth,
+            reqwest::Client::new().get("http://user:pass@catalog.test/v1/config"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let sent: Vec<_> = request
+            .headers()
+            .get_all(reqwest::header::AUTHORIZATION)
+            .iter()
+            .collect();
+        assert_eq!(sent, ["Bearer tok-123"]);
+        assert!(sent[0].is_sensitive());
     }
 
     /// Mock of `GET /v1/config` on an in-process server (doc 10 §1: no

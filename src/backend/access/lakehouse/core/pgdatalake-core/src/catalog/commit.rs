@@ -615,7 +615,7 @@ impl PostCommit for RestCatalog {
         url: &str,
         payload: Vec<u8>,
     ) -> Result<CommitTableResponse, RestError> {
-        let sent = super::rest::authorized(
+        let sent = super::rest::authorized_without_url(
             &*self.auth,
             self.commit_client()?
                 .post(url)
