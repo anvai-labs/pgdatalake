@@ -26,12 +26,15 @@ the cut's selection and its last fetch.
 
 The contract covers the capture-bound managed cut. The plain managed base
 read — a session-backed managed table with no capture binding, not a staged
-one, which installs at its first fetch — opens its session and plan at scan
+one, see below — opens its session and plan at scan
 begin and its data objects per task through the last fetch (`tableam.c`),
 is parallel-capable, and has the same exposure; it is a separate slice, and
-the leader-only rule below does not protect it. The staged managed read,
-which installs at its first fetch and reads `base_snapshot_id` — a pin that
-can lag `main` — is exposed too (`tableam.c`, `install_staged_read`). An FDW
+the leader-only rule below does not protect it. The staged managed read
+is exposed too (`tableam.c`, `install_staged_read`). It reads
+`base_snapshot_id`, a pin that can lag `main`, and installs at its first
+fetch, or, for a parallel read, when the leader sizes the shared state. Since
+2026-12-25 it is parallel-capable as well, so the leader-only rule does not
+protect it either. An FDW
 read, pinned or
 unpinned, has the same exposure: a pinned one names its snapshot explicitly
 (`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current

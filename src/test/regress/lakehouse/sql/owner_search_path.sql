@@ -70,6 +70,19 @@ SELECT 1::oid = 1 AS trapped;
 -- a grantee of a view reads the table through it
 SELECT id, val FROM path_v ORDER BY id;
 SELECT pg_catalog.count(*) FROM path_v;
+-- and so do parallel workers, which claim segments by their ids (a machine
+-- with fewer than three CPUs reads serially, so no plan is shown)
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET enable_seqscan = off;
+SET parallel_leader_participation = off;
+SELECT id, val FROM path_v ORDER BY id;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+RESET enable_seqscan;
+RESET parallel_leader_participation;
 SHOW search_path;
 
 -- the owner of a table: write, read, count, a column change that is refused,

@@ -235,13 +235,14 @@ today; delta merges are append-only and cannot disturb file identity.
 **Columns and conditions (2026-12-25).** The plan narrows (a) as it does for a
 direct-write table: only the columns named are read, and files and row groups
 that the predicate excludes are skipped. Rows of (b) are decoded for those
-columns, and rows of (b) and (c) meet the conditions in the executor. The scan
-stays serial: the process that opens it reads (b), and only that process has (c)
+columns, and rows of (b) and (c) meet the conditions in the executor. Parallel
+workers share out the files of (a) and the segments of (b); a transaction with
+rows of (c) in the table reads it serially, as only its own process has them
 ([spec 22](22-managed-vs-fdw-shapes.md), `managed-staged-scan-check.py`).
 
 **Implementation (2026-12-04, #149).** A staged scan — a table-level
 `WITH (write_mode='staged')` or the session GUC — installs its view at the first
-row: `install_staged_read` reads, under the scan's REGISTERED snapshot (the
+row, and a parallel read when it sizes its shared state: `install_staged_read` reads, under the scan's REGISTERED snapshot (the
 managed cut's precedent — in READ COMMITTED a fresh snapshot taken at the first
 row would break cursor semantics and per-statement cross-table consistency),
 the relation's published base — `managed_tables.base_snapshot_id` since
