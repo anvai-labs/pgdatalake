@@ -1,0 +1,1856 @@
+{
+ "date": "2026-12-25",
+ "what": "Row count and typed digest of each TPC-DS statement on Iceberg foreign tables against native copies of the same rows, stock PostgreSQL 19",
+ "build": {
+  "postgresql": "19.0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "lakehouse_stock_package": "0.1-fdw built from lakehouse-dev 345f0db7b942d9243a17c36d2a2292e6349df359"
+ },
+ "session_settings": {
+  "max_parallel_workers_per_gather": 2,
+  "work_mem": "256MB",
+  "jit": "off"
+ },
+ "digest": "scripts/perf/pinned_receipt.py result_digest: SHA-256 over the sorted rows with their multiplicities and decoded scalar types",
+ "statements": 103,
+ "equal_at_sf10": 95,
+ "equal_at_sf1_only": 8,
+ "differing": 0,
+ "sf10_snapshot_ids_before": {
+  "call_center": "4083824742173127210",
+  "catalog_page": "370344863866477970",
+  "catalog_returns": "78187580099251117",
+  "catalog_sales": "1016580327535227548",
+  "customer": "4729625969012059599",
+  "customer_address": "2302188698582503303",
+  "customer_demographics": "7804384206197382274",
+  "date_dim": "4331476042592330844",
+  "household_demographics": "7174936470916228749",
+  "income_band": "7134245223515424962",
+  "inventory": "2596033857488900221",
+  "item": "3689458578731196815",
+  "promotion": "1331939337897206289",
+  "reason": "2958194243440652317",
+  "ship_mode": "1782321225831312243",
+  "store": "2947563152956253264",
+  "store_returns": "6174734757306391082",
+  "store_sales": "4463670873295696396",
+  "time_dim": "7071667606722235831",
+  "warehouse": "2605855826461065131",
+  "web_page": "2820232633518758817",
+  "web_returns": "8898703620189360826",
+  "web_sales": "9170420233320273276",
+  "web_site": "5470357211137517483"
+ },
+ "native_row_counts": {
+  "sf10": {
+   "call_center": 24,
+   "catalog_page": 12000,
+   "catalog_returns": 1439749,
+   "catalog_sales": 14401261,
+   "customer": 500000,
+   "customer_address": 250000,
+   "customer_demographics": 1920800,
+   "date_dim": 73049,
+   "household_demographics": 7200,
+   "income_band": 20,
+   "inventory": 133110000,
+   "item": 102000,
+   "promotion": 500,
+   "reason": 75,
+   "ship_mode": 30,
+   "store": 102,
+   "store_returns": 2875432,
+   "store_sales": 28800991,
+   "time_dim": 86400,
+   "warehouse": 10,
+   "web_page": 200,
+   "web_returns": 719217,
+   "web_sales": 7197566,
+   "web_site": 42
+  },
+  "sf1": {
+   "call_center": 6,
+   "catalog_page": 11718,
+   "catalog_returns": 144067,
+   "catalog_sales": 1441548,
+   "customer": 100000,
+   "customer_address": 50000,
+   "customer_demographics": 1920800,
+   "date_dim": 73049,
+   "household_demographics": 7200,
+   "income_band": 20,
+   "inventory": 11688966,
+   "item": 18000,
+   "promotion": 300,
+   "reason": 35,
+   "ship_mode": 30,
+   "store": 12,
+   "store_returns": 287867,
+   "store_sales": 2880404,
+   "time_dim": 86400,
+   "warehouse": 5,
+   "web_page": 60,
+   "web_returns": 71654,
+   "web_sales": 719384,
+   "web_site": 30
+  }
+ },
+ "queries": [
+  {
+   "file": "query1",
+   "sql_sha256": "85ad09031d1f4d3768f241b784304a9c13585d1a470a78cee97be9da71d08e58",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 100,
+   "digest": "ff62d0096c3ee66df61e59f5556a6af340b4afcd406d9b8c51dd89b8572d896d",
+   "types": [
+    25
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "complete"
+  },
+  {
+   "file": "query2",
+   "sql_sha256": "dafd37ccffa75b466bfd38050670d1d73d18fee7bf7ae0cd6e295ed69615364d",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 2513,
+   "digest": "3babe8a08e5020877daeab594f03a9b67935c4c384d03d14c620ffa5069ba31a",
+   "types": [
+    20,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query3",
+   "sql_sha256": "776cf030176fd12fe832f27d8e8497d28c8368713d9f4cf488cdc759f8a2f3f9",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 67,
+   "digest": "0d7f2944f21aa0788a0c5f566a780045630b0519857691d02e663c5d1ed2480a",
+   "types": [
+    20,
+    20,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query4",
+   "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 7,
+   "digest": "60ed8db1691b0d5f0ffe493cecac2cc37f073f8d41f15157ff44e9c6da5bc6f1",
+   "types": [
+    25,
+    25,
+    25,
+    25
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "no complete result"
+  },
+  {
+   "file": "query5",
+   "sql_sha256": "bcc6c2aaee81ee3e80f239e87e9c8d9cb45a43674f47348b4f2623895a27e590",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "155ccfcc6bd35572679f34e8d9d105d571c3abc8484aea7dea56f6fd747a5eaa",
+   "types": [
+    25,
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query6",
+   "sql_sha256": "432b3767e4297c13adf887569d8b7504eab68f43e913c066f19cb85053312eb6",
+   "compared_at": "SF10",
+   "native_result_from": "second native pass",
+   "rows": 51,
+   "digest": "decc36b35f32d56fda5b71bfb0a9c8e7dcad19fe6a3892f658742ec79bf861ec",
+   "types": [
+    25,
+    20
+   ]
+  },
+  {
+   "file": "query7",
+   "sql_sha256": "31f782ae0d0754ee6bc8bf8abe2d40c0b9433b60bd6d7a67cf0f9d10270991b6",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "30bc6b5e65df57431053ac202ed51f796b6699a88c32493fe6b9fb6c1deb4e4e",
+   "types": [
+    25,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query8",
+   "sql_sha256": "aafc07059a27d1bc035581847426ac73e2c6cca0c54b3f416c5618b46b45fc08",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "5c860b50ca659564ff1eee19ab8821deb7553e856b9effc2be46479b66eb0220",
+   "types": [
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query9",
+   "sql_sha256": "fb892473264a1981ca149891e465ff33e275bb0e429677f9a3d1a2d8762f7aaf",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "8891038606534adc3d2832ffddeab09fea8decd1c1ba7aef5044237b9d27ef16",
+   "types": [
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query10",
+   "sql_sha256": "5b4174457be86ed34386445d2bd29d0c7dddb097adfb93e23b2a7fb6656f81d2",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 36,
+   "digest": "9c608422cd2fed21cf3acbcf6052878b220cedf5e74ccd34b8428552f3a86b78",
+   "types": [
+    25,
+    25,
+    25,
+    20,
+    20,
+    20,
+    25,
+    20,
+    20,
+    20,
+    20,
+    20,
+    23,
+    20
+   ]
+  },
+  {
+   "file": "query11",
+   "sql_sha256": "db89ac8c3f05007716aa62b907ea10de589987d51803bd09300e22fb192fde80",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 99,
+   "digest": "609089dee4fd1ebc637d569c01290ba3efb416829cc3675738234a1248fa352b",
+   "types": [
+    25,
+    25,
+    25,
+    25
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "no complete result"
+  },
+  {
+   "file": "query12",
+   "sql_sha256": "52984ed249fc23e60cd6eb9a416625297cedae9fd005d4f21600c4da75aacb06",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "7be2324f23a9632e961723e0995a2eed7ce1810e60e931d95d3cc1c829658215",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query13",
+   "sql_sha256": "79d2d7bc0d44d38da6f8fb8c843dd28cf3e0a960520ad919f124a6d10d6cf8a5",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "bb3a170746172c4fe02b2c39c287017a1906d243084bec73175b19c0255d1af5",
+   "types": [
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query14",
+   "sql_sha256": "e6ade4090bb274de2b7bb55f587376379a81a6030194bb70c7ca2188873ca274",
+   "compared_at": "SF10",
+   "native_result_from": "second native pass",
+   "rows": 100,
+   "digest": "fb7b4f3e2e3d86a1f263fad94af1dced939a287a7ce2fbebf842eae90bd3375d",
+   "types": [
+    25,
+    20,
+    20,
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query15",
+   "sql_sha256": "e96164f2dec49d80118e20cbc0dfbaafcee5ceb8c2b59abd5c0ca584ceeb85a7",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 second native pass",
+   "rows": 100,
+   "digest": "50d2f9934dc9f165c404bca160b779343fd916468dde0532ca66ef1135bc09ec",
+   "types": [
+    25,
+    20,
+    20,
+    20,
+    1700,
+    20,
+    25,
+    20,
+    20,
+    20,
+    1700,
+    20
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "complete"
+  },
+  {
+   "file": "query16",
+   "sql_sha256": "5b413e7d194184a637e572c93cbcbdd5c7c44c5b2ffda34bc515a2f257d706f3",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "5f1b428bc7c30fe2e2c0d8909f7462154521c5feafc654ed4daa61ec241f4d8f",
+   "types": [
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query17",
+   "sql_sha256": "372bcb1824dddbc1f31b9c8bd6f64dab2b09349e164967e85bfe97e9d6722f3d",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 1,
+   "digest": "5c4f4e2580cf9ca90945ef3e3fce0c34962f42815d61a3babfc5bbc1bea793c6",
+   "types": [
+    20,
+    1700,
+    1700
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "complete"
+  },
+  {
+   "file": "query18",
+   "sql_sha256": "b5302954328d050e9a2347ac0357982f3b799b00b1631e015c8b72e661e6b6bc",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 0,
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "types": [
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700,
+    1700,
+    20,
+    1700,
+    1700,
+    1700,
+    20,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query19",
+   "sql_sha256": "273bd373f629a2388cb355eb629c1112f7ef184fc63a77bc905f66574f0ae2c5",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "dccc5dad685de1448a13f25d5977b97bd5a7cd63c37eadeb418cc184c981aa48",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query20",
+   "sql_sha256": "e86601665f7cabad75872091e2d4dcaa51b6d6b5dd4465e2e08fe93d9adfea1f",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "310fa2444a9527c7b7a1a5c1fe225cdabcea034f01cc7d4060a43a9f925458b4",
+   "types": [
+    20,
+    25,
+    20,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query21",
+   "sql_sha256": "51301f96a18a307694a650fa9d04cf31a77b771fa16744d74115a595fa7a56e5",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "0229baf6d611af581104285244d26df8b5d84aaec53ec448f8f1cb06d34cc470",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query22",
+   "sql_sha256": "ddd70f5fd4c529b2c129949aab4600b3602921933271a92f4a6e5fb8c81755b1",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "fb9566c6910f9d1a22ff70f6ac0c0a01d118391e370aecf1d365ba87ebf30684",
+   "types": [
+    25,
+    25,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query23",
+   "sql_sha256": "818f3e4cf3cd9564e5a74ea81186cf227fc562eb7a0412eb90c50f3aab2d5dab",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "291c10697c6a19aef52d95ce253261421fe0c56225fd83bab30d3c93236cd727",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query24",
+   "sql_sha256": "e4f673594d5bb9f9a460a50a81f87c856d846d1c1e62c2dfac51538cb0957e95",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "161a1bfffa621be8ff92c3a770b613a877f77c8a2d865342c10988ae7f72aa6b",
+   "types": [
+    1700
+   ]
+  },
+  {
+   "file": "query25",
+   "sql_sha256": "25e8abe1533ac231e1a7aec04fd135c96c43e7a0def446cb4bdc81ac4dba856a",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 0,
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "types": [
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query26",
+   "sql_sha256": "7191cb720afcfbcb7aeb09fba1835f51e41c79cf18af38d396cfea691a499e0e",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 0,
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "types": [
+    25,
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query27",
+   "sql_sha256": "a187cc8f515ba7c538a04cc6749652772a932d9776c6acb8f8b229b80b425b80",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 7,
+   "digest": "1c84413b28e45d0c9fe8bfc797528b64ff08b0a8058aeb31d794d1276565432a",
+   "types": [
+    25,
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query28",
+   "sql_sha256": "a44226e6aabc2cc3a87e40d59c8e719370ec3a2065047817b840a890de5790a0",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "82835b5e605f6f6a3e924443b3eb5655646e3697b26ba4e2edbee96245cd29f3",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query29",
+   "sql_sha256": "a829e4f451593bbfbada6e77ab18090a0b21704c94230327e634e7ea13e72db9",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "c86ccd981b3fcb12db0c3daac3aab5e36ca20d9b4a19415ab7c68e5477fa5872",
+   "types": [
+    25,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query30",
+   "sql_sha256": "d7f84d4dabbe3e479892f4428c5d2b7e6fd856874c67c64cd81378f500db85d0",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "4fe608e7607fe93f405d2b21102b7e07da31c30019eca5874186487a43c350d2",
+   "types": [
+    25,
+    25,
+    23,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query31",
+   "sql_sha256": "174903f0c58697e80691f5361810e6e5c8b11a9cd0c34e91abf5e014fc8755f4",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "88176c36a8817f952452e3f5702c2521e8c7aa017beb4817a3f0ece7b96e2c4a",
+   "types": [
+    1700,
+    20,
+    20,
+    1700,
+    20,
+    20,
+    1700,
+    20,
+    20,
+    1700,
+    20,
+    20,
+    1700,
+    20,
+    20,
+    1700,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query32",
+   "sql_sha256": "ba67dd4b0a4b38b38d479ee343626cb332de89471c383762bee6ec70c8d10a6e",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 2,
+   "digest": "67526320c92543b8d2cecf6381f1abae755b3b4216b7d07925b35d933e8e855f",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    20,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query33",
+   "sql_sha256": "d6af523f9f0186b0b104abdae851485d881fc6b6ea1aace3033ef3b2cd524f72",
+   "compared_at": "SF10",
+   "native_result_from": "third native pass",
+   "rows": 100,
+   "digest": "dc2cd9bdbc66503c977da56ede8e0da80e3eae7ca5eeecfe0ab8ec1b347e2dcd",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    25,
+    20,
+    20,
+    20,
+    25,
+    25,
+    25,
+    23,
+    1700
+   ]
+  },
+  {
+   "file": "query34",
+   "sql_sha256": "db4cba55e84d1a8e58d722e8107966ec95665292579fe2fc6d333416e8a44630",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 277,
+   "digest": "42f9f8dd21b26c05258643ebde691f6cd93eefc2b255b02670d1d424bf2177c5",
+   "types": [
+    25,
+    20,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query35",
+   "sql_sha256": "a4d7a94a7f546ed0acb164fb9c9b32f6c5600dacd0754fcc4536cd43f115a0f5",
+   "compared_at": "SF10",
+   "native_result_from": "third native pass",
+   "rows": 1,
+   "digest": "9cf7764f9d5a2dfe6b7e1c8ac0ab869f4ffd69bc74b1a378c7c7d735cfaed781",
+   "types": [
+    1700
+   ]
+  },
+  {
+   "file": "query36",
+   "sql_sha256": "e00b6bb0991844df7d92365ca31959e4d30b62244e9f45e0ee7027a8c5d9671f",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "8931b66a0fa8bb2e09287eca7f0f24a43e1998b7bedea80725abfac0e4927c5d",
+   "types": [
+    20,
+    1700
+   ]
+  },
+  {
+   "file": "query37",
+   "sql_sha256": "9c2bf524094822d1c1aaad99b874845a4668b90bcf84f790e46f776b6cda4f30",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1216,
+   "digest": "302dd7c508af6ffa6eb9996e2a79efa262ac09d96716f0b2fcfb5e6e299b0436",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query38",
+   "sql_sha256": "49f79630be76ac2f280fe8f9d9a31e4ec8c0c4d65f87da149a4267033bf26fe8",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 100,
+   "digest": "0e451f4c2693c03abf07c0645362952009fb5c7bab2e9d0dc311a6c987de5bce",
+   "types": [
+    25,
+    25,
+    25,
+    20,
+    20,
+    1700,
+    1700,
+    1700,
+    20,
+    20,
+    1700,
+    1700,
+    1700,
+    23,
+    20,
+    1700,
+    1700,
+    20
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "complete"
+  },
+  {
+   "file": "query39",
+   "sql_sha256": "a5c11d6ff57f5abe92bce2237e9d7e848cda5d3be533c51456cf12084c3bf5e1",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "863ba1a3e1ef060e6cc990378d39b0596f94a6a12fa7a43be992a6fc702720a7",
+   "types": [
+    1700,
+    25,
+    25,
+    23,
+    20
+   ]
+  },
+  {
+   "file": "query40",
+   "sql_sha256": "22d1199ff4dba70e571e1725d7cb5d5f35cc2775ffdb2c0f58fb18fb37855392",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "7f70591424e24f44081bc754e67ccfcf29b5b50fee3036f000a5001ce37f35a3",
+   "types": [
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query41",
+   "sql_sha256": "6ea71d70c769f787374cd6150ad1bcc014b04cf8e9594179e48a19d97b3c7791",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "a5221f586104752b8376aa86d7f8140624274792c1b1061cc2dc6c3a7e4959aa",
+   "types": [
+    20
+   ]
+  },
+  {
+   "file": "query42",
+   "sql_sha256": "d3256e0dfae3786911262411b74ce5c62c18da952ede084a63933f67d183858e",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 2533,
+   "digest": "a9b7ffebe7bb578cdad3c51775dae057f9cf8907c822e9f636fab64e7a11c4e3",
+   "types": [
+    20,
+    20,
+    20,
+    1700,
+    1700,
+    20,
+    20,
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query43",
+   "sql_sha256": "2fd71dd4a140d91f32fc02dcf02137eae173565f7819bfd335e9358a49ba2b79",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 103,
+   "digest": "966da18d7cfc482c79083fa2b17b7f7dcc60b38d43615810b9c0820c8a7c0386",
+   "types": [
+    20,
+    20,
+    20,
+    1700,
+    1700,
+    20,
+    20,
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query44",
+   "sql_sha256": "c505abf21deee8b1147e7c5f70415b4a79624ee3840316da3c7ff61983012475",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "f0e9ba7cf100c222cfb396dadf470d2e6fa8c85237720dfc023ed9cb5f1cdf17",
+   "types": [
+    25,
+    25,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query45",
+   "sql_sha256": "6a631cd4b3355678dbfad1f5ddccd491e5af2eb5a400e9e3ab2ed80c4085e07e",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 9,
+   "digest": "337f475d0cde358a2d7f69daa6cf082d38bc4debf0fc89351855469709a1989c",
+   "types": [
+    25
+   ]
+  },
+  {
+   "file": "query46",
+   "sql_sha256": "d16f7752c9196a7720092eb13cd5264967a9de7116bb309ddd9a5e3b81e8dcfc",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 11,
+   "digest": "2cb484aa96e01fd136fb2577c085f25e9f68437b7c57e9ed66bf2751977e5c67",
+   "types": [
+    20,
+    20,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query47",
+   "sql_sha256": "e345ad425802ba8924c9ae746407c11c52ca00c21844b95e85f590e27bfcebfd",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 17,
+   "digest": "8d162ecaf85df34def9dc01389a3a468498948731428a46150c4a548f7ef4f33",
+   "types": [
+    25,
+    25,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query48",
+   "sql_sha256": "0ea87439b14020c55702f72df5d87f40a6122be4d7c5d0d027c8b98657b2bd8d",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 10,
+   "digest": "0d64c31cbf64b070d9dda53c0f501928207e9a7a31446c2d12c6dd5fb6423f5b",
+   "types": [
+    20,
+    25,
+    25
+   ]
+  },
+  {
+   "file": "query49",
+   "sql_sha256": "2a859b21d2220c9b8607ec2657445ed7248f1ea006900825726ac0e5c598668f",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 29,
+   "digest": "ed464aafbc513db33f515520c74aac5ed5da1ea8a2ec418b8ceb1008f78f01b0",
+   "types": [
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query50",
+   "sql_sha256": "504c8f86f87d0ef8a56ae187220d12aaa0f871756c28d76bec8330a32a1ad303",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "f8e7aab4c8326700f4aa6a0341dfb8e11016dffb313ce2210d571b36115d8218",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query51",
+   "sql_sha256": "06212a94bdf2958d15ddab54ea46300d65daf06bf8ea1a71afe25192ba813057",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "938869071ba743f50dea1baa4dc5cce72513eec2d7d11b5b9498c6f22a55a7a3",
+   "types": [
+    25,
+    25,
+    20,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query52",
+   "sql_sha256": "8a930f6572320a7a0d9012016bbbefddac031b258c0787a55694005dfcfa46e9",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "3e3712bb81130d6004d5f718719978b0e2301df12b532cb2a1c4135df8ee151b",
+   "types": [
+    1700
+   ]
+  },
+  {
+   "file": "query53",
+   "sql_sha256": "467776fa7e8d56d195fe79dad5c094c56eaadf70d6e29c2d36a36a58462b5189",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 45,
+   "digest": "4d3f4363ba63012f849f2ca7600455d5d94e815b3996bf0fc8e06170c4ae7a9f",
+   "types": [
+    25,
+    20,
+    1700,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query54",
+   "sql_sha256": "b2d93051a656e186211c21d6a9aa3801d42f743e8c8e162cda62ca2bb9c7f8e6",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 51,
+   "digest": "8ea536d5a4e80bdd4d75bbc62e30a851804526fe5a62be8b4752a62d442cf167",
+   "types": [
+    25,
+    20,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    20,
+    20,
+    20,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query55",
+   "sql_sha256": "3df929328dbde2ba3165497515a5e4bfa4f8151a8b159535481e655a2289b8ec",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "22d732316ffe4b40b3e8c2556cc98d9366ce5a572b082c2b11c38147b6c18fe1",
+   "types": [
+    20,
+    1082,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query56",
+   "sql_sha256": "67cccc84a99367b14cf92f9e60d8d78b8f806a39619e1fd2543ede9cb794f828",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "0bb897ad85406219c48e862d1eb194b7db6651f4d95284092acdf85ccaa74a90",
+   "types": [
+    20,
+    20,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query57",
+   "sql_sha256": "7806d6f14681664c14e5e3dac9d6c08704bbff7ce9ae2e9b8f452f0f6213cb47",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "ddeea4b3cf6490f2e43356910f1e000b08f488ff373cb0a81f003b1a61e26035",
+   "types": [
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query58",
+   "sql_sha256": "33b7fe6cde2a7a3a872b63f4ba16f2bac7674c6326d6adb15b9c4cc91e995c05",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 0,
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "types": [
+    23,
+    20,
+    23
+   ]
+  },
+  {
+   "file": "query59",
+   "sql_sha256": "4c6c1bc0e38ea417c31fbd3e0980a71570733aebabf40b1c1cc7fb3ee1d5b38b",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "6b89445aefe1ade8f510810c4021f519741a7c8329394fd2a7f5e5d71564dda3",
+   "types": [
+    20,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query60",
+   "sql_sha256": "9da11a49ed754de9cadb2d0ac58030019978de8909052a66a57e8f4e4447a2a0",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "431e563dade30975ea8727b0b499301c6fbae24450e85311a2a4b50c7e136ba4",
+   "types": [
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query61",
+   "sql_sha256": "d7c3970a5335afb4baa3d457ce0773092dce8bef3b830876afa1bab3d801a746",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "90eadaf4856f13b1213d6c53ae2242bec917b4f499f9dcaeaf05669b6e65107d",
+   "types": [
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query62",
+   "sql_sha256": "9de102b50560735ae4328528b554880fa4fdc2d71ffa4098538486eae4720302",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 7,
+   "digest": "a90b45f4ba891b1d676b1b0181b1f38f6d9dc8a3092db6b5c58948a74439faba",
+   "types": [
+    25,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query63",
+   "sql_sha256": "dcea09fdacf203802b94b99168acf33535a115cad40744552af93ca5dc2521c4",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "c4e7103ad6b50a6b4429593f199ab16537df4ba501d3eee392045317ed675344",
+   "types": [
+    25,
+    25,
+    20,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query64",
+   "sql_sha256": "67b8e509c4fd6288c58f6acfd70a479bd1f53aee9db7414e82c082b52eb2eb51",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "1d82a23ed73cabef3f76f139742b0f7b8c02c44a9bd5135be4ab6a3079fec05a",
+   "types": [
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query65",
+   "sql_sha256": "0546f2bd9655eece17c5b87ebc118a68353db28b8972a177af10486205ca06da",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "6e845d8e21fa6c5cc5495bad50205a3c52f8ef63f9b54ff0da4d317b7f34e14e",
+   "types": [
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query66",
+   "sql_sha256": "4360a326364ca0ef7cdabd0ee13338aaa0c1762e3ba16bad9c18842e9751cd59",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "9f16758eaa895c90ee95085b9ab2dea25c2a3f446b8585716266562e1edd79e9",
+   "types": [
+    25,
+    1043,
+    25,
+    20,
+    20,
+    20,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query67",
+   "sql_sha256": "547c5ed9b1e7e4bfd29abce4a7753cb023c94fba553bf62de50241af19dc15ed",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "3a2de7d4472ffca50cc16ba1f805499d6800c8d26112748435120c86f296694e",
+   "types": [
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query68",
+   "sql_sha256": "eab75536ff047fae450354740311919502a7f4e8e850c08268666ac44fc5bc03",
+   "compared_at": "SF10",
+   "native_result_from": "third native pass",
+   "rows": 10,
+   "digest": "1eaafc586ce9625f75ee9f60d4b03407a59c92ba4e1ce2b47783cd99f7e8029f",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    20,
+    20,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query69",
+   "sql_sha256": "126660f5e899450080294cfbbaf9d0489f6e1c0ea28a003c3e9f9874c52ca5c4",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "b3ff521ab3be04c28d5ef16633266a41b225bef05fb210729697448b198d2d41",
+   "types": [
+    25,
+    25,
+    1700,
+    1700,
+    1700,
+    25
+   ]
+  },
+  {
+   "file": "query70",
+   "sql_sha256": "eff22414a0e3fdbf944f94b06bbd6d351f57cdb8b9abdea6e3ab0a9cb0fbe88e",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 0,
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "types": [
+    25,
+    20,
+    25,
+    25,
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query71",
+   "sql_sha256": "8a703acaa6104dea70093fe0aec70010d88d69fea501a36362709fca0a193b53",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "a5c02c5ee8bc5669b302c4540c925fe89f18f131a08d2f45f1a14beb89eb67e5",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    20,
+    20,
+    20,
+    25,
+    1700,
+    20
+   ]
+  },
+  {
+   "file": "query72",
+   "sql_sha256": "ebf6db5c187aac37c60776bffbe1dba99e2d0fd12625d834160d8ed64694542b",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "56d0f6235ed65cca6163948e08888c7eb6c0f562c968cbff2eb0dc44e8bf0925",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query73",
+   "sql_sha256": "637342601743925351c149de4ea628a4465b3b7a44c971116574ae39aa20db8c",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "e17b262a51f40e4e82c74868fa653bffb18eb6033b5da5c10558999818107bb5",
+   "types": [
+    25,
+    25,
+    25,
+    20,
+    20,
+    20,
+    25,
+    20
+   ]
+  },
+  {
+   "file": "query74",
+   "sql_sha256": "23a359e719cda67fa9d33f92bf81280c1d2753014b8a124dfd3903ba18371287",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 8,
+   "digest": "d4fde12759e259f2e227d28389b0b7cde3b98e078b94f04e45a328e772fe9259",
+   "types": [
+    1700,
+    25,
+    25,
+    23,
+    20
+   ]
+  },
+  {
+   "file": "query75",
+   "sql_sha256": "32e8629f77eea516f29b4665bad4d17ad43bc9d73e7099f4b8c522d60345d200",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 10757,
+   "digest": "017d102763108ac9b798064a0c6aecd4d98d4b410a7908aa066c2d4c5d2a0390",
+   "types": [
+    20,
+    25,
+    20,
+    20,
+    1700
+   ]
+  },
+  {
+   "file": "query76",
+   "sql_sha256": "0ba1e2ad1a09601b8e37988b7f599475a128951803c560fa6a5968059d7128ca",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "7c63ee479c9470e75a38ec2d5933b57befada2d733355ccf2babbe2aa8b83966",
+   "types": [
+    25,
+    25,
+    20,
+    20,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query77",
+   "sql_sha256": "843de717808eafefcc87667a1041970e8bf5d14619e77d513fb76c850ef579d1",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 11,
+   "digest": "fda092b0877e7de28a37efe68a17bc0a5fe5172fea766e1593d2ab4112f05418",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query78",
+   "sql_sha256": "61c231e61d1d2d88393bc4553de019217faaaf5cab4bdbc6895e314e53e3c5fa",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "5d1c2fc13ff9cc017076bf8522b5fcbd6f64449c66b66470c3d8261fc9071e2c",
+   "types": [
+    25,
+    25,
+    25
+   ]
+  },
+  {
+   "file": "query79",
+   "sql_sha256": "fe34dbec2f465ba39c4fbb981e69811ed388f1e30b2478f8229bce93ac7e9c13",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "de9fdf92609afe3083dd7388d67515cfc8aacf94d88bb27c1e12415240c46420",
+   "types": [
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query80",
+   "sql_sha256": "73bfe6e05fa40339735bd286cdeffa32c79642babab6c3d1ab3b571ce2e2a24f",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "5c5f921560824720372b218a38d3f6005e6756d8aa9f8a10763fba9adc8c5c68",
+   "types": [
+    25,
+    25,
+    20,
+    20,
+    25,
+    20,
+    1700
+   ]
+  },
+  {
+   "file": "query81",
+   "sql_sha256": "07fb4988cb0e3cddadec0c6cea53e5ac40ff5027ab60417c49534acf6d70693f",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "703ab6a09e1eb47ca29eabdea2e47229e5f7c824adaa64a396587dfb8a648325",
+   "types": [
+    25,
+    20,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query82",
+   "sql_sha256": "42a2eab479d0b986834b4f762412cff399cfa631052e389fe4a7859bb04906bc",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "0288898f147de5e920c417fbf77ae61cffd564e1552d612368f5a4fcefb02144",
+   "types": [
+    20,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query83",
+   "sql_sha256": "c3fbde0ab4a2e2007ed8646f67fe4a5701a4836c1e8c329a045d7ff5f9919df4",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "51378598fa48fc6add642cb003e6aa42fdcd1e2ae5a31c4cf5f5cf4046d4cfc8",
+   "types": [
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query84",
+   "sql_sha256": "3210c7b9423fe26cb7ca2a57c5c0ddf8ac3f6612fb115aec2e372ba0d71f95fb",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "cfbd5ea4272fe40f3ab134d47a34a93775cb3a023edba047fb2f573fcd0058e5",
+   "types": [
+    25,
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query85",
+   "sql_sha256": "e87244fb3133bde974a03d6e12a8072e01e56d4e7954312e932bd533130bd08e",
+   "compared_at": "SF10",
+   "native_result_from": "third native pass",
+   "rows": 100,
+   "digest": "2314a30a63bab49bde89067417d8400821c122974024a82680cdcb5dd56291f9",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    25,
+    1700,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query86",
+   "sql_sha256": "e92bf2b577be880815cbdea0eeb806f9355c7794ab36caef6d81edeb7b6e6b21",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 11,
+   "digest": "34c843420a5275f75c4e1044b826a76f5ecd6b151f042e9a9caaeda1e278b64c",
+   "types": [
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query87",
+   "sql_sha256": "43928d46a7ae99c5788ceaee67992023854b718ad2a7cf16b112b2d9e84b4412",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "71a87ac667c2b36908840e7d4f5b036c2bdfc473d11ff181d3e1f3e5581d1537",
+   "types": [
+    25,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query88",
+   "sql_sha256": "5f32791e049830d1ea0261ff6a8f26369c395dc6e1db2c4c54c655846e37ee79",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "a4f1e056519bd6e9fd22ffd63b59c39806b0dd168b055f38590ea51810c188ce",
+   "types": [
+    25,
+    25
+   ]
+  },
+  {
+   "file": "query89",
+   "sql_sha256": "ab5df9a565ae0794510f922553185ac91dd4b1c23783690f311253575a46384c",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 12,
+   "digest": "29ca0aae04e0b235be9d48f9a0ac1b387dd7fa38c34f1e076071abbd983ff019",
+   "types": [
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query90",
+   "sql_sha256": "184fee463b84e304b8be7b0cec6c3a6db210201b01dfd2895ea9fc249da1825b",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "32341524bfe1bf73453fa23cf9b847fae816dc48074834292f829567a7365086",
+   "types": [
+    1700,
+    25,
+    25,
+    23,
+    20
+   ]
+  },
+  {
+   "file": "query91",
+   "sql_sha256": "55b7f6b1b08fc2051415746283ed8bcb7f9bf9f79143e1f2d681444ccc7190e2",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "cebabd158f24d54cc4233839b9ba41bfa05ee51cbd0c4c3e172e3ff71e4287e7",
+   "types": [
+    20
+   ]
+  },
+  {
+   "file": "query92",
+   "sql_sha256": "c25163fd5f16ca369ce0bfefbd7b56d5f364af7388429fad3dad89c9eb43012e",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "b5a06ff192d6f817a4ec0dc893fc272ace26c98d5f604fa9f6bbdf7852dcc33a",
+   "types": [
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query93",
+   "sql_sha256": "5c8c1364c5334d6822281cfc8c884c963d78dbb1e6d31bdf26d0d5e8a71c7c5d",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "0b88b315142485274052838fe9d034bdf07dbb9b865eb2988d021e1c2764f794",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    25,
+    20,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query94",
+   "sql_sha256": "bb8672e68f64afeeb5a521c004acc8611773c3e54ac9a95bd59a3fd75baec4ac",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "ea41824a41eded18519508a4b749f0e6604e1884c0b80125d5bab87c772d6b9a",
+   "types": [
+    1700
+   ]
+  },
+  {
+   "file": "query95",
+   "sql_sha256": "884be07b6e6626952f8c03d5d4d59685098f199e3adb76a333592f9a022a4423",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 16,
+   "digest": "c4db04ef8a0c92df7a357ab7e1a54018b796f933f3fbccf8d38ec8cb39f3e027",
+   "types": [
+    25,
+    25,
+    25,
+    1700
+   ]
+  },
+  {
+   "file": "query96",
+   "sql_sha256": "e97dc0ce1984201a5933ce5b7d9b49cb99330e645c9f36132d1e424e32cf2b49",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "73625a6226fa73e16234ec1cd2ba15156bd0598767085fa0669b426bae40c78a",
+   "types": [
+    1700
+   ]
+  },
+  {
+   "file": "query97",
+   "sql_sha256": "1c5aee04598bba8ef8245946e6d5f4a968a348f2568ed1cc9b901d119f9c7b3d",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "0c5683e2aad5d29448a5c3e78de5e49aa5f000140d48c894712a06867e06da29",
+   "types": [
+    20,
+    1700
+   ]
+  },
+  {
+   "file": "query98",
+   "sql_sha256": "09adb014f68dc07ab8217b02a323c481abab3e5955511c1eb1ce6786f9290082",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 1,
+   "digest": "16388ff4a6e75300282c39d4b1cbe0ae38783c35b3efd17eb5bda18bd057e450",
+   "types": [
+    20,
+    1700,
+    1700
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "complete"
+  },
+  {
+   "file": "query99",
+   "sql_sha256": "3e2c1106f9429851af9eb920c4f33a4e9ba9aceb62de76f031546292dfb8906d",
+   "compared_at": "SF1",
+   "native_result_from": "SF1 pass",
+   "rows": 1,
+   "digest": "d11c72b53e83200b74af06be8b5798edce8f00ec9a0073ab73b29925e69c10d5",
+   "types": [
+    20,
+    1700,
+    1700
+   ],
+   "sf10_native": "no complete result",
+   "sf10_iceberg": "complete"
+  },
+  {
+   "file": "query100",
+   "sql_sha256": "dc9460212bc65e71fdf32a535208aa0479887f3dd744b5fd0ef728b679218824",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "95b7ed058b2f2c6830c72c54908c115ae85f7fed320b7da1c9b7949ef4f6c213",
+   "types": [
+    20
+   ]
+  },
+  {
+   "file": "query101",
+   "sql_sha256": "5d67e3b6c8fdf2f15e51b71f99aee24695962bebb506e08b00a66d7f023903a0",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 1,
+   "digest": "1512359cc6bcda8187a9c315a611c47e2c2e38646cba61c2851ab61e22822dbc",
+   "types": [
+    20,
+    20,
+    20
+   ]
+  },
+  {
+   "file": "query102",
+   "sql_sha256": "42e8b13a5079b5bc9f84d5e52d5dc96889cbec1f5a8e9e7d9e61b126c87d3b56",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 15184,
+   "digest": "9c172d63f485b7cc1d74012e3f634a5e1bb86582ad24608fb20bd1ee578492f3",
+   "types": [
+    25,
+    25,
+    25,
+    25,
+    1700,
+    1700,
+    1700
+   ]
+  },
+  {
+   "file": "query103",
+   "sql_sha256": "5906df21d7c5f2571803b75c80a0650e5569cc645dcce4ea44e07686a56b40b0",
+   "compared_at": "SF10",
+   "native_result_from": "first pass",
+   "rows": 100,
+   "digest": "61a19352e965b0417026f3a655dd1f9649fda7e4f2903b5cb1e435aa7d30fc0b",
+   "types": [
+    25,
+    1043,
+    25,
+    20,
+    20,
+    20,
+    20,
+    20
+   ]
+  }
+ ],
+ "statement_names": "file ordinals of scripts/perf/tpcds/queries99, not TPC-DS query numbers",
+ "zero_row_results": [
+  "query18",
+  "query25",
+  "query26",
+  "query58",
+  "query70"
+ ],
+ "one_row_results": 20,
+ "caps_seconds": {
+  "sf10 first pass, both sides": 300,
+  "sf10 second native pass": 7200,
+  "sf10 third native pass": 3600,
+  "sf10 later attempts on the foreign tables, query4 and query11": "3000 to 4000",
+  "sf1 pass, both sides": 1800,
+  "sf1 second native pass": 7000,
+  "note": "set by the runner; the result files record neither a cap nor a time"
+ },
+ "sf10_snapshot_ids_after": {
+  "call_center": "4083824742173127210",
+  "catalog_page": "370344863866477970",
+  "catalog_returns": "78187580099251117",
+  "catalog_sales": "1016580327535227548",
+  "customer": "4729625969012059599",
+  "customer_address": "2302188698582503303",
+  "customer_demographics": "7804384206197382274",
+  "date_dim": "4331476042592330844",
+  "household_demographics": "7174936470916228749",
+  "income_band": "7134245223515424962",
+  "inventory": "not read: the call was refused",
+  "item": "3689458578731196815",
+  "promotion": "1331939337897206289",
+  "reason": "2958194243440652317",
+  "ship_mode": "not read: the call was refused",
+  "store": "2947563152956253264",
+  "store_returns": "6174734757306391082",
+  "store_sales": "4463670873295696396",
+  "time_dim": "7071667606722235831",
+  "warehouse": "2605855826461065131",
+  "web_page": "2820232633518758817",
+  "web_returns": "8898703620189360826",
+  "web_sales": "9170420233320273276",
+  "web_site": "5470357211137517483"
+ },
+ "sf1": "same server, build, runner and settings; tables of the same catalog",
+ "sf1_snapshot_ids_read_once": {
+  "call_center": "634166912292932263",
+  "catalog_page": "4998353828712696590",
+  "catalog_returns": "8684654245507181785",
+  "catalog_sales": "6059338192992041751",
+  "customer": "5193264106202867402",
+  "customer_address": "5169322683372603122",
+  "customer_demographics": "8119105408540993045",
+  "date_dim": "242371473853207646",
+  "household_demographics": "6428878948320504111",
+  "income_band": "1119683430834741682",
+  "inventory": "8401915521470334795",
+  "item": "3190359019823815426",
+  "promotion": "6007107089569150735",
+  "reason": "6225549278108064641",
+  "ship_mode": "1105668074319814363",
+  "store": "5444327322360448210",
+  "store_returns": "235351724663645658",
+  "store_sales": "7550140865775105066",
+  "time_dim": "4646668519965340775",
+  "warehouse": "7949276520151604853",
+  "web_page": "1829014840836911774",
+  "web_returns": "4557700234123965001",
+  "web_sales": "7346893877444957780",
+  "web_site": "7387484638645448771"
+ }
+}
