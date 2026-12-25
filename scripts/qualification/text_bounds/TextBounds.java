@@ -18,7 +18,8 @@ import org.apache.parquet.schema.MessageTypeParser;
  * Writes the values of "text_bounds.py values" (first argument) with the
  * parquet-hadoop on the class path into the directory of the second argument,
  * which has to exist. Needs hadoop-client-api and hadoop-client-runtime too,
- * and -Djava.security.manager=allow from Java 23 on.
+ * and -Djava.security.manager=allow on Java 23. Later ones refuse that flag and
+ * need a Hadoop client of 3.4.3 or newer.
  */
 public class TextBounds {
     public static void main(String[] args) throws Exception {

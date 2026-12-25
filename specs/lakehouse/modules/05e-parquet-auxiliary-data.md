@@ -86,8 +86,8 @@ not show them.
 | Writer | Text bounds that were wrong |
 |---|---|
 | Polars before 1.37 | a maximum of `zz` beside `zzq` in another page. Releases before and after write the same name, `Polars` |
-| Apache Arrow for Go before 18.9.0 | bounds from [memory it had given back](https://github.com/apache/arrow-go/pull/917), and later a minimum that [skipped empty texts](https://github.com/apache/arrow-go/issues/1524) |
-| `github.com/parquet-go/parquet-go` 0.17 to 0.20 | bounds that forget the pages before one with an empty text; in 0.17 a wrong maximum |
+| Apache Arrow for Go | before 18.7.0, bounds from [memory it had given back](https://github.com/apache/arrow-go/pull/917); before 18.9.0, a minimum that [skips empty texts](https://github.com/apache/arrow-go/issues/1524) |
+| `github.com/parquet-go/parquet-go` 0.17 to 0.20 | 0.18 to 0.20 forget the first page if it holds an empty text; 0.17.0 takes bounds from memory that the next page overwrites |
 | Arrow C++ | a minimum that [leaves out an empty text](https://github.com/apache/arrow/issues/47995) handed over with a null pointer. PyArrow does not do that |
 
 **The name of the writer does not help.** The footer's `created_by` says who

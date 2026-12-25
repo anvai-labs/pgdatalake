@@ -87,13 +87,14 @@ def check(directory):
         file = pq.ParquetFile(path)
         writers.add(file.metadata.created_by)
         for group in range(file.num_row_groups):
-            column = file.read_row_group(group).column(0).cast(pa.large_string())
-            values = [text.encode() for text in column.to_pylist() if text is not None]
+            column = file.read_row_group(group).column(0).cast(pa.large_string()).cast(pa.large_binary())
+            values = [text for text in column.to_pylist() if text is not None]
             stats = file.metadata.row_group(group).column(0).statistics
             if stats is None or not stats.has_min_max or not values:
                 seen["without bounds"] += 1
                 continue
-            least, most = (bound.encode() if isinstance(bound, str) else bound for bound in (stats.min, stats.max))
+            # All as bytes: a right maximum need not be valid UTF-8.
+            least, most = stats.min_raw, stats.max_raw
             right = least <= min(values) and max(values) <= most
             seen["right" if right else "wrong"] += 1
             if not right:
@@ -104,6 +105,8 @@ def check(directory):
 
 if __name__ == "__main__":
     task, *names = sys.argv[1:]
+    if not names:
+        sys.exit("name a directory")
     directories = [Path(name) for name in names]
     if task == "check":
         sys.exit(0 if all([check(directory) for directory in directories]) else 1)
