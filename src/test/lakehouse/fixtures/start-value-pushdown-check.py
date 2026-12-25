@@ -274,10 +274,11 @@ def cursors(db, tables, calls):
     asks = ["CURRENT_USER = 'pg_monitor'", "USER = 'pg_monitor'", "pg_catalog.\"current_user\"() = 'pg_monitor'",
             "CURRENT_SCHEMA = 'pg_catalog'", "pg_catalog.current_schemas(false) = '{pg_catalog}'::name[]",
             "current_setting('foo.k') = '03'", "extract(hour FROM now()::timestamp - now() AT TIME ZONE 'UTC') = 14",
-            "LOCALTIMESTAMP - now() AT TIME ZONE 'UTC' = '14 hours'", "CURRENT_DATE <> opening_day", "'01/02/2020'::text::date = date '2020-02-01'",
+            "LOCALTIMESTAMP - now() AT TIME ZONE 'UTC' = '14 hours'", "CURRENT_DATE <> opening_day",
+            "'01/02/2020'::text::date = date '2020-02-01'", "age(march, january) <> opening_age",
             "statement_timestamp() - now() > '1 s'", "NOT pg_has_role('pg_read_all_data', 'member')",
             "txid_current_if_assigned() IS NOT NULL",
-            # PostgreSQL calls these immutable: the last two before version 19.
+            # PostgreSQL calls age() above and these immutable: the last two before version 19.
             "quote_ident(word) = '\"x\"'", "third::text = '0.3'", "raw::text = 'x'"]
     if sql(db, "SELECT count(*) FROM pg_proc WHERE proname = 'getpgusername'") == "1":
         asks.append("getpgusername() = 'pg_monitor'")
@@ -291,7 +292,9 @@ def cursors(db, tables, calls):
                 SET search_path = public SET plan_cache_mode = force_generic_plan SET quote_all_identifiers = off
                 SET extra_float_digits = 1 SET bytea_output = hex SET foo.k = '05' SET timezone = '<y>+12' SET datestyle = 'ISO, MDY'
                 AS $$ DECLARE {names} word text := 'x'; third float8 := 0.1::float8 + 0.2::float8;
-                    raw bytea := 'x'; opening_day date := CURRENT_DATE; BEGIN {text} END $$;
+                    raw bytea := 'x'; opening_day date := CURRENT_DATE;
+                    january timestamptz := '2020-01-31 06:00Z'; march timestamptz := '2020-03-01 06:00Z';
+                    opening_age interval := age(march, january); BEGIN {text} END $$;
             SET quote_all_identifiers = on; SET extra_float_digits = 0; SET bytea_output = escape; SET foo.k = '03'; SET timezone = '<x>-14'; SET datestyle = 'ISO, DMY';
             SET ROLE pg_monitor; SET search_path = pg_catalog;
             BEGIN; SELECT public.opened(); SELECT FROM pg_sleep(1.1);

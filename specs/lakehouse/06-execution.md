@@ -189,7 +189,9 @@ types, and collations whose semantics the byte-order pruner can model:
   collations. Each rule reads the comparison's own collation, which a
   constant's explicit `COLLATE` can set, and asks PostgreSQL for the locale's
   own flags, which loads a named collation's locale while the statement is
-  planned: one the server cannot load fails there. A comparison whose
+  planned: one the server cannot load fails there. A comparison with a value
+  the statement fixes at its start loads it when the scan begins, and fails
+  there even if PostgreSQL would never have come to the comparison. One whose
   collation PostgreSQL cannot determine stays local and raises its error.
   Otherwise the qual stays local — locale ordering (ICU en-US, the libc
   locale `C.UTF-8`) and non-deterministic equality (case-folded) match rows
