@@ -5498,11 +5498,9 @@ pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
         }
         let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
 
-        let rest = crate::catalog::rest::RestCatalog::new_scoped(
-            &endpoint,
-            Box::new(crate::catalog::rest::StaticToken(token)),
-        )
-        .map_err(|e| (format!("lakehouse import: {e}"), 0))?;
+        let rest = crate::catalog::credential::authorizer(&token)
+            .and_then(|auth| crate::catalog::rest::RestCatalog::new_scoped_with(&endpoint, auth))
+            .map_err(|e| (format!("lakehouse import: {e}"), 0))?;
 
         // Resolve the catalog prefix exactly as the scan path does.  A
         // failed config fetch is NOT swallowed: without the prefix every
@@ -5653,11 +5651,9 @@ pub unsafe extern "C" fn pg_datalake_write_table_exists(
             .map(std::string::ToString::to_string)
             .collect();
         let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
-        let rest = crate::catalog::rest::RestCatalog::new(
-            &endpoint,
-            Box::new(crate::catalog::rest::StaticToken(token)),
-        )
-        .map_err(|e| e.to_string())?;
+        let rest = crate::catalog::credential::authorizer(&token)
+            .and_then(|auth| crate::catalog::rest::RestCatalog::with_authorizer(&endpoint, auth))
+            .map_err(|e| e.to_string())?;
         rest.fetch_config((!warehouse.is_empty()).then_some(warehouse.as_str()))
             .map_err(|e| e.to_string())?;
         match rest.load_table(&ns_refs, &table) {
@@ -5741,11 +5737,11 @@ pub unsafe extern "C" fn pg_datalake_write_adoptable_head(
                 .map(std::string::ToString::to_string)
                 .collect();
             let ns_refs: Vec<&str> = ns_levels.iter().map(std::string::String::as_str).collect();
-            let rest = crate::catalog::rest::RestCatalog::new(
-                &endpoint,
-                Box::new(crate::catalog::rest::StaticToken(token)),
-            )
-            .map_err(|e| e.to_string())?;
+            let rest = crate::catalog::credential::authorizer(&token)
+                .and_then(|auth| {
+                    crate::catalog::rest::RestCatalog::with_authorizer(&endpoint, auth)
+                })
+                .map_err(|e| e.to_string())?;
             rest.fetch_config((!warehouse.is_empty()).then_some(warehouse.as_str()))
                 .map_err(|e| e.to_string())?;
             let loaded = rest

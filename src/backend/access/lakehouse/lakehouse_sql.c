@@ -412,6 +412,7 @@ pg_lakehouse_scan_files(PG_FUNCTION_ARGS)
 		endpoint = text_to_cstring(PG_GETARG_TEXT_PP(0));
 		warehouse = text_to_cstring(PG_GETARG_TEXT_PP(1));
 		token = text_to_cstring(PG_GETARG_TEXT_PP(2));
+		lakehouse_check_bearer_token(token);
 		namespace = text_to_cstring(PG_GETARG_TEXT_PP(3));
 		table = text_to_cstring(PG_GETARG_TEXT_PP(4));
 

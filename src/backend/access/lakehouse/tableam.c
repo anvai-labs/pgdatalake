@@ -518,6 +518,22 @@ ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("managed tables cannot use a bound read server")));
+
+			/*
+			 * A managed table's catalog requests carry a bearer token; some
+			 * go through clients that cannot sign.
+			 */
+			if (strcmp(def->defname, LAKEHOUSE_CATALOG_SIGNING_REGION) == 0)
+			{
+				if (planning)
+				{
+					*declined = true;
+					return false;
+				}
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("managed tables cannot use a server that signs catalog requests")));
+			}
 			if (strcmp(def->defname, "endpoint") == 0 &&
 				opts->endpoint == NULL)
 				opts->endpoint = defGetString(def);
@@ -544,7 +560,10 @@ ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
 
 				if (strcmp(def->defname, "token") == 0 &&
 					opts->token == NULL)
+				{
 					opts->token = defGetString(def);
+					lakehouse_check_bearer_token(opts->token);
+				}
 				else if (strcmp(def->defname, "s3_access_key") == 0 &&
 						 opts->s3_access_key == NULL)
 					opts->s3_access_key = defGetString(def);
