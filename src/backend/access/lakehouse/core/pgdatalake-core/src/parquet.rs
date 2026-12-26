@@ -10738,9 +10738,9 @@ mod pos_delete_applicability_tests {
                 (case.column, Arc::new(a) as _),
             ])
             .unwrap();
-            let copied = case.copied.iter().map(|names| {
-                let key = "original.created.by".to_owned();
-                KeyValue::new(key, (*names).to_owned())
+            let copied = case.copied.iter().map(|names| match *names {
+                "another key" => KeyValue::new("writer".to_owned(), GOOD.to_owned()),
+                names => KeyValue::new("original.created.by".to_owned(), names.to_owned()),
             });
             let path = parquet::schema::types::ColumnPath::new(vec![case.column.to_owned()]);
             let statistics = if case.statistics {
@@ -10846,31 +10846,13 @@ mod pos_delete_applicability_tests {
             false,
         );
         for (copied, decides) in [
-            (
-                &["parquet-rs version 60.1.0\nparquet-mr version 1.16.0"][..],
-                true,
-            ),
-            (
-                &["parquet-rs version 60.1.0\nparquet-go version 18.7.0"],
-                false,
-            ),
-            (
-                &["parquet-go version 18.7.0\nparquet-rs version 60.1.0"],
-                false,
-            ),
-            (&[GOOD, bad], false),
-            (&[bad, GOOD], false),
+            (&["another key"][..], true),
+            (&[GOOD], false),
+            (&[bad], false),
+            (&["another key", GOOD], false),
         ] {
             check(Case { copied, ..good }, decides);
         }
-        check(
-            Case {
-                writer: bad,
-                copied: &[GOOD],
-                ..good
-            },
-            false,
-        );
     }
 
     /// The Bloom filters of one column say nothing about the other part of an

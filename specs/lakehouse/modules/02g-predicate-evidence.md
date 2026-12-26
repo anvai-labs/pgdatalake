@@ -307,11 +307,13 @@ when all of these hold, and otherwise its group is read:
 - The file names a writer whose filters of whole numbers were compared with
   the values of its files, in a release from the first one found right:
   `parquet-rs` 60.1.0, which writes ours, `parquet-cpp-arrow` 24.0.0,
-  `parquet-mr` 1.14.4, `DuckDB` 1.4.0, Arrow for Go 18.8.0 and parquet-go
-  0.33.0. So does every writer listed under `original.created.by`, where
-  parquet-java names the writers of row groups it copied. A file without a name,
-  or with one that cannot be compared, is not trusted. A writer joins the list
-  with such a comparison.
+  `parquet-mr` 1.14.4, `DuckDB` 1.4.0 and Arrow for Go 18.8.0. A file without a
+  name, or with one that cannot be compared, is not trusted. A writer joins the
+  list with such a comparison, and only if it does not copy filters of other
+  writers under its own name. parquet-go does, so none of its releases is there.
+- The file has no entry `original.created.by`. parquet-java adds it when it
+  copies row groups with their filters, and can lose the name of a writer in it
+  when it merges files that it had copied before.
 - The filter holds both bounds of the group, which are values of it.
 - The column has no dot in its name. parquet-java before the fix of its issue
   3826 can give the column `a.b` the filter of the field `b` in `a`.

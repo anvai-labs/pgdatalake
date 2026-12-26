@@ -92,16 +92,15 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
 
 /// The writers whose filters of whole numbers were compared with the values of
 /// their files, by the name they give themselves, and the first release that
-/// was found right.
-const TRUSTED: [(&str, [u32; 3]); 6] = [
+/// was found right. A library that copies filters of other writers under its
+/// own name, as `github.com/parquet-go/parquet-go` does, has no place here.
+const TRUSTED: [(&str, [u32; 3]); 5] = [
     ("parquet-rs version ", [60, 1, 0]),
     ("parquet-cpp-arrow version ", [24, 0, 0]),
     ("parquet-mr version ", [1, 14, 4]),
     ("DuckDB version v", [1, 4, 0]),
     // Arrow for Go left out the values of dictionary arrays before this.
     ("parquet-go version ", [18, 8, 0]),
-    // This one, those behind a dictionary that grew too large.
-    ("github.com/parquet-go/parquet-go version ", [0, 33, 0]),
 ];
 
 /// Whether this writer puts every value of a column into its filter. An
@@ -118,25 +117,17 @@ fn trusted(writer: &str) -> bool {
     })
 }
 
-/// Whether the filters of this column may decide. That takes a trusted writer
-/// of the file, and of those its row groups were copied from: parquet-java
-/// names them under this key, one a line. It also mixed up the filters of a
-/// column `a.b` and of the field `b` in `a`, so a name with a dot is refused.
+/// Whether the filters of this column may decide. That takes a trusted writer,
+/// and row groups that it wrote itself: parquet-java adds this key when it
+/// copies them with their filters, and can lose the names of some writers in
+/// it. It also mixed up the filters of a column `a.b` and of the field `b` in
+/// `a`, so a name with a dot is refused.
 fn may_decide(md: &ParquetMetaData, ordinal: usize) -> bool {
     let file = md.file_metadata();
-    let before = file.key_value_metadata().into_iter().flatten();
-    let mut copied = before.filter(|entry| entry.key == "original.created.by");
+    let mut entries = file.key_value_metadata().into_iter().flatten();
     let path = file.schema_descr().column(ordinal).path().clone();
     file.created_by().is_some_and(trusted)
-        && copied.all(|entry| {
-            let mut names = entry
-                .value
-                .as_deref()
-                .unwrap_or_default()
-                .lines()
-                .peekable();
-            names.peek().is_some() && names.all(trusted)
-        })
+        && !entries.any(|entry| entry.key == "original.created.by")
         && !path.parts().iter().any(|part| part.contains('.'))
 }
 
@@ -201,10 +192,41 @@ pub(super) fn prune(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, holds_bounds, may_decide, trusted, ParquetMetaData};
+    use super::{
+        decode, holds_bounds, may_decide, trusted, ColumnChunkMetaData, ParquetMetaData, Sbbf,
+    };
     use parquet::file::metadata::{FileMetaData, KeyValue};
+    use parquet::file::statistics::Statistics;
     use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
     use std::sync::Arc;
+
+    #[test]
+    fn a_filter_needs_both_bounds_of_its_group() {
+        let message = parse_message_type("message m { optional int64 n; }").unwrap();
+        let schema = SchemaDescriptor::new(Arc::new(message));
+        let mut filter = Sbbf::new_with_num_of_bytes(64);
+        filter.insert(&1_i64);
+        filter.insert(&9_i64);
+        let holds = |least: Option<i64>, most: Option<i64>| {
+            let column = ColumnChunkMetaData::builder(schema.column(0))
+                .set_statistics(Statistics::int64(least, most, None, Some(0), false))
+                .build()
+                .unwrap();
+            holds_bounds(&filter, &column)
+        };
+        assert!(holds(Some(1), Some(9)));
+        for (least, most) in [
+            (Some(2), Some(9)),
+            (Some(1), Some(8)),
+            (None, Some(9)),
+            (Some(1), None),
+            (None, None),
+        ] {
+            assert!(!holds(least, most), "{least:?} {most:?}");
+        }
+        let bare = ColumnChunkMetaData::builder(schema.column(0)).build();
+        assert!(!holds_bounds(&filter, &bare.unwrap()));
+    }
 
     /// The library that writes our files is trusted by its name. Its filters
     /// hold every value: plain, from a dictionary, and behind one that grew
@@ -284,7 +306,9 @@ mod tests {
         };
         let good = "parquet-mr version 1.16.0";
         assert!(file(Some(good), None));
-        assert!(file(Some(good), Some(Some(good))));
+        // parquet-java can lose names in a merged file, so a good one there
+        // says nothing of the others.
+        assert!(!file(Some(good), Some(Some(good))));
         assert!(!file(None, None));
         assert!(!file(None, Some(Some(good))));
         assert!(!file(Some(good), Some(None)));
@@ -316,12 +340,8 @@ mod tests {
                 false,
             ),
             (
-                "github.com/parquet-go/parquet-go version 0.33.0(build )",
-                true,
-            ),
-            (
-                "github.com/parquet-go/parquet-go version 1.0.0(build x)",
-                true,
+                "github.com/parquet-go/parquet-go version 0.34.1(build )",
+                false,
             ),
             ("some writer", false),
             ("", false),
