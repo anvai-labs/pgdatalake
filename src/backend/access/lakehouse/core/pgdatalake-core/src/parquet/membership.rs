@@ -92,43 +92,30 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
 
 /// The writers whose filters of whole numbers were compared with the values of
 /// their files, by the name they give themselves, and the first release that
-/// was found right. A library that copies filters of other writers under its
-/// own name, as `github.com/parquet-go/parquet-go` does, has no place here.
-const TRUSTED: [(&str, [u32; 3]); 5] = [
+/// was found right. Libraries whose files can hold copied filters of another
+/// writer without a trace are left out: `parquet-mr`, which is parquet-java,
+/// and `github.com/parquet-go/parquet-go`.
+const TRUSTED: [(&str, [u32; 3]); 4] = [
     ("parquet-rs version ", [60, 1, 0]),
     ("parquet-cpp-arrow version ", [24, 0, 0]),
-    ("parquet-mr version ", [1, 14, 4]),
     ("DuckDB version v", [1, 4, 0]),
     // Arrow for Go left out the values of dictionary arrays before this.
     ("parquet-go version ", [18, 8, 0]),
 ];
 
 /// Whether this writer puts every value of a column into its filter. An
-/// unknown one, or a release that cannot be compared, is not trusted: its
-/// filters look like right ones and would lose rows.
-fn trusted(writer: &str) -> bool {
+/// unknown one, a file that names none, or a release that cannot be compared is
+/// not trusted: its filters look like right ones and would lose rows.
+fn trusted(writer: Option<&str>) -> bool {
+    let writer = writer.unwrap_or_default().trim();
     TRUSTED.iter().any(|(name, first)| {
-        let Some(version) = writer.trim().strip_prefix(name) else {
+        let Some(version) = writer.strip_prefix(name) else {
             return false;
         };
         let version = version.split(['(', ' ']).next().unwrap_or_default();
         let numbers: Result<Vec<u32>, _> = version.split('.').map(str::parse).collect();
         numbers.is_ok_and(|numbers| numbers.len() == 3 && numbers[..] >= first[..])
     })
-}
-
-/// Whether the filters of this column may decide. That takes a trusted writer,
-/// and row groups that it wrote itself: parquet-java adds this key when it
-/// copies them with their filters, and can lose the names of some writers in
-/// it. It also mixed up the filters of a column `a.b` and of the field `b` in
-/// `a`, so a name with a dot is refused.
-fn may_decide(md: &ParquetMetaData, ordinal: usize) -> bool {
-    let file = md.file_metadata();
-    let mut entries = file.key_value_metadata().into_iter().flatten();
-    let path = file.schema_descr().column(ordinal).path().clone();
-    file.created_by().is_some_and(trusted)
-        && !entries.any(|entry| entry.key == "original.created.by")
-        && !path.parts().iter().any(|part| part.contains('.'))
 }
 
 /// Whether the filter holds both bounds of its group. They are values of the
@@ -167,7 +154,7 @@ pub(super) fn prune(
     let Some((span, blocks)) = ranges(md, keep, index, footer, physical) else {
         return Ok(());
     };
-    if !may_decide(md, index) {
+    if !trusted(md.file_metadata().created_by()) {
         return Ok(());
     }
     let bytes = ranged.fetch(span, ParquetRangePath::Coalesced)?;
@@ -192,10 +179,7 @@ pub(super) fn prune(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        decode, holds_bounds, may_decide, trusted, ColumnChunkMetaData, ParquetMetaData, Sbbf,
-    };
-    use parquet::file::metadata::{FileMetaData, KeyValue};
+    use super::{decode, holds_bounds, trusted, ColumnChunkMetaData, Sbbf};
     use parquet::file::statistics::Statistics;
     use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
     use std::sync::Arc;
@@ -271,7 +255,8 @@ mod tests {
             let footer = ParquetMetaDataReader::new()
                 .parse_and_finish(&bytes)
                 .unwrap();
-            assert!(may_decide(&footer, 0), "{case}");
+            let writer = footer.file_metadata().created_by();
+            assert!(trusted(writer), "{writer:?}");
             assert_eq!(footer.num_row_groups(), 2, "{case}");
             for (group, start) in footer.row_groups().iter().zip([0, 3000]) {
                 let column = group.column(0);
@@ -293,38 +278,13 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_does_not_name_its_writers_is_not_trusted() {
-        let file = |writer: Option<&str>, copied: Option<Option<&str>>| {
-            let message = parse_message_type("message m { optional int64 n; }").unwrap();
-            let schema = Arc::new(SchemaDescriptor::new(Arc::new(message)));
-            let entry = copied.map(|names| {
-                let key = "original.created.by".to_owned();
-                vec![KeyValue::new(key, names.map(str::to_owned))]
-            });
-            let file = FileMetaData::new(2, 0, writer.map(str::to_owned), entry, schema, None);
-            may_decide(&ParquetMetaData::new(file, vec![]), 0)
-        };
-        let good = "parquet-mr version 1.16.0";
-        assert!(file(Some(good), None));
-        // parquet-java can lose names in a merged file, so a good one there
-        // says nothing of the others.
-        assert!(!file(Some(good), Some(Some(good))));
-        assert!(!file(None, None));
-        assert!(!file(None, Some(Some(good))));
-        assert!(!file(Some(good), Some(None)));
-        assert!(!file(Some(good), Some(Some(""))));
-    }
-
-    #[test]
     fn only_writers_known_to_be_right_are_trusted() {
         for (writer, right) in [
             ("parquet-rs version 60.1.0", true),
             ("parquet-rs version 60.0.0", false),
             ("parquet-cpp-arrow version 24.0.0", true),
             ("parquet-cpp-arrow version 23.0.1", false),
-            ("parquet-mr version 1.14.4 (build 0123abc)", true),
-            ("parquet-mr version 1.14.3 (build 0123abc)", false),
-            ("parquet-mr version 1.15.2-vendor (build 0123abc)", false),
+            ("parquet-mr version 1.18.2 (build 0123abc)", false),
             ("DuckDB version v1.4.0 (build 0123abc)", true),
             ("DuckDB version v1.3.2 (build 0123abc)", false),
             ("parquet-go version 18.7.0", false),
@@ -347,7 +307,8 @@ mod tests {
             ("", false),
             ("a copy by parquet-rs version 60.1.0", false),
         ] {
-            assert_eq!(trusted(writer), right, "{writer}");
+            assert_eq!(trusted(Some(writer)), right, "{writer}");
         }
+        assert!(!trusted(None));
     }
 }

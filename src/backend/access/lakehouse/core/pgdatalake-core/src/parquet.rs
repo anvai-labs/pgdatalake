@@ -10709,20 +10709,19 @@ mod pos_delete_applicability_tests {
     }
 
     /// Only a filter that holds the bounds of its group decides, in a file
-    /// whose writers are known to put every value into it.
+    /// whose writer is known to put every value into it.
     #[test]
     fn a_bloom_filter_that_may_lack_values_does_not_decide() {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
         use parquet::bloom_filter::Sbbf;
-        use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
+        use parquet::file::metadata::ParquetMetaDataReader;
         use parquet::file::properties::{BloomFilterPosition, EnabledStatistics, WriterProperties};
         const GOOD: &str = "parquet-rs version 60.1.0";
+        #[derive(Clone, Copy)]
         struct Case<'a> {
             writer: &'a str,
-            copied: &'a [&'a str],
-            column: &'a str,
             statistics: bool,
             /// Values the filters lack, by their place in the group.
             lacks: &'a [i64],
@@ -10735,14 +10734,9 @@ mod pos_delete_applicability_tests {
             let one = Int64Array::from_iter_values((0..8192).map(|_| 5));
             let batch = RecordBatch::try_from_iter([
                 ("one", Arc::new(one) as ArrayRef),
-                (case.column, Arc::new(a) as _),
+                ("a", Arc::new(a) as _),
             ])
             .unwrap();
-            let copied = case.copied.iter().map(|names| match *names {
-                "another key" => KeyValue::new("writer".to_owned(), GOOD.to_owned()),
-                names => KeyValue::new("original.created.by".to_owned(), names.to_owned()),
-            });
-            let path = parquet::schema::types::ColumnPath::new(vec![case.column.to_owned()]);
             let statistics = if case.statistics {
                 EnabledStatistics::Chunk
             } else {
@@ -10752,12 +10746,11 @@ mod pos_delete_applicability_tests {
                 .set_max_row_group_row_count(Some(2048))
                 .set_dictionary_enabled(false)
                 .set_statistics_enabled(statistics)
-                .set_column_bloom_filter_enabled(path.clone(), true)
-                .set_column_bloom_filter_max_ndv(path.clone(), 128)
-                .set_column_bloom_filter_fpp(path, 0.00001)
+                .set_column_bloom_filter_enabled("a".into(), true)
+                .set_column_bloom_filter_max_ndv("a".into(), 128)
+                .set_column_bloom_filter_fpp("a".into(), 0.00001)
                 .set_bloom_filter_position(BloomFilterPosition::End)
                 .set_created_by(case.writer.to_owned())
-                .set_key_value_metadata(Some(copied.collect()))
                 .build();
             let mut writer =
                 ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -10783,14 +10776,14 @@ mod pos_delete_applicability_tests {
             }
             RangeFixture::new(bytes)
         };
-        let read = |fixture: &RangeFixture, column: &str, value: i64| {
+        let read = |fixture: &RangeFixture, value: i64| {
             let mut rows = ParquetRows::open_internal(
                 &fixture.io,
                 "data",
-                &["one", column],
+                &["one", "a"],
                 RowDeletes::default(),
                 Some(&ScanPredicate::Eq {
-                    field: column.into(),
+                    field: "a".into(),
                     value: value.into(),
                 }),
                 Box::leak(Box::new(BlockCache::new(0))),
@@ -10805,17 +10798,15 @@ mod pos_delete_applicability_tests {
         };
         let check = |case: Case, decides: bool| {
             let fixture = file(&case);
-            let name = (case.writer, case.copied, case.column, case.lacks);
+            let name = (case.writer, case.statistics, case.lacks);
             // 784 is in the second group alone, 778 in none. Both lie within
             // the bounds of every group.
             let (one, none) = if decides { (3, 4) } else { (0, 0) };
-            assert_eq!(read(&fixture, case.column, 784), (one, 32), "{name:?}");
-            assert_eq!(read(&fixture, case.column, 778), (none, 0), "{name:?}");
+            assert_eq!(read(&fixture, 784), (one, 32), "{name:?}");
+            assert_eq!(read(&fixture, 778), (none, 0), "{name:?}");
         };
         let good = Case {
             writer: GOOD,
-            copied: &[],
-            column: "a",
             statistics: true,
             lacks: &[],
         };
@@ -10830,28 +10821,9 @@ mod pos_delete_applicability_tests {
             },
             false,
         );
-        check(
-            Case {
-                column: "a.b",
-                ..good
-            },
-            false,
-        );
-        let bad = "parquet-go version 18.7.0";
-        check(
-            Case {
-                writer: bad,
-                ..good
-            },
-            false,
-        );
-        for (copied, decides) in [
-            (&["another key"][..], true),
-            (&[GOOD], false),
-            (&[bad], false),
-            (&["another key", GOOD], false),
-        ] {
-            check(Case { copied, ..good }, decides);
+        check(good, true);
+        for writer in ["parquet-go version 18.7.0", "parquet-mr version 1.18.2", ""] {
+            check(Case { writer, ..good }, false);
         }
     }
 

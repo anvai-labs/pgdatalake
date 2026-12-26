@@ -306,23 +306,25 @@ when all of these hold, and otherwise its group is read:
 
 - The file names a writer whose filters of whole numbers were compared with
   the values of its files, in a release from the first one found right:
-  `parquet-rs` 60.1.0, which writes ours, `parquet-cpp-arrow` 24.0.0,
-  `parquet-mr` 1.14.4, `DuckDB` 1.4.0 and Arrow for Go 18.8.0. A file without a
-  name, or with one that cannot be compared, is not trusted. A writer joins the
-  list with such a comparison, and only if it does not copy filters of other
-  writers under its own name. parquet-go does, so none of its releases is there.
-- The file has no entry `original.created.by`. parquet-java adds it when it
-  copies row groups with their filters, and can lose the name of a writer in it
-  when it merges files that it had copied before.
+  `parquet-rs` 60.1.0, which writes ours, `parquet-cpp-arrow` 24.0.0, `DuckDB`
+  1.4.0 and Arrow for Go 18.8.0. A file without a name, or with one that cannot
+  be compared, is not trusted. A writer joins the list with such a comparison.
 - The filter holds both bounds of the group, which are values of it.
-- The column has no dot in its name. parquet-java before the fix of its issue
-  3826 can give the column `a.b` the filter of the field `b` in `a`.
+
+Two libraries write right filters and are not on the list, because their files
+can hold filters that they copied from another writer, without a trace of its
+name. parquet-go does that when it writes a row group of another file.
+parquet-java does it in the command `trans-compression`, and when it merges files
+it can lose a name it recorded before. Files of Spark and Iceberg Java come from
+parquet-java, so their filters save no reads now.
 
 What remains is a wrong filter with both bounds in it, in a file that names a
-trusted writer: a tool copied it without the name of its writer, the file takes
-a name that is not its own, or a later release breaks. The name is not proof.
-Trust in the writer and immutable data stay a prerequisite for using statistics. For a foreign table
-`lakehouse.rowgroup_pruning = off` reads every group.
+trusted writer: a tool copied it, a file takes a name that is not its own, or a
+later release breaks. `parquet-rs` can copy filters too. Its tool
+`parquet-concat` puts each behind its group, where this reader does not take
+them, but a program can choose otherwise. The name is not proof. Trust in the
+writer and immutable data stay a prerequisite for using statistics. For a
+foreign table `lakehouse.rowgroup_pruning = off` reads every group.
 
 Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
 in `src/backend/access/lakehouse/core`. Measured fixture counters below
