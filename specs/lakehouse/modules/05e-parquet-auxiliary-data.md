@@ -97,7 +97,8 @@ Rust library copy whole row groups with their bounds and put their own name on
 the file. A row group of Polars 1.32.3 copied by any of them has the wrong
 maximum under a name that writes right ones itself. So neither a list of faulty
 writers nor one of tested writers is safe. For Bloom filters 02g does use a list.
-It leaves out the libraries that copy, asks for both bounds in the filter, and
+It leaves out the libraries that copy filters without a trace, except for files
+that carry the marks of Iceberg Java, asks for both bounds in the filter, and
 names the risk that remains.
 
 A bound marked exact counts from any writer. That trusts the mark: Arrow C++

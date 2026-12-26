@@ -412,16 +412,18 @@ name. `parquet-rs` does that in its tool `parquet-concat`, which puts each
 filter behind its group as its own writer does. It also writes our files, which
 have no filters yet; they need a name of their own before their filters can
 decide. parquet-go does it when it writes a row group of another file.
-parquet-java does it in the command `trans-compression`, which leaves no key and
-keeps those of its source. Its rewriter leaves the key above, and where it or
-`Parquet.concat` of Iceberg Java append whole row groups, they leave the filters
-out. So the filters of Spark decide in a table it writes through Iceberg, and
+parquet-java does it in its commands `trans-compression` and `masking`, which
+leave no key and keep those of their source, and lets any program do it that
+uses their classes `CompressionConverter` and `ColumnMasker`. Its rewriter leaves
+the key above, and where it or `Parquet.concat` of Iceberg Java append whole row
+groups, they leave the filters out. So the filters of Spark decide in a table it writes through Iceberg, and
 not in a plain Parquet file.
 
 What remains is a wrong filter with both bounds in it, in a file that names a
 trusted writer: a tool copied it, a file takes a name that is not its own, or a
-later release breaks. For Iceberg Java that is `trans-compression`, run on a file
-that has the key `iceberg.schema` and the filters of a faulty writer. The Go
+later release breaks. For Iceberg Java the copy is one by those two commands or
+classes, of a file that has the key `iceberg.schema` and the filters of a faulty
+writer. Such a copy loses rows. The Go
 library of Iceberg does not write that key. The name is not proof. Trust in the
 writer and immutable data stay a prerequisite for using statistics. For a
 foreign table `lakehouse.rowgroup_pruning = off` reads every group.

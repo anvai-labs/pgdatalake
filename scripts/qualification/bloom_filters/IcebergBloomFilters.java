@@ -8,9 +8,11 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.parquet.ParquetValueWriter;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
+import org.apache.parquet.schema.MessageType;
 
 /**
  * Files of Iceberg Java for bloom_filters.py. Its arguments are the directory to
@@ -37,6 +39,21 @@ public class IcebergBloomFilters {
         };
     }
 
+    /** The writer of generic records, whose factory has another name in older releases. */
+    private static ParquetValueWriter<?> writer(Schema schema, MessageType message) {
+        try {
+            try {
+                return (ParquetValueWriter<?>) GenericParquetWriter.class
+                    .getMethod("create", Schema.class, MessageType.class).invoke(null, schema, message);
+            } catch (NoSuchMethodException older) {
+                return (ParquetValueWriter<?>) GenericParquetWriter.class
+                    .getMethod("buildWriter", MessageType.class).invoke(null, message);
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         int file = 0;
         for (Type type : new Type[] {Types.IntegerType.get(), Types.LongType.get(), Types.StringType.get()})
@@ -55,7 +72,7 @@ public class IcebergBloomFilters {
             properties.put("write.parquet.compression-codec", "uncompressed");
             Parquet.WriteBuilder builder = Parquet.write(Files.localOutput(new File(args[0], file++ + ".parquet")))
                 .schema(schema).setAll(properties).writerVersion(version)
-               .createWriterFunc(message -> GenericParquetWriter.create(schema, message));
+               .createWriterFunc(message -> writer(schema, message));
             try (FileAppender<Record> appender = builder.build()) {
                 for (int row = 0; row < ROWS; row++) {
                     Record record = GenericRecord.create(schema);
