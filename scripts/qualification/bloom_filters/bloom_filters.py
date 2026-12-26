@@ -12,6 +12,7 @@ itself, not filters it copied from another file.
     bloom_filters.py check DIR...      compare each filter with the values of its row group
 
 bloom_filters.go writes the files of Arrow for Go; 18.7.0 is known to be wrong.
+IcebergBloomFilters.java writes those of Iceberg Java.
 `check` needs PyArrow and xxhash, and exits 1 when a value is missing, when a
 directory has no filters of whole numbers or of texts, or when a filter cannot
 be read.
