@@ -100,14 +100,16 @@ together with the table's options, so that neither the row nor the table as a
 whole turns both rules off. `auto_publish` takes `on` or `off`. It and a
 reset are checked without the two values, so a table can always be taken from
 the worker and a value can always be reset. `ALTER TABLE` checks
-the options alone, so it can still turn off the rule that the row left on; the
+the options alone, so a `SET` can still turn off the rule that the row left
+on, and a `RESET` can uncover a rule that the row turned off; the
 table is then never due, as with rules turned off in two places, and the
 function then accepts a reset of either value or a change of `auto_publish`.
 A table under bound capture is not the worker's to publish, and the function
 fails on it in the trigger that guards its row.
 
-Not done: `write_mode` and the writer options have no row yet, and a logical
-dump does not carry the row's values (`lakehouse.managed_table_attachments`
+The row holds the four writer options too (extension 0.12,
+[doc 02](../02-sql-surface.md)). Not done: `write_mode` has no row yet, and a
+logical dump does not carry the row's values (`lakehouse.managed_table_attachments`
 holds the identity only). A library newer than the extension finds no such
 columns and reads every table as "not set".
 
@@ -258,8 +260,9 @@ that the table has no option for is read from its row of
 table has no option for is looked up in that row, then on its server, which
 the row names, and then comes from the instance. That lookup
 waits for a session that holds `managed_tables` against readers, as `VACUUM
-FULL` of it does; a cancel or a timeout ends the statement. A table whose options cannot be
-read shows `auto_publish` as false and no policy; the cause is in the log and
+FULL` of it does; a cancel or a timeout ends the statement. A table whose policy values cannot be
+read shows no policy, and the worker leaves it alone; `auto_publish` is false
+only where the opt-in itself cannot be read. The cause is in the log and
 the other rows are whole.
 
 `due` reads the clock at each call, like the worker.

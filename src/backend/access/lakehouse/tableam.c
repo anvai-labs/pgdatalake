@@ -1841,6 +1841,12 @@ lakehouse_reloptions_option(Datum reloptions, const char *name)
 	return value;
 }
 
+/* The writer options a table's row can hold (extension 0.12). */
+const char *const lakehouse_writer_setting_names[LAKEHOUSE_NUM_WRITER_SETTINGS] = {
+	"target_file_size", "parquet_compression",
+	"parquet_row_group_size", "parquet_row_group_rows",
+};
+
 /* A live column of `desc` by name, or 0. */
 static AttrNumber
 settings_attnum(TupleDesc desc, const char *name)
@@ -1887,8 +1893,8 @@ lakehouse_table_settings_exist(void)
  * A table's row in lakehouse.managed_tables, read once: a second call with
  * the same struct does nothing.  The row is internal state: it is
  * read directly, whoever asks, and the table itself is neither
- * opened nor locked.  A table without a row, or a row of an extension older
- * than 0.11, sets nothing.  The columns are found by name: their position
+ * opened nor locked.  A table without a row sets nothing, and a row of an
+ * older extension sets nothing in the columns it lacks.  The columns are found by name: their position
  * depends on the path an installation took to its version.  The texts are
  * copies in the current memory context.
  */
@@ -1927,10 +1933,51 @@ lakehouse_table_settings_load(Oid relid, LakehouseTableSettings *settings)
 			settings_text(tuple, desc, LAKEHOUSE_PUBLISH_MAX_DELAY);
 		settings->publish_target_bytes =
 			settings_text(tuple, desc, LAKEHOUSE_PUBLISH_TARGET_BYTES);
+		for (int i = 0; i < LAKEHOUSE_NUM_WRITER_SETTINGS; i++)
+			settings->writer[i] =
+				settings_text(tuple, desc, lakehouse_writer_setting_names[i]);
 	}
 	systable_endscan(scan);
 	table_close(mt, AccessShareLock);
 	settings->loaded = true;
+}
+
+/*
+ * lakehouse.check_table_write_option(regclass, text, text): what
+ * lakehouse.set_table_option calls before it writes a writer setting.  The
+ * value gets the check and the words that the table option of the same name
+ * gets.  For the table's owner; a relation that does not exist is refused.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_check_table_write_option);
+
+Datum
+pg_lakehouse_check_table_write_option(PG_FUNCTION_ARGS)
+{
+	Oid			relid;
+	char	   *name;
+	bool		known = false;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("a table, a setting and a value must be given")));
+	relid = PG_GETARG_OID(0);
+	name = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("relation with OID %u does not exist", relid)));
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(relid));
+	for (int i = 0; i < LAKEHOUSE_NUM_WRITER_SETTINGS; i++)
+		if (strcmp(name, lakehouse_writer_setting_names[i]) == 0)
+			known = true;
+	if (!known)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("unrecognized writer setting \"%s\"", name)));
+	(void) lakehouse_write_option(name, text_to_cstring(PG_GETARG_TEXT_PP(2)), NULL);
+	PG_RETURN_VOID();
 }
 
 /*

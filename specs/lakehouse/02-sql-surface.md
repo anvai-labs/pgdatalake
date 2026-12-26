@@ -109,6 +109,20 @@ Capture of staged rows requires no remote lookup. See the
 [writer policy](modules/05d-parquet-emission.md#policy) for Iceberg property
 names, group boundaries and file sizing.
 
+A managed table can hold the four in its row of `lakehouse.managed_tables`
+instead (extension 0.12), which needs no table option and so no core patch:
+
+```sql
+SELECT lakehouse.set_table_option('public.sessions', 'target_file_size', '64MB');
+SELECT lakehouse.set_table_option('public.sessions', 'target_file_size', NULL);  -- reset
+```
+
+A value gets the check of the table option of its name. The table's option
+wins over its row, and the row wins over the Iceberg property and the
+fallback. The table's owner calls the function, on an attached table, with
+the right to write `lakehouse.managed_tables`. A schema dump does not carry
+the row's values.
+
 Only the relation owner or a role with equivalent authority can change
 these options. They belong to the table, so a server or a user mapping
 cannot supply them. Schema dumps carry the explicit values, including

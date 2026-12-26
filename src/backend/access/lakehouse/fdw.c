@@ -29,6 +29,8 @@
 #include "lakehouse_fdw.h"
 #include "pg_compat.h"
 #ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
 #include "publish_policy.h"
 #endif
 #include "optimizer/tlist.h"
@@ -249,7 +251,8 @@ lakehouse_write_option(const char *key, const char *value, StringInfo policy)
 
 /*
  * Caller holds the relation lock and has checked the access path. Read
- * table options and apply a validated rewrite target (zero if omitted)
+ * table options, then for a managed table the settings of its row, and
+ * apply a validated rewrite target (zero if omitted)
  * before resolving properties or clamping groups. The writer uses this
  * same policy at open, so an omitted field must remain absent.
  */
@@ -296,6 +299,36 @@ lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int6
 			continue;
 		lakehouse_write_option(def->defname, defGetString(def), &policy);
 	}
+#ifndef LAKEHOUSE_STOCK_FDW
+
+	/*
+	 * A managed table's row can hold the same four (extension 0.12).  The
+	 * table's option wins, so the row gives only what no option set.
+	 */
+	if (!foreign_table)
+	{
+		LakehouseTableSettings settings = {0};
+
+		lakehouse_table_settings_load(relid, &settings);
+		for (int i = 0; i < LAKEHOUSE_NUM_WRITER_SETTINGS; i++)
+		{
+			const char *name = lakehouse_writer_setting_names[i];
+			bool		option_set = false;
+
+			if (settings.writer[i] == NULL)
+				continue;
+			if (target_override > 0 && strcmp(name, "target_file_size") == 0)
+				continue;
+			foreach(lc, options)
+			{
+				if (strcmp(lfirst_node(DefElem, lc)->defname, name) == 0)
+					option_set = true;
+			}
+			if (!option_set)
+				lakehouse_write_option(name, settings.writer[i], &policy);
+		}
+	}
+#endif
 	appendStringInfoChar(&policy, '}');
 	return policy.data;
 }

@@ -37,7 +37,8 @@ $$;
 -- 2026-12-23; 0.7 with lakehouse--0.6--0.7.sql, 2026-12-23; 0.8 with
 -- lakehouse--0.7--0.8.sql, 2026-12-24; 0.9 with lakehouse--0.8--0.9.sql,
 -- 2026-12-25; 0.10 with lakehouse--0.9--0.10.sql, 2026-12-25; 0.11 with
--- lakehouse--0.10--0.11.sql, 2026-12-26); bump it in the same commit that adds
+-- lakehouse--0.10--0.11.sql, 2026-12-26; 0.12 with lakehouse--0.11--0.12.sql,
+-- 2026-12-26); bump it in the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
@@ -361,5 +362,16 @@ SELECT p.oid::regprocedure AS function, p.proconfig
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'lakehouse' AND p.proname IN ('set_table_option', 'check_table_publish_options')
  ORDER BY 1::text;
+
+-- 0.12 (doc 02): the four writer options in the same row, and their check
+SELECT a.attname, a.atttypid::regtype AS type, a.attnotnull
+  FROM pg_attribute a
+ WHERE a.attrelid = 'lakehouse.managed_tables'::regclass
+   AND a.attname IN ('target_file_size', 'parquet_compression',
+                     'parquet_row_group_size', 'parquet_row_group_rows')
+ ORDER BY a.attnum;
+SELECT p.oid::regprocedure AS function, p.proconfig
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname = 'check_table_write_option';
 
 DROP EXTENSION lakehouse;
