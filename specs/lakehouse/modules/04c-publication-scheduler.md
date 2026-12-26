@@ -97,8 +97,9 @@ Where a table has both, its option wins, value by value, and
 `lakehouse.publish_policy` reports `table` for either. The function checks
 what it writes: each value alone, the row's two values together, and both
 together with the table's options, so that neither the row nor the table as a
-whole turns both rules off. `auto_publish` takes `on` or `off` and is checked
-alone, so a table can always be taken from the worker. `ALTER TABLE` checks
+whole turns both rules off. `auto_publish` takes `on` or `off`. It and a
+reset are checked without the two values, so a table can always be taken from
+the worker and a value can always be reset. `ALTER TABLE` checks
 the options alone, so it can still turn off the rule that the row left on; the
 table is then never due, as with rules turned off in two places, and the
 function then accepts a reset of either value or a change of `auto_publish`.
@@ -251,10 +252,11 @@ barrier over two tables its callers cannot read. Any role with `USAGE` on the
 `auto_publish` and each value that the table sets as an option are read from
 `pg_class`, as the worker reads them for its scan. Nothing here opens the
 table, so a query on the view never waits for a session that holds one, and a
-table locked against readers keeps its place in the worker's scan. The opt-in
-or a value that the table has no option for is looked up in its row of
-`lakehouse.managed_tables` (extension 0.11), then on its server, which that
-row names, and then comes from the instance. That lookup
+table locked against readers keeps its place in the worker's scan. An opt-in
+that the table has no option for is read from its row of
+`lakehouse.managed_tables` (extension 0.11) and nowhere else. A value that the
+table has no option for is looked up in that row, then on its server, which
+the row names, and then comes from the instance. That lookup
 waits for a session that holds `managed_tables` against readers, as `VACUUM
 FULL` of it does; a cancel or a timeout ends the statement. A table whose options cannot be
 read shows `auto_publish` as false and no policy; the cause is in the log and

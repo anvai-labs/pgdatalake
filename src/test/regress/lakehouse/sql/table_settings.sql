@@ -96,7 +96,10 @@ SELECT * FROM lakehouse.publish_policy('ts');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
 SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+-- but no new value that leaves both off
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
 ALTER TABLE ts RESET (publish_max_delay);
 SELECT * FROM lakehouse.publish_policy('ts');
 

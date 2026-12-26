@@ -64,21 +64,22 @@ BEGIN
             USING ERRCODE = '55000',
                   HINT = 'Attach it with lakehouse.attach_table first. A table that names its identity in its own options takes these as options too: ALTER TABLE ... SET.';
     END IF;
-    -- The opt-in is checked alone: a table can always be taken from the
-    -- worker, whatever its two values are.
     IF name = 'auto_publish' THEN
         IF value NOT IN ('on', 'off') THEN
             RAISE EXCEPTION 'invalid auto_publish "%" (on|off)', value
                 USING ERRCODE = '22023';
         END IF;
         new_auto := value = 'on';
+    ELSIF name = 'publish_max_delay' THEN
+        new_delay := value;
+    ELSE
+        new_bytes := value;
+    END IF;
+    -- The opt-in and a reset are checked without the two values: a table can
+    -- always be taken from the worker, and a reset turns no rule off.
+    IF name = 'auto_publish' OR value IS NULL THEN
         PERFORM lakehouse.check_table_publish_options(target, NULL, NULL);
     ELSE
-        IF name = 'publish_max_delay' THEN
-            new_delay := value;
-        ELSE
-            new_bytes := value;
-        END IF;
         PERFORM lakehouse.check_table_publish_options(target, new_delay, new_bytes);
     END IF;
     UPDATE lakehouse.managed_tables m

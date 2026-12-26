@@ -279,12 +279,21 @@ SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
  
 (1 row)
 
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
 SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
  set_table_option 
 ------------------
  
 (1 row)
 
+-- but no new value that leaves both off
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
 ALTER TABLE ts RESET (publish_max_delay);
 SELECT * FROM lakehouse.publish_policy('ts');
  max_delay | max_delay_source | target_bytes | target_bytes_source 

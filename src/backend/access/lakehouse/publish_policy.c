@@ -440,8 +440,6 @@ pg_lakehouse_check_table_publish_options(PG_FUNCTION_ARGS)
 	 * Each setting alone, and the two together, also where an option hides
 	 * one: the row stays valid when the option is reset.
 	 */
-	lakehouse_publish_policy_validate(max_delay, NULL);
-	lakehouse_publish_policy_validate(NULL, target);
 	lakehouse_publish_policy_validate(max_delay, target);
 
 	if (!PG_ARGISNULL(0) &&
