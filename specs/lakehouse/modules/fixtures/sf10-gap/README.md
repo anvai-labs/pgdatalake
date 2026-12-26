@@ -140,6 +140,67 @@ SELECT (SELECT sum(length(pad)) FROM w),(SELECT sum(i) FROM w);
 | Dependent inner | 88560 | Inner Aggregate ran 80 times in each. |
 | CTE read twice | 12800000, 5000050000 | Root temp blocks read/written 1783/1783 → 0/0. Root includes all child operations. |
 
+## Filtered CTE rescans
+
+A materialized CTE stores the producer's rows. Each scan can still
+reapply its own filter after a rewind. To isolate this work, keep both
+key sets at ten rows and vary how many keys coincide. Compare filtering
+on every pass with storing the filtered rows in a second CTE.
+
+Local runtime on stock PostgreSQL 19.0 (Homebrew, macOS arm64, 8 KiB
+blocks), no extension required. Server executable SHA-256
+`97be0c5fd424d252875fc16016884727388c12aa57d3d4a00021d90ebec8c5a9`.
+Use a fresh session with default settings apart from the following.
+Discourage hash and merge joins to study the nested loop in isolation.
+
+```sql
+SET jit = off;
+SET max_parallel_workers_per_gather = 0;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET work_mem = '64kB';
+
+WITH years AS MATERIALIZED (
+  SELECT i AS k, i % 10 AS channel FROM generate_series(1, 100000) g(i)
+), selected AS NOT MATERIALIZED (
+  SELECT k FROM years WHERE channel = 0
+), common_keys AS MATERIALIZED (
+  SELECT a.k FROM generate_series(1, 10) a(k)
+  JOIN generate_series(1, 10) b(k) ON a.k = b.k + 5
+)
+SELECT count(*), sum(s.k)
+FROM common_keys c LEFT JOIN selected s ON s.k = c.k * 10;
+```
+
+Replace the offset in `b.k + 5` with 10, 9, 5 and 0. For each offset,
+run as shown and then change only `selected` to `AS MATERIALIZED`.
+Run each SELECT directly and with
+`EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, FORMAT JSON)`.
+Repeat with `work_mem = '64MB'`. Check for a nested loop left join
+with `common_keys` outside. At both budgets the two forms returned the
+same count and sum. The last two columns are root temporary blocks
+read/written at 64 kB. At 64 MB all four counters were zero in every
+pair.
+
+| Offset | Count | Sum | years loops¹ | Inline I/O | Stored I/O |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 0 | NULL | 0 / 0 | 0/0 | 0/0 |
+| 9 | 1 | 100 | 1 / 1 | 171/390 | 171/407 |
+| 5 | 5 | 400 | 5 / 1 | 1051/391 | 243/408 |
+| 0 | 10 | 550 | 10 / 1 | 2151/391 | 333/408 |
+
+¹ Actual loops of the CTE Scan on `years`, inline / stored, at both
+budgets. Each executed loop returned 10,000 rows and removed 90,000 by
+filter. With ten matches the inline scan thus examined 1,000,000 rows.
+The stored form examined 100,000 there and scanned the 10,000 rows of
+`selected` ten times. With no matches both forms skipped the inner scan.
+With one match storage saved no scan and added 17 temporary block
+writes at 64 kB.
+
+Count filtered work separately from producer executions. A decision
+to buffer needs evidence about repeated demand and spill risk. This
+control measures neither remote reads nor a latency gain.
+
 ## Local FDW and loopback catalog fixture
 
 Stock `1.3-fdw`, `anvai_lake_fdw.so` SHA-256

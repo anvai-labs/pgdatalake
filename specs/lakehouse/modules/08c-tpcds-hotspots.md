@@ -508,6 +508,11 @@ LIMIT, cancellation and rescans. Retain ordinary paths when uncertain.
 The [local controls](fixtures/sf10-gap/README.md#local-runtime-controls)
 exercise both independent and dependent inputs.
 
+A rewind of a materialized CTE can repeat a consumer's filter while
+reusing the producer's rows. Track both the returned and filtered rows
+per loop before attributing repeated work to the foreign scan.
+[Filtered CTE control](fixtures/sf10-gap/README.md#filtered-cte-rescans)
+
 *Subquery and append visibility fix:* `fdw_join_guard.c` inspected only bare
 `RELOPT_BASEREL` / `RELOPT_JOINREL` lakehouse scans. Grouped subqueries (the
 `this_year`/`last_year` and inlined `cs` shapes of `q15` and `q82`, and
