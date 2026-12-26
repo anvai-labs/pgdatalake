@@ -373,6 +373,13 @@ for the line's absence on a cut, with and without overlay rows.
    *Measured* at SF10 on eight TPC-DS queries that were picked because the managed face lagged on them, with the first version of the change. By the samples after the warm-up the managed face took 4.5% less time. The foreign face, whose scan does not get the narrow row but shares the loop that fills it, took 0.8% more. The managed face went from 1.08× the foreign one to 1.02× ([receipt](modules/fixtures/managed-narrow-rows-before-after.md)).
 
    `managed-staged-scan-check.py` compares reads with a heap table over published files, rows not yet published and the transaction's own rows. With and without workers it reads columns in another order, a repeated one, a constant, and a target list with a constant in the scan itself. Without workers it reads the arms of a union, whose scan gets a repeated column, and no column, which is a plain scan. It also reads two of 200 columns, without workers, over files and rows not yet published, and pins that a change through a cursor on a managed row is refused whatever columns the cursor reads.
+13. **Follow-up (2026-12-26) — a cursor that moves backwards** (`managed_cursor.c`) — *landed*. Files are read in one direction only. Core takes every table scan for one that goes both ways, and the access method ignored the direction, so `FETCH BACKWARD` over a plain scan of a managed table (such as `SELECT *`) returned the next rows instead of the previous ones, without an error.
+   - *With `SCROLL`* the managed scan gets a `Material` node, which keeps the rows it has returned. This is what core does for its own plans that cannot run backwards; above the scan of some columns (`LakehouseManagedScan`) it already did.
+   - *Without `SCROLL`* the cursor keeps no rows, and moving backwards is refused with core's own error (`55000`, "cursor can only scan forward"). Core also refuses that for a scan of some columns. Going back to the first row is allowed: it reads the table again.
+   - *`WHERE CURRENT OF` a `SCROLL` cursor* gets core's error `24000`, "not a simply updatable scan", as core does not look below a `Material` node. That includes a cursor over a parent table that is on a row of a heap partition; without `SCROLL` such a row can be changed.
+   - *Not chosen:* a `Material` node for every cursor. Most never move backwards, and each would pay for the copy.
+
+   `managed-staged-scan-check.py` moves `SCROLL` cursors over a managed table and a heap copy of it and compares every row.
 
 ## Superseded · 2026-12-22
 
