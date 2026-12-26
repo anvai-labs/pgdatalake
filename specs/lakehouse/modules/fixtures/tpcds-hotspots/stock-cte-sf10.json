@@ -766,5 +766,37 @@
       "262144",
       "session"
     ]
+  },
+  "post_run_pins": {
+    "customer": {
+      "metadata_location_sha256": "abd7873067002db42b70512c92965c08448c1af9a6aa737f3393dfcac58e14a4",
+      "schema_id": 0,
+      "snapshot_id": "4729625969012059599",
+      "uuid": "01a1f6c8-aba8-72fc-8ebc-d6531a708138"
+    },
+    "date_dim": {
+      "metadata_location_sha256": "d6c5d4986a1bd91af48f98adf64c2712136f0c408df9cb1c79a10dd04eeef894",
+      "schema_id": 0,
+      "snapshot_id": "4331476042592330844",
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60"
+    },
+    "catalog_sales": {
+      "metadata_location_sha256": "0e32baf43964da39a7ec9692448666d89288e4db9387c9b2f50e9f99da131fb6",
+      "schema_id": 0,
+      "snapshot_id": "1016580327535227548",
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48"
+    },
+    "store_sales": {
+      "metadata_location_sha256": "5bf20c11b26fd279138853dcc87d30c5857cd292cadb0918c695f14ccdf09a6b",
+      "schema_id": 0,
+      "snapshot_id": "4463670873295696396",
+      "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7"
+    },
+    "web_sales": {
+      "metadata_location_sha256": "24f671ea185d555eeb04c07ad52af5c2b3eb1838f4d5fa21b572114cfb0f8535",
+      "schema_id": 0,
+      "snapshot_id": "9170420233320273276",
+      "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd"
+    }
   }
 }

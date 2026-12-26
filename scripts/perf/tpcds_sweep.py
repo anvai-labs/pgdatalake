@@ -86,6 +86,7 @@ REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predic
 # Settings that change timings or plans; recorded once per arm.
 SETTINGS = (*REWRITES, "work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
+            "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale", "lakehouse.plan_rows_max",
             "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
             "lakehouse.instance_cache", "lakehouse.instance_cache_memory", "lakehouse.instance_cache_dirs",
             "lakehouse.disk_cache_max_bytes", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
@@ -424,12 +425,14 @@ def record_cost(cost, start, number, label, phase, rec):
                     if origin else None, head=origin["head_gets"] if origin else None)
 
 
-def measure(arm, sql, opts, samples_for=None):
+def measure(arm, sql, opts, samples_for=None, *, record=None):
     """One query in one arm. ``samples_for`` carries the pair's sampling
     decision from the arm that went first and finished, so both arms get the
     same count; an arm that went second after a failed first decides alone."""
-    rec = {"status": "ok", "samples": [], "digest": None, "workers": [], "warmups": 0,
-           "sql_sha256": hashlib.sha256(sql.encode()).hexdigest()}
+    # The caller retains partial evidence even if a later meter read fails.
+    rec = {} if record is None else record
+    rec.update(status="ok", samples=[], digest=None, workers=[], warmups=0,
+               sql_sha256=hashlib.sha256(sql.encode()).hexdigest())
     rec["cache_condition"] = getattr(opts, "cache_condition", "uncontrolled")
     arm.timeout(opts.retry_cap)
     arm.reset()
@@ -484,6 +487,7 @@ def measure(arm, sql, opts, samples_for=None):
             rec["missing_logical_phases"] = ["pre_retry"]
         else:
             before_execution = {k: s1[k] + first[k] for k in ORIGIN_KEYS}
+            rec["cost_origin"] = before_execution
         arm.timeout(opts.retry_cap)
         arm.reset()
         rec["retried_at"] = opts.retry_cap
@@ -769,20 +773,28 @@ def run_pair_pass(arms, queries, args, records, out=None, dsn=None, cost=None):
     alternating which arm goes first. Returns ``(mismatches, invalid,
     driver_errors)``."""
     mismatches, invalid, driver_errors = [], 0, 0
+    reconnect = set()
     for index, (number, sql) in enumerate(queries):
         entry, decided = {}, None
         order = arms if index % 2 == 0 else arms[::-1]
         for arm in order:
             start = time.monotonic_ns()
+            rec = entry[arm.name] = {"connection": None, "samples": []}
             try:
-                entry[arm.name] = measure(arm, sql, args, decided)
+                # Finish recording the failed query before trying another connection.
+                if arm.name in reconnect:
+                    arm.open(dsn)
+                    reconnect.remove(arm.name)
+                rec["connection"] = arm.identity()
+                measure(arm, sql, args, decided, record=rec)
             except Exception as e:      # noqa: BLE001 - recorded; the pass goes on
-                entry[arm.name] = {"status": f"DRIVER_ERROR: {type(e).__name__}: {str(e)[:150]}",
-                                   "samples": [], "warmups": 0, "workers": []}
+                rec["status"] = f"DRIVER_ERROR: {type(e).__name__}: {str(e)[:150]}"
+                rec.setdefault("missing_logical_phases", []).append("driver_error")
+                rec.pop("p50", None)
                 driver_errors += 1
                 print(f"DRIVER_ERROR {number} {arm.name}: {type(e).__name__}: {e}", flush=True)
                 if dsn is not None:
-                    arm.open(dsn)       # a backend whose statement failed may be unusable
+                    reconnect.add(arm.name)
             record_cost(cost, start, number, arm.name, getattr(args, "pass_kind", "pair"),
                         entry[arm.name])
             if decided is None and entry[arm.name]["status"] == "ok":

@@ -35,9 +35,9 @@ path and leaves the full release-candidate comparison open.
    schema ID and metadata location hash against the native input receipt
    before the experiment. Check each resolved snapshot with
    `lakehouse.table_health`. The server used ordinary catalog options.
-   The recorded identities are the pre-run checks. Repeat them afterwards
-   for release qualification. UUID checks were external to the FDW.
-   These observations do not establish
+   After the run all five identities and resolved snapshots again matched.
+   The follow-up check waited for separate rig activity to finish.
+   UUID checks were external to the FDW. The observations do not establish
    an atomic snapshot across tables. Run ANALYZE on the foreign tables.
 3. Use a fresh read-only connection per plan or run. Load the module with
    `SELECT lakehouse.version()` before planning. Select the schema using

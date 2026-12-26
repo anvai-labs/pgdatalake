@@ -45,6 +45,14 @@ class NativeResultAuditTest(unittest.TestCase):
     def test_stock_sf10_grouped_cte_comparison(self):
         record = read_json(HOTSPOTS / "stock-cte-sf10.json")
         reference = read_json(HOTSPOTS.parent / "stock-heap-equality-sf10.json")
+        # Freeze the exact #661 input file and its five selected "after"
+        # records. The source is linked by full commit ID in the receipt.
+        self.assertEqual(record["native_input_receipt_sha256"],
+                         "5abd7ee52a0276a4c71ccb6f49b225c346a5e2a3bca610c0123ec88869d78b84")
+        pinned = json.dumps(record["pins"], sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(pinned).hexdigest(),
+                         "6d5f0fff7b9dbf2884a920130afcf0a8e790ad3983cb5092cf35f6a69eb95dd0")
+        self.assertEqual(record["post_run_pins"], record["pins"])
         self.assertEqual(set(record["pins"]), {"customer", "date_dim", "catalog_sales",
                                               "store_sales", "web_sales"})
         for name, identity in record["pins"].items():
