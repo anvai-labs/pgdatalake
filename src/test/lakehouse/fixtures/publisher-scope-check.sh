@@ -67,6 +67,8 @@ SERVER_LOG_MARK=0
 NS=pubscope
 REMTBL_IN="$NS.scope_in"
 REMTBL_OUT="$NS.scope_out"
+# opted in later, through its row (lakehouse.set_table_option, extension 0.11)
+REMTBL_ROW="$NS.scope_row"
 
 # --- REST catalog helpers (stdlib only) --------------------------------------
 # usage: rest create <ns.table> | drop <ns.table> | snapshots <ns.table>
@@ -161,8 +163,10 @@ psql_run -q -c "CREATE EXTENSION IF NOT EXISTS lakehouse"
 psql_run -q -f "$(dirname "$0")/published-segments.sql"   # lh_test.segments: the ledger with what a publish deleted
 rest drop "$REMTBL_IN" || true
 rest drop "$REMTBL_OUT" || true
+rest drop "$REMTBL_ROW" || true
 rest create "$REMTBL_IN"
 rest create "$REMTBL_OUT"
+rest create "$REMTBL_ROW"
 [ "$(rest snapshots "$REMTBL_IN" | head -1)" = "0" ] && [ "$(rest snapshots "$REMTBL_OUT" | head -1)" = "0" ] \
     || { echo "FAIL: fresh remote tables must have 0 snapshots"; exit 1; }
 echo "remote tables created: $REMTBL_IN, $REMTBL_OUT (0 snapshots each) OK"
@@ -171,6 +175,7 @@ echo "remote tables created: $REMTBL_IN, $REMTBL_OUT (0 snapshots each) OK"
 psql_run -q <<EOF
 DROP TABLE IF EXISTS pub_scope_in CASCADE;
 DROP TABLE IF EXISTS pub_scope_out CASCADE;
+DROP TABLE IF EXISTS pub_scope_row CASCADE;
 DROP OPERATOR IF EXISTS public.= (oid, integer);
 DROP AGGREGATE IF EXISTS public.count(*);
 DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
@@ -195,6 +200,10 @@ CREATE TABLE pub_scope_out (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged');
 SELECT lakehouse.attach_table('pub_scope_in'::regclass, '$REMTBL_IN', 'pubscope_srv');
 SELECT lakehouse.attach_table('pub_scope_out'::regclass, '$REMTBL_OUT', 'pubscope_srv');
+-- no option at all: this one opts in later, through its row
+CREATE TABLE pub_scope_row (id bigint, val text) USING lakehouse
+    WITH (write_mode = 'staged');
+SELECT lakehouse.attach_table('pub_scope_row'::regclass, '$REMTBL_ROW', 'pubscope_srv');
 EOF
 SCOPE=$(psql_val "SELECT lakehouse.table_auto_publish('pub_scope_in'::regclass)::text || '/' ||
     lakehouse.table_auto_publish('pub_scope_out'::regclass)::text")
@@ -204,6 +213,7 @@ echo "scope predicate: in=true out=false OK"
 # --- stage: the never-published table FIRST, so the precondition is race-free
 psql_run -q <<EOF
 INSERT INTO pub_scope_out VALUES (3, 'out-one');
+INSERT INTO pub_scope_row VALUES (5, 'row-one');
 -- dump-restored orphan: a delta row for a relid with no relation here
 INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
 SELECT $ORPHAN_RELID::oid, payload, row_count
@@ -247,13 +257,36 @@ if [ -n "$SERVER_LOG" ] && tail -n +$((SERVER_LOG_MARK + 1)) "$SERVER_LOG" | gre
 fi
 echo "worker left the unset table and the orphan row alone OK"
 
+# --- a table that opts in through its row (extension 0.11) --------------------
+ROW_STATE=$(psql_val "SELECT published::text FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_scope_row'::regclass")
+[ "$ROW_STATE" = "false" ] || { echo "FAIL: the table without a setting was published (state $ROW_STATE)"; exit 1; }
+psql_run -q -c "SELECT lakehouse.set_table_option('pub_scope_row', 'auto_publish', 'on')" >/dev/null
+[ "$(psql_val "SELECT lakehouse.table_auto_publish('pub_scope_row'::regclass)")" = "t" ] \
+    || { echo "FAIL: the row did not opt the table in"; exit 1; }
+wait_until "$SCOPE_WAIT" "SELECT count(*) = 1 AND bool_and(published AND published_snapshot_id IS NOT NULL)
+    FROM lh_test.segments WHERE relid = 'pub_scope_row'::regclass" \
+    "worker did not publish the table that opted in through its row"
+ROW_REMOTE=$(rest snapshots "$REMTBL_ROW")
+[ "$(echo "$ROW_REMOTE" | head -1)" = "1" ] && [ "$(echo "$ROW_REMOTE" | sed -n 2p)" = "append 1" ] \
+    || { echo "FAIL: the table opted in through its row shows: $(echo "$ROW_REMOTE" | tr '\n' ' ')"; exit 1; }
+# and out again: a later segment stays
+psql_run -q -c "SELECT lakehouse.set_table_option('pub_scope_row', 'auto_publish', 'off')" >/dev/null
+psql_run -q -c "INSERT INTO pub_scope_row VALUES (6, 'row-two')"
+psql_run -q -c "INSERT INTO pub_scope_in VALUES (7, 'in-four')"
+wait_until "$SCOPE_WAIT" "SELECT count(*) = 3 AND bool_and(published)
+    FROM lh_test.segments WHERE relid = 'pub_scope_in'::regclass" \
+    "worker did not run a cycle after the table opted out"
+[ "$(psql_val "SELECT count(*) FROM lakehouse.lakehouse_delta_segments WHERE relid = 'pub_scope_row'::regclass AND NOT published")" = "1" ] \
+    || { echo "FAIL: the worker published a table that had opted out through its row"; exit 1; }
+echo "a table opts in and out through its row: published once, then left alone OK"
+
 # --- remote verdict via the REST catalog ------------------------------------
 IN_REMOTE=$(rest snapshots "$REMTBL_IN")
-[ "$(echo "$IN_REMOTE" | head -1)" = "2" ] || { echo "FAIL: opted-in remote table has $(echo "$IN_REMOTE" | head -1) snapshots, expected 2"; exit 1; }
+[ "$(echo "$IN_REMOTE" | head -1)" = "3" ] || { echo "FAIL: opted-in remote table has $(echo "$IN_REMOTE" | head -1) snapshots, expected 3"; exit 1; }
 [ "$(echo "$IN_REMOTE" | sed -n 2p)" = "append 2" ] || { echo "FAIL: first remote snapshot is not a 2-record append: $(echo "$IN_REMOTE" | sed -n 2p)"; exit 1; }
 [ "$(echo "$IN_REMOTE" | sed -n 3p)" = "append 1" ] || { echo "FAIL: second remote snapshot is not a 1-record append: $(echo "$IN_REMOTE" | sed -n 3p)"; exit 1; }
 [ "$(rest snapshots "$REMTBL_OUT" | head -1)" = "0" ] || { echo "FAIL: unset remote table has snapshots, expected 0"; exit 1; }
-echo "remote: opted-in 2 appends (2 + 1 records), unset 0 snapshots OK"
+echo "remote: opted-in 3 appends (2 + 1 + 1 records), unset 0 snapshots OK"
 
 # --- manual publish_staged still drains the unset table -------------------
 PUB=$(psql_val "SELECT lakehouse.publish_staged('pub_scope_out'::regclass)")
@@ -264,7 +297,7 @@ OUT_REMOTE=$(rest snapshots "$REMTBL_OUT")
 echo "manual publish_staged drains the unset table: 1 append of 1 record OK"
 
 psql_run -q <<EOF
-DROP TABLE pub_scope_in, pub_scope_out CASCADE;
+DROP TABLE pub_scope_in, pub_scope_out, pub_scope_row CASCADE;
 DROP FUNCTION public.pub_scope_trap CASCADE;
 -- nor does the question whether a worker runs use the session's search_path
 CREATE OR REPLACE FUNCTION public.pub_scope_count(bigint) RETURNS bigint LANGUAGE plpgsql AS
@@ -279,5 +312,6 @@ DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = $ORPHAN_RELID::oid;
 EOF
 rest drop "$REMTBL_IN"
 rest drop "$REMTBL_OUT"
+rest drop "$REMTBL_ROW"
 
 echo "publisher-scope acceptance: ALL CHECKS PASSED"

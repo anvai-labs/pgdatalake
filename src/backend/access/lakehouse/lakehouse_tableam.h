@@ -52,6 +52,25 @@ extern const char *lakehouse_reloptions_option(Datum reloptions, const char *nam
 extern Oid	lakehouse_attached_server(Oid relid);
 
 /*
+ * What a table's row in lakehouse.managed_tables holds beside its identity:
+ * the server, and the publish options that lakehouse.set_table_option wrote
+ * (extension 0.11).  A NULL text and auto_publish_set = false are "not set".
+ * Zero it before the first lakehouse_table_settings_load.
+ */
+typedef struct LakehouseTableSettings
+{
+	bool		loaded;
+	Oid			serverid;
+	bool		auto_publish_set;
+	bool		auto_publish;
+	const char *publish_max_delay;
+	const char *publish_target_bytes;
+} LakehouseTableSettings;
+
+extern void lakehouse_table_settings_load(Oid relid, LakehouseTableSettings *settings);
+extern bool lakehouse_table_settings_exist(void);
+
+/*
  * LakehouseWriteEntry — per-transaction per-relation write state.
  *
  * ⚠️ HASH-KEY ALIASING (do not re-break — this cost us a multi-day debug):

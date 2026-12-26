@@ -338,11 +338,20 @@ shortest_table_delay_ms(void)
 	SPITupleTable *tables;
 	uint64		ntables;
 
+	/*
+	 * The candidates: a table with the option, and one with the setting of
+	 * lakehouse.set_table_option (extension 0.11; absent before it).
+	 */
 	if (SPI_execute(psprintf("SELECT c.oid FROM pg_catalog.pg_class c"
 							 " WHERE c.relam OPERATOR(pg_catalog.=) %u"
-							 " AND pg_catalog.array_to_string(c.reloptions, ' ')"
-							 " OPERATOR(pg_catalog.~~) '%%auto_publish=%%'",
-							 lakehouse_am_oid()), true, 0) != SPI_OK_SELECT)
+							 " AND (pg_catalog.array_to_string(c.reloptions, ' ')"
+							 " OPERATOR(pg_catalog.~~) '%%auto_publish=%%'%s)",
+							 lakehouse_am_oid(),
+							 lakehouse_table_settings_exist() ?
+							 " OR EXISTS (SELECT FROM lakehouse.managed_tables m"
+							 " WHERE m.relid OPERATOR(pg_catalog.=) c.oid"
+							 " AND m.auto_publish)" : ""),
+					true, 0) != SPI_OK_SELECT)
 		return shortest;
 	tables = SPI_tuptable;
 	ntables = SPI_processed;

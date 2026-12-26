@@ -105,7 +105,7 @@ if host_system == 'darwin'
 endif
 
 install_data(
-  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--0.7--0.8.sql', 'lakehouse--0.8--0.9.sql', 'lakehouse--0.9--0.10.sql', 'lakehouse--1.48--0.1.sql'],
+  ['lakehouse.control', 'lakehouse--0.1.sql', 'lakehouse--0.1--0.2.sql', 'lakehouse--0.2--0.3.sql', 'lakehouse--0.3--0.4.sql', 'lakehouse--0.4--0.5.sql', 'lakehouse--0.5--0.6.sql', 'lakehouse--0.6--0.7.sql', 'lakehouse--0.7--0.8.sql', 'lakehouse--0.8--0.9.sql', 'lakehouse--0.9--0.10.sql', 'lakehouse--0.10--0.11.sql', 'lakehouse--1.48--0.1.sql'],
   install_dir: dir_data_extension,
 )
 
@@ -119,7 +119,7 @@ tests += {
   'bd': meson.current_build_dir(),
   'regress': {
     'sql': ['version', 'scan_files', 'file_inventory', 'rewrite_data_files', 'fdw', 'fdw_auth', 'fdw_writes', 'time_travel', 'tableam', 'gucs', 'cte_pivot', 'telemetry_policy', 'delta_table', 'staged_insert', 'count_elision', 'publisher',
-      'publish_policy', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats', 'owner_search_path'],
+      'publish_policy', 'table_settings', 'managed_fdw_parity', 'managed_identity', 'managed_count_grantee', 'managed_ddl', 'managed_adopt_base', 'managed_reattach', 'request_stats', 'owner_search_path'],
     'test_kwargs': {'timeout': 120},
     'deps': [lakehouse],
   },

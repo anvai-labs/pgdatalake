@@ -298,8 +298,8 @@ if [ "$OLD_SQL" = "1" ]; then
     [ "$(grep -c "retrying after its backoff\|could not record" "$SERVER_LOG" || true)" = "0" ] \
         || { echo "FAIL: at extension 0.5 the worker tried to keep a record"; exit 1; }
     psql_run -q -c "ALTER EXTENSION lakehouse UPDATE"
-    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.10" ] \
-        || { echo "FAIL: the extension did not update to 0.10"; exit 1; }
+    [ "$(psql_val "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.11" ] \
+        || { echo "FAIL: the extension did not update to 0.11"; exit 1; }
     deadline=$(( $(date +%s) + 20 ))
     while [ "$(psql_val "SELECT count(*) FROM lakehouse.publisher_state
             WHERE relid = $BROKEN_RELID AND consecutive_failures > 0")" = "0" ]; do
@@ -775,12 +775,15 @@ CREATE SERVER pubdeadline_srv2 FOREIGN DATA WRAPPER pubdeadline_wrapper
              publish_max_delay '5s');
 CREATE USER MAPPING FOR CURRENT_USER SERVER pubdeadline_srv2
     OPTIONS (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+-- These two opt in through their rows (lakehouse.set_table_option, extension
+-- 0.11), below: no other table asks for a scan every 5 s, so they are
+-- published in time only if the worker asks the tables that opted in that way.
 CREATE TABLE pub_dl_quick (id bigint, val text) USING lakehouse
-    WITH (write_mode = 'staged', auto_publish = 'on', publish_max_delay = '5s');
+    WITH (write_mode = 'staged');
 CREATE TABLE pub_dl_slow (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged', auto_publish = 'on', publish_max_delay = '20s');
 CREATE TABLE pub_dl_viasrv (id bigint, val text) USING lakehouse
-    WITH (write_mode = 'staged', auto_publish = 'on');
+    WITH (write_mode = 'staged');
 -- on the 5 s server too: the table's own option wins
 CREATE TABLE pub_dl_sized (id bigint, val text) USING lakehouse
     WITH (write_mode = 'staged', auto_publish = 'on',
@@ -789,6 +792,9 @@ SELECT lakehouse.attach_table('pub_dl_quick'::regclass, '$REM_QUICK', 'pubdeadli
 SELECT lakehouse.attach_table('pub_dl_slow'::regclass, '$REM_SLOW', 'pubdeadline_srv');
 SELECT lakehouse.attach_table('pub_dl_viasrv'::regclass, '$REM_VIASRV', 'pubdeadline_srv2');
 SELECT lakehouse.attach_table('pub_dl_sized'::regclass, '$REM_SIZED', 'pubdeadline_srv2');
+SELECT lakehouse.set_table_option('pub_dl_quick', 'auto_publish', 'on');
+SELECT lakehouse.set_table_option('pub_dl_quick', 'publish_max_delay', '5s');
+SELECT lakehouse.set_table_option('pub_dl_viasrv', 'auto_publish', 'on');
 EOF
 # one scan after the tables exist: from then on the worker scans every 5 s
 psql_run -q -c "SELECT pg_reload_conf()" > /dev/null
@@ -819,7 +825,7 @@ EOF
 )
 set -- $WAITS
 [ "$1" != "-" ] && [ "$1" -ge 5 ] && [ "$1" -le 12 ] \
-    || { echo "FAIL: a table at 5s was published after ${1}s (waits: $WAITS)"; exit 1; }
+    || { echo "FAIL: a table at 5s by its row was published after ${1}s (waits: $WAITS)"; exit 1; }
 [ "$2" != "-" ] && [ "$2" -ge 5 ] && [ "$2" -le 12 ] \
     || { echo "FAIL: a table whose server says 5s was published after ${2}s (waits: $WAITS)"; exit 1; }
 [ "$3" != "-" ] && [ "$3" -ge 20 ] && [ "$3" -le 27 ] \

@@ -1,0 +1,99 @@
+-- A managed table's publish options in its row of lakehouse.managed_tables
+-- (module 04c, extension 0.11): set by lakehouse.set_table_option, read where
+-- the table has no option of the same name.
+\set VERBOSITY terse
+CREATE EXTENSION IF NOT EXISTS lakehouse;
+CREATE SERVER ts_srv FOREIGN DATA WRAPPER lakehouse_fdw
+    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'w');
+CREATE USER MAPPING FOR CURRENT_USER SERVER ts_srv OPTIONS (token 't');
+CREATE TABLE ts (id bigint) USING lakehouse WITH (write_mode = 'staged');
+
+-- a table without a row is refused
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+SELECT lakehouse.attach_table('ts', 'ns.ts', 'ts_srv');
+
+-- nothing set: not opted in, and the instance decides both values
+SELECT lakehouse.table_auto_publish('ts');
+SELECT * FROM lakehouse.publish_policy('ts');
+
+-- the row opts the table in, and out again
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+SELECT lakehouse.table_auto_publish('ts');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'false');
+SELECT lakehouse.table_auto_publish('ts');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+-- the table's option wins over the row
+ALTER TABLE ts SET (auto_publish = off);
+SELECT lakehouse.table_auto_publish('ts');
+ALTER TABLE ts RESET (auto_publish);
+SELECT lakehouse.table_auto_publish('ts');
+-- NULL resets the row
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+SELECT lakehouse.table_auto_publish('ts');
+
+-- one value from the row, the other still from the instance
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '6h');
+SELECT * FROM lakehouse.publish_policy('ts');
+-- the row wins over the server
+ALTER SERVER ts_srv OPTIONS (ADD publish_max_delay '20s', ADD publish_target_bytes '1GB');
+SELECT * FROM lakehouse.publish_policy('ts');
+-- the table's option wins over the row, value by value
+ALTER TABLE ts SET (publish_max_delay = '90s');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '64MB');
+SELECT * FROM lakehouse.publish_policy('ts');
+ALTER TABLE ts RESET (publish_max_delay);
+SELECT * FROM lakehouse.publish_policy('ts');
+-- off in the row ends the lookup: the server's value is not read
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+SELECT * FROM lakehouse.publish_policy('ts');
+-- a reset falls back to the server, then to the instance
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+SELECT * FROM lakehouse.publish_policy('ts');
+ALTER SERVER ts_srv OPTIONS (DROP publish_max_delay, DROP publish_target_bytes);
+SELECT * FROM lakehouse.publish_policy('ts');
+
+-- refused when set, with the words an option gets, and nothing is written
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'soon');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '5GB');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'maybe');
+SELECT lakehouse.set_table_option('ts', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('ts', NULL, 'on');
+SELECT lakehouse.set_table_option(NULL, 'auto_publish', 'on');
+SELECT auto_publish, publish_max_delay, publish_target_bytes
+  FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
+-- one table does not turn both rules off: in the row alone, and in the row
+-- beside an option
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ALTER TABLE ts SET (publish_max_delay = 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+-- a value the option hides is still checked
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
+ALTER TABLE ts RESET (publish_max_delay);
+SELECT * FROM lakehouse.publish_policy('ts');
+
+-- for the table's owner
+CREATE ROLE ts_other;
+GRANT USAGE ON SCHEMA lakehouse TO ts_other;
+GRANT SELECT, UPDATE ON lakehouse.managed_tables TO ts_other;
+SET ROLE ts_other;
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+SELECT lakehouse.check_table_publish_options('ts', NULL, NULL);
+RESET ROLE;
+REVOKE ALL ON lakehouse.managed_tables FROM ts_other;
+REVOKE USAGE ON SCHEMA lakehouse FROM ts_other;
+DROP ROLE ts_other;
+
+-- a stored value that no longer parses, which only a write past the function
+-- leaves: the table's policy reads as "none", as for a damaged option
+UPDATE lakehouse.managed_tables SET publish_max_delay = 'soon' WHERE relid = 'ts'::regclass;
+SELECT * FROM lakehouse.publish_policy('ts');
+UPDATE lakehouse.managed_tables SET publish_max_delay = NULL WHERE relid = 'ts'::regclass;
+
+DROP TABLE ts;
+DROP USER MAPPING FOR CURRENT_USER SERVER ts_srv;
+DROP SERVER ts_srv;

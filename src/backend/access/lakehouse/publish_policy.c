@@ -9,8 +9,10 @@
  * alone.
  *
  * Each value is looked up on its own, and the most specific source that sets
- * it wins: the table's option, the option of the foreign server the table is
- * attached to, then the instance's setting.  This file owns the names, the
+ * it wins: the table's option (WITH), the table's setting
+ * (lakehouse.set_table_option), the option of the foreign server the table is
+ * attached to, then the instance's setting.  The first two are one object,
+ * the table; the option wins where both are set.  This file owns the names, the
  * units, the bounds, the lookup and the rule.  The publisher asks it whether
  * a table is due and how long to wait; it knows nothing of the ledger.
  *
@@ -25,6 +27,7 @@
 
 #include "access/htup_details.h"
 #include "access/tableam.h"
+#include "catalog/pg_class_d.h"
 #include "commands/defrem.h"
 #include "common/int.h"
 #include "foreign/foreign.h"
@@ -33,6 +36,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 #include "utils/timestamp.h"
 
 #include "lakehouse.h"
@@ -125,6 +129,7 @@ typedef struct PolicyLookup
 {
 	Oid			relid;
 	Datum		reloptions;		/* the table's options as stored, or 0 */
+	LakehouseTableSettings *settings;	/* the table's row, loaded on need */
 	bool		server_loaded;
 	List	   *server_options;
 } PolicyLookup;
@@ -133,6 +138,19 @@ static const char *
 table_option(PolicyLookup *lookup, const char *name)
 {
 	return lakehouse_reloptions_option(lookup->reloptions, name);
+}
+
+/*
+ * What lakehouse.set_table_option stored for the table.  It is the same
+ * text an option holds, and it is parsed the same way.
+ */
+static const char *
+table_setting(PolicyLookup *lookup, const char *name)
+{
+	lakehouse_table_settings_load(lookup->relid, lookup->settings);
+	if (strcmp(name, LAKEHOUSE_PUBLISH_MAX_DELAY) == 0)
+		return lookup->settings->publish_max_delay;
+	return lookup->settings->publish_target_bytes;
 }
 
 /*
@@ -146,8 +164,12 @@ server_option(PolicyLookup *lookup, const char *name)
 
 	if (!lookup->server_loaded)
 	{
-		Oid			serverid = lakehouse_attached_server(lookup->relid);
-		ForeignServer *server = OidIsValid(serverid)
+		Oid			serverid;
+		ForeignServer *server;
+
+		lakehouse_table_settings_load(lookup->relid, lookup->settings);
+		serverid = lookup->settings->serverid;
+		server = OidIsValid(serverid)
 			? GetForeignServerExtended(serverid, FSV_MISSING_OK) : NULL;
 
 		lookup->server_options = server ? server->options : NIL;
@@ -170,6 +192,7 @@ static const struct
 	const char *(*option) (PolicyLookup *lookup, const char *name);
 }			policy_sources[] = {
 	{LAKEHOUSE_POLICY_TABLE, table_option},
+	{LAKEHOUSE_POLICY_TABLE, table_setting},
 	{LAKEHOUSE_POLICY_SERVER, server_option},
 };
 
@@ -204,15 +227,18 @@ lakehouse_publish_policy_instance(LakehousePublishPolicy *policy)
 
 /*
  * The policy of a managed table from its options as stored
- * (lakehouse_stored_reloptions), which is all the chain reads of the table:
- * the table need not be open.  Raises for a stored option that no longer
- * parses, which only a damaged catalog holds.
+ * (lakehouse_stored_reloptions) and its row in lakehouse.managed_tables
+ * (`settings`, zeroed or already loaded by the caller), which is all the
+ * chain reads of the table: the table need not be open.  Raises for a stored
+ * value that no longer parses, which only a damaged catalog holds.
  */
 void
 lakehouse_publish_policy_resolve(Oid relid, Datum reloptions,
+								 LakehouseTableSettings *settings,
 								 LakehousePublishPolicy *policy)
 {
-	PolicyLookup lookup = {.relid = relid, .reloptions = reloptions};
+	PolicyLookup lookup = {.relid = relid, .reloptions = reloptions,
+	.settings = settings};
 
 	policy->max_delay = resolve_field(&lookup, &max_delay_field);
 	policy->target = resolve_field(&lookup, &target_field);
@@ -376,6 +402,46 @@ pg_lakehouse_publication_due(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(lakehouse_publish_policy_due(&policy, GetCurrentTimestamp(),
 												PG_GETARG_TIMESTAMPTZ(0),
 												PG_GETARG_INT64(1)));
+}
+
+/*
+ * lakehouse.check_table_publish_options(regclass, text, text): what
+ * lakehouse.set_table_option calls before it writes.  The two texts are the
+ * settings the table's row would hold (NULL: not set).  Each is parsed, and
+ * the table is checked as one object: for each value its WITH option where it
+ * has one, else the setting.
+ */
+PG_FUNCTION_INFO_V1(pg_lakehouse_check_table_publish_options);
+
+Datum
+pg_lakehouse_check_table_publish_options(PG_FUNCTION_ARGS)
+{
+	const char *max_delay = PG_ARGISNULL(1) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const char *target = PG_ARGISNULL(2) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(2));
+	Datum		reloptions = (Datum) 0;
+	const char *option;
+
+	if (!PG_ARGISNULL(0) &&
+		!object_ownercheck(RelationRelationId, PG_GETARG_OID(0), GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE,
+					   get_rel_name(PG_GETARG_OID(0)));
+
+	/* each setting alone, also where an option hides it */
+	lakehouse_publish_policy_validate(max_delay, NULL);
+	lakehouse_publish_policy_validate(NULL, target);
+
+	if (!PG_ARGISNULL(0) &&
+		lakehouse_stored_reloptions(PG_GETARG_OID(0), &reloptions))
+	{
+		option = lakehouse_reloptions_option(reloptions, LAKEHOUSE_PUBLISH_MAX_DELAY);
+		if (option != NULL)
+			max_delay = option;
+		option = lakehouse_reloptions_option(reloptions, LAKEHOUSE_PUBLISH_TARGET_BYTES);
+		if (option != NULL)
+			target = option;
+	}
+	lakehouse_publish_policy_validate(max_delay, target);
+	PG_RETURN_VOID();
 }
 
 /* A setting's range starts at -1 (off); the values below its minimum are none. */

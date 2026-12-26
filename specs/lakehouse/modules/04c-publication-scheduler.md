@@ -55,7 +55,9 @@ comes off the sleep, which never falls below one second.
 
 Each value is looked up on its own. The most specific place that sets it wins:
 
-1. the table: `ALTER TABLE t SET (publish_max_delay = '6h')`;
+1. the table: `ALTER TABLE t SET (publish_max_delay = '6h')`, or, where the
+   table sets no such option, `SELECT lakehouse.set_table_option('t',
+   'publish_max_delay', '6h')` (extension 0.11);
 2. the foreign server it is attached to: `ALTER SERVER s OPTIONS (ADD publish_max_delay '6h')`;
 3. the instance: `lakehouse.publish_max_delay` in the server configuration.
 
@@ -78,9 +80,30 @@ still leave a table with none. It is then never due, and the view shows both
 values as NULL.
 
 `publish_policy.c` owns the names, units, bounds, the lookup and the rule. The
-worker asks it whether a table is due and how long to wait. The table's values
-are reloptions, beside `auto_publish` and `write_mode`; the option store that
-the stock managed package introduces replaces that one source.
+worker asks it whether a table is due and how long to wait.
+
+A table's values have two stores, and both are the table:
+
+- **Table options** (reloptions), beside `write_mode`. They need the fork's
+  table access method options.
+- **The table's row in `lakehouse.managed_tables`** (extension 0.11), written
+  by `lakehouse.set_table_option(table, name, value)` for `auto_publish`,
+  `publish_max_delay` and `publish_target_bytes`. A NULL value resets one. It
+  needs no core patch, so it is the store the stock managed package will use.
+  The caller owns the table and may write `lakehouse.managed_tables`, which
+  `lakehouse.attach_table` requires too.
+
+Where a table has both, its option wins, value by value, and
+`lakehouse.publish_policy` reports `table` for either. The function checks
+what it writes: each value alone, and both together with the table's options,
+so that one table does not turn both rules off. `ALTER TABLE` checks the
+options alone, so it can still turn off the rule that the row left on; the
+table is then never due, as with rules turned off in two places.
+
+Not done: `write_mode` and the writer options have no row yet, and a logical
+dump does not carry the row's values (`lakehouse.managed_table_attachments`
+holds the identity only). A library newer than the extension finds no such
+columns and reads every table as "not set".
 
 The two options on a server are for the managed tables attached to it. A
 foreign table on the same server does not read them, and its statements are
