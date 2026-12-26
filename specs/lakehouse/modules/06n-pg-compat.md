@@ -36,6 +36,9 @@ and 18 and the features each omits", decided in
    `collations_agree_on_equality`, which they declare from 18.4 on (17
    builds neither of its callers; the other, in `fdw_join_guard.c`, is
    built on 19 and the fork alone).
+5. When PGXS sets `PORTNAME` to `darwin`, the stock build adds the
+   Security and CoreFoundation frameworks for the Rust archive. It
+   keeps the linker flags PGXS supplies for the PostgreSQL bundle.
 
 ## Shims
 
