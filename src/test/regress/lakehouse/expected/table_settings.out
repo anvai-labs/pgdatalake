@@ -1,0 +1,342 @@
+-- A managed table's publish options in its row of lakehouse.managed_tables
+-- (module 04c, extension 0.11): set by lakehouse.set_table_option, read where
+-- the table has no option of the same name.
+\set VERBOSITY terse
+CREATE EXTENSION IF NOT EXISTS lakehouse;
+NOTICE:  extension "lakehouse" already exists, skipping
+CREATE SERVER ts_srv FOREIGN DATA WRAPPER lakehouse_fdw
+    OPTIONS (endpoint 'http://127.0.0.1:9', warehouse 'w');
+CREATE USER MAPPING FOR CURRENT_USER SERVER ts_srv OPTIONS (token 't');
+CREATE TABLE ts (id bigint) USING lakehouse WITH (write_mode = 'staged');
+-- a table without a row is refused
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ERROR:  table public.ts has no row in lakehouse.managed_tables
+SELECT lakehouse.attach_table('ts', 'ns.ts', 'ts_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+-- nothing set: not opted in, and the instance decides both values
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ f
+(1 row)
+
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 1 hour  | instance         |    134217728 | instance
+(1 row)
+
+-- the row opts the table in, and out again
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ t
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ f
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+-- the table's option wins over the row
+ALTER TABLE ts SET (auto_publish = off);
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ f
+(1 row)
+
+ALTER TABLE ts RESET (auto_publish);
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ t
+(1 row)
+
+-- NULL resets the row
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ f
+(1 row)
+
+-- one value from the row, the other still from the instance
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '6h');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 6 hours | table            |    134217728 | instance
+(1 row)
+
+-- the row wins over the server
+ALTER SERVER ts_srv OPTIONS (ADD publish_max_delay '20s', ADD publish_target_bytes '1GB');
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 6 hours | table            |   1073741824 | server
+(1 row)
+
+-- the table's option wins over the row, value by value
+ALTER TABLE ts SET (publish_max_delay = '90s');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '64MB');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT * FROM lakehouse.publish_policy('ts');
+    max_delay    | max_delay_source | target_bytes | target_bytes_source 
+-----------------+------------------+--------------+---------------------
+ @ 1 min 30 secs | table            |     67108864 | table
+(1 row)
+
+ALTER TABLE ts RESET (publish_max_delay);
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 6 hours | table            |     67108864 | table
+(1 row)
+
+-- off in the row ends the lookup: the server's value is not read
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+           | table            |     67108864 | table
+(1 row)
+
+-- a reset falls back to the server, then to the instance
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 20 secs | server           |   1073741824 | server
+(1 row)
+
+ALTER SERVER ts_srv OPTIONS (DROP publish_max_delay, DROP publish_target_bytes);
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 1 hour  | instance         |    134217728 | instance
+(1 row)
+
+-- refused when set, with the words an option gets, and nothing is written
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'soon');
+ERROR:  invalid value for option "publish_max_delay": "soon"
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
+ERROR:  value "4s" is out of range for option "publish_max_delay"
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '5GB');
+ERROR:  value "5GB" is out of range for option "publish_target_bytes"
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '');
+ERROR:  setting "publish_max_delay" cannot be empty
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'maybe');
+ERROR:  invalid auto_publish "maybe" (on|off)
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 't');
+ERROR:  invalid auto_publish "t" (on|off)
+SELECT lakehouse.set_table_option('ts', 'auto_publish', ' on ');
+ERROR:  invalid auto_publish " on " (on|off)
+SELECT lakehouse.check_table_publish_options(999999::regclass, NULL, NULL);
+ERROR:  relation with OID 999999 does not exist
+SELECT lakehouse.set_table_option('ts', 'write_mode', 'cow');
+ERROR:  unrecognized table setting "write_mode"
+SELECT lakehouse.set_table_option('ts', NULL, 'on');
+ERROR:  a setting must be named
+SELECT lakehouse.set_table_option(NULL, 'auto_publish', 'on');
+ERROR:  a table must be named
+SELECT auto_publish, publish_max_delay, publish_target_bytes
+  FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
+ auto_publish | publish_max_delay | publish_target_bytes 
+--------------+-------------------+----------------------
+              |                   | 
+(1 row)
+
+-- one table does not turn both rules off: in the row alone, and in the row
+-- beside an option
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+ALTER TABLE ts SET (publish_max_delay = 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+-- a value the option hides is still checked
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
+ERROR:  value "4s" is out of range for option "publish_max_delay"
+ALTER TABLE ts RESET (publish_max_delay);
+-- the mirror: the option's target off, the row's delay off
+ALTER TABLE ts SET (publish_target_bytes = 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+ALTER TABLE ts RESET (publish_target_bytes);
+-- nor behind an option: the row's two values are checked together, so a
+-- reset of the option cannot leave the row with both off
+ALTER TABLE ts SET (publish_max_delay = '10s');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+-- ALTER TABLE checks the options alone and can turn off the rule the row
+-- left on. The table can still be taken from the worker, and either value
+-- reset
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+ALTER TABLE ts SET (publish_max_delay = 'off');
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+           | table            |              | table
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+-- but no new value that leaves both off
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+ALTER TABLE ts RESET (publish_max_delay);
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+ @ 1 hour  | instance         |    134217728 | instance
+(1 row)
+
+-- for the table's owner
+CREATE ROLE ts_other;
+GRANT USAGE ON SCHEMA lakehouse TO ts_other;
+GRANT SELECT, UPDATE ON lakehouse.managed_tables TO ts_other;
+SET ROLE ts_other;
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ERROR:  must be owner of table ts
+SELECT lakehouse.check_table_publish_options('ts', NULL, NULL);
+ERROR:  must be owner of table ts
+RESET ROLE;
+REVOKE ALL ON lakehouse.managed_tables FROM ts_other;
+REVOKE USAGE ON SCHEMA lakehouse FROM ts_other;
+DROP ROLE ts_other;
+-- a stored value that no longer parses, which only a write past the function
+-- leaves: the table's policy reads as "none", as for a damaged option
+UPDATE lakehouse.managed_tables SET publish_max_delay = 'soon' WHERE relid = 'ts'::regclass;
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+           |                  |              | 
+(1 row)
+
+-- and the table can still be taken from the worker
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ f
+(1 row)
+
+UPDATE lakehouse.managed_tables SET publish_max_delay = NULL WHERE relid = 'ts'::regclass;
+DROP TABLE ts;
+DROP USER MAPPING FOR CURRENT_USER SERVER ts_srv;
+DROP SERVER ts_srv;

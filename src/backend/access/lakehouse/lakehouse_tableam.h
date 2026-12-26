@@ -42,14 +42,32 @@ extern bool lakehouse_publisher_enabled;
 extern int	lakehouse_debug_publish_batch_files;
 extern char *lakehouse_publish_database;
 
-/* publisher scope: true only for a lakehouse relation WITH (auto_publish = on) */
+/* publisher scope: true only for a lakehouse relation that opted in, by its option or its row */
 extern bool lakehouse_publisher_scoped(Oid relid);
 struct LakehousePublishPolicy;
 extern bool lakehouse_publisher_table(Oid relid, bool *auto_publish,
 									  struct LakehousePublishPolicy *policy);
 extern bool lakehouse_stored_reloptions(Oid relid, Datum *reloptions);
 extern const char *lakehouse_reloptions_option(Datum reloptions, const char *name);
-extern Oid	lakehouse_attached_server(Oid relid);
+
+/*
+ * What a table's row in lakehouse.managed_tables holds beside its identity:
+ * the server, and the publish options that lakehouse.set_table_option wrote
+ * (extension 0.11).  A NULL text and auto_publish_set = false are "not set".
+ * Zero it before the first lakehouse_table_settings_load.
+ */
+typedef struct LakehouseTableSettings
+{
+	bool		loaded;
+	Oid			serverid;
+	bool		auto_publish_set;
+	bool		auto_publish;
+	const char *publish_max_delay;
+	const char *publish_target_bytes;
+} LakehouseTableSettings;
+
+extern void lakehouse_table_settings_load(Oid relid, LakehouseTableSettings *settings);
+extern bool lakehouse_table_settings_exist(void);
 
 /*
  * LakehouseWriteEntry — per-transaction per-relation write state.

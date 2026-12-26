@@ -1841,44 +1841,106 @@ lakehouse_reloptions_option(Datum reloptions, const char *name)
 	return value;
 }
 
+/* A live column of `desc` by name, or 0. */
+static AttrNumber
+settings_attnum(TupleDesc desc, const char *name)
+{
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!att->attisdropped && strcmp(NameStr(att->attname), name) == 0)
+			return att->attnum;
+	}
+	return InvalidAttrNumber;
+}
+
+static const char *
+settings_text(HeapTuple tuple, TupleDesc desc, const char *name)
+{
+	AttrNumber	attnum = settings_attnum(desc, name);
+	bool		isnull;
+	Datum		value;
+
+	if (attnum == InvalidAttrNumber)
+		return NULL;
+	value = heap_getattr(tuple, attnum, desc, &isnull);
+	return isnull ? NULL : TextDatumGetCString(value);
+}
+
 /*
- * The foreign server a managed table is attached to, or InvalidOid.  The
- * attach row is internal state: it is read directly, whoever asks, and only
- * the server's OID leaves here.
+ * Does lakehouse.managed_tables have the option columns?  They come with
+ * extension 0.11; a newer library beside an older extension finds none and
+ * every table reads as "not set".
  */
-Oid
-lakehouse_attached_server(Oid relid)
+bool
+lakehouse_table_settings_exist(void)
 {
 	Relation	mt = table_open(get_managed_tables_relid(), AccessShareLock);
+	bool		exist = settings_attnum(RelationGetDescr(mt), "auto_publish") != InvalidAttrNumber;
+
+	table_close(mt, AccessShareLock);
+	return exist;
+}
+
+/*
+ * A table's row in lakehouse.managed_tables, read once: a second call with
+ * the same struct does nothing.  The row is internal state: it is
+ * read directly, whoever asks, and the table itself is neither
+ * opened nor locked.  A table without a row, or a row of an extension older
+ * than 0.11, sets nothing.  The columns are found by name: their position
+ * depends on the path an installation took to its version.  The texts are
+ * copies in the current memory context.
+ */
+void
+lakehouse_table_settings_load(Oid relid, LakehouseTableSettings *settings)
+{
+	Relation	mt;
+	TupleDesc	desc;
 	SysScanDesc scan;
 	ScanKeyData key;
 	HeapTuple	tuple;
-	Oid			serverid = InvalidOid;
 
+	if (settings->loaded)
+		return;
+	mt = table_open(get_managed_tables_relid(), AccessShareLock);
+	desc = RelationGetDescr(mt);
 	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
 	scan = systable_beginscan(mt, RelationGetPrimaryKeyIndex(mt, false), true,
 							  NULL, 1, &key);
 	tuple = systable_getnext(scan);
 	if (HeapTupleIsValid(tuple))
 	{
+		AttrNumber	auto_publish = settings_attnum(desc, "auto_publish");
 		bool		isnull;
-		Datum		server = heap_getattr(tuple, 3, RelationGetDescr(mt), &isnull);
+		Datum		value = heap_getattr(tuple, 3, desc, &isnull);
 
 		if (!isnull)
-			serverid = DatumGetObjectId(server);
+			settings->serverid = DatumGetObjectId(value);
+		if (auto_publish != InvalidAttrNumber)
+		{
+			value = heap_getattr(tuple, auto_publish, desc, &isnull);
+			settings->auto_publish_set = !isnull;
+			settings->auto_publish = !isnull && DatumGetBool(value);
+		}
+		settings->publish_max_delay =
+			settings_text(tuple, desc, LAKEHOUSE_PUBLISH_MAX_DELAY);
+		settings->publish_target_bytes =
+			settings_text(tuple, desc, LAKEHOUSE_PUBLISH_TARGET_BYTES);
 	}
 	systable_endscan(scan);
 	table_close(mt, AccessShareLock);
-	return serverid;
+	settings->loaded = true;
 }
 
 /*
  * Publisher scope (spec 15 §4.1): may the background worker drain this
  * relation's unpublished legacy segments on its own cycle? Only an explicit
- * WITH (auto_publish = on) says yes — nothing is handed to the worker by
- * default. A relid with no lakehouse relation in this database (segments
- * restored from a dump of another database) or without the option is out of
- * scope. The manual lakehouse.publish_staged(relid) / publish_table paths
+ * opt-in says yes: WITH (auto_publish = on), or, where the table has no such
+ * option, auto_publish in its row of lakehouse.managed_tables (extension
+ * 0.11). Nothing is handed to the worker by default. A relid with no
+ * lakehouse relation in this database (segments restored from a dump of
+ * another database) or without an opt-in is out of scope. The manual lakehouse.publish_staged(relid) / publish_table paths
  * never ask: an explicit call is explicit intent.
  */
 bool
@@ -1917,10 +1979,11 @@ ends_the_statement(int sqlerrcode)
  * The options come from pg_class (lakehouse_stored_reloptions): the table is
  * neither opened nor locked.  So the worker never waits for a session that
  * holds a table, and the status view, which asks this of every row, takes no
- * lock on any listed table.  A value that the table does not set itself is
- * looked up on its server, through lakehouse.managed_tables: that read waits
- * for a session that holds managed_tables itself, and a cancel or a timeout
- * of the wait is raised (ends_the_statement).  Before 2026-12-23 the read
+ * lock on any listed table.  An opt-in or a value that the table has no
+ * option for is looked up in its row of lakehouse.managed_tables, and then on
+ * its server, which that row names: the read of the row waits for a session
+ * that holds managed_tables itself, and a cancel or a timeout of the wait is
+ * raised (ends_the_statement).  Before 2026-12-23 the read
  * opened the relation.
  *
  * A damaged pg_class.reloptions raises here too, so the read sits inside a
@@ -1948,11 +2011,21 @@ lakehouse_publisher_table(Oid relid, bool *auto_publish,
 		if (lakehouse_stored_reloptions(relid, &reloptions))
 		{
 			const char *value = lakehouse_reloptions_option(reloptions, "auto_publish");
-			bool		opted_in = value != NULL && auto_publish_value(value);
+			LakehouseTableSettings settings = {0};
+			bool		opted_in;
 			LakehousePublishPolicy resolved;
 
+			/* the table's own option first, then what set_table_option wrote */
+			if (value != NULL)
+				opted_in = auto_publish_value(value);
+			else
+			{
+				lakehouse_table_settings_load(relid, &settings);
+				opted_in = settings.auto_publish_set && settings.auto_publish;
+			}
 			if (policy != NULL)
-				lakehouse_publish_policy_resolve(relid, reloptions, &resolved);
+				lakehouse_publish_policy_resolve(relid, reloptions, &settings,
+												 &resolved);
 
 			/* everything was read: now set the outputs */
 			if (policy != NULL)

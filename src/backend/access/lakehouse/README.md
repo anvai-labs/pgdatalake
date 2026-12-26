@@ -134,7 +134,10 @@ and 0.9 (`lakehouse--0.8--0.9.sql`) gives the last SQL functions the fixed
 `search_path` that the others have (doc 09), and 0.10
 (`lakehouse--0.9--0.10.sql`) lets the anchored enrollment refuse a table with a
 published base, since a publish now deletes the ledger rows it published
-(spec 15 §4.3). A library older than that rule can count such a table wrongly:
+(spec 15 §4.3), and 0.11 (`lakehouse--0.10--0.11.sql`) lets
+`lakehouse.set_table_option` set a managed table's publish options in its row
+of `lakehouse.managed_tables` (04c). A library older than the rule of 0.10 can
+count such a table wrongly:
 see "Superseded" in spec 15 before going back, and update the extension in
 every database when the new library is loaded. A
 library older than 0.7 knows neither the two

@@ -50,7 +50,9 @@ extern void lakehouse_publish_policy_validate(const char *max_delay,
 extern void lakehouse_publish_policy_instance(LakehousePublishPolicy *policy);
 
 /* `reloptions` is what lakehouse_stored_reloptions gave for `relid`. */
+struct LakehouseTableSettings;
 extern void lakehouse_publish_policy_resolve(Oid relid, Datum reloptions,
+											 struct LakehouseTableSettings *settings,
 											 LakehousePublishPolicy *policy);
 extern bool lakehouse_publish_policy_due(const LakehousePublishPolicy *policy,
 										 TimestampTz now, TimestampTz oldest,
