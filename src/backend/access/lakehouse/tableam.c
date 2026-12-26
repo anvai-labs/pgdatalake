@@ -3648,7 +3648,16 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	instr_time	slot_start;
 	MemoryContext oldcxt;
 
-	/* ScanDirection ignored: files iterate in stored order only */
+	/*
+	 * Files are read in one direction only.  Core takes every table scan for
+	 * one that can go both ways, and lets a cursor that was declared without
+	 * SCROLL move backwards (managed_cursor.c).
+	 */
+	if (ScanDirectionIsBackward(direction))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cursor can only scan forward"),
+				 errhint("Declare it with SCROLL option to enable backward scan.")));
 
 	/*
 	 * Demand-time managed cut: EXPLAIN and LIMIT 0 never reach this, and
@@ -7777,6 +7786,7 @@ _PG_init(void)
 		lakehouse_stats_provider_init();
 		install_lakehouse_managed_scan();
 		install_lakehouse_managed_ctid();
+		install_lakehouse_managed_cursor();
 		install_lakehouse_managed_trigger();
 		install_lakehouse_managed_identity();
 		install_lakehouse_managed_ddl();

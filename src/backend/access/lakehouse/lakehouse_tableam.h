@@ -249,6 +249,7 @@ extern void lakehouse_change_owner(const LakehouseOwnerScope *scope, const char 
 extern void lakehouse_leave_owner(const LakehouseOwnerScope *scope);
 extern void install_lakehouse_managed_scan(void);
 extern void install_lakehouse_managed_ctid(void);
+extern void install_lakehouse_managed_cursor(void);
 extern void install_lakehouse_managed_trigger(void);
 extern void lakehouse_check_row_triggers(Relation rel, int16 event);
 extern Oid	lakehouse_am_oid_if_exists(void);

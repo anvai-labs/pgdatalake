@@ -235,6 +235,10 @@ PRICES_OTHER_WORK = {
         "source costs, the caller charging the read with lakehouse_read_cost and the "
         "residual test separately",
         ("initial_cost_hashjoin",)),
+    ("managed_cursor.c", "managed_cursor_pathlist"): (
+        "a SCROLL cursor's copy of the rows, a Material node that core prices above "
+        "the plain scan and its cost from lakehouse_read_cost",
+        ("create_material_path",)),
     ("planner_rewrites.c", "cte_work_cost"): (
         "a CTE's sort and spool, priced by core's cost_sort and cost_material",
         ("cost_sort", "cost_material", "cpu_tuple_cost")),

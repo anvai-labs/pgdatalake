@@ -214,7 +214,8 @@ or `MERGE` that uses the `ctid` of its target is refused (`0A000`), also
 through a parent of the table; select the rows by a key. `RETURNING ctid` is
 allowed, and shows a placeholder for a new row. The `ctid`
 cast to text is not refused, and is right only while the table has not changed.
-`WHERE CURRENT OF` is refused too. [Rules](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04), follow-up 10.
+`WHERE CURRENT OF` is refused too. Declare a cursor
+with `SCROLL` to move it backwards over a managed table (follow-up 13). [Rules](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04), follow-up 10.
 
 A managed table takes no `AFTER ... FOR EACH ROW` trigger and no foreign
 key but a `NOT ENFORCED` one (`0A000`), also through a partitioned parent. Use an
