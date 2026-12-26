@@ -1,0 +1,749 @@
+{
+ "builds": {
+  "run_a": {
+   "package_sha256": "e588662051d7b44f63c6561bd3b1bf86926dea69d33a3edf24e934039937ed0a",
+   "source_sha": "4aafd10816384a36b3eff75f8527ea0013f22ba8"
+  },
+  "run_b": {
+   "package_sha256": "c0df2b8090ed707f9aa934b752449b1b478a3dbfed67d516a552cdf058b3d9da",
+   "source_sha": "9d2def8dfb93431f362cda7e278e8d21eec314af"
+  }
+ },
+ "cost": {
+  "run_a": {
+   "billed_seconds": 7441,
+   "compute_usd": {
+    "on_demand": 2.7502,
+    "spot": 0.9591
+   },
+   "logical_gets": 15048,
+   "requests_usd": 0.006,
+   "root_volume_usd": 0.0073,
+   "subtotal_usd": {
+    "on_demand": 2.7636,
+    "spot": 0.9724
+   }
+  },
+  "run_b": {
+   "billed_seconds": 7872,
+   "compute_usd": {
+    "on_demand": 2.9095,
+    "spot": 1.0146
+   },
+   "logical_gets": 24110,
+   "requests_usd": 0.0096,
+   "root_volume_usd": 0.0078,
+   "subtotal_usd": {
+    "on_demand": 2.9269,
+    "spot": 1.032
+   }
+  }
+ },
+ "date": "2026-12-26",
+ "document": "specs/lakehouse/modules/fixtures/managed-foreign-order-and-profile.md",
+ "field_definitions": {
+  "ExecInterpExpr_pct": "Share of the samples in that function; null when below the report's limit of 0.5%.",
+  "cost": "US dollars, one start of the reference instance per run; logical_gets are priced as one GET each.",
+  "first_face": "The face that ran first for the query.",
+  "first_samples_ratio": "Managed over foreign, from the first samples.",
+  "geometric_mean_ratio": "Geometric means over the ten queries.",
+  "geometric_mean_ratio_both_orders_first_build": "Geometric mean of the figures of the receipt of 2026-12-24 and of run A: one build, both orders.",
+  "later_mean_s": "Mean of the samples after the warm-up.",
+  "median_s": "Median of samples_s.",
+  "other_cpus": "CPUs busy on the host outside the measured server, sampled every 15 s.",
+  "ratio": "Managed median_s over foreign median_s.",
+  "ratio_later": "Managed over foreign, from the mean of the samples after the warm-up: one sample per face in the receipt of 2026-12-24 and in run A, two in run B.",
+  "samples_s": "Wall-clock seconds of the timed executions, in order. One unrecorded warm-up runs after the first.",
+  "user_cycles": "perf's estimate of user-mode CPU cycles over the leader and the workers, for one execution.",
+  "workers_planned, workers_launched": "Sums over every Gather of the captured EXPLAIN ANALYZE."
+ },
+ "geometric_mean_ratio": {
+  "receipt_of_12_24": {
+   "first_samples_ratio": 1.321,
+   "ratio": 1.2449,
+   "ratio_later": 1.1567
+  },
+  "run_a": {
+   "first_samples_ratio": 0.9458,
+   "ratio": 1.0286,
+   "ratio_later": 1.13
+  },
+  "run_b": {
+   "first_samples_ratio": 1.1111,
+   "ratio": 1.0644,
+   "ratio_later": 1.0732
+  }
+ },
+ "geometric_mean_ratio_both_orders_first_build": {
+  "later_samples": 1.1433,
+  "medians": 1.1316
+ },
+ "other_cpus": {
+  "run_a": {
+   "max": 4.1,
+   "mean": 2.96,
+   "samples": 115
+  },
+  "run_b": {
+   "max": 2.6,
+   "mean": 1.05,
+   "samples": 134
+  }
+ },
+ "prices": {
+  "get_usd_per_1000": 0.0004,
+  "gp3_usd_gib_month": 0.08,
+  "instance": "r8id.4xlarge",
+  "on_demand_usd_hour": 1.33056,
+  "region": "us-east-1",
+  "root_gib": 32,
+  "spot_usd_hour": 0.464
+ },
+ "profile": {
+  "26": {
+   "fdw": {
+    "ExecInterpExpr_pct": 6.49,
+    "user_cycles": 22219769678
+   },
+   "managed": {
+    "ExecInterpExpr_pct": 9.41,
+    "user_cycles": 25078998235
+   }
+  },
+  "6": {
+   "fdw": {
+    "ExecInterpExpr_pct": 1.05,
+    "user_cycles": 11815963024
+   },
+   "managed": {
+    "ExecInterpExpr_pct": 13.76,
+    "user_cycles": 14212620262
+   }
+  },
+  "62": {
+   "fdw": {
+    "ExecInterpExpr_pct": null,
+    "user_cycles": 28355268903
+   },
+   "managed": {
+    "ExecInterpExpr_pct": 9.69,
+    "user_cycles": 33380948044
+   }
+  }
+ },
+ "queries": [
+  {
+   "digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92",
+   "query": 4,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.1945,
+    "ratio": 1.2275,
+    "ratio_later": 1.2651
+   },
+   "rows": 100,
+   "run_a": {
+    "fdw": {
+     "median_s": 83.412,
+     "samples_s": [
+      93.064,
+      73.76
+     ],
+     "workers_launched": 5
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.7901,
+    "managed": {
+     "median_s": 77.8935,
+     "samples_s": [
+      73.532,
+      82.255
+     ],
+     "workers_launched": 5
+    },
+    "ratio": 0.9338,
+    "ratio_later": 1.1152
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 72.6555,
+     "median_s": 75.832,
+     "samples_s": [
+      95.335,
+      75.832,
+      69.479
+     ],
+     "workers_launched": 5,
+     "workers_planned": 7
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.7053,
+    "managed": {
+     "later_mean_s": 70.1585,
+     "median_s": 67.352,
+     "samples_s": [
+      67.244,
+      67.352,
+      72.965
+     ],
+     "workers_launched": 5,
+     "workers_planned": 7
+    },
+    "ratio": 0.8882,
+    "ratio_later": 0.9656
+   }
+  },
+  {
+   "digest": "decc36b35f32d56fda5b71bfb0a9c8e7dcad19fe6a3892f658742ec79bf861ec",
+   "query": 6,
+   "receipt_of_12_24": {
+    "first_face": "fdw",
+    "first_samples_ratio": 0.8946,
+    "ratio": 1.0194,
+    "ratio_later": 1.1802
+   },
+   "rows": 51,
+   "run_a": {
+    "fdw": {
+     "median_s": 3.5855,
+     "samples_s": [
+      3.596,
+      3.575
+     ],
+     "workers_launched": 3
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 1.3815,
+    "managed": {
+     "median_s": 4.5505,
+     "samples_s": [
+      4.968,
+      4.133
+     ],
+     "workers_launched": 3
+    },
+    "ratio": 1.2691,
+    "ratio_later": 1.1561
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 3.348,
+     "median_s": 3.372,
+     "samples_s": [
+      3.372,
+      3.373,
+      3.323
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 1.3556,
+    "managed": {
+     "later_mean_s": 3.536,
+     "median_s": 3.553,
+     "samples_s": [
+      4.571,
+      3.553,
+      3.519
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "ratio": 1.0537,
+    "ratio_later": 1.0562
+   }
+  },
+  {
+   "digest": "725cb38322c0996b64bdef6feedcb6607cf771336fdb3fd5904ac8c8e441e09f",
+   "query": 15,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.0923,
+    "ratio": 1.1467,
+    "ratio_later": 1.2048
+   },
+   "rows": 100,
+   "run_a": {
+    "fdw": {
+     "median_s": 36.1915,
+     "samples_s": [
+      38.645,
+      33.738
+     ],
+     "workers_launched": 14
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.9464,
+    "managed": {
+     "median_s": 37.124,
+     "samples_s": [
+      36.573,
+      37.675
+     ],
+     "workers_launched": 14
+    },
+    "ratio": 1.0258,
+    "ratio_later": 1.1167
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 31.934,
+     "median_s": 32.449,
+     "samples_s": [
+      35.312,
+      31.419,
+      32.449
+     ],
+     "workers_launched": 13,
+     "workers_planned": 17
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 1.0035,
+    "managed": {
+     "later_mean_s": 35.511,
+     "median_s": 35.463,
+     "samples_s": [
+      35.436,
+      35.559,
+      35.463
+     ],
+     "workers_launched": 13,
+     "workers_planned": 17
+    },
+    "ratio": 1.0929,
+    "ratio_later": 1.112
+   }
+  },
+  {
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "query": 26,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 2.1233,
+    "ratio": 1.6452,
+    "ratio_later": 1.1655
+   },
+   "rows": 0,
+   "run_a": {
+    "fdw": {
+     "median_s": 6.355,
+     "samples_s": [
+      7.515,
+      5.195
+     ],
+     "workers_launched": 3
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.7916,
+    "managed": {
+     "median_s": 6.046,
+     "samples_s": [
+      5.949,
+      6.143
+     ],
+     "workers_launched": 3
+    },
+    "ratio": 0.9514,
+    "ratio_later": 1.1825
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 4.9405,
+     "median_s": 4.98,
+     "samples_s": [
+      4.98,
+      5.02,
+      4.861
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 2.0504,
+    "managed": {
+     "later_mean_s": 5.402,
+     "median_s": 5.483,
+     "samples_s": [
+      10.211,
+      5.321,
+      5.483
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "ratio": 1.101,
+    "ratio_later": 1.0934
+   }
+  },
+  {
+   "digest": "1c84413b28e45d0c9fe8bfc797528b64ff08b0a8058aeb31d794d1276565432a",
+   "query": 27,
+   "receipt_of_12_24": {
+    "first_face": "fdw",
+    "first_samples_ratio": 1.087,
+    "ratio": 1.1233,
+    "ratio_later": 1.1614
+   },
+   "rows": 7,
+   "run_a": {
+    "fdw": {
+     "median_s": 5.0685,
+     "samples_s": [
+      5.022,
+      5.115
+     ],
+     "workers_launched": 3
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 1.2176,
+    "managed": {
+     "median_s": 5.978,
+     "samples_s": [
+      6.115,
+      5.841
+     ],
+     "workers_launched": 3
+    },
+    "ratio": 1.1794,
+    "ratio_later": 1.1419
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 4.8665,
+     "median_s": 4.983,
+     "samples_s": [
+      4.983,
+      5.015,
+      4.718
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 1.012,
+    "managed": {
+     "later_mean_s": 5.289,
+     "median_s": 5.212,
+     "samples_s": [
+      5.043,
+      5.366,
+      5.212
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "ratio": 1.046,
+    "ratio_later": 1.0868
+   }
+  },
+  {
+   "digest": "4fe608e7607fe93f405d2b21102b7e07da31c30019eca5874186487a43c350d2",
+   "query": 30,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.4201,
+    "ratio": 1.2639,
+    "ratio_later": 1.114
+   },
+   "rows": 100,
+   "run_a": {
+    "fdw": {
+     "median_s": 7.278,
+     "samples_s": [
+      7.842,
+      6.714
+     ],
+     "workers_launched": 3
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.9889,
+    "managed": {
+     "median_s": 7.733,
+     "samples_s": [
+      7.755,
+      7.711
+     ],
+     "workers_launched": 3
+    },
+    "ratio": 1.0625,
+    "ratio_later": 1.1485
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 6.3755,
+     "median_s": 6.368,
+     "samples_s": [
+      6.368,
+      6.478,
+      6.273
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 1.3502,
+    "managed": {
+     "later_mean_s": 7.0385,
+     "median_s": 7.064,
+     "samples_s": [
+      8.598,
+      7.013,
+      7.064
+     ],
+     "workers_launched": 3,
+     "workers_planned": 3
+    },
+    "ratio": 1.1093,
+    "ratio_later": 1.104
+   }
+  },
+  {
+   "digest": "431e563dade30975ea8727b0b499301c6fbae24450e85311a2a4b50c7e136ba4",
+   "query": 60,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.4205,
+    "ratio": 1.3447,
+    "ratio_later": 1.2666
+   },
+   "rows": 100,
+   "run_a": {
+    "fdw": {
+     "median_s": 8.9875,
+     "samples_s": [
+      10.149,
+      7.826
+     ],
+     "workers_launched": 7
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.8779,
+    "managed": {
+     "median_s": 8.774,
+     "samples_s": [
+      8.91,
+      8.638
+     ],
+     "workers_launched": 6
+    },
+    "ratio": 0.9762,
+    "ratio_later": 1.1038
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 6.746,
+     "median_s": 6.913,
+     "samples_s": [
+      10.086,
+      6.913,
+      6.579
+     ],
+     "workers_launched": 6,
+     "workers_planned": 9
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.7389,
+    "managed": {
+     "later_mean_s": 7.904,
+     "median_s": 7.873,
+     "samples_s": [
+      7.453,
+      7.873,
+      7.935
+     ],
+     "workers_launched": 6,
+     "workers_planned": 9
+    },
+    "ratio": 1.1389,
+    "ratio_later": 1.1717
+   }
+  },
+  {
+   "digest": "a90b45f4ba891b1d676b1b0181b1f38f6d9dc8a3092db6b5c58948a74439faba",
+   "query": 62,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.356,
+    "ratio": 1.2658,
+    "ratio_later": 1.1721
+   },
+   "rows": 7,
+   "run_a": {
+    "fdw": {
+     "median_s": 13.243,
+     "samples_s": [
+      13.998,
+      12.488
+     ],
+     "workers_launched": 5
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 1.067,
+    "managed": {
+     "median_s": 15.0585,
+     "samples_s": [
+      14.936,
+      15.181
+     ],
+     "workers_launched": 5
+    },
+    "ratio": 1.1371,
+    "ratio_later": 1.2156
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 12.6365,
+     "median_s": 12.506,
+     "samples_s": [
+      12.13,
+      12.767,
+      12.506
+     ],
+     "workers_launched": 5,
+     "workers_planned": 9
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 1.2565,
+    "managed": {
+     "later_mean_s": 13.1765,
+     "median_s": 13.201,
+     "samples_s": [
+      15.241,
+      13.201,
+      13.152
+     ],
+     "workers_launched": 5,
+     "workers_planned": 9
+    },
+    "ratio": 1.0556,
+    "ratio_later": 1.0427
+   }
+  },
+  {
+   "digest": "1eaafc586ce9625f75ee9f60d4b03407a59c92ba4e1ce2b47783cd99f7e8029f",
+   "query": 68,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.6186,
+    "ratio": 1.3498,
+    "ratio_later": 1.0981
+   },
+   "rows": 10,
+   "run_a": {
+    "fdw": {
+     "median_s": 21.908,
+     "samples_s": [
+      25.644,
+      18.172
+     ],
+     "workers_launched": 5
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.7513,
+    "managed": {
+     "median_s": 20.334,
+     "samples_s": [
+      19.267,
+      21.401
+     ],
+     "workers_launched": 5
+    },
+    "ratio": 0.9282,
+    "ratio_later": 1.1777
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 17.6995,
+     "median_s": 18.495,
+     "samples_s": [
+      24.522,
+      16.904,
+      18.495
+     ],
+     "workers_launched": 5,
+     "workers_planned": 6
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.8366,
+    "managed": {
+     "later_mean_s": 19.5305,
+     "median_s": 20.515,
+     "samples_s": [
+      20.515,
+      17.62,
+      21.441
+     ],
+     "workers_launched": 5,
+     "workers_planned": 6
+    },
+    "ratio": 1.1092,
+    "ratio_later": 1.1034
+   }
+  },
+  {
+   "digest": "de9fdf92609afe3083dd7388d67515cfc8aacf94d88bb27c1e12415240c46420",
+   "query": 79,
+   "receipt_of_12_24": {
+    "first_face": "managed",
+    "first_samples_ratio": 1.3564,
+    "ratio": 1.1612,
+    "ratio_later": 0.9693
+   },
+   "rows": 100,
+   "run_a": {
+    "fdw": {
+     "median_s": 33.6105,
+     "samples_s": [
+      37.008,
+      30.213
+     ],
+     "workers_launched": 5
+    },
+    "first_face": "fdw",
+    "first_samples_ratio": 0.8264,
+    "managed": {
+     "median_s": 29.8295,
+     "samples_s": [
+      30.585,
+      29.074
+     ],
+     "workers_launched": 5
+    },
+    "ratio": 0.8875,
+    "ratio_later": 0.9623
+   },
+   "run_b": {
+    "fdw": {
+     "later_mean_s": 28.716,
+     "median_s": 28.68,
+     "samples_s": [
+      27.079,
+      28.752,
+      28.68
+     ],
+     "workers_launched": 5,
+     "workers_planned": 8
+    },
+    "first_face": "managed",
+    "first_samples_ratio": 1.3741,
+    "managed": {
+     "later_mean_s": 29.028,
+     "median_s": 30.728,
+     "samples_s": [
+      37.208,
+      27.328,
+      30.728
+     ],
+     "workers_launched": 5,
+     "workers_planned": 8
+    },
+    "ratio": 1.0714,
+    "ratio_later": 1.0109
+   }
+  }
+ ],
+ "receipt": "managed-foreign-order-and-profile",
+ "runner": "scripts/perf/tpcds_sweep.py",
+ "spec": "specs/lakehouse/22-managed-vs-fdw-shapes.md"
+}
