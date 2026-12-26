@@ -43,6 +43,19 @@ class NativeResultAuditTest(unittest.TestCase):
         self.assertRegex(record[digest_key], r"^[0-9a-f]{64}$")
         return record["rows"], record[digest_key]
 
+    def test_stock_cte_archive(self):
+        # Also freeze the uncompressed historical observations, including
+        # fields outside the published tables. ZIP metadata may vary.
+        with zipfile.ZipFile(HOTSPOTS / "stock-cte-demand-sf10.zip") as archive:
+            members = sorted(archive.namelist())
+            digests = b"".join(hashlib.sha256(archive.read(k)).digest() for k in members)
+            self.assertEqual(hashlib.sha256(digests).hexdigest(),
+                             "5f10393963f8bac205c039ee6843b832cb27654113142a534a7ef4ef48649337")
+
+    def fixed_cte_settings(self, row):
+        varied = {"statement_timeout", "enable_nestloop", "lakehouse.cte_pivot", "lakehouse.cte_stats_hook"}
+        return {k: v for k, v in row["settings"].items() if k not in varied}
+
     def check_cte_observation(self, r):
         self.assertEqual(r["status"], "ok")
         query = (REPO / "scripts/perf/tpcds/queries99" / f"query{r['q']}.sql").read_text()
@@ -58,6 +71,9 @@ class NativeResultAuditTest(unittest.TestCase):
         self.assertEqual(settings.get("lakehouse.cte_stats_hook"),
                          None if r["label"] in ("baseline", "base", "fix") or r["arm"] == "native"
                          else "on" if "stats" in r["arm"] else "off")
+        cap = 30 if r["mode"] == "plan" else 180 if r["arm"] == "native" else 120
+        self.assertEqual((r["cap"], settings["statement_timeout"]), (cap, str(cap * 1000)))
+        self.assertEqual(settings["lakehouse.plan_rows_scale"], "1")
         self.assertEqual(settings["work_mem"], "262144")
         self.assertEqual(settings["max_parallel_workers_per_gather"], "2")
         self.assertEqual(settings["jit"], "off")
@@ -77,6 +93,11 @@ class NativeResultAuditTest(unittest.TestCase):
                              meta["patch_sha256"])
         self.assertEqual(meta["inputs_sha256"],
                          "363d63245ea58e15e2ef87cb4281650d4eecc5ba5ead0f0fbb99d6bb99cfb91e")
+        # All five identities from the immutable native receipt linked in the report,
+        # including snapshot_schema_id, which the earlier pivot receipt omits.
+        pins = json.dumps(meta["pins"], sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(pins).hexdigest(),
+                         "0989fae0a74d1ba11adf6fb8c50a7763ec683836866d2ca51b9e3d8f296fe684")
         prior = read_json(HOTSPOTS / "stock-cte-sf10.json")
         for name, identity in prior["pins"].items():
             for key, value in identity.items():
@@ -84,6 +105,7 @@ class NativeResultAuditTest(unittest.TestCase):
         controls = ("default", "stats", "pivot", "pivotstats")
         for r in rows:
             self.check_cte_observation(r)
+            self.assertEqual(self.fixed_cte_settings(r), self.fixed_cte_settings(rows[0]))
             if r["mode"] != "plan":
                 self.assertEqual(r["limit"], "full")
         matrix = [r for r in rows if r["label"] == "matrix"]
@@ -159,13 +181,23 @@ class NativeResultAuditTest(unittest.TestCase):
         without, count = re.subn(r"(?m)^   and d_year in \(1999,1999\+1\)\n", "", diagnostic)
         self.assertEqual(count, 2)
         self.assertEqual([r["pivot"] for r in controls], [False, True] * 2)
-        for r, sql, estimate in zip(controls, (diagnostic, diagnostic, without, without),
-                                    (426, 4, 42970, 425)):
+        aliases = ("date_dim", "date_dim_1")
+        original = [f"({a}.d_year = ANY ('{{1999,2000}}'::bigint[]))" for a in aliases]
+        pushed = [f"(({a}.d_year = 1999) OR ({a}.d_year = 2000))" for a in aliases]
+        repeated = [f"({left} AND {right})" for left, right in zip(original, pushed)]
+        for r, sql, estimate, predicates in zip(controls, (diagnostic, diagnostic, without, without),
+                                               (426, 4, 42970, 425), (original, repeated, [None] * 2, pushed)):
             self.assertEqual(r["sql_sha256"], hashlib.sha256(sql.encode()).hexdigest())
-            self.assertEqual([n["Plan Rows"] for n in r["date"]], [estimate] * 2)
+            self.assertEqual([n.get("Filter") for n in r["date"]], predicates)
+            for node in r["date"]:
+                self.assertEqual((node["Node Type"], node["Relation Name"], node["Plan Rows"]),
+                                 ("Foreign Scan", "date_dim", estimate))
         report = (HOTSPOTS / "stock-cte-demand-sf10.md").read_text()
         for r in confirm:
             self.check_cte_observation(r)
+            self.assertEqual(self.fixed_cte_settings(r), self.fixed_cte_settings(full))
+            if r["q"] == 78 and r["mode"] in ("plan", "analyze"):
+                self.assertEqual(r["date_filters"], repeated if r["label"] == "base" else original)
             if r["mode"] == "run":
                 ref = {"orig": orig, "full": full}[r["limit"]]
                 for key in ("types", "rows", "sequence", "digest", "sql_sha256"):
@@ -186,10 +218,6 @@ class NativeResultAuditTest(unittest.TestCase):
             for scan in scans:
                 self.assertEqual((scan["Node Type"], scan["Plan Rows"], scan["Actual Rows"],
                                   scan["Actual Loops"]), ("Foreign Scan", date_estimate, 243.67, 3))
-            self.assertEqual(len(profile["date_filters"]), 2)
-            for predicate in profile["date_filters"]:
-                self.assertIn("ANY", predicate)
-                self.assertEqual(" OR " in predicate, label == "base")
             producer, = [n for n in profile["nodes"] if n.get("Parent Relationship") == "InitPlan"]
             self.assertEqual(producer["Actual Rows"], 454585)
             self.assertEqual(producer["Plan Rows"], 321 if label == "base" else 33210)
