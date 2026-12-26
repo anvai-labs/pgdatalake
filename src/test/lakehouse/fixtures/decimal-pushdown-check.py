@@ -14,13 +14,15 @@ PostgreSQL 17 to 19). A heap table with the same rows gives each answer.
            These two store every decimal in fixed bytes, as pyarrow does
            by default. Row groups of `one` are skipped only when the pyarrow at
            hand calls such bounds exact, as it does from 22.0 on
+  bare     the file of `one` whose bounds do not say that they are exact, as
+           other writers leave them: no row group is skipped
   ints     the rows of `one` stored as INT32 and INT64, as other writers do up
            to 18 digits; the other two columns are too wide for it
 
 Pins:
   1. A numeric column against a finite numeric constant reaches the reader:
-     `spread` skips files, and on `one` and `ints` PostgreSQL's own condition removes
-     NULL rows only. That holds for a column declared without a scale and for
+     `spread` skips files, and on the other shapes PostgreSQL's own condition
+     removes NULL rows only. That holds for a column declared without a scale and for
      one declared with the scale the file counts.
   2. Every answer equals the heap table's, for each operator in both orders,
      serially, in a parallel plan and with scan helpers where the server has
@@ -81,7 +83,7 @@ COLUMNS = {
 
 def single(name):
     """The shapes that hold a column's rows in one file."""
-    return ("one", "ints") if COLUMNS[name][0] <= 18 else ("one",)
+    return ("one", "bare", "ints") if COLUMNS[name][0] <= 18 else ("one", "bare")
 
 
 def exact(unscaled, scale):
@@ -109,12 +111,30 @@ def decides(constant, scale, declared):
             and abs(int(whole + kept) * 10 ** (scale - len(kept))) < 2 ** 127)
 
 
-def write(root, namespace, objects, name, fields, ice, files, groups=None, integers=False):
+def without_marks(parquet):
+    """The same file, whose bounds in fixed bytes no longer say that they are exact."""
+    end = len(parquet) - 8
+    start = end - int.from_bytes(parquet[end:end + 4], "little")
+    footer, column = parquet[start:end], pq.ParquetFile(pa.BufferReader(parquet)).metadata
+    for group in range(column.num_row_groups):
+        stats = column.row_group(group).column(0).statistics
+        if stats is not None and stats.has_min_max:
+            # The minimum and its length, two marks that are true, the end of the statistics.
+            least = bytes([len(stats.min_raw)]) + stats.min_raw
+            footer = footer.replace(least + b"\x11\x11\0", least + b"\x12\x12\0")
+            assert least + (b"\x12\x12\0" if MARKED_EXACT else b"\0") in footer, (group, least)
+    return parquet[:start] + footer + parquet[end:]
+
+
+def write(root, namespace, objects, name, fields, ice, files, groups=None, integers=False, marks=True):
     directory = root / name
     directory.mkdir()
     location = f"s3://warehouse/{namespace}/{name}"
     pruning.write_iceberg_table(directory, location, uuid4(), fields, ice, files,
                                  row_group_size=groups, decimal_as_integer=integers)
+    if not marks:
+        for file, _, _ in files:
+            (directory / file).write_bytes(without_marks((directory / file).read_bytes()))
     for path in directory.iterdir():
         objects[f"/warehouse/{namespace}/{name}/{path.name}"] = path.read_bytes()
     objects[f"/v1/enrolled/namespaces/{namespace}/tables/{name}"] = json.dumps({
@@ -150,9 +170,9 @@ def build(root, namespace):
         for shape in single(name):
             write(root, namespace, objects, f"{shape}_{name}", fields, ice,
                   [("one.parquet", [pa.array(values, type=kind), numbers], None)],
-                  groups=3, integers=shape == "ints")
+                  groups=3, integers=shape == "ints", marks=shape != "bare")
             stored_as = pq.ParquetFile(root / f"{shape}_{name}" / "one.parquet").schema.column(0).physical_type
-            assert stored_as == ("FIXED_LEN_BYTE_ARRAY" if shape == "one" else
+            assert stored_as == ("FIXED_LEN_BYTE_ARRAY" if shape != "ints" else
                                  "INT32" if precision <= 9 else "INT64"), (name, shape, stored_as)
     return objects
 
@@ -215,7 +235,7 @@ def exercise(db, name, tag, declared, helpers):
     if declared is None or declared == scale:
         assert pruned > 3 * len(OPS), ("files were rarely pruned", name, tag, pruned)
         for shape, count in grouped.items():
-            if shape == "ints" or MARKED_EXACT:
+            if shape == "ints" or shape == "one" and MARKED_EXACT:
                 assert count >= MANY, ("row groups were rarely pruned", name, tag, shape, count)
             else:
                 assert count == 0, ("unmarked bounds pruned a row group", name, tag, shape, count)

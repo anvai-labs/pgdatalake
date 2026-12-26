@@ -958,7 +958,7 @@ distinct table UUID and pin `9007199254740995`. Only 12 may survive. The local f
 fixture root before opening the object. It also verifies physical field IDs, file targets,
 data sequences and the two 1,024-row groups used for stream tests.
 
-With PyArrow 20.0.0 and avro-python3 1.10.2 installed, run
+With PyArrow 27.0.0 and avro-python3 1.10.2 installed, run
 `python3 src/test/lakehouse/fixtures/embedded-reader-physical-check.py` for
 the file-level check. Run `embedded-reader-fdw-check.py` in the same directory
 using an installed extension, a disposable PostgreSQL cluster and the test

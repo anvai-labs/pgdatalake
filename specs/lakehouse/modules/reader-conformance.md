@@ -48,8 +48,9 @@ python3 kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py
 ```
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and
-embedded checks use `pyarrow==20.0.0` and `avro-python3==1.10.2` on Python
-3.12. The independent materializer and scanner need no live catalog.
+native Arrow runner checks use `pyarrow==27.0.0`, the wheel and Glue checks
+`pyarrow==20.0.0`, all with `avro-python3==1.10.2` on Python 3.12. The
+independent materializer and scanner need no live catalog.
 With a separately built and installed matching Python wheel run
 `python3 kit/src/test/lakehouse/fixtures/embedded-package-check.py`.
 For native Glue use `glue-emulator-read-check.py /path/to/aws-emulator`
