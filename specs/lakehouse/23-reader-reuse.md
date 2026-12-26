@@ -809,11 +809,19 @@ scan, which asks again itself and, as before, may ask once more after loading
 the table again. The host's interrupt probe ends the wave as it ends a catalog
 batch. DEBUG1 reports it:
 `lakehouse: checked N manifest lists together (C at a time)`.
-No time is claimed here: none has been measured.
+No time is claimed for these checks alone. [A receipt of 2026-12-26](modules/fixtures/catalog-reuse-defaults-before-after.md)
+times them together with the kept answers below and the checks that count for a while (§6).
 [Wave](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate/lists.rs) ·
 [Host](../../src/backend/access/lakehouse/reader_scope.c)
 
 ### Table answers across statements · 2026-12-22
+
+**Measured** (2026-12-26, [receipt](modules/fixtures/catalog-reuse-defaults-before-after.md)):
+over 103 TPC-DS queries, each repeated within minutes in one session, the defaults
+of `lakehouse.table_max_age`, `lakehouse.validation_max_age` and
+`lakehouse.catalog_concurrency` together took 58.2 s against 107.0 s at SF1 and 393.3 s
+against 447.9 s at SF10 (sums of medians of three), compared with 0, 0 and 1 on the same
+build. The receipt does not separate the three, and says nothing about a first query.
 
 With the configuration kept and the lookups of a level sent together, a
 statement still asked the catalog for each of its tables: about 28 ms a
