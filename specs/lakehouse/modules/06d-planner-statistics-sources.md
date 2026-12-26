@@ -163,15 +163,21 @@ The plan must still show that a rewrite fired. Check lazy first use separately.
 
 For paired and diagnostic runs, `attempts` records each sample, warm-up and
 retry with the cap, elapsed fetch time, status and SQLSTATE when available.
-The sweep retains the first timeout even if its retry succeeds. A later
-meter failure keeps completed attempts and samples, flags incomplete
-cost coverage and excludes the arm from successful comparisons. If row
-encoding fails after fetch, `fingerprint_error` preserves that attempt's
-fetch time and the query retains its driver error. Its timeout
-classification uses SQLSTATE 57014, which can also mean a user cancellation.
-The execution ledger and its divisor still start at the last reset. The
-cost ledger includes the pre-retry attempt when measured. Keep attempts
-separate from EXPLAIN, the later analyzed execution and successful samples.
+The sweep classifies SQLSTATE 57014 as a timeout, though it can also
+mean a user cancellation. It retains the first timeout even if a retry
+succeeds. If row encoding fails after fetch, `fingerprint_error` preserves
+the fetch time and the query records a driver error.
+
+The execution ledger and its divisor start at the last reset. If the
+required execution ledger read raises an exception, the arm retains
+completed attempts and samples but records a driver error and incomplete
+cost coverage. Only arms with status `ok` enter the automatic digest
+comparison. The extra reads for billing before a retry and after
+EXPLAIN ANALYZE are optional. Failure of either read marks the
+corresponding phase in `missing_logical_phases` and leaves result
+eligibility unchanged. The cost ledger includes the pre-retry attempt
+when measured. Keep execution attempts separate from EXPLAIN and the
+later analyzed execution.
 
 Each successful sample retains its typed multiset `digest` and adds a
 `sequence_digest` over the same encoded rows in fetch order. Both hashes
