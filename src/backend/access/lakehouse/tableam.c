@@ -1308,10 +1308,9 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 					 * The overwrite is attempted whenever the ledger shows no
 					 * published base — for ANY flavor, never by the session
 					 * GUC, which says nothing about where a reloption-less
-					 * table keeps its rows.  The only "nothing to overwrite"
-					 * is the catalog itself answering that the table does not
-					 * exist (a ledger-only staged table); any other failure
-					 * is loud.
+					 * table keeps its rows.  It is skipped if the catalog
+					 * itself answers that the table does not exist (a
+					 * ledger-only staged table); any other failure is loud.
 					 */
 					if (e->truncate_base == 0 &&
 						!lakehouse_remote_table_exists(e))

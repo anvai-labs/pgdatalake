@@ -2560,7 +2560,8 @@ pub unsafe extern "C" fn pg_datalake_write_matches_scan(
     };
     let plan = scan.read.plan();
     ws.state.table_uuid == plan.table_uuid
-        && ws.state.base_snapshot_id == Some(plan.snapshot_id)
+        // the plan of a table without a snapshot says 0
+        && ws.state.base_snapshot_id.unwrap_or(0) == plan.snapshot_id
         && ws.state.schema_id == Some(plan.schema_id)
         && ws.state.partition_spec_id == plan.default_spec_id
 }
