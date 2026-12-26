@@ -1030,6 +1030,26 @@ rules for historical observations. Actual batches, rows, latency and
 inclusive temp blocks are outcomes. Do not train full group counts from
 a partially consumed producer or infer state size from output width alone.
 
+The [partial stock SF10 replay](modules/fixtures/tpcds-hotspots/stock-aggregation-sf10.md)
+shows why both estimates need calibration. On ordinal 78 a 321-group
+estimate misses the scale of the hash state. The earlier full count
+of 454,585 groups paired with either trial state size overstates the
+observed peak. Keep historical and current inputs distinct, require
+matching scope and decline a serving decision when the assumed footprint
+changes the budget outcome. The run lost storage before closing pin
+verification. Its provisional timings do not qualify a plan change.
+
+The [paired dimension plans](modules/fixtures/tpcds-hotspots/stock-aggregation-sf10.md#two-restrictions-on-the-same-dimension)
+show a second source of error upstream of the shared assessment.
+Record whether an existing leaf restriction and a generated pivot
+restriction cover the same discriminator set. Keep the original predicate
+and all security quals. A future PostgreSQL experiment may omit only a
+generated restriction proven redundant under the actual operators, types
+and NULL semantics. Retain it on uncertainty. The portable assessment
+takes group and memory estimates and has no SQL rewrite authority.
+Qualify the experiment against unchanged results, pruning, requests,
+temp traffic and latency before changing any default.
+
 Next, hold the input joins and worker topology fixed on real shapes where
 possible. Measure both demands, worker skew, sort and hash peaks, and
 regressions under concurrent load. Qualify each host separately with
