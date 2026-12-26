@@ -313,8 +313,8 @@ before:
 Two kinds of damage pass these checks. A wrong bound or null count of a page
 that still fits those of its group can lose rows. A wrong first row of a page
 that still ascends pairs values of different rows, and deletes apply to the
-wrong ones. Neither raises an error. As for every statistic, trust in the writer
-stays a prerequisite.
+wrong ones. Neither has to raise an error. As for every statistic, trust in the
+writer stays a prerequisite.
 
 The indexes often come with the footer, whose last 16 KiB are one read.
 Otherwise one read brings them, of at most 1 MiB, one sixteenth of the
@@ -327,11 +327,13 @@ The wanted rows of a group are read in windows. The pages of one window are held
 together, with the dictionaries and the bytes between the pages. The first
 window of a file takes 256 KiB, or one page of each column where that is more,
 so that a `LIMIT` or an `EXISTS` pays for little it does not use. Each later one
-may take four times as much, up to 16 MiB. A file whose least window would take
-more is read as before. A page that reaches into the next window is kept, not
-read again. Where windows would decode more than twice the wanted bytes, a group
-is one window. Pages up to 64 KiB apart come in one read of at most 8 MiB, while
-the bytes between pages exceed those of the pages by no more than 64 KiB.
+may take four times as much, up to 16 MiB. A page that reaches into the next
+window is kept, not read again, but decoded again. A file is read as before when
+the least window of a group would take more than 16 MiB, or when the windows of a
+group would decode more than twice its wanted bytes, as they may where the pages
+of many columns end at different rows. Pages up to 64 KiB apart come in one read
+of at most 8 MiB, while the bytes between pages exceed those of the pages by no
+more than 64 KiB.
 
 Rows left out this way count as pruned where a runtime join filter must not
 take a scan for an empty table. `EXPLAIN (ANALYZE)` shows them as

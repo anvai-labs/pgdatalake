@@ -612,7 +612,8 @@ fn held(before: &[Range<u64>], due: &[Range<u64>], ceiling: u64) -> u64 {
 
 /// The wanted rows of one group in windows that end where a page ends. The
 /// first ones are small, later ones grow up to the limit. Nothing if a page
-/// exceeds a read of the host or the least window exceeds the limit.
+/// exceeds a read of the host, the least window exceeds the limit, or the
+/// windows decode more than twice what is wanted.
 fn split(
     columns: &[Places],
     wanted: &[Range<u64>],
@@ -674,10 +675,7 @@ fn split(
     }
     // A page is decoded once for each window it reaches into. Columns whose
     // pages end at many different rows can make that dear.
-    if decoded > bytes(&every).saturating_mul(2) {
-        return (held(&[], &every, ceiling) <= MAX_WINDOW).then(|| vec![wanted.to_vec()]);
-    }
-    Some(windows)
+    (decoded <= bytes(&every).saturating_mul(2)).then_some(windows)
 }
 
 /// Neighbouring ranges in one read, in the order of the file.
@@ -1192,6 +1190,8 @@ mod tests {
         let ranged = RangedReader::new(&fixture.io, cache, "data", 400_000);
         let mut held = Vec::new();
         let mut asked = 0;
+        // Alive to the end, so that no address is used again.
+        let mut all: Vec<Vec<Bytes>> = Vec::new();
         for (due, reads) in [
             (vec![10..20, 100_000..100_500, 300_000..300_100], 3),
             // The dictionary and the last page stay, the page between goes.
@@ -1207,6 +1207,9 @@ mod tests {
             assert_eq!(held.len(), due.len());
             assert_eq!(fixture.ranges().len() - asked, reads, "{due:?}");
             asked += reads;
+            // What stays is a copy, or it would keep the read it came with.
+            assert!(all.iter().all(|old| old[0].as_ptr() != parts[0].as_ptr()));
+            all.push(parts);
         }
     }
 
@@ -1471,6 +1474,45 @@ mod tests {
         );
         let near = laid_out(&[(0, &[(k(200), 10), (k(60), 10), (k(200), 10)])]);
         assert_eq!(held(&[], &due(&near, &[0..10, 20..30]), u64::MAX), k(460));
+    }
+
+    #[test]
+    fn pages_that_end_at_different_rows_do_not_cost_more() {
+        let all = |columns: &[Places], runs: &[Range<u64>]| {
+            split(columns, runs, u64::MAX, &mut FIRST_WINDOW.clone())
+        };
+        // A thousand columns of 220 kB. Where each ends its pages at rows of its
+        // own, every window would decode a page of each again.
+        let shaped = |step: u64| {
+            let pages: Vec<Vec<(u64, u64)>> = (0..1_000)
+                .map(|column| {
+                    let first = 1_000 + column * step;
+                    let mut pages = vec![(11_000, first)];
+                    pages.extend([(11_000, 1_000); 18]);
+                    pages.push((11_000, 20_000 - 18_000 - first));
+                    pages
+                })
+                .collect();
+            let columns: Vec<_> = pages.iter().map(|pages| (0, pages.as_slice())).collect();
+            laid_out(&columns)
+        };
+        let wanted = 0..20_000;
+        let wanted = std::slice::from_ref(&wanted);
+        assert!(all(&shaped(0), wanted).is_some());
+        assert_eq!(all(&shaped(1).split_off(1), wanted), None);
+        // A page that stays from window to window is part of each.
+        let long = laid_out(&[(0, &[(8 << 20, 1_000)]), (0, &[(200_000, 10); 100])]);
+        let wanted = 0..1_000;
+        let windows = all(&long, std::slice::from_ref(&wanted)).unwrap();
+        assert!(windows.len() > 1);
+        for rows in &windows {
+            assert!(bytes(&due(&long, rows)) <= MAX_WINDOW, "{rows:?}");
+        }
+        // A page of several wanted runs is asked for once.
+        let runs: Rows = (0..10).map(|run| run * 100..run * 100 + 10).collect();
+        let found = due(&long, &runs);
+        assert_eq!(found.len(), 11);
+        assert!(found.is_sorted_by(|a, b| a.end <= b.start));
     }
 
     const fn k(count: u64) -> u64 {
