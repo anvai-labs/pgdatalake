@@ -984,11 +984,11 @@ lakehouse_join_filter_retire(LakehouseJoinFilter *filter)
 
 bool
 lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter,
-									 bool row_groups_pruned)
+									 bool rows_pruned)
 {
 	if (filter == NULL || !filter->preserve_first_slot ||
 		!filter->join_bound_active ||
-		!(filter->join_files_skipped || row_groups_pruned))
+		!(filter->join_files_skipped || rows_pruned))
 		return false;
 
 	/*

@@ -343,6 +343,7 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 	uint64		bytes;
 	uint64		considered;
 	uint64		pruned;
+	uint64		page_rows;
 
 	lakehouse_check_helper_pass(grant, pass, true);
 
@@ -359,6 +360,7 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 	bytes = helper_total(pass->bytes_opened, stats.bytes_opened);
 	considered = helper_total(pass->groups_considered, stats.row_groups_total);
 	pruned = helper_total(pass->groups_pruned, stats.row_groups_pruned);
+	page_rows = helper_total(pass->page_rows_skipped, stats.page_rows_skipped);
 	if (join)
 		join->join_files_skipped = skipped;
 	if (pass->files_opened)
@@ -369,8 +371,11 @@ lakehouse_scan_helpers_finish(LakehouseHelperGrant *grant,
 		*pass->groups_considered = considered;
 	if (pass->groups_pruned)
 		*pass->groups_pruned = pruned;
+	if (pass->page_rows_skipped)
+		*pass->page_rows_skipped = page_rows;
 
-	if (!lakehouse_join_filter_retry_unpruned(join, stats.row_groups_pruned != 0))
+	if (!lakehouse_join_filter_retry_unpruned(join, stats.row_groups_pruned != 0 ||
+											  stats.page_rows_skipped != 0))
 		return false;
 
 	if (pass->empty_probe_retried)

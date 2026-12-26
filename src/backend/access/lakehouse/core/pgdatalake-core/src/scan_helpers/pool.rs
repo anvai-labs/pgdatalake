@@ -112,14 +112,17 @@ pub(crate) struct PruningStats {
     /// Their sizes in the manifests, for the host's own accounting.
     pub(crate) bytes_opened: u64,
     pub(crate) groups: RowGroupStats,
+    /// Rows in pages left unread, in groups that were read.
+    pub(crate) page_rows_skipped: u64,
 }
 
 impl PruningStats {
-    fn opened(mut self, groups: RowGroupStats, bytes: u64) -> Option<Self> {
+    fn opened(mut self, groups: RowGroupStats, rows: u64, bytes: u64) -> Option<Self> {
         self.files_opened += 1;
         self.bytes_opened = self.bytes_opened.checked_add(bytes)?;
         self.groups.considered = self.groups.considered.checked_add(groups.considered)?;
         self.groups.pruned = self.groups.pruned.checked_add(groups.pruned)?;
+        self.page_rows_skipped = self.page_rows_skipped.checked_add(rows)?;
         Some(self)
     }
 }
@@ -273,7 +276,7 @@ impl Shared {
     fn work(
         &self,
         index: usize,
-        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<bool, UnitError>,
+        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64, u64), Sink<'_>) -> Result<bool, UnitError>,
     ) -> Result<(), UnitError> {
         loop {
             let mut state = self.lock();
@@ -293,10 +296,12 @@ impl Shared {
             let continued = state.continued;
             drop(state);
             let was_opened = std::cell::Cell::new(false);
-            let opened = |groups, bytes| {
+            let opened = |groups, rows, bytes| {
                 was_opened.set(true);
                 let mut state = self.lock();
-                state.pruning = state.pruning.and_then(|stats| stats.opened(groups, bytes));
+                state.pruning = state
+                    .pruning
+                    .and_then(|stats| stats.opened(groups, rows, bytes));
                 state.opening -= 1;
                 self.changed.notify_all();
             };
@@ -390,7 +395,7 @@ impl ScanPool {
         token: ReadCancellation,
         limits: Limits,
         plan: Option<Arc<HelperPlan>>,
-        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64), Sink<'_>) -> Result<bool, UnitError>
+        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64, u64), Sink<'_>) -> Result<bool, UnitError>
             + Send
             + Sync
             + 'static,

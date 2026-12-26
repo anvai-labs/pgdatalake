@@ -51,6 +51,17 @@ impl SelectedRows {
         })
     }
 
+    /// Rows of the file, ascending and apart. Helpers that count their memory
+    /// do not choose pages.
+    pub(super) fn from_runs(runs: impl Iterator<Item = Range<u64>>) -> Self {
+        Self {
+            runs: runs.collect(),
+            pending: None,
+            #[cfg(feature = "host-integration")]
+            _run_credit: ExecutionPermit::Free,
+        }
+    }
+
     fn each_run(
         metadata: &ParquetMetaData,
         kept: &[usize],

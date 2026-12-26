@@ -217,6 +217,6 @@ extern bool lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter,
  * the scan again without pruning; the filter then retires for the pass.
  */
 extern bool lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter,
-												 bool row_groups_pruned);
+												 bool rows_pruned);
 
 #endif							/* LAKEHOUSE_JOIN_FILTER_H */

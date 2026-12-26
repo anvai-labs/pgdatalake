@@ -37,6 +37,7 @@ static PgDatalakeReadStatus said;	/* what the reader says of a failed file */
 static uint64 dropped;			/* bit set of tasks the join bounds drop */
 static int	retries;			/* unpruned retries the filter still grants */
 static uint64 groups_hidden;
+static uint64 page_rows_hidden;
 static bool saw_pruned;
 static uint32 next_claim;
 
@@ -200,6 +201,13 @@ pg_datalake_rows_row_groups_pruned(RowsHandle *rows)
 }
 
 uint64_t
+pg_datalake_rows_page_rows_skipped(const RowsHandle *rows)
+{
+	assert(rows->open && rows->pulls == 0);
+	return page_rows_hidden;
+}
+
+uint64_t
 pg_datalake_rows_row_groups_total(const RowsHandle *rows)
 {
 	assert(rows->open && rows->pulls == 0);
@@ -256,9 +264,9 @@ lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *s,
 }
 
 bool
-lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter, bool row_groups_pruned)
+lakehouse_join_filter_retry_unpruned(LakehouseJoinFilter *filter, bool rows_pruned)
 {
-	saw_pruned = row_groups_pruned;
+	saw_pruned = rows_pruned;
 	if (retries == 0)
 		return false;
 	retries--;
@@ -327,6 +335,7 @@ observe(const LakehouseBatchOpens *added)
 {
 	assert(added->files == 1 && added->bytes == 100);
 	assert(added->groups_pruned == groups_hidden && added->groups == groups_hidden + 1);
+	assert(added->page_rows_skipped == page_rows_hidden);
 	for (int i = 0; i < TASKS; i++)
 		if (readers[i].open)
 			note("seen%d ", i);
@@ -454,6 +463,14 @@ main(void)
 	assert(source.opens.files == TASKS && source.opens.bytes == 100 * TASKS);
 	lakehouse_batch_source_rewind(&source);
 	assert(source.opens.groups_pruned == 8);
+
+	/* Rows left out with their pages count for the empty probe as well. */
+	source = start();
+	groups_hidden = 0;
+	page_rows_hidden = 5;
+	drain(&source);
+	assert(saw_pruned && source.opens.groups_pruned == 0 && source.opens.page_rows_skipped == 5 * TASKS);
+	page_rows_hidden = 0;
 
 	/* An open failure names the task and file and leaves nothing open. */
 	source = start();

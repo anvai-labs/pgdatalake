@@ -2449,6 +2449,16 @@ pub unsafe extern "C" fn pg_datalake_rows_row_groups_pruned(rows: *mut RowsHandl
     }
 }
 
+/// Rows left unread because the bounds of their pages rule them out. Rows of
+/// pruned row groups are not among them.
+///
+/// # Safety
+/// `rows` is NULL or a live row handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_page_rows_skipped(rows: *const RowsHandle) -> u64 {
+    unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.page_rows_skipped)
+}
+
 /// Number of row groups in this opened data file's footer.
 ///
 /// # Safety

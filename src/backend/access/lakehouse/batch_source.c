@@ -98,7 +98,8 @@ next_task(LakehouseBatchSource *source)
 		 */
 		if (source->claim != NULL ||
 			!lakehouse_join_filter_retry_unpruned(source->join,
-												  source->opens.groups_pruned != 0))
+												  source->opens.groups_pruned != 0 ||
+												  source->opens.page_rows_skipped != 0))
 			return false;
 		source->retried = true;
 		lakehouse_batch_source_rewind(source);
@@ -136,6 +137,7 @@ lakehouse_batch_source_add_opens(LakehouseBatchSource *source,
 	source->opens.bytes += added->bytes;
 	source->opens.groups += added->groups;
 	source->opens.groups_pruned += added->groups_pruned;
+	source->opens.page_rows_skipped += added->page_rows_skipped;
 	if (source->observe != NULL)
 		source->observe(added);
 }
@@ -158,6 +160,7 @@ open_task(LakehouseBatchSource *source)
 	opened.bytes = Max(pg_datalake_scan_task_size(source->session, source->task), 0);
 	opened.groups = pg_datalake_rows_row_groups_total(source->rows);
 	opened.groups_pruned = pg_datalake_rows_row_groups_pruned(source->rows);
+	opened.page_rows_skipped = pg_datalake_rows_page_rows_skipped(source->rows);
 	lakehouse_batch_source_add_opens(source, &opened);
 }
 
