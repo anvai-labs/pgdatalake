@@ -997,6 +997,18 @@ on these and adverse shapes. A LIMIT can stop a join early. Follow the
 [sweep evidence rules](modules/06d-planner-statistics-sources.md#planner-evidence-in-a-sweep)
 and the [result contract](modules/08c-tpcds-hotspots.md#returned-values-and-performance-qualification).
 
+The [SF10 full-demand follow-up](modules/fixtures/tpcds-hotspots/stock-cte-demand-sf10.md)
+crossed key estimation and pivot eligibility. A repeated leaf restriction
+and a missing consumer distinct count can mask each other. Removing only
+the redundant restriction made the outer join estimate much worse on
+ordinal 78. Correcting both left temporary writes effectively unchanged.
+Keep both experiments outside serving code. Before revisiting promotion,
+measure the input joins and grouped producer separately, including
+per-worker rows, group width and spill. Compare consumer error and actual
+resource use at both limited and full demand. A planner estimate cannot
+grant authority to skip data. Keep PostgreSQL-specific proof of predicates
+and statistics access in the adapter.
+
 ### Joined-input extension to entry 1
 
 TPC-DS q35 has a scalar aggregate in a top-level WHERE conjunct. The
