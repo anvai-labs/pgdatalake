@@ -18,6 +18,8 @@ say little about a first query (see "What this does not show").
 | Defaults | `lakehouse.table_max_age = 300`, `lakehouse.validation_max_age = 300`, `lakehouse.catalog_concurrency = 8` |
 | Asks | the first two at `0`, the third at `1` |
 
+All other settings were the same in both arms, and the lakehouse ones at their defaults.
+
 Both arms plan with `lakehouse.stats_source = dynamic`. The three settings changed
 together, so no share of the gain belongs to one of them. The second arm is
 today's code with the reuse turned off, not an older build.
@@ -28,7 +30,7 @@ today's code with the reuse turned off, not an older build.
 |---|---:|---:|---:|---:|
 | Sum of the medians | 107.0 s | 58.2 s | 447.9 s | 393.3 s |
 | Median of the medians | 0.837 s | 0.369 s | 2.294 s | 1.795 s |
-| Median planning time, kept answers in place | 147.6 ms | 2.3 ms | 151.5 ms | 2.3 ms |
+| Median planning time after the timed executions | 147.6 ms | 2.3 ms | 151.5 ms | 2.3 ms |
 | Ratio per query, geometric mean | | 0.437 | | 0.757 |
 | Queries with a lower median | | 103 of 103 | | 101 of 103 |
 | Queries where all three samples are lower | | 86 | | 80 |
@@ -48,9 +50,10 @@ Sums over the 103 queries.
 | of these, checks of data files | 1,499 | 1,504 | 10,306 | 10,316 |
 
 An execution's figure is the mean over the four executions after the `EXPLAIN`, their
-planning included. Load-table requests and data-file checks are the leader's; the reads cover
-the whole server. The settings do not cover data files, and their checks are
-equal in both arms. At SF10 they are most of what is left. The first `EXPLAIN`
+planning included. Load-table requests are the leader's; the reads and the checks of data files
+cover the whole server, parallel workers included. The settings do not cover data files: the
+sums of their checks differ by less than 0.4% between the arms, although single queries
+differ by more (q2 at SF10: 62.5 against 83.0). At SF10 these checks are most of what is left. The first `EXPLAIN`
 finds many answers kept from the queries before it, since each arm
 is one session for the whole pass.
 
@@ -65,6 +68,8 @@ is one session for the whole pass.
 - **Other catalogs.** The gain depends on how long the catalog takes to answer. Here the
   catalog and the store were on another host of the same local network.
 - **The change's effect against an older release**, or any one of the three settings.
+- **The stock package on PostgreSQL 17 and 18.** It has no shared write epoch, so it keeps no
+  table answer and asks for each metadata object whatever these settings say (spec 23 §4 and §6).
 - **Wrong results.** Equal digests show that the arms agree, not that both are right.
   14 queries at SF1 and 5 at SF10 return no rows.
 
@@ -78,9 +83,11 @@ is one session for the whole pass.
 - **Host.** The server ran on a WSL2 workstation. The load average before the run was 0.35.
 - **Disturbance.** At SF10 an indexing job ran on the storage host from about 20:00:43 to
   20:05:49 UTC, and a compiler check was seen on the server host at 19:46:56 and 19:53:37, in
-  a log with one entry a minute. The JSON record marks the 20 queries whose time
-  overlaps these, a minute added on each side. Without them the sums are 336.0 s and
-  294.2 s (−12%), the mean ratio 0.760. No such work was seen during SF1.
+  a log with one entry a minute. The log also lists a `postgres`
+  process at 19:48:50 and 19:49:48, during q23, which may have been one of the measured server's own
+  workers or another server: the log cannot tell. The JSON record marks the 20 queries whose time
+  overlaps the indexing job or the compiler check, a minute added on each side; q23 is among them. Without them the sums are 336.0 s and
+  294.2 s (−12%), the geometric mean of the ratios 0.760. No such work was seen during SF1.
 
 ## Cost
 

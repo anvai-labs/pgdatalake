@@ -29,12 +29,13 @@
  "date": "2026-12-26",
  "document": "specs/lakehouse/modules/fixtures/catalog-reuse-defaults-before-after.md",
  "field_definitions": {
-  "disturbed_by": "Known outside work whose time overlaps the query.",
+  "disturbed_by": "Known outside work whose time overlaps the query, a minute added on each side. Query times are added up from the durations of the queries before, which drift from the wall clock by up to about 11 seconds over the SF10 pass.",
   "first_plan": "Requests of the one EXPLAIN before the first execution.",
-  "per_execution": "Mean over the executions since that EXPLAIN (the timed ones and the warm-up), their own planning included; store_reads cover the whole server, the other counts the leader only.",
+  "per_execution": "Mean over the executions since that EXPLAIN (the timed ones and the warm-up), their own planning included; store_reads and data_file_checks cover the whole server, parallel workers included; load_table and metadata_checks_saved count the leader only.",
   "planning_ms": "Planning time of the EXPLAIN ANALYZE after the timed executions.",
   "samples_s": "Wall-clock seconds of the timed executions, in order. One unrecorded warm-up runs after the first.",
   "slower": "Queries whose median is not lower under the defaults.",
+  "started_utc, ended_utc": "Wall clock of the pass.",
   "sum_of_medians_s": "Sum over the queries of the median of three samples."
  },
  "scales": {
@@ -70,7 +71,7 @@
     "ranges_apart_defaults_faster": 86,
     "slower": []
    },
-   "ended_utc": "2026-12-26T19:31:20Z",
+   "ended_utc": "2026-12-26T19:31:23Z",
    "first_arm_asks": {
     "asks": {
      "first_plan_load_table": 262,
@@ -5044,7 +5045,7 @@
      "64"
     ]
    },
-   "ended_utc": "2026-12-26T20:48:01Z",
+   "ended_utc": "2026-12-26T20:48:12Z",
    "first_arm_asks": {
     "asks": {
      "first_plan_load_table": 262,
