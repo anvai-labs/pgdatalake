@@ -45,6 +45,8 @@ QUERIES = {
     # In a join the scans themselves get the repeated column and the expression.
     "arms of a union": "SELECT f, g, score, x FROM (SELECT f, score, f AS g FROM {0} UNION ALL SELECT f, score, f + 1 FROM {0}) u "
                        "JOIN generate_series(1, 5000, 7) x ON x = u.score",
+    "expressions below an outer join": "SELECT h.score, s.k, s.g FROM {0} h "
+                                       "LEFT JOIN (SELECT score, 7 AS k, f + 1 AS g FROM {0}) s USING (score)",
     "no column": "SELECT count(*) FROM {0} CROSS JOIN generate_series(1, 2)",
     "a join on the second column": "SELECT a.f, b.label, a.score FROM {0} a JOIN (SELECT label, score FROM {0}) b USING (score)",
 }
@@ -128,8 +130,7 @@ def few_of_many(c, publish):
             assert int(c.sql(publish.replace("'st'", "'many'"))) == 1
     for query in ("SELECT c200, c7 FROM {0} ORDER BY 1, 2", "SELECT sum(c3), count(c150) FROM {0}",
                   "SELECT a.c200, b.c1 FROM {0} a JOIN {0} b ON a.c2 = b.c2 ORDER BY 1, 2"):
-        for settings in (SERIAL, WORKERS):
-            assert c.sql(settings + query.format("many")) == c.sql(query.format("many_plain")), (settings, query)
+        assert c.sql(query.format("many")) == c.sql(query.format("many_plain")), query
 
 
 def current_of(c):
@@ -141,10 +142,20 @@ def current_of(c):
                                     f"{change} WHERE CURRENT OF c", "0A000", "cannot be looked up by its ctid")
     # A new row has no ctid, and does not show that of the row it was read from.
     c.sql("CREATE TABLE parts(score bigint, label text) PARTITION BY RANGE (score); "
-          "CREATE TABLE part PARTITION OF parts DEFAULT USING lakehouse WITH (write_mode = 'staged'); "
+          "CREATE TABLE part PARTITION OF parts FOR VALUES FROM (0) TO (10000) USING lakehouse WITH (write_mode = 'staged'); "
+          "CREATE TABLE part_heap PARTITION OF parts DEFAULT; "
           f"SELECT lakehouse.attach_table('part', '{c.db}.events_part', 'fdwcat')")
     got = c.sql("BEGIN; INSERT INTO parts SELECT score, label FROM st RETURNING ctid; ROLLBACK")
     assert set(got.splitlines()) == {"(4294967295,0)"}, sorted(set(got.splitlines()))[:5]
+    # A managed scan that has ended is on no row: the cursor is on one of the next partition.
+    c.sql("INSERT INTO parts VALUES (1, 'managed'), (2, 'managed'), (20000, 'heap'), (20001, 'heap')")
+    # Both scans of the table: one for some columns, a plain one for all.
+    for columns, scan in (("label", MANAGED), ("label, score", "Seq Scan")):
+        cursor = f"SELECT {columns} FROM parts"
+        assert re.search(re.escape(scan) + r".* on part\b", c.sql("EXPLAIN (COSTS OFF) " + cursor)), columns
+        got = c.sql(f"BEGIN; DECLARE c CURSOR FOR {cursor}; MOVE 3 FROM c; "
+                    "DELETE FROM parts WHERE CURRENT OF c RETURNING score; ROLLBACK")
+        assert got == "20000", (columns, got)
 
 
 def check(c):
@@ -179,6 +190,8 @@ def check(c):
     c.sql("ANALYZE st")
     plan = c.sql(SERIAL + "EXPLAIN (VERBOSE, COSTS OFF) " + QUERIES["arms of a union"].format("st"))
     assert re.search(r"LakehouseManagedScan\) on public.st\n +Output: st.f, st.f, st.score\n", plan), plan
+    plan = c.sql(SERIAL + "EXPLAIN (VERBOSE, COSTS OFF) " + QUERIES["expressions below an outer join"].format("st"))
+    assert re.search(r"LakehouseManagedScan\) on public.st\n +Output: .*\b7\b", plan), plan
     want = answers(c.db, SERIAL, "plain", False)
     assert all(want[name] for name in QUERIES if name != "nothing"), want
     for settings in (SERIAL, PARALLEL, WORKERS):

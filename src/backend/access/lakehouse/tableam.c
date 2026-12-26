@@ -3755,6 +3755,12 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 						scan->delta_pos++;
 					}
 				}
+
+				/*
+				 * As heap does: WHERE CURRENT OF sees that this scan is on no
+				 * row.
+				 */
+				ExecClearTuple(slot);
 				return false;
 			}
 
