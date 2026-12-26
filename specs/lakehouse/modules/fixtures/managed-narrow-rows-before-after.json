@@ -26,7 +26,7 @@
  "date": "2026-12-26",
  "document": "specs/lakehouse/modules/fixtures/managed-narrow-rows-before-after.md",
  "field_definitions": {
-  "ExecInterpExpr_pct": "Share of the samples in that function; null when below the report's limit of 0.5%.",
+  "ExecInterpExpr_pct": "Share of user_cycles in that function; null when below the report's limit of 0.5%.",
   "after_over_before, managed_over_foreign": "Geometric means of the ratios per query.",
   "cost": "US dollars, one start of the reference instance; logical_gets are priced as one GET each.",
   "first_face, first_build": "The face and the build that ran first for the query.",
@@ -541,5 +541,6 @@
   }
  },
  "runner": "scripts/perf/tpcds_sweep.py",
+ "runner_source_sha": "9d2def8dfb93431f362cda7e278e8d21eec314af",
  "spec": "specs/lakehouse/22-managed-vs-fdw-shapes.md"
 }

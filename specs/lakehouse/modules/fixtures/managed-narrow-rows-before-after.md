@@ -2,24 +2,30 @@
 
 [Follow-up 12 of spec 22](../../22-managed-vs-fdw-shapes.md) lets a managed
 table's scan fill the row its plan asks for, so that core no longer projects each
-row. This receipt times eight TPC-DS queries at SF10 on a build without the change
-and one with it, on both faces. The foreign face does not use the change, so it is
-the control.
+row. It applies to a scan of distinct columns without a condition: the large fact-table scans
+of these queries, not the filtered scans of their small tables. This receipt times eight TPC-DS queries at SF10 on a build without the change
+and one with it, on both faces. The foreign face is the control: its scan does not
+get the narrow row. It does share the loop that fills a row, which the change edited.
 
 By the samples after the warm-up, the managed face took 4.5% less time with
-the change (geometric mean of eight queries), while the control moved by +0.8%. The managed face was
-1.08× the foreign one before and 1.02× after. The gain is small, about the size
+the change (geometric mean of eight queries), while the control took 0.8% more. That movement
+can be noise or a small cost of the edited loop. In the profile below the control's total cycles are
+flat, so such a cost is small if there is one. The managed face was
+1.08× the foreign one before and 1.02× after
+(1.03× against the control's times before). The gain is small, about the size
 of the spread of some queries, and each figure rests on two or three samples: read it as
 an indication over eight queries, not as a figure for one of them. Every digest is
 equal on both faces and both builds.
 
 **The build measured is the change's first version** (`d97fdcf26a67`). Before it
 merged as `71a13a1a102e`, it got a repair for cursors, which adds a few assignments per
-row to the same path. The merged code has not been measured.
+row to the same path, and a clear of the row at the end of a plain scan, once per scan. The merged
+commit also sits on later changes that the measured build does not have. One of them, #655, changes
+which Bloom filters both faces read and trust. The merged code has not been measured.
 
 ## Times
 
-| Figure | Managed, after against before | Foreign (control) | Managed / foreign, before | after |
+| Figure (geometric mean of the ratios per query) | Managed, after against before | Foreign (control) | Managed / foreign, before | after |
 |---|---:|---:|---:|---:|
 | Samples after the warm-up | −4.5% | +0.8% | 1.08× | 1.02× |
 | The same without q68 and q79 | −4.6% | +0.2% | 1.08× | 1.03× |
@@ -70,7 +76,7 @@ left of the interpreter on the managed face was not looked into.
   parent has the same sources as the build before. Release builds, extension 0.10.
 - **Samples and order.** `tpcds_sweep.py`, one process per query and build: per face one
   EXPLAIN, a first timed execution, one unrecorded warm-up, two further timed samples, then
-  one EXPLAIN ANALYZE. For each query both builds ran one after the other, with the same face
+  one EXPLAIN ANALYZE. Both builds were timed with the runner of `9d2def8dfb93`. For each query both builds ran one after the other, with the same face
   first and a restarted server for each. The build and the face that go first alternate, so each
   combination came first twice. The cache state is not controlled.
 - **Tables, server and host** are the earlier receipt's.
