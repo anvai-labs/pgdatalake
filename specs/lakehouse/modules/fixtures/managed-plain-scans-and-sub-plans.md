@@ -119,6 +119,7 @@ which defines its numeric fields and holds the timeline.
   q10 aside, two queries are more than 15% behind by the second samples of
   both receipts: q6 (1.17×, then 1.18×) and q60 (1.30×, then 1.27×).
   A run with both orders per query would settle the rest.
+  *(2026-12-26: [done for ten of them](managed-foreign-order-and-profile.md), q10 not among them. By the second samples, with the other order on the same build, q6 (1.16×), q26 (1.18×), q62 (1.22×) and q68 (1.18×) are more than 15% behind. On a later build only q60 is (1.17×), by the samples after the warm-up.)*
 - **q99 is slow on both faces**, for the reason the previous receipt gives.
 
 ## Cost
