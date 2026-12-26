@@ -112,8 +112,11 @@ within the same demand and result. No speedup is inferred.
    nested loops only on the native reference. Allow 30 s for plans, 120 s
    for foreign executions and 180 s for native executions. Measure execute
    through fetch and compute [both hashes](../../../../../scripts/perf/pinned_receipt.py)
-   afterward. Profile separately with verbose JSON EXPLAIN ANALYZE,
-   buffers and node timing off. Plan rows and actuals are per loop.
+   afterward. Capture plans with `EXPLAIN (VERBOSE, FORMAT JSON)`.
+   Profile separately with
+   `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, VERBOSE, FORMAT JSON)`.
+   Keep buffer reporting enabled to capture temporary blocks. Plan rows
+   and actuals are per loop.
 4. In the first observations file, baseline records the release with
    one full native and one full pivot run for 4 and 11. The matrix
    crosses pivot and key estimates on the candidate patch. The experiment
