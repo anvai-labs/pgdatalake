@@ -22,9 +22,12 @@ records:
   under either setting (module 06d, Limitation); a query that disproves its
   arm is recorded ``ARM_INVALID``.
 - ``samples``: one timed execution, then, when that finished under
-  ``--adaptive-under`` seconds, one unrecorded warm-up and samples to
+  ``--adaptive-under`` seconds, one warm-up outside the sample count and samples to
   ``--samples-max``; otherwise the one. A pair gives a query the same count
   in both arms.
+- ``attempts``: execution outcomes including failures, warm-ups and the
+  first attempt before a retry. Samples keep both multiset and fetch-order
+  hashes. Only the multiset is compared automatically.
 - ``execution``: the per-backend origin ledger (all seven columns), the
   instance-wide delta (Gather workers included) and what the instance saw
   beyond this backend, beside the workers planned; the catalog requests of
@@ -61,7 +64,7 @@ import time
 from pathlib import Path
 
 import aws_cost
-from pinned_receipt import result_digest
+from pinned_receipt import result_fingerprints
 from read_policy_preference import S3Usage, s3_cost_usd
 from sweep99 import query_files
 
@@ -75,9 +78,15 @@ ORIGIN_SQL = ("SELECT head_gets, whole_gets, whole_bytes, range_gets, range_byte
 REQUEST_SQL = "SELECT lakehouse.request_stats()::text"
 SETTINGS_SQL = ("SELECT name, setting, source FROM pg_settings WHERE name = ANY(%s) "
                 "ORDER BY name")
+# Missing from pg_settings after loading the module is distinct from off.
+REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predicate_pushdown",
+            "lakehouse.cte_stats_hook", "lakehouse.group_estimates", "lakehouse.grouped_membership",
+            "lakehouse.nestloop_guard", "lakehouse.join_count_estimates",
+            "lakehouse.join_count_session", "lakehouse.join_count_capture")
 # Settings that change timings or plans; recorded once per arm.
-SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
+SETTINGS = (*REWRITES, "work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
+            "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale", "lakehouse.plan_rows_max",
             "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
             "lakehouse.instance_cache", "lakehouse.instance_cache_memory", "lakehouse.instance_cache_dirs",
             "lakehouse.disk_cache_max_bytes", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
@@ -285,6 +294,7 @@ class Arm:
             raise ValueError(f"arm {self.name}: source must be dynamic or recorded")
         self.conn = self.cur = None
         self.settings = {}
+        self.before_planning = None
 
     def open(self, dsn):
         import psycopg2
@@ -298,15 +308,18 @@ class Arm:
         for statement in self.set_statements:
             self.cur.execute(statement)
         self.cur.execute(SETTINGS_SQL, (list(SETTINGS),))
-        self.settings = {name: [setting, source] for name, setting, source in self.cur.fetchall()}
-        mounts = self.settings.get("lakehouse.instance_cache_dirs")
+        settings = {name: [setting, source] for name, setting, source in self.cur.fetchall()}
+        mounts = settings.get("lakehouse.instance_cache_dirs")
         if mounts:
             mounts[0] = disk_policy(mounts[0])
         self.cur.execute("SELECT pg_backend_pid()")
-        self.pid = self.cur.fetchone()[0]
+        pid = self.cur.fetchone()[0]
         self.cur.execute("SELECT has_function_privilege("
                          "to_regprocedure('lakehouse.cache_delivery_stats(boolean)'), 'EXECUTE')")
         self.has_delivery = self.cur.fetchone()[0]
+        # Publish one complete identity, even if a reconnect fails partway through.
+        self.settings, self.pid = settings, pid
+        self.before_planning = "lakehouse.version()"
 
     def scope_off(self):
         """Whether the session plans with ``lakehouse.reuse_scope = off``."""
@@ -316,6 +329,8 @@ class Arm:
         statements = [s if not s.lower().startswith("set lakehouse.instance_cache_dirs ")
                       else "SET lakehouse.instance_cache_dirs (see settings)" for s in self.set_statements]
         return {"settings": self.settings, "statements": statements, "source": self.source,
+                "before_planning": self.before_planning,
+                "unavailable_rewrites": [name for name in REWRITES if name not in self.settings],
                 "pid": getattr(self, "pid", None)}
 
     def close(self):
@@ -365,24 +380,33 @@ class Arm:
 
 # ------------------------------------------------------------------- measuring
 
-def timed_execution(arm, sql):
-    """One timed execution: a sample (wall seconds, rows, digest) or a
-    failure ('timeout' or 'error', its message)."""
+def timed_execution(arm, sql, attempt=None):
+    """Time execute and fetch. Return fingerprints or failure details outside the timer."""
     t0 = time.perf_counter()
     try:
         arm.cur.execute(sql)
         rows = arm.cur.fetchall()
     except Exception as e:      # noqa: BLE001 - every failure is a recorded outcome
-        reason = "timeout" if getattr(e, "pgcode", None) == TIMEOUT_SQLSTATE else "error"
+        wall = time.perf_counter() - t0
+        state = getattr(e, "pgcode", None)
+        reason = "timeout" if state == TIMEOUT_SQLSTATE else "error"
+        if attempt is not None:
+            attempt.update(wall_s=round(wall, 3), status=reason, sqlstate=state)
         return reason, str(e)[:200]
     wall = time.perf_counter() - t0
-    count, digest = result_digest(rows)
-    return wall, count, digest
+    if attempt is not None:
+        # Fetch succeeded. Preserve its time if encoding the result raises.
+        attempt.update(wall_s=round(wall, 3), status="fingerprint_error", sqlstate=None)
+    fingerprints = result_fingerprints(rows)
+    if attempt is not None:
+        attempt["status"] = "ok"
+    return wall, *fingerprints
 
 
 def sample_of(outcome):
     """A sample as it is recorded; the digest's calculation is outside the timer."""
-    return {"wall_s": round(outcome[0], 3), "rows": outcome[1], "digest": outcome[2]}
+    return {"wall_s": round(outcome[0], 3), "rows": outcome[1], "digest": outcome[2],
+            "sequence_digest": outcome[3]}
 
 
 def failed(outcome):
@@ -411,12 +435,14 @@ def record_cost(cost, start, number, label, phase, rec):
                     if origin else None, head=origin["head_gets"] if origin else None)
 
 
-def measure(arm, sql, opts, samples_for=None):
+def measure(arm, sql, opts, samples_for=None, *, record=None):
     """One query in one arm. ``samples_for`` carries the pair's sampling
     decision from the arm that went first and finished, so both arms get the
     same count; an arm that went second after a failed first decides alone."""
-    rec = {"status": "ok", "samples": [], "digest": None, "workers": [], "warmups": 0,
-           "sql_sha256": hashlib.sha256(sql.encode()).hexdigest()}
+    # The caller retains partial evidence even if a later meter read fails.
+    rec = {} if record is None else record
+    rec.update(status="ok", samples=[], digest=None, workers=[], warmups=0,
+               sql_sha256=hashlib.sha256(sql.encode()).hexdigest())
     rec["cache_condition"] = getattr(opts, "cache_condition", "uncontrolled")
     arm.timeout(opts.retry_cap)
     arm.reset()
@@ -445,12 +471,20 @@ def measure(arm, sql, opts, samples_for=None):
             rec["status"] = f"ARM_INVALID: session is on {rec['source']}, not {arm.source}"
             return rec
 
-    # ---- samples
+    # Keep attempt history across ledger resets. Only successful timed samples
+    # participate in the existing summary and multiset comparison.
+    rec["attempts"] = []
+
+    def attempt(phase, cap):
+        observation = {"phase": phase, "cap_s": cap}
+        rec["attempts"].append(observation)
+        return timed_execution(arm, sql, observation)
+
     arm.timeout(opts.cap)
     arm.reset()
     before_execution = dict(s1)
     attempts = 1
-    sample = timed_execution(arm, sql)
+    sample = attempt("sample", opts.cap)
     if failed(sample) and sample[0] == "timeout" and opts.retry_cap > opts.cap:
         # Preserve the first attempt for billing before resetting the sample ledger.
         first = optional_origin(arm)
@@ -458,11 +492,12 @@ def measure(arm, sql, opts, samples_for=None):
             rec["missing_logical_phases"] = ["pre_retry"]
         else:
             before_execution = {k: s1[k] + first[k] for k in ORIGIN_KEYS}
+            rec["cost_origin"] = before_execution
         arm.timeout(opts.retry_cap)
         arm.reset()
         rec["retried_at"] = opts.retry_cap
         attempts = 1
-        sample = timed_execution(arm, sql)
+        sample = attempt("retry", opts.retry_cap)
     if failed(sample):
         rec["status"] = f"{'TIMEOUT' if sample[0] == 'timeout' else 'RUN_FAIL'}: {sample[1]}"
     if rec["status"] == "ok" and "retried_at" in rec:
@@ -476,12 +511,12 @@ def measure(arm, sql, opts, samples_for=None):
         rec["samples"].append(sample_of(sample))
         for _ in range(warmups):
             attempts += 1
-            if failed(timed_execution(arm, sql)):
+            if failed(attempt("warmup", opts.cap)):
                 break
             rec["warmups"] += 1
         for _ in range(further):
             attempts += 1
-            more = timed_execution(arm, sql)
+            more = attempt("sample", opts.cap)
             if failed(more):
                 rec["status"] = f"RUN_FAIL: {more[1]}"
                 break
@@ -743,20 +778,28 @@ def run_pair_pass(arms, queries, args, records, out=None, dsn=None, cost=None):
     alternating which arm goes first. Returns ``(mismatches, invalid,
     driver_errors)``."""
     mismatches, invalid, driver_errors = [], 0, 0
+    reconnect = set()
     for index, (number, sql) in enumerate(queries):
         entry, decided = {}, None
         order = arms if index % 2 == 0 else arms[::-1]
         for arm in order:
             start = time.monotonic_ns()
+            rec = entry[arm.name] = {"connection": None, "samples": []}
             try:
-                entry[arm.name] = measure(arm, sql, args, decided)
+                # Finish recording the failed query before trying another connection.
+                if arm.name in reconnect:
+                    arm.open(dsn)
+                    reconnect.remove(arm.name)
+                rec["connection"] = arm.identity()
+                measure(arm, sql, args, decided, record=rec)
             except Exception as e:      # noqa: BLE001 - recorded; the pass goes on
-                entry[arm.name] = {"status": f"DRIVER_ERROR: {type(e).__name__}: {str(e)[:150]}",
-                                   "samples": [], "warmups": 0, "workers": []}
+                rec["status"] = f"DRIVER_ERROR: {type(e).__name__}: {str(e)[:150]}"
+                rec.setdefault("missing_logical_phases", []).append("driver_error")
+                rec.pop("p50", None)
                 driver_errors += 1
                 print(f"DRIVER_ERROR {number} {arm.name}: {type(e).__name__}: {e}", flush=True)
                 if dsn is not None:
-                    arm.open(dsn)       # a backend whose statement failed may be unusable
+                    reconnect.add(arm.name)
             record_cost(cost, start, number, arm.name, getattr(args, "pass_kind", "pair"),
                         entry[arm.name])
             if decided is None and entry[arm.name]["status"] == "ok":

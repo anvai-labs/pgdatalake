@@ -73,8 +73,9 @@ class SampleRecordTests(unittest.TestCase):
     crashed summarizing tuples by name)."""
 
     def test_a_timed_outcome_is_a_sample_and_a_failure_is_not(self):
-        sample = sample_of((1.23456, 100, "ab" * 32))
-        self.assertEqual(sample, {"wall_s": 1.235, "rows": 100, "digest": "ab" * 32})
+        sample = sample_of((1.23456, 100, "ab" * 32, "cd" * 32))
+        self.assertEqual(sample, {"wall_s": 1.235, "rows": 100, "digest": "ab" * 32,
+                                  "sequence_digest": "cd" * 32})
         self.assertFalse(failed((1.0, 100, "ab" * 32)))
         self.assertTrue(failed(("timeout", "canceling statement due to statement timeout")))
         self.assertTrue(failed(("error", "relation does not exist")))
@@ -218,6 +219,13 @@ class ArmSpecTests(unittest.TestCase):
         # Simulate pg_settings returning only the names the arm requested.
         policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
                   "lakehouse.manifest_validation_concurrency": ["4", "session"]}
+        for name in ("cte_pivot", "cte_predicate_pushdown", "group_estimates", "agg_pullup",
+                     "join_count_estimates", "join_count_session", "join_count_capture", "nestloop_guard"):
+            policy["lakehouse." + name] = ["off", "default"]
+        policy["lakehouse.plan_rows_mode"] = ["default", "default"]
+        policy["lakehouse.plan_rows_scale"] = ["1.5", "session"]
+        policy["lakehouse.plan_rows_max"] = ["10000", "database"]
+        policy["lakehouse.grouped_membership"] = ["auto", "default"]
         policy["lakehouse.instance_cache_memory"] = ["524288", "default"]
         policy["lakehouse.disk_cache_max_bytes"] = ["4194304", "default"]
         policy["lakehouse.instance_cache_dirs"] = ["/private/dir:32GiB", "configuration file"]
@@ -231,6 +239,24 @@ class ArmSpecTests(unittest.TestCase):
             arm.open("fixture")
         policy["lakehouse.instance_cache_dirs"][0] = "configured:32GiB"
         self.assertEqual(arm.settings, policy)
+        self.assertIn("lakehouse.cte_stats_hook", SETTINGS)
+        self.assertEqual(arm.identity()["unavailable_rewrites"], ["lakehouse.cte_stats_hook"])
+        self.assertEqual(arm.identity()["settings"]["lakehouse.cte_pivot"], ["off", "default"])
+        self.assertEqual(arm.identity()["before_planning"], "lakehouse.version()")
+
+    def test_reconnect_cannot_mix_partial_settings_with_previous_identity(self):
+        driver = mock.Mock()
+        cur = driver.connect.return_value.cursor.return_value
+        cur.fetchall.side_effect = [[("lakehouse.cte_pivot", v, "default")] for v in ("off", "on", "on")]
+        cur.fetchone.side_effect = [(100,), (False,), ConnectionError("pid"), (200,), ConnectionError("grant")]
+        arm = Arm("stock")
+        with mock.patch.dict("sys.modules", psycopg2=driver):
+            arm.open("fixture")
+            previous = arm.identity()
+            for stage in ("pid", "grant"):
+                with self.assertRaisesRegex(ConnectionError, stage):
+                    arm.open("fixture")
+                self.assertEqual(arm.identity(), previous)
 
     def test_the_source_and_the_session_settings_come_apart(self):
         arm = Arm("recorded|source=recorded|lakehouse.stats_source=recorded|work_mem=64MB")
@@ -415,10 +441,19 @@ class _FakeArm:
         self.log = log if log is not None else []
         self.timeouts = []
         self.query_executions = 0
+        self.pid = 1
+        self.pivot = "off"
         self._origin = dict(EMPTY)
         self._catalog = {k: 0 for k in CATALOG_KEYS}
         self._last = None
         self.cur = self
+
+    def identity(self):
+        return {"pid": self.pid, "settings": {"lakehouse.cte_pivot": [self.pivot, "default"]}}
+
+    def open(self, dsn):
+        self.pid += 1
+        self.pivot = "on"
 
     def scope_off(self):
         return False
@@ -476,6 +511,91 @@ def _opts(**overrides):
 
 
 class MeasureAndPairTests(unittest.TestCase):
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_reordered_rows_keep_bag_and_change_sequence_without_reexecution(self):
+        rows = [(2,), (1,), (1,)]
+        arms = [_FakeArm("a", "dynamic", rows=rows), _FakeArm("b", "dynamic", rows=rows[::-1])]
+        a, b = [measure(arm, "SELECT 1", _opts(samples_max=1))["samples"][0] for arm in arms]
+        self.assertEqual(a["digest"], b["digest"])
+        self.assertEqual(a["sequence_digest"], hashlib.sha256(b"[2]\n[1]\n[1]\n").hexdigest())
+        self.assertNotEqual(a["sequence_digest"], b["sequence_digest"])
+        self.assertEqual([arm.query_executions for arm in arms], [1, 1])
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_execution_error_keeps_state_without_retry_or_partial_sample(self):
+        arm = _FakeArm("a", "dynamic")
+        execute = arm.execute
+
+        class ReadError(Exception):
+            pgcode = "58030"
+
+        def fail_query(sql, params=None):
+            if sql == "SELECT 1":
+                raise ReadError("read failed")
+            return execute(sql, params)
+
+        arm.execute = fail_query
+        record = measure(arm, "SELECT 1", _opts())
+        self.assertEqual(record["samples"], [])
+        self.assertEqual([(a["status"], a["sqlstate"]) for a in record["attempts"]],
+                         [("error", "58030")])
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_post_retry_ledger_loss_and_reconnect_preserve_earlier_evidence(self):
+        arm = _FakeArm("stock", "recorded", timeout_first=True)
+        read = arm.ledgers
+        calls = 0
+
+        def lose_ledger():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise ConnectionError("lost after retry")
+            return read()
+
+        arm.ledgers = lose_ledger
+        records = {}
+        result = run_pair_pass([arm], [(4, "SELECT 4"), (11, "SELECT 11")],
+                               _opts(samples_max=1), records, dsn="fixture")
+        self.assertEqual(result, ([], 0, 1))
+        first, second = records[4]["stock"], records[11]["stock"]
+        self.assertTrue(first["status"].startswith("DRIVER_ERROR"))
+        self.assertEqual([a["status"] for a in first["attempts"]], ["timeout", "ok"])
+        self.assertEqual(first["attempts"][0]["sqlstate"], "57014")
+        self.assertEqual(len(first["samples"]), 1)
+        self.assertTrue(first["missing_logical_phases"])
+        self.assertIsNone(sweep_rows("c", 4, "SELECT 4", "stock", first)["seconds"])
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual([r["connection"]["pid"] for r in (first, second)], [1, 2])
+        self.assertEqual([r["connection"]["settings"]["lakehouse.cte_pivot"][0]
+                          for r in (first, second)], ["off", "on"])
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_failed_reconnect_cannot_erase_the_completed_query(self):
+        arm = _FakeArm("fdw", "recorded")
+        plan = arm.ledgers()
+        records = {}
+        with mock.patch.object(arm, "ledgers", side_effect=[plan, ConnectionError("lost")]), \
+                mock.patch.object(arm, "open", side_effect=ConnectionError("offline")):
+            result = run_pair_pass([arm], [(4, "SELECT 4"), (11, "SELECT 11")],
+                                   _opts(samples_max=1), records, dsn="fixture")
+        self.assertEqual(result, ([], 0, 2))
+        self.assertEqual(records[4]["fdw"]["attempts"][0]["status"], "ok")
+        self.assertIsNone(records[11]["fdw"]["connection"])
+        self.assertEqual(arm.query_executions, 1)
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_encoding_failure_records_fetch_and_keeps_driver_error(self):
+        arm = _FakeArm("fdw", "recorded", rows=[(object(),)], timeout_first=True)
+        records = {}
+        result = run_pair_pass([arm], [(4, "SELECT 4")], _opts(samples_max=1), records)
+        self.assertEqual(result, ([], 0, 1))
+        rec = records[4]["fdw"]
+        self.assertEqual([a["status"] for a in rec["attempts"]], ["timeout", "fingerprint_error"])
+        self.assertEqual(rec["attempts"][1]["cap_s"], 900)
+        self.assertGreaterEqual(rec["attempts"][1]["wall_s"], 0)
+        self.assertEqual(rec["samples"], [])
+
     def test_both_runners_freeze_the_selected_source_before_the_first_arm(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -536,6 +656,11 @@ class MeasureAndPairTests(unittest.TestCase):
         rec = measure(arm, "SELECT 1", _opts(cap=10, retry_cap=30), samples_for=(1, 2))
         self.assertEqual(rec["status"], "ok")
         self.assertEqual(rec["retried_at"], 30)
+        self.assertEqual([(a["phase"], a["cap_s"], a["status"]) for a in rec["attempts"]],
+                         [("sample", 10, "timeout"), ("retry", 30, "ok")])
+        self.assertEqual(rec["attempts"][0]["sqlstate"], "57014")
+        self.assertGreaterEqual(rec["attempts"][0]["wall_s"], 0)
+        self.assertEqual(rec["attempts"][1]["wall_s"], rec["samples"][0]["wall_s"])
         self.assertEqual(len(rec["samples"]), 1)
         self.assertEqual(rec["warmups"], 0)
         self.assertEqual(arm.query_executions, 2)       # 1 timed-out + 1 retried, no further samples
@@ -597,6 +722,8 @@ class MeasureAndPairTests(unittest.TestCase):
         self.assertEqual(rec["status"], "ok")
         self.assertEqual((len(rec["samples"]), rec["warmups"], rec["executions"]), (3, 0, 4))
         self.assertEqual(rec["execution"]["origin"]["range_gets"], 8)
+        self.assertEqual([(a["phase"], a["status"]) for a in rec["attempts"]],
+                         [("sample", "ok"), ("warmup", "timeout"), ("sample", "ok"), ("sample", "ok")])
         row = sweep_rows("c", 1, "SELECT 1", "dynamic", rec)
         self.assertEqual(row["range_get"], 2.0)
 

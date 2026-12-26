@@ -129,8 +129,8 @@ def cache_delta(cur, before):
             "fetched_bytes": after[2] - before[2]}
 
 
-def result_digest(rows):
-    """Hash sorted rows with their multiplicities and decoded scalar types."""
+def _encoded_rows(rows):
+    """Encode each row once, preserving its decoded scalar types."""
     def encode(value):
         if type(value) is date:
             return {"date": value.isoformat()}
@@ -149,11 +149,29 @@ def result_digest(rows):
         return json.dumps(values, ensure_ascii=False, separators=(",", ":"),
                           allow_nan=False).encode("utf-8")
 
-    lines = sorted(row_bytes(row) for row in rows)
+    return [row_bytes(row) for row in rows]
+
+
+def _rows_sha256(lines):
     digest = hashlib.sha256()
     for line in lines:
         digest.update(line + b"\n")
-    return len(lines), digest.hexdigest()
+    return digest.hexdigest()
+
+
+def result_digest(rows):
+    """Hash sorted rows with their multiplicities and decoded scalar types."""
+    lines = _encoded_rows(rows)
+    lines.sort()
+    return len(lines), _rows_sha256(lines)
+
+
+def result_fingerprints(rows):
+    """Return count, multiset digest and observed fetch-order digest."""
+    lines = _encoded_rows(rows)
+    sequence = _rows_sha256(lines)
+    lines.sort()
+    return len(lines), _rows_sha256(lines), sequence
 
 
 def compare_result(expected, rows):

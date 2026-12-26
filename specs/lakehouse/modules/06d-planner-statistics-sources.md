@@ -148,6 +148,45 @@ The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-fo
 
 `lakehouse.column_stats_view(regclass)` returns one row per attribute whose field reported metrics: the type code, the counts with their coverage, and the bounds rendered through the attribute's own output function. It reaches the table's origin as `lakehouse.scan_files` does, so `EXECUTE` is revoked from `PUBLIC`, and it requires `SELECT` on the table besides: the counts and bounds describe the table's rows. An unavailable fetch is logged at `DEBUG1`.
 
+### Planner evidence in a sweep
+
+The [sweep](../../../scripts/perf/tpcds_sweep.py) calls `lakehouse.version()`
+before planning in each connection. Its arm identity records this step and
+the settings and sources visible in `pg_settings` after session overrides,
+including the row-estimate mode, scale and ceiling. Pair and diagnostic
+records retain the connection that began each query. The top-level arm
+describes the last fully initialized connection. If a reconnect fails,
+the affected query has no connection identity.
+`unavailable_rewrites` lists tracked planner switches absent from that view.
+This separates an unavailable hook from a registered switch set to off.
+The plan must still show that a rewrite fired. Check lazy first use separately.
+
+For paired and diagnostic runs, `attempts` records each sample, warm-up and
+retry with the cap, elapsed fetch time, status and SQLSTATE when available.
+The sweep classifies SQLSTATE 57014 as a timeout, though it can also
+mean a user cancellation. It retains the first timeout even if a retry
+succeeds. If row encoding fails after fetch, `fingerprint_error` preserves
+the fetch time and the query records a driver error.
+
+The execution ledger and its divisor start at the last reset. If the
+required execution ledger read raises an exception, the arm retains
+completed attempts and samples but records a driver error and incomplete
+cost coverage. Only arms with status `ok` enter the automatic digest
+comparison. The extra reads for billing before a retry and after
+EXPLAIN ANALYZE are optional. Failure of either read marks the
+corresponding phase in `missing_logical_phases` and leaves result
+eligibility unchanged. The cost ledger includes the pre-retry attempt
+when measured. Keep execution attempts separate from EXPLAIN and the
+later analyzed execution.
+
+Each successful sample retains its typed multiset `digest` and adds a
+`sequence_digest` over the same encoded rows in fetch order. Both hashes
+are computed after timing. Use sequence equality against the native
+reference for a total order. For partial orders, check the ordered groups
+and admissible boundary ties separately. The sweep's automatic comparison
+still uses the multiset alone. Neither hash proves that the two arms used
+the same input pins.
+
 ## Tests
 
 `fdw-dynamic-stats-check.py` builds a twenty-file table of one day per file and pins:

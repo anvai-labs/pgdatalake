@@ -988,6 +988,15 @@ plan no longer folds after the handler is renamed or detached. Repeat the
 generic plan role and grant sequence used by the fork. This local
 correctness check does not qualify a stock performance default.
 
+The [SF10 stock PG19 comparison](modules/fixtures/tpcds-hotspots/stock-cte-sf10.md)
+uses the original SQL for ordinals 4 and 11 and independently loaded
+native tables. The opt-in pivot matched their ordered results in three
+runs each. Both defaults reached a 90 s cap. Before changing the stock
+default, evaluate consumer cardinality and producer spill separately
+on these and adverse shapes. A LIMIT can stop a join early. Follow the
+[sweep evidence rules](modules/06d-planner-statistics-sources.md#planner-evidence-in-a-sweep)
+and the [result contract](modules/08c-tpcds-hotspots.md#returned-values-and-performance-qualification).
+
 ### Joined-input extension to entry 1
 
 TPC-DS q35 has a scalar aggregate in a top-level WHERE conjunct. The

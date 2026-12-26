@@ -42,6 +42,69 @@ class NativeResultAuditTest(unittest.TestCase):
         self.assertRegex(record[digest_key], r"^[0-9a-f]{64}$")
         return record["rows"], record[digest_key]
 
+    def test_stock_sf10_grouped_cte_comparison(self):
+        record = read_json(HOTSPOTS / "stock-cte-sf10.json")
+        reference = read_json(HOTSPOTS.parent / "stock-heap-equality-sf10.json")
+        # Freeze the exact #661 input file and its five selected "after"
+        # records. The source is linked by full commit ID in the receipt.
+        self.assertEqual(record["native_input_receipt_sha256"],
+                         "5abd7ee52a0276a4c71ccb6f49b225c346a5e2a3bca610c0123ec88869d78b84")
+        pinned = json.dumps(record["pins"], sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(pinned).hexdigest(),
+                         "6d5f0fff7b9dbf2884a920130afcf0a8e790ad3983cb5092cf35f6a69eb95dd0")
+        self.assertEqual(record["post_run_pins"], record["pins"])
+        self.assertEqual(set(record["pins"]), {"customer", "date_dim", "catalog_sales",
+                                              "store_sales", "web_sales"})
+        for name, identity in record["pins"].items():
+            self.assertEqual(identity["snapshot_id"], str(reference["sf10_snapshot_ids_before"][name]))
+        self.assertEqual(set(record["queries"]), {"4", "11"})
+        self.assertEqual(record["baseline_settings"]["lakehouse.cte_pivot"][0], "off")
+        for name in ("plan_rows_mode", "plan_rows_scale", "plan_rows_max", "nestloop_guard",
+                     "join_count_estimates", "join_count_session", "join_count_capture"):
+            self.assertIn("lakehouse." + name, record["unrecorded_settings"])
+            self.assertNotIn("lakehouse." + name, record["baseline_settings"])
+        self.assertEqual(record["overrides"]["pivot"], {"lakehouse.cte_pivot": "on"})
+        self.assertEqual(record["overrides"]["native"], {"enable_nestloop": "off"})
+        for number, query in record["queries"].items():
+            self.assertEqual(query["sql_sha256"], sql_hash(number))
+            default, pivot, native = (query[k] for k in ("default", "pivot", "native"))
+            self.assertEqual(default["plan"]["node_counts"]["Nested Loop"], {"4": 5, "11": 3}[number])
+            self.assertFalse(default["plan"]["filtered_aggregates"])
+            self.assertTrue(pivot["plan"]["filtered_aggregates"])
+            self.assertEqual(pivot["plan"]["node_counts"].get("Nested Loop", 0), 0)
+            self.assertEqual(len(default["samples"]), 1)
+            self.assertEqual(default["samples"][0]["status"], "timeout")
+            self.assertEqual(default["samples"][0]["sqlstate"], "57014")
+            self.assertEqual(default["samples"][0]["cap_s"], 90)
+            self.assertIsNone(self.result(default["samples"][0]))
+            expected = native["samples"][0]
+            self.assertEqual(expected["status"], "ok")
+            self.assertEqual(expected["rows"], 100)
+            self.assertEqual(expected["types"], [25] * 4)
+            self.assertEqual(pivot["analyze"]["status"], "ok")
+            consumers = [node for node in pivot["analyze"]["joins_and_cte_scans"]
+                         if node["Node Type"] == "Merge Join"]
+            self.assertEqual(len(consumers), {"4": 5, "11": 3}[number])
+            self.assertEqual(consumers[0]["Plan Rows"], pivot["plan"]["max_join"])
+            self.assertEqual(consumers[0]["Actual Rows"], 101)
+            self.assertRegex(expected["sequence_digest"], r"^[0-9a-f]{64}$")
+            self.assertEqual(len(pivot["samples"]), 3)
+            for sample in pivot["samples"]:
+                self.assertEqual(self.result(sample), self.result(expected))
+                self.assertEqual(sample["types"], expected["types"])
+                self.assertEqual(sample["sequence_digest"], expected["sequence_digest"])
+                self.assertEqual(sample["cap_s"], default["samples"][0]["cap_s"])
+
+        controls = record["control_plans"]
+        for number in ("2", "78"):
+            for arm in ("default", "pivot"):
+                plan = controls[number][arm]
+                self.assertEqual(plan["status"], "ok")
+                self.assertEqual(plan["sql_sha256"], sql_hash(number))
+                self.assertEqual(plan["filtered_aggregates"], number == "78" and arm == "pivot")
+        for field in ("node_counts", "max_join", "root_cost"):
+            self.assertEqual(controls["2"]["default"][field], controls["2"]["pivot"][field])
+
     def test_signed_sf1_comparisons(self):
         native = read_json(AUDIT / "native-pg-sf1-returns.json")
         fixed = read_json(AUDIT / "corrected-fdw-sf1-returns.json")
