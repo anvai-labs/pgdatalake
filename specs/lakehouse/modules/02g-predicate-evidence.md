@@ -394,12 +394,17 @@ when all of these hold, and otherwise its group is read:
   right: `parquet-cpp-arrow` 24.0.0, `DuckDB` 1.4.0 and Arrow for Go 18.8.0. A
   file without a name, or with one that cannot be compared, is not trusted. A
   writer joins the list with such a comparison.
+- Or Iceberg Java wrote the file: it names parquet-java (`parquet-mr`) 1.14.4 or
+  later, its footer has the key `iceberg.schema`, which Iceberg Java puts into
+  each file, and not the key `original.created.by`, which the rewriter of
+  parquet-java leaves in a file it made from others.
 - The filter holds both bounds of the group, which are values of it.
 
 [`bloom_filters.py`](../../../scripts/qualification/bloom_filters/bloom_filters.py)
 makes the comparison. It found no value missing in five releases of PyArrow
-(24.0.0 to 27.0.0), five of DuckDB (1.4.0 to 2.0.1) and Arrow for Go 18.8.0 and
-18.9.0, and finds the missing ones of Arrow for Go 18.7.0.
+(24.0.0 to 27.0.0), five of DuckDB (1.4.0 to 2.0.1), Arrow for Go 18.8.0 and
+18.9.0, and Iceberg Java 1.7.1 to 1.11.0 with six releases of parquet-java
+(1.14.4 to 1.18.2), and finds the missing ones of Arrow for Go 18.7.0.
 
 Three libraries write right filters and are not on the list, because their files
 can hold filters that they copied from another writer, without a trace of its
@@ -407,13 +412,17 @@ name. `parquet-rs` does that in its tool `parquet-concat`, which puts each
 filter behind its group as its own writer does. It also writes our files, which
 have no filters yet; they need a name of their own before their filters can
 decide. parquet-go does it when it writes a row group of another file.
-parquet-java does it in the command `trans-compression`, and when it merges files
-it can lose a name it recorded before. Files of Spark and Iceberg Java come from
-parquet-java, so their filters save no reads now.
+parquet-java does it in the command `trans-compression`, which leaves no key and
+keeps those of its source. Its rewriter leaves the key above, and where it or
+`Parquet.concat` of Iceberg Java append whole row groups, they leave the filters
+out. So the filters of Spark decide in a table it writes through Iceberg, and
+not in a plain Parquet file.
 
 What remains is a wrong filter with both bounds in it, in a file that names a
 trusted writer: a tool copied it, a file takes a name that is not its own, or a
-later release breaks. The name is not proof. Trust in the
+later release breaks. For Iceberg Java that is `trans-compression`, run on a file
+that has the key `iceberg.schema` and the filters of a faulty writer. The Go
+library of Iceberg does not write that key. The name is not proof. Trust in the
 writer and immutable data stay a prerequisite for using statistics. For a
 foreign table `lakehouse.rowgroup_pruning = off` reads every group.
 

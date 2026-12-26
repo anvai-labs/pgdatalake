@@ -62,8 +62,8 @@ not a promise that it is built.
 | Distinct counts | no | no | see "Not proposed" |
 
 [02g](02g-predicate-evidence.md) states which filters the reader takes and which
-it does not trust. They come from a short list of writers, and those of Spark
-and Iceberg Java are not among them.
+it does not trust. They come from a short list of writers, and from Spark and
+other engines where Iceberg Java wrote the file.
 
 **Text is the largest gap for files of others.** The writer that Spark and
 Iceberg Java use, parquet-java, fills `min_value` and `max_value` and does not

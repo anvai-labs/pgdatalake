@@ -3,7 +3,8 @@
 use super::{ParquetMetaData, ParquetRangePath, RangedReader, StorageError};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::datatypes::{DataType, Schema};
-use parquet::{basic::Type, bloom_filter::Sbbf, file::metadata::ColumnChunkMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData};
+use parquet::{basic::Type, bloom_filter::Sbbf};
 use std::ops::Range;
 
 /// One read of filters. Iceberg writers give each column 1 MiB in each group
@@ -150,8 +151,8 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
 /// the values of their files, by the name they give themselves, and the first
 /// release that was found right. Libraries whose files can hold copied filters
 /// of another writer without a trace are left out: `parquet-rs`, which writes
-/// our files, `parquet-mr`, which is parquet-java, and
-/// `github.com/parquet-go/parquet-go`.
+/// our files, and `github.com/parquet-go/parquet-go`. parquet-java is one of
+/// them as well, except as [`ICEBERG_JAVA`].
 const TRUSTED: [(&str, [u32; 3]); 3] = [
     ("parquet-cpp-arrow version ", [24, 0, 0]),
     ("DuckDB version v", [1, 4, 0]),
@@ -159,12 +160,27 @@ const TRUSTED: [(&str, [u32; 3]); 3] = [
     ("parquet-go version ", [18, 8, 0]),
 ];
 
+/// parquet-java, where Iceberg Java wrote the file.
+const ICEBERG_JAVA: (&str, [u32; 3]) = ("parquet-mr version ", [1, 14, 4]);
+
+/// Iceberg Java puts the schema of the table into each file it writes.
+const ICEBERG_SCHEMA: &str = "iceberg.schema";
+
+/// The rewriter of parquet-java copies filters, and names the writers of its
+/// sources here.
+const REWRITTEN: &str = "original.created.by";
+
 /// Whether this writer puts every value of a column into its filter. An
 /// unknown one, a file that names none, or a release that cannot be compared is
 /// not trusted: its filters look like right ones and would lose rows.
-fn trusted(writer: Option<&str>) -> bool {
-    let writer = writer.unwrap_or_default().trim();
-    TRUSTED.iter().any(|(name, first)| {
+fn trusted(file: &FileMetaData) -> bool {
+    let has = |name: &str| {
+        file.key_value_metadata()
+            .is_some_and(|entries| entries.iter().any(|entry| entry.key == name))
+    };
+    let java = (has(ICEBERG_SCHEMA) && !has(REWRITTEN)).then_some(&ICEBERG_JAVA);
+    let writer = file.created_by().unwrap_or_default().trim();
+    TRUSTED.iter().chain(java).any(|(name, first)| {
         let Some(version) = writer.strip_prefix(name) else {
             return false;
         };
@@ -210,7 +226,7 @@ pub(super) fn prune(
     else {
         return Ok(());
     };
-    if !trusted(md.file_metadata().created_by()) {
+    if !trusted(md.file_metadata()) {
         return Ok(());
     }
     let bytes = ranged.fetch(span, ParquetRangePath::Coalesced)?;
@@ -236,7 +252,7 @@ pub(crate) const TRUSTED_WRITER: &str = "DuckDB version v1.4.0";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parquet::file::metadata::{FileMetaData, RowGroupMetaData};
+    use parquet::file::metadata::{KeyValue, RowGroupMetaData};
     use parquet::file::statistics::Statistics;
     use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
     use std::sync::Arc;
@@ -327,6 +343,25 @@ mod tests {
         assert!(!holds_bounds(&filter, &bare.unwrap()));
     }
 
+    /// Whether the filters of a file with this writer and these entries decide.
+    fn named(writer: Option<&str>, entries: &[(&str, Option<&str>)]) -> bool {
+        let schema = parse_message_type("message m { optional binary t (UTF8); }").unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+        let entries = entries
+            .iter()
+            .map(|(key, value)| KeyValue::new((*key).to_owned(), value.map(str::to_owned)))
+            .collect();
+        let writer = writer.map(str::to_owned);
+        trusted(&FileMetaData::new(
+            2,
+            0,
+            writer,
+            Some(entries),
+            schema,
+            None,
+        ))
+    }
+
     #[test]
     fn only_writers_known_to_be_right_are_trusted() {
         for (writer, right) in [
@@ -356,8 +391,42 @@ mod tests {
             ("", false),
             ("a copy by DuckDB version v1.4.0", false),
         ] {
-            assert_eq!(trusted(Some(writer)), right, "{writer}");
+            assert_eq!(named(Some(writer), &[]), right, "{writer}");
         }
-        assert!(!trusted(None));
+        assert!(!named(None, &[]));
+    }
+
+    #[test]
+    fn a_file_of_iceberg_java_is_trusted_unless_it_was_rewritten() {
+        let java = Some("parquet-mr version 1.16.0 (build 0123abc)");
+        let schema = ("iceberg.schema", Some("{}"));
+        let rewritten = ("original.created.by", Some("some writer"));
+        assert!(named(java, &[schema]));
+        assert!(named(java, &[("writer.model.name", Some("x")), schema]));
+        assert!(!named(java, &[]));
+        assert!(!named(java, &[("iceberg.schema.id", Some("0"))]));
+        assert!(!named(java, &[schema, rewritten]));
+        assert!(!named(java, &[rewritten, schema]));
+        // A source without a name leaves the key without a value.
+        assert!(!named(java, &[schema, ("original.created.by", None)]));
+        for (writer, right) in [
+            ("parquet-mr version 1.14.4 (build 0123abc)", true),
+            ("parquet-mr version 1.18.2 (build 0123abc)", true),
+            ("parquet-mr version 1.14.3 (build 0123abc)", false),
+            ("parquet-mr version 1.9.0 (build 0123abc)", false),
+            ("parquet-mr version 1.17.0-SNAPSHOT (build 0123abc)", false),
+            (
+                "parquet-mr version 1.15.99.7.1.9.0-387 (build 0123abc)",
+                false,
+            ),
+            ("parquet-mr", false),
+            ("parquet-mr-trino version 1.16.0 (build n/a)", false),
+            ("parquet-rs version 60.1.0", false),
+            ("parquet-go version 18.7.0", false),
+            ("DuckDB version v1.4.0 (build 0123abc)", true),
+        ] {
+            assert_eq!(named(Some(writer), &[schema]), right, "{writer}");
+        }
+        assert!(!named(None, &[schema]));
     }
 }
