@@ -31,6 +31,12 @@ matches 100 of 103 statements across two native index configurations.
 The three remaining foreign results need complete native references.
 For ordered statements use PostgreSQL peer groups to check sequence
 and retain every boundary peer when judging a limited result.
+Only for pinned files 1, 33 and 85 may a comparison instead use
+the [single-pass check][full-key] under its stated preconditions.
+All output columns are sort keys. Check native order and require
+an identical typed sequence, including duplicates.
+
+[full-key]: fixtures/stock-results-sf10.md#full-ordering-keys
 
 ### Independent native replay of the 63 SF1 queries
 
@@ -717,6 +723,12 @@ stays absent. The one-thread comparison has its own eligibility check.
   q99 and q22. q22 has 187 leader versus 672 instance requests.
 
 ## Superseded
+
+2026-12-26 · Every limited ordered result previously required
+retaining all boundary peers. For files 1, 33 and 85 under the
+full-key conditions above, replacing a tied row can only return
+the same typed values. Expanding those ties would repeat an
+expensive correlated aggregate without distinguishing any rows.
 
 2026-12-17 · W6 confirmed promising single samples with five repeats. RULES §10 now caps a run at three timed samples per arm.
 

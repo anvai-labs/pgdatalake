@@ -140,6 +140,23 @@ def witness(query, order):
             f"FROM ({expanded}\n) AS q({aliases}) ORDER BY 1")
 
 
+def full_key(native, candidate):
+    """All columns ASC NULLS LAST, C/UTF8 text, integers and finite numeric only."""
+    from decimal import Decimal
+
+    def key(row):
+        for v in row:
+            if v is not None and type(v) not in (int, str) and not (
+                type(v) is Decimal and v.is_finite()
+            ):
+                raise ValueError("unsupported full-key value")
+        return tuple((v is None, v) for v in row)
+
+    if sorted(native, key=key) != native:
+        return "INVALID_REFERENCE"
+    return "MATCH" if _encoded_rows(native) == _encoded_rows(candidate) else "MISMATCH"
+
+
 def judge(native, candidate, ranked, limit):
     """Each full peer group must match. Only the cut group permits a subset."""
     original = _encoded_rows(native)
@@ -180,7 +197,26 @@ def _fetch(db, query, schema):
     return rows, dict(rows=count, types=types, sha256=digest, sequence_sha256=sequence)
 
 
-def compare(native_db, candidate_db, query, order, native_schema, foreign_schema):
+def _check_full_key(db, schema):
+    # The pinned queries inherit their text ordering from the inputs.
+    ok, = db.execute("""
+        SELECT datlocprovider = 'c' AND datcollate IN ('C', 'POSIX')
+           AND pg_catalog.pg_encoding_to_char(encoding) = 'UTF8'
+           AND NOT EXISTS (
+               SELECT FROM pg_catalog.pg_attribute a
+               JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+               JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+               WHERE n.nspname = %s AND a.attnum > 0 AND NOT a.attisdropped
+                 AND a.attcollation NOT IN (0, 'pg_catalog."default"'::pg_catalog.regcollation)
+           )
+        FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()
+    """, (schema,)).fetchone()
+    if not ok:
+        raise ValueError("single pass requires default C/POSIX collation and UTF8")
+
+
+def compare(native_db, candidate_db, query, order, native_schema, foreign_schema, *,
+            single_pass=False):
     """Run one corpus entry. Caller verifies bindings and controls timeouts."""
     if any(db.info.server_version // 10000 != 19 for db in (native_db, candidate_db)):
         raise ValueError("requires PostgreSQL 19")
@@ -189,15 +225,28 @@ def compare(native_db, candidate_db, query, order, native_schema, foreign_schema
     import psycopg
 
     result = dict(sql_sha256=sha256(query.encode()).hexdigest())
+    if single_pass:
+        cases = corpus()
+        if (query, order) not in [cases[i] for i in (1, 33, 85)]:
+            raise ValueError("single pass requires pinned file 1, 33 or 85")
     phase = "native"
     try:
         with native_db.transaction(force_rollback=True), candidate_db.transaction(force_rollback=True):
+            if single_pass:
+                _check_full_key(native_db, native_schema)
             native, result["native"] = _fetch(native_db, query, native_schema)
             phase = "candidate"
+            if single_pass:
+                _check_full_key(candidate_db, foreign_schema)
             candidate, result["candidate"] = _fetch(candidate_db, query, foreign_schema)
             types = result["native"]["types"]
             if result["candidate"]["types"] != types:
                 return dict(result, status="TYPE_MISMATCH")
+            if single_pass:
+                keys = ", ".join(f"c{i+1}" for i in range(len(types)))
+                if keys != order or any(oid not in (20, 23, 25, 1700) for oid, _ in types):
+                    raise ValueError("unexpected full-key result shape")
+                return dict(result, status=full_key(native, candidate), order_check="full_key")
             ranked = None
             companion = witness(query, order)
             if companion:
