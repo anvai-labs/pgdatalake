@@ -47,6 +47,7 @@ lakehouse_sources += files(
   'managed_send.c',
   'managed_count.c',
   'managed_ctid.c',
+  'managed_cursor.c',
   'managed_trigger.c',
   'managed_scan.c',
   'helper_source.c',
