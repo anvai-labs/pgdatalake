@@ -67,6 +67,9 @@ These are single executions. The managed face spends fewer cycles, and more than
 difference is in core's expression interpreter, as that profile suggested. What is
 left of the interpreter on the managed face was not looked into.
 
+The control's total cycles are flat, but its row loop, `lakehouse_row_builder_fill`, went from 1.48 to
+1.51 billion on q6 and from 2.93 to 3.24 billion on q62.
+
 ## Method
 
 - **Choice of queries.** Eight of the ten queries of the earlier receipt. q4 and q15 were
