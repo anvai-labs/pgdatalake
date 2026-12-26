@@ -10733,11 +10733,13 @@ mod pos_delete_applicability_tests {
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
         use parquet::bloom_filter::Sbbf;
-        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
         use parquet::file::properties::{BloomFilterPosition, EnabledStatistics, WriterProperties};
         #[derive(Clone, Copy)]
         struct Case<'a> {
             writer: &'a str,
+            /// Keys of the footer.
+            marks: &'a [&'a str],
             statistics: bool,
             /// Values the filters lack, by their place in the group.
             lacks: &'a [i64],
@@ -10767,6 +10769,12 @@ mod pos_delete_applicability_tests {
                 .set_column_bloom_filter_fpp("a".into(), 0.00001)
                 .set_bloom_filter_position(BloomFilterPosition::End)
                 .set_created_by(case.writer.to_owned())
+                .set_key_value_metadata(Some(
+                    case.marks
+                        .iter()
+                        .map(|key| KeyValue::new((*key).to_owned(), String::from("{}")))
+                        .collect(),
+                ))
                 .build();
             let mut writer =
                 ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -10814,7 +10822,7 @@ mod pos_delete_applicability_tests {
         };
         let check = |case: Case, decides: bool| {
             let fixture = file(&case);
-            let name = (case.writer, case.statistics, case.lacks);
+            let name = (case.writer, case.marks, case.statistics, case.lacks);
             // 784 is in the second group alone, 778 in none. Both lie within
             // the bounds of every group.
             let (one, none) = if decides { (3, 4) } else { (0, 0) };
@@ -10823,6 +10831,7 @@ mod pos_delete_applicability_tests {
         };
         let good = Case {
             writer: TRUSTED_WRITER,
+            marks: &[],
             statistics: true,
             lacks: &[],
         };
@@ -10847,6 +10856,26 @@ mod pos_delete_applicability_tests {
         ] {
             check(Case { writer, ..good }, false);
         }
+        let java = Case {
+            writer: "parquet-mr version 1.18.2",
+            marks: &["iceberg.schema"],
+            ..good
+        };
+        check(java, true);
+        check(
+            Case {
+                lacks: &[0, 39],
+                ..java
+            },
+            false,
+        );
+        check(
+            Case {
+                marks: &["iceberg.schema", "original.created.by"],
+                ..java
+            },
+            false,
+        );
     }
 
     /// The Bloom filters of one column say nothing about the other part of an
