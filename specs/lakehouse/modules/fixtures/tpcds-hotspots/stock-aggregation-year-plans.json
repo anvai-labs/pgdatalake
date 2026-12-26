@@ -1,0 +1,304 @@
+{
+  "before": {
+    "utc": "2026-12-26T14:49:35.313802+00:00",
+    "pins_sha256": "0989fae0a74d1ba11adf6fb8c50a7763ec683836866d2ca51b9e3d8f296fe684"
+  },
+  "plans": [
+    {
+      "ordinal": 78,
+      "variant": "pivot_or",
+      "sql_sha256": "2b6bad632f09a4ed64a61bda9308c26409c90fe569d1d0f8cf710daacdd81940",
+      "producer": {
+        "Node Type": "Aggregate",
+        "Strategy": "Hashed",
+        "Plan Rows": 33301,
+        "Parallel Aware": false,
+        "Partial Mode": "Simple"
+      },
+      "scans": [
+        {
+          "Alias": "date_dim",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim.d_year = 1999) OR (date_dim.d_year = 2000))"
+        },
+        {
+          "Alias": "date_dim_1",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_1.d_year = 1999) OR (date_dim_1.d_year = 2000))"
+        }
+      ],
+      "gathers": [
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 261413,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 71597,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        }
+      ]
+    },
+    {
+      "ordinal": 78,
+      "variant": "in_and_pivot_or",
+      "sql_sha256": "61c231e61d1d2d88393bc4553de019217faaaf5cab4bdbc6895e314e53e3c5fa",
+      "producer": {
+        "Node Type": "Aggregate",
+        "Strategy": "Hashed",
+        "Plan Rows": 321,
+        "Parallel Aware": false,
+        "Partial Mode": "Simple"
+      },
+      "scans": [
+        {
+          "Alias": "date_dim",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim.d_year = ANY ('{1999,2000}'::bigint[])) AND ((date_dim.d_year = 1999) OR (date_dim.d_year = 2000)))"
+        },
+        {
+          "Alias": "date_dim_1",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_1.d_year = ANY ('{1999,2000}'::bigint[])) AND ((date_dim_1.d_year = 1999) OR (date_dim_1.d_year = 2000)))"
+        }
+      ],
+      "gathers": [
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 2517,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 689,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        }
+      ]
+    },
+    {
+      "ordinal": 4,
+      "variant": "pivot_or",
+      "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+      "producer": {
+        "Node Type": "Aggregate",
+        "Strategy": "Hashed",
+        "Plan Rows": 47491,
+        "Parallel Aware": false,
+        "Partial Mode": "Simple"
+      },
+      "scans": [
+        {
+          "Alias": "date_dim",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim.d_year = 1999) OR (date_dim.d_year = 2000))"
+        },
+        {
+          "Alias": "date_dim_1",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_1.d_year = 1999) OR (date_dim_1.d_year = 2000))"
+        },
+        {
+          "Alias": "date_dim_2",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_2.d_year = 1999) OR (date_dim_2.d_year = 2000))"
+        }
+      ],
+      "gathers": [
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 261413,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 141898,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 71597,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        }
+      ]
+    },
+    {
+      "ordinal": 4,
+      "variant": "in_and_pivot_or",
+      "sql_sha256": "7c4b0e8c3831e0ed323950299525923de2b86971906dd34c9039c4fc459210eb",
+      "producer": {
+        "Node Type": "Aggregate",
+        "Strategy": "Hashed",
+        "Plan Rows": 457,
+        "Parallel Aware": false,
+        "Partial Mode": "Simple"
+      },
+      "scans": [
+        {
+          "Alias": "date_dim",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim.d_year = ANY ('{1999,2000}'::bigint[])) AND ((date_dim.d_year = 1999) OR (date_dim.d_year = 2000)))"
+        },
+        {
+          "Alias": "date_dim_1",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_1.d_year = ANY ('{1999,2000}'::bigint[])) AND ((date_dim_1.d_year = 1999) OR (date_dim_1.d_year = 2000)))"
+        },
+        {
+          "Alias": "date_dim_2",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_2.d_year = ANY ('{1999,2000}'::bigint[])) AND ((date_dim_2.d_year = 1999) OR (date_dim_2.d_year = 2000)))"
+        }
+      ],
+      "gathers": [
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 2517,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 1366,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 689,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        }
+      ]
+    },
+    {
+      "ordinal": 11,
+      "variant": "pivot_or",
+      "sql_sha256": "db89ac8c3f05007716aa62b907ea10de589987d51803bd09300e22fb192fde80",
+      "producer": {
+        "Node Type": "Aggregate",
+        "Strategy": "Hashed",
+        "Plan Rows": 33301,
+        "Parallel Aware": false,
+        "Partial Mode": "Simple"
+      },
+      "scans": [
+        {
+          "Alias": "date_dim",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim.d_year = 1998) OR (date_dim.d_year = 1999))"
+        },
+        {
+          "Alias": "date_dim_1",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 428,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_1.d_year = 1998) OR (date_dim_1.d_year = 1999))"
+        }
+      ],
+      "gathers": [
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 261413,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 71597,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        }
+      ]
+    },
+    {
+      "ordinal": 11,
+      "variant": "in_and_pivot_or",
+      "sql_sha256": "b73172569578772ac8d3b5c8cd02335ba3cecb381eb47f916ada4c6eea8ef160",
+      "producer": {
+        "Node Type": "Aggregate",
+        "Strategy": "Hashed",
+        "Plan Rows": 321,
+        "Parallel Aware": false,
+        "Partial Mode": "Simple"
+      },
+      "scans": [
+        {
+          "Alias": "date_dim",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim.d_year = ANY ('{1998,1999}'::bigint[])) AND ((date_dim.d_year = 1998) OR (date_dim.d_year = 1999)))"
+        },
+        {
+          "Alias": "date_dim_1",
+          "Node Type": "Foreign Scan",
+          "Plan Rows": 4,
+          "Parallel Aware": true,
+          "Filter": "((date_dim_1.d_year = ANY ('{1998,1999}'::bigint[])) AND ((date_dim_1.d_year = 1998) OR (date_dim_1.d_year = 1999)))"
+        }
+      ],
+      "gathers": [
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 2517,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        },
+        {
+          "Node Type": "Gather",
+          "Plan Rows": 689,
+          "Parallel Aware": false,
+          "Workers Planned": 2
+        }
+      ]
+    }
+  ],
+  "settings": {
+    "enable_gathermerge": "on",
+    "enable_hashagg": "on",
+    "enable_hashjoin": "on",
+    "enable_mergejoin": "on",
+    "enable_sort": "off",
+    "hash_mem_multiplier": "2",
+    "jit": "off",
+    "lakehouse.cte_pivot": "on",
+    "lakehouse.cte_predicate_pushdown": "off",
+    "lakehouse.stats_source": "dynamic",
+    "max_parallel_workers_per_gather": "2",
+    "work_mem": "262144"
+  },
+  "after": {
+    "utc": "2026-12-26T14:49:36.456611+00:00",
+    "pins_sha256": "0989fae0a74d1ba11adf6fb8c50a7763ec683836866d2ca51b9e3d8f296fe684"
+  }
+}
