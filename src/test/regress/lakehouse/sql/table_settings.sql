@@ -104,7 +104,10 @@ ALTER TABLE ts RESET (publish_max_delay);
 SELECT * FROM lakehouse.publish_policy('ts');
 
 -- the four writer settings (extension 0.12): each takes what the table option
--- of its name takes, and refuses with its words
+-- of its name takes, and refuses with its words. The publish settings stay
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '2h');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '64MB');
 SELECT lakehouse.set_table_option('ts', 'target_file_size', '64MB');
 SELECT lakehouse.set_table_option('ts', 'parquet_compression', 'snappy');
 SELECT lakehouse.set_table_option('ts', 'parquet_row_group_size', '8MB');
@@ -129,6 +132,8 @@ SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '6h');
 SELECT publish_max_delay, target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
   FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
 
 -- for the table's owner: a new value, a reset and the opt-in alike
 CREATE ROLE ts_other;

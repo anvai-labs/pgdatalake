@@ -43,11 +43,13 @@ are design choices. This contract adds no new write authority.
 ## Policy
 
 Resolve at open, field by field. Explicit repair target wins over relation
-options, then Iceberg table properties, then local defaults. Invalid selected
+options, then the settings in a managed table's row of
+`lakehouse.managed_tables` (extension 0.12, `lakehouse.set_table_option`),
+then Iceberg table properties, then local defaults. Invalid selected
 values fail before upload. See [02](../02-sql-surface.md) for the SQL grammar.
 A staged table may be published by a different backend. Both manual and worker
-publication use the same versioned defaults below when neither table source
-supplies a field. A session SET affects direct writes only. No remote I/O at
+publication use the same versioned defaults below when no table source (option,
+row or property) supplies a field. A session SET affects direct writes only. No remote I/O at
 staged capture and no credentials in options, dumps or diagnostics.
 
 | Local name | Iceberg property | v1 fallback | Domain |

@@ -302,7 +302,25 @@ SELECT * FROM lakehouse.publish_policy('ts');
 (1 row)
 
 -- the four writer settings (extension 0.12): each takes what the table option
--- of its name takes, and refuses with its words
+-- of its name takes, and refuses with its words. The publish settings stay
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '2h');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '64MB');
+ set_table_option 
+------------------
+ 
+(1 row)
+
 SELECT lakehouse.set_table_option('ts', 'target_file_size', '64MB');
  set_table_option 
 ------------------
@@ -353,7 +371,7 @@ SELECT auto_publish, publish_max_delay, publish_target_bytes,
   FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
  auto_publish | publish_max_delay | publish_target_bytes | target_file_size | parquet_compression | parquet_row_group_size | parquet_row_group_rows 
 --------------+-------------------+----------------------+------------------+---------------------+------------------------+------------------------
-              |                   |                      | 64MB             | snappy              | 8MB                    | 5000
+ t            | 2h                | 64MB                 | 64MB             | snappy              | 8MB                    | 5000
 (1 row)
 
 -- NULL resets one and leaves the others
@@ -377,6 +395,18 @@ SELECT publish_max_delay, target_file_size, parquet_compression, parquet_row_gro
 (1 row)
 
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
  set_table_option 
 ------------------
  

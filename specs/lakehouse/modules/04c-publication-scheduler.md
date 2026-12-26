@@ -138,6 +138,9 @@ wider range of the instance's settings. Before going back to one:
   without a message, and `lakehouse.set_table_option` fails for lack of its
   check function. Before going back, give each such table its values as
   options (`ALTER TABLE ... SET`), where the build has them.
+- **Writer settings in rows (0.12).** A library older than 0.12 does not read
+  the four writer settings of a row either, without a message: such a table
+  then writes with its Iceberg properties or the fallback. The same remedy.
 
 An option changes the next cycle. An instance value follows a configuration
 reload.

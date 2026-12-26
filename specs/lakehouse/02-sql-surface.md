@@ -120,11 +120,13 @@ SELECT lakehouse.set_table_option('public.sessions', 'target_file_size', NULL); 
 A value gets the check of the table option of its name. The table's option
 wins over its row, and the row wins over the Iceberg property and the
 fallback. The table's owner calls the function, on an attached table, with
-the right to write `lakehouse.managed_tables`. A schema dump does not carry
-the row's values.
+the right to write `lakehouse.managed_tables`. A role with that right can
+also write the row directly, past the function's checks; a value the writer
+refuses then fails each write of that table until it is reset. A schema dump
+does not carry the row's values.
 
 Only the relation owner or a role with equivalent authority can change
-these options. They belong to the table, so a server or a user mapping
+the table options. They belong to the table, so a server or a user mapping
 cannot supply them. Schema dumps carry the explicit values, including
 when the managed identity must be reattached after restore. They do not
 write Iceberg table properties or include session fallbacks. The
