@@ -226,7 +226,10 @@ def backwards(c):
 
 
 def not_preloaded():
-    """Planning a session's first statement on a partitioned table loads the library, too late for its SCROLL."""
+    """Planning a session's first statement on a partitioned table loads the library.
+
+    That is too late for its SCROLL, but not to refuse a write by ctid.
+    """
     bindir = Path(shutil.which(PSQL[0])).parent
     with TemporaryDirectory() as tmp:
         data = Path(tmp) / "data"
@@ -255,6 +258,52 @@ def not_preloaded():
             assert "ERROR:  55000: cursor can only scan forward" in text, text
             assert run("SELECT * FROM p LIMIT 0; " + cursor) == "2"
             assert run("SELECT * FROM p").splitlines() == ["1", "2", "3"]
+            run("CREATE TABLE saved AS SELECT '(0,1)' AS t, 1 AS k, '(0,1)'::tid AS row_id; "
+                "CREATE TABLE gen(k int, row_id tid, g int GENERATED ALWAYS AS (k + 1) VIRTUAL)")
+            for change in ("DELETE FROM p WHERE ctid = '(0,1)'", "UPDATE p SET a = 4 WHERE a = 1 AND ctid IN ('(0,1)', '(0,2)')",
+                           "DELETE FROM p WHERE EXISTS (SELECT FROM (VALUES ('(0,1)'::tid)) v(t) WHERE t = p.ctid)",
+                           "DELETE FROM p USING (VALUES ('(0,1)'::tid)) v(t) WHERE t = p.ctid",
+                           "DELETE FROM p WHERE (SELECT count(*) FROM (VALUES ('(0,1)'::tid)) v(t) WHERE t = p.ctid) > 0",
+                           "UPDATE p SET a = (p.ctid = '(0,1)')::int + a",
+                           "MERGE INTO p USING (VALUES ('(0,1)'::tid)) v(t) ON p.ctid = v.t WHEN MATCHED THEN DELETE",
+                           "MERGE INTO p USING (VALUES ('(0,1)'::tid)) v(t) ON p.ctid = v.t WHEN NOT MATCHED BY SOURCE THEN DELETE",
+                           # the ctid is an argument of a sub plan, or of one two levels down
+                           "DELETE FROM p WHERE (SELECT count(*) FROM saved WHERE t = p.ctid::text AND p.ctid = '(0,1)') > 0",
+                           "DELETE FROM p WHERE a = (SELECT max(1) FROM saved WHERE (SELECT count(*) FROM saved WHERE p.ctid = '(0,1)') > 0)",
+                           "DELETE FROM p WHERE (SELECT count(*) FROM (SELECT p.ctid AS i OFFSET 0) q WHERE i = '(0,1)') > 0",
+                           "DELETE FROM p WHERE a = 1 OR ctid IN (SELECT row_id FROM saved)",
+                           "DELETE FROM p WHERE (SELECT count(*) FROM saved s LEFT JOIN (SELECT k, p.ctid AS i FROM saved) q ON q.k = s.k + 1 "
+                           "WHERE (SELECT count(*) FROM saved z WHERE z.k = s.k AND coalesce(q.i, '(0,1)') = '(0,1)') > 0) > 0",
+                           "WITH e AS MATERIALIZED (SELECT row_id FROM saved) DELETE FROM p WHERE (SELECT count(*) FROM e WHERE e.row_id = p.ctid) > 0",
+                           # in a later arm of a UNION ALL, of a sub plan and pulled up
+                           "DELETE FROM p WHERE '(0,1)'::tid IN (SELECT NULL::tid UNION ALL SELECT p.ctid)",
+                           "DELETE FROM p WHERE '(0,1)'::tid IN (SELECT NULL::tid UNION (SELECT NULL::tid UNION ALL SELECT p.ctid LIMIT 5))",
+                           # the planner expands a generated column in a copy of the query
+                           "DELETE FROM p WHERE 1 IN (SELECT 5 UNION SELECT k FROM gen WHERE row_id = p.ctid)",
+                           "DELETE FROM p WHERE a IN (SELECT k + 5 FROM saved UNION ALL SELECT CASE WHEN p.ctid = '(0,1)' THEN p.a END)",
+                           "WITH d AS (DELETE FROM p WHERE ctid = '(0,1)' RETURNING a) SELECT * FROM d"):
+                text = run(change)
+                assert "ERROR:  0A000: lakehouse: an UPDATE, DELETE or MERGE of \"p1\" cannot use its ctid" in text, (change, text)
+            # the ctid of the result, and as text, are let through: these rows are only not published yet
+            for change in ("DELETE FROM p WHERE a = 1 RETURNING ctid", "DELETE FROM p WHERE ctid::text <> ''", "UPDATE p SET a = 2 WHERE a = 1",
+                           "DELETE FROM p WHERE (SELECT count(*) FROM saved WHERE t <> p.ctid::text) > 0",
+                           "DELETE FROM p WHERE '(0,2)' IN (SELECT ''::text UNION ALL SELECT CASE WHEN p.ctid::text <> '' THEN '(0,2)' END)",
+                           "DELETE FROM p WHERE EXISTS (SELECT FROM saved WHERE t <> p.ctid::text OFFSET 0)",
+                           "DELETE FROM p WHERE (SELECT count(*) FROM (SELECT p.ctid::text AS i OFFSET 0) q WHERE i <> '') > 0",
+                           "DELETE FROM p WHERE 1 = (SELECT max(1) FROM saved WHERE (SELECT count(*) FROM saved WHERE t <> p.ctid::text) > 0)",
+                           # the ctid of another table, which has the target's number in its query
+                           "DELETE FROM p WHERE (SELECT count(*) FROM saved s WHERE s.ctid = '(0,1)' AND s.t <> p.ctid::text) > 0",
+                           "DELETE FROM p WHERE (SELECT count(*) FROM saved s, LATERAL (SELECT i FROM (SELECT s.ctid AS i OFFSET 0) z OFFSET 0) l "
+                           "WHERE i = '(0,1)' AND s.t <> p.ctid::text) > 0",
+                           "DELETE FROM p WHERE a = 1 RETURNING (SELECT count(*) FROM (SELECT p.ctid AS i OFFSET 0) q WHERE i = '(0,1)')"):
+                text = run(change)
+                assert "ERROR:  55000: lakehouse: p1 cannot resolve row identity" in text, (change, text)
+            # a heap table above a managed one
+            run("CREATE TABLE h(a int); CREATE TABLE h1 () INHERITS (h) USING lakehouse WITH (write_mode = 'staged'); "
+                "SELECT lakehouse.attach_table('h1', 'ns.u', 's'); INSERT INTO h VALUES (1), (2)")
+            text = run("DELETE FROM h WHERE ctid = '(0,1)'")
+            assert "ERROR:  0A000: lakehouse: an UPDATE, DELETE or MERGE of \"h1\" cannot use its ctid" in text, text
+            assert run("DELETE FROM h WHERE a = 1 RETURNING a") == "1" and run("SELECT * FROM h") == "2"
         finally:
             subprocess.run(ctl + ["-m", "fast", "stop"], stdout=subprocess.DEVNULL)
 

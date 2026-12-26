@@ -19,7 +19,8 @@
  * in the rewritten query, before the planner moves any condition: those of
  * views, row security, MERGE and sub queries are all where they were written.
  * Which tables it changes is known only when the planner has locked them:
- * until then, a child can be dropped or replaced.
+ * until then, a child can be dropped or replaced.  If that is also when the
+ * library is loaded, the first hook has not run for the statement.
  *
  * Portions Copyright (c) 2026, Anvai Labs
  *-------------------------------------------------------------------------
@@ -47,7 +48,17 @@ typedef struct
 {
 	Index		target;			/* range table index of the statement's target */
 	Index		levels_up;		/* sub queries between the target and here */
+	Bitmapset  *params;			/* what stands for its ctid in a sub plan */
+	Bitmapset  *sub_plans;		/* the ids of those sub plans */
 } CtidUse;
+
+static bool
+is_target_ctid(Node *node, CtidUse *use)
+{
+	return IsA(node, Var) && ((Var *) node)->varno == use->target &&
+		((Var *) node)->varattno == SelfItemPointerAttributeNumber &&
+		((Var *) node)->varlevelsup == use->levels_up;
+}
 
 /*
  * A cast of the ctid itself to text is let through: the way to change a row by
@@ -61,11 +72,32 @@ uses_target_ctid(Node *node, void *context)
 	if (node == NULL)
 		return false;
 	if (IsA(node, Var))
-		return ((Var *) node)->varno == use->target &&
-			((Var *) node)->varattno == SelfItemPointerAttributeNumber &&
-			((Var *) node)->varlevelsup == use->levels_up;
-	if (IsA(node, CoerceViaIO) && IsA(((CoerceViaIO *) node)->arg, Var))
+		return is_target_ctid(node, use);
+	if (IsA(node, Param))
+		return ((Param *) node)->paramkind == PARAM_EXEC &&
+			bms_is_member(((Param *) node)->paramid, use->params);
+	if (IsA(node, CoerceViaIO) && (IsA(((CoerceViaIO *) node)->arg, Var) ||
+								   IsA(((CoerceViaIO *) node)->arg, Param)))
 		return false;
+	if (IsA(node, SubPlan))
+	{
+		SubPlan    *plan = (SubPlan *) node;
+		ListCell   *arg;
+		ListCell   *param;
+
+		/* only the sub query shows what it does with the ctid it is given */
+		forboth(arg, plan->args, param, plan->parParam)
+		{
+			if (is_target_ctid(lfirst(arg), use))
+			{
+				use->params = bms_add_member(use->params, lfirst_int(param));
+				use->sub_plans = bms_add_member(use->sub_plans, plan->plan_id);
+			}
+			else if (uses_target_ctid(lfirst(arg), context))
+				return true;
+		}
+		return uses_target_ctid(plan->testexpr, context);
+	}
 	if (IsA(node, Query))
 	{
 		bool		found;
@@ -79,16 +111,90 @@ uses_target_ctid(Node *node, void *context)
 }
 
 static bool
-query_uses_target_ctid(Query *query)
+command_uses_target_ctid(Query *query, CtidUse *use)
 {
-	CtidUse		use = {.target = query->resultRelation};
 	Query		selecting = *query;
 
 	if (query->commandType != CMD_UPDATE && query->commandType != CMD_DELETE &&
 		query->commandType != CMD_MERGE)
 		return false;
+	use->target = query->resultRelation;
 	selecting.returningList = NIL;
-	return query_tree_walker(&selecting, uses_target_ctid, &use, 0);
+	return query_tree_walker(&selecting, uses_target_ctid, use, 0);
+}
+
+static bool
+query_uses_target_ctid(Query *query)
+{
+	CtidUse		use = {0};
+
+	return command_uses_target_ctid(query, &use);
+}
+
+/*
+ * What a planned query and the queries planned for its relations use.  All of
+ * them are read: what the entry of a sub query in the range table shows may be
+ * older than what was planned.  The results of a UNION ALL's arms may be in
+ * the planner's list of append relations only.
+ */
+static bool
+planned_queries_use_ctid(PlannerInfo *root, CtidUse *use)
+{
+	bool		found = query_tree_walker(root->parse, uses_target_ctid, use, 0) ||
+		uses_target_ctid((Node *) root->append_rel_list, use);
+
+	use->levels_up++;
+	for (int i = 1; i < root->simple_rel_array_size && !found; i++)
+	{
+		RelOptInfo *rel = root->simple_rel_array[i];
+
+		found = rel != NULL && rel->subroot != NULL &&
+			planned_queries_use_ctid(rel->subroot, use);
+	}
+	use->levels_up--;
+	return found;
+}
+
+/*
+ * query_uses_target_ctid for a statement whose planning has loaded the
+ * library.  Its target is a parent: a table that is named itself is opened
+ * before.  Core adds a ctid of its own to the query only for a target without
+ * children.
+ *
+ * Sub queries have been planned by now, those that were not pulled up into the
+ * query: the ctid is an argument of the plan, and its uses are in the query of
+ * the plan or of one below it.
+ *
+ * Planning brings some casts to text together with the ctid, one in an SQL
+ * function or one outside a sub query that returns the ctid.  They look like
+ * the cast in the statement, and are let through.  Uses that cannot matter, as
+ * in "ctid IS NOT NULL", may be gone.
+ */
+static bool
+planned_query_uses_target_ctid(PlannerInfo *root)
+{
+	CtidUse		use = {0};
+
+	if (command_uses_target_ctid(root->parse, &use))
+		return true;
+	foreach_node(PlannerInfo, subroot, root->glob->subroots)
+	{
+		for (PlannerInfo *above = subroot; above != NULL && above != root; above = above->parent_root)
+		{
+			int			id = -1;
+
+			while ((id = bms_next_member(use.sub_plans, id)) >= 0 &&
+				   list_nth(root->glob->subroots, id - 1) != above)
+				;
+			if (id < 0)
+				continue;
+			use.levels_up = subroot->query_level - root->query_level;
+			if (planned_queries_use_ctid(subroot, &use))
+				return true;
+			break;
+		}
+	}
+	return false;
 }
 
 /* Remember whether the statement itself, not a WITH query, uses it. */
@@ -99,8 +205,9 @@ managed_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_strin
 	if (prev_planner_setup_hook)
 		prev_planner_setup_hook(glob, parse, query_string, cursorOptions,
 								tuple_fraction, es);
-	if (query_uses_target_ctid(parse))
-		SetPlannerGlobalExtensionState(glob, extension_id, parse);
+	/* never NULL, which is what a statement has that this did not see */
+	SetPlannerGlobalExtensionState(glob, extension_id,
+								   query_uses_target_ctid(parse) ? parse : (void *) glob);
 }
 
 /* Is this a table that the query changes, and does the query use its ctid? */
@@ -115,7 +222,13 @@ changed_by_ctid(PlannerInfo *root, RelOptInfo *rel)
 		!bms_is_member(rel->relid, root->all_result_relids))
 		return false;
 	if (parent == NULL)
-		return GetPlannerGlobalExtensionState(root->glob, extension_id) != NULL;
+	{
+		void	   *seen = GetPlannerGlobalExtensionState(root->glob, extension_id);
+
+		if (seen == NULL)
+			return planned_query_uses_target_ctid(root);
+		return seen != root->glob;
+	}
 
 	/*
 	 * Below the top, only a WITH query can change data, at any depth: a rule
