@@ -3725,13 +3725,12 @@ own_write_visible(LakehouseTableScanDesc scan, CommandId cid)
 }
 
 /*
- * ANALYZE copies sampled rows to heap tuples (ExecCopySlotHeapTuple ->
- * heap_form_tuple), which asserts on an ItemPointer that is not "valid".
- * Overlay rows (own staged writes, unpublished deltas) are deliberately
- * unaddressable, so in an ANALYZE scan only, give them a synthetic tid in
- * block 0 with a monotonically rotating offset: lakehouse_decode_tid maps
- * block 0 offsets to task-0 row positions, but ANALYZE never feeds tids to
- * DML and the plain read path keeps ItemPointerSetInvalid.
+ * The tid of an overlay row: one of the transaction's own staged writes or of
+ * an unpublished segment.  No change can address it, so all of them share the
+ * marker of a row that is not published.  ANALYZE needs more: it sorts a full
+ * sample by tid (compare_rows), and rows with one tid would lose the order of
+ * the scan, and with it the correlation of their columns.  It gets a synthetic
+ * tid for each, and never feeds one to DML.
  */
 static inline void
 lakehouse_overlay_tid(LakehouseTableScanDesc scan, TupleTableSlot *slot)
@@ -3754,7 +3753,7 @@ lakehouse_overlay_tid(LakehouseTableScanDesc scan, TupleTableSlot *slot)
 		}
 	}
 	else
-		ItemPointerSetInvalid(&slot->tts_tid);
+		lakehouse_set_unpublished_tid(&slot->tts_tid);
 }
 
 static bool
@@ -5907,7 +5906,7 @@ check_cow_scan(ScanSession *session)
 static void
 check_row_has_address(LakehouseTableScanDesc scan, ItemPointer tid)
 {
-	if (ItemPointerIsValid(tid))
+	if (ItemPointerIsValid(tid) && !lakehouse_tid_is_unpublished(tid))
 		return;
 	if (scan->staged_installed)
 		ereport(ERROR,
