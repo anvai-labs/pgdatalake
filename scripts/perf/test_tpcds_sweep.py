@@ -244,6 +244,20 @@ class ArmSpecTests(unittest.TestCase):
         self.assertEqual(arm.identity()["settings"]["lakehouse.cte_pivot"], ["off", "default"])
         self.assertEqual(arm.identity()["before_planning"], "lakehouse.version()")
 
+    def test_reconnect_cannot_mix_partial_settings_with_previous_identity(self):
+        driver = mock.Mock()
+        cur = driver.connect.return_value.cursor.return_value
+        cur.fetchall.side_effect = [[("lakehouse.cte_pivot", v, "default")] for v in ("off", "on", "on")]
+        cur.fetchone.side_effect = [(100,), (False,), ConnectionError("pid"), (200,), ConnectionError("grant")]
+        arm = Arm("stock")
+        with mock.patch.dict("sys.modules", psycopg2=driver):
+            arm.open("fixture")
+            previous = arm.identity()
+            for stage in ("pid", "grant"):
+                with self.assertRaisesRegex(ConnectionError, stage):
+                    arm.open("fixture")
+                self.assertEqual(arm.identity(), previous)
+
     def test_the_source_and_the_session_settings_come_apart(self):
         arm = Arm("recorded|source=recorded|lakehouse.stats_source=recorded|work_mem=64MB")
         self.assertEqual(arm.name, "recorded")
@@ -569,6 +583,18 @@ class MeasureAndPairTests(unittest.TestCase):
         self.assertEqual(records[4]["fdw"]["attempts"][0]["status"], "ok")
         self.assertIsNone(records[11]["fdw"]["connection"])
         self.assertEqual(arm.query_executions, 1)
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_encoding_failure_records_fetch_and_keeps_driver_error(self):
+        arm = _FakeArm("fdw", "recorded", rows=[(object(),)], timeout_first=True)
+        records = {}
+        result = run_pair_pass([arm], [(4, "SELECT 4")], _opts(samples_max=1), records)
+        self.assertEqual(result, ([], 0, 1))
+        rec = records[4]["fdw"]
+        self.assertEqual([a["status"] for a in rec["attempts"]], ["timeout", "fingerprint_error"])
+        self.assertEqual(rec["attempts"][1]["cap_s"], 900)
+        self.assertGreaterEqual(rec["attempts"][1]["wall_s"], 0)
+        self.assertEqual(rec["samples"], [])
 
     def test_both_runners_freeze_the_selected_source_before_the_first_arm(self):
         from pathlib import Path

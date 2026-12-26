@@ -798,5 +798,14 @@
       "snapshot_id": "9170420233320273276",
       "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd"
     }
-  }
+  },
+  "unrecorded_settings": [
+    "lakehouse.plan_rows_mode",
+    "lakehouse.plan_rows_scale",
+    "lakehouse.plan_rows_max",
+    "lakehouse.nestloop_guard",
+    "lakehouse.join_count_estimates",
+    "lakehouse.join_count_session",
+    "lakehouse.join_count_capture"
+  ]
 }

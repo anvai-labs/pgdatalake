@@ -305,19 +305,21 @@ class Arm:
         self.cur = self.conn.cursor()
         # The planner hooks exist in a backend only once the library is loaded.
         self.cur.execute("SELECT left(lakehouse.version(), 1)")
-        self.before_planning = "lakehouse.version()"
         for statement in self.set_statements:
             self.cur.execute(statement)
         self.cur.execute(SETTINGS_SQL, (list(SETTINGS),))
-        self.settings = {name: [setting, source] for name, setting, source in self.cur.fetchall()}
-        mounts = self.settings.get("lakehouse.instance_cache_dirs")
+        settings = {name: [setting, source] for name, setting, source in self.cur.fetchall()}
+        mounts = settings.get("lakehouse.instance_cache_dirs")
         if mounts:
             mounts[0] = disk_policy(mounts[0])
         self.cur.execute("SELECT pg_backend_pid()")
-        self.pid = self.cur.fetchone()[0]
+        pid = self.cur.fetchone()[0]
         self.cur.execute("SELECT has_function_privilege("
                          "to_regprocedure('lakehouse.cache_delivery_stats(boolean)'), 'EXECUTE')")
         self.has_delivery = self.cur.fetchone()[0]
+        # Publish one complete identity, even if a reconnect fails partway through.
+        self.settings, self.pid = settings, pid
+        self.before_planning = "lakehouse.version()"
 
     def scope_off(self):
         """Whether the session plans with ``lakehouse.reuse_scope = off``."""
@@ -378,7 +380,7 @@ class Arm:
 
 # ------------------------------------------------------------------- measuring
 
-def timed_execution(arm, sql):
+def timed_execution(arm, sql, attempt=None):
     """Time execute and fetch. Return fingerprints or failure details outside the timer."""
     t0 = time.perf_counter()
     try:
@@ -388,9 +390,17 @@ def timed_execution(arm, sql):
         wall = time.perf_counter() - t0
         state = getattr(e, "pgcode", None)
         reason = "timeout" if state == TIMEOUT_SQLSTATE else "error"
-        return reason, str(e)[:200], wall, state
+        if attempt is not None:
+            attempt.update(wall_s=round(wall, 3), status=reason, sqlstate=state)
+        return reason, str(e)[:200]
     wall = time.perf_counter() - t0
-    return wall, *result_fingerprints(rows)
+    if attempt is not None:
+        # Fetch succeeded. Preserve its time if encoding the result raises.
+        attempt.update(wall_s=round(wall, 3), status="fingerprint_error", sqlstate=None)
+    fingerprints = result_fingerprints(rows)
+    if attempt is not None:
+        attempt["status"] = "ok"
+    return wall, *fingerprints
 
 
 def sample_of(outcome):
@@ -466,14 +476,9 @@ def measure(arm, sql, opts, samples_for=None, *, record=None):
     rec["attempts"] = []
 
     def attempt(phase, cap):
-        outcome = timed_execution(arm, sql)
-        error = failed(outcome)
-        rec["attempts"].append({
-            "phase": phase, "cap_s": cap, "status": outcome[0] if error else "ok",
-            "wall_s": round(outcome[2] if error else outcome[0], 3),
-            "sqlstate": outcome[3] if error else None,
-        })
-        return outcome
+        observation = {"phase": phase, "cap_s": cap}
+        rec["attempts"].append(observation)
+        return timed_execution(arm, sql, observation)
 
     arm.timeout(opts.cap)
     arm.reset()

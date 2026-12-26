@@ -155,7 +155,8 @@ before planning in each connection. Its arm identity records this step and
 the settings and sources visible in `pg_settings` after session overrides,
 including the row-estimate mode, scale and ceiling. Pair and diagnostic
 records retain the connection that began each query. The top-level arm
-describes the last connection, which may differ after a reconnect.
+describes the last fully initialized connection. If a reconnect fails,
+the affected query has no connection identity.
 `unavailable_rewrites` lists tracked planner switches absent from that view.
 This separates an unavailable hook from a registered switch set to off.
 The plan must still show that a rewrite fired. Check lazy first use separately.
@@ -164,7 +165,9 @@ For paired and diagnostic runs, `attempts` records each sample, warm-up and
 retry with the cap, elapsed fetch time, status and SQLSTATE when available.
 The sweep retains the first timeout even if its retry succeeds. A later
 meter failure keeps completed attempts and samples, flags incomplete
-cost coverage and excludes the arm from successful comparisons. Its timeout
+cost coverage and excludes the arm from successful comparisons. If row
+encoding fails after fetch, `fingerprint_error` preserves that attempt's
+fetch time and the query retains its driver error. Its timeout
 classification uses SQLSTATE 57014, which can also mean a user cancellation.
 The execution ledger and its divisor still start at the last reset. The
 cost ledger includes the pre-retry attempt when measured. Keep attempts

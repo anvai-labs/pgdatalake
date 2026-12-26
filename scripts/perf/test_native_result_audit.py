@@ -59,6 +59,10 @@ class NativeResultAuditTest(unittest.TestCase):
             self.assertEqual(identity["snapshot_id"], str(reference["sf10_snapshot_ids_before"][name]))
         self.assertEqual(set(record["queries"]), {"4", "11"})
         self.assertEqual(record["baseline_settings"]["lakehouse.cte_pivot"][0], "off")
+        for name in ("plan_rows_mode", "plan_rows_scale", "plan_rows_max", "nestloop_guard",
+                     "join_count_estimates", "join_count_session", "join_count_capture"):
+            self.assertIn("lakehouse." + name, record["unrecorded_settings"])
+            self.assertNotIn("lakehouse." + name, record["baseline_settings"])
         self.assertEqual(record["overrides"]["pivot"], {"lakehouse.cte_pivot": "on"})
         self.assertEqual(record["overrides"]["native"], {"enable_nestloop": "off"})
         for number, query in record["queries"].items():

@@ -85,6 +85,13 @@ statistics hook. The next experiment should compare group-key estimates
 and temp work on the same pins with complete consumer demand before
 changing defaults.
 
+The stock comparison predated the sweep's final settings list. The
+row-estimate mode, scale and ceiling, nested-loop guard and join-count
+controls in `unrecorded_settings` were not observed. Their effective
+values cannot be inferred from defaults. The row scale and ceiling
+can affect dynamic planning. Capture these settings explicitly on
+replay before attributing differences between builds.
+
 These timings include uncontrolled cache and host load. The database
 also performed background maintenance. The stock experiment used a
 local driver with the sweep's typed hash helper, outside the fork's
