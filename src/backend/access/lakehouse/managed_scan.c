@@ -96,6 +96,13 @@ typedef struct LakehouseManagedScanState
 	LakehouseReadPolicy policy; /* the settings at executor start */
 
 	/*
+	 * Where the scan puts its rows: the scan slot, or the result slot itself
+	 * when the plan asks for nothing but columns (managed_direct_row).
+	 */
+	TupleTableSlot *row_slot;
+	int		   *row_out;		/* attribute -> column of the result, or -1 */
+
+	/*
 	 * The runtime join filter (join_filter.c): this scan is the build of an
 	 * eligible hash join, the probe of one or more, or neither.
 	 */
@@ -944,6 +951,58 @@ lakehouse_managed_create_scan_state(CustomScan *cscan)
 
 }
 
+/*
+ * Can the scan write its rows into the result slot, without a projection?
+ *
+ * Core leaves a foreign scan's projection out by asking it for every column of
+ * the table (use_physical_tlist), and never does so for a CustomScan. This
+ * one can do better: it builds the row, so it can build the row of the target
+ * list, in that order. The plan stays as it is, for whoever reads its
+ * columns.
+ *
+ * The target list must be distinct columns of the table. A condition needs the
+ * scan row, and so does a recheck of a row that was locked (EvalPlanQual).
+ * Returns the place of each attribute in the result, or -1, else NULL.
+ */
+static int *
+managed_direct_row(ScanState *node, EState *estate)
+{
+	TupleDesc	desc = RelationGetDescr(node->ss_currentRelation);
+	Index		scanrelid = ((Scan *) node->ps.plan)->scanrelid;
+	int		   *out;
+	int			place = 0;
+
+	if (node->ps.ps_ProjInfo == NULL || node->ps.qual != NULL ||
+		estate->es_epq_active != NULL)
+		return NULL;
+	out = palloc(desc->natts * sizeof(int));
+	for (int i = 0; i < desc->natts; i++)
+		out[i] = -1;
+	foreach_node(TargetEntry, tle, node->ps.plan->targetlist)
+	{
+		Var		   *var = (Var *) tle->expr;
+
+		if (!IsA(var, Var) || var->varno != scanrelid || var->varattno <= 0 ||
+			out[var->varattno - 1] >= 0)
+		{
+			pfree(out);
+			return NULL;
+		}
+		out[var->varattno - 1] = place++;
+	}
+	return out;
+}
+
+/* After each open of a scan: the filter it asks and the rows it fills. */
+static void
+managed_attach_scan(LakehouseManagedScanState *state)
+{
+	lakehouse_scan_set_join_filter(state->scan, &state->join);
+	if (state->row_out != NULL)
+		lakehouse_scan_set_row(state->scan, state->row_out,
+							   state->row_slot->tts_tupleDescriptor->natts);
+}
+
 static void
 lakehouse_managed_begin_custom_scan(CustomScanState *node,
 									EState *estate,
@@ -966,6 +1025,9 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	state->explain_only = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
 	state->shared = NULL;
 	state->plan_json = NULL;
+	state->row_out = managed_direct_row(&node->ss, estate);
+	state->row_slot = state->row_out != NULL ? node->ss.ps.ps_ResultTupleSlot :
+		node->ss.ss_ScanTupleSlot;
 	lakehouse_read_policy_capture(&state->policy);
 	if (!state->explain_only && !state->cut_candidate)
 	{
@@ -1003,7 +1065,7 @@ static TupleTableSlot *
 lakehouse_managed_scan_next(ScanState *node)
 {
 	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
-	TupleTableSlot *slot = node->ss_ScanTupleSlot;
+	TupleTableSlot *slot = state->row_slot;
 
 	if (state->explain_only)
 		return ExecClearTuple(slot);
@@ -1040,8 +1102,8 @@ lakehouse_managed_scan_next(ScanState *node)
 															  state->shared->attach_cid,
 															  &state->shared->next_task,
 															  &state->segments);
+			managed_attach_scan(state);
 		}
-		lakehouse_scan_set_join_filter(state->scan, &state->join);
 	}
 
 	if (state->scan == NULL)
@@ -1061,9 +1123,43 @@ lakehouse_managed_scan_recheck(ScanState *node, TupleTableSlot *slot)
 	return true;
 }
 
+/*
+ * The next row, straight in the result slot (managed_direct_row).
+ *
+ * WHERE CURRENT OF finds a cursor's row in the scan slot of its scan: an empty
+ * one means that this scan is on no row, and the statement changes nothing,
+ * without an error. So the scan slot is kept on the same row. It has the row's
+ * identity alone, its columns are NULL. The result slot has none, as after a
+ * projection: an INSERT that stores the slot would show it as its new row's.
+ */
+static TupleTableSlot *
+managed_direct_next(ScanState *node)
+{
+	TupleTableSlot *row;
+	TupleTableSlot *here = node->ss_ScanTupleSlot;
+
+	ResetExprContext(node->ps.ps_ExprContext);
+	CHECK_FOR_INTERRUPTS();
+	row = lakehouse_managed_scan_next(node);
+	if (TupIsNull(row))
+	{
+		ExecClearTuple(here);
+		return row;
+	}
+	if (TTS_EMPTY(here))
+		ExecStoreAllNullTuple(here);
+	here->tts_tid = row->tts_tid;
+	here->tts_tableOid = row->tts_tableOid;
+	ItemPointerSetInvalid(&row->tts_tid);
+	row->tts_tableOid = InvalidOid;
+	return row;
+}
+
 static TupleTableSlot *
 lakehouse_managed_exec_custom_scan(CustomScanState *node)
 {
+	if (((LakehouseManagedScanState *) node)->row_out != NULL)
+		return managed_direct_next(&node->ss);
 	return ExecScan(&node->ss,
 					(ExecScanAccessMtd) lakehouse_managed_scan_next,
 					(ExecScanRecheckMtd) lakehouse_managed_scan_recheck);
@@ -1400,7 +1496,7 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
 													  estate->es_snapshot,
 													  state->pred_json,
 													  state->projection_attrs, state->cut_candidate);
-	lakehouse_scan_set_join_filter(state->scan, &state->join);
+	managed_attach_scan(state);
 	lakehouse_scan_offer_helpers(state->scan, state->helper_plan);
 
 	MemoryContextSwitchTo(oldcxt);

@@ -1867,7 +1867,8 @@ def b16_policy_rollback(c, stock):
 def exercise(db, directory, stock, latin=False, only=None):
     """Run every case, or `only` this one, against a fresh origin."""
     ns_uuid = {"cow_repeat": uuid4(), "repair_binary": uuid4(), "repair": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
-               "events_nan": uuid4(), "events_wide": uuid4()}
+               "events_nan": uuid4(), "events_wide": uuid4(), "events_many": uuid4(),
+               "events_part": uuid4()}
     ns_uuid["restored"] = uuid4()
     ns_uuid["float_bits"] = uuid4()
     ns_uuid.update({name: uuid4() for name in EVOLVED})
@@ -1904,7 +1905,12 @@ def exercise(db, directory, stock, latin=False, only=None):
                      "events_wide": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "label", "type": "string", "required": False},
-                        {"id": 3, "name": "f", "type": "double", "required": False}]}.get(
+                        {"id": 3, "name": "f", "type": "double", "required": False}],
+                     "events_part": [
+                        {"id": 1, "name": "score", "type": "long", "required": False},
+                        {"id": 2, "name": "label", "type": "string", "required": False}],
+                     "events_many": [
+                        {"id": i, "name": f"c{i}", "type": "long", "required": False} for i in range(1, 201)]}.get(
                             name, analyze.FIELDS)
             schema = {"type": "struct", "schema-id": 0, "fields": fields}
             if name == "repair":

@@ -363,6 +363,15 @@ for the line's absence on a cut, with and without overlay rows.
 
    `managed_ddl` (regress) pins what is refused and what works; `managed-scan-origin-check.py` runs statements that wait for a concurrent update and compare, store and return the `ctid` of a managed row.
 
+12. **Follow-up (2026-12-26) — a managed scan builds the plan's row** (`managed_scan.c`, `row_builder.c`) — *landed*. Core leaves out the projection of a foreign scan by asking it for every column of the table (`use_physical_tlist`: the unread ones are NULL), and never does so for a `CustomScan`. So the managed face filled a row of the table's width and core copied the columns the plan needs into a second one, for every row.
+   - *Now* the scan puts each value straight into the plan's result row. That needs a target list of distinct columns, no condition on the scan (core evaluates that on the row of the table), and no recheck of a locked row (`EvalPlanQual`). Any other scan works as before.
+   - *The plan does not change*, nor does `EXPLAIN`: the executor decides when it starts, in each worker too. The join filter finds its columns in the plan as before.
+   - *Not chosen:* returning every column, as a foreign scan does. A path cannot tell when a node above, such as a sort or a hash table, needs a small row, so those would grow.
+   - *A cursor's position.* Core looks for the row of `WHERE CURRENT OF` in the scan's own slot, and takes an empty one for a scan that is on no row: the statement would change nothing, without an error. So the scan keeps that slot on the current row, with its `ctid` and without its columns, and the statement is refused as before (follow-up 10). When the scan ends the slot is cleared, as heap does; the plain scan of a managed table (`lakehouse_scan_getnextslot`) now does that too. Without it, a change through a cursor on a parent table that had passed the managed partition was refused. The result row carries no `ctid`.
+   - A column that is read but not in the target list, which a bound scan can have, is still converted, so a value that PostgreSQL cannot hold is refused as before.
+
+   `managed-staged-scan-check.py` compares reads with a heap table over published files, rows not yet published and the transaction's own rows. With and without workers it reads columns in another order, a repeated one, a constant, and a target list with a constant in the scan itself. Without workers it reads the arms of a union, whose scan gets a repeated column, and no column, which is a plain scan. It also reads two of 200 columns, without workers, over files and rows not yet published, and pins that a change through a cursor on a managed row is refused whatever columns the cursor reads.
+
 ## Superseded · 2026-12-22
 
 §2.1 and §3 said that under `dynamic` every plan makes one load-table

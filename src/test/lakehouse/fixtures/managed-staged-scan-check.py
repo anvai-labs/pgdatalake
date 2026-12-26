@@ -37,6 +37,18 @@ QUERIES = {
     "a correlated read": "SELECT o.score, (SELECT count(*) FROM {0} i WHERE i.score = o.score) FROM {0} o WHERE o.score IN (500, 3001)",
     "a repeated read": "SELECT g, count(score), sum(score) FROM generate_series(1, 3) g LEFT JOIN {0} ON true GROUP BY g",
     "every column": "SELECT * FROM {0}",
+    # A scan without a condition builds the row the plan asks for, in its order.
+    "columns in another order": "SELECT f, label, score FROM {0}",
+    "the last columns": "SELECT f, label FROM {0}",
+    "a column twice": "SELECT f, score, f FROM {0}",
+    "a column and a constant": "SELECT label, 7 FROM {0}",
+    # In a join the scans themselves get the repeated column and the expression.
+    "arms of a union": "SELECT f, g, score, x FROM (SELECT f, score, f AS g FROM {0} UNION ALL SELECT f, score, f + 1 FROM {0}) u "
+                       "JOIN generate_series(1, 5000, 7) x ON x = u.score",
+    "expressions below an outer join": "SELECT h.score, s.k, s.g FROM {0} h "
+                                       "LEFT JOIN (SELECT score, 7 AS k, f + 1 AS g FROM {0}) s USING (score)",
+    "no column": "SELECT count(*) FROM {0} CROSS JOIN generate_series(1, 2)",
+    "a join on the second column": "SELECT a.f, b.label, a.score FROM {0} a JOIN (SELECT label, score FROM {0}) b USING (score)",
 }
 
 
@@ -105,6 +117,47 @@ def publish_during_read(c, publish):
     c.sql("ALTER TABLE st SET (write_mode = 'staged')")
 
 
+def few_of_many(c, publish):
+    """Two columns of a table with 200, from files and from rows not yet published."""
+    names = [f"c{i}" for i in range(1, 201)]
+    for table, how in (("many", " USING lakehouse WITH (write_mode = 'staged')"), ("many_plain", "")):
+        c.sql(f"CREATE TABLE {table}({', '.join(n + ' bigint' for n in names)}){how}")
+    c.sql(f"SELECT lakehouse.attach_table('many', '{c.db}.events_many', 'fdwcat')")
+    for low in (0, 100):
+        rows = f" SELECT {', '.join(f'nullif(g % 7, 3) * {i}' for i in range(1, 201))} FROM generate_series({low}, {low + 99}) g"
+        c.sql("INSERT INTO many" + rows + "; INSERT INTO many_plain" + rows)
+        if low == 0:
+            assert int(c.sql(publish.replace("'st'", "'many'"))) == 1
+    for query in ("SELECT c200, c7 FROM {0} ORDER BY 1, 2", "SELECT sum(c3), count(c150) FROM {0}",
+                  "SELECT a.c200, b.c1 FROM {0} a JOIN {0} b ON a.c2 = b.c2 ORDER BY 1, 2"):
+        assert c.sql(query.format("many")) == c.sql(query.format("many_plain")), query
+
+
+def current_of(c):
+    """A change through a cursor is refused, whatever columns the cursor reads."""
+    for columns in ("*", "label, score", "score", "score + 1", "ctid, score"):
+        for move in ("FETCH 3 FROM c", "MOVE 3 FROM c"):
+            for change in ("DELETE FROM st", "UPDATE st SET f = 77"):
+                writes.expect_error(c.db, f"BEGIN; DECLARE c CURSOR FOR SELECT {columns} FROM st; {move}; "
+                                    f"{change} WHERE CURRENT OF c", "0A000", "cannot be looked up by its ctid")
+    # A new row has no ctid, and does not show that of the row it was read from.
+    c.sql("CREATE TABLE parts(score bigint, label text) PARTITION BY RANGE (score); "
+          "CREATE TABLE part PARTITION OF parts FOR VALUES FROM (0) TO (10000) USING lakehouse WITH (write_mode = 'staged'); "
+          "CREATE TABLE part_heap PARTITION OF parts DEFAULT; "
+          f"SELECT lakehouse.attach_table('part', '{c.db}.events_part', 'fdwcat')")
+    got = c.sql("BEGIN; INSERT INTO parts SELECT score, label FROM st RETURNING ctid; ROLLBACK")
+    assert set(got.splitlines()) == {"(4294967295,0)"}, sorted(set(got.splitlines()))[:5]
+    # A managed scan that has ended is on no row: the cursor is on one of the next partition.
+    c.sql("INSERT INTO parts VALUES (1, 'managed'), (2, 'managed'), (20000, 'heap'), (20001, 'heap')")
+    # Both scans of the table: one for some columns, a plain one for all.
+    for columns, scan in (("label", MANAGED), ("label, score", "Seq Scan")):
+        cursor = f"SELECT {columns} FROM parts"
+        assert re.search(re.escape(scan) + r".* on part\b", c.sql("EXPLAIN (COSTS OFF) " + cursor)), columns
+        got = c.sql(f"BEGIN; DECLARE c CURSOR FOR {cursor}; MOVE 3 FROM c; "
+                    "DELETE FROM parts WHERE CURRENT OF c RETURNING score; ROLLBACK")
+        assert got == "20000", (columns, got)
+
+
 def check(c):
     both = "ALTER TABLE {0} DROP COLUMN obsolete; "
     columns = "(obsolete text, score bigint, label text, f float8)"
@@ -135,6 +188,10 @@ def check(c):
         c.sql("".join(f"INSERT INTO {table} VALUES ({low}, 'tiny', 0.5);\n" for low in range(4001, 4201)))
 
     c.sql("ANALYZE st")
+    plan = c.sql(SERIAL + "EXPLAIN (VERBOSE, COSTS OFF) " + QUERIES["arms of a union"].format("st"))
+    assert re.search(r"LakehouseManagedScan\) on public.st\n +Output: st.f, st.f, st.score\n", plan), plan
+    plan = c.sql(SERIAL + "EXPLAIN (VERBOSE, COSTS OFF) " + QUERIES["expressions below an outer join"].format("st"))
+    assert re.search(r"LakehouseManagedScan\) on public.st\n +Output: .*\b7\b", plan), plan
     want = answers(c.db, SERIAL, "plain", False)
     assert all(want[name] for name in QUERIES if name != "nothing"), want
     for settings in (SERIAL, PARALLEL, WORKERS):
@@ -173,7 +230,10 @@ def check(c):
                     "a filter on a column not returned": (["score", "label", "f"], 2)}, seen
 
     # Every query of the comparison above had workers, and no row of the leader's.
+    # A read of no column is a plain scan, and the arms of a union have no parallel one.
     for name, query in QUERIES.items():
+        if name in ("no column", "arms of a union"):
+            continue
         text = c.sql("SET enable_material = off; " + WORKERS + ANALYZE + query.format("st"))
         launched = re.findall(r"Workers Launched: (\d+)", text)
         assert "Parallel " + MANAGED in text and launched and "0" not in launched, (name, text)
@@ -215,6 +275,8 @@ def check(c):
                     f"SET lakehouse.write_mode = '{second[0]}'; EXECUTE q").splitlines()
         assert got == [first[1], second[1]], (first, second, got)
     publish_during_read(c, publish)
+    current_of(c)
+    few_of_many(c, publish)
     c.report(case="managed-staged-scan", queries=len(QUERIES), plans=seen)
 
 

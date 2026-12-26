@@ -22,6 +22,8 @@ lakehouse_row_builder_init(LakehouseRowBuilder *builder, TupleDesc desc,
 	oldcxt = MemoryContextSwitchTo(builder->cxt);
 	builder->attnos = palloc0(desc->natts * sizeof(int));
 	builder->slot_index = palloc0(desc->natts * sizeof(int));
+	builder->out = palloc0(desc->natts * sizeof(int));
+	builder->nout = desc->natts;
 	builder->in_funcs = palloc0(desc->natts * sizeof(FmgrInfo));
 	builder->typioparams = palloc0(desc->natts * sizeof(Oid));
 	builder->maps = palloc0(desc->natts * sizeof(LakehouseBatchMap));
@@ -34,6 +36,7 @@ lakehouse_row_builder_init(LakehouseRowBuilder *builder, TupleDesc desc,
 	{
 		Form_pg_attribute attr = TupleDescAttr(desc, i);
 
+		builder->out[i] = i;
 		if (attr->attisdropped || (attrs != NULL && !bms_is_member(i + 1, attrs)))
 		{
 			builder->slot_index[i] = -1;
@@ -59,6 +62,14 @@ lakehouse_row_builder_free(LakehouseRowBuilder *builder)
 	if (builder->cxt != NULL)
 		MemoryContextDelete(builder->cxt);
 	memset(builder, 0, sizeof(*builder));
+}
+
+void
+lakehouse_row_builder_set_out(LakehouseRowBuilder *builder, TupleDesc desc,
+							  const int *out, int nout)
+{
+	memcpy(builder->out, out, desc->natts * sizeof(int));
+	builder->nout = nout;
 }
 
 void
@@ -102,21 +113,22 @@ lakehouse_row_builder_fill(LakehouseRowBuilder *builder, TupleDesc desc,
 
 	MemoryContextReset(builder->row_cxt);
 	oldcxt = MemoryContextSwitchTo(builder->row_cxt);
-	memset(isnull, true, desc->natts * sizeof(bool));
+	memset(isnull, true, builder->nout * sizeof(bool));
 	for (int column = 0; column < builder->ncolumns; column++)
 	{
 		const PgDatalakeBatchColumn *col = &builder->batch->cols[column];
 		int			i = builder->attnos[column];
+		Datum		value;
 
 		if (col->nulls[row])
 			continue;
 		if (builder->maps[i].target != LAKE_FAST_NONE)
-			values[i] = lakehouse_batch_col_datum(&builder->maps[i], col, row,
-												  NameStr(TupleDescAttr(desc, i)->attname));
+			value = lakehouse_batch_col_datum(&builder->maps[i], col, row,
+											  NameStr(TupleDescAttr(desc, i)->attname));
 		else
-			values[i] = lakehouse_row_builder_from_text(builder, desc, i,
-														builder->cell_text(builder->reader, column, row));
-		isnull[i] = false;
+			value = lakehouse_row_builder_from_text(builder, desc, i,
+													builder->cell_text(builder->reader, column, row));
+		lakehouse_row_builder_put(builder, i, value, false, values, isnull);
 	}
 	MemoryContextSwitchTo(oldcxt);
 }

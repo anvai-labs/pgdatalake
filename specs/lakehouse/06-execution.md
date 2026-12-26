@@ -395,6 +395,11 @@ consumers.)*
   *(Superseded 2026-12-25: a managed scan allocated these values for each row in
   its caller's context, as the input functions did. In a custom scan that
   context lives as long as the query, so every row's values were kept.)*
+- A managed `CustomScan` without a condition whose target list is distinct
+  columns of the table fills the plan's result row itself, in the order of the
+  target list (`lakehouse_row_builder_set_out`). Every other managed scan
+  fills a row of the table's shape, and core projects it when the plan needs
+  another one.
 - Measured (500K×4-col managed table, same hardware): aggregate scan
   465 → 145 ms (~3.2×); full row materialization 0.69 → 0.31 s; FDW
   aggregate process-wall 0.51 → 0.18 s (~2.9×). Remaining hot-path cost

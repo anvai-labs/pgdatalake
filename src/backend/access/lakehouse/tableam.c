@@ -2637,6 +2637,8 @@ typedef struct LakehouseTableScanDescData
 	bool		analyze_prepared;
 	bool		analyze_first_block_seen;
 	Bitmapset  *projection_bms;
+	const int  *row_out;		/* lakehouse_scan_set_row, or NULL */
+	int			row_nout;
 
 	/*
 	 * managed cut (03-managed-visibility, "SQL executor acceptance"): the
@@ -2856,6 +2858,8 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 {
 	lakehouse_row_builder_init(&scan->row, tupdesc, scan->projection_bms,
 							   GetMemoryChunkContext(scan));
+	if (scan->row_out != NULL)
+		lakehouse_row_builder_set_out(&scan->row, tupdesc, scan->row_out, scan->row_nout);
 	scan->source.valid = false;
 	scan->source.projection = scan->row.projection;
 	scan->opts.projection_json = scan->row.projection;
@@ -3392,6 +3396,19 @@ lakehouse_scan_helper_source(TableScanDesc bscan)
 }
 
 void
+lakehouse_scan_set_row(TableScanDesc bscan, const int *out, int nout)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	scan->row_out = out;
+	scan->row_nout = nout;
+	/* A bound scan sets its columns up when it installs its cut. */
+	if (scan->row.cxt != NULL)
+		lakehouse_row_builder_set_out(&scan->row, RelationGetDescr(scan->rs_base.rs_rd),
+									  out, nout);
+}
+
+void
 lakehouse_scan_set_join_filter(TableScanDesc bscan, LakehouseJoinFilter *filter)
 {
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
@@ -3672,14 +3689,12 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 						 * this transaction) reads NULL: the row is a prefix
 						 * of the current layout, as a stored segment is.
 						 */
-						if (k >= entry->natts)
-						{
-							slot->tts_values[k] = PointerGetDatum(NULL);
-							slot->tts_isnull[k] = true;
-							continue;
-						}
-						slot->tts_values[k] = row[k];
-						slot->tts_isnull[k] = nulls[k];
+						bool		absent = k >= entry->natts;
+
+						lakehouse_row_builder_put(&scan->row, k,
+												  absent ? PointerGetDatum(NULL) : row[k],
+												  absent || nulls[k],
+												  slot->tts_values, slot->tts_isnull);
 					}
 					lakehouse_store_slot(slot, rel);
 					lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
@@ -3718,27 +3733,19 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 							for (k2 = 0; k2 < tupdesc->natts; k2++)
 							{
 								int			pcol = scan->row.slot_index[k2];
-								int			cur_dcol;
+								int			cur_dcol = -1;
+								Datum		value = PointerGetDatum(NULL);
+								bool		null;
 
-								if (TupleDescAttr(tupdesc, k2)->attisdropped)
-								{
-									slot->tts_values[k2] = PointerGetDatum(NULL);
-									slot->tts_isnull[k2] = true;
-									continue;
-								}
-								cur_dcol = dcol++;
-
-								if (pcol < 0 ||
-									pg_datalake_delta_rows_col_null(h, cur_dcol))
-								{
-									slot->tts_values[k2] = PointerGetDatum(NULL);
-									slot->tts_isnull[k2] = true;
-									continue;
-								}
-								slot->tts_values[k2] =
-									lakehouse_row_builder_from_text(&scan->row, tupdesc, k2,
-																	pg_datalake_delta_rows_col_text(h, cur_dcol));
-								slot->tts_isnull[k2] = false;
+								if (!TupleDescAttr(tupdesc, k2)->attisdropped)
+									cur_dcol = dcol++;
+								null = cur_dcol < 0 || pcol < 0 ||
+									pg_datalake_delta_rows_col_null(h, cur_dcol);
+								if (!null)
+									value = lakehouse_row_builder_from_text(&scan->row, tupdesc, k2,
+																			pg_datalake_delta_rows_col_text(h, cur_dcol));
+								lakehouse_row_builder_put(&scan->row, k2, value, null,
+														  slot->tts_values, slot->tts_isnull);
 							}
 							MemoryContextSwitchTo(oldcxt);
 							lakehouse_store_slot(slot, rel);
@@ -3748,6 +3755,12 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 						scan->delta_pos++;
 					}
 				}
+
+				/*
+				 * As heap does: WHERE CURRENT OF sees that this scan is on no
+				 * row.
+				 */
+				ExecClearTuple(slot);
 				return false;
 			}
 
