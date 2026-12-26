@@ -3,7 +3,7 @@
 use super::{ParquetMetaData, ParquetRangePath, RangedReader, StorageError};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::datatypes::{DataType, Schema};
-use parquet::{basic::Type, bloom_filter::Sbbf};
+use parquet::{basic::Type, bloom_filter::Sbbf, file::metadata::ColumnChunkMetaData};
 use std::ops::Range;
 
 const MAX_SPAN: u64 = 64 * 1024;
@@ -90,6 +90,45 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
     (encoded == data).then_some(bloom)
 }
 
+/// The writers whose filters of whole numbers were compared with the values of
+/// their files, by the name they give themselves, and the first release that
+/// was found right. Libraries whose files can hold copied filters of another
+/// writer without a trace are left out: `parquet-mr`, which is parquet-java,
+/// and `github.com/parquet-go/parquet-go`.
+const TRUSTED: [(&str, [u32; 3]); 4] = [
+    ("parquet-rs version ", [60, 1, 0]),
+    ("parquet-cpp-arrow version ", [24, 0, 0]),
+    ("DuckDB version v", [1, 4, 0]),
+    // Arrow for Go left out the values of dictionary arrays before this.
+    ("parquet-go version ", [18, 8, 0]),
+];
+
+/// Whether this writer puts every value of a column into its filter. An
+/// unknown one, a file that names none, or a release that cannot be compared is
+/// not trusted: its filters look like right ones and would lose rows.
+fn trusted(writer: Option<&str>) -> bool {
+    let writer = writer.unwrap_or_default().trim();
+    TRUSTED.iter().any(|(name, first)| {
+        let Some(version) = writer.strip_prefix(name) else {
+            return false;
+        };
+        let version = version.split(['(', ' ']).next().unwrap_or_default();
+        let numbers: Result<Vec<u32>, _> = version.split('.').map(str::parse).collect();
+        numbers.is_ok_and(|numbers| numbers.len() == 3 && numbers[..] >= first[..])
+    })
+}
+
+/// Whether the filter holds both bounds of its group. They are values of the
+/// group, so a filter without them lacks values. A group without bounds, or
+/// with shortened ones, is kept like one whose filter is wrong.
+fn holds_bounds(filter: &Sbbf, column: &ColumnChunkMetaData) -> bool {
+    column.statistics().is_some_and(|bounds| {
+        [bounds.min_bytes_opt(), bounds.max_bytes_opt()]
+            .iter()
+            .all(|bound| bound.is_some_and(|value| filter.check(value)))
+    })
+}
+
 pub(super) fn prune(
     ranged: &RangedReader,
     md: &ParquetMetaData,
@@ -115,13 +154,17 @@ pub(super) fn prune(
     let Some((span, blocks)) = ranges(md, keep, index, footer, physical) else {
         return Ok(());
     };
+    if !trusted(md.file_metadata().created_by()) {
+        return Ok(());
+    }
     let bytes = ranged.fetch(span, ParquetRangePath::Coalesced)?;
     let mut blocks = blocks.into_iter();
-    keep.retain(|_| {
+    keep.retain(|&group| {
         let Some(filter) = blocks
             .next()
             .and_then(|block| bytes.get(block))
             .and_then(decode)
+            .filter(|filter| holds_bounds(filter, md.row_group(group).column(index)))
         else {
             return true;
         };
@@ -132,4 +175,140 @@ pub(super) fn prune(
         })
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, holds_bounds, trusted, ColumnChunkMetaData, Sbbf};
+    use parquet::file::statistics::Statistics;
+    use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_filter_needs_both_bounds_of_its_group() {
+        let message = parse_message_type("message m { optional int64 n; }").unwrap();
+        let schema = SchemaDescriptor::new(Arc::new(message));
+        let mut filter = Sbbf::new_with_num_of_bytes(64);
+        filter.insert(&1_i64);
+        filter.insert(&9_i64);
+        let holds = |least: Option<i64>, most: Option<i64>| {
+            let column = ColumnChunkMetaData::builder(schema.column(0))
+                .set_statistics(Statistics::int64(least, most, None, Some(0), false))
+                .build()
+                .unwrap();
+            holds_bounds(&filter, &column)
+        };
+        assert!(holds(Some(1), Some(9)));
+        for (least, most) in [
+            (Some(2), Some(9)),
+            (Some(1), Some(8)),
+            (None, Some(9)),
+            (Some(1), None),
+            (None, None),
+        ] {
+            assert!(!holds(least, most), "{least:?} {most:?}");
+        }
+        let bare = ColumnChunkMetaData::builder(schema.column(0)).build();
+        assert!(!holds_bounds(&filter, &bare.unwrap()));
+    }
+
+    /// The library that writes our files is trusted by its name. Its filters
+    /// hold every value: plain, from a dictionary, and behind one that grew
+    /// too large, for both widths and for dictionary arrays.
+    #[test]
+    fn the_library_puts_every_value_into_its_filters() {
+        use arrow::array::ArrayRef;
+        use arrow::compute::cast;
+        use arrow::datatypes::DataType;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::{metadata::ParquetMetaDataReader, properties::WriterProperties};
+        let values = arrow::array::Int64Array::from_iter(
+            (0..6000_i64).map(|n| (n % 7 != 0).then_some(n * 7919 % 3000 * 2 - 3000)),
+        );
+        let keyed = |kind| DataType::Dictionary(Box::new(DataType::Int32), Box::new(kind));
+        for (kind, dictionary, limit) in [
+            (DataType::Int64, false, 1 << 20),
+            (DataType::Int64, true, 1 << 20),
+            (DataType::Int64, true, 256),
+            (DataType::Int32, false, 1 << 20),
+            (DataType::Int32, true, 256),
+            (keyed(DataType::Int64), true, 1 << 20),
+            (keyed(DataType::Int64), true, 256),
+            (keyed(DataType::Int32), true, 256),
+        ] {
+            let case = format!("{kind} {dictionary} {limit}");
+            let column: ArrayRef = cast(&values, &kind).unwrap();
+            let batch = arrow::record_batch::RecordBatch::try_from_iter([("n", column)]).unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(3000))
+                .set_dictionary_enabled(dictionary)
+                .set_dictionary_page_size_limit(limit)
+                .set_bloom_filter_enabled(true)
+                .set_bloom_filter_max_ndv(3000)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            for start in (0..6000).step_by(500) {
+                writer.write(&batch.slice(start, 500)).unwrap();
+            }
+            let bytes = bytes::Bytes::from(writer.into_inner().unwrap());
+            let footer = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .unwrap();
+            let writer = footer.file_metadata().created_by();
+            assert!(trusted(writer), "{writer:?}");
+            assert_eq!(footer.num_row_groups(), 2, "{case}");
+            for (group, start) in footer.row_groups().iter().zip([0, 3000]) {
+                let column = group.column(0);
+                let from = column.bloom_filter_offset().unwrap() as usize;
+                let length = column.bloom_filter_length().unwrap() as usize;
+                let filter = decode(&bytes[from..from + length]).unwrap();
+                assert!(holds_bounds(&filter, column), "{case}");
+                let part = values.slice(start, 3000);
+                for value in part.iter().flatten() {
+                    let held = if column.column_type() == parquet::basic::Type::INT32 {
+                        filter.check(&i32::try_from(value).unwrap())
+                    } else {
+                        filter.check(&value)
+                    };
+                    assert!(held, "{case} {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_writers_known_to_be_right_are_trusted() {
+        for (writer, right) in [
+            ("parquet-rs version 60.1.0", true),
+            ("parquet-rs version 60.0.0", false),
+            ("parquet-cpp-arrow version 24.0.0", true),
+            ("parquet-cpp-arrow version 23.0.1", false),
+            ("parquet-mr version 1.18.2 (build 0123abc)", false),
+            ("DuckDB version v1.4.0 (build 0123abc)", true),
+            ("DuckDB version v1.3.2 (build 0123abc)", false),
+            ("parquet-go version 18.7.0", false),
+            ("parquet-go version 9.0.0", false),
+            ("parquet-go version 18.8.0-SNAPSHOT", false),
+            ("parquet-go version 18.8", false),
+            ("parquet-go version ", false),
+            ("parquet-go version 18.8.0", true),
+            ("parquet-go version 18.10.1", true),
+            ("parquet-go version 19.0.0", true),
+            (
+                "github.com/parquet-go/parquet-go version 0.32.1(build )",
+                false,
+            ),
+            (
+                "github.com/parquet-go/parquet-go version 0.34.1(build )",
+                false,
+            ),
+            ("some writer", false),
+            ("", false),
+            ("a copy by parquet-rs version 60.1.0", false),
+        ] {
+            assert_eq!(trusted(Some(writer)), right, "{writer}");
+        }
+        assert!(!trusted(None));
+    }
 }

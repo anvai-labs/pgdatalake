@@ -10670,6 +10670,163 @@ mod pos_delete_applicability_tests {
         assert_eq!(group_ranges, vec![expected]);
     }
 
+    /// Files of real writers whose filters lack values; the program beside each
+    /// wrote it. Those of `empty` hold nothing. `half` of Arrow for Go lacks 98
+    /// alone, and `half` of parquet-go most values. Both hold their bounds.
+    #[test]
+    fn bloom_filters_of_faulty_writers_do_not_decide() {
+        let empty = &include_bytes!("../tests/fixtures/arrow_go_18_7/empty.parquet")[..];
+        let arrow = &include_bytes!("../tests/fixtures/arrow_go_18_7/half.parquet")[..];
+        let other = &include_bytes!("../tests/fixtures/parquet_go_0_32/half.parquet")[..];
+        for (name, bytes, value, want) in [
+            ("empty", empty, 98_i64, 20),
+            ("empty", empty, 100, 20),
+            ("arrow", arrow, 98, 2),
+            ("arrow", arrow, 100, 20),
+            ("other", other, 98, 2),
+            ("other", other, 1000, 2),
+        ] {
+            let fixture = RangeFixture::new(bytes.to_vec());
+            let mut rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["n"],
+                RowDeletes::default(),
+                Some(&ScanPredicate::Eq {
+                    field: "n".into(),
+                    value: value.into(),
+                }),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            assert_eq!(found, want, "{name} {value}");
+        }
+    }
+
+    /// Only a filter that holds the bounds of its group decides, in a file
+    /// whose writer is known to put every value into it.
+    #[test]
+    fn a_bloom_filter_that_may_lack_values_does_not_decide() {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::bloom_filter::Sbbf;
+        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::properties::{BloomFilterPosition, EnabledStatistics, WriterProperties};
+        const GOOD: &str = "parquet-rs version 60.1.0";
+        #[derive(Clone, Copy)]
+        struct Case<'a> {
+            writer: &'a str,
+            statistics: bool,
+            /// Values the filters lack, by their place in the group.
+            lacks: &'a [i64],
+        }
+        // Group g of four has 4g, 4g + 20, up to 4g + 1,260, each in 32 rows,
+        // behind a column that has one value.
+        let value = |group: i64, place: i64| place * 20 + group * 4;
+        let file = |case: &Case| {
+            let a = Int64Array::from_iter_values((0..8192).map(|n| value(n / 2048, n % 64)));
+            let one = Int64Array::from_iter_values((0..8192).map(|_| 5));
+            let batch = RecordBatch::try_from_iter([
+                ("one", Arc::new(one) as ArrayRef),
+                ("a", Arc::new(a) as _),
+            ])
+            .unwrap();
+            let statistics = if case.statistics {
+                EnabledStatistics::Chunk
+            } else {
+                EnabledStatistics::None
+            };
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2048))
+                .set_dictionary_enabled(false)
+                .set_statistics_enabled(statistics)
+                .set_column_bloom_filter_enabled("a".into(), true)
+                .set_column_bloom_filter_max_ndv("a".into(), 128)
+                .set_column_bloom_filter_fpp("a".into(), 0.00001)
+                .set_bloom_filter_position(BloomFilterPosition::End)
+                .set_created_by(case.writer.to_owned())
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            let mut bytes = writer.into_inner().unwrap();
+            let metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
+                .unwrap();
+            for (group, columns) in (0..).zip(metadata.row_groups()) {
+                let start = columns.column(1).bloom_filter_offset().unwrap() as usize;
+                let length = columns.column(1).bloom_filter_length().unwrap() as usize;
+                let block = &mut bytes[start..start + length];
+                // The header is shorter than the smallest filter.
+                let bits = length - (1 << length.ilog2());
+                block[bits..].fill(0);
+                let mut filter = Sbbf::from_bytes(block).unwrap();
+                for place in (0..64).filter(|place| !case.lacks.contains(place)) {
+                    filter.insert(&value(group, place));
+                }
+                let mut changed = Vec::new();
+                filter.write(&mut changed).unwrap();
+                block.copy_from_slice(&changed);
+            }
+            RangeFixture::new(bytes)
+        };
+        let read = |fixture: &RangeFixture, value: i64| {
+            let mut rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["one", "a"],
+                RowDeletes::default(),
+                Some(&ScanPredicate::Eq {
+                    field: "a".into(),
+                    value: value.into(),
+                }),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            (rows.row_groups_pruned, found)
+        };
+        let check = |case: Case, decides: bool| {
+            let fixture = file(&case);
+            let name = (case.writer, case.statistics, case.lacks);
+            // 784 is in the second group alone, 778 in none. Both lie within
+            // the bounds of every group.
+            let (one, none) = if decides { (3, 4) } else { (0, 0) };
+            assert_eq!(read(&fixture, 784), (one, 32), "{name:?}");
+            assert_eq!(read(&fixture, 778), (none, 0), "{name:?}");
+        };
+        let good = Case {
+            writer: GOOD,
+            statistics: true,
+            lacks: &[],
+        };
+        let all: Vec<i64> = (0..64).collect();
+        for lacks in [&all[..], &[0, 39], &[63, 39]] {
+            check(Case { lacks, ..good }, false);
+        }
+        check(
+            Case {
+                statistics: false,
+                ..good
+            },
+            false,
+        );
+        check(good, true);
+        for writer in ["parquet-go version 18.7.0", "parquet-mr version 1.18.2", ""] {
+            check(Case { writer, ..good }, false);
+        }
+    }
+
     /// The Bloom filters of one column say nothing about the other part of an
     /// OR, and decide beside it below an AND.
     #[test]

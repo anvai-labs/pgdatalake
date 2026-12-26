@@ -121,7 +121,7 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 | The same in the footer | every column | row groups, by whole numbers, booleans, dates, timestamps, text and decimals |
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
 | Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | no |
-| Bloom filters | no | row groups of other writers' files, whole numbers only |
+| Bloom filters | no | row groups of files of the writers named in [02g](02g-predicate-evidence.md), whole numbers only |
 | Declared sort order | no | no |
 
 So page skipping needs no change of the writer. The library writes both page
@@ -171,7 +171,8 @@ and 2% more. Its receipt comes with that pull request.
    properties, and a local option for tables that have none.
 4. **The writer knows the reader's limits.** Both take them from one place. The
    writer leaves out a filter that is too large for its column, group by group.
-   The reader uses any valid filter within the limits, whoever wrote it.
+   The reader uses a filter within the limits if it trusts the writer
+   ([02g](02g-predicate-evidence.md)).
 5. **A sort order is declared only when the writer saw it hold.**
 
 ### Options

@@ -295,9 +295,36 @@ Require one span no larger than 64 KiB and at most one quarter of that
 column's compressed payload. These are conservative engineering limits,
 not measured optima. No offset-only header chase. Read once through the
 same authorized cache. Unsupported, noncanonical or truncated encodings
-retain the group. A denied or failed read fails the scan. A structurally
-valid but dishonest filter cannot be detected by probing it. Trust in the
-writer and immutable data is a prerequisite for using statistics.
+retain the group. A denied or failed read fails the scan.
+
+A well-formed filter can still lack values of its group, and would then
+lose rows. Two libraries wrote such filters, empty or half-filled: Arrow for Go
+18.3 to 18.7 for columns given as dictionary arrays, and
+`github.com/parquet-go/parquet-go` 0.31 to 0.32 for a column that outgrows its
+dictionary. The filters themselves do not show it. So a filter decides only
+when all of these hold, and otherwise its group is read:
+
+- The file names a writer whose filters of whole numbers were compared with
+  the values of its files, in a release from the first one found right:
+  `parquet-rs` 60.1.0, which writes ours, `parquet-cpp-arrow` 24.0.0, `DuckDB`
+  1.4.0 and Arrow for Go 18.8.0. A file without a name, or with one that cannot
+  be compared, is not trusted. A writer joins the list with such a comparison.
+- The filter holds both bounds of the group, which are values of it.
+
+Two libraries write right filters and are not on the list, because their files
+can hold filters that they copied from another writer, without a trace of its
+name. parquet-go does that when it writes a row group of another file.
+parquet-java does it in the command `trans-compression`, and when it merges files
+it can lose a name it recorded before. Files of Spark and Iceberg Java come from
+parquet-java, so their filters save no reads now.
+
+What remains is a wrong filter with both bounds in it, in a file that names a
+trusted writer: a tool copied it, a file takes a name that is not its own, or a
+later release breaks. `parquet-rs` can copy filters too. Its tool
+`parquet-concat` puts each behind its group, where this reader does not take
+them, but a program can choose otherwise. The name is not proof. Trust in the
+writer and immutable data stay a prerequisite for using statistics. For a
+foreign table `lakehouse.rowgroup_pruning = off` reads every group.
 
 Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
 in `src/backend/access/lakehouse/core`. Measured fixture counters below
