@@ -1,4 +1,4 @@
-//! Optional evidence for flat, signed integer membership. A missing or
+//! Optional evidence for flat membership of signed integers and of texts. A missing or
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
 use super::{ParquetMetaData, ParquetRangePath, RangedReader, StorageError};
 use anvai_io_contracts::predicate::ScanPredicate;
@@ -6,48 +6,101 @@ use arrow::datatypes::{DataType, Schema};
 use parquet::{basic::Type, bloom_filter::Sbbf, file::metadata::ColumnChunkMetaData};
 use std::ops::Range;
 
-const MAX_SPAN: u64 = 64 * 1024;
+/// One read of filters. Iceberg writers give each column 1 MiB in each group
+/// unless told otherwise, and a file has about four groups.
+const MAX_SPAN: u64 = 8 * 1024 * 1024;
 
+/// What the only group left must hold of the column, before a request that may
+/// save nothing else is worth it.
+const MIN_ONE_GROUP: u64 = 1024 * 1024;
+
+/// The values one of which a column must hold.
 enum Keys<'a> {
-    One(i64),
-    List(&'a [i64]),
+    Integers(Vec<i64>),
+    Texts(Vec<&'a str>),
 }
 
 impl Keys<'_> {
-    fn values(&self) -> &[i64] {
+    /// Whether the filters of this column can say anything about the keys.
+    fn physical(&self, stored: &DataType) -> Option<Type> {
+        match (self, stored) {
+            (Self::Integers(_), DataType::Int32) => Some(Type::INT32),
+            (Self::Integers(_), DataType::Int64) => Some(Type::INT64),
+            (Self::Texts(_), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
+                Some(Type::BYTE_ARRAY)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a group with this filter may hold one of the keys.
+    fn may_be_in(&self, filter: &Sbbf, physical: Type) -> bool {
         match self {
-            Self::One(n) => std::slice::from_ref(n),
-            Self::List(v) => v,
+            Self::Integers(keys) => keys.iter().any(|&n| match physical {
+                Type::INT32 => {
+                    i32::try_from(n).map_or(true, |v| filter.check(&v.to_le_bytes()[..]))
+                }
+                Type::INT64 => filter.check(&n.to_le_bytes()[..]),
+                _ => true,
+            }),
+            // The filter holds the bytes of the text without their length.
+            Self::Texts(keys) => keys.iter().any(|text| filter.check(text.as_bytes())),
         }
     }
 }
 
-fn membership(pred: &ScanPredicate) -> Option<(&str, Keys<'_>)> {
+/// The memberships that must all hold, each by itself, in their order.
+fn memberships<'a>(pred: &'a ScanPredicate, found: &mut Vec<(&'a str, Keys<'a>)>) {
     match pred {
-        ScanPredicate::PruningOnly(inner) => membership(inner),
-        ScanPredicate::And(parts) => parts.iter().find_map(membership),
-        ScanPredicate::Eq { field, value } => Some((field, Keys::One(value.as_i64()?))),
-        ScanPredicate::IntegerIn { field, keys } => Some((field, Keys::List(keys.values()))),
-        ScanPredicate::Or(_)
-        | ScanPredicate::IsNull { .. }
+        ScanPredicate::PruningOnly(inner) => memberships(inner, found),
+        ScanPredicate::And(parts) => parts.iter().for_each(|part| memberships(part, found)),
+        ScanPredicate::Eq { field, value } => found.extend(
+            value
+                .as_i64()
+                .map(|n| Keys::Integers(vec![n]))
+                .or_else(|| value.as_str().map(|text| Keys::Texts(vec![text])))
+                .map(|keys| (field.as_str(), keys)),
+        ),
+        ScanPredicate::IntegerIn { field, keys } => {
+            found.push((field, Keys::Integers(keys.values().to_vec())));
+        }
+        ScanPredicate::Or(parts) => found.extend(texts(parts)),
+        ScanPredicate::IsNull { .. }
         | ScanPredicate::NotNull { .. }
         | ScanPredicate::Lt { .. }
         | ScanPredicate::Le { .. }
         | ScanPredicate::Gt { .. }
-        | ScanPredicate::Ge { .. } => None,
+        | ScanPredicate::Ge { .. } => {}
     }
 }
 
-// Admit one bounded, packed run only. Avoid an extra round trip per group,
-// offsets without lengths, ambiguous intervals and mostly unrelated bytes.
+/// A list of texts, which comes as an OR of equalities on one column. Any
+/// other part would hold for rows the filters of that column know nothing of.
+fn texts(parts: &[ScanPredicate]) -> Option<(&str, Keys<'_>)> {
+    let ScanPredicate::Eq { field: column, .. } = parts.first()? else {
+        return None;
+    };
+    let keys = parts.iter().map(|part| match part {
+        ScanPredicate::Eq { field, value } if field == column => value.as_str(),
+        _ => None,
+    });
+    Some((column, Keys::Texts(keys.collect::<Option<_>>()?)))
+}
+
+// Admit one bounded read only: no round trip per group, no offsets without
+// lengths, no overlapping intervals. The filters of other columns may lie
+// between, for a writer puts those of one group side by side. What is read,
+// with all that lies between, is at most a quarter of what the column holds,
+// and no more than the host admits in one range: this read is optional.
 fn ranges(
     md: &ParquetMetaData,
     keep: &[usize],
     ordinal: usize,
     footer: u64,
     physical: Type,
+    ceiling: u64,
 ) -> Option<(Range<u64>, Vec<Range<usize>>)> {
-    if !(2..=1024).contains(&keep.len()) {
+    if !(1..=1024).contains(&keep.len()) {
         return None;
     }
     let mut start = 0;
@@ -65,15 +118,18 @@ fn ranges(
             start = offset;
             end = start;
         }
-        if offset < 4 || offset != end || length < 32 {
+        if offset < 4 || offset < end || length < 32 {
             return None;
         }
         end = offset.checked_add(length)?;
-        if end > footer || end - start > MAX_SPAN {
+        if end > footer || end - start > MAX_SPAN.min(ceiling) {
             return None;
         }
         payload = payload.checked_add(u64::try_from(column.compressed_size()).ok()?)?;
-        blocks.push((offset - start) as usize..(end - start) as usize);
+        blocks.push(usize::try_from(offset - start).ok()?..usize::try_from(end - start).ok()?);
+    }
+    if keep.len() == 1 && payload < MIN_ONE_GROUP {
+        return None;
     }
     ((end - start) * 4 <= payload).then_some((start..end, blocks))
 }
@@ -90,13 +146,13 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
     (encoded == data).then_some(bloom)
 }
 
-/// The writers whose filters of whole numbers were compared with the values of
-/// their files, by the name they give themselves, and the first release that
-/// was found right. Libraries whose files can hold copied filters of another
-/// writer without a trace are left out: `parquet-mr`, which is parquet-java,
-/// and `github.com/parquet-go/parquet-go`.
-const TRUSTED: [(&str, [u32; 3]); 4] = [
-    ("parquet-rs version ", [60, 1, 0]),
+/// The writers whose filters of whole numbers and of texts were compared with
+/// the values of their files, by the name they give themselves, and the first
+/// release that was found right. Libraries whose files can hold copied filters
+/// of another writer without a trace are left out: `parquet-rs`, which writes
+/// our files, `parquet-mr`, which is parquet-java, and
+/// `github.com/parquet-go/parquet-go`.
+const TRUSTED: [(&str, [u32; 3]); 3] = [
     ("parquet-cpp-arrow version ", [24, 0, 0]),
     ("DuckDB version v", [1, 4, 0]),
     // Arrow for Go left out the values of dictionary arrays before this.
@@ -137,21 +193,21 @@ pub(super) fn prune(
     pred: &ScanPredicate,
     keep: &mut Vec<usize>,
 ) -> Result<(), StorageError> {
-    let Some((field, keys)) = membership(pred) else {
-        return Ok(());
-    };
-    let Some(index) = names.iter().position(|n| !n.is_empty() && *n == field) else {
-        return Ok(());
-    };
-    let physical = match schema.field(index).data_type() {
-        DataType::Int32 => Type::INT32,
-        DataType::Int64 => Type::INT64,
-        _ => return Ok(()),
-    };
     let Some(&footer) = ranged.ahead.footer_start.get() else {
         return Ok(());
     };
-    let Some((span, blocks)) = ranges(md, keep, index, footer, physical) else {
+    let mut found = Vec::new();
+    memberships(pred, &mut found);
+    // One read at most: the first membership whose column has usable filters.
+    let ceiling = ranged.io.range_ceiling();
+    let Some((index, keys, physical, (span, blocks))) =
+        found.into_iter().find_map(|(field, keys)| {
+            let index = names.iter().position(|n| !n.is_empty() && *n == field)?;
+            let physical = keys.physical(schema.field(index).data_type())?;
+            let ranges = ranges(md, keep, index, footer, physical, ceiling)?;
+            Some((index, keys, physical, ranges))
+        })
+    else {
         return Ok(());
     };
     if !trusted(md.file_metadata().created_by()) {
@@ -168,21 +224,80 @@ pub(super) fn prune(
         else {
             return true;
         };
-        keys.values().iter().any(|&n| match physical {
-            Type::INT32 => i32::try_from(n).map_or(true, |v| filter.check(&v.to_le_bytes()[..])),
-            Type::INT64 => filter.check(&n.to_le_bytes()[..]),
-            _ => true,
-        })
+        keys.may_be_in(&filter, physical)
     });
     Ok(())
 }
 
+/// A writer whose filters decide, for tests that write with our library.
+#[cfg(test)]
+pub(crate) const TRUSTED_WRITER: &str = "DuckDB version v1.4.0";
+
 #[cfg(test)]
 mod tests {
-    use super::{decode, holds_bounds, trusted, ColumnChunkMetaData, Sbbf};
+    use super::*;
+    use parquet::file::metadata::{FileMetaData, RowGroupMetaData};
     use parquet::file::statistics::Statistics;
     use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
     use std::sync::Arc;
+
+    /// Groups of one text column of `payload` bytes each, whose filters of
+    /// `length` bytes lie one behind the other from byte 1,000 on.
+    fn file(groups: usize, length: i64, payload: i64) -> ParquetMetaData {
+        spaced(groups, length, length, payload)
+    }
+
+    /// The same with `step` bytes from the start of one filter to the next.
+    fn spaced(groups: usize, step: i64, length: i64, payload: i64) -> ParquetMetaData {
+        let message = parse_message_type("message m { optional binary t (UTF8); }").unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(message)));
+        let groups = (0..groups)
+            .map(|group| {
+                let column = ColumnChunkMetaData::builder(schema.column(0))
+                    .set_total_compressed_size(payload)
+                    .set_bloom_filter_offset(Some(1000 + group as i64 * step))
+                    .set_bloom_filter_length(Some(length as i32))
+                    .build()
+                    .unwrap();
+                RowGroupMetaData::builder(Arc::clone(&schema))
+                    .add_column_metadata(column)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        ParquetMetaData::new(FileMetaData::new(2, 0, None, None, schema, None), groups)
+    }
+
+    #[test]
+    fn one_read_of_filters_keeps_its_limits() {
+        const MIB: i64 = 1024 * 1024;
+        let read = |md: &ParquetMetaData, ceiling: u64| {
+            let keep: Vec<usize> = (0..md.num_row_groups()).collect();
+            ranges(md, &keep, 0, u64::MAX, Type::BYTE_ARRAY, ceiling)
+                .map(|(span, blocks)| (span.end - span.start, blocks.len()))
+        };
+        // Four filters of 1 MiB, the default of Iceberg writers, and eight.
+        assert_eq!(read(&file(4, MIB, 64 * MIB), u64::MAX), Some((4 << 20, 4)));
+        assert_eq!(read(&file(8, MIB, 64 * MIB), u64::MAX), Some((8 << 20, 8)));
+        assert_eq!(read(&file(9, MIB, 64 * MIB), u64::MAX), None);
+        // A quarter of the column, not a byte less.
+        assert_eq!(read(&file(4, MIB, 4 * MIB), u64::MAX), Some((4 << 20, 4)));
+        assert_eq!(read(&file(4, MIB, 4 * MIB - 1), u64::MAX), None);
+        // What the host admits in one range.
+        assert_eq!(read(&file(4, MIB, 64 * MIB), 4 << 20), Some((4 << 20, 4)));
+        assert_eq!(read(&file(4, MIB, 64 * MIB), (4 << 20) - 1), None);
+        // The only group needs a column of 1 MiB, more need none.
+        assert_eq!(read(&file(1, 32, MIB), u64::MAX), Some((32, 1)));
+        assert_eq!(read(&file(1, 32, MIB - 1), u64::MAX), None);
+        assert_eq!(read(&file(2, 32, 256), u64::MAX), Some((64, 2)));
+        assert_eq!(read(&file(1024, 32, MIB), u64::MAX), Some((32 << 10, 1024)));
+        assert_eq!(read(&file(1025, 32, MIB), u64::MAX), None);
+        // Other filters may lie between, but no two groups share a byte.
+        assert_eq!(read(&spaced(3, 96, 32, MIB), u64::MAX), Some((224, 3)));
+        assert_eq!(read(&spaced(3, 31, 32, MIB), u64::MAX), None);
+        assert_eq!(read(&spaced(3, 0, 32, MIB), u64::MAX), None);
+        assert_eq!(read(&spaced(2, -32, 32, MIB), u64::MAX), None);
+    }
 
     #[test]
     fn a_filter_needs_both_bounds_of_its_group() {
@@ -212,76 +327,10 @@ mod tests {
         assert!(!holds_bounds(&filter, &bare.unwrap()));
     }
 
-    /// The library that writes our files is trusted by its name. Its filters
-    /// hold every value: plain, from a dictionary, and behind one that grew
-    /// too large, for both widths and for dictionary arrays.
-    #[test]
-    fn the_library_puts_every_value_into_its_filters() {
-        use arrow::array::ArrayRef;
-        use arrow::compute::cast;
-        use arrow::datatypes::DataType;
-        use parquet::arrow::ArrowWriter;
-        use parquet::file::{metadata::ParquetMetaDataReader, properties::WriterProperties};
-        let values = arrow::array::Int64Array::from_iter(
-            (0..6000_i64).map(|n| (n % 7 != 0).then_some(n * 7919 % 3000 * 2 - 3000)),
-        );
-        let keyed = |kind| DataType::Dictionary(Box::new(DataType::Int32), Box::new(kind));
-        for (kind, dictionary, limit) in [
-            (DataType::Int64, false, 1 << 20),
-            (DataType::Int64, true, 1 << 20),
-            (DataType::Int64, true, 256),
-            (DataType::Int32, false, 1 << 20),
-            (DataType::Int32, true, 256),
-            (keyed(DataType::Int64), true, 1 << 20),
-            (keyed(DataType::Int64), true, 256),
-            (keyed(DataType::Int32), true, 256),
-        ] {
-            let case = format!("{kind} {dictionary} {limit}");
-            let column: ArrayRef = cast(&values, &kind).unwrap();
-            let batch = arrow::record_batch::RecordBatch::try_from_iter([("n", column)]).unwrap();
-            let properties = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(3000))
-                .set_dictionary_enabled(dictionary)
-                .set_dictionary_page_size_limit(limit)
-                .set_bloom_filter_enabled(true)
-                .set_bloom_filter_max_ndv(3000)
-                .build();
-            let mut writer =
-                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-            for start in (0..6000).step_by(500) {
-                writer.write(&batch.slice(start, 500)).unwrap();
-            }
-            let bytes = bytes::Bytes::from(writer.into_inner().unwrap());
-            let footer = ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes)
-                .unwrap();
-            let writer = footer.file_metadata().created_by();
-            assert!(trusted(writer), "{writer:?}");
-            assert_eq!(footer.num_row_groups(), 2, "{case}");
-            for (group, start) in footer.row_groups().iter().zip([0, 3000]) {
-                let column = group.column(0);
-                let from = column.bloom_filter_offset().unwrap() as usize;
-                let length = column.bloom_filter_length().unwrap() as usize;
-                let filter = decode(&bytes[from..from + length]).unwrap();
-                assert!(holds_bounds(&filter, column), "{case}");
-                let part = values.slice(start, 3000);
-                for value in part.iter().flatten() {
-                    let held = if column.column_type() == parquet::basic::Type::INT32 {
-                        filter.check(&i32::try_from(value).unwrap())
-                    } else {
-                        filter.check(&value)
-                    };
-                    assert!(held, "{case} {value}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn only_writers_known_to_be_right_are_trusted() {
         for (writer, right) in [
-            ("parquet-rs version 60.1.0", true),
-            ("parquet-rs version 60.0.0", false),
+            ("parquet-rs version 60.1.0", false),
             ("parquet-cpp-arrow version 24.0.0", true),
             ("parquet-cpp-arrow version 23.0.1", false),
             ("parquet-mr version 1.18.2 (build 0123abc)", false),
@@ -305,7 +354,7 @@ mod tests {
             ),
             ("some writer", false),
             ("", false),
-            ("a copy by parquet-rs version 60.1.0", false),
+            ("a copy by DuckDB version v1.4.0", false),
         ] {
             assert_eq!(trusted(Some(writer)), right, "{writer}");
         }

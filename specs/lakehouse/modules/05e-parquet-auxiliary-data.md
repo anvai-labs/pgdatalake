@@ -54,16 +54,16 @@ not a promise that it is built.
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
 | Null counts | yes | yes, a missing count is unknown | none |
 | Column index, offset index | yes | no | page skipping |
-| Bloom filters | no | whole numbers, up to 64 KiB in one read for a file | text and larger filters in the reader, then **R1**, **W2** |
+| Bloom filters | no | whole numbers and text, up to 8 MiB in one read for a file | **R1**, **W2** |
 | Sorting columns | no | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
 | Page checksums | no | no | the library cannot write them, and checking those of others needs a feature we do not build; integrity is a decision of its own |
 | Encoding statistics, size statistics and their histograms | yes | no | estimates and buffer sizes only |
 | Distinct counts | no | no | see "Not proposed" |
 
-"Text and larger filters" is reader work in progress: text beside whole numbers,
-and up to 8 MiB for the filters of one column in a file. It comes in a pull
-request of its own, and [02g](02g-predicate-evidence.md) states what is merged.
+[02g](02g-predicate-evidence.md) states which filters the reader takes and which
+it does not trust. They come from a short list of writers, and those of Spark
+and Iceberg Java are not among them.
 
 **Text is the largest gap for files of others.** The writer that Spark and
 Iceberg Java use, parquet-java, fills `min_value` and `max_value` and does not
@@ -96,7 +96,9 @@ wrote the footer, not who computed the bounds. parquet-java (`appendFile`,
 Rust library copy whole row groups with their bounds and put their own name on
 the file. A row group of Polars 1.32.3 copied by any of them has the wrong
 maximum under a name that writes right ones itself. So neither a list of faulty
-writers nor one of tested writers is safe.
+writers nor one of tested writers is safe. For Bloom filters 02g does use a list.
+It leaves out the libraries that copy, asks for both bounds in the filter, and
+names the risk that remains.
 
 A bound marked exact counts from any writer. That trusts the mark: Arrow C++
 24.0.0 marks the minimum of the last line above as exact, and our reader then
@@ -121,7 +123,7 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 | The same in the footer | every column | row groups, by whole numbers, booleans, dates, timestamps, text and decimals |
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
 | Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | no |
-| Bloom filters | no | row groups of files of the writers named in [02g](02g-predicate-evidence.md), whole numbers only |
+| Bloom filters | no | row groups of files of the writers named in [02g](02g-predicate-evidence.md), by whole numbers and text |
 | Declared sort order | no | no |
 
 So page skipping needs no change of the writer. The library writes both page
@@ -154,10 +156,10 @@ three, optimized build, other work on the machine). A column in order gains
 nothing: its bounds already decide. Filters on every column are therefore no
 option, and neither is a fixed size.
 
-What one saves was measured with the reader work in progress named above, on
-another file of 45.6 MB: an equality on a text that is in no group reads 3 ranges
-and 1.1 MB instead of 322 and 45.6 MB. One that is in every group reads one range
-and 2% more. Its receipt comes with that pull request.
+What one saves is in [02g](02g-predicate-evidence.md#implemented-optional-bloom-strategy):
+on a file of 45.6 MB an equality on a text that is in no group reads 3 ranges and
+1.1 MB instead of 127 and 45.6 MB. One that is in every group reads one range and
+2% more.
 
 ## Decision proposed
 
@@ -206,7 +208,9 @@ and a probe with an unpadded constant would be a false absence.
 ### Rules for a filter
 
 - **Place.** Behind the last row group. The library's default is behind each
-  group, which our reader does not use: the filters would lie one group apart.
+  group, so the filters lie one group apart. Our reader takes them from there
+  when a single group is left to ask about, and otherwise only if the groups
+  between are small enough for its one read.
 - **Size.** At most a quarter of the column's compressed payload in the same
   group, the limit of the reader. The library shrinks a filter to the values it
   holds. Decide after a group is encoded and before it is written: the library's
@@ -224,13 +228,12 @@ and a probe with an unpadded constant would be a false absence.
   statement. A larger `fpp` makes the filter smaller.
 - **Whole file.** No limit. The second review wrote a file with the default
   target of 128 MiB and a filter on `id` alone. It had 19 groups and 10.0 MB of
-  filters, more than the 8 MiB the reader work in progress takes in one read.
+  filters, more than the 8 MiB the reader takes in one read.
   The writer could stop at that sum, but another reader may use the rest, and
   ours can take a part, which is R1 below. W2 waits for it.
 - **One group.** A file with a single group gains from a filter only if the
-  reader asks for it. Today it asks when 2 to 1,024 groups are left after the
-  bounds. The reader work in progress also asks for a single one whose column
-  holds at least 1 MiB. Below that the filter is not read.
+  reader asks for it. It asks for a single one whose column holds at least
+  1 MiB. Below that the filter is not read.
 - **Memory.** Filters at the end stay in memory until the file closes. Charge
   them to the writer's bound, which 05d lists.
 - **Rollover.** The encoded size of the open file does not show them. Add them
@@ -301,7 +304,7 @@ counts as in order by its bytes alone.
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
 | R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
 | R2 | Dropped 2026-12-25: text bounds that are not marked exact, as described above | |
-| W2 | Bloom filters by property and option, with the rules above | R1 |
+| W2 | Bloom filters by property and option, with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) can take | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
 Reading the page indexes, to skip pages, is reader work independent of these
