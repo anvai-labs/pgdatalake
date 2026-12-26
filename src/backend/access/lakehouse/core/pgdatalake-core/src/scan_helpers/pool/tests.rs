@@ -640,12 +640,12 @@ fn group_overflow_invalidates_observation() {
         considered: u64::MAX,
         pruned: 1,
     };
-    let stats = PruningStats::default().opened(groups, 0).unwrap();
-    assert!(stats.opened(groups, 0).is_none());
+    let stats = PruningStats::default().opened(groups, 0, 0).unwrap();
+    assert!(stats.opened(groups, 0, 0).is_none());
     let stats = PruningStats::default()
-        .opened(RowGroupStats::default(), u64::MAX)
+        .opened(RowGroupStats::default(), 0, u64::MAX)
         .unwrap();
-    assert!(stats.opened(RowGroupStats::default(), 1).is_none());
+    assert!(stats.opened(RowGroupStats::default(), 0, 1).is_none());
 }
 
 #[test]
@@ -919,7 +919,7 @@ fn permitted(
             // A file continues a scan once a row is out. Before that the
             // files run one at a time, so no other can emit in between.
             assert_eq!(continued, row_out.load(Ordering::SeqCst));
-            opened(RowGroupStats::default(), 0);
+            opened(RowGroupStats::default(), 0, 0);
             run(file, &mut |batch| {
                 row_out.store(true, Ordering::SeqCst);
                 emit(batch)
@@ -973,7 +973,7 @@ fn opening_after(sent: &'static [u64], room: usize, after: fn(u64) -> u64) -> Sc
                 token.check()?;
                 thread::sleep(Duration::from_millis(1));
             }
-            opened(RowGroupStats::default(), 0);
+            opened(RowGroupStats::default(), 0, 0);
             for start in 0..sent[file as usize] {
                 emit(batch(file, start))?;
             }
@@ -1095,7 +1095,7 @@ fn small_files_during_a_long_open(workers: usize, permits: u32, full: u64) -> (S
                 token.check()?;
                 thread::sleep(Duration::from_millis(1));
             }
-            opened(RowGroupStats::default(), 0);
+            opened(RowGroupStats::default(), 0, 0);
             if file < full {
                 emit(batch(file, 0))?;
             }
@@ -1205,7 +1205,7 @@ fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -
             most.fetch_max(opening.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             thread::sleep(Duration::from_micros(500 + 700 * (file % 3)));
             opening.fetch_sub(1, Ordering::SeqCst);
-            opened(RowGroupStats::default(), 0);
+            opened(RowGroupStats::default(), 0, 0);
             if file < full {
                 emit(batch(file, 0))?;
             }
@@ -1611,7 +1611,7 @@ fn a_file_without_a_match_continues_the_scan() {
         Some(plan),
         move |file, continued, opened, _| {
             log.lock().unwrap().push(continued);
-            opened(RowGroupStats::default(), 0);
+            opened(RowGroupStats::default(), 0, 0);
             Ok(file == 1)
         },
         spawn,

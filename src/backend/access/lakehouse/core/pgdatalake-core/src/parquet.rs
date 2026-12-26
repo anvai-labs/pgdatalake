@@ -20,7 +20,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 
 use crate::stat_bounds::be_signed;
@@ -76,6 +76,7 @@ const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usiz
 #[cfg(feature = "host-integration")]
 mod batch_parts;
 mod membership;
+mod pages;
 #[cfg(test)]
 pub(crate) use membership::TRUSTED_WRITER;
 mod row_filter;
@@ -497,7 +498,7 @@ impl RangedReader {
 
     fn observe_declared_footer(&self, footer: &crate::read_parallel::ParquetFooter) {
         self.observe_footer(footer.file_len, &footer.bytes);
-        if self.io.read_coalescing && !footer.prefix.is_empty() {
+        if !footer.prefix.is_empty() {
             if let Some(&end) = self.ahead.footer_start.get() {
                 *self.ahead.footer_prefix.lock().unwrap() = Some(ReadWindow {
                     start: end - footer.prefix.len() as u64,
@@ -2214,22 +2215,24 @@ fn rg_json_val(v: &serde_json::Value) -> Option<RgVal> {
     })
 }
 
-fn rg_bounds(
+/// The column of a condition, whose statistics are those of the rows to judge.
+/// An empty name marks an unavailable field in the pruning map.
+fn rg_column<'a>(
     field: &str,
-    rg: &parquet::file::metadata::RowGroupMetaData,
+    rg: &'a parquet::file::metadata::RowGroupMetaData,
     names: &[&str],
-) -> Option<(RgVal, RgVal)> {
+) -> Option<&'a ColumnChunkMetaData> {
+    let index = names.iter().position(|n| !n.is_empty() && *n == field)?;
+    rg.columns().get(index)
+}
+
+fn rg_bounds(column: &ColumnChunkMetaData) -> Option<(RgVal, RgVal)> {
     use parquet::basic::{ConvertedType, LogicalType};
     use parquet::file::statistics::Statistics;
-    // An empty name marks an unavailable field in the pruning map.
-    let idx = names.iter().position(|n| !n.is_empty() && *n == field)?;
-    if idx >= rg.columns().len() {
-        return None;
-    }
-    let st = rg.column(idx).statistics()?;
+    let st = column.statistics()?;
     // The host may read the column as another type: a decimal, binary or uuid
     // value as text, say. Bytes order text only in a text column.
-    let column = rg.column(idx).column_descr();
+    let column = column.column_descr();
     let (logical, converted) = (column.logical_type_ref(), column.converted_type());
     let is_text = matches!(logical, Some(LogicalType::String)) || converted == ConvertedType::UTF8;
     // parquet 60: min/max are Option (absent stats = Unknown); pruning
@@ -2303,35 +2306,18 @@ fn rg_bounds(
     })
 }
 
-fn rg_column_is_date(
-    field: &str,
-    rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
-) -> bool {
+fn rg_column_is_date(column: &ColumnChunkMetaData) -> bool {
     use parquet::basic::{ConvertedType, LogicalType};
-    let index = names.iter().position(|name| *name == field);
-    let column = index.and_then(|index| rg.columns().get(index));
-    column
-        .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)
-        .is_some_and(|column| {
-            matches!(column.logical_type_ref(), Some(LogicalType::Date))
-                || column.converted_type() == ConvertedType::DATE
-        })
+    let column = column.column_descr();
+    matches!(column.logical_type_ref(), Some(LogicalType::Date))
+        || column.converted_type() == ConvertedType::DATE
 }
 
 /// The unit in which the file counts a column it stores as a timestamp, and
 /// `None` for any other column.
-fn rg_timestamp_unit(
-    field: &str,
-    rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
-) -> Option<TimeUnit> {
+fn rg_timestamp_unit(column: &ColumnChunkMetaData) -> Option<TimeUnit> {
     use parquet::basic::{ConvertedType, LogicalType};
-    let column = names
-        .iter()
-        .position(|name| *name == field)
-        .and_then(|index| rg.columns().get(index))
-        .map(parquet::file::metadata::ColumnChunkMetaData::column_descr)?;
+    let column = column.column_descr();
     match column.logical_type_ref() {
         Some(LogicalType::Timestamp(parquet::basic::TimeType { unit, .. })) => Some(match unit {
             TimeUnit::MILLIS => TimeUnit::MILLIS,
@@ -2348,16 +2334,8 @@ fn rg_timestamp_unit(
 
 /// The scale in which the file counts a column it stores as a decimal, and
 /// `None` for any other column.
-fn rg_decimal_scale(
-    field: &str,
-    rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
-) -> Option<u32> {
+fn rg_decimal_scale(column: &ColumnChunkMetaData) -> Option<u32> {
     use parquet::basic::{ConvertedType, LogicalType};
-    let column = names
-        .iter()
-        .position(|name| *name == field)
-        .and_then(|index| rg.columns().get(index))?;
     let declared = column.column_descr();
     let scale = match declared.logical_type_ref() {
         Some(LogicalType::Decimal(parquet::basic::DecimalType { scale, .. })) => *scale,
@@ -2367,21 +2345,21 @@ fn rg_decimal_scale(
     u32::try_from(scale).ok()
 }
 
-/// Leaf conjunct vs one row group's statistics (three-valued).
+/// Leaf conjunct vs the statistics of one column (three-valued).
 fn rg_leaf_truth(
-    field: &str,
     op: &str,
     value: &serde_json::Value,
-    rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
+    column: Option<&ColumnChunkMetaData>,
 ) -> RgTruth {
+    let Some(column) = column else {
+        return RgTruth::Unknown;
+    };
     if let Some(decimal) = anvai_io_contracts::predicate::decimal_literal(value) {
         // The constant counts on the scale the column names, or the leaf says
         // nothing.
-        let (Some(scale), Some((RgVal::W(lo), RgVal::W(hi)))) = (
-            rg_decimal_scale(field, rg, names),
-            rg_bounds(field, rg, names),
-        ) else {
+        let (Some(scale), Some((RgVal::W(lo), RgVal::W(hi)))) =
+            (rg_decimal_scale(column), rg_bounds(column))
+        else {
             return RgTruth::Unknown;
         };
         let Some(wanted) = decimal.on_scale(scale) else {
@@ -2394,7 +2372,7 @@ fn rg_leaf_truth(
             &RgVal::W(hi),
         ));
     }
-    let unit = rg_timestamp_unit(field, rg, names);
+    let unit = rg_timestamp_unit(column);
     // A plain number counts microseconds for such a column, as it does for the
     // bounds of a file.
     let micros = anvai_io_contracts::predicate::timestamp_literal(value)
@@ -2403,8 +2381,7 @@ fn rg_leaf_truth(
         // The host gives a stored value to PostgreSQL in microseconds, and cuts
         // a nanosecond value toward zero. That keeps the smaller values first,
         // so the least and the most it can give lie at the two bounds.
-        let (Some(unit), Some((RgVal::I(lo), RgVal::I(hi)))) = (unit, rg_bounds(field, rg, names))
-        else {
+        let (Some(unit), Some((RgVal::I(lo), RgVal::I(hi)))) = (unit, rg_bounds(column)) else {
             return RgTruth::Unknown;
         };
         let host = |stored: i64| match unit {
@@ -2421,11 +2398,11 @@ fn rg_leaf_truth(
     }
     let date = date_literal(value);
     let value = date.map_or_else(|| rg_json_val(value), |day| Some(RgVal::I(day.into())));
-    let (Some(v), Some((min, max))) = (value, rg_bounds(field, rg, names)) else {
+    let (Some(v), Some((min, max))) = (value, rg_bounds(column)) else {
         return RgTruth::Unknown;
     };
     // A date constant says nothing about a column of plain numbers.
-    if date.is_some() && !rg_column_is_date(field, rg, names) {
+    if date.is_some() && !rg_column_is_date(column) {
         return RgTruth::Unknown;
     }
     truth_of(rg_interval_satisfies(op, &v, &min, &max))
@@ -2442,25 +2419,15 @@ fn truth_of(holds: Option<bool>) -> RgTruth {
 /// Can a row group hold a row whose `field` is NULL, or one where it is not?
 /// A writer that gives no count decides nothing. The caller admits only files
 /// of flat columns, where each row has one value or NULL.
-fn rg_null_truth(
-    field: &str,
-    want_null: bool,
-    rg: &parquet::file::metadata::RowGroupMetaData,
-    names: &[&str],
-) -> RgTruth {
-    let nulls = names
-        .iter()
-        .position(|name| !name.is_empty() && *name == field)
-        .and_then(|index| rg.columns().get(index))
-        .and_then(parquet::file::metadata::ColumnChunkMetaData::statistics)
+fn rg_null_truth(want_null: bool, column: Option<&ColumnChunkMetaData>, rows: i64) -> RgTruth {
+    let nulls = column
+        .and_then(ColumnChunkMetaData::statistics)
         .and_then(parquet::file::statistics::Statistics::null_count_opt)
         .and_then(|nulls| i64::try_from(nulls).ok());
     match nulls {
-        Some(nulls) if nulls <= rg.num_rows() => truth_of(Some(if want_null {
-            nulls > 0
-        } else {
-            nulls < rg.num_rows()
-        })),
+        Some(nulls) if nulls <= rows => {
+            truth_of(Some(if want_null { nulls > 0 } else { nulls < rows }))
+        }
         _ => RgTruth::Unknown,
     }
 }
@@ -2500,23 +2467,42 @@ fn rg_pred_truth(
             }
             t
         }
-        P::IsNull { field } => rg_null_truth(field, true, rg, names),
-        P::NotNull { field } => rg_null_truth(field, false, rg, names),
-        P::IntegerIn { field, keys } => {
-            let Some((RgVal::I(lo), RgVal::I(hi))) = rg_bounds(field, rg, names) else {
+        P::IsNull { field }
+        | P::NotNull { field }
+        | P::IntegerIn { field, .. }
+        | P::Eq { field, .. }
+        | P::Lt { field, .. }
+        | P::Le { field, .. }
+        | P::Gt { field, .. }
+        | P::Ge { field, .. } => {
+            rg_condition_truth(pred, rg_column(field, rg, names), rg.num_rows())
+        }
+    }
+}
+
+/// One condition on one column against the statistics of `rows` rows: those of
+/// a row group, or of a page. An AND or OR is for the caller.
+fn rg_condition_truth(
+    pred: &ScanPredicate,
+    column: Option<&ColumnChunkMetaData>,
+    rows: i64,
+) -> RgTruth {
+    use ScanPredicate as P;
+    match pred {
+        P::IsNull { .. } => rg_null_truth(true, column, rows),
+        P::NotNull { .. } => rg_null_truth(false, column, rows),
+        P::IntegerIn { keys, .. } => {
+            let Some((RgVal::I(lo), RgVal::I(hi))) = column.and_then(rg_bounds) else {
                 return RgTruth::Unknown;
             };
-            if keys.overlaps(lo, hi) {
-                RgTruth::Match
-            } else {
-                RgTruth::NoMatch
-            }
+            truth_of(Some(keys.overlaps(lo, hi)))
         }
-        P::Eq { field, value } => rg_leaf_truth(field, "eq", value, rg, names),
-        P::Lt { field, value } => rg_leaf_truth(field, "lt", value, rg, names),
-        P::Le { field, value } => rg_leaf_truth(field, "le", value, rg, names),
-        P::Gt { field, value } => rg_leaf_truth(field, "gt", value, rg, names),
-        P::Ge { field, value } => rg_leaf_truth(field, "ge", value, rg, names),
+        P::Eq { value, .. } => rg_leaf_truth("eq", value, column),
+        P::Lt { value, .. } => rg_leaf_truth("lt", value, column),
+        P::Le { value, .. } => rg_leaf_truth("le", value, column),
+        P::Gt { value, .. } => rg_leaf_truth("gt", value, column),
+        P::Ge { value, .. } => rg_leaf_truth("ge", value, column),
+        P::And(_) | P::Or(_) | P::PruningOnly(_) => RgTruth::Unknown,
     }
 }
 
@@ -3214,6 +3200,9 @@ pub struct ParquetRows {
     /// flat 1:1)
     pub(crate) row_groups_pruned: usize,
     pub(crate) row_groups_total: usize,
+    /// Rows left unread by the bounds of their pages, those of whole groups
+    /// not among them.
+    pub(crate) page_rows_skipped: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
     /// The file gave a row, whether or not a condition or a delete drops it.
@@ -3316,6 +3305,7 @@ impl ParquetRows {
             projection_len: 1,
             row_groups_pruned: 0,
             row_groups_total: 0,
+            page_rows_skipped: 0,
             row_filter: None,
             num_rows_in_current: 0,
             read_rows: false,
@@ -3869,6 +3859,12 @@ impl ParquetRows {
         // The first bulk file, like a later file, has no consumed prefixes.
         // Charge each touching run against the existing window budget.
         let prefix = ranged.ahead.footer_prefix.lock().unwrap().take();
+        let tail = prefix
+            .as_ref()
+            .filter(|_| predicate.is_some())
+            .map(|prefix| (prefix.start, prefix.bytes.clone()));
+        let page_projection = predicate.filter(|_| !budgeted).map(|_| proj_mask.clone());
+        let mut page_choice = None;
         if (io.continued_file || io.read_window_growth == ReadWindowGrowth::Bulk)
             && io.read_coalescing
             && eligible
@@ -4001,12 +3997,24 @@ impl ParquetRows {
                 if !budgeted {
                     membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
                 }
+                if let Some(mask) = &page_projection {
+                    let options =
+                        ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+                    let question = pages::Question::new(md, mask, &names, pred, &keep);
+                    page_choice = question.choose(&ranged, options, tail)?;
+                    if let Some(choice) = &page_choice {
+                        keep.clone_from(&choice.groups);
+                    }
+                }
                 single_selected_group = match keep.as_slice() {
                     [index] => Some(*index),
                     _ => None,
                 };
                 row_groups_pruned = md.num_row_groups() - keep.len();
-                if row_groups_pruned > 0 {
+                if let Some(choice) = &page_choice {
+                    selected_rows = Some(choice.positions());
+                    builder.with_row_groups(keep)
+                } else if row_groups_pruned > 0 {
                     selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
                     if continued_projection.is_some() {
                         kept_groups = Some(keep.clone());
@@ -4044,7 +4052,10 @@ impl ParquetRows {
                         group_index,
                     )
                 });
-        let batches: BatchReader = if let Some(read) = coalesced {
+        let page_rows_skipped = page_choice.as_ref().map_or(0, |choice| choice.skipped);
+        let batches: BatchReader = if let Some((choice, mask)) = page_choice.zip(page_projection) {
+            choice.read(&ranged, mask)?
+        } else if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
             let mut reader: BatchReader = if let Some(continued) = continued {
@@ -4207,6 +4218,7 @@ impl ParquetRows {
             eq_col_indices,
             row_groups_pruned,
             row_groups_total,
+            page_rows_skipped,
             row_filter,
             null_columns,
             null_schema,
@@ -4279,6 +4291,7 @@ impl ParquetRows {
             _projection_credit: ExecutionPermit::Free,
             row_groups_pruned: 0,
             row_groups_total: 0,
+            page_rows_skipped: 0,
             row_filter: None,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
@@ -8449,7 +8462,8 @@ mod tests {
         let group = reader.metadata().row_group(0);
         let schema = batch.schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        let truth = |field: &str, op, value| rg_leaf_truth(field, op, &value, group, &names);
+        let truth =
+            |field: &str, op, value| rg_leaf_truth(op, &value, rg_column(field, group, &names));
 
         for field in ["binary", "uuid", "wide", "long", "short"] {
             for op in ["eq", "lt", "le", "gt", "ge"] {
@@ -8657,7 +8671,7 @@ mod tests {
                 .build()
                 .unwrap();
             let value = serde_json::json!({ "decimal": text });
-            rg_leaf_truth("amount", op, &value, &group, &["amount"])
+            rg_leaf_truth(op, &value, rg_column("amount", &group, &["amount"]))
         };
         let bytes = |data: &[u8]| Some(ByteArray::from(data.to_vec()));
         // -1.00 to 5.00
@@ -8745,7 +8759,7 @@ mod tests {
         }
         let truth = |field: &str, op, micros: i64| {
             let moment = serde_json::json!({ "timestamp": micros });
-            rg_leaf_truth(field, op, &moment, group, &names)
+            rg_leaf_truth(op, &moment, rg_column(field, group, &names))
         };
         let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
         assert_eq!(truth("milli", "ge", 1_000_000), yes);
@@ -9292,18 +9306,18 @@ mod pos_delete_applicability_tests {
     const _: () =
         assert!(HELD_RESPONSE.as_secs() < crate::storage::transport::REQUEST_TIMEOUT.as_secs());
 
-    struct RangeFixture {
+    pub(super) struct RangeFixture {
         server: std::sync::Arc<tiny_http::Server>,
         worker: Option<std::thread::JoinHandle<()>>,
         ranges: std::sync::Arc<std::sync::Mutex<Vec<std::ops::Range<usize>>>>,
         fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deny_next_head: Arc<std::sync::atomic::AtomicBool>,
         held_ranges: Arc<Mutex<VecDeque<HeldRange>>>,
-        io: StorageIo,
+        pub(super) io: StorageIo,
     }
 
     impl RangeFixture {
-        fn new(payload: Vec<u8>) -> Self {
+        pub(super) fn new(payload: Vec<u8>) -> Self {
             use std::io::Write;
             use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9432,7 +9446,7 @@ mod pos_delete_applicability_tests {
             }
         }
 
-        fn ranges(&self) -> Vec<std::ops::Range<usize>> {
+        pub(super) fn ranges(&self) -> Vec<std::ops::Range<usize>> {
             self.ranges.lock().unwrap().clone()
         }
 

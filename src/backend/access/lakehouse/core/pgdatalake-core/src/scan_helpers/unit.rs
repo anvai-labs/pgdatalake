@@ -163,7 +163,8 @@ impl HelperPlan {
         file: u64,
         emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        self.run_admitted(file, false, |_, _| {}, emit).map(|_| ())
+        self.run_admitted(file, false, |_, _, _| {}, emit)
+            .map(|_| ())
     }
 
     /// Whether the file gave rows but none of them was left to emit: a caller
@@ -172,7 +173,7 @@ impl HelperPlan {
         &self,
         file: u64,
         continued: bool,
-        opened: impl FnOnce(RowGroupStats, u64),
+        opened: impl FnOnce(RowGroupStats, u64, u64),
         mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<bool, UnitError> {
         // The cursor is local to the unwind boundary and is never resumed.
@@ -197,7 +198,7 @@ impl HelperPlan {
                 considered: rows.row_groups_total as u64,
                 pruned: rows.row_groups_pruned as u64,
             };
-            opened(groups, self.read.task_bytes(file));
+            opened(groups, rows.page_rows_skipped, self.read.task_bytes(file));
             let mut emitted = false;
             loop {
                 self.token.check()?;
@@ -305,7 +306,7 @@ mod tests {
             let failed = plan.run_admitted(
                 0,
                 false,
-                |_, _| {
+                |_, _, _| {
                     available = Some(credit.free());
                     panic!("abort after open");
                 },
@@ -320,7 +321,7 @@ mod tests {
                 plan.run_admitted(
                     0,
                     false,
-                    |_, _| {
+                    |_, _, _| {
                         opened = Some(credit.free());
                         plan.token().cancel();
                     },

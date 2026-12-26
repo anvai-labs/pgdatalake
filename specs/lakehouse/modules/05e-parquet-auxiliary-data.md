@@ -53,7 +53,7 @@ not a promise that it is built.
 | The same, floating point | yes, in the IEEE 754 total order | no | the reader must know the order and the count of NaN, and keep the group of a file without them |
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
 | Null counts | yes | yes, a missing count is unknown | none |
-| Column index, offset index | yes | no | page skipping |
+| Column index, offset index | yes | whole numbers, booleans, dates, timestamps and decimals stored as integers; of every other type the null counts | bounds of text pages |
 | Bloom filters | no | whole numbers and text, up to 8 MiB in one read for a file | **R1**, **W2** |
 | Sorting columns | no | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
@@ -122,12 +122,13 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 | Minimum and maximum in the manifest | whole numbers, floats, dates, times, timestamps and text; not booleans, decimals, binary or UUID | files, by whole numbers, dates, timestamps and text |
 | The same in the footer | every column | row groups, by whole numbers, booleans, dates, timestamps, text and decimals |
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
-| Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | no |
+| Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | pages, by whole numbers, booleans, dates, timestamps and decimals stored as integers, and by null counts |
 | Bloom filters | no | row groups of files of the writers named in [02g](02g-predicate-evidence.md), by whole numbers and text |
 | Declared sort order | no | no |
 
-So page skipping needs no change of the writer. The library writes both page
-indexes unless told not to, and only our reader ignores them.
+So [page skipping](02g-predicate-evidence.md#implemented-page-skipping) needed
+no change of the writer. The library writes both page indexes unless told not
+to.
 
 The writer takes three [Iceberg properties](05d-parquet-emission.md#policy)
 and passes over the ones for Bloom filters without a word. A table whose owner
@@ -307,10 +308,10 @@ counts as in order by its bytes alone.
 | W2 | Bloom filters by property and option, with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) can take | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
-Reading the page indexes, to skip pages, is reader work independent of these
-steps. The column index has no exact marks at all, so the bounds of text pages
-have the same problem as those above. Page skipping starts with whole numbers,
-booleans, dates and timestamps, and text needs an answer of its own first.
+Reading the page indexes, to skip pages, was reader work independent of these
+steps ([02g](02g-predicate-evidence.md#implemented-page-skipping)). The column
+index has no exact marks at all, so the bounds of text pages have the same
+problem as those above, and text needs an answer of its own first.
 
 ## Acceptance
 

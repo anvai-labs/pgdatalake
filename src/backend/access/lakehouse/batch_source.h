@@ -48,6 +48,7 @@ typedef struct LakehouseBatchOpens
 	uint64		bytes;			/* file sizes in the table's manifests */
 	uint64		groups;
 	uint64		groups_pruned;	/* hidden by their statistics */
+	uint64		page_rows_skipped;	/* hidden by those of their pages */
 } LakehouseBatchOpens;
 
 /* Who reads the current pass. */

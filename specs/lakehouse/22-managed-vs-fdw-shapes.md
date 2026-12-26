@@ -202,7 +202,7 @@ the module includes no face's header.
 |---|---|---|
 | the files the snapshot lists, data and delete files, before pruning, and how many of them manifest pruning dropped | `Iceberg files examined`, then `Iceberg files pruned` when something was pruned | `Lakehouse Files Examined`, `Lakehouse Files Pruned` (at zero too) |
 | the task count | `Iceberg scan tasks` | `Lakehouse Scan Tasks` |
-| the run's rescans and row groups, under ANALYZE | `Iceberg rescan calls`, `Iceberg row groups examined`, `Iceberg row groups pruned` | nothing |
+| the run's rescans and row groups, under ANALYZE | `Iceberg rescan calls`, `Iceberg row groups examined`, `Iceberg row groups pruned`, and `Iceberg rows skipped by page` when there are any | nothing |
 | the runtime join filter | `Iceberg retried empty bound probe`, `Iceberg observed join keys`, `Iceberg completed join bound`, `Iceberg files skipped by join` | the same four, in another order |
 | the projected columns | `Lakehouse Projection`: the names as a JSON array and then the number of columns in brackets, or, on the foreign face only, `(all columns)` and the number when the plan names none | `Lakehouse Projected Columns`, the number alone |
 

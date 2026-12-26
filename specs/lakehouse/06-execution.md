@@ -540,7 +540,8 @@ Iceberg Scan on analytics.events  (snapshot 8995…317, branch main)
 There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 "indexes" for the planner:
 - **partition columns** (planner-aware, auto-detected from spec),
-- **Parquet column statistics** (NDV/min/max/null-count),
+- **Parquet column statistics** (NDV/min/max/null-count), and the bounds of
+  single pages ([02g](modules/02g-predicate-evidence.md#implemented-page-skipping)),
 - **Iceberg SortOrder** (range-scan benefit, merge-friendly compaction),
 - **Parquet Bloom filters** in the data file, for equality on whole numbers
   and text

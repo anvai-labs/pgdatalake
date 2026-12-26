@@ -188,7 +188,7 @@ ordinary path's reliance on the partition status of the data file alone.
 | Null and value counts | IS NULL when the null count is zero, IS NOT NULL when every row is null | A missing count, a nested column or a column the file lacks keeps the file or group |
 | Distinct count, histograms, sampled summaries, HLL | Cost estimates only | Never exclude a candidate from an estimate |
 | Optional split-block Bloom | Equality or positive IN with every key definitely absent | Any possible hit, unsupported hash or physical representation, unavailable or over-budget block retains coverage |
-| Optional column and offset indexes | Future page exclusion with a matching row interval for every projected leaf | Missing half, malformed offsets, unknown row boundaries or incompatible deletes keep whole groups |
+| Optional column and offset indexes | Page exclusion with a matching row interval for every projected leaf ([rules](#implemented-page-skipping)) | Missing half, malformed offsets, unknown row boundaries or incompatible deletes keep whole groups |
 | Dictionary and encoding statistics | Future negative membership when all non-null data pages use the complete dictionary | Any fallback or unknown encoding keeps the group |
 | Delete vectors, equality and position deletes | Required visibility evidence | Missing or inconsistent required evidence is an error, never an optimization miss |
 
@@ -284,6 +284,62 @@ this release. Never skip a required decoder because a feature is new.
    [DataFusion pruning](https://datafusion.apache.org/blog/2025/03/20/parquet-pruning/)
    and [filter pushdown](https://datafusion.apache.org/blog/2025/03/21/parquet-pushdown/)
    describe complementary mechanisms. Benchmark them separately.
+
+### Implemented page skipping
+
+After the row groups are chosen, the reader may leave out pages of those that
+are left. Each part of the condition names the rows whose pages it cannot rule
+out. An `AND` keeps what all its parts keep and an `OR` what any part keeps, so
+the pages of two columns need not end at the same row. A part on a column
+without a usable index, or on one the file lacks, keeps every row. A page is
+judged by the rules of a row group, with the statistics of that page alone. A
+page of NULLs alone fails every comparison.
+
+The bounds decide for whole numbers, booleans, dates, timestamps and decimals
+stored as integers. The column index has no mark for a shortened bound, so of
+text and every other type only the null counts decide.
+
+An index decides only when it agrees with the footer. Otherwise its column keeps
+every row, or, when the places of the pages are wrong, the file is read as
+before:
+
+- the pages lie in their column one behind the other, and their rows ascend
+  from 0 to the end of the group;
+- the least and the greatest bound of all pages are the exact ones of the group;
+- the null counts add up to that of the group, and a page is marked as NULLs
+  alone exactly when it counts as many as it has rows.
+
+A wrong bound inside those of its group passes these checks. As for every
+statistic, trust in the writer stays a prerequisite.
+
+The indexes often come with the footer, whose last 16 KiB are one read.
+Otherwise one read brings them, of at most 1 MiB, one sixteenth of the
+compressed payload of the projection, and the largest range the host admits.
+Pages are left out only when that saves at least half of the rows of the groups
+that are left, and when the pages wanted of each group take at most 16 MiB, as
+they are held together. Pages up to 64 KiB apart come in one read of at most
+8 MiB. Scan helpers with a memory budget read whole groups. A row keeps its
+position in the file, by which deletes apply.
+
+Rows left out this way count as pruned where a runtime join filter must not
+take a scan for an empty table. `EXPLAIN (ANALYZE)` shows them as
+`Iceberg rows skipped by page`, when there are any. On a foreign table
+`lakehouse.rowgroup_pruning = off` turns page skipping off too.
+
+One file of 42 MB from PyArrow 27, four groups of 262,144 rows, five `bigint`
+columns, once with page indexes and once without. `SELECT *`, serial, no instance
+cache, a server on the same machine, the median of three runs:
+
+| Condition | GETs, no indexes | MB | ms | GETs, indexes | MB | ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| one value, ordered column | 32 | 10.5 | 32 | 8 | 0.8 | 7 |
+| 10,486 values, ordered column | 32 | 10.5 | 32 | 8 | 1.6 | 9 |
+| 104,858 values, ordered column, more than half of its group | 32 | 10.5 | 37 | 33 | 10.5 | 38 |
+| one value, roughly ordered column | 32 | 10.5 | 34 | 8 | 1.6 | 9 |
+| one value, column without order | 107 | 42.0 | 99 | 108 | 42.0 | 96 |
+| `EXISTS`, found at once | 4 | 0.17 | 4 | 5 | 0.18 | 5 |
+
+Where nothing can be left out, the read of the indexes is lost.
 
 ### Implemented optional Bloom strategy
 

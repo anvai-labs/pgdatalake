@@ -24,6 +24,8 @@ lakehouse_scan_report_explain_counts(const LakehouseScanReport *report,
 	{
 		ExplainPropertyUInteger("Iceberg row groups examined", NULL, report->row_groups_examined, es);
 		ExplainPropertyUInteger("Iceberg row groups pruned", NULL, report->row_groups_pruned, es);
+		if (report->page_rows_skipped > 0)
+			ExplainPropertyUInteger("Iceberg rows skipped by page", NULL, report->page_rows_skipped, es);
 	}
 }
 
@@ -110,6 +112,7 @@ lakehouse_scan_report_source(LakehouseScanReport *report,
 	report->opened_bytes = source->opens.bytes;
 	report->row_groups_examined = source->opens.groups;
 	report->row_groups_pruned = source->opens.groups_pruned;
+	report->page_rows_skipped = source->opens.page_rows_skipped;
 	if (source->session != NULL)
 	{
 		uint64		before = pg_datalake_scan_files_before_pruning(source->session);
