@@ -54,7 +54,7 @@ not a promise that it is built.
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
 | Null counts | yes | yes, a missing count is unknown | none |
 | Column index, offset index | yes | whole numbers, booleans, dates, timestamps and decimals stored as integers; of every other type the null counts | bounds of text pages |
-| Bloom filters | no | whole numbers and text, up to 8 MiB in one read for a file | **R1**, **W2** |
+| Bloom filters | no | whole numbers and text, up to 8 MiB for a file | **W2** |
 | Sorting columns | no | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
 | Page checksums | no | no | the library cannot write them, and checking those of others needs a feature we do not build; integrity is a decision of its own |
@@ -210,9 +210,9 @@ and a probe with an unpadded constant would be a false absence.
 ### Rules for a filter
 
 - **Place.** Behind the last row group. The library's default is behind each
-  group, so the filters lie one group apart. Our reader takes them from there
-  when a single group is left to ask about, and otherwise only if the groups
-  between are small enough for its one read.
+  group, so the filters lie one group apart. Unless one read
+  can span the groups, our reader needs one for each, and makes it only where
+  the column holds at least 1 MiB in the group.
 - **Size.** At most a quarter of the column's compressed payload in the same
   group, the limit of the reader. The library shrinks a filter to the values it
   holds. Decide after a group is encoded and before it is written: the library's
@@ -230,9 +230,9 @@ and a probe with an unpadded constant would be a false absence.
   statement. A larger `fpp` makes the filter smaller.
 - **Whole file.** No limit. The second review wrote a file with the default
   target of 128 MiB and a filter on `id` alone. It had 19 groups and 10.0 MB of
-  filters, more than the 8 MiB the reader takes in one read.
+  filters, more than the 8 MiB the reader takes for a file.
   The writer could stop at that sum, but another reader may use the rest, and
-  ours can take a part, which is R1 below. W2 waits for it.
+  ours takes a part, as described below.
 - **One group.** A file with a single group gains from a filter only if the
   reader asks for it. It asks for a single one whose column holds at least
   1 MiB. Below that the filter is not read.
@@ -249,20 +249,15 @@ and a probe with an unpadded constant would be a false absence.
 The library puts the filters of one group side by side, for all columns. One
 read for one column then spans the filters of the others as well. In the
 measured file that is 5.6 MB for `id`, far above a quarter of its payload, so
-the reader would use none of them. Many groups have the same effect, as the 19
-above show.
+one read cannot take them. Many groups have the same effect, as the 19 above
+show.
 
-R1 lets the reader use a part. While one read covers all groups within the
-limits, nothing changes. Otherwise it reads the filters in several runs, each of
-neighbouring groups and as long as the limits allow, down to one group's filter
-alone. It stops at 8 MiB or a quarter of the payload for the column in total. A
-run is worth a request only if the pages it can save cost more, so a small
-filter is never fetched alone. A group whose filter was not read stays undecided
-and is read.
+Since R1 the reader then uses several reads, or a part of the filters.
+[02g](02g-predicate-evidence.md#implemented-optional-bloom-strategy) gives the
+limits. A group whose filter was not read stays undecided and is read.
 
-The same holds for a group that has no filter. Today one such group makes the
-reader leave all filters of the file alone. By the size rule above a small
-last group can have none, so R1 has to decide the groups that do.
+The same holds for a group that has no filter. By the size rule above a small
+last group can have none, and the reader still decides the others.
 
 This amends the rule "never issue one speculative GET per group" of
 [02d](02d-embedded-published-reader.md): a request for one group's filter is
@@ -304,7 +299,7 @@ counts as in order by its bytes alone.
 | Step | Content | Needs |
 |---|---|---|
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
-| R1 | The reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
+| R1 | Done 2026-12-26: the reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
 | R2 | Dropped 2026-12-25: text bounds that are not marked exact, as described above | |
 | W2 | Bloom filters by property and option, with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) can take | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |

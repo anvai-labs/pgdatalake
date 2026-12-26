@@ -15,6 +15,8 @@ Pins:
      none of the values. The same condition skips none in the other files.
   3. An OR with a part the filters do not speak of skips no group by them.
   4. A value in no group costs fewer requests than without filters.
+  5. Large filters of other columns between those of the column asked about, as
+     writers place them, do not keep the reader from using them.
 
 Needs a PyArrow that writes Bloom filters; without one it fails.
 """
@@ -47,21 +49,21 @@ COLUMNS = {"t": (pa.string(), "string", "text"), "b": (pa.int64(), "long", "bigi
            "bare": (pa.string(), "string", "text")}
 
 
-def rows():
+def rows(groups=GROUPS, size=GROUP):
     """Each group holds its own even numbers, from end to end of one range, and
     as text the same; every hundredth row holds NULLs."""
     found = []
-    for n in range(GROUPS * GROUP):
-        group, place = divmod(n, GROUP)
-        value = ((place * 7919) % GROUP * GROUPS + group) * 2
+    for n in range(groups * size):
+        group, place = divmod(n, size)
+        value = ((place * 7919) % size * groups + group) * 2
         if place < 2:
-            value = place * (GROUPS * GROUP * 2 + 10) - 2 * (1 - place)
+            value = place * (groups * size * 2 + 10) - 2 * (1 - place)
         text = f"k{value + 10:09d}"
         found.append((text, value, text) if n % 100 != 99 else (None, None, text))
     return found
 
 
-def write(root, namespace, objects, name, data, filters):
+def write(root, namespace, objects, name, data, filters, size=GROUP):
     directory = root / name
     directory.mkdir()
     location = f"s3://warehouse/{namespace}/{name}"
@@ -71,10 +73,10 @@ def write(root, namespace, objects, name, data, filters):
     plain = pq.write_table
     pq.write_table = lambda table, path, **options: plain(
         table, path, **options, use_dictionary=False, compression="none",
-        bloom_filter_options={c: {"ndv": GROUP, "fpp": 0.01} for c in filters} or None)
+        bloom_filter_options={c: {"ndv": size, "fpp": fpp} for c, fpp in filters.items()} or None)
     try:
         pruning.write_iceberg_table(directory, location, uuid4(), fields, ice,
-                                    [(f"part-{name}.parquet", arrays, None)], row_group_size=GROUP)
+                                    [(f"part-{name}.parquet", arrays, None)], row_group_size=size)
     finally:
         pq.write_table = plain
     for path in directory.iterdir():
@@ -99,9 +101,14 @@ def text_of(value):
 def main(db, directory):
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
     data = rows()
-    files = {"with_t": ["t"], "with_b": ["b"], "plain": []}
+    files = {"with_t": {"t": 0.01}, "with_b": {"b": 0.01}, "plain": {}}
     for name, filters in files.items():
         write(Path(directory), db, objects, name, data, filters)
+    # Three groups whose filters are too far apart for one read: `bare` has
+    # large ones, by a low rate of false answers.
+    size = 100_000
+    apart = rows(3, size)
+    write(Path(directory), db, objects, "apart", apart, {"t": 0.01, "b": 0.01, "bare": 1e-6}, size)
     declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in COLUMNS)
     with pruning.delayed_origins(objects, {}) as (endpoint, calls):
         sql(db, f"""
@@ -110,7 +117,7 @@ def main(db, directory):
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in files)}
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*files, "apart"))}
             CREATE TABLE heap AS SELECT * FROM plain;""")
         assert sql(db, "SELECT count(*), count(t) FROM heap") == f"{len(data)}|{sum(r[0] is not None for r in data)}"
         tables = list(files)
@@ -155,6 +162,15 @@ def main(db, directory):
             sql(db, SERIAL + f"SELECT * FROM {table} WHERE t = {text_of(odd)}")
             sent.append(pruning.count_data_gets(calls, db, table))
         assert 0 < sent[0] < sent[1], sent
+        some = apart[size + 5][1]
+        for value, skipped in ((some, 2), (some + 1, 3)):
+            want = [r for r in apart if r[1] == value]
+            condition = f"t = {text_of(value)}"
+            for plan in (SERIAL, PARALLEL):
+                got = sql(db, plan + f"SELECT count(*), coalesce(sum(b), 0) FROM apart WHERE {condition}")
+                assert got == f"{len(want)}|{sum(r[1] for r in want)}", (value, got)
+            found = scan(db, "apart", condition)
+            assert found == skipped, (value, found, skipped)
     return {"answers_checked": checked, "requests_with_and_without_filters": sent}
 
 

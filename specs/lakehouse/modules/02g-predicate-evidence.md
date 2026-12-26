@@ -359,28 +359,42 @@ Where nothing can be left out, the read of the indexes is lost.
 
 ### Implemented optional Bloom strategy
 
-For a flat column of signed integers or of text, take the first conjunct that
-is an equality or a finite membership and whose column has usable filters. A
+For a flat column of signed integers or of text, take a conjunct that is an
+equality or a finite membership and whose column has usable filters. Of several,
+take the one whose filters speak of the most groups, then the one that needs the
+fewest requests, then the first. If groups are left, ask one more condition, on
+another column, where each request covers at least 1 MiB of it. A
 list of texts comes as an `OR` of equalities on one column. An `OR` with any
 other part takes no filter, because that part may hold for rows the filter does
 not speak of. Check Arrow and Parquet physical width. Hash the little
 endian physical value of an integer. A promoted int32 still uses four bytes.
 Hash the bytes of a text without their length.
 
-At most one read of filters goes out per file, and only when the footer gives
-the offset and the length of each. It covers 1 to 1,024 surviving groups in the
-order of their filters. Filters of other columns may lie between them, since a
-writer puts those of one group side by side. The read is at most 8 MiB and, with
-all that lies between, at most one quarter of that column's compressed payload.
-When one group is left, its column must hold at least 1 MiB. Until 2026-12-25
-the limit was one unbroken run of 64 KiB, and a single group took no filter.
+Filters are read for 1 to 1,024 surviving groups, in the order of the file, and
+only where the footer gives the offset and the length. A group without a filter
+stays undecided and is read; the others are still decided.
+
+One read takes all filters where it may. Filters of other columns can lie
+between them, since a writer puts those of one group side by side. The read is
+at most 8 MiB and, with all that lies between, at most one quarter of the
+column's compressed payload in the groups it covers. If it covers the filter of
+one group only, the column must hold at least 1 MiB there.
+
+Otherwise several reads go out, together if the scan has more than one request
+slot. Each takes neighbours no more than 64 KiB apart, keeps the same two
+limits, and covers at least 1 MiB of the column. All requests for filters,
+those of a second condition included, take at most 8 MiB per file. A group whose filter is in none of them stays undecided.
+
+Until 2026-12-25 the limit was one unbroken run of 64 KiB, and a single group
+took no filter. Until 2026-12-26 there was one read or none, and one group
+without a filter left all others undecided.
 [Iceberg writers](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
 give a column up to 1 MiB in each group by default, so their filters went
 unused. These are conservative engineering limits, not measured optima. No
 offset-only header chase. Read once through the same authorized cache.
 Unsupported, noncanonical or truncated encodings retain the group. A denied or
-failed read fails the scan. A read above the largest range a host admits is
-not made. The [read window](21a-instance-ranges.md) takes no filters.
+failed read fails the scan. No read exceeds the largest range a host
+admits. The [read window](21a-instance-ranges.md) takes no filters.
 
 A well-formed filter can still lack values of its group, and would then
 lose rows. Two libraries wrote such filters, empty or half-filled: Arrow for Go
@@ -445,7 +459,7 @@ constant. The filters take 1.05 MB:
 A scan that stops early reads the filters before it knows that it will. `EXISTS`
 for a constant in every group, halfway into the first, needs 9 GETs and 6.1 MB
 instead of 8 and 5.1 MB. The sooner the first match comes, the larger that share
-is; the loss is one read of at most 8 MiB per file.
+is; the loss is at most 8 MiB of filters per file, in one read or in several.
 
 Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
 in `src/backend/access/lakehouse/core`. Measured fixture counters below
