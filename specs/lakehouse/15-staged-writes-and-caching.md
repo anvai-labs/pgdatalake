@@ -270,8 +270,10 @@ EMPTY from the moment its segments were published (ds3 pilot,
 `usage_events_mirror`: 0 rows with the parquet in the catalog). Known limit: the
 ledger records only segment publishes, so a direct-mode COW rewrite on the same
 relation advances the catalog past the ledger's newest id and a staged reader
-stays on the ledger base until the next publish — mixed COW + staged writes on
-one relation are not a supported shape. Re-pointing a table's identity with
+stays on the ledger base until the next publish. *(Superseded 2026-12-26: this
+sentence went on to call mixed COW + staged writes on one relation "not a
+supported shape". Nothing refuses them, and D2 below asks for them: §3.6 names
+the defect and the design that ends it.)* Re-pointing a table's identity with
 `attach_table` after a publish makes every staged read fail loudly (the pinned
 snapshot is absent from the new remote table) instead of the old silent 0 rows.
 `ANALYZE` installs the same view before counting, so `reltuples` is base + delta.
@@ -294,7 +296,7 @@ Therefore:
 | DML | Staged (deferred publish) | Reason |
 |---|---|---|
 | INSERT | **yes** | appends commute; publish conflict = retry with fresh base |
-| DELETE/UPDATE (COW) | **no — synchronous COW commit as today (doc 07 §2)** initially | position-tombstones demand base-file liveness at commit time; deferring moves lost-update discovery past the ack |
+| DELETE/UPDATE (COW) | **no — synchronous COW commit (doc 07 §2)**; on a staged table the code does not do this yet, see §3.6 | position-tombstones demand base-file liveness at commit time; deferring moves lost-update discovery past the ack |
 | DELETE/UPDATE via DV (doc 14 V3, merge-on-read) | **yes** (second phase) | DV blobs are also file-scoped but their publish is ADDITIVE (delete-file manifest entry), same commutativity as appends; the V3 machinery lands first |
 | MERGE | decomposes per doc 07 §3 → follows the two rows above | |
 
@@ -312,6 +314,112 @@ bulk loads) lands first with the least semantic risk; UPDATE/DELETE
 coalescing arrives with V3 DVs, where the publisher can merge MANY
 transactions' tombstones into ONE rewrite (P3 amortization: the batched
 COW rewrite that today runs per transaction).
+
+### 3.6 UPDATE, DELETE and MERGE on a staged table (design 2026-12-26)
+
+**Status: design. None of the rules below is in the code yet.** Each lands
+with its own pull request, which changes its status line here.
+
+**The defect this replaces (present since the first staged commit path).** On
+a staged table with published rows, at the commit of the transaction:
+
+- an `INSERT` and a `DELETE` in one transaction report the delete and keep the
+  row: an entry with new rows goes to the ledger and its tombstones are not
+  read;
+- a `DELETE` alone commits an overwrite in the lake, and the table keeps
+  returning the row, because nothing moves the base the read pins; a later
+  `UPDATE` or `DELETE` can then fail with `40001`;
+- an `UPDATE` keeps the old row and adds the new one, and the next publish
+  puts the duplicate in the lake.
+
+A copy-on-write table is right in all three. By reading, an `INSERT` under a
+session `write_mode` of `cow` on a table whose reads pin a base hides its rows
+in the same way until a publish.
+
+**One rule per kind of row.** A staged table holds three kinds of row. All
+three rules commit in the one local transaction.
+
+| The row is in | Rule | Remote work | Status |
+|---|---|---|---|
+| the published base | Tombstone; one overwrite snapshot at commit; the base moves to it in the same local transaction | one catalog commit, as on a copy-on-write table | design (step 1) |
+| a committed, unpublished ledger segment | The segment is replaced locally by one holding the surviving rows | one request that asks whether the segment has landed | design (step 2); refused with `55000` today |
+| this transaction's own staged rows | Removed or replaced in the transaction's memory, by command | none | design (step 3); refused with `55000` today |
+
+**Published rows (step 1).**
+
+- *State decides, not mode.* Any write that commits to the lake from a table
+  whose base pointer is set moves the pointer, whatever the session's
+  `write_mode`. An append may move it from any head, as a publish does. An
+  overwrite needs the head to be the pointer its reads were pinned by.
+- *The whole entry commits together.* A transaction that tombstones a
+  published row sends its new rows in the same overwrite snapshot: the
+  replacements of an `UPDATE` and its plain `INSERT`s. Another engine never
+  sees a delete without its replacement. Those `INSERT`s do not wait for
+  `publish_max_delay`. A transaction with no tombstone of a published row
+  stays deferred.
+- *Locks first.* Before any encoding or remote request, and in relation-OID
+  order over every such table of the transaction: the publisher's advisory
+  lock, then the table's row of `lakehouse.managed_tables` `FOR UPDATE` (the
+  pair, in the order, that a rewrite takes). The row lock alone is too late: a
+  publish writes that row only after its remote commit.
+- *Order at commit.* Locks and base checks; the staged captures of the
+  transaction's other tables; every overwrite prepared (files rewritten and
+  encoded); the remote commits; each pointer moved. The remote commit is the
+  last step that can fail for a reason of its own.
+- *The pointer move is checked.* It names the old base and fails if no row
+  matched. A table without an attach row keeps its base in its published
+  segments; the same check counts those.
+- *Errors.* The base moved under the statement (a publish came between):
+  `40001`, and a retry helps. The pointer has not moved and the lake is ahead
+  of it: `55000`, as `TRUNCATE` gives, with a hint: `lakehouse.publish_staged`
+  when rows are pending, `lakehouse.adopt_base` when none are (a publish with
+  nothing pending moves no pointer, and `adopt_base` refuses while rows are
+  pending).
+- *Readers.* None changes. The pointer is a row under MVCC: an older snapshot
+  keeps reading the old base and a newer one reads the new. Pending segments
+  are appends and stay valid over the new base.
+- *The window that stays.* A crash after the lake commit and before the local
+  commit leaves the lake ahead of the pointer. Reads show the old rows until
+  the repair named in the hint. `TRUNCATE` has the same window.
+
+**Unpublished rows (step 2).** A scan gives each ledger row an address that
+resolves, through the live scan, to its segment and its place in it. The first
+change locks the segment's ledger row. At commit the segment is deleted and a
+new one inserted with the surviving rows and the old `staged_at`, so the
+publish deadline does not restart. Two rules protect it:
+
+- the publisher claims segments with `SKIP LOCKED`; otherwise it would wait
+  for the segment while it holds the advisory lock the writer needs;
+- before a segment is replaced the writer asks the lake whether that segment
+  has landed. A publish can land and lose its local commit; the segment then
+  still reads as unpublished, and the next publish finds it by its id. A
+  replacement made before that would leave the old rows in the lake and
+  publish the survivors again. A segment that has landed is refused until a
+  publish has recorded it.
+
+**Own rows (step 3).** A row the transaction itself staged is removed or
+replaced in memory, visible by command as its other writes are, and pruned by
+a savepoint rollback with them.
+
+**What stays refused.** Bound-capture tables (inserts only), `ON CONFLICT`,
+the target's `ctid`, row triggers and enforced foreign keys, `PREPARE
+TRANSACTION` with pending writes, and a base that carries Iceberg delete
+files.
+
+**Deferred mutation is not this.** Tombstones kept in the ledger and
+published as deletion vectors (the "second phase" row of §3.5) need stable
+row identity, a mask on every read path and publisher merging. That is train
+R4 of [the roadmap](12-roadmap.md) and waits for its gate. The rules above are
+the synchronous floor under it.
+
+**Tests the steps owe.** Each case is compared with a heap copy three ways: in
+the managed table, in the lake read by PyIceberg, and again after a publish.
+Cases: each statement alone and in every mixed order, `MERGE` with each
+action, the three kinds of row and a predicate that hits all of them,
+savepoints, a publisher at each point of the statement, two writers, both
+isolation levels, a refused or lost lake commit, a staged and a copy-on-write
+table in one transaction, `TRUNCATE` before and after, parallel reads,
+`count(*)` and `ANALYZE` afterwards.
 
 ## 4. B — the publisher thread
 
@@ -1291,6 +1399,14 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-26 · §3.4 called mixed copy-on-write and staged writes on one relation
+"not a supported shape", and §3.5 said `UPDATE` and `DELETE` on a staged table
+commit synchronously "as today". Neither held: nothing refused the mix, and
+the commit lost the delete or left the read on the old base (§3.6 lists the
+three wrong results). §3.6 is the design that makes the D2 row true, and it
+adds rows not yet published, which were to stay refused until deferred
+mutation.
 
 2026-12-24 · §4.3.1 rule 2 refused a batch that encoded to more than 256 data
 files, and a set of small segments that did could not be published at all
