@@ -223,8 +223,9 @@ correctness comes from the commit assertion, never from the inspection alone:
   pending insert" journey of §4, committed-transaction flavor (T9 pins
   it). On a staged table the first sentence of this item does not hold yet
   for published rows: [doc 15 §3.6](15-staged-writes-and-caching.md#36-update-delete-and-merge-on-a-staged-table-design-2026-12-26)
-  names the wrong results and the design, which also makes both kinds of
-  unaddressable row changeable.
+  names the wrong results and the design. The same holds for the `UPDATE`
+  item above. That design also lets a transaction change its own rows on a
+  staged table; committed, unpublished rows stay refused.
 - **Error-code table** (pinned; fixtures assert SQLSTATE exactly):
 
 | Outcome | SQLSTATE | Meaning |
