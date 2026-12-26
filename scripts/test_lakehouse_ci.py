@@ -77,6 +77,13 @@ class Qualification(unittest.TestCase):
         self.assertIn("scripts/lakehouse_fixture_images.py", filters["workflow"])
         self.assertIn("scripts/test_lakehouse_ci.py", filters["workflow"])
         self.assertIn("scripts/check_core_symbol_bindings.py", filters["native"])
+        self.assertIn("scripts/qualification/stock_reference.py", filters["native"])
+        self.assertIn("scripts/qualification/test_stock_reference.py", filters["native"])
+        self.assertIn("specs/lakehouse/modules/fixtures/stock-heap-equality-sf10.json", filters["native"])
+        self.assertIn("specs/lakehouse/modules/fixtures/stock-native-inputs-sf10.json", filters["native"])
+        stock = "\n".join(step.get("run", "") for step in JOBS["stock-tests"]["steps"])
+        self.assertIn("R1_TEST_DSN=", stock)
+        self.assertIn("scripts/qualification/test_stock_reference.py", stock)
         for tree in ("config", "contrib", "doc/src/sgml"):
             self.assertIn(f"{tree}/**", filters["native"])
         for probe in ("parallel_window_probe", "instance_cache_probe", "tpcds_sweep",
