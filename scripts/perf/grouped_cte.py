@@ -9,6 +9,7 @@ from contextlib import closing
 from hashlib import sha256
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -204,13 +205,26 @@ def exercise(cur, endpoint, calls, responses):
     return cases
 
 
+def connect_local(connect, host):
+    if not host.startswith("/") or "," in host:
+        raise ValueError("set PGHOST to one absolute Unix socket directory")
+    # Explicitly select a single socket even with inherited libpq defaults.
+    return connect(host=host, hostaddr="", connect_timeout=5)
+
+
+def require_stock_socket(db, cur):
+    cur.execute("SELECT pg_catalog.inet_server_addr() IS NULL")
+    if db.server_version // 10000 != 19 or cur.fetchone() != (True,):
+        raise ValueError("select a local disposable PostgreSQL 19 database by socket")
+
+
 def main():
     import psycopg2
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/test/lakehouse/fixtures"))
     origins = import_module("managed-v3-delete-guard").origins
-    with closing(psycopg2.connect(connect_timeout=5)) as db, db.cursor() as cur, TemporaryDirectory() as tmp:
-        if db.server_version // 10000 != 19 or not db.info.host.startswith("/"):
-            raise ValueError("select a local disposable PostgreSQL 19 database by socket")
+    connection = connect_local(psycopg2.connect, os.environ.get("PGHOST", ""))
+    with closing(connection) as db, db.cursor() as cur, TemporaryDirectory() as tmp:
+        require_stock_socket(db, cur)
         cur.execute("SET LOCAL search_path = pg_catalog; CREATE EXTENSION lakehouse; SELECT lakehouse.version()")
         version = cur.fetchone()[0]
         objects = fixture(cur, Path(tmp))

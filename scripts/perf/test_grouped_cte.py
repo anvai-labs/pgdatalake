@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import Mock
 
 import grouped_cte as probe
 
@@ -20,6 +21,26 @@ class GroupedControls(unittest.TestCase):
                      "Plans": [{"Node Type": "CTE Scan", "CTE Name": "totals"} for _ in range(2)]}
         self.root = {"Node Type": "Limit", "Actual Rows": 2, "Actual Loops": 1,
                      "Temp Written Blocks": 7, "Temp Read Blocks": 5, "Plans": [self.producer, self.join]}
+
+    def test_disposable_socket_only(self):
+        connect = Mock()
+        for host in ("", "remote", "/socket,remote"):
+            with self.assertRaises(ValueError):
+                probe.connect_local(connect, host)
+        connect.assert_not_called()
+        db = probe.connect_local(connect, "/socket")
+        connect.assert_called_once_with(host="/socket", hostaddr="", connect_timeout=5)
+        cur = Mock()
+        db.server_version = 190000
+        cur.fetchone.return_value = (False,)
+        with self.assertRaises(ValueError):
+            probe.require_stock_socket(db, cur)
+        cur.execute.assert_called_once_with("SELECT pg_catalog.inet_server_addr() IS NULL")
+        cur.fetchone.return_value = (True,)
+        probe.require_stock_socket(db, cur)
+        db.server_version = 180000
+        with self.assertRaises(ValueError):
+            probe.require_stock_socket(db, cur)
 
     def test_root_totals_and_producer_separate(self):
         p = probe.profile(self.root, "Hashed", "Merge Join")

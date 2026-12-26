@@ -121,7 +121,8 @@ These extra executions and the fixed order can affect cache warmth.
 There is no cold-cache guarantee.
 
 - Code and fixture helpers at `fc0ce0694dcd4fd0cf664ce9d66eed0b0c5b6443`
-  plus the linked runner, SHA-256
+  plus the [measurement runner](https://github.com/anvai-labs/pgdatalake/blob/b7f9ba9091b69572c639cd925e73786b6e526e70/scripts/perf/grouped_cte.py)
+  before the socket preflight was tightened, SHA-256
   `a131d1854c13c864567290a937b0bdd86010d1af23cfc069972f3b68273bc9ae`.
 - PostgreSQL executable SHA-256
   `0ec92db2190dbab32c585f42ecdc1c0333d4aff6263d98765a1c0bfcb55e174a`.
