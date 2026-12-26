@@ -530,12 +530,12 @@ lakehouse_publisher_main(Datum main_arg)
 				}
 
 				/*
-				 * Scope (spec 15 §4.1): only a table that opted in with WITH
-				 * (auto_publish = on) is drained by the worker. Nothing is
-				 * handed over by default — the ds3 pilot flushed
-				 * dump-restored fixture tables (27-column, 456k rows) on the
-				 * first cycle because every relid with unpublished legacy
-				 * segments qualified. Manual publish_staged(relid) is
+				 * Scope (spec 15 §4.1): only a table that opted in, with
+				 * WITH (auto_publish = on) or in its row, is drained by the
+				 * worker. Nothing is handed over by default — the ds3 pilot
+				 * flushed dump-restored fixture tables (27-column, 456k rows)
+				 * on the first cycle because every relid with unpublished
+				 * legacy segments qualified. Manual publish_staged(relid) is
 				 * explicit intent and never consults this. The check copies
 				 * each table's options from the catalogs and parses them, so
 				 * it runs back in the TRANSACTION context (the array above is
@@ -1696,7 +1696,7 @@ pg_lakehouse_table_auto_publish(PG_FUNCTION_ARGS)
  * lakehouse.legacy_publish_pending(target regclass): true when the publisher
  * worker's discovery would select the table (spec 15 §4.3.2, #201) -- it has
  * unpublished legacy rows, it is not under bound capture, and it opted in
- * with WITH (auto_publish = on). The worker's own predicate, so a test can
+ * (WITH (auto_publish = on), or auto_publish in its row). The worker's own predicate, so a test can
  * pin the exclusion of bound relations without a worker cycle. NULL or a
  * relid without a lakehouse relation in this database reads false.
  */

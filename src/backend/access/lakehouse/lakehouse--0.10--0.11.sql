@@ -14,9 +14,9 @@ ALTER TABLE lakehouse.managed_tables
     ADD COLUMN publish_max_delay text,
     ADD COLUMN publish_target_bytes text;
 
--- What set_table_option calls before it writes: both texts are parsed, and
--- the table is checked as one object, with its WITH option where it has one.
--- For the table's owner.
+-- What set_table_option calls before it writes: both texts are parsed and
+-- checked together, and the table is checked as one object, with its WITH
+-- option where it has one. For the table's owner.
 CREATE FUNCTION lakehouse.check_table_publish_options(
     target regclass, publish_max_delay text, publish_target_bytes text)
 RETURNS void LANGUAGE c
@@ -64,12 +64,23 @@ BEGIN
             USING ERRCODE = '55000',
                   HINT = 'Attach it with lakehouse.attach_table first. A table that names its identity in its own options takes these as options too: ALTER TABLE ... SET.';
     END IF;
-    CASE name
-        WHEN 'auto_publish' THEN new_auto := value::boolean;
-        WHEN 'publish_max_delay' THEN new_delay := value;
-        ELSE new_bytes := value;
-    END CASE;
-    PERFORM lakehouse.check_table_publish_options(target, new_delay, new_bytes);
+    -- The opt-in is checked alone: a table can always be taken from the
+    -- worker, whatever its two values are.
+    IF name = 'auto_publish' THEN
+        IF value NOT IN ('on', 'off') THEN
+            RAISE EXCEPTION 'invalid auto_publish "%" (on|off)', value
+                USING ERRCODE = '22023';
+        END IF;
+        new_auto := value = 'on';
+        PERFORM lakehouse.check_table_publish_options(target, NULL, NULL);
+    ELSE
+        IF name = 'publish_max_delay' THEN
+            new_delay := value;
+        ELSE
+            new_bytes := value;
+        END IF;
+        PERFORM lakehouse.check_table_publish_options(target, new_delay, new_bytes);
+    END IF;
     UPDATE lakehouse.managed_tables m
        SET auto_publish = new_auto,
            publish_max_delay = new_delay,
@@ -78,3 +89,9 @@ BEGIN
 END $$;
 COMMENT ON FUNCTION lakehouse.set_table_option(regclass, text, text) IS
     'set auto_publish, publish_max_delay or publish_target_bytes of an attached managed table in its row of lakehouse.managed_tables, or reset it with NULL; the table''s own option of the same name wins (module 04c)';
+
+-- The opt-in has two places now.
+COMMENT ON FUNCTION lakehouse.table_auto_publish(regclass) IS
+    'true when the publisher worker may drain this table on its own cycle: WITH (auto_publish = on), or auto_publish set by lakehouse.set_table_option where the table has no such option; manual publish_staged never consults it';
+COMMENT ON FUNCTION lakehouse.legacy_publish_pending(regclass) IS
+    'true when the publisher worker''s discovery would select the table: unpublished legacy rows, not under bound capture, opted in by its option or its row (spec 15 §4.3.2)';

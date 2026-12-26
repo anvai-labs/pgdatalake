@@ -19,7 +19,7 @@ SELECT * FROM lakehouse.publish_policy('ts');
 -- the row opts the table in, and out again
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
 SELECT lakehouse.table_auto_publish('ts');
-SELECT lakehouse.set_table_option('ts', 'auto_publish', 'false');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
 SELECT lakehouse.table_auto_publish('ts');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
 -- the table's option wins over the row
@@ -59,6 +59,9 @@ SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
 SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '5GB');
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'maybe');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 't');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', ' on ');
+SELECT lakehouse.check_table_publish_options(999999::regclass, NULL, NULL);
 SELECT lakehouse.set_table_option('ts', 'write_mode', 'cow');
 SELECT lakehouse.set_table_option('ts', NULL, 'on');
 SELECT lakehouse.set_table_option(NULL, 'auto_publish', 'on');
@@ -73,6 +76,27 @@ ALTER TABLE ts SET (publish_max_delay = 'off');
 SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
 -- a value the option hides is still checked
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
+ALTER TABLE ts RESET (publish_max_delay);
+-- the mirror: the option's target off, the row's delay off
+ALTER TABLE ts SET (publish_target_bytes = 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ALTER TABLE ts RESET (publish_target_bytes);
+-- nor behind an option: the row's two values are checked together, so a
+-- reset of the option cannot leave the row with both off
+ALTER TABLE ts SET (publish_max_delay = '10s');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+-- ALTER TABLE checks the options alone and can turn off the rule the row
+-- left on. The table can still be taken from the worker, and either value
+-- reset
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ALTER TABLE ts SET (publish_max_delay = 'off');
+SELECT * FROM lakehouse.publish_policy('ts');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
 ALTER TABLE ts RESET (publish_max_delay);
 SELECT * FROM lakehouse.publish_policy('ts');
 
@@ -92,6 +116,9 @@ DROP ROLE ts_other;
 -- leaves: the table's policy reads as "none", as for a damaged option
 UPDATE lakehouse.managed_tables SET publish_max_delay = 'soon' WHERE relid = 'ts'::regclass;
 SELECT * FROM lakehouse.publish_policy('ts');
+-- and the table can still be taken from the worker
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+SELECT lakehouse.table_auto_publish('ts');
 UPDATE lakehouse.managed_tables SET publish_max_delay = NULL WHERE relid = 'ts'::regclass;
 
 DROP TABLE ts;

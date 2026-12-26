@@ -95,10 +95,15 @@ A table's values have two stores, and both are the table:
 
 Where a table has both, its option wins, value by value, and
 `lakehouse.publish_policy` reports `table` for either. The function checks
-what it writes: each value alone, and both together with the table's options,
-so that one table does not turn both rules off. `ALTER TABLE` checks the
-options alone, so it can still turn off the rule that the row left on; the
-table is then never due, as with rules turned off in two places.
+what it writes: each value alone, the row's two values together, and both
+together with the table's options, so that neither the row nor the table as a
+whole turns both rules off. `auto_publish` takes `on` or `off` and is checked
+alone, so a table can always be taken from the worker. `ALTER TABLE` checks
+the options alone, so it can still turn off the rule that the row left on; the
+table is then never due, as with rules turned off in two places, and the
+function then accepts a reset of either value or a change of `auto_publish`.
+A table under bound capture is not the worker's to publish, and the function
+fails on it in the trigger that guards its row.
 
 Not done: `write_mode` and the writer options have no row yet, and a logical
 dump does not carry the row's values (`lakehouse.managed_table_attachments`
@@ -125,6 +130,11 @@ wider range of the instance's settings. Before going back to one:
   defaults, 60 s and 128 MB, as it does for a setting that is not there.
 - **View.** `lakehouse.publication_status` and `lakehouse.publish_policy()` of
   extension 0.7 fail under the older library, which lacks their functions.
+- **Rows (0.11).** A library older than 0.11 does not read the row. A table
+  that opted in only through its row is no longer published by the worker,
+  without a message, and `lakehouse.set_table_option` fails for lack of its
+  check function. Before going back, give each such table its values as
+  options (`ALTER TABLE ... SET`), where the build has them.
 
 An option changes the next cycle. An instance value follows a configuration
 reload.
@@ -238,12 +248,13 @@ barrier over two tables its callers cannot read. Any role with `USAGE` on the
 | `consecutive_failures`, `last_error_sqlstate`, `last_error` | From the state row. |
 | `retry_after` | When the backoff ends, if one applies. |
 
-`auto_publish` and each value that the table sets itself are read from
+`auto_publish` and each value that the table sets as an option are read from
 `pg_class`, as the worker reads them for its scan. Nothing here opens the
 table, so a query on the view never waits for a session that holds one, and a
-table locked against readers keeps its place in the worker's scan. A value the
-table does not set is looked up on its server, through
-`lakehouse.managed_tables`, and then comes from the instance. That lookup
+table locked against readers keeps its place in the worker's scan. The opt-in
+or a value that the table has no option for is looked up in its row of
+`lakehouse.managed_tables` (extension 0.11), then on its server, which that
+row names, and then comes from the instance. That lookup
 waits for a session that holds `managed_tables` against readers, as `VACUUM
 FULL` of it does; a cancel or a timeout ends the statement. A table whose options cannot be
 read shows `auto_publish` as false and no policy; the cause is in the log and
@@ -471,6 +482,11 @@ Cases 8, 9 and 12 are cases F to I of
 [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
 
 ## Superseded
+
+On 2026-12-26 "the option store that the stock managed package introduces
+replaces that one source" (the table's reloptions) stopped holding: the row of
+`lakehouse.managed_tables` is a second store beside the table's options, which
+win where both are set (extension 0.11).
 
 On 2026-12-24 the roadmap's R2 gate stopped bounding the sampled age of the
 oldest unpublished commit and bounds a commit's age when its publication

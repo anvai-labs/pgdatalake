@@ -35,7 +35,8 @@
 #      healthy table and retries a failing one at every cycle, with no record,
 #      and takes up the record after ALTER EXTENSION UPDATE without a restart;
 #   F. each table by its own policy, in one worker: with the instance at 60 s,
-#      a table whose option says 5 s and one whose server says 5 s are
+#      a table whose row says 5 s and one whose server says 5 s (both opted
+#      in through their rows, extension 0.11) are
 #      published at their deadline, a table that says 20 s waits for its own,
 #      and a table with the age off stays, older than all of them, until its
 #      rows reach its size. The scan interval is 30 s, so the worker finds the

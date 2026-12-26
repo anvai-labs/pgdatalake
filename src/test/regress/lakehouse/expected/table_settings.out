@@ -43,7 +43,7 @@ SELECT lakehouse.table_auto_publish('ts');
  t
 (1 row)
 
-SELECT lakehouse.set_table_option('ts', 'auto_publish', 'false');
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
  set_table_option 
 ------------------
  
@@ -180,7 +180,13 @@ ERROR:  value "5GB" is out of range for option "publish_target_bytes"
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '');
 ERROR:  setting "publish_max_delay" cannot be empty
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'maybe');
-ERROR:  invalid input syntax for type boolean: "maybe"
+ERROR:  invalid auto_publish "maybe" (on|off)
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 't');
+ERROR:  invalid auto_publish "t" (on|off)
+SELECT lakehouse.set_table_option('ts', 'auto_publish', ' on ');
+ERROR:  invalid auto_publish " on " (on|off)
+SELECT lakehouse.check_table_publish_options(999999::regclass, NULL, NULL);
+ERROR:  relation with OID 999999 does not exist
 SELECT lakehouse.set_table_option('ts', 'write_mode', 'cow');
 ERROR:  unrecognized table setting "write_mode"
 SELECT lakehouse.set_table_option('ts', NULL, 'on');
@@ -217,6 +223,69 @@ ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be of
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '4s');
 ERROR:  value "4s" is out of range for option "publish_max_delay"
 ALTER TABLE ts RESET (publish_max_delay);
+-- the mirror: the option's target off, the row's delay off
+ALTER TABLE ts SET (publish_target_bytes = 'off');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+ALTER TABLE ts RESET (publish_target_bytes);
+-- nor behind an option: the row's two values are checked together, so a
+-- reset of the option cannot leave the row with both off
+ALTER TABLE ts SET (publish_max_delay = '10s');
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ERROR:  options "publish_max_delay" and "publish_target_bytes" cannot both be off
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+-- ALTER TABLE checks the options alone and can turn off the rule the row
+-- left on. The table can still be taken from the worker, and either value
+-- reset
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+ALTER TABLE ts SET (publish_max_delay = 'off');
+SELECT * FROM lakehouse.publish_policy('ts');
+ max_delay | max_delay_source | target_bytes | target_bytes_source 
+-----------+------------------+--------------+---------------------
+           | table            |              | table
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+ALTER TABLE ts RESET (publish_max_delay);
 SELECT * FROM lakehouse.publish_policy('ts');
  max_delay | max_delay_source | target_bytes | target_bytes_source 
 -----------+------------------+--------------+---------------------
@@ -243,6 +312,19 @@ SELECT * FROM lakehouse.publish_policy('ts');
  max_delay | max_delay_source | target_bytes | target_bytes_source 
 -----------+------------------+--------------+---------------------
            |                  |              | 
+(1 row)
+
+-- and the table can still be taken from the worker
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.table_auto_publish('ts');
+ table_auto_publish 
+--------------------
+ f
 (1 row)
 
 UPDATE lakehouse.managed_tables SET publish_max_delay = NULL WHERE relid = 'ts'::regclass;

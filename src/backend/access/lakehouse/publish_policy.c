@@ -37,6 +37,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 
 #include "lakehouse.h"
@@ -407,9 +408,10 @@ pg_lakehouse_publication_due(PG_FUNCTION_ARGS)
 /*
  * lakehouse.check_table_publish_options(regclass, text, text): what
  * lakehouse.set_table_option calls before it writes.  The two texts are the
- * settings the table's row would hold (NULL: not set).  Each is parsed, and
- * the table is checked as one object: for each value its WITH option where it
- * has one, else the setting.
+ * settings the table's row would hold (NULL: not set).  Each is parsed, the
+ * two are checked together, and the table is checked as one object: for each
+ * value its WITH option where it has one, else the setting.  For the table's
+ * owner; a relation that does not exist is refused.
  */
 PG_FUNCTION_INFO_V1(pg_lakehouse_check_table_publish_options);
 
@@ -421,14 +423,26 @@ pg_lakehouse_check_table_publish_options(PG_FUNCTION_ARGS)
 	Datum		reloptions = (Datum) 0;
 	const char *option;
 
-	if (!PG_ARGISNULL(0) &&
-		!object_ownercheck(RelationRelationId, PG_GETARG_OID(0), GetUserId()))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE,
-					   get_rel_name(PG_GETARG_OID(0)));
+	if (!PG_ARGISNULL(0))
+	{
+		Oid			relid = PG_GETARG_OID(0);
 
-	/* each setting alone, also where an option hides it */
+		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_TABLE),
+					 errmsg("relation with OID %u does not exist", relid)));
+		if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+			aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE,
+						   get_rel_name(relid));
+	}
+
+	/*
+	 * Each setting alone, and the two together, also where an option hides
+	 * one: the row stays valid when the option is reset.
+	 */
 	lakehouse_publish_policy_validate(max_delay, NULL);
 	lakehouse_publish_policy_validate(NULL, target);
+	lakehouse_publish_policy_validate(max_delay, target);
 
 	if (!PG_ARGISNULL(0) &&
 		lakehouse_stored_reloptions(PG_GETARG_OID(0), &reloptions))

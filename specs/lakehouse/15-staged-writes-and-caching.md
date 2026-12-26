@@ -351,7 +351,11 @@ against the live stack.
 
 **Scope (per-table opt-in, extension 1.30):** the worker drains only the
 tables that opted in with `WITH (auto_publish = on)`; nothing is handed to
-it by default. The discovery query still sees every relid with unpublished
+it by default. Since extension 0.11 a table without that option can opt in
+through its row of `lakehouse.managed_tables` instead
+(`lakehouse.set_table_option`,
+[module 04c](modules/04c-publication-scheduler.md#where-a-tables-values-come-from));
+the option wins where both are set, and "the option" below means either. The discovery query still sees every relid with unpublished
 legacy segments, but the cycle keeps only those for which
 `lakehouse.table_auto_publish(relid)` — the same predicate — is true. A
 relid with no relation in the worker's database (a delta ledger restored
@@ -366,7 +370,8 @@ commits, against the live stack).
 
 Two adjacent questions are deliberately OUT of this scope and remain as they
 were: (a) an opted-in table that has no `lakehouse.managed_tables` identity
-row passes the predicate (relam + option only) and then fails per table
+row passes the predicate (relam + option only; such a table has no row to
+opt in through) and then fails per table
 inside `publish_staged_core` with the existing "no lakehouse identity" error
 — logged at every attempt, never published, and it cannot affect other
 tables; the operator opted it in, so the log line and the failure on
