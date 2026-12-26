@@ -387,11 +387,11 @@ SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '6h');
  
 (1 row)
 
-SELECT publish_max_delay, target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
+SELECT auto_publish, publish_max_delay, publish_target_bytes, target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
   FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
- publish_max_delay | target_file_size | parquet_compression | parquet_row_group_size | parquet_row_group_rows 
--------------------+------------------+---------------------+------------------------+------------------------
- 6h                | 64MB             |                     | 8MB                    | 5000
+ auto_publish | publish_max_delay | publish_target_bytes | target_file_size | parquet_compression | parquet_row_group_size | parquet_row_group_rows 
+--------------+-------------------+----------------------+------------------+---------------------+------------------------+------------------------
+ t            | 6h                | 64MB                 | 64MB             |                     | 8MB                    | 5000
 (1 row)
 
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);

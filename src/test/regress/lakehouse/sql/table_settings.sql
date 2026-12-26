@@ -129,7 +129,7 @@ SELECT auto_publish, publish_max_delay, publish_target_bytes,
 -- NULL resets one and leaves the others
 SELECT lakehouse.set_table_option('ts', 'parquet_compression', NULL);
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '6h');
-SELECT publish_max_delay, target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
+SELECT auto_publish, publish_max_delay, publish_target_bytes, target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
   FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
 SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
 SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
