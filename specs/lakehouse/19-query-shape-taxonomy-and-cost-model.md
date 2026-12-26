@@ -2,6 +2,10 @@
 
 *(2026-12-22: no new work starts on the telemetry-backed plan selector of this document until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](12-roadmap.md#frozen-tracks))*
 
+**2026-12-26.** The owner resumed only the
+[shadow aggregation decision](#shadow-aggregation-decision) with 06f.
+The serving selector remains frozen.
+
 **Design decision draft.** Per-query tuning does not scale to the full benchmark surface. Qualification work on TPC-H and TPC-DS produced distinct pathology classes with different remedies, and the q1 fix proved one class closes with a single equivalence-proven rewrite. This spec fixes the taxonomy, the telemetry contract that makes classes self-identifying, and a staged cost model that ends with compiled (ONNX) decision models in the planner hot path.
 
 **North star.** Every slow query classifies into one shape family whose remedy is a deterministic, equivalence-proven rewrite or transport change. A telemetry-backed cost layer chooses among proven-equivalent variants per query. Model decisions are microseconds, inspectable, and fail safe: a wrong model choice costs performance, never correctness.
@@ -1008,6 +1012,29 @@ per-worker rows, group width and spill. Compare consumer error and actual
 resource use at both limited and full demand. A planner estimate cannot
 grant authority to skip data. Keep PostgreSQL-specific proof of predicates
 and statistics access in the adapter.
+
+### Shadow aggregation decision
+
+The [serial memory comparison](modules/fixtures/tpcds-hotspots/stock-cte-memory.md)
+crosses aggregate and consumer methods on a synthetic pinned FDW table.
+Only the sorted producer with a merge join stopped emitting groups early
+under LIMIT. Hash aggregation spilled in five batches at the smaller
+budget. Object requests and bytes stayed constant across all timed arms.
+The limited merge latency ranking reversed as memory changed.
+
+Use the [06f assessment](modules/06f-portable-planning.md#grouped-aggregation-shadow-assessment)
+only to prioritize experiments. Keep the stock defaults. Record demand,
+order, state assumptions, grants and both pressure and priority before
+comparing outcomes. Use [08f](modules/08f-shadow-estimates.md) scope
+rules for historical observations. Actual batches, rows, latency and
+inclusive temp blocks are outcomes. Do not train full group counts from
+a partially consumed producer or infer state size from output width alone.
+
+Next, hold the input joins and worker topology fixed on real shapes where
+possible. Measure both demands, worker skew, sort and hash peaks, and
+regressions under concurrent load. Qualify each host separately with
+matched results, pins and I/O. The shadow result has no authority over
+path costs, execution, reader admission or data access.
 
 ### Joined-input extension to entry 1
 
