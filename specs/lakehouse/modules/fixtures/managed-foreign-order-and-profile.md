@@ -126,6 +126,10 @@ core's planner lets a scan skip its projection that way
 scan. So that scan fills the same wide slot and core then projects each row
 into a slot of the three columns the plan needs. That this projection
 causes the remaining lag is an inference. No build without it has been measured.
+*(Later on 2026-12-26: [one has](managed-narrow-rows-before-after.md). On eight of
+these queries the managed face took 4.5% less time on a build whose scans of
+distinct columns without a condition are not projected, the first version of that
+change. The foreign face took 0.8% more.)*
 
 ## Cost
 
