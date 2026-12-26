@@ -20,6 +20,10 @@ ROWS = 100_000
 TARGET = 32 * 1024 * 1024
 GROUP = 5_000
 MODES = ("staged", "cow")
+ROW_WINS = (("target_file_size", "32MB"), ("parquet_compression", "zstd"),
+            ("parquet_row_group_size", "8MB"), ("parquet_row_group_rows", str(GROUP)))
+ROW_LOSES = (("target_file_size", "256MB"), ("parquet_compression", "snappy"),
+             ("parquet_row_group_size", "2MB"), ("parquet_row_group_rows", str(GROUP // 5)))
 OVERRIDES = f"""
     SET lakehouse.target_file_size = '128MB';
     SET lakehouse.parquet_compression = 'uncompressed';
@@ -200,6 +204,9 @@ def main():
                 name = f"{mode}_{shape}"
                 with remote(tables, name) as path:
                     sql(db, f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'fixture')")
+                    # The table's options win over what its row holds (extension 0.12).
+                    sql(db, "".join(f"SELECT lakehouse.set_table_option('{name}', '{key}', '{value}');"
+                                    for key, value in ROW_LOSES))
                     if name == "staged_narrow":
                         # A rejected legacy member must never block the next publish.
                         try:
@@ -223,6 +230,24 @@ def main():
                         assert published == str(metadata["current-snapshot-id"])
             assert layouts["staged"] == layouts["cow"], layouts
             print(f"{shape} staged = cow, ZSTD, target {TARGET}, (rows, bytes) {layouts['cow']}", flush=True)
+            # The same layout from a table without one writer option: its row holds
+            # the four, and wins over the table's properties and the session.
+            for mode in MODES:
+                name = f"row_{mode}_{shape}"
+                sql(db, f"CREATE TABLE {name}(id bigint, val text) USING lakehouse WITH (write_mode={mode})")
+                with remote(tables, name) as path:
+                    sql(db, f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'fixture')")
+                    sql(db, "".join(f"SELECT lakehouse.set_table_option('{name}', '{key}', '{value}');"
+                                    for key, value in ROW_WINS))
+                    assert sql(db, f"SELECT reloptions FROM pg_class WHERE oid='{name}'::regclass") \
+                        == "{write_mode=" + mode + "}"
+                    sql(db, OVERRIDES + f"INSERT INTO {name} {feed(shape)}")
+                    if mode == "staged":
+                        assert sql(db, OVERRIDES + f"SELECT lakehouse.publish_staged('{name}');") == "1"
+                    assert verify_files(db, name, shape, s3, catalog("GET", path)["metadata"]) \
+                        == layouts[mode], name
+                sql(db, f"DROP TABLE {name}")
+            print(f"{shape} row settings = table options, staged and cow", flush=True)
 
 
 if __name__ == "__main__":

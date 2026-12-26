@@ -301,16 +301,141 @@ SELECT * FROM lakehouse.publish_policy('ts');
  @ 1 hour  | instance         |    134217728 | instance
 (1 row)
 
--- for the table's owner
+-- the four writer settings (extension 0.12): each takes what the table option
+-- of its name takes, and refuses with its words. The publish settings stay
+SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '2h');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', '64MB');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'target_file_size', '64MB');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'parquet_compression', 'snappy');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'parquet_row_group_size', '8MB');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'parquet_row_group_rows', '5000');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'target_file_size', '31MB');
+ERROR:  target_file_size must be between 33554432 and 4294967296 bytes
+SELECT lakehouse.set_table_option('ts', 'target_file_size', 'big');
+ERROR:  invalid target_file_size "big"
+SELECT lakehouse.set_table_option('ts', 'parquet_compression', 'bogus');
+ERROR:  invalid parquet_compression "bogus"
+SELECT lakehouse.set_table_option('ts', 'parquet_row_group_size', '129MB');
+ERROR:  parquet_row_group_size must be between 1024 and 134217728 bytes
+SELECT lakehouse.set_table_option('ts', 'parquet_row_group_rows', '0');
+ERROR:  parquet_row_group_rows must be between 1 and 1048576 rows
+SELECT lakehouse.set_table_option('ts', 'parquet_row_group_rows', '1e3');
+ERROR:  invalid parquet_row_group_rows "1e3"
+SELECT lakehouse.set_table_option('ts', 'parquet_compression', '');
+ERROR:  setting "parquet_compression" cannot be empty
+SELECT lakehouse.check_table_write_option('ts', 'write_mode', 'cow');
+ERROR:  unrecognized writer setting "write_mode"
+SELECT lakehouse.check_table_write_option('ts', 'target_file_size', NULL);
+ERROR:  a table, a setting and a value must be given
+SELECT lakehouse.check_table_write_option(999999::regclass, 'target_file_size', '64MB');
+ERROR:  relation with OID 999999 does not exist
+-- a refusal wrote nothing, and the publish settings are untouched
+SELECT auto_publish, publish_max_delay, publish_target_bytes,
+       target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
+  FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
+ auto_publish | publish_max_delay | publish_target_bytes | target_file_size | parquet_compression | parquet_row_group_size | parquet_row_group_rows 
+--------------+-------------------+----------------------+------------------+---------------------+------------------------+------------------------
+ t            | 2h                | 64MB                 | 64MB             | snappy              | 8MB                    | 5000
+(1 row)
+
+-- NULL resets one and leaves the others
+SELECT lakehouse.set_table_option('ts', 'parquet_compression', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', '6h');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT auto_publish, publish_max_delay, publish_target_bytes, target_file_size, parquet_compression, parquet_row_group_size, parquet_row_group_rows
+  FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
+ auto_publish | publish_max_delay | publish_target_bytes | target_file_size | parquet_compression | parquet_row_group_size | parquet_row_group_rows 
+--------------+-------------------+----------------------+------------------+---------------------+------------------------+------------------------
+ t            | 6h                | 64MB                 | 64MB             |                     | 8MB                    | 5000
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'publish_target_bytes', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts', 'auto_publish', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+-- for the table's owner: a new value, a reset and the opt-in alike
 CREATE ROLE ts_other;
 GRANT USAGE ON SCHEMA lakehouse TO ts_other;
 GRANT SELECT, UPDATE ON lakehouse.managed_tables TO ts_other;
 SET ROLE ts_other;
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 'on');
 ERROR:  must be owner of table ts
+SELECT lakehouse.set_table_option('ts', 'publish_max_delay', NULL);
+ERROR:  must be owner of table ts
+SELECT lakehouse.set_table_option('ts', 'target_file_size', '128MB');
+ERROR:  must be owner of table ts
+SELECT lakehouse.set_table_option('ts', 'target_file_size', NULL);
+ERROR:  must be owner of table ts
 SELECT lakehouse.check_table_publish_options('ts', NULL, NULL);
 ERROR:  must be owner of table ts
+SELECT lakehouse.check_table_write_option('ts', 'target_file_size', '64MB');
+ERROR:  must be owner of table ts
 RESET ROLE;
+SELECT target_file_size FROM lakehouse.managed_tables WHERE relid = 'ts'::regclass;
+ target_file_size 
+------------------
+ 64MB
+(1 row)
+
 REVOKE ALL ON lakehouse.managed_tables FROM ts_other;
 REVOKE USAGE ON SCHEMA lakehouse FROM ts_other;
 DROP ROLE ts_other;

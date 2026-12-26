@@ -53,9 +53,14 @@ extern const char *lakehouse_reloptions_option(Datum reloptions, const char *nam
 /*
  * What a table's row in lakehouse.managed_tables holds beside its identity:
  * the server, and the publish options that lakehouse.set_table_option wrote
- * (extension 0.11).  A NULL text and auto_publish_set = false are "not set".
- * Zero it before the first lakehouse_table_settings_load.
+ * (extension 0.11; the writer settings 0.12).  A NULL text and
+ * auto_publish_set = false are "not set".  Zero it before the first
+ * lakehouse_table_settings_load.  writer[] is in the order of
+ * lakehouse_writer_setting_names, which are also the columns' names.
  */
+#define LAKEHOUSE_NUM_WRITER_SETTINGS 4
+extern const char *const lakehouse_writer_setting_names[LAKEHOUSE_NUM_WRITER_SETTINGS];
+
 typedef struct LakehouseTableSettings
 {
 	bool		loaded;
@@ -64,6 +69,7 @@ typedef struct LakehouseTableSettings
 	bool		auto_publish;
 	const char *publish_max_delay;
 	const char *publish_target_bytes;
+	const char *writer[LAKEHOUSE_NUM_WRITER_SETTINGS];
 } LakehouseTableSettings;
 
 extern void lakehouse_table_settings_load(Oid relid, LakehouseTableSettings *settings);

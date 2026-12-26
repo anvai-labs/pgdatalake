@@ -136,7 +136,8 @@ and 0.9 (`lakehouse--0.8--0.9.sql`) gives the last SQL functions the fixed
 published base, since a publish now deletes the ledger rows it published
 (spec 15 §4.3), and 0.11 (`lakehouse--0.10--0.11.sql`) lets
 `lakehouse.set_table_option` set a managed table's publish options in its row
-of `lakehouse.managed_tables` (04c). A library older than the rule of 0.10 can
+of `lakehouse.managed_tables` (04c), and 0.12 (`lakehouse--0.11--0.12.sql`)
+its four writer options too (doc 02). A library older than the rule of 0.10 can
 count such a table wrongly:
 see "Superseded" in spec 15 before going back, and update the extension in
 every database when the new library is loaded. A
