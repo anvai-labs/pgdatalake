@@ -2516,6 +2516,7 @@ pub struct WriteSession {
     state: crate::session::TableWriteState,
     columns: Vec<crate::writer::WriteColumn>,
     writer: crate::writer::emission::Emission,
+    notices: crate::writer::emission::Notices,
     io: crate::storage::StorageIo,
     /// S3 keys are bucket-relative: the location's path prefix must ride
     /// on every data-file put (`write_snapshot` handles its own metadata
@@ -2750,6 +2751,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
                 state,
                 columns,
                 writer,
+                notices: crate::writer::emission::Notices::default(),
                 io,
                 key_prefix,
                 flushed: Vec::new(),
@@ -2913,6 +2915,7 @@ pub unsafe extern "C" fn pg_datalake_write_discard_from(
     }
     ws.flushed = kept;
     ws.flushed_subids = kept_ids;
+    ws.notices.discard_from(from_subid);
     if ws.buffer_subid != 0 && ws.buffer_subid >= from_subid {
         let rows = ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows());
         // The buffer still holds the aborted rows if this fails, and the
@@ -4879,13 +4882,16 @@ pub unsafe extern "C" fn pg_datalake_write_set_policy(
             return Err("cannot change policy after writing".to_owned());
         }
         let json = unsafe { read_c_str(policy_json) }.ok_or("missing writer policy")?;
-        crate::writer::emission::WritePolicy::resolve(&json, &ws.state.properties)
+        ws.writer.policy =
+            crate::writer::emission::WritePolicy::resolve(&json, &ws.state.properties)?;
+        let notices = ws.writer.notices().map_err(|e| e.to_string())?;
+        ws.notices.add(notices);
+        Ok(())
     }))
     .unwrap_or_else(|p| Err(panic_message(&p)));
     match result {
-        Ok(policy) => {
+        Ok(()) => {
             ws.io = ws.io.clone().with_read_interrupt(interrupt);
-            ws.writer.policy = policy;
             true
         }
         Err(e) => {
@@ -4893,6 +4899,27 @@ pub unsafe extern "C" fn pg_datalake_write_set_policy(
             false
         }
     }
+}
+
+/// The next text the user should see about what this session writes. False when
+/// there is none.
+///
+/// # Safety
+/// `ws` is NULL or a live writer, `buf` has room for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_next_notice(
+    ws: *mut WriteSession,
+    buf: *mut c_char,
+    len: usize,
+) -> bool {
+    contained("write notice", false, || {
+        let next = unsafe { ws.as_mut() }.and_then(|ws| ws.notices.next());
+        next.is_some_and(|text| {
+            let end = text.floor_char_boundary(len.saturating_sub(1));
+            unsafe { set_err(buf, len, &text[..end]) };
+            true
+        })
+    })
 }
 
 /// Refuse to add to or publish a buffer whose last flush or discard failed.
@@ -4988,6 +5015,7 @@ fn store_encoded(
         upper_bounds: wf.upper_bounds,
     });
     ws.flushed_subids.push(ws.buffer_subid);
+    ws.notices.unfiltered(encoded.unfiltered, ws.buffer_subid);
     Ok(())
 }
 
@@ -6724,12 +6752,19 @@ mod tests {
         assert_eq!(session(ws).flushed_subids[1], 2);
         assert_eq!(session(ws).buffer_subid, 1);
         assert_eq!(session(ws).writer.num_rows(), 1);
+        let notices = unsafe { &mut (*ws).notices };
+        notices.unfiltered(vec!["id".into()], 1);
+        notices.unfiltered(vec!["id".into(), "label".into()], 2);
 
         // aborting the savepoint (id 2): its file goes, the rest stays
         assert_eq!(
             unsafe { pg_datalake_write_discard_from(ws, 2, err.as_mut_ptr(), err.len()) },
             1
         );
+        // and so does what there was to say about it
+        let notices = unsafe { &mut (*ws).notices };
+        assert!(notices.next().unwrap().contains("column \"id\""));
+        assert_eq!(notices.next(), None);
         assert_eq!(unsafe { pg_datalake_write_pending_rows(ws) }, 2);
         assert_eq!(session(ws).flushed.len(), 1);
         assert_eq!(session(ws).buffer_subid, 1);

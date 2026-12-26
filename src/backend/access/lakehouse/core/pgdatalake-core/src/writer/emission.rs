@@ -2,11 +2,55 @@
 use super::{BatchWriter, CellValue, IcebergType, StorageError, WriteColumn};
 use anvai_io_writer::GroupWriter;
 pub(crate) use anvai_io_writer::{inventory_target, Encoded, WritePolicy};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What the user should hear about files of one session, each once.
+#[derive(Default)]
+pub(crate) struct Notices {
+    waiting: std::collections::VecDeque<String>,
+    /// Columns without a filter in files that a savepoint may still discard,
+    /// with the subtransaction of each file.
+    files: Vec<(u32, Vec<String>)>,
+    told: BTreeSet<String>,
+}
+
+impl Notices {
+    pub(crate) fn add(&mut self, texts: impl IntoIterator<Item = String>) {
+        for text in texts {
+            if self.told.insert(text.clone()) {
+                self.waiting.push_back(text);
+            }
+        }
+    }
+
+    pub(crate) fn unfiltered(&mut self, columns: Vec<String>, subid: u32) {
+        if !columns.is_empty() {
+            self.files.push((subid, columns));
+        }
+    }
+
+    /// Nothing is said about the files of these subtransactions.
+    pub(crate) fn discard_from(&mut self, subid: u32) {
+        self.files.retain(|(id, _)| *id < subid);
+    }
+
+    /// Asked for before the first row and after a commit, not in between.
+    pub(crate) fn next(&mut self) -> Option<String> {
+        for (_, columns) in std::mem::take(&mut self.files) {
+            self.add(columns.iter().map(|column| {
+                format!(
+                    "Bloom filter of column \"{column}\" left out of a data file, it is too large \
+                     for what the column holds"
+                )
+            }));
+        }
+        self.waiting.pop_front()
+    }
+}
 
 pub(crate) struct Emission {
     batch: BatchWriter,
-    pub(crate) required_ids: std::collections::BTreeSet<i64>,
+    pub(crate) required_ids: BTreeSet<i64>,
     raw: usize,
     encoder: Option<GroupWriter>,
     pub(crate) policy: WritePolicy,
@@ -16,11 +60,21 @@ impl Emission {
     pub(crate) fn new(columns: Vec<WriteColumn>) -> Result<Self, StorageError> {
         Ok(Self {
             batch: BatchWriter::new(columns)?,
-            required_ids: std::collections::BTreeSet::new(),
+            required_ids: BTreeSet::new(),
             raw: 0,
             encoder: None,
             policy: WritePolicy::resolve("{}", &BTreeMap::new()).map_err(StorageError::Config)?,
         })
+    }
+
+    /// What the policy leaves out for these columns although the table asks.
+    pub(crate) fn notices(&self) -> Result<Vec<String>, StorageError> {
+        let fields = self.batch.columns.iter().map(|column| {
+            let ty = super::arrow_type(&column.ty)?;
+            Ok(arrow::datatypes::Field::new(&column.name, ty, true))
+        });
+        let fields = fields.collect::<Result<Vec<_>, StorageError>>()?;
+        Ok(self.policy.notices(&arrow::datatypes::Schema::new(fields)))
     }
 
     pub(crate) fn num_rows(&self) -> usize {
@@ -77,7 +131,7 @@ impl Emission {
         self.raw = 0;
         let encoder = match &mut self.encoder {
             Some(encoder) => encoder,
-            slot @ None => slot.insert(GroupWriter::new(batch.schema(), self.policy)?),
+            slot @ None => slot.insert(GroupWriter::new(batch.schema(), self.policy.clone())?),
         };
         encoder.push_group(&batch)
     }
@@ -121,7 +175,7 @@ mod tests {
         )
         .unwrap();
         policy.set_target(4096);
-        pg.policy = policy;
+        pg.policy = policy.clone();
         let schema = BatchWriter::new(columns)
             .unwrap()
             .take_batch(&pg.required_ids)
@@ -166,7 +220,7 @@ mod tests {
                 .step_by(step)
                 .map(|i| Ok(batch.slice(i, step.min(2000 - i))));
             let mut actual = Vec::new();
-            anvai_io_writer::emit_batches(schema.clone(), policy, input, |f| {
+            anvai_io_writer::emit_batches(schema.clone(), policy.clone(), input, |f| {
                 actual.push(describe(f));
                 Ok(())
             })

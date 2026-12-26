@@ -1216,6 +1216,7 @@ finish_remote_commit(LakehouseWriteEntry *entry)
 	}
 	pg_datalake_write_commit_result_free(loc);
 	lakehouse_remote_commit_landed(get_rel_name(entry->relid));
+	lakehouse_write_notices(entry->ws, true);
 }
 
 static int
@@ -4066,6 +4067,7 @@ lakehouse_configure_writer(LakehouseWriteEntry *entry, bool publishing)
 				 errmsg("lakehouse: could not set writer policy: %s", errbuf)));
 	}
 	pfree(policy);
+	lakehouse_write_notices(entry->ws, false);
 }
 
 void

@@ -2,6 +2,7 @@
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
 use super::{ParquetMetaData, ParquetRangePath, RangeBatch, RangedReader, StorageError};
 use anvai_io_contracts::predicate::ScanPredicate;
+use anvai_io_plan::parquet::{bloom_filter_pays, BLOOM_FILTER_MIN_PAYLOAD};
 use arrow::datatypes::{DataType, Schema};
 use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData};
 use parquet::{basic::Type, bloom_filter::Sbbf};
@@ -15,7 +16,7 @@ pub(super) const MAX_SPAN: u64 = 8 * 1024 * 1024;
 /// What a read of filters must cover of the column, before a request that may
 /// save nothing else is worth it. One read for the filters of several groups is exempt,
 /// when it is for the first condition.
-const MIN_ONE_GROUP: u64 = 1024 * 1024;
+const MIN_ONE_GROUP: u64 = BLOOM_FILTER_MIN_PAYLOAD;
 
 /// Conditions whose filters are asked for in one file. Each after the first adds
 /// its requests, one by one or as many together as the scan has slots, before the
@@ -116,7 +117,7 @@ impl Run {
     /// What is read, with all that lies between the filters, is at most a
     /// quarter of what the column holds in these groups.
     fn pays(&self) -> bool {
-        self.size() * 4 <= self.payload
+        bloom_filter_pays(self.size(), self.payload)
     }
 }
 
@@ -214,10 +215,12 @@ fn decode(data: &[u8]) -> Option<Sbbf> {
 /// The writers whose filters of whole numbers and of texts were compared with
 /// the values of their files, by the name they give themselves, and the first
 /// release that was found right. Libraries whose files can hold copied filters
-/// of another writer without a trace are left out: `parquet-rs`, which writes
-/// our files, and `github.com/parquet-go/parquet-go`. parquet-java is one of
+/// of another writer without a trace are left out: `parquet-rs`, whose name
+/// our files without filters have, and `github.com/parquet-go/parquet-go`. parquet-java is one of
 /// them as well, except as [`ICEBERG_JAVA`].
-const TRUSTED: [(&str, [u32; 3]); 3] = [
+const TRUSTED: [(&str, [u32; 3]); 4] = [
+    // Ours, where a table asks for filters.
+    ("anvai-io-writer version ", [0, 1, 0]),
     ("parquet-cpp-arrow version ", [24, 0, 0]),
     ("DuckDB version v", [1, 4, 0]),
     // Arrow for Go left out the values of dictionary arrays before this.

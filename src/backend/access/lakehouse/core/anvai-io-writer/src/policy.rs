@@ -1,13 +1,16 @@
 //! Frozen Parquet settings and Iceberg property resolution (05d).
+use super::bloom::Blooms;
 use parquet::basic::Compression;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct WritePolicy {
     pub(crate) target_bytes: usize,
     pub(crate) group_bytes: usize,
     pub(crate) group_rows: usize,
     pub(crate) codec: Compression,
+    pub(crate) blooms: Arc<Blooms>,
 }
 
 #[derive(serde::Deserialize)]
@@ -64,17 +67,17 @@ pub fn inventory_target(
 
 impl WritePolicy {
     #[must_use]
-    pub fn target_bytes(self) -> usize {
+    pub fn target_bytes(&self) -> usize {
         self.target_bytes
     }
 
     #[must_use]
-    pub fn group_rows(self) -> usize {
+    pub fn group_rows(&self) -> usize {
         self.group_rows
     }
 
     #[must_use]
-    pub fn group_bytes(self) -> usize {
+    pub fn group_bytes(&self) -> usize {
         self.group_bytes
     }
 
@@ -84,8 +87,14 @@ impl WritePolicy {
             self.target_bytes,
             self.group_bytes,
             self.group_rows,
-            self.codec.to_string(),
+            self.codec.to_string() + &self.blooms.identity(),
         )
+    }
+
+    /// What files of this schema will not have although the table asks for it.
+    #[must_use]
+    pub fn notices(&self, schema: &arrow::datatypes::Schema) -> Vec<String> {
+        self.blooms.notices(schema)
     }
 
     pub fn set_target(&mut self, bytes: i64) {
@@ -116,6 +125,7 @@ impl WritePolicy {
         if !(1..=1_048_576).contains(&group_rows) {
             return Err("invalid parquet_row_group_rows".into());
         }
+        let rows = u32::try_from(group_rows).map_err(|e| e.to_string())?;
         let codec = match opts
             .parquet_compression
             .as_ref()
@@ -135,6 +145,7 @@ impl WritePolicy {
             group_bytes: group_bytes.min(target_bytes),
             group_rows: group_rows as usize,
             codec,
+            blooms: Arc::new(Blooms::resolve(properties, rows)),
         })
     }
 }

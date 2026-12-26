@@ -11479,6 +11479,79 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    /// Our writer leaves the filters where the reader takes them, and under a
+    /// name it trusts. Without the property nothing is skipped.
+    #[test]
+    #[cfg(feature = "host-integration")]
+    fn filters_of_our_writer_decide() {
+        use anvai_io_writer::{emit_parquet, WritePolicy};
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use std::io::Read;
+        // A group holds more than 1 MiB of `n`: the filters of `t` lie
+        // between those of `n`, so each needs a request.
+        const ROWS: i64 = 480_000;
+        let mixed = |n: i64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "n",
+                Arc::new(Int64Array::from_iter_values((0..ROWS).map(mixed))) as ArrayRef,
+            ),
+            (
+                "t",
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|n| format!("{:016x}", mixed(n))),
+                )),
+            ),
+        ])
+        .unwrap();
+        for (asked, skipped) in [(true, 2), (false, 0)] {
+            let properties = ["n", "t"]
+                .map(|c| format!("write.parquet.bloom-filter-enabled.column.{c}"))
+                .map(|key| (key, asked.to_string()));
+            let policy =
+                WritePolicy::resolve(r#"{"parquet_row_group_rows":160000}"#, &properties.into())
+                    .unwrap();
+            let mut bytes = Vec::new();
+            emit_parquet(batch.schema(), policy, [Ok(batch.clone())], |mut file| {
+                assert_eq!(bytes.len(), 0, "one file");
+                file.spool.read_to_end(&mut bytes).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let fixture = RangeFixture::new(bytes);
+            for (n, present) in [(200_678, true), (ROWS + 5, false)] {
+                let number = ScanPredicate::Eq {
+                    field: "n".into(),
+                    value: mixed(n).into(),
+                };
+                let text = ScanPredicate::Eq {
+                    field: "t".into(),
+                    value: format!("{:016x}", mixed(n)).into(),
+                };
+                for predicate in [number, text] {
+                    let mut rows = ParquetRows::open_internal(
+                        &fixture.io,
+                        "data",
+                        &["n", "t"],
+                        RowDeletes::default(),
+                        Some(&predicate),
+                        Box::leak(Box::new(BlockCache::new(0))),
+                        None,
+                    )
+                    .unwrap();
+                    let mut found = 0;
+                    while let Some(view) = rows.next_batch().unwrap() {
+                        found += view.live_idx.len();
+                    }
+                    let skipped = if asked && !present { 3 } else { skipped };
+                    assert_eq!(rows.row_groups_pruned, skipped, "{predicate:?}");
+                    assert_eq!(found, usize::from(present), "{predicate:?}");
+                }
+            }
+        }
+    }
+
     /// A condition reads the groups it keeps as a scan without one reads all:
     /// each after the first in one range, a pruned one not at all, and every
     /// row at its position in the file.

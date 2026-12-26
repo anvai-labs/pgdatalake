@@ -6,6 +6,18 @@ use std::ops::Range;
 pub const MAX_SLOTS: usize = 64;
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_RUN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What a column must hold in the groups of a request for its Bloom filters,
+/// before a request that may save nothing else is worth it.
+pub const BLOOM_FILTER_MIN_PAYLOAD: u64 = 1024 * 1024;
+
+/// Whether reading `filters` bytes of Bloom filters is worth it for the
+/// `payload` they can save: at most a quarter of it. The writer leaves out what
+/// the reader would not take.
+#[must_use]
+pub fn bloom_filter_pays(filters: u64, payload: u64) -> bool {
+    filters.saturating_mul(4) <= payload
+}
 const UNPAIRED_WINDOW_MIN: u64 = 256 * 1024;
 
 /// Fully charged runs and the residual ordinary window allowance.

@@ -54,7 +54,7 @@ not a promise that it is built.
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
 | Null counts | yes | yes, a missing count is unknown | none |
 | Column index, offset index | yes | whole numbers, booleans, dates, timestamps and decimals stored as integers; of every other type the null counts | bounds of text pages |
-| Bloom filters | no | whole numbers and text, up to 8 MiB for a file | **W2** |
+| Bloom filters | by table property | whole numbers and text, up to 8 MiB for a file | the local options of **W2** |
 | Sorting columns | no | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
 | Page checksums | no | no | the library cannot write them, and checking those of others needs a feature we do not build; integrity is a decision of its own |
@@ -131,9 +131,8 @@ So [page skipping](02g-predicate-evidence.md#implemented-page-skipping) needed
 no change of the writer. The library writes both page indexes unless told not
 to.
 
-The writer takes three [Iceberg properties](05d-parquet-emission.md#policy)
-and passes over the ones for Bloom filters without a word. A table whose owner
-asked for filters loses them in every file we write or rewrite.
+At that time the writer passed over the properties for Bloom filters without a
+word. Since W2 it takes them, as described below.
 
 ## What Bloom filters cost
 
@@ -157,6 +156,18 @@ The file above grows by 25%, and the encoder needs 0.26 s instead of 0.22 s (bes
 three, optimized build, other work on the machine). A column in order gains
 nothing: its bounds already decide. Filters on every column are therefore no
 option, and neither is a fixed size.
+
+The writer of W2, 2026-12-27, with 4,194,304 rows of two `bigint` and two text
+columns of 32 bytes, all distinct and in no order, at the defaults:
+
+| Columns with a filter | Files | Encoding, median of 3 |
+|---:|---:|---:|
+| 0 | 214.9 MB | 0.95 s |
+| 1, a `bigint` | 223.3 MB, 4% more | 0.95 s |
+| 4 | 248.4 MB, 16% more | 1.17 s |
+
+This is encoding alone, in an optimized build without PostgreSQL or an upload.
+Peak memory was not separated from that of the rows.
 
 What one saves is in [02g](02g-predicate-evidence.md#implemented-optional-bloom-strategy):
 on a file of 45.6 MB an equality on a text that is in no group reads 3 ranges and
@@ -199,13 +210,17 @@ cannot do differs from 05d, by the owner's second decision below:
 | Not a number | error before upload | passed over, with a notice |
 
 Another engine may support more, and its tables stay writable. A notice names
-the property and comes once for a statement. Iceberg's
-`write.parquet.bloom-filter-adaptive-enabled` is passed over in the same way:
-the library shrinks each filter by itself.
+the property and comes once for a write session: that of a transaction's direct
+writes to one table, of a publication, or of a rewrite. "Unknown" is a column
+that the PostgreSQL table does not declare, also when the Iceberg table has it.
+Iceberg's `write.parquet.bloom-filter-adaptive-enabled` is passed over in the
+same way: the library shrinks each filter by itself.
 
-`char(n)` is excluded. Its values are stored with their padding, while
+The local options do not take `char(n)`. Its values are stored with their padding, while
 PostgreSQL ignores that padding when it compares. No comparison on it is pushed,
-and a probe with an unpadded constant would be a false absence.
+and a probe with an unpadded constant would be a false absence. The catalog calls
+such a column a string, so a table property can still name it. The filter is
+then right for the bytes in the file, and our reader does not ask it.
 
 ### Rules for a filter
 
@@ -215,10 +230,9 @@ and a probe with an unpadded constant would be a false absence.
   the column holds at least 1 MiB in the group.
 - **Size.** At most a quarter of the column's compressed payload in the same
   group, the limit of the reader. The library shrinks a filter to the values it
-  holds. Decide after a group is encoded and before it is written: the library's
-  `ArrowColumnChunk::close_mut` gives the compressed size and lets the caller
-  clear the filter. The writer uses `ArrowWriter` today, which offers no such
-  choice, so W2 moves it to the interface below that. The third review of this
+  holds. The writer decides after a group is encoded and before it is written,
+  where the library's `ArrowColumnChunk::close_mut` gives the compressed size and
+  lets the caller clear the filter. The third review of this
   module tried this with one column in order and one in none: no group kept a
   filter for the first, all kept one for the second, and the file had 10.2 MB
   instead of 11.8 MB.
@@ -227,8 +241,11 @@ and a probe with an unpadded constant would be a false absence.
 - **No filter at all.** Some columns never pass the rule: an `int4` column with
   all values distinct has filters of 33% at the defaults. If no group of a file
   keeps the filter its table asks for, a notice names the column, once for a
-  statement. A larger `fpp` makes the filter smaller.
-- **Whole file.** No limit. The second review wrote a file with the default
+  write session and after its commit. It comes only when the column holds at least 1 MiB in the file,
+  since a small file does without filters. A larger `fpp` makes the filter smaller.
+- **Whole file.** 64 MiB for all columns, because filters wait in memory. The
+  groups after that have none. A quarter of the default target is half of that,
+  so only a larger target can reach it. The second review wrote a file with the default
   target of 128 MiB and a filter on `id` alone. It had 19 groups and 10.0 MB of
   filters, more than the 8 MiB the reader takes for a file.
   The writer could stop at that sum, but another reader may use the rest, and
@@ -236,10 +253,15 @@ and a probe with an unpadded constant would be a false absence.
 - **One group.** A file with a single group gains from a filter only if the
   reader asks for it. It asks for a single one whose column holds at least
   1 MiB. Below that the filter is not read.
-- **Memory.** Filters at the end stay in memory until the file closes. Charge
-  them to the writer's bound, which 05d lists.
-- **Rollover.** The encoded size of the open file does not show them. Add them
-  to the estimate, or a file misses its target by up to a quarter.
+- **Several columns.** Filters of one group lie side by side, so with two or
+  more columns the reader mostly needs a request for each group, and makes it
+  only for a column with at least 1 MiB in it. Small row groups and filters on
+  several columns do not go together.
+- **Memory.** Filters at the end stay in memory until the file closes, up to the
+  limit above. While a group is encoded, each column with a filter takes up to
+  1 MiB more.
+- **Rollover.** The encoded size of the open file does not show them. The writer
+  adds them to the estimate, or a file would miss its target by up to a quarter.
 - **Bytes hashed.** The plain value in Parquet's physical form: little endian
   for integers, the bytes without a length for text. In a database that is not
   UTF-8 the text is converted first, as 05d requires.
@@ -301,7 +323,7 @@ counts as in order by its bytes alone.
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
 | R1 | Done 2026-12-26: the reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
 | R2 | Dropped 2026-12-25: text bounds that are not marked exact, as described above | |
-| W2 | Bloom filters by property and option, with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) can take | R1 |
+| W2 | Bloom filters with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) takes. By table property: done 2026-12-27. By local option: open | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
 Reading the page indexes, to skip pages, was reader work independent of these
@@ -321,8 +343,8 @@ problem as those above, and text needs an answer of its own first.
    of files, groups and requests show which sections were used.
 3. **No false absence.** Every value written is found through its filter: each
    type, the extremes, empty text, text beyond ASCII, NULL beside values,
-   several groups and files. `char(n)` gets no filter, and a column with a
-   nondeterministic collation is never probed.
+   several groups and files. A `char(n)` column and one with a nondeterministic
+   collation are never probed.
 4. **Used.** Our reader skips a group on a filter our writer made. A second
    implementation of the filter, not the library that wrote it, checks the same
    bytes.

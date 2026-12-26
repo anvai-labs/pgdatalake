@@ -345,6 +345,7 @@ lakehouse_fdw_write_xact_callback(XactEvent event, void *arg)
 				 entry->relname, nrows,
 				 pg_datalake_write_last_snapshot_id(entry->ws));
 			lakehouse_remote_commit_landed(entry->relname);
+			lakehouse_write_notices(entry->ws, true);
 		}
 		lakehouse_remote_commits_end(&context);
 		pfree(entries);
@@ -910,6 +911,7 @@ lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry)
 						entry->relname, errbuf)));
 	}
 	pfree(policy);
+	lakehouse_write_notices(entry->ws, false);
 }
 
 /*
