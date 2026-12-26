@@ -190,13 +190,13 @@ def t9(db, ns):
             "    DELETE FROM t9 WHERE id = 42;\n"
             "    RAISE EXCEPTION 'control failed: unpublished-row DELETE accepted';\n"
             "EXCEPTION WHEN object_not_in_prerequisite_state THEN\n"
-            "    IF SQLERRM NOT LIKE '%cannot resolve row identity%' THEN RAISE; END IF;\n"
+            "    IF SQLERRM NOT LIKE '%cannot modify a row that is not published yet%' THEN RAISE; END IF;\n"
             "END $$;\n"
             "DO $$ BEGIN\n"
             "    UPDATE t9 SET id = 43 WHERE id = 42;\n"
             "    RAISE EXCEPTION 'control failed: unpublished-row UPDATE accepted';\n"
             "EXCEPTION WHEN object_not_in_prerequisite_state THEN\n"
-            "    IF SQLERRM NOT LIKE '%cannot resolve row identity%' THEN RAISE; END IF;\n"
+            "    IF SQLERRM NOT LIKE '%cannot modify a row that is not published yet%' THEN RAISE; END IF;\n"
             "END $$")
     assert rows(db, "t9") == "42", rows(db, "t9")
     print(json.dumps({"case": "t9-unpublished-row-mutation-refusal"}), flush=True)

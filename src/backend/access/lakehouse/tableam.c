@@ -68,6 +68,7 @@
 #include "storage/latch.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
+#include "storage/predicate.h"
 #include "tcop/tcopprot.h"
 #include "utils/rel.h"
 #include "utils/resowner.h"
@@ -316,35 +317,6 @@ lakehouse_check_capture_read(Oid relid)
  * Resolve lakehouse.managed_tables' oid (extension table, so not a
  * compile-time oid; cached and re-resolved if the extension is recreated).
  */
-static Oid
-get_lakehouse_table_relid(const char *name, Oid *cached_relid)
-{
-	if (OidIsValid(*cached_relid) &&
-		SearchSysCacheExists1(RELOID, ObjectIdGetDatum(*cached_relid)))
-		return *cached_relid;
-
-	{
-		Oid			ns = get_namespace_oid("lakehouse", false);
-		Oid			relid = get_relname_relid(name, ns);
-
-		if (!OidIsValid(relid))
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_OBJECT),
-					 errmsg("lakehouse.%s is missing — "
-							"reinstall the lakehouse extension", name)));
-		*cached_relid = relid;
-		return relid;
-	}
-}
-
-static Oid
-get_delta_segments_relid(void)
-{
-	static Oid	cached = InvalidOid;
-
-	return get_lakehouse_table_relid("lakehouse_delta_segments", &cached);
-}
-
 Oid
 get_managed_tables_relid(void)
 {
@@ -708,9 +680,10 @@ static bool xact_callbacks_registered = false;
 
 static void staged_capture_segment(LakehouseWriteEntry *entry);
 static void lakehouse_stage_truncate(Relation rel);
-static void lakehouse_repoint_published_base(Oid relid, Relation ledger, int64 from_base, int64 to_base);
+static void lakehouse_repoint_published_base(Oid relid, int64 from_base, int64 to_base);
+pg_noreturn static void published_base_moved(void);
 static void lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel);
-static int64 lakehouse_published_base(Relation rel, bool fresh);
+static int64 lakehouse_published_base(Oid relid, bool fresh);
 static bool lakehouse_remote_table_exists(LakehouseWriteEntry *entry);
 
 /*
@@ -732,6 +705,24 @@ typedef struct LakehouseTruncatePrepared
 } LakehouseTruncatePrepared;
 
 static void open_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
+
+static void
+truncate_source_moved(bool staged)
+{
+	const char *hint;
+	int			sqlstate = lakehouse_repeatable_failure(staged ? ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE :
+														ERRCODE_T_R_SERIALIZATION_FAILURE,
+														staged ? "Publication is in progress; retry once the publisher has caught up." :
+														"Another writer moved the table; retry the transaction.",
+														&hint);
+
+	ereport(ERROR,
+			(errcode(sqlstate),
+			 staged ?
+			 errmsg("lakehouse: cannot truncate a staged table whose published base is behind the catalog") :
+			 errmsg("lakehouse: TRUNCATE source snapshot changed concurrently"),
+			 hint ? errhint("%s", hint) : 0));
+}
 
 static void
 lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
@@ -775,22 +766,7 @@ lakehouse_truncate_prepare(LakehouseTruncatePrepared *prep,
 		PG_TRY();
 		{
 			if (!pg_datalake_write_matches_scan(entry->ws, scan))
-			{
-				bool		staged = prep->expected_base > 0;
-				const char *hint;
-				int			sqlstate = lakehouse_repeatable_failure(staged ? ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE :
-																	ERRCODE_T_R_SERIALIZATION_FAILURE,
-																	staged ? "Publication is in progress; retry once the publisher has caught up." :
-																	"Another writer moved the table; retry the transaction.",
-																	&hint);
-
-				ereport(ERROR,
-						(errcode(sqlstate),
-						 staged ?
-						 errmsg("lakehouse: cannot truncate a staged table whose published base is behind the catalog") :
-						 errmsg("lakehouse: TRUNCATE source snapshot changed concurrently"),
-						 hint ? errhint("%s", hint) : 0));
-			}
+				truncate_source_moved(prep->expected_base > 0);
 			tasks = pg_datalake_scan_task_count(scan);
 			appendStringInfoChar(&prep->del, '[');
 			for (i = 0; i < tasks; i++)
@@ -835,13 +811,9 @@ lakehouse_truncate_commit(LakehouseTruncatePrepared *prep)
 	LakehouseWriteEntry *entry = prep->entry;
 	char		errbuf[1024];
 	char	   *loc;
-	int64		new_base;
-	Relation	ledger;
 
 	/* Nothing live: an empty table truncates to itself. */
-	if (prep->del.len <= 2)
-		new_base = prep->expected_base;
-	else
+	if (prep->del.len > 2)
 	{
 		errbuf[0] = '\0';
 		loc = pg_datalake_write_commit_overwrite(entry->ws, prep->del.data, 0,
@@ -859,37 +831,19 @@ lakehouse_truncate_commit(LakehouseTruncatePrepared *prep)
 		}
 		pg_datalake_write_commit_result_free(loc);
 		lakehouse_remote_commit_landed(get_rel_name(entry->relid));
-		new_base = pg_datalake_write_last_snapshot_id(entry->ws);
-	}
-
-	/*
-	 * Re-point the ledger's published rows at the new snapshot so the staged
-	 * read follows the truncate (the unpublished ones were DELETEd at
-	 * statement time).  As the table owner, like every other ledger access.
-	 * The ledger relation is opened here, not the truncated table.
-	 */
-	if (prep->expected_base > 0 && new_base > 0 && new_base != prep->expected_base)
-	{
-		ledger = table_open(get_delta_segments_relid(), AccessShareLock);
-		PG_TRY();
-		{
-			lakehouse_repoint_published_base(entry->relid, ledger,
-											 prep->expected_base, new_base);
-		}
-		PG_FINALLY();
-		{
-			table_close(ledger, AccessShareLock);
-		}
-		PG_END_TRY();
 	}
 	pfree(prep->del.data);
 }
 
 static bool lakehouse_remote_table_exists(LakehouseWriteEntry *entry);
 static void lakehouse_same_transaction_truncate(Relation rel);
+pg_noreturn static void published_base_behind(Oid relid);
 
 
 static HTAB *write_entries = NULL;
+
+/* This transaction's remote commits have begun: it takes no cancel. */
+static bool cancels_held = false;
 
 /*
  * Capture identity is a transaction invariant even if ROLLBACK TO frees
@@ -948,6 +902,329 @@ void		open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 static char *build_projection_json(TupleDesc tupdesc);
 static void ensure_in_funcs(LakehouseWriteEntry *entry);
 
+/*
+ * Keep the publisher, adopt_base and rewrite_data_files away from the table
+ * until this transaction ends, waiting for them if need be, and note the
+ * snapshot its reads start from (lakehouse_published_base): the commit moves
+ * it.  A change of rows read from the base must still find it in place.
+ *
+ * A table without a published base needs no more than that none appears, so
+ * that appends to it do not wait for each other.
+ */
+static void
+lock_published_base(LakehouseWriteEntry *entry)
+{
+	Datum		key = Int64GetDatum((int64) entry->relid);
+	int64		read = entry->n_tomb_files > 0 ? entry->tombstone_base : 0;
+
+	entry->published_base = 0;
+	/* dropped by this transaction, and the record of its base with it */
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(entry->relid)))
+		return;
+	if (read == 0 && lakehouse_published_base(entry->relid, true) == 0)
+	{
+		LOCKTAG		tag;
+
+		DirectFunctionCall1(pg_advisory_xact_lock_shared_int8, key);
+		if (lakehouse_published_base(entry->relid, true) == 0)
+			return;
+		/* two that have waited must not wait for each other's shared lock */
+		SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, 0, entry->relid, 1);
+		LockRelease(&tag, ShareLock, false);
+	}
+	DirectFunctionCall1(pg_advisory_xact_lock_int8, key);
+
+	/* attach_table writes the row without that lock */
+	if (lakehouse_internal_exec("managed_tables",
+								psprintf("SELECT 1 FROM lakehouse.managed_tables"
+										 " WHERE relid = %u FOR UPDATE", entry->relid),
+								false) != SPI_OK_SELECT)
+		elog(ERROR, "could not lock the lakehouse attachment of relation %u", entry->relid);
+	entry->published_base = lakehouse_published_base(entry->relid, true);
+	if (read != 0 && read != entry->published_base)
+		published_base_moved();
+}
+
+/*
+ * An id for the snapshot of the coming commit, which then succeeds only as a
+ * direct child of `parent`; 0 if that is not the head of the lake's table.
+ */
+static int64
+reserve_snapshot(LakehouseWriteEntry *entry, int64 parent)
+{
+	char		errbuf[1024] = "";
+	int64		id = pg_datalake_write_reserve(entry->ws, parent, errbuf, sizeof(errbuf));
+
+	if (id < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_EXCEPTION),
+				 errmsg("lakehouse: could not read the head of the Iceberg table of relation %u: %s",
+						entry->relid, errbuf)));
+	return id;
+}
+
+/*
+ * Let reads that start from the published base `from` see the coming commit.
+ * This is done before the commit, with a snapshot id fixed for it, so that
+ * no check or change of the table is left once the lake has the commit.
+ *
+ * False, and no move, if the lake is ahead of the base, maybe by a publish
+ * whose local half was lost: its rows would show twice.
+ */
+static bool
+move_published_base(LakehouseWriteEntry *entry, int64 from)
+{
+	int64		to = reserve_snapshot(entry, from);
+
+	if (to > 0)
+		lakehouse_repoint_published_base(entry->relid, from, to);
+	return to > 0;
+}
+
+/* Write the files of a remote commit.  The table in the lake is as before. */
+static void
+prepare_remote_commit(LakehouseWriteEntry *entry)
+{
+	char		errbuf[1024];
+	TupleDesc	tupdesc = entry->tupdesc;
+	StringInfoData row;
+	int			i;
+
+	/*
+	 * COW rewrite pass (slice 28): each tombstoned file is re-read from the
+	 * BASE snapshot; surviving rows are converted (input functions) and
+	 * re-encoded exactly like staged rows. The original files ride to the
+	 * commit as DELETED entries. Reading the CURRENT snapshot here would be a
+	 * lost-update race — a concurrent writer may have already replaced
+	 * these files; the commit's liveness check catches that and aborts.
+	 */
+	for (i = 0; i < entry->n_tomb_files; i++)
+	{
+		LakehouseTombFile *tf = entry->tomb_files[i];
+		char	   *proj = build_projection_json(tupdesc);
+		RowsHandle *rows;
+		uint64		src_row = 0;
+		int			survivors = 0;
+
+		ensure_in_funcs(entry);
+		errbuf[0] = '\0';
+		rows = lakehouse_open_rewrite_file(entry->ws,
+										   tf->path,
+										   proj,
+										   errbuf, sizeof(errbuf));
+		if (rows == NULL)
+			ereport(ERROR,
+					(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
+					 errmsg("lakehouse: COW rewrite could not open %s: %s",
+							tf->path, errbuf)));
+		PG_TRY();
+		{
+			for (;;)
+			{
+				char		nst_err[1024];
+				int			nst;
+
+				nst_err[0] = '\0';
+				nst = pg_datalake_rows_next(rows, nst_err,
+											sizeof(nst_err));
+				CHECK_FOR_INTERRUPTS();
+				if (nst == 1)
+					break;
+				if (nst == 2)
+					ereport(ERROR,
+							(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
+							 errmsg("lakehouse: COW rewrite read failed in %s: %s",
+									tf->path,
+									nst_err[0] != '\0' ? nst_err : "unknown error")));
+				if (tomb_file_row_cid(tf, src_row) == InvalidCommandId)
+				{
+					int			k;
+					bool		first_col = true;
+
+					initStringInfo(&row);
+					appendStringInfoChar(&row, '[');
+					for (k = 0; k < tupdesc->natts; k++)
+					{
+						int			pcol;
+						Form_pg_attribute attr = TupleDescAttr(tupdesc, k);
+
+						if (attr->attisdropped)
+							continue;
+
+						/*
+						 * projection column = ordinal among visible attrs
+						 */
+						pcol = k;
+						for (int vis = 0; vis < k; vis++)
+							if (TupleDescAttr(tupdesc, vis)->attisdropped)
+								pcol--;
+						if (pg_datalake_rows_col_null(rows, pcol))
+						{
+							if (!first_col)
+								appendStringInfoChar(&row, ',');
+							appendStringInfoString(&row, "null");
+						}
+						else
+						{
+							Datum		v = lakehouse_input_utf8(&entry->in_funcs[k],
+																 pg_datalake_rows_col_text(rows, pcol),
+																 entry->typioparams[k],
+																 attr->atttypmod);
+
+							if (!first_col)
+								appendStringInfoChar(&row, ',');
+							lakehouse_append_cell_json(&row, attr, v, false);
+						}
+						first_col = false;
+					}
+					appendStringInfoChar(&row, ']');
+					lakehouse_row_to_utf8(&row);
+					errbuf[0] = '\0';
+					if (!pg_datalake_write_push(entry->ws, row.data,
+												errbuf, sizeof(errbuf)))
+					{
+						CHECK_FOR_INTERRUPTS();
+						ereport(ERROR,
+								(errcode(ERRCODE_DATA_EXCEPTION),
+								 errmsg("lakehouse: COW rewrite could not re-stage surviving row of %s: %s",
+										tf->path, errbuf)));
+					}
+					pfree(row.data);
+					survivors++;
+				}
+				src_row++;
+			}
+		}
+		PG_FINALLY();
+		{
+			pg_datalake_rows_close(rows);
+		}
+		PG_END_TRY();
+		elog(LOG, "lakehouse COW rewrite: %s -> %d surviving rows "
+			 "(%lld tombstoned)", tf->path, survivors,
+			 (long long) tf->nrows);
+	}
+
+	/*
+	 * push the SURVIVING staged rows (post subxact pruning) into the
+	 * accumulator now, then flush + commit
+	 */
+	for (i = 0; i < entry->staged_rows; i++)
+	{
+		int			k;
+		bool		first_col = true;
+
+		initStringInfo(&row);
+		appendStringInfoChar(&row, '[');
+		for (k = 0; k < tupdesc->natts; k++)
+		{
+			/*
+			 * Omit dropped attributes from the schema and row so the cell and
+			 * column counts match (13-review #8b).
+			 */
+			if (TupleDescAttr(tupdesc, k)->attisdropped)
+				continue;
+			if (!first_col)
+				appendStringInfoChar(&row, ',');
+			first_col = false;
+			lakehouse_append_cell_json(&row,
+									   TupleDescAttr(tupdesc, k),
+									   entry->staged_values[(size_t) i * entry->natts + k],
+									   entry->staged_isnull[(size_t) i * entry->natts + k]);
+		}
+		appendStringInfoChar(&row, ']');
+		lakehouse_row_to_utf8(&row);
+
+		errbuf[0] = '\0';
+		if (!pg_datalake_write_push(entry->ws, row.data,
+									errbuf, sizeof(errbuf)))
+		{
+			CHECK_FOR_INTERRUPTS();
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("lakehouse: could not stage row: %s",
+							errbuf)));
+		}
+		pfree(row.data);
+	}
+
+	errbuf[0] = '\0';
+	if (!pg_datalake_write_flush(entry->ws, errbuf, sizeof(errbuf)))
+	{
+		CHECK_FOR_INTERRUPTS();
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_EXCEPTION),
+				 errmsg("lakehouse: managed commit failed for %s: %s",
+						entry->relname, errbuf)));
+	}
+}
+
+/* Commit them. */
+static void
+finish_remote_commit(LakehouseWriteEntry *entry)
+{
+	char		errbuf[1024];
+	char	   *loc;
+
+	errbuf[0] = '\0';
+	if (entry->n_tomb_files > 0)
+	{
+		/*
+		 * overwrite commit (slice 28): staged/rewritten files ADDED, the
+		 * tombstoned originals DELETED entries
+		 */
+		StringInfoData del;
+		int			j;
+
+		initStringInfo(&del);
+		appendStringInfoChar(&del, '[');
+		for (j = 0; j < entry->n_tomb_files; j++)
+		{
+			LakehouseTombFile *tf = entry->tomb_files[j];
+
+			if (j > 0)
+				appendStringInfoChar(&del, ',');
+			appendStringInfoChar(&del, '[');
+			escape_json(&del, tf->path);	/* emits its own quotes */
+			appendStringInfo(&del, ", %lld, %lld]",
+							 (long long) tf->record_count,
+							 (long long) tf->file_size_in_bytes);
+		}
+		appendStringInfoChar(&del, ']');
+		loc = pg_datalake_write_commit_overwrite(entry->ws, del.data,
+												 3, errbuf,
+												 sizeof(errbuf));
+		pfree(del.data);
+	}
+	else
+		loc = pg_datalake_write_commit(entry->ws,
+									   lakehouse_commit_retries,
+									   errbuf, sizeof(errbuf));
+	if (loc == NULL)
+	{
+		const char *hint;
+		int			sqlstate = lakehouse_commit_failure(entry->ws, &hint);
+
+		if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
+			CHECK_FOR_INTERRUPTS();
+		ereport(ERROR,
+				(errcode(sqlstate),
+				 errmsg("lakehouse: managed commit failed for %s: %s",
+						get_rel_name(entry->relid) ? get_rel_name(entry->relid) : "?",
+						errbuf),
+				 hint ? errhint("%s", hint) : 0));
+	}
+	pg_datalake_write_commit_result_free(loc);
+	lakehouse_remote_commit_landed(get_rel_name(entry->relid));
+}
+
+static int
+compare_write_entries(const void *a, const void *b)
+{
+	return pg_cmp_u32((*(LakehouseWriteEntry *const *) a)->relid,
+					  (*(LakehouseWriteEntry *const *) b)->relid);
+}
+
 static void
 lakehouse_xact_callback(XactEvent event, void *arg)
 {
@@ -958,6 +1235,12 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 		event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT ||
 		event == XACT_EVENT_PREPARE)
 		finish_scan_origins();
+
+	/* an error that another library has caught may have ended the hold */
+	if (cancels_held && event == XACT_EVENT_COMMIT && QueryCancelHoldoffCount > 0)
+		RESUME_CANCEL_INTERRUPTS();
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT)
+		cancels_held = false;
 
 	if (write_entries == NULL)
 		return;
@@ -1006,14 +1289,17 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 			 * freed with it.
 			 */
 			LakehouseWriteEntry **staged_list;
+			LakehouseWriteEntry **commit_list;
 			LakehouseWriteEntry **truncate_list;
 			struct LakehouseTruncatePrepared *truncate_preps;
 			int			n_staged = 0;
+			int			n_commits = 0;
 			int			n_truncates = 0;
 
 			staged_list = (LakehouseWriteEntry **)
 				palloc(hash_get_num_entries(write_entries) *
 					   sizeof(LakehouseWriteEntry *));
+			commit_list = palloc_array(LakehouseWriteEntry *, hash_get_num_entries(write_entries));
 			truncate_list = (LakehouseWriteEntry **)
 				palloc(hash_get_num_entries(write_entries) *
 					   sizeof(LakehouseWriteEntry *));
@@ -1037,261 +1323,49 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 
 				/*
 				 * staged mode (D1-rev): the delta row IS the commit —
-				 * durability from the heap+WAL machinery, no remote I/O
+				 * durability from the heap+WAL machinery, no remote I/O.  A
+				 * transaction that changed published rows commits to the lake
+				 * instead, its new rows too: both show at once, or neither.
 				 */
 				if (entry->write_mode == LAKEHOUSE_WRITE_MODE_STAGED &&
-					entry->staged_rows > 0)
+					entry->staged_rows > 0 && entry->n_tomb_files == 0)
 				{
 					staged_list[n_staged++] = entry;
 					continue;
 				}
 
 				/*
-				 * NEVER-MISREAD GUARD (R2): staged rows with no capture path
-				 * = silent row loss.
+				 * NEVER-MISREAD GUARD (R2): changes with no capture path =
+				 * silent loss.
 				 */
-				if (entry->staged_rows > 0 &&
-					(entry->write_mode != LAKEHOUSE_WRITE_MODE_COW ||
-					 entry->ws == NULL))
+				if ((entry->staged_rows > 0 || entry->n_tomb_files > 0) &&
+					entry->ws == NULL)
 					ereport(ERROR,
 							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("lakehouse: %d staged rows cannot be committed"
-									" (write mode %d, no remote session)",
-									entry->staged_rows, entry->write_mode),
+							 errmsg("lakehouse: %d staged rows and the deletions in %d files"
+									" cannot be committed (write mode %d, no remote session)",
+									entry->staged_rows, entry->n_tomb_files, entry->write_mode),
 							 errdetail("This is a lakehouse bug, not an operator"
 									   " error — the rows would be silently"
 									   " lost.")));
-				if (entry->ws == NULL || (entry->staged_rows == 0 &&
-										  entry->n_tomb_files == 0))
+				if (entry->staged_rows == 0 && entry->n_tomb_files == 0)
 					continue;
-				{
-					char		errbuf[1024];
-					char	   *loc;
-					TupleDesc	tupdesc = entry->tupdesc;
-					StringInfoData row;
-					int			i;
-
-					/*
-					 * COW rewrite pass (slice 28): each tombstoned file is
-					 * re-read from the BASE snapshot; surviving rows are
-					 * converted (input functions) and re-encoded exactly like
-					 * staged rows. The original files ride to the commit as
-					 * DELETED entries. Reading the CURRENT snapshot here
-					 * would be a lost-update race — a concurrent writer may
-					 * have already replaced these files; the commit's
-					 * liveness check catches that and aborts.
-					 */
-					for (i = 0; i < entry->n_tomb_files; i++)
-					{
-						LakehouseTombFile *tf = entry->tomb_files[i];
-						char	   *proj = build_projection_json(tupdesc);
-						RowsHandle *rows;
-						uint64		src_row = 0;
-						int			survivors = 0;
-
-						ensure_in_funcs(entry);
-						errbuf[0] = '\0';
-						rows = lakehouse_open_rewrite_file(entry->ws,
-														   tf->path,
-														   proj,
-														   errbuf, sizeof(errbuf));
-						if (rows == NULL)
-							ereport(ERROR,
-									(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_IO_ERROR)),
-									 errmsg("lakehouse: COW rewrite could not open %s: %s",
-											tf->path, errbuf)));
-						PG_TRY();
-						{
-							for (;;)
-							{
-								char		nst_err[1024];
-								int			nst;
-
-								nst_err[0] = '\0';
-								nst = pg_datalake_rows_next(rows, nst_err,
-															sizeof(nst_err));
-								CHECK_FOR_INTERRUPTS();
-								if (nst == 1)
-									break;
-								if (nst == 2)
-									ereport(ERROR,
-											(errcode(lakehouse_rows_error_sqlstate(nst_err, ERRCODE_DATA_EXCEPTION)),
-											 errmsg("lakehouse: COW rewrite read failed in %s: %s",
-													tf->path,
-													nst_err[0] != '\0' ? nst_err : "unknown error")));
-								if (tomb_file_row_cid(tf, src_row) == InvalidCommandId)
-								{
-									int			k;
-									bool		first_col = true;
-
-									initStringInfo(&row);
-									appendStringInfoChar(&row, '[');
-									for (k = 0; k < tupdesc->natts; k++)
-									{
-										int			pcol;
-										Form_pg_attribute attr = TupleDescAttr(tupdesc, k);
-
-										if (attr->attisdropped)
-											continue;
-
-										/*
-										 * projection column = ordinal among
-										 * visible attrs
-										 */
-										pcol = k;
-										for (int vis = 0; vis < k; vis++)
-											if (TupleDescAttr(tupdesc, vis)->attisdropped)
-												pcol--;
-										if (pg_datalake_rows_col_null(rows, pcol))
-										{
-											if (!first_col)
-												appendStringInfoChar(&row, ',');
-											appendStringInfoString(&row, "null");
-										}
-										else
-										{
-											Datum		v = lakehouse_input_utf8(&entry->in_funcs[k],
-																				 pg_datalake_rows_col_text(rows, pcol),
-																				 entry->typioparams[k],
-																				 attr->atttypmod);
-
-											if (!first_col)
-												appendStringInfoChar(&row, ',');
-											lakehouse_append_cell_json(&row, attr, v, false);
-										}
-										first_col = false;
-									}
-									appendStringInfoChar(&row, ']');
-									lakehouse_row_to_utf8(&row);
-									errbuf[0] = '\0';
-									if (!pg_datalake_write_push(entry->ws, row.data,
-																errbuf, sizeof(errbuf)))
-									{
-										CHECK_FOR_INTERRUPTS();
-										ereport(ERROR,
-												(errcode(ERRCODE_DATA_EXCEPTION),
-												 errmsg("lakehouse: COW rewrite could not re-stage surviving row of %s: %s",
-														tf->path, errbuf)));
-									}
-									pfree(row.data);
-									survivors++;
-								}
-								src_row++;
-							}
-						}
-						PG_FINALLY();
-						{
-							pg_datalake_rows_close(rows);
-						}
-						PG_END_TRY();
-						elog(LOG, "lakehouse COW rewrite: %s -> %d surviving rows "
-							 "(%lld tombstoned)", tf->path, survivors,
-							 (long long) tf->nrows);
-					}
-
-					/*
-					 * push the SURVIVING staged rows (post subxact pruning)
-					 * into the accumulator now, then flush + commit
-					 */
-					for (i = 0; i < entry->staged_rows; i++)
-					{
-						int			k;
-						bool		first_col = true;
-
-						initStringInfo(&row);
-						appendStringInfoChar(&row, '[');
-						for (k = 0; k < tupdesc->natts; k++)
-						{
-							/*
-							 * Omit dropped attributes from the schema and row
-							 * so the cell and column counts match (13-review
-							 * #8b).
-							 */
-							if (TupleDescAttr(tupdesc, k)->attisdropped)
-								continue;
-							if (!first_col)
-								appendStringInfoChar(&row, ',');
-							first_col = false;
-							lakehouse_append_cell_json(&row,
-													   TupleDescAttr(tupdesc, k),
-													   entry->staged_values[(size_t) i * entry->natts + k],
-													   entry->staged_isnull[(size_t) i * entry->natts + k]);
-						}
-						appendStringInfoChar(&row, ']');
-						lakehouse_row_to_utf8(&row);
-
-						errbuf[0] = '\0';
-						if (!pg_datalake_write_push(entry->ws, row.data,
-													errbuf, sizeof(errbuf)))
-						{
-							CHECK_FOR_INTERRUPTS();
-							ereport(ERROR,
-									(errcode(ERRCODE_DATA_EXCEPTION),
-									 errmsg("lakehouse: could not stage row: %s",
-											errbuf)));
-						}
-						pfree(row.data);
-					}
-
-					errbuf[0] = '\0';
-					if (entry->n_tomb_files > 0)
-					{
-						/*
-						 * overwrite commit (slice 28): staged/rewritten files
-						 * ADDED, the tombstoned originals DELETED entries
-						 */
-						StringInfoData del;
-						int			j;
-
-						initStringInfo(&del);
-						appendStringInfoChar(&del, '[');
-						for (j = 0; j < entry->n_tomb_files; j++)
-						{
-							LakehouseTombFile *tf = entry->tomb_files[j];
-
-							if (j > 0)
-								appendStringInfoChar(&del, ',');
-							appendStringInfoChar(&del, '[');
-							escape_json(&del, tf->path);	/* emits its own quotes */
-							appendStringInfo(&del, ", %lld, %lld]",
-											 (long long) tf->record_count,
-											 (long long) tf->file_size_in_bytes);
-						}
-						appendStringInfoChar(&del, ']');
-						loc = pg_datalake_write_commit_overwrite(entry->ws, del.data,
-																 3, errbuf,
-																 sizeof(errbuf));
-						pfree(del.data);
-					}
-					else
-						loc = pg_datalake_write_commit(entry->ws,
-													   lakehouse_commit_retries,
-													   errbuf, sizeof(errbuf));
-					if (loc == NULL)
-					{
-						const char *hint;
-						int			sqlstate = lakehouse_commit_failure(entry->ws, &hint);
-
-						if (pg_datalake_write_last_commit_failure(entry->ws) == PgDatalakeCommitFailure_Flush)
-							CHECK_FOR_INTERRUPTS();
-						ereport(ERROR,
-								(errcode(sqlstate),
-								 errmsg("lakehouse: managed commit failed for %s: %s",
-										get_rel_name(entry->relid) ? get_rel_name(entry->relid) : "?",
-										errbuf),
-								 hint ? errhint("%s", hint) : 0));
-					}
-					pg_datalake_write_commit_result_free(loc);
-					lakehouse_remote_commit_landed(get_rel_name(entry->relid));
-				}
+				commit_list[n_commits++] = entry;
 			}
+
+			/*
+			 * First every lock and check, in one order for all transactions.
+			 */
+			qsort(commit_list, n_commits, sizeof(commit_list[0]), compare_write_entries);
+			for (int ci = 0; ci < n_commits; ci++)
+				lock_published_base(commit_list[ci]);
 
 			/*
 			 * P3 phase 2: capture the staged entries COLLECTED during the seq
 			 * iteration (the capture's own SPI runs hash operations and
 			 * re-yielded the same entry per row — the live-proven per-row
 			 * capture bug). The seq search has COMPLETED here, so SPI is
-			 * safe. COW entries were handled inline above.
+			 * safe.
 			 */
 			{
 				int			ci;
@@ -1301,11 +1375,19 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 			}
 
 			/*
+			 * A remote commit cannot be undone: none before the captures and
+			 * the files of every table are ready.
+			 */
+			for (int ci = 0; ci < n_commits; ci++)
+				prepare_remote_commit(commit_list[ci]);
+
+			/*
 			 * TRUNCATEs (spec 22 follow-up Slice 3) commit LAST, after every
 			 * local capture of the transaction: the remote overwrite is the
 			 * one irreversible step, so a failing capture (ledger lock, disk)
 			 * aborts the transaction before anything was truncated.  What
-			 * remains is the unavoidable commitTable race itself.
+			 * remains is the unavoidable commitTable race itself.  Their
+			 * checks come before the first commit of any table.
 			 */
 			{
 				int			ti;
@@ -1342,11 +1424,46 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 				}
 
 				/*
-				 * Phase 2: every base proved and every file list built —
-				 * now the irreversible overwrites, then the ledger re-points.
-				 * A deterministic failure for a later table in phase 1
-				 * therefore aborts with nothing truncated remotely.
+				 * Phase 2: every base proved, every file written or listed.
+				 * What is left to do here, and core's check of a serializable
+				 * transaction, which it repeats later, comes before the first
+				 * irreversible commit.
 				 */
+				for (int ci = 0; ci < n_commits; ci++)
+				{
+					LakehouseWriteEntry *e = commit_list[ci];
+
+					if (e->published_base != 0 &&
+						!move_published_base(e, e->published_base) &&
+						e->n_tomb_files > 0 && e->tombstone_base != 0)
+						published_base_behind(e->relid);
+				}
+				for (ti = 0; ti < n_truncates; ti++)
+				{
+					LakehouseWriteEntry *e = truncate_list[ti];
+
+					/* not if the table is empty, or dropped since */
+					if (e != NULL && e->truncate_base > 0 &&
+						truncate_preps[ti].del.len > 2 &&
+						SearchSysCacheExists1(RELOID, ObjectIdGetDatum(e->relid)) &&
+						!move_published_base(e, e->truncate_base))
+						truncate_source_moved(true);
+				}
+				if (n_commits + n_truncates > 0)
+				{
+					PreCommit_CheckForSerializationFailure();
+
+					/*
+					 * The rest of the commit, other callbacks and core's own
+					 * steps, can look for a cancel: from here it comes late.
+					 */
+					HOLD_CANCEL_INTERRUPTS();
+					cancels_held = true;
+				}
+
+				/* Phase 3: the overwrites and appends. */
+				for (int ci = 0; ci < n_commits; ci++)
+					finish_remote_commit(commit_list[ci]);
 				for (ti = 0; ti < n_truncates; ti++)
 				{
 					if (truncate_list[ti] == NULL)
@@ -2367,6 +2484,8 @@ get_write_entry(Relation rel)
 		entry->tomb_files = NULL;
 		entry->n_tomb_files = 0;
 		entry->tomb_cap = 0;
+		entry->tombstone_base = 0;
+		entry->published_base = 0;
 		/* dynahash HASH_ENTER memory is NOT zeroed: every field must be set. */
 		entry->truncate_pending = false;
 
@@ -4177,7 +4296,7 @@ list_delta_segments(LakehouseTableScanDesc scan, LakehouseSegmentClaim *list)
  *
  * The base is the relation's newest published snapshot, its pointer
  * managed_tables.base_snapshot_id (set by the publisher, adopt_base and a
- * truncate; extension 1.38 gave every relation that had published one) —
+ * commit of the table's own; extension 1.38 gave every relation that had published one) —
  * read UNDER THE SAME pushed registered snapshot as the delta payloads,
  * never the catalog's head. A relation published before 1.38 and not
  * since, or a ledger written by hand, has no pointer (NULL): then, and
@@ -4199,11 +4318,10 @@ list_delta_segments(LakehouseTableScanDesc scan, LakehouseSegmentClaim *list)
  * delta is skipped: a historical base must not be mixed with current
  * unpublished rows.
  *
- * Known limit: the ledger records only segment publishes. A direct-mode COW
- * rewrite on the same relation advances the catalog head past the ledger's
- * newest id, and a staged reader stays on the ledger base until the next
- * publish records a newer snapshot (mixed COW + staged writes on one relation
- * are not a supported shape).
+ * A commit of this table built on the base moves it (move_published_base).
+ * Known limit: while the catalog head is ahead of the base, by another
+ * engine's commit or a publish whose local half was lost, a staged reader
+ * stays on the base until adopt_base, or a publish that adds a snapshot.
  *
  * A parallel read asks for the list of the unpublished segments in place of
  * their rows (LakehouseSegmentClaim).
@@ -4273,6 +4391,11 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc,
 		PG_END_TRY();
 		PopActiveSnapshot();
 		SPI_finish();
+
+		/* this transaction's deletions name files of the base it read */
+		if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
+			scan->entry->tombstone_base != 0 && scan->entry->tombstone_base != base)
+			published_base_moved();
 
 		if (base == 0)
 		{
@@ -5780,6 +5903,45 @@ check_cow_scan(ScanSession *session)
 				 errmsg("lakehouse: copy-on-write UPDATE/DELETE is unsupported on a snapshot with Iceberg deletes")));
 }
 
+/* Only a row of a published file has an address to change it by. */
+static void
+check_row_has_address(LakehouseTableScanDesc scan, ItemPointer tid)
+{
+	if (ItemPointerIsValid(tid))
+		return;
+	if (scan->staged_installed)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: cannot modify a row that is not published yet"),
+				 errhint("Commit, run lakehouse.publish_staged on the table, then retry.")));
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("lakehouse: cannot modify a row inserted in this transaction"),
+			 errdetail("Rows staged by INSERT in the same transaction have no remote "
+					   "identity yet; commit first.")));
+}
+
+/* The live scan that has given the row to be changed its tid. */
+static LakehouseTableScanDescData *
+scan_of_row(Relation rel, ItemPointer tid, const char *purpose)
+{
+	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
+
+	/* nothing published: every row of the scan is one that is not yet */
+	if (scan != NULL && scan->session == NULL && !scan->capture_bound)
+		check_row_has_address(scan, tid);
+	if (scan == NULL || scan->session == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("lakehouse: %s cannot resolve row identity for %s",
+						RelationGetRelationName(rel), purpose),
+				 errdetail("The tid was not produced by a live managed scan of this relation "
+						   "in this transaction; rows inserted in the same transaction, or "
+						   "committed but not yet published under staged append, are not "
+						   "addressable for mutation.")));
+	return scan;
+}
+
 /*
  * COW tombstone capture (slice 28): decode the scan-produced tid into
  * (base file, rowidx), record it + the file's DELETED-entry identity.
@@ -5795,28 +5957,15 @@ capture_tombstone(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *
 {
 	CommandId	deleted_by;
 	LakehouseWriteEntry *entry;
-	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
+	LakehouseTableScanDescData *scan = scan_of_row(rel, tid, "DELETE/UPDATE");
 	uint64		task_idx;
 	uint64		rowidx;
 	PgDatalakePhysicalRow row;
 	LakehouseTombFile *tf;
+	int64		base;
 
-	if (scan == NULL || scan->session == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("lakehouse: %s cannot resolve row identity for DELETE/UPDATE",
-						RelationGetRelationName(rel)),
-				 errdetail("The tid was not produced by a live managed scan of this relation "
-						   "in this transaction; rows inserted in the same transaction, or "
-						   "committed but not yet published under staged append, are not "
-						   "addressable for mutation.")));
 	check_cow_scan(scan->session);
-	if (!ItemPointerIsValid(tid))
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("lakehouse: cannot modify a row inserted in this transaction"),
-				 errdetail("Rows staged by INSERT in the same transaction have no remote "
-						   "identity yet; commit first.")));
+	check_row_has_address(scan, tid);
 	decode_lakehouse_tid_for_dml(tid, &task_idx, &rowidx);
 	if (!pg_datalake_scan_resolve_row(scan->session, task_idx, rowidx, &row))
 		ereport(ERROR,
@@ -5836,10 +5985,39 @@ capture_tombstone(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *
 				 errmsg("lakehouse: cannot delete from a table truncated earlier in the same transaction"),
 				 errhint("Run TRUNCATE in its own transaction before writing new rows.")));
 	open_write_session(entry, entry->tupdesc);
+
+	/*
+	 * unless the user pinned the table, a staged scan reads the published
+	 * base
+	 */
+	base = scan->staged_installed && entry->opts.snapshot_id == NULL ?
+		strtoi64(scan->opts.snapshot_id, NULL, 10) : 0;
 	if (!pg_datalake_write_matches_scan(entry->ws, scan->session))
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("lakehouse: copy-on-write source changed between scan and write")));
+	{
+		if (entry->opts.snapshot_id != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("lakehouse: cannot change rows of \"%s\": it is pinned to a snapshot that is not the newest",
+							RelationGetRelationName(rel)),
+					 errhint("Clear the pin (lakehouse.managed_tables.snapshot_id) first.")));
+		if (base == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("lakehouse: copy-on-write source changed between scan and write")));
+
+		/*
+		 * A retry helps if another transaction has the table's commit under
+		 * way, if the base has moved by now, or if it still is the lake's
+		 * head and only the write session, of an earlier statement, is older.
+		 */
+		if (!DatumGetBool(DirectFunctionCall1(pg_try_advisory_xact_lock_shared_int8,
+											  Int64GetDatum((int64) entry->relid))) ||
+			lakehouse_published_base(entry->relid, true) != base ||
+			reserve_snapshot(entry, base) != 0)
+			published_base_moved();
+		published_base_behind(entry->relid);
+	}
+	entry->tombstone_base = base;
 	tf = tomb_file_get(entry, row.file_path, true);
 	deleted_by = tomb_file_add_row(entry, tf, row.row_position, cid);
 	tomb_file_note_meta(tf, row.record_count, row.file_size_in_bytes);
@@ -6047,8 +6225,9 @@ insert_bound_capture(LakehouseWriteEntry *entry, StringInfo payload)
  * staged_capture_segment (P3 core, D1-rev): serialize this entry's
  * staged rows as ONE JSON payload (array of the write path's typed
  * row-JSON) and INSERT it into lakehouse.lakehouse_delta_segments via
- * SPI — durability from the transaction's own WAL record. The tombstone
- * rewrite/remote paths are untouched (D2: staged mode is INSERT-only).
+ * SPI — durability from the transaction's own WAL record. A transaction
+ * that changed published rows too does not come here: its rows go to the lake
+ * with the change (prepare_remote_commit).
  */
 static void
 staged_capture_segment(LakehouseWriteEntry *entry)
@@ -6278,7 +6457,7 @@ lakehouse_delete_unpublished_segments(LakehouseWriteEntry *entry, Relation rel)
  * largest published snapshot id).  0 = nothing published.
  */
 static int64
-lakehouse_published_base(Relation rel, bool fresh)
+lakehouse_published_base(Oid relid, bool fresh)
 {
 	LakehouseOwnerScope owner;
 	int64		base = 0;
@@ -6287,7 +6466,11 @@ lakehouse_published_base(Relation rel, bool fresh)
 	SPIPlanPtr	plan;
 	StringInfoData sql;
 
-	base = lakehouse_managed_base_pointer(RelationGetRelid(rel), &present);
+	if (fresh)
+		PushActiveSnapshot(GetLatestSnapshot());
+	base = lakehouse_managed_base_pointer(relid, &present);
+	if (fresh)
+		PopActiveSnapshot();
 	if (present && base > 0)
 		return base;
 
@@ -6296,7 +6479,7 @@ lakehouse_published_base(Relation rel, bool fresh)
 					 "SELECT max(published_snapshot_id)"
 					 " FROM lakehouse.lakehouse_delta_segments"
 					 " WHERE relid = %u AND published AND authority_id IS NULL",
-					 (unsigned) RelationGetRelid(rel));
+					 (unsigned) relid);
 
 	/*
 	 * Same owner-context discipline as lakehouse_ledger_exec, but the result
@@ -6309,7 +6492,7 @@ lakehouse_published_base(Relation rel, bool fresh)
 		Snapshot	snap = fresh ? GetLatestSnapshot() : GetActiveSnapshot();
 
 		SPI_connect();
-		/* TRUNCATE uses a fresh ledger. Inventory uses statement visibility. */
+		/* A change uses a fresh ledger. Inventory uses statement visibility. */
 		plan = SPI_prepare(sql.data, 0, NULL);
 		if (plan == NULL)
 			ereport(ERROR,
@@ -6338,49 +6521,72 @@ lakehouse_published_base(Relation rel, bool fresh)
 		ereport(ERROR,
 				(errcode(ERRCODE_IO_ERROR),
 				 errmsg("lakehouse: could not read the published base of relation %u (SPI %d)",
-						(unsigned) RelationGetRelid(rel), ret_v)));
+						(unsigned) relid, ret_v)));
 	return base;
 }
 
 /*
  * Re-point the ledger's published rows, and the relation's base pointer,
- * from `from_base` to `to_base` after a truncate's overwrite committed, so
- * install_staged_read follows the truncate instead of pinning the
- * immutable old base forever.
+ * from `from_base` to `to_base`, a snapshot this transaction commits, so
+ * install_staged_read follows it instead of pinning the immutable old base
+ * forever.  One of the two recorded that base.
  */
 static void
-lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
-								 int64 to_base)
+lakehouse_repoint_published_base(Oid relid, int64 from_base, int64 to_base)
 {
-	int			ret = lakehouse_ledger_exec(rel,
-											psprintf("UPDATE lakehouse.lakehouse_delta_segments"
-													 " SET published_snapshot_id = %lld"
-													 " WHERE relid = %u AND published"
-													 " AND published_snapshot_id = %lld",
-													 (long long) to_base,
-													 (unsigned) relid,
-													 (long long) from_base),
-											false, true);
+	uint64		segments = 0;
+	uint64		pointers = 0;
+	const char *hint;
 
-	if (ret != SPI_OK_UPDATE)
+	if (lakehouse_internal_exec_count("lakehouse_delta_segments",
+									  psprintf("UPDATE lakehouse.lakehouse_delta_segments"
+											   " SET published_snapshot_id = " INT64_FORMAT
+											   " WHERE relid = %u AND published"
+											   " AND published_snapshot_id = " INT64_FORMAT
+											   " AND authority_id IS NULL",
+											   to_base, relid, from_base),
+									  false, &segments) != SPI_OK_UPDATE ||
+		lakehouse_internal_exec_count("managed_tables",
+									  psprintf("UPDATE lakehouse.managed_tables"
+											   " SET base_snapshot_id = " INT64_FORMAT
+											   " WHERE relid = %u AND base_snapshot_id = " INT64_FORMAT,
+											   to_base, relid, from_base),
+									  false, &pointers) != SPI_OK_UPDATE ||
+		segments + pointers == 0)
 		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
+				(errcode(lakehouse_repeatable_failure(ERRCODE_IO_ERROR, NULL, &hint)),
 				 errmsg("lakehouse: could not re-point the published base of relation %u",
 						(unsigned) relid)));
-	ret = lakehouse_ledger_exec(rel,
-								psprintf("UPDATE lakehouse.managed_tables"
-										 " SET base_snapshot_id = %lld"
-										 " WHERE relid = %u AND base_snapshot_id = %lld",
-										 (long long) to_base,
-										 (unsigned) relid,
-										 (long long) from_base),
-								false, false);
+}
 
-	if (ret != SPI_OK_UPDATE)
-		ereport(ERROR,
-				(errcode(ERRCODE_IO_ERROR),
-				 errmsg("lakehouse: could not re-point the published base of relation %u",
-						(unsigned) relid)));
+/* A publish or a change of another transaction came after this one's read. */
+static void
+published_base_moved(void)
+{
+	const char *hint;
+	int			sqlstate = lakehouse_repeatable_failure(ERRCODE_T_R_SERIALIZATION_FAILURE,
+														"Retry the transaction.", &hint);
+
+	ereport(ERROR,
+			(errcode(sqlstate),
+			 errmsg("lakehouse: the published rows changed between scan and write"),
+			 hint ? errhint("%s", hint) : 0));
+}
+
+/* The lake has a commit that the table's base does not know: no retry helps. */
+static void
+published_base_behind(Oid relid)
+{
+	const char *hint;
+	int			sqlstate = lakehouse_repeatable_failure(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+														"If the table has unpublished rows, publish them with lakehouse.publish_staged; "
+														"if it has none, use lakehouse.adopt_base.", &hint);
+
+	ereport(ERROR,
+			(errcode(sqlstate),
+			 errmsg("lakehouse: cannot change published rows of \"%s\": its Iceberg table has a newer snapshot than this table reads",
+					get_rel_name(relid)),
+			 hint ? errhint("%s", hint) : 0));
 }
 
 /*
@@ -6395,9 +6601,9 @@ lakehouse_repoint_published_base(Oid relid, Relation rel, int64 from_base,
  * same base — a single catalog load.  A catalog head past it means a
  * publisher is mid-flight and deleting it would remove rows readers cannot
  * see yet: refuse.  An empty base is a no-op (heap TRUNCATE of an empty
- * table succeeds).  After the commit the ledger's published rows are
- * re-pointed at the new (empty) snapshot and the pointer moved with them,
- * so install_staged_read follows.
+ * table succeeds).  Before the commit the ledger's published rows are
+ * re-pointed at the new (empty) snapshot and the pointer moved with them
+ * (move_published_base), so install_staged_read follows.
  *
  * Uses the entry's own tupdesc: the relation may have been dropped later in
  * this transaction, and a commit callback must not open it.
@@ -6688,7 +6894,7 @@ lakehouse_stage_truncate(Relation rel)
 	 * waited for the table lock.
 	 */
 	lakehouse_delete_unpublished_segments(entry, rel);
-	entry->truncate_base = lakehouse_published_base(rel, true);
+	entry->truncate_base = lakehouse_published_base(RelationGetRelid(rel), true);
 
 	/*
 	 * Even with nothing to overwrite, the intent is recorded: it makes the
@@ -6772,7 +6978,7 @@ lakehouse_same_transaction_truncate(Relation rel)
 	 * there is no published base AND the catalog says the table does not
 	 * exist; an unreachable catalog is loud, as everywhere else.
 	 */
-	entry->truncate_base = lakehouse_published_base(rel, true);
+	entry->truncate_base = lakehouse_published_base(RelationGetRelid(rel), true);
 	entry->truncate_pending = true;
 	entry->truncate_subid = GetCurrentSubTransactionId();
 }
@@ -6857,7 +7063,7 @@ static bool
 lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 								  Snapshot snapshot, TupleTableSlot *slot)
 {
-	LakehouseTableScanDescData *scan = lookup_scan_for_dml(RelationGetRelid(rel));
+	LakehouseTableScanDescData *scan = scan_of_row(rel, tid, "row-version fetch");
 	uint64		task_idx;
 	uint64		rowidx;
 	PgDatalakePhysicalRow row;
@@ -6867,24 +7073,12 @@ lakehouse_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 	uint64		i;
 	int			k;
 
-	if (scan == NULL || scan->session == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("lakehouse: %s cannot resolve row identity for row-version fetch",
-						RelationGetRelationName(rel)),
-				 errdetail("The tid was not produced by a live managed scan of this relation "
-						   "in this transaction; rows inserted in the same transaction, or "
-						   "committed but not yet published under staged append, are not "
-						   "addressable for mutation.")));
 	if (scan->capture_bound)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed writes do not support fetching an old row version")));
 	check_cow_scan(scan->session);
-	if (!ItemPointerIsValid(tid))
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("lakehouse: cannot fetch a row inserted in this transaction")));
+	check_row_has_address(scan, tid);
 	decode_lakehouse_tid_for_dml(tid, &task_idx, &rowidx);
 	if (!pg_datalake_scan_resolve_row(scan->session, task_idx, rowidx, &row))
 		return false;
@@ -8056,5 +8250,5 @@ lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
 int64
 lakehouse_inventory_staged_base(Relation rel)
 {
-	return lakehouse_published_base(rel, false);
+	return lakehouse_published_base(RelationGetRelid(rel), false);
 }

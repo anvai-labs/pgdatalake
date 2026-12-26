@@ -46,7 +46,7 @@ metadata, which is ten minutes at most
 | `cache_max_bytes` | 256 MB | 32768 to 4194304 kB | user | Byte cap of the per-backend immutable-object read cache (spec 15 §6.2). |
 | `catalog_concurrency` | 8 | 1 to 32 | user | Maximum table lookups one statement has in flight at once. |
 | `catalog_config_ttl` | 600000 ms | 0 to 600000 ms | user | Maximum time to reuse a REST catalog configuration across statements. |
-| `commit_retries` | 3 | 0 to 20 | user | commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict. |
+| `commit_retries` | 3 | 0 to 20 | user | commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict. Not used for an append to a managed table with a published base. |
 | `cross_execution_cache` | 64 MB | 0 to 4194304 kB | superuser | Private memory budget for validated Parquet ranges. |
 | `cte_pivot` | on | on, off | user | Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3). |
 | `cte_predicate_pushdown` | on | on, off | user | Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 02). |

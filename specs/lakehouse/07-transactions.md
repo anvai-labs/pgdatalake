@@ -74,7 +74,8 @@ PRE-COMMIT (at CommitTransaction):
   3. commitTable via catalog, retry ≤ lakehouse.commit_retries w/ backoff
      *(amended 2026-12-09: `lakehouse.commit_retries` is a GUC — integer 0–20,
      default 3 attempts after the first — read at every APPEND commit on both
-     write faces and by the publisher; overwrites never retry inside the
+     write faces and by the publisher, but not used for an append to a managed
+     table with a published base (2026-12-26, spec 15 §3.6); overwrites never retry inside the
      writer, which must not re-plan them; every commit also asserts the
      fresh base's current schema id and the default spec id the files were
      written for)*
@@ -252,8 +253,10 @@ none at `PRE_COMMIT` (`AssertRefSnapshotId`; a concurrent writer is `40001`, or
 selects them) and commits, at `PRE_COMMIT`, an overwrite of the catalog base
 readers pin to (spec 15 §3.4: `managed_tables.base_snapshot_id`, else the
 largest published snapshot id), proven against the same query's answer
-through `pg_datalake_write_matches_scan`; the ledger's published rows are then
-re-pointed at the new snapshot so readers follow. A catalog head past the
+through `pg_datalake_write_matches_scan`; the table's base is
+moved to the new snapshot, so that readers follow. *(Superseded 2026-12-26:
+the move came after the lake's commit; it now comes before, with the
+snapshot's id fixed beforehand, spec 15 §3.6.)* A catalog head past the
 ledger's base is `55000` (publication in flight). Mixing a truncate with
 writes in the same transaction is refused (`55000`) for a table from an
 earlier transaction; a table created in the same transaction may be written

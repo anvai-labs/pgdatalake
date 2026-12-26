@@ -61,7 +61,7 @@ lakehouse_commit_failure(WriteSession *ws, const char **hint)
 	{
 		case PgDatalakeCommitFailure_Conflict:
 			return lakehouse_repeatable_failure(ERRCODE_T_R_SERIALIZATION_FAILURE,
-												"Another writer moved the table faster than the retries allowed; retry the transaction.",
+												"Another writer moved the table meanwhile; retry the transaction.",
 												hint);
 		case PgDatalakeCommitFailure_Unknown:
 			*hint = landed == NULL ?

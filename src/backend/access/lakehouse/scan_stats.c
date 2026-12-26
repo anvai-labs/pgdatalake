@@ -349,6 +349,7 @@ flush_batch(void)
 	ResourceOwner oldowner = CurrentResourceOwner;
 	Oid			uid;
 	int			sec;
+	uint32		cancel_holdoffs = QueryCancelHoldoffCount;
 
 	GetUserIdAndSecContext(&uid, &sec);
 	BeginInternalSubTransaction(NULL);
@@ -401,6 +402,8 @@ flush_batch(void)
 		CurrentResourceOwner = oldowner;
 		if (err->sqlerrcode == ERRCODE_QUERY_CANCELED)
 			ReThrowError(err);
+		/* a commit in the lake may have cancels held; the error ended that */
+		QueryCancelHoldoffCount = cancel_holdoffs;
 		elog(WARNING, "scan statistics batch dropped: %s", err->message);
 		FreeErrorData(err);
 	}

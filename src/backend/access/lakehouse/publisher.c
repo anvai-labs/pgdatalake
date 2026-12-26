@@ -793,7 +793,8 @@ internal_exec(const char *table, const char *sql, bool read_only)
  * stack's legacy publish mints them from the clock, the bound transports
  * and other engines at random), so neither numbers the rows by publish
  * time. Set at the end of every publish (publish_base), by adopt_base (the
- * head), and re-pointed by a truncate with every published row. The caller
+ * head), and re-pointed by a commit of the table's own (a truncate, a change
+ * of published rows, a direct append) with every published row. The caller
  * has SPI connected. False without an attach row (the identity is in the
  * table's options): the newest published segment is then the only record.
  */
@@ -1626,6 +1627,18 @@ done:
 	*published_count_out = published_count;
 }
 
+/* The commit would find the rows it changes in a snapshot that is not the base. */
+static void
+check_no_pending_changes(const LakehouseWriteEntry *entry)
+{
+	if (entry->n_tomb_files > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot publish \"%s\" or adopt a base for it: this transaction has changed its published rows",
+						entry->relname),
+				 errhint("Commit the transaction first.")));
+}
+
 /*
  * An outer COW transaction may survive a caught publish failure. Borrow
  * the checked identity, never its write session or provisional data files.
@@ -1640,6 +1653,7 @@ publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
 	/* the queries of a publish use a fixed search_path, whoever calls it */
 	RestrictSearchPath();
 	*entry = *get_write_entry(rel);
+	check_no_pending_changes(entry);
 	entry->ws = NULL;
 	PG_TRY();
 	{
@@ -1841,6 +1855,7 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 
 	/* identity and credentials, or the clean feature error with its hint */
 	entry = get_write_entry(rel);
+	check_no_pending_changes(entry);
 	if (entry->opts.snapshot_id != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1858,11 +1873,14 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
 		SPI_execute(psprintf("SELECT pg_catalog.pg_advisory_xact_lock(%llu)",
 							 (unsigned long long) (unsigned) relid),
 					false, 0);
+		/* rows staged while this waited for the lock count as well */
+		PushActiveSnapshot(GetLatestSnapshot());
 		ret = internal_exec("lakehouse_delta_segments",
 							psprintf("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
 									 " WHERE relid = %u AND NOT published%s",
 									 (unsigned) relid, legacy_segment_filter()),
 							true);
+		PopActiveSnapshot();
 		if (ret != SPI_OK_SELECT || SPI_processed != 1)
 			ereport(ERROR,
 					(errcode(ERRCODE_IO_ERROR),

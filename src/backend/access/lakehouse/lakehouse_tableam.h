@@ -160,6 +160,9 @@ typedef struct LakehouseWriteEntry
 	LakehouseTombFile **tomb_files;
 	int			n_tomb_files;
 	int			tomb_cap;
+	int64		tombstone_base; /* published base their scans read; 0 = the
+								 * table's head */
+	int64		published_base; /* at PRE_COMMIT: the base this commit moves */
 
 	/*
 	 * cow TRUNCATE intent (spec 22 follow-up Slice 3), staged by
