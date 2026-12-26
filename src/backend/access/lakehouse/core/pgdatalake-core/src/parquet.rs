@@ -3202,6 +3202,7 @@ pub struct ParquetRows {
     pub(crate) row_groups_total: usize,
     /// Rows left unread by the bounds of their pages, those of whole groups
     /// not among them.
+    #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
     pub(crate) page_rows_skipped: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
