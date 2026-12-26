@@ -287,15 +287,28 @@ this release. Never skip a required decoder because a feature is new.
 
 ### Implemented optional Bloom strategy
 
-For a flat signed integer column, take at most the first equality or finite
-membership conjunct. Check Arrow and Parquet physical width. Hash the little
-endian physical value. A promoted int32 still uses four bytes. Only consider
-2 to 1,024 surviving groups with adjacent positive offset/length pairs.
-Require one span no larger than 64 KiB and at most one quarter of that
-column's compressed payload. These are conservative engineering limits,
-not measured optima. No offset-only header chase. Read once through the
-same authorized cache. Unsupported, noncanonical or truncated encodings
-retain the group. A denied or failed read fails the scan.
+For a flat column of signed integers or of text, take the first conjunct that
+is an equality or a finite membership and whose column has usable filters. A
+list of texts comes as an `OR` of equalities on one column. An `OR` with any
+other part takes no filter, because that part may hold for rows the filter does
+not speak of. Check Arrow and Parquet physical width. Hash the little
+endian physical value of an integer. A promoted int32 still uses four bytes.
+Hash the bytes of a text without their length.
+
+At most one read of filters goes out per file, and only when the footer gives
+the offset and the length of each. It covers 1 to 1,024 surviving groups in the
+order of their filters. Filters of other columns may lie between them, since a
+writer puts those of one group side by side. The read is at most 8 MiB and, with
+all that lies between, at most one quarter of that column's compressed payload.
+When one group is left, its column must hold at least 1 MiB. Until 2026-12-25
+the limit was one unbroken run of 64 KiB, and a single group took no filter.
+[Iceberg writers](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
+give a column up to 1 MiB in each group by default, so their filters went
+unused. These are conservative engineering limits, not measured optima. No
+offset-only header chase. Read once through the same authorized cache.
+Unsupported, noncanonical or truncated encodings retain the group. A denied or
+failed read fails the scan. A read above the largest range a host admits is
+not made. The [read window](21a-instance-ranges.md) takes no filters.
 
 A well-formed filter can still lack values of its group, and would then
 lose rows. Two libraries wrote such filters, empty or half-filled: Arrow for Go
@@ -304,27 +317,52 @@ lose rows. Two libraries wrote such filters, empty or half-filled: Arrow for Go
 dictionary. The filters themselves do not show it. So a filter decides only
 when all of these hold, and otherwise its group is read:
 
-- The file names a writer whose filters of whole numbers were compared with
-  the values of its files, in a release from the first one found right:
-  `parquet-rs` 60.1.0, which writes ours, `parquet-cpp-arrow` 24.0.0, `DuckDB`
-  1.4.0 and Arrow for Go 18.8.0. A file without a name, or with one that cannot
-  be compared, is not trusted. A writer joins the list with such a comparison.
+- The file names a writer whose filters of whole numbers and of texts were
+  compared with the values of its files, in a release from the first one found
+  right: `parquet-cpp-arrow` 24.0.0, `DuckDB` 1.4.0 and Arrow for Go 18.8.0. A
+  file without a name, or with one that cannot be compared, is not trusted. A
+  writer joins the list with such a comparison.
 - The filter holds both bounds of the group, which are values of it.
 
-Two libraries write right filters and are not on the list, because their files
+[`bloom_filters.py`](../../../scripts/qualification/bloom_filters/bloom_filters.py)
+makes the comparison. It found no value missing in five releases of PyArrow
+(24.0.0 to 27.0.0), five of DuckDB (1.4.0 to 2.0.1) and Arrow for Go 18.8.0 and
+18.9.0, and finds the missing ones of Arrow for Go 18.7.0.
+
+Three libraries write right filters and are not on the list, because their files
 can hold filters that they copied from another writer, without a trace of its
-name. parquet-go does that when it writes a row group of another file.
+name. `parquet-rs` does that in its tool `parquet-concat`, which puts each
+filter behind its group as its own writer does. It also writes our files, which
+have no filters yet; they need a name of their own before their filters can
+decide. parquet-go does it when it writes a row group of another file.
 parquet-java does it in the command `trans-compression`, and when it merges files
 it can lose a name it recorded before. Files of Spark and Iceberg Java come from
 parquet-java, so their filters save no reads now.
 
 What remains is a wrong filter with both bounds in it, in a file that names a
 trusted writer: a tool copied it, a file takes a name that is not its own, or a
-later release breaks. `parquet-rs` can copy filters too. Its tool
-`parquet-concat` puts each behind its group, where this reader does not take
-them, but a program can choose otherwise. The name is not proof. Trust in the
+later release breaks. The name is not proof. Trust in the
 writer and immutable data stay a prerequisite for using statistics. For a
 foreign table `lakehouse.rowgroup_pruning = off` reads every group.
+
+Writers may shorten the bounds of long texts. A shortened bound is no value of
+the group, so the filter of such a group decides nothing.
+
+One equality on a text column, over a file of 45.6 MB with four groups of
+150,000 rows, a text column of 40 bytes and four `bigint` columns, measured with
+default settings and no instance cache. The bounds of every group hold every
+constant. The filters take 1.05 MB:
+
+| All rows with the constant | GETs, no filters | Bytes | GETs, filters | Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| in no group | 127 | 45.6 MB | 3 | 1.1 MB |
+| in one group | 127 | 45.6 MB | 38 | 12.5 MB |
+| in every group | 127 | 45.6 MB | 128 | 46.7 MB |
+
+A scan that stops early reads the filters before it knows that it will. `EXISTS`
+for a constant in every group, halfway into the first, needs 9 GETs and 6.1 MB
+instead of 8 and 5.1 MB. The sooner the first match comes, the larger that share
+is; the loss is one read of at most 8 MiB per file.
 
 Run `cargo test --locked -p pgdatalake-core --lib -- optional_bloom --nocapture`
 in `src/backend/access/lakehouse/core`. Measured fixture counters below
@@ -333,13 +371,13 @@ probe, excluding the separate metadata and delete objects.
 
 | Probe | Ranged GETs | Bytes | Candidates in tested object |
 | --- | ---: | ---: | ---: |
-| IN with filters absent | 10 | 66,543 | 8,192 |
-| IN with packed filters | 5 | 18,420 | 2,048 |
-| IN with scattered filters, skipped | 10 | 66,571 | 8,192 |
-| IN with malformed headers | 11 | 67,659 | 8,192 |
-| Absent equality inside bounds | 3 | 2,007 | 0 |
-| Equality present in every group | 11 | 67,659 | 8,192 |
-| Broad interval, no probe | 10 | 66,571 | 8,192 |
+| IN with filters absent | 10 | 66,539 | 8,192 |
+| IN with packed filters | 5 | 18,416 | 2,048 |
+| IN with scattered filters, skipped | 10 | 66,567 | 8,192 |
+| IN with malformed headers | 11 | 67,655 | 8,192 |
+| Absent equality inside bounds | 3 | 2,003 | 0 |
+| Equality present in every group | 11 | 67,655 | 8,192 |
+| Broad interval, no probe | 10 | 66,567 | 8,192 |
 
 The positive and fallback IN cases each contain one exact match. The common
 key costs one extra GET. The measured span costs 1,088 bytes, so a scan

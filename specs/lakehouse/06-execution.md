@@ -97,7 +97,10 @@ types, and collations whose semantics the byte-order pruner can model:
   without any other item stays local, like `ALL`. An equality list of `int2`,
   `int4` or `int8` items against an `int4` or `int8` column also goes as a
   membership, by which Bloom filters decide, when it has one dimension, 1 to 64
-  items, no NULL, and no item outside the type of the column. Any other list
+  items, no NULL, and no item outside the type of the column. Bloom filters
+  also decide by an equality on a text column and by a list of texts
+  ([limits](modules/02g-predicate-evidence.md#implemented-optional-bloom-strategy)).
+  Any other list
   that is sent, one against an `int2` column included, goes as its comparisons
   only. An `OR` or a list of more than 64 parts is not sent, and neither is a
   condition with more than 16 levels of `OR` and `AND`. The
@@ -535,6 +538,7 @@ There are no B-tree indexes on Iceberg tables. The substitutes exposed as
 - **Parquet column statistics** (NDV/min/max/null-count),
 - **Iceberg SortOrder** (range-scan benefit, merge-friendly compaction),
 - **Parquet Bloom filters** in the data file, for equality on whole numbers
+  and text
   ([02g](modules/02g-predicate-evidence.md)); writing them is proposed in
   [05e](modules/05e-parquet-auxiliary-data.md). *(Superseded 2026-12-25: filters
   per column in Puffin side files. A side file needs its own invalidation, and

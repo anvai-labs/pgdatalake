@@ -558,6 +558,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
           python3 src/test/lakehouse/fixtures/condition-pushdown-check.py
           python3 src/test/lakehouse/fixtures/start-value-pushdown-check.py --require-icu
+          python3 src/test/lakehouse/fixtures/bloom-pushdown-check.py
           # the managed face takes the same runtime join filter: its twin of
           # the fixture above, and the two faces mixed
           python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py
@@ -788,6 +789,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
           python3 src/test/lakehouse/fixtures/condition-pushdown-check.py
           python3 src/test/lakehouse/fixtures/start-value-pushdown-check.py
+          python3 src/test/lakehouse/fixtures/bloom-pushdown-check.py
           python3 scripts/perf/parallel_window_probe.py --validated
           python3 scripts/perf/instance_cache_probe.py --identity
           python3 scripts/perf/instance_cache_probe.py
@@ -915,6 +917,7 @@ jobs:
           python3 $fixtures/decimal-pushdown-check.py
           python3 $fixtures/condition-pushdown-check.py
           python3 $fixtures/start-value-pushdown-check.py
+          python3 $fixtures/bloom-pushdown-check.py
 
       - name: Upload PostgreSQL 18 logs on failure
         if: failure()
@@ -1007,6 +1010,7 @@ jobs:
           python3 $fixtures/decimal-pushdown-check.py
           python3 $fixtures/condition-pushdown-check.py
           python3 $fixtures/start-value-pushdown-check.py
+          python3 $fixtures/bloom-pushdown-check.py
 
       - name: Upload PostgreSQL 17 logs on failure
         if: failure()

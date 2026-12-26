@@ -28,6 +28,7 @@ fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize)
         } else {
             BloomFilterPosition::End
         })
+        .set_created_by(crate::parquet::TRUSTED_WRITER.to_owned())
         .build();
     let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props)).unwrap();
     for group in 0..4 {

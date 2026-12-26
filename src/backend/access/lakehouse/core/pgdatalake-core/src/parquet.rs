@@ -76,6 +76,8 @@ const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usiz
 #[cfg(feature = "host-integration")]
 mod batch_parts;
 mod membership;
+#[cfg(test)]
+pub(crate) use membership::TRUSTED_WRITER;
 mod row_filter;
 mod row_positions;
 use anvai_io_contracts::predicate::date_literal;
@@ -10718,7 +10720,6 @@ mod pos_delete_applicability_tests {
         use parquet::bloom_filter::Sbbf;
         use parquet::file::metadata::ParquetMetaDataReader;
         use parquet::file::properties::{BloomFilterPosition, EnabledStatistics, WriterProperties};
-        const GOOD: &str = "parquet-rs version 60.1.0";
         #[derive(Clone, Copy)]
         struct Case<'a> {
             writer: &'a str,
@@ -10806,7 +10807,7 @@ mod pos_delete_applicability_tests {
             assert_eq!(read(&fixture, 778), (none, 0), "{name:?}");
         };
         let good = Case {
-            writer: GOOD,
+            writer: TRUSTED_WRITER,
             statistics: true,
             lacks: &[],
         };
@@ -10822,7 +10823,13 @@ mod pos_delete_applicability_tests {
             false,
         );
         check(good, true);
-        for writer in ["parquet-go version 18.7.0", "parquet-mr version 1.18.2", ""] {
+        for writer in [
+            "parquet-go version 18.7.0",
+            "parquet-mr version 1.18.2",
+            // Its tool `parquet-concat` copies filters of any writer.
+            "parquet-rs version 60.1.0",
+            "",
+        ] {
             check(Case { writer, ..good }, false);
         }
     }
@@ -10856,6 +10863,7 @@ mod pos_delete_applicability_tests {
             .set_column_bloom_filter_max_ndv("a".into(), 128)
             .set_column_bloom_filter_fpp("a".into(), 0.00001)
             .set_bloom_filter_position(BloomFilterPosition::End)
+            .set_created_by(TRUSTED_WRITER.to_owned())
             .build();
         let mut writer =
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -10888,6 +10896,216 @@ mod pos_delete_applicability_tests {
             }
             assert_eq!((rows.row_groups_pruned, found), want, "{predicate:?}");
         }
+    }
+
+    /// Text decides by the bytes of the constant, an OR of equalities on one
+    /// column as a list, and an AND by the first column that has filters.
+    #[test]
+    fn a_bloom_filter_decides_for_text() {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::datatypes::DataType;
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        // Four groups. Each holds `k000` to `k998`, even ones only; the third
+        // holds the odd `k777` and a text beyond ASCII as well, the first and the
+        // third the empty text: were only one group left, no filter were asked.
+        let text = |n: usize| match n {
+            5000 => Some("k777".to_owned()),
+            5001 => Some("k7\u{e9}".to_owned()),
+            5002 => None,
+            1003 | 5003 => Some(String::new()),
+            _ => Some(format!("k{:03}", n % 500 * 2)),
+        };
+        let column = Arc::new(StringArray::from_iter((0..8192).map(text))) as ArrayRef;
+        let file = |stored: &DataType| {
+            let column = arrow::compute::cast(&column, stored).unwrap();
+            let batch = RecordBatch::try_from_iter([("t", column.clone()), ("bare", column)]);
+            let batch = batch.unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2048))
+                .set_dictionary_enabled(false)
+                .set_column_bloom_filter_enabled("t".into(), true)
+                .set_column_bloom_filter_max_ndv("t".into(), 600)
+                .set_column_bloom_filter_fpp("t".into(), 0.0001)
+                .set_bloom_filter_position(BloomFilterPosition::End)
+                .set_created_by(TRUSTED_WRITER.to_owned())
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            RangeFixture::new(writer.into_inner().unwrap())
+        };
+        let files = [DataType::Utf8, DataType::LargeUtf8].map(|stored| (file(&stored), stored));
+        let equal = |field: &str, value: &str| ScanPredicate::Eq {
+            field: field.into(),
+            value: value.into(),
+        };
+        let or = |parts: &[ScanPredicate]| ScanPredicate::Or(parts.to_vec());
+        let and = |parts: &[ScanPredicate]| ScanPredicate::And(parts.to_vec());
+        let null = || ScanPredicate::IsNull { field: "t".into() };
+        let below = ScanPredicate::Lt {
+            field: "t".into(),
+            value: "k002".into(),
+        };
+        // A row whose text is NULL is left to the host: one in the third group.
+        for (predicate, want) in [
+            (equal("t", "k777"), (3, 2)),
+            (equal("t", "k7\u{e9}"), (3, 2)),
+            (equal("t", ""), (2, 3)),
+            // The same letters, longer, shorter, or none of them.
+            (equal("t", "k775"), (4, 0)),
+            (equal("t", "k7"), (4, 0)),
+            (equal("t", "k1000"), (4, 0)),
+            (equal("t", "k100"), (0, 18)),
+            (or(&[equal("t", "k777"), equal("t", "k779")]), (3, 2)),
+            (or(&[equal("t", "k771"), equal("t", "k779")]), (4, 0)),
+            (or(&[equal("t", "k771"), equal("t", "k100")]), (0, 18)),
+            // An IN as the host writes it.
+            (
+                crate::scan::predicate_from_json(&serde_json::json!({"and": [{"or": [
+                    {"op": "eq", "field": "t", "value": "k777"},
+                    {"op": "eq", "field": "t", "value": "k779"},
+                ]}]}))
+                .unwrap(),
+                (3, 2),
+            ),
+            // Each of these holds for rows the filters of `t` know nothing of.
+            (or(&[equal("t", "k771"), equal("bare", "k777")]), (0, 2)),
+            (or(&[equal("t", "k771"), below.clone()]), (0, 19)),
+            (or(&[equal("t", "k771"), null()]), (0, 1)),
+            (
+                or(&[equal("t", "k771"), and(&[equal("t", "k100")])]),
+                (0, 18),
+            ),
+            (ScanPredicate::Or(vec![]), (0, 8192)),
+            // `bare` has no filters; `t` has.
+            (and(&[equal("bare", "k777"), equal("t", "k777")]), (3, 2)),
+            (and(&[equal("t", "k777"), equal("bare", "k777")]), (3, 2)),
+            (equal("bare", "k777"), (0, 2)),
+        ] {
+            for (fixture, stored) in &files {
+                let mut rows = ParquetRows::open_internal(
+                    &fixture.io,
+                    "data",
+                    &["t", "bare"],
+                    RowDeletes::default(),
+                    Some(&predicate),
+                    Box::leak(Box::new(BlockCache::new(0))),
+                    None,
+                )
+                .unwrap();
+                let mut found = 0;
+                while let Some(view) = rows.next_batch().unwrap() {
+                    found += view.live_idx.len();
+                }
+                assert_eq!(
+                    (rows.row_groups_pruned, found),
+                    want,
+                    "{stored} {predicate:?}"
+                );
+            }
+        }
+    }
+
+    /// Filters as Iceberg writers lay them out: behind the last group, those
+    /// of all columns of one group side by side, and far larger than the
+    /// 64 KiB that one read once was limited to.
+    #[test]
+    fn a_bloom_filter_of_a_common_size_and_place_decides() {
+        use crate::published_reader::{RangeAdmission, ReadCancellation};
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        const ROWS: usize = 40_000;
+        let file = |groups: usize, width: usize, distinct: u64| {
+            // Even numbers, each in every group, and texts made of them.
+            let numbers = |group: usize| (0..ROWS).map(move |n| (n * 7919 + group) % ROWS * 2);
+            let batches: Vec<_> = (0..groups)
+                .map(|group| {
+                    let text = numbers(group).map(|n| Some(format!("{n:0width$}")));
+                    let number = numbers(group).map(|n| n as i64);
+                    RecordBatch::try_from_iter([
+                        ("t", Arc::new(StringArray::from_iter(text)) as ArrayRef),
+                        ("n", Arc::new(Int64Array::from_iter_values(number)) as _),
+                    ])
+                    .unwrap()
+                })
+                .collect();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(ROWS))
+                .set_dictionary_enabled(false)
+                .set_data_page_size_limit(64 * 1024)
+                .set_bloom_filter_enabled(true)
+                .set_bloom_filter_max_ndv(distinct)
+                .set_bloom_filter_fpp(0.01)
+                .set_bloom_filter_position(BloomFilterPosition::End)
+                .set_created_by(TRUSTED_WRITER.to_owned())
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batches[0].schema(), Some(properties)).unwrap();
+            for batch in &batches {
+                writer.write(batch).unwrap();
+            }
+            RangeFixture::new(writer.into_inner().unwrap())
+        };
+        let read_with = |io: &StorageIo, fixture: &RangeFixture, predicate: &ScanPredicate| {
+            let before = fixture.ranges().len();
+            let mut rows = ParquetRows::open_internal(
+                io,
+                "data",
+                &["t", "n"],
+                RowDeletes::default(),
+                Some(predicate),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            let bytes: usize = fixture.ranges()[before..]
+                .iter()
+                .map(ExactSizeIterator::len)
+                .sum();
+            (rows.row_groups_pruned, found, bytes)
+        };
+        let read = |fixture: &RangeFixture, predicate: &ScanPredicate| {
+            read_with(&fixture.io, fixture, predicate)
+        };
+        let text = |n: usize, width: usize| ScanPredicate::Eq {
+            field: "t".into(),
+            value: format!("{n:0width$}").into(),
+        };
+        let number = |n: i64| ScanPredicate::Eq {
+            field: "n".into(),
+            value: n.into(),
+        };
+        // Three groups, whose filters take 64 KiB each.
+        let many = file(3, 40, ROWS as u64);
+        let (pruned, found, bytes) = read(&many, &text(777, 40));
+        assert_eq!((pruned, found), (3, 0));
+        let (_, found, all) = read(&many, &text(778, 40));
+        assert_eq!(found, 3);
+        assert!(bytes * 4 < all, "{bytes} of {all}");
+        // They and those of `n` between lie within 1 MiB, not within 256 KiB. A
+        // host that admits no such range gets its rows without the filters.
+        for (kib, skipped) in [(1024, 3), (256, 0)] {
+            let owner = RangeAdmission::new(2, kib * 1024).unwrap();
+            let token = ReadCancellation::default().with_range_admission(&owner);
+            let io = many.io.clone().with_cancellation(token);
+            assert_eq!(read_with(&io, &many, &text(777, 40)).0, skipped, "{kib}");
+            let (pruned, found, _) = read_with(&io, &many, &text(778, 40));
+            assert_eq!((pruned, found), (0, 3), "{kib}");
+        }
+        // One group.
+        assert_eq!(read(&file(1, 40, ROWS as u64), &text(777, 40)).0, 1);
+        // One small group is read without asking: the request could save little.
+        assert_eq!(read(&file(1, 10, ROWS as u64), &text(777, 10)).0, 0);
+        // The filters of `n` are more than a quarter of its values here.
+        assert_eq!(read(&file(3, 6, 4 * ROWS as u64), &number(777)).0, 0);
     }
 
     /// A condition reads the groups it keeps as a scan without one reads all:
