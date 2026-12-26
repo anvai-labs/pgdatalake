@@ -8,10 +8,14 @@ store of fdw-direct-write-check.py.
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
+from pathlib import Path
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 import time
 
-from publication_fixture import sql
+from publication_fixture import PSQL, sql
 
 writes = import_module("fdw-direct-write-check")
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
@@ -180,10 +184,26 @@ def backwards(c):
                                f"{'COMMIT; FETCH FIRST FROM c; FETCH LAST FROM c; FETCH PRIOR FROM c' if hold else 'ROLLBACK'}")
                          for t in (names, copies))
             assert got == want and got, (query, hold)
-    # Core does not look below the Material node for the row of a cursor.
+    # The scan below the node keeps its price, and one of some columns stays what it is.
+    def plan(what, costs="on"):
+        return c.sql(f"EXPLAIN (COSTS {costs}) {what}")
+    scan = re.search(r"Seq Scan on st +(\(cost=\S+)", plan("SELECT * FROM st"))[1]
+    assert f"Seq Scan on st  {scan} " in plan("DECLARE c SCROLL CURSOR FOR SELECT * FROM st")
+    assert re.match(r"Materialize\n +->  " + re.escape(MANAGED), plan("DECLARE c SCROLL CURSOR FOR SELECT label FROM st", "off"))
+    # Heap tables and heap partitions get no node.
+    assert plan("DECLARE c SCROLL CURSOR FOR SELECT * FROM plain", "off") == "Seq Scan on plain"
+    text = plan("DECLARE c SCROLL CURSOR FOR SELECT * FROM parts", "off")
+    assert text.count("Materialize") == 1 and re.search(r"Append\n.*Materialize\n.*Seq Scan on part\b.*\n +->  Seq Scan on part_heap", text), text
+    # Core does not look below the node for the row of a cursor, and does find one of a heap partition.
     for table in ("st", "parts"):
         writes.expect_error(c.db, f"BEGIN; DECLARE c SCROLL CURSOR FOR SELECT * FROM {table}; MOVE 3 FROM c; "
                             f"DELETE FROM {table} WHERE CURRENT OF c", "24000", "not a simply updatable scan")
+    assert c.sql("BEGIN; DECLARE c SCROLL CURSOR FOR SELECT * FROM parts; MOVE 3 FROM c; "
+                 "DELETE FROM part_heap WHERE CURRENT OF c RETURNING score; ROLLBACK") == "20000"
+    # Going back is refused for the managed scan only: a sort keeps its rows.
+    back = "BEGIN; DECLARE c CURSOR FOR SELECT {0}; FETCH 2 FROM c; FETCH PRIOR FROM c; ROLLBACK"
+    rows = c.sql(back.format("* FROM st ORDER BY score, label")).splitlines()
+    assert len(rows) == 3 and rows[2] == rows[0], rows
     # No copy of the rows for a cursor that did not ask for one, and no wrong row.
     plain = "SELECT * FROM st"
     assert "Materialize" not in c.sql("EXPLAIN (COSTS OFF) DECLARE c CURSOR FOR " + plain)
@@ -195,12 +215,48 @@ def backwards(c):
                                 "55000", "cursor can only scan forward", "SCROLL")
     # From the start again is not backwards.
     assert c.sql(f"BEGIN; DECLARE c CURSOR FOR {plain}; MOVE 2 FROM c; FETCH FIRST FROM c; ROLLBACK") == c.sql("SELECT * FROM st LIMIT 1")
+    writes.expect_error(c.db, "BEGIN; DECLARE c CURSOR FOR SELECT score FROM st; FETCH 2 FROM c; FETCH FIRST FROM c",
+                        "55000", "cursor can only scan forward")
     # PL/pgSQL has cursors of its own.
     loop = ("DO $$ DECLARE c {0} CURSOR FOR SELECT * FROM st; a record; b record; BEGIN OPEN c; FETCH c INTO a; "
             "FETCH c INTO b; FETCH PRIOR FROM c INTO b; ASSERT a = b; END $$")
     c.sql(loop.format("SCROLL"))
     for option in ("", "NO SCROLL"):
         writes.expect_error(c.db, loop.format(option), "55000", "cursor can only scan forward")
+
+
+def not_preloaded():
+    """Planning a session's first statement on a partitioned table loads the library, too late for its SCROLL."""
+    bindir = Path(shutil.which(PSQL[0])).parent
+    with TemporaryDirectory() as tmp:
+        data = Path(tmp) / "data"
+        subprocess.run([bindir / "initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"],
+                       check=True, stdout=subprocess.DEVNULL)
+        with (data / "postgresql.conf").open("a") as config:
+            config.write(f"\nport=5432\nlisten_addresses=''\nunix_socket_directories='{tmp}'\nshared_preload_libraries=''\n"
+                         "lakehouse.instance_cache=off\n")
+        ctl = [bindir / "pg_ctl", "-D", data, "-w"]
+        try:
+            subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
+
+            def run(statement):
+                result = subprocess.run(PSQL + ["-h", tmp, "-p", "5432", "-U", "postgres", "-d", "postgres"], input=statement,
+                                        capture_output=True, text=True, timeout=35)
+                return result.stdout.strip() or result.stderr
+            run("CREATE EXTENSION lakehouse; CREATE TABLE p(a int) PARTITION BY RANGE (a); "
+                "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (100) USING lakehouse WITH (write_mode = 'staged'); "
+                "CREATE SERVER s FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (endpoint 'http://127.0.0.1:1', warehouse 'w', s3_endpoint 'http://127.0.0.1:1'); "
+                "CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret'); "
+                "SELECT lakehouse.attach_table('p1', 'ns.t', 's')")
+            run("INSERT INTO p VALUES (1), (2), (3)")
+            # each in a session of its own: the second cursor of a session works
+            cursor = "BEGIN; DECLARE c SCROLL CURSOR FOR SELECT * FROM p; MOVE 3 FROM c; FETCH PRIOR FROM c; ROLLBACK; "
+            text = run(cursor)
+            assert "ERROR:  55000: cursor can only scan forward" in text, text
+            assert run("SELECT * FROM p LIMIT 0; " + cursor) == "2"
+            assert run("SELECT * FROM p").splitlines() == ["1", "2", "3"]
+        finally:
+            subprocess.run(ctl + ["-m", "fast", "stop"], stdout=subprocess.DEVNULL)
 
 
 def check(c):
@@ -323,6 +379,7 @@ def check(c):
     current_of(c)
     few_of_many(c, publish)
     backwards(c)
+    not_preloaded()
     c.report(case="managed-staged-scan", queries=len(QUERIES), plans=seen)
 
 

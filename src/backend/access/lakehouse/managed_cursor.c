@@ -24,9 +24,8 @@
 #include "optimizer/cost.h"
 #include "optimizer/extendplan.h"
 #include "optimizer/pathnode.h"
-#include "optimizer/planner.h"
-
 #include "optimizer/paths.h"
+#include "optimizer/planner.h"
 
 #include "lakehouse.h"
 #include "lakehouse_tableam.h"
@@ -36,7 +35,12 @@ static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 
 static int	extension_id;
 
-/* Remember whether the statement is planned for a SCROLL cursor. */
+/*
+ * Remember whether the statement is planned for a SCROLL cursor.  This does
+ * not run for a statement whose planning loads the library, by opening a
+ * managed partition: a plain scan of its cursor gets no node, and is refused
+ * when it moves backwards.
+ */
 static void
 managed_cursor_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 					 int cursorOptions, double *tuple_fraction, ExplainState *es)
