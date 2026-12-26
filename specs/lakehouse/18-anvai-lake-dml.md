@@ -213,15 +213,16 @@ correctness comes from the commit assertion, never from the inspection alone:
   the staged rows, each row exactly once (T3 pins zero duplication). Rows
   inserted in the same transaction remain unaddressable for mutation with
   SQLSTATE `55000` — the direct COW profile reports "cannot modify a row
-  inserted in this transaction"; on staged-append tables the same
-  unaddressability surfaces as "cannot resolve row identity" — because
+  inserted in this transaction" — because
   they have no published identity to tombstone yet. The same applies
   **after commit** under staged append: rows sitting in
   committed-unpublished ledger segments have no published base to
-  rewrite, so a direct UPDATE/DELETE refuses with `55000` ("cannot
-  resolve row identity") until the publisher drains — the "delete a
+  rewrite, so a direct UPDATE/DELETE refuses with `55000` ("cannot modify
+  a row that is not published yet", with the hint to run
+  `lakehouse.publish_staged` and retry) until the publisher drains — the "delete a
   pending insert" journey of §4, committed-transaction flavor (T9 pins
-  it).
+  it). On a staged table the overwrite also moves the base its reads
+  start from: [doc 15 §3.6](15-staged-writes-and-caching.md#36-update-delete-and-merge-on-a-staged-table-2026-12-26).
 - **Error-code table** (pinned; fixtures assert SQLSTATE exactly):
 
 | Outcome | SQLSTATE | Meaning |
@@ -229,6 +230,7 @@ correctness comes from the commit assertion, never from the inspection alone:
 | Unsupported mutation profile | `0A000` | delete-bearing source snapshot; `SELECT … FOR UPDATE` (M3); two-phase prepare with pending writes |
 | Unaddressable row | `55000` | row produced by this transaction's INSERT (no published identity yet); tid outside the pinned snapshot's tasks |
 | Commit base moved / concurrent external writer won | `40001` | assert-ref conflict before acknowledgment; nothing of the transaction is in a catalog; standard PostgreSQL retry guidance applies |
+| Lake ahead of the table's published base | `55000` | a staged table whose Iceberg table has a commit that the base does not know (another engine's, or one whose local half was lost); a retry does not help, `lakehouse.publish_staged` or `lakehouse.adopt_base` does |
 | The same, after another table of the transaction was committed | `40003` | the error names the tables that stay committed; repeating the transaction would apply its changes to them twice ([spec 07 §2](07-transactions.md)) |
 | Ambiguous remote commit | `40003` | catalog state unknown (lost/ambiguous reply); recovery is lookup-only and never re-appends |
 

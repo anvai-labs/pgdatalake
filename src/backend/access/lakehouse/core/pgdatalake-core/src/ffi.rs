@@ -2540,6 +2540,8 @@ pub struct WriteSession {
     publish_batch_files: Option<usize>,
     /// snapshot id of the LAST successful commit (P4 ledger)
     last_snapshot_id: i64,
+    /// what `pg_datalake_write_reserve` promised for the next commit
+    reserved: Option<crate::session::Reserved>,
     last_commit_failure: PgDatalakeCommitFailure,
     /// Spec 15 §4.3.1: the operation marker the next append commit stamps and
     /// checks against every freshly loaded base. Set by the C publisher
@@ -2758,6 +2760,7 @@ pub unsafe extern "C" fn pg_datalake_write_new(
                 file_seq: 0,
                 publish_batch_files: None,
                 last_snapshot_id: 0,
+                reserved: None,
                 last_commit_failure: PgDatalakeCommitFailure::Other,
                 marker: None,
                 ledger_id: None,
@@ -3199,6 +3202,42 @@ pub unsafe extern "C" fn pg_datalake_write_last_snapshot_id(ws: *mut WriteSessio
         Some(w) => w.last_snapshot_id,
         None => 0,
     }
+}
+
+/// Fix the id of the next commit's snapshot, so that the host can record it
+/// before the commit. That commit then succeeds only as a direct child of
+/// `parent`. Returns 0, and reserves nothing, if `parent` is not the head of
+/// `main` now; -1 on error (message in `err_buf`).
+///
+/// # Safety
+/// `ws` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_reserve(
+    ws: *mut WriteSession,
+    parent: i64,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> i64 {
+    guarded("lakehouse snapshot id", -1, err_buf, err_len, || {
+        let Some(ws) = (unsafe { ws.as_mut() }) else {
+            unsafe { set_err(err_buf, err_len, "write reserve: NULL session") };
+            return -1;
+        };
+        let ns_refs: Vec<&str> = ws.namespace.iter().map(String::as_str).collect();
+        match ws
+            .client
+            .reserve_snapshot(&ws.state, &ns_refs, &ws.table, parent)
+        {
+            Ok(reserved) => {
+                ws.reserved = reserved;
+                reserved.map_or(0, |r| r.id)
+            }
+            Err(e) => {
+                unsafe { set_err(err_buf, err_len, &e.to_string()) };
+                -1
+            }
+        }
+    })
 }
 
 /// Read a NUL-terminated C string; `None` on NULL or invalid UTF-8.
@@ -5029,12 +5068,14 @@ unsafe fn commit_internal(
             crate::session::MarkedCommit {
                 retries,
                 marker: ws.marker.as_ref(),
+                reserved: ws.reserved,
             },
         )
     }));
     match commit {
         Ok(Ok(crate::session::AppendOutcome::Committed(loc, snap_id))) => {
             ws.last_snapshot_id = snap_id;
+            ws.reserved = None;
             ws.flushed.clear();
             ws.flushed_subids.clear();
             if let Ok(c) = std::ffi::CString::new(loc) {
@@ -5111,6 +5152,28 @@ unsafe fn commit_internal(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Finish and upload the file that holds the last pushed rows. The commit does
+/// it too; a transaction over several tables does it for all of them first.
+///
+/// # Safety
+/// Same rules as `pg_datalake_write_commit`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_flush(
+    ws: *mut WriteSession,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    let Some(ws) = (unsafe { ws.as_mut() }) else {
+        unsafe { set_err(err_buf, err_len, "write flush: NULL session") };
+        return false;
+    };
+    if let Err(e) = flush_writer_buffer(ws) {
+        unsafe { set_err(err_buf, err_len, &format!("write flush: {e}")) };
+        return false;
+    }
+    true
 }
 
 /// Commit an OVERWRITE snapshot (M2 slice 28 COW UPDATE/DELETE):

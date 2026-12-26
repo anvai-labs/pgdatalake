@@ -433,8 +433,9 @@ pins what follows (CI):
   published base its pointer names — `managed_tables.base_snapshot_id`
   (extension 1.38: the publisher sets it at the end of every publish to the
   newest, by ancestry, of the snapshots that publish committed or found
-  already landed and of the current base; `adopt_base`
-  and a truncate move it too). An explicit pointer, because no rule over
+  already landed and of the current base; `adopt_base`, a truncate, a
+  binpack rewrite and a direct commit built on it move it too,
+  [doc 15 §3.6](../15-staged-writes-and-caching.md#36-update-delete-and-merge-on-a-staged-table-2026-12-26)). An explicit pointer, because no rule over
   the ledger's published segments orders them by publish time: segment ids
   are minted at staging and need not commit in order (a lower id can be
   published after a higher one), and snapshot ids are not ordered across

@@ -76,7 +76,8 @@ int			lakehouse_direct_stage_max_size = 256 * 1024;
  * APPEND commit — the FDW band, the managed append and the publisher's
  * publish — with the writer's own backoff between attempts. Overwrites
  * (copy-on-write, truncate) never retry inside the writer: they must not
- * re-plan. The default is the bound every path used before the GUC existed.
+ * re-plan. Nor does a direct append to a managed table with a published
+ * base, which moves to a snapshot built on it. The default is the bound every path used before the GUC existed.
  * Registered from the shared plan-GUC init, so the stock package has it too.
  */
 void
@@ -84,7 +85,7 @@ lakehouse_commit_guc_init(void)
 {
 	DefineCustomIntVariable("lakehouse.commit_retries",
 							"commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict.",
-							"Overwrites (copy-on-write, truncate) never retry inside the writer.",
+							"Overwrites (copy-on-write, truncate) and direct appends to a managed table that has published staged rows never retry inside the writer.",
 							&lakehouse_commit_retries,
 							3, 0, 20,
 							PGC_USERSET, 0, NULL, NULL, NULL);

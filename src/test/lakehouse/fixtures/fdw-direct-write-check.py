@@ -893,11 +893,13 @@ def f10_conflicts(c, stock):
             hooks["moved_by_loads"] = {"eventsb"}
             for first in ("", insert("ev"), insert("cow_events")):
                 before = current_snapshot(c.origin, "events")
+                # managed tables are all checked before one commits; a foreign table commits first
+                landed = first == insert("ev")
                 err = expect_error(c.db, f"BEGIN; {first}TRUNCATE {table}; COMMIT",
-                                   "40003" if first else state, words)
-                assert (current_snapshot(c.origin, "events") != before) == bool(first), (table, first)
-                assert ("Do not repeat the transaction" in err) == bool(first), err
-                assert ("were already committed" in err) == bool(first), err
+                                   "40003" if landed else state, words)
+                assert (current_snapshot(c.origin, "events") != before) == landed, (table, first)
+                assert ("Do not repeat the transaction" in err) == landed, err
+                assert ("were already committed" in err) == landed, err
             hooks["moved_by_loads"] = set()
         # an error that is not about a commit says it too
         hooks["fail_loads"] = {"eventsb"}

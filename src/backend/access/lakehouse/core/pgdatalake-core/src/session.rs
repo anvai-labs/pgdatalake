@@ -61,6 +61,25 @@ pub struct CatalogClient {
 pub struct MarkedCommit<'a> {
     pub retries: u32,
     pub marker: Option<&'a crate::catalog::publication::LegacyMarker>,
+    pub reserved: Option<Reserved>,
+}
+
+/// The id of a snapshot not committed yet, and the only parent it may have.
+/// The caller records the id before it commits.
+#[derive(Clone, Copy, Debug)]
+pub struct Reserved {
+    pub id: i64,
+    pub parent: i64,
+}
+
+/// A collision-resistant positive snapshot id (entropy + time), NOT
+/// sequence-derived (two writers can share a seq).
+fn new_snapshot_id() -> i64 {
+    let u = uuid::Uuid::new_v4().as_u128();
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_millis() as i64);
+    ((ms << 20) | ((u >> 44) as i64 & 0xF_FFFF)) & i64::MAX
 }
 
 /// Only the dedicated maintenance path can request a replace summary.
@@ -387,6 +406,7 @@ impl CatalogClient {
             MarkedCommit {
                 retries,
                 marker: None,
+                reserved: None,
             },
         )? {
             AppendOutcome::Committed(loc, snap) => Ok((loc, snap)),
@@ -445,6 +465,21 @@ impl CatalogClient {
         Ok(crate::catalog::publication::newest_snapshot(
             &md, landed, base,
         ))
+    }
+
+    /// An id for the next snapshot if `parent` is the head of `main` now.
+    pub fn reserve_snapshot(
+        &self,
+        st: &TableWriteState,
+        namespace: &[&str],
+        table: &str,
+        parent: i64,
+    ) -> Result<Option<Reserved>, crate::storage::StorageError> {
+        let md = self.resolve_metadata(st, namespace, table)?;
+        Ok((md.scan_head() == Some(parent)).then(|| Reserved {
+            id: new_snapshot_id(),
+            parent,
+        }))
     }
 
     /// Spec 15 §4.3.2 (#201): is this table a certified publication target
@@ -567,15 +602,15 @@ impl CatalogClient {
         use crate::catalog::rest::RestError;
         use crate::storage::StorageError;
 
-        let (retries, marker) = match intent {
-            CommitIntent::Write(c) => (c.retries, c.marker),
+        let (retries, marker, reserved) = match intent {
+            CommitIntent::Write(c) => (c.retries, c.marker, c.reserved),
             CommitIntent::Replace { .. } => {
                 if deleted.len() <= new_files.len() || new_files.is_empty() {
                     return Err(StorageError::Config(
                         "binpack must reduce the file count".into(),
                     ));
                 }
-                (0, None)
+                (0, None, None)
             }
         };
         let loc = crate::storage::parse_location(&st.location)?;
@@ -603,6 +638,11 @@ impl CatalogClient {
                         }
                     };
                     let parent = st.refreshed_head(md).map_err(|e| RestError::Conflict(e.into()))?;
+                    if reserved.is_some_and(|r| parent != Some(r.parent)) {
+                        return Err(RestError::Conflict(
+                            "another writer moved the table after this commit was prepared".into(),
+                        ));
+                    }
                     // Never reinterpret a prepared selection. Even a catalog
                     // reusing a schema, spec or snapshot ID must not change
                     // the definition behind it between selection and POST.
@@ -704,15 +744,7 @@ impl CatalogClient {
                         }
                     }
 
-                    // collision-resistant positive id (entropy + time),
-                    // NOT sequence-derived (two writers can share a seq)
-                    let snapshot_id = {
-                        let u = uuid::Uuid::new_v4().as_u128();
-                        let ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(1, |d| d.as_millis() as i64);
-                        ((ms << 20) | ((u >> 44) as i64 & 0xF_FFFF)) & i64::MAX
-                    };
+                    let snapshot_id = reserved.map_or_else(new_snapshot_id, |r| r.id);
 
                     let mut written = crate::snapshot_write::write_table_snapshot(
                         &io,
@@ -773,7 +805,7 @@ impl CatalogClient {
                     });
                     Ok((requirements, updates))
                 },
-                if deleted.is_empty() { retries } else { 0 },
+                if deleted.is_empty() && reserved.is_none() { retries } else { 0 },
                 std::time::Duration::from_millis(50),
             );
         match landed {
@@ -1809,6 +1841,7 @@ mod tests {
                 MarkedCommit {
                     retries: 1,
                     marker: Some(&marker),
+                    reserved: None,
                 },
             )
             .unwrap();
@@ -1873,6 +1906,7 @@ mod tests {
                 MarkedCommit {
                     retries: 1,
                     marker: Some(&marker),
+                    reserved: None,
                 },
             )
             .unwrap();
@@ -1921,6 +1955,7 @@ mod tests {
                 MarkedCommit {
                     retries: 1,
                     marker: Some(&marker),
+                    reserved: None,
                 },
             )
             .unwrap();
@@ -1965,6 +2000,7 @@ mod tests {
             MarkedCommit {
                 retries: 2,
                 marker: Some(&marker),
+                reserved: None,
             },
         );
         let message = outcome
@@ -1973,6 +2009,64 @@ mod tests {
         assert!(
             message.contains("the table carries certified publications"),
             "{message}"
+        );
+        assert!(!server_handle.join().unwrap());
+    }
+
+    /// A reserved id is for a direct child of its parent. When the head has
+    /// moved, nothing is reserved, and a commit with an older reservation is
+    /// refused before a request, whatever retries it may have.
+    #[test]
+    fn a_reserved_snapshot_has_only_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let md_loc = marker_metadata_file(
+            dir.path(),
+            &location,
+            &serde_json::json!({"operation": "append"}),
+        );
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        // the configuration, then four loads: open, two reservations, commit
+        let server_handle = std::thread::spawn(move || {
+            let config = r#"{"defaults": {}, "overrides": {}}"#.to_owned();
+            let load = format!(r#"{{"metadata-location": "{md_loc}", "config": {{}}}}"#);
+            for answer in [&config, &load, &load, &load, &load] {
+                let req = server.recv().unwrap();
+                let _ = req.respond(tiny_http::Response::from_string(answer.clone()));
+            }
+            server
+                .recv_timeout(std::time::Duration::from_millis(750))
+                .ok()
+                .flatten()
+                .is_some()
+        });
+        let client = marker_client(&addr);
+        let st = marker_table_open(&client);
+        let reserve = |parent| {
+            client
+                .reserve_snapshot(&st, &["analytics"], "events", parent)
+                .unwrap()
+        };
+        assert!(reserve(41).is_none());
+        let reserved = reserve(43).unwrap();
+        assert!(reserved.id > 0 && reserved.id != 43 && reserved.parent == 43);
+        let outcome = client.commit_append_marked(
+            &st,
+            &["analytics"],
+            "events",
+            &[],
+            &[],
+            MarkedCommit {
+                retries: 2,
+                marker: None,
+                reserved: Some(Reserved { id: 44, parent: 41 }),
+            },
+        );
+        assert!(
+            matches!(&outcome, Err(crate::storage::StorageError::Conflict(m))
+                if m.contains("after this commit was prepared")),
+            "{outcome:?}"
         );
         assert!(!server_handle.join().unwrap());
     }
@@ -2013,6 +2107,7 @@ mod tests {
             MarkedCommit {
                 retries: 1,
                 marker: Some(&marker),
+                reserved: None,
             },
         );
         let message = outcome
@@ -2088,6 +2183,7 @@ mod tests {
                 MarkedCommit {
                     retries: 1,
                     marker: Some(&marker),
+                    reserved: None,
                 },
             )
             .unwrap();

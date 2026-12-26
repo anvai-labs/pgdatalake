@@ -297,7 +297,7 @@ def not_preloaded():
                            "WHERE i = '(0,1)' AND s.t <> p.ctid::text) > 0",
                            "DELETE FROM p WHERE a = 1 RETURNING (SELECT count(*) FROM (SELECT p.ctid AS i OFFSET 0) q WHERE i = '(0,1)')"):
                 text = run(change)
-                assert "ERROR:  55000: lakehouse: p1 cannot resolve row identity" in text, (change, text)
+                assert "ERROR:  55000: lakehouse: cannot modify a row that is not published yet" in text, (change, text)
             # a heap table above a managed one
             run("CREATE TABLE h(a int); CREATE TABLE h1 () INHERITS (h) USING lakehouse WITH (write_mode = 'staged'); "
                 "SELECT lakehouse.attach_table('h1', 'ns.u', 's'); INSERT INTO h VALUES (1), (2)")

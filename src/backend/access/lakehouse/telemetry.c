@@ -916,6 +916,7 @@ telemetry_flush(void)
 	StringInfoData buf;
 	ResourceOwner oldowner = CurrentResourceOwner;
 	MemoryContext oldcxt;
+	uint32		cancel_holdoffs = QueryCancelHoldoffCount;
 
 	if (telemetry_buffer == NIL || in_telemetry_flush)
 		return;
@@ -1026,6 +1027,8 @@ finish_flush:
 		in_telemetry_flush = false;
 		if (err->sqlerrcode == ERRCODE_QUERY_CANCELED)
 			ReThrowError(err);
+		/* a commit in the lake may have cancels held; the error ended that */
+		QueryCancelHoldoffCount = cancel_holdoffs;
 		elog(WARNING, "telemetry flush failed: %s", err->message);
 		FreeErrorData(err);
 	}
