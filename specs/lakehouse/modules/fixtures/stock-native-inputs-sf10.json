@@ -1,0 +1,2163 @@
+{
+  "after": {
+    "call_center": {
+      "metadata_location_sha256": "0befb73bbc4defa100c469b6d361d8ad4992d75d2e0b5daf6ff76557209de91b",
+      "schema_id": 0,
+      "snapshot_id": "4083824742173127210",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-8d26-77d6-a9de-bdb7155318c5"
+    },
+    "catalog_page": {
+      "metadata_location_sha256": "584363078f144fa7a6203703e5877855bea5dd339fc125413a38d29a63e8caee",
+      "schema_id": 0,
+      "snapshot_id": "370344863866477970",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-8f0d-7011-9377-b6d446aa936c"
+    },
+    "catalog_returns": {
+      "metadata_location_sha256": "4db5093b5e10c227b3e3c37e302b353d71b46bf04d9602dcc8f6ce7b8426e294",
+      "schema_id": 0,
+      "snapshot_id": "78187580099251117",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-8f63-7689-abd0-38d8c046fe0f"
+    },
+    "catalog_sales": {
+      "metadata_location_sha256": "0e32baf43964da39a7ec9692448666d89288e4db9387c9b2f50e9f99da131fb6",
+      "schema_id": 0,
+      "snapshot_id": "1016580327535227548",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48"
+    },
+    "customer": {
+      "metadata_location_sha256": "abd7873067002db42b70512c92965c08448c1af9a6aa737f3393dfcac58e14a4",
+      "schema_id": 0,
+      "snapshot_id": "4729625969012059599",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-aba8-72fc-8ebc-d6531a708138"
+    },
+    "customer_address": {
+      "metadata_location_sha256": "d587f6a07dea633f3014b822f4449ff3d537b3a03d8507bbe9ca49f48811f5eb",
+      "schema_id": 0,
+      "snapshot_id": "2302188698582503303",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-ad5c-749b-b3ec-353dfb341fa5"
+    },
+    "customer_demographics": {
+      "metadata_location_sha256": "c5db0e5d036c6ce4e81f39beccd364e0fbb4d27996dac33362f6fca0895d0f1f",
+      "schema_id": 0,
+      "snapshot_id": "7804384206197382274",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-ae0c-72f2-ae67-cb17927e626d"
+    },
+    "date_dim": {
+      "metadata_location_sha256": "d6c5d4986a1bd91af48f98adf64c2712136f0c408df9cb1c79a10dd04eeef894",
+      "schema_id": 0,
+      "snapshot_id": "4331476042592330844",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60"
+    },
+    "household_demographics": {
+      "metadata_location_sha256": "653980d0f0157680dd34f1afd5dc2d39d47ef8d38eafed330b8808e11086ba43",
+      "schema_id": 0,
+      "snapshot_id": "7174936470916228749",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-af7e-72f1-8d9d-3756c09043f3"
+    },
+    "income_band": {
+      "metadata_location_sha256": "a2a27ee5c821b4479791d0895d15f23ee5b46179da19b077f9824228d2f02cce",
+      "schema_id": 0,
+      "snapshot_id": "7134245223515424962",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-afba-723f-9b93-b08579d8d25b"
+    },
+    "inventory": {
+      "metadata_location_sha256": "444bff2985291972f8e2c4a965ec4d16a6f157ade18724ef26b3b41355973c89",
+      "schema_id": 0,
+      "snapshot_id": "2596033857488900221",
+      "snapshot_schema_id": 0,
+      "uuid": "01a26665-2132-7578-b103-1d724622ae2e"
+    },
+    "item": {
+      "metadata_location_sha256": "8d5a642c699f4d618d31160a3770ee9f0da34ad69b45ecf4e7020c9b29f2cd28",
+      "schema_id": 0,
+      "snapshot_id": "3689458578731196815",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870"
+    },
+    "promotion": {
+      "metadata_location_sha256": "3539244e04d26ccfd8f5a7c94dbdbd021688c35d178bf043c596f9fd865452a0",
+      "schema_id": 0,
+      "snapshot_id": "1331939337897206289",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b0b3-73c6-b1d0-6ebd25ebd318"
+    },
+    "reason": {
+      "metadata_location_sha256": "16e6da8653db1241e2b636d9bd396060334e0c0a580eb46f8fb4f6cee1e42819",
+      "schema_id": 0,
+      "snapshot_id": "2958194243440652317",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b0ec-7252-af42-15885752c93f"
+    },
+    "ship_mode": {
+      "metadata_location_sha256": "4bc1e6691e946a9eb76d38f606c97feec2f9bef34e7fda75165704073b2afaf2",
+      "schema_id": 0,
+      "snapshot_id": "1782321225831312243",
+      "snapshot_schema_id": 0,
+      "uuid": "01a265ae-5ef3-710e-9ec7-5027e934cee4"
+    },
+    "store": {
+      "metadata_location_sha256": "7eb13e00a0a10e57b46b0653cdb569d750884df67d89cf445a879dd18398e19e",
+      "schema_id": 0,
+      "snapshot_id": "2947563152956253264",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b123-764a-82cb-0e2b9b5541a2"
+    },
+    "store_returns": {
+      "metadata_location_sha256": "cda8040415ff3a8937bc6f672eaeb454dd862fa664830931a1a3c1bbe52674ff",
+      "schema_id": 0,
+      "snapshot_id": "6174734757306391082",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b15f-7799-9d52-73f57c309323"
+    },
+    "store_sales": {
+      "metadata_location_sha256": "5bf20c11b26fd279138853dcc87d30c5857cd292cadb0918c695f14ccdf09a6b",
+      "schema_id": 0,
+      "snapshot_id": "4463670873295696396",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7"
+    },
+    "time_dim": {
+      "metadata_location_sha256": "d7081759bfea930da1f6ffe6a5ef4228da638a0fc64d6f05cb68876713e9e61d",
+      "schema_id": 0,
+      "snapshot_id": "7071667606722235831",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d2f1-726a-8d1c-7788c7393d17"
+    },
+    "warehouse": {
+      "metadata_location_sha256": "15e6501776c980b0386bedf7069e5f3b9f56ed1df2d0bd5a75140a628cc82196",
+      "schema_id": 0,
+      "snapshot_id": "2605855826461065131",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d363-720b-8746-8f93649a7b4c"
+    },
+    "web_page": {
+      "metadata_location_sha256": "c3a8da5468391b243f82a778e7eed8da0953d6526472a121a02f29c5c57fb875",
+      "schema_id": 0,
+      "snapshot_id": "2820232633518758817",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d39a-71a8-ac5d-b4dd4c88d609"
+    },
+    "web_returns": {
+      "metadata_location_sha256": "293be44c0613ced12a6bc4938d4c19b0cdec4a28a5d8b6bf7799f449a15ce388",
+      "schema_id": 0,
+      "snapshot_id": "8898703620189360826",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d3d5-77a9-890a-d65219671b60"
+    },
+    "web_sales": {
+      "metadata_location_sha256": "24f671ea185d555eeb04c07ad52af5c2b3eb1838f4d5fa21b572114cfb0f8535",
+      "schema_id": 0,
+      "snapshot_id": "9170420233320273276",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd"
+    },
+    "web_site": {
+      "metadata_location_sha256": "24b94db391ed1a92b8d6719a2a87b1ad790d7ecf84cbe6e7658027e2835ffdc0",
+      "schema_id": 0,
+      "snapshot_id": "5470357211137517483",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-e0b6-7089-83ca-3116911eb1ad"
+    }
+  },
+  "before": {
+    "call_center": {
+      "metadata_location_sha256": "0befb73bbc4defa100c469b6d361d8ad4992d75d2e0b5daf6ff76557209de91b",
+      "schema_id": 0,
+      "snapshot_id": "4083824742173127210",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-8d26-77d6-a9de-bdb7155318c5"
+    },
+    "catalog_page": {
+      "metadata_location_sha256": "584363078f144fa7a6203703e5877855bea5dd339fc125413a38d29a63e8caee",
+      "schema_id": 0,
+      "snapshot_id": "370344863866477970",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-8f0d-7011-9377-b6d446aa936c"
+    },
+    "catalog_returns": {
+      "metadata_location_sha256": "4db5093b5e10c227b3e3c37e302b353d71b46bf04d9602dcc8f6ce7b8426e294",
+      "schema_id": 0,
+      "snapshot_id": "78187580099251117",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-8f63-7689-abd0-38d8c046fe0f"
+    },
+    "catalog_sales": {
+      "metadata_location_sha256": "0e32baf43964da39a7ec9692448666d89288e4db9387c9b2f50e9f99da131fb6",
+      "schema_id": 0,
+      "snapshot_id": "1016580327535227548",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48"
+    },
+    "customer": {
+      "metadata_location_sha256": "abd7873067002db42b70512c92965c08448c1af9a6aa737f3393dfcac58e14a4",
+      "schema_id": 0,
+      "snapshot_id": "4729625969012059599",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-aba8-72fc-8ebc-d6531a708138"
+    },
+    "customer_address": {
+      "metadata_location_sha256": "d587f6a07dea633f3014b822f4449ff3d537b3a03d8507bbe9ca49f48811f5eb",
+      "schema_id": 0,
+      "snapshot_id": "2302188698582503303",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-ad5c-749b-b3ec-353dfb341fa5"
+    },
+    "customer_demographics": {
+      "metadata_location_sha256": "c5db0e5d036c6ce4e81f39beccd364e0fbb4d27996dac33362f6fca0895d0f1f",
+      "schema_id": 0,
+      "snapshot_id": "7804384206197382274",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-ae0c-72f2-ae67-cb17927e626d"
+    },
+    "date_dim": {
+      "metadata_location_sha256": "d6c5d4986a1bd91af48f98adf64c2712136f0c408df9cb1c79a10dd04eeef894",
+      "schema_id": 0,
+      "snapshot_id": "4331476042592330844",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60"
+    },
+    "household_demographics": {
+      "metadata_location_sha256": "653980d0f0157680dd34f1afd5dc2d39d47ef8d38eafed330b8808e11086ba43",
+      "schema_id": 0,
+      "snapshot_id": "7174936470916228749",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-af7e-72f1-8d9d-3756c09043f3"
+    },
+    "income_band": {
+      "metadata_location_sha256": "a2a27ee5c821b4479791d0895d15f23ee5b46179da19b077f9824228d2f02cce",
+      "schema_id": 0,
+      "snapshot_id": "7134245223515424962",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-afba-723f-9b93-b08579d8d25b"
+    },
+    "inventory": {
+      "metadata_location_sha256": "444bff2985291972f8e2c4a965ec4d16a6f157ade18724ef26b3b41355973c89",
+      "schema_id": 0,
+      "snapshot_id": "2596033857488900221",
+      "snapshot_schema_id": 0,
+      "uuid": "01a26665-2132-7578-b103-1d724622ae2e"
+    },
+    "item": {
+      "metadata_location_sha256": "8d5a642c699f4d618d31160a3770ee9f0da34ad69b45ecf4e7020c9b29f2cd28",
+      "schema_id": 0,
+      "snapshot_id": "3689458578731196815",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-affe-74a9-a79b-09a0a302e870"
+    },
+    "promotion": {
+      "metadata_location_sha256": "3539244e04d26ccfd8f5a7c94dbdbd021688c35d178bf043c596f9fd865452a0",
+      "schema_id": 0,
+      "snapshot_id": "1331939337897206289",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b0b3-73c6-b1d0-6ebd25ebd318"
+    },
+    "reason": {
+      "metadata_location_sha256": "16e6da8653db1241e2b636d9bd396060334e0c0a580eb46f8fb4f6cee1e42819",
+      "schema_id": 0,
+      "snapshot_id": "2958194243440652317",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b0ec-7252-af42-15885752c93f"
+    },
+    "ship_mode": {
+      "metadata_location_sha256": "4bc1e6691e946a9eb76d38f606c97feec2f9bef34e7fda75165704073b2afaf2",
+      "schema_id": 0,
+      "snapshot_id": "1782321225831312243",
+      "snapshot_schema_id": 0,
+      "uuid": "01a265ae-5ef3-710e-9ec7-5027e934cee4"
+    },
+    "store": {
+      "metadata_location_sha256": "7eb13e00a0a10e57b46b0653cdb569d750884df67d89cf445a879dd18398e19e",
+      "schema_id": 0,
+      "snapshot_id": "2947563152956253264",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b123-764a-82cb-0e2b9b5541a2"
+    },
+    "store_returns": {
+      "metadata_location_sha256": "cda8040415ff3a8937bc6f672eaeb454dd862fa664830931a1a3c1bbe52674ff",
+      "schema_id": 0,
+      "snapshot_id": "6174734757306391082",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-b15f-7799-9d52-73f57c309323"
+    },
+    "store_sales": {
+      "metadata_location_sha256": "5bf20c11b26fd279138853dcc87d30c5857cd292cadb0918c695f14ccdf09a6b",
+      "schema_id": 0,
+      "snapshot_id": "4463670873295696396",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7"
+    },
+    "time_dim": {
+      "metadata_location_sha256": "d7081759bfea930da1f6ffe6a5ef4228da638a0fc64d6f05cb68876713e9e61d",
+      "schema_id": 0,
+      "snapshot_id": "7071667606722235831",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d2f1-726a-8d1c-7788c7393d17"
+    },
+    "warehouse": {
+      "metadata_location_sha256": "15e6501776c980b0386bedf7069e5f3b9f56ed1df2d0bd5a75140a628cc82196",
+      "schema_id": 0,
+      "snapshot_id": "2605855826461065131",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d363-720b-8746-8f93649a7b4c"
+    },
+    "web_page": {
+      "metadata_location_sha256": "c3a8da5468391b243f82a778e7eed8da0953d6526472a121a02f29c5c57fb875",
+      "schema_id": 0,
+      "snapshot_id": "2820232633518758817",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d39a-71a8-ac5d-b4dd4c88d609"
+    },
+    "web_returns": {
+      "metadata_location_sha256": "293be44c0613ced12a6bc4938d4c19b0cdec4a28a5d8b6bf7799f449a15ce388",
+      "schema_id": 0,
+      "snapshot_id": "8898703620189360826",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d3d5-77a9-890a-d65219671b60"
+    },
+    "web_sales": {
+      "metadata_location_sha256": "24f671ea185d555eeb04c07ad52af5c2b3eb1838f4d5fa21b572114cfb0f8535",
+      "schema_id": 0,
+      "snapshot_id": "9170420233320273276",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd"
+    },
+    "web_site": {
+      "metadata_location_sha256": "24b94db391ed1a92b8d6719a2a87b1ad790d7ecf84cbe6e7658027e2835ffdc0",
+      "schema_id": 0,
+      "snapshot_id": "5470357211137517483",
+      "snapshot_schema_id": 0,
+      "uuid": "01a1f6c8-e0b6-7089-83ca-3116911eb1ad"
+    }
+  },
+  "columns": {
+    "call_center": [
+      [
+        "cc_call_center_sk",
+        "bigint"
+      ],
+      [
+        "cc_call_center_id",
+        "text"
+      ],
+      [
+        "cc_rec_start_date",
+        "date"
+      ],
+      [
+        "cc_rec_end_date",
+        "date"
+      ],
+      [
+        "cc_closed_date_sk",
+        "bigint"
+      ],
+      [
+        "cc_open_date_sk",
+        "bigint"
+      ],
+      [
+        "cc_name",
+        "text"
+      ],
+      [
+        "cc_class",
+        "text"
+      ],
+      [
+        "cc_employees",
+        "bigint"
+      ],
+      [
+        "cc_sq_ft",
+        "bigint"
+      ],
+      [
+        "cc_hours",
+        "text"
+      ],
+      [
+        "cc_manager",
+        "text"
+      ],
+      [
+        "cc_mkt_id",
+        "bigint"
+      ],
+      [
+        "cc_mkt_class",
+        "text"
+      ],
+      [
+        "cc_mkt_desc",
+        "text"
+      ],
+      [
+        "cc_market_manager",
+        "text"
+      ],
+      [
+        "cc_division",
+        "bigint"
+      ],
+      [
+        "cc_division_name",
+        "text"
+      ],
+      [
+        "cc_company",
+        "bigint"
+      ],
+      [
+        "cc_company_name",
+        "text"
+      ],
+      [
+        "cc_street_number",
+        "text"
+      ],
+      [
+        "cc_street_name",
+        "text"
+      ],
+      [
+        "cc_street_type",
+        "text"
+      ],
+      [
+        "cc_suite_number",
+        "text"
+      ],
+      [
+        "cc_city",
+        "text"
+      ],
+      [
+        "cc_county",
+        "text"
+      ],
+      [
+        "cc_state",
+        "text"
+      ],
+      [
+        "cc_zip",
+        "text"
+      ],
+      [
+        "cc_country",
+        "text"
+      ],
+      [
+        "cc_gmt_offset",
+        "numeric(5,2)"
+      ],
+      [
+        "cc_tax_percentage",
+        "numeric(5,2)"
+      ]
+    ],
+    "catalog_page": [
+      [
+        "cp_catalog_page_sk",
+        "bigint"
+      ],
+      [
+        "cp_catalog_page_id",
+        "text"
+      ],
+      [
+        "cp_start_date_sk",
+        "bigint"
+      ],
+      [
+        "cp_end_date_sk",
+        "bigint"
+      ],
+      [
+        "cp_department",
+        "text"
+      ],
+      [
+        "cp_catalog_number",
+        "bigint"
+      ],
+      [
+        "cp_catalog_page_number",
+        "bigint"
+      ],
+      [
+        "cp_description",
+        "text"
+      ],
+      [
+        "cp_type",
+        "text"
+      ]
+    ],
+    "catalog_returns": [
+      [
+        "cr_returned_date_sk",
+        "bigint"
+      ],
+      [
+        "cr_returned_time_sk",
+        "bigint"
+      ],
+      [
+        "cr_item_sk",
+        "bigint"
+      ],
+      [
+        "cr_refunded_customer_sk",
+        "bigint"
+      ],
+      [
+        "cr_refunded_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "cr_refunded_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "cr_refunded_addr_sk",
+        "bigint"
+      ],
+      [
+        "cr_returning_customer_sk",
+        "bigint"
+      ],
+      [
+        "cr_returning_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "cr_returning_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "cr_returning_addr_sk",
+        "bigint"
+      ],
+      [
+        "cr_call_center_sk",
+        "bigint"
+      ],
+      [
+        "cr_catalog_page_sk",
+        "bigint"
+      ],
+      [
+        "cr_ship_mode_sk",
+        "bigint"
+      ],
+      [
+        "cr_warehouse_sk",
+        "bigint"
+      ],
+      [
+        "cr_reason_sk",
+        "bigint"
+      ],
+      [
+        "cr_order_number",
+        "bigint"
+      ],
+      [
+        "cr_return_quantity",
+        "bigint"
+      ],
+      [
+        "cr_return_amount",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_return_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_return_amt_inc_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_fee",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_return_ship_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_refunded_cash",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_reversed_charge",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_store_credit",
+        "numeric(7,2)"
+      ],
+      [
+        "cr_net_loss",
+        "numeric(7,2)"
+      ]
+    ],
+    "catalog_sales": [
+      [
+        "cs_sold_date_sk",
+        "bigint"
+      ],
+      [
+        "cs_sold_time_sk",
+        "bigint"
+      ],
+      [
+        "cs_ship_date_sk",
+        "bigint"
+      ],
+      [
+        "cs_bill_customer_sk",
+        "bigint"
+      ],
+      [
+        "cs_bill_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "cs_bill_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "cs_bill_addr_sk",
+        "bigint"
+      ],
+      [
+        "cs_ship_customer_sk",
+        "bigint"
+      ],
+      [
+        "cs_ship_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "cs_ship_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "cs_ship_addr_sk",
+        "bigint"
+      ],
+      [
+        "cs_call_center_sk",
+        "bigint"
+      ],
+      [
+        "cs_catalog_page_sk",
+        "bigint"
+      ],
+      [
+        "cs_ship_mode_sk",
+        "bigint"
+      ],
+      [
+        "cs_warehouse_sk",
+        "bigint"
+      ],
+      [
+        "cs_item_sk",
+        "bigint"
+      ],
+      [
+        "cs_promo_sk",
+        "bigint"
+      ],
+      [
+        "cs_order_number",
+        "bigint"
+      ],
+      [
+        "cs_quantity",
+        "bigint"
+      ],
+      [
+        "cs_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_list_price",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_sales_price",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_ext_discount_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_ext_sales_price",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_ext_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_ext_list_price",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_ext_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_coupon_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_ext_ship_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_net_paid",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_net_paid_inc_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_net_paid_inc_ship",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_net_paid_inc_ship_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "cs_net_profit",
+        "numeric(7,2)"
+      ]
+    ],
+    "customer": [
+      [
+        "c_customer_sk",
+        "bigint"
+      ],
+      [
+        "c_customer_id",
+        "text"
+      ],
+      [
+        "c_current_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "c_current_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "c_current_addr_sk",
+        "bigint"
+      ],
+      [
+        "c_first_shipto_date_sk",
+        "bigint"
+      ],
+      [
+        "c_first_sales_date_sk",
+        "bigint"
+      ],
+      [
+        "c_salutation",
+        "text"
+      ],
+      [
+        "c_first_name",
+        "text"
+      ],
+      [
+        "c_last_name",
+        "text"
+      ],
+      [
+        "c_preferred_cust_flag",
+        "text"
+      ],
+      [
+        "c_birth_day",
+        "bigint"
+      ],
+      [
+        "c_birth_month",
+        "bigint"
+      ],
+      [
+        "c_birth_year",
+        "bigint"
+      ],
+      [
+        "c_birth_country",
+        "text"
+      ],
+      [
+        "c_login",
+        "text"
+      ],
+      [
+        "c_email_address",
+        "text"
+      ],
+      [
+        "c_last_review_date_sk",
+        "integer"
+      ]
+    ],
+    "customer_address": [
+      [
+        "ca_address_sk",
+        "bigint"
+      ],
+      [
+        "ca_address_id",
+        "text"
+      ],
+      [
+        "ca_street_number",
+        "text"
+      ],
+      [
+        "ca_street_name",
+        "text"
+      ],
+      [
+        "ca_street_type",
+        "text"
+      ],
+      [
+        "ca_suite_number",
+        "text"
+      ],
+      [
+        "ca_city",
+        "text"
+      ],
+      [
+        "ca_county",
+        "text"
+      ],
+      [
+        "ca_state",
+        "text"
+      ],
+      [
+        "ca_zip",
+        "text"
+      ],
+      [
+        "ca_country",
+        "text"
+      ],
+      [
+        "ca_gmt_offset",
+        "numeric(5,2)"
+      ],
+      [
+        "ca_location_type",
+        "text"
+      ]
+    ],
+    "customer_demographics": [
+      [
+        "cd_demo_sk",
+        "bigint"
+      ],
+      [
+        "cd_gender",
+        "text"
+      ],
+      [
+        "cd_marital_status",
+        "text"
+      ],
+      [
+        "cd_education_status",
+        "text"
+      ],
+      [
+        "cd_purchase_estimate",
+        "bigint"
+      ],
+      [
+        "cd_credit_rating",
+        "text"
+      ],
+      [
+        "cd_dep_count",
+        "bigint"
+      ],
+      [
+        "cd_dep_employed_count",
+        "bigint"
+      ],
+      [
+        "cd_dep_college_count",
+        "integer"
+      ]
+    ],
+    "date_dim": [
+      [
+        "d_date_sk",
+        "bigint"
+      ],
+      [
+        "d_date_id",
+        "text"
+      ],
+      [
+        "d_date",
+        "date"
+      ],
+      [
+        "d_month_seq",
+        "bigint"
+      ],
+      [
+        "d_week_seq",
+        "bigint"
+      ],
+      [
+        "d_quarter_seq",
+        "bigint"
+      ],
+      [
+        "d_year",
+        "bigint"
+      ],
+      [
+        "d_dow",
+        "bigint"
+      ],
+      [
+        "d_moy",
+        "bigint"
+      ],
+      [
+        "d_dom",
+        "bigint"
+      ],
+      [
+        "d_qoy",
+        "bigint"
+      ],
+      [
+        "d_fy_year",
+        "bigint"
+      ],
+      [
+        "d_fy_quarter_seq",
+        "bigint"
+      ],
+      [
+        "d_fy_week_seq",
+        "bigint"
+      ],
+      [
+        "d_day_name",
+        "text"
+      ],
+      [
+        "d_quarter_name",
+        "text"
+      ],
+      [
+        "d_holiday",
+        "text"
+      ],
+      [
+        "d_weekend",
+        "text"
+      ],
+      [
+        "d_following_holiday",
+        "text"
+      ],
+      [
+        "d_first_dom",
+        "bigint"
+      ],
+      [
+        "d_last_dom",
+        "bigint"
+      ],
+      [
+        "d_same_day_ly",
+        "bigint"
+      ],
+      [
+        "d_same_day_lq",
+        "bigint"
+      ],
+      [
+        "d_current_day",
+        "text"
+      ],
+      [
+        "d_current_week",
+        "text"
+      ],
+      [
+        "d_current_month",
+        "text"
+      ],
+      [
+        "d_current_quarter",
+        "text"
+      ],
+      [
+        "d_current_year",
+        "text"
+      ]
+    ],
+    "household_demographics": [
+      [
+        "hd_demo_sk",
+        "bigint"
+      ],
+      [
+        "hd_income_band_sk",
+        "bigint"
+      ],
+      [
+        "hd_buy_potential",
+        "text"
+      ],
+      [
+        "hd_dep_count",
+        "bigint"
+      ],
+      [
+        "hd_vehicle_count",
+        "integer"
+      ]
+    ],
+    "income_band": [
+      [
+        "ib_income_band_sk",
+        "bigint"
+      ],
+      [
+        "ib_lower_bound",
+        "bigint"
+      ],
+      [
+        "ib_upper_bound",
+        "integer"
+      ]
+    ],
+    "inventory": [
+      [
+        "inv_date_sk",
+        "integer"
+      ],
+      [
+        "inv_item_sk",
+        "integer"
+      ],
+      [
+        "inv_warehouse_sk",
+        "integer"
+      ],
+      [
+        "inv_quantity_on_hand",
+        "integer"
+      ]
+    ],
+    "item": [
+      [
+        "i_item_sk",
+        "bigint"
+      ],
+      [
+        "i_item_id",
+        "text"
+      ],
+      [
+        "i_rec_start_date",
+        "date"
+      ],
+      [
+        "i_rec_end_date",
+        "date"
+      ],
+      [
+        "i_item_desc",
+        "text"
+      ],
+      [
+        "i_current_price",
+        "numeric(7,2)"
+      ],
+      [
+        "i_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "i_brand_id",
+        "bigint"
+      ],
+      [
+        "i_brand",
+        "text"
+      ],
+      [
+        "i_class_id",
+        "bigint"
+      ],
+      [
+        "i_class",
+        "text"
+      ],
+      [
+        "i_category_id",
+        "bigint"
+      ],
+      [
+        "i_category",
+        "text"
+      ],
+      [
+        "i_manufact_id",
+        "bigint"
+      ],
+      [
+        "i_manufact",
+        "text"
+      ],
+      [
+        "i_size",
+        "text"
+      ],
+      [
+        "i_formulation",
+        "text"
+      ],
+      [
+        "i_color",
+        "text"
+      ],
+      [
+        "i_units",
+        "text"
+      ],
+      [
+        "i_container",
+        "text"
+      ],
+      [
+        "i_manager_id",
+        "bigint"
+      ],
+      [
+        "i_product_name",
+        "text"
+      ]
+    ],
+    "promotion": [
+      [
+        "p_promo_sk",
+        "bigint"
+      ],
+      [
+        "p_promo_id",
+        "text"
+      ],
+      [
+        "p_start_date_sk",
+        "bigint"
+      ],
+      [
+        "p_end_date_sk",
+        "bigint"
+      ],
+      [
+        "p_item_sk",
+        "bigint"
+      ],
+      [
+        "p_cost",
+        "numeric(15,2)"
+      ],
+      [
+        "p_response_target",
+        "bigint"
+      ],
+      [
+        "p_promo_name",
+        "text"
+      ],
+      [
+        "p_channel_dmail",
+        "text"
+      ],
+      [
+        "p_channel_email",
+        "text"
+      ],
+      [
+        "p_channel_catalog",
+        "text"
+      ],
+      [
+        "p_channel_tv",
+        "text"
+      ],
+      [
+        "p_channel_radio",
+        "text"
+      ],
+      [
+        "p_channel_press",
+        "text"
+      ],
+      [
+        "p_channel_event",
+        "text"
+      ],
+      [
+        "p_channel_demo",
+        "text"
+      ],
+      [
+        "p_channel_details",
+        "text"
+      ],
+      [
+        "p_purpose",
+        "text"
+      ],
+      [
+        "p_discount_active",
+        "text"
+      ]
+    ],
+    "reason": [
+      [
+        "r_reason_sk",
+        "bigint"
+      ],
+      [
+        "r_reason_id",
+        "text"
+      ],
+      [
+        "r_reason_desc",
+        "text"
+      ]
+    ],
+    "ship_mode": [
+      [
+        "sm_ship_mode_sk",
+        "integer"
+      ],
+      [
+        "sm_type",
+        "character varying(30)"
+      ],
+      [
+        "sm_code",
+        "character varying(10)"
+      ],
+      [
+        "sm_carrier",
+        "character varying(30)"
+      ],
+      [
+        "sm_contract",
+        "character varying(20)"
+      ],
+      [
+        "sm_start_date",
+        "integer"
+      ],
+      [
+        "sm_end_date",
+        "integer"
+      ],
+      [
+        "sm_total_weight",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_ship_carrier_id",
+        "integer"
+      ],
+      [
+        "sm_min_charge",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_max_charge",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_avg_charge",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_avg_weight",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_max_weight",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_avg_pack",
+        "numeric(7,2)"
+      ],
+      [
+        "sm_max_pack",
+        "numeric(7,2)"
+      ]
+    ],
+    "store": [
+      [
+        "s_store_sk",
+        "bigint"
+      ],
+      [
+        "s_store_id",
+        "text"
+      ],
+      [
+        "s_rec_start_date",
+        "date"
+      ],
+      [
+        "s_rec_end_date",
+        "date"
+      ],
+      [
+        "s_closed_date_sk",
+        "bigint"
+      ],
+      [
+        "s_store_name",
+        "text"
+      ],
+      [
+        "s_number_employees",
+        "bigint"
+      ],
+      [
+        "s_floor_space",
+        "bigint"
+      ],
+      [
+        "s_hours",
+        "text"
+      ],
+      [
+        "s_manager",
+        "text"
+      ],
+      [
+        "s_market_id",
+        "bigint"
+      ],
+      [
+        "s_geography_class",
+        "text"
+      ],
+      [
+        "s_market_desc",
+        "text"
+      ],
+      [
+        "s_market_manager",
+        "text"
+      ],
+      [
+        "s_division_id",
+        "bigint"
+      ],
+      [
+        "s_division_name",
+        "text"
+      ],
+      [
+        "s_company_id",
+        "bigint"
+      ],
+      [
+        "s_company_name",
+        "text"
+      ],
+      [
+        "s_street_number",
+        "text"
+      ],
+      [
+        "s_street_name",
+        "text"
+      ],
+      [
+        "s_street_type",
+        "text"
+      ],
+      [
+        "s_suite_number",
+        "text"
+      ],
+      [
+        "s_city",
+        "text"
+      ],
+      [
+        "s_county",
+        "text"
+      ],
+      [
+        "s_state",
+        "text"
+      ],
+      [
+        "s_zip",
+        "text"
+      ],
+      [
+        "s_country",
+        "text"
+      ],
+      [
+        "s_gmt_offset",
+        "numeric(5,2)"
+      ],
+      [
+        "s_tax_percentage",
+        "numeric(5,2)"
+      ]
+    ],
+    "store_returns": [
+      [
+        "sr_returned_date_sk",
+        "bigint"
+      ],
+      [
+        "sr_return_time_sk",
+        "bigint"
+      ],
+      [
+        "sr_item_sk",
+        "bigint"
+      ],
+      [
+        "sr_customer_sk",
+        "bigint"
+      ],
+      [
+        "sr_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "sr_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "sr_addr_sk",
+        "bigint"
+      ],
+      [
+        "sr_store_sk",
+        "bigint"
+      ],
+      [
+        "sr_reason_sk",
+        "bigint"
+      ],
+      [
+        "sr_ticket_number",
+        "bigint"
+      ],
+      [
+        "sr_return_quantity",
+        "bigint"
+      ],
+      [
+        "sr_return_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_return_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_return_amt_inc_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_fee",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_return_ship_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_refunded_cash",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_reversed_charge",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_store_credit",
+        "numeric(7,2)"
+      ],
+      [
+        "sr_net_loss",
+        "numeric(7,2)"
+      ]
+    ],
+    "store_sales": [
+      [
+        "ss_sold_date_sk",
+        "bigint"
+      ],
+      [
+        "ss_sold_time_sk",
+        "bigint"
+      ],
+      [
+        "ss_item_sk",
+        "bigint"
+      ],
+      [
+        "ss_customer_sk",
+        "bigint"
+      ],
+      [
+        "ss_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "ss_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "ss_addr_sk",
+        "bigint"
+      ],
+      [
+        "ss_store_sk",
+        "bigint"
+      ],
+      [
+        "ss_promo_sk",
+        "bigint"
+      ],
+      [
+        "ss_ticket_number",
+        "bigint"
+      ],
+      [
+        "ss_quantity",
+        "bigint"
+      ],
+      [
+        "ss_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_list_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_sales_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_ext_discount_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_ext_sales_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_ext_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_ext_list_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_ext_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_coupon_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_net_paid",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_net_paid_inc_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "ss_net_profit",
+        "numeric(7,2)"
+      ]
+    ],
+    "time_dim": [
+      [
+        "t_time_sk",
+        "bigint"
+      ],
+      [
+        "t_time_id",
+        "text"
+      ],
+      [
+        "t_time",
+        "bigint"
+      ],
+      [
+        "t_hour",
+        "bigint"
+      ],
+      [
+        "t_minute",
+        "bigint"
+      ],
+      [
+        "t_second",
+        "bigint"
+      ],
+      [
+        "t_am_pm",
+        "text"
+      ],
+      [
+        "t_shift",
+        "text"
+      ],
+      [
+        "t_sub_shift",
+        "text"
+      ],
+      [
+        "t_meal_time",
+        "text"
+      ]
+    ],
+    "warehouse": [
+      [
+        "w_warehouse_sk",
+        "bigint"
+      ],
+      [
+        "w_warehouse_id",
+        "text"
+      ],
+      [
+        "w_warehouse_name",
+        "text"
+      ],
+      [
+        "w_warehouse_sq_ft",
+        "bigint"
+      ],
+      [
+        "w_street_number",
+        "text"
+      ],
+      [
+        "w_street_name",
+        "text"
+      ],
+      [
+        "w_street_type",
+        "text"
+      ],
+      [
+        "w_suite_number",
+        "text"
+      ],
+      [
+        "w_city",
+        "text"
+      ],
+      [
+        "w_county",
+        "text"
+      ],
+      [
+        "w_state",
+        "text"
+      ],
+      [
+        "w_zip",
+        "text"
+      ],
+      [
+        "w_country",
+        "text"
+      ],
+      [
+        "w_gmt_offset",
+        "numeric(5,2)"
+      ]
+    ],
+    "web_page": [
+      [
+        "wp_web_page_sk",
+        "bigint"
+      ],
+      [
+        "wp_web_page_id",
+        "text"
+      ],
+      [
+        "wp_rec_start_date",
+        "date"
+      ],
+      [
+        "wp_rec_end_date",
+        "date"
+      ],
+      [
+        "wp_creation_date_sk",
+        "bigint"
+      ],
+      [
+        "wp_access_date_sk",
+        "bigint"
+      ],
+      [
+        "wp_autogen_flag",
+        "text"
+      ],
+      [
+        "wp_customer_sk",
+        "bigint"
+      ],
+      [
+        "wp_url",
+        "text"
+      ],
+      [
+        "wp_type",
+        "text"
+      ],
+      [
+        "wp_char_count",
+        "bigint"
+      ],
+      [
+        "wp_link_count",
+        "bigint"
+      ],
+      [
+        "wp_image_count",
+        "bigint"
+      ],
+      [
+        "wp_max_ad_count",
+        "integer"
+      ]
+    ],
+    "web_returns": [
+      [
+        "wr_returned_date_sk",
+        "bigint"
+      ],
+      [
+        "wr_returned_time_sk",
+        "bigint"
+      ],
+      [
+        "wr_item_sk",
+        "bigint"
+      ],
+      [
+        "wr_refunded_customer_sk",
+        "bigint"
+      ],
+      [
+        "wr_refunded_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "wr_refunded_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "wr_refunded_addr_sk",
+        "bigint"
+      ],
+      [
+        "wr_returning_customer_sk",
+        "bigint"
+      ],
+      [
+        "wr_returning_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "wr_returning_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "wr_returning_addr_sk",
+        "bigint"
+      ],
+      [
+        "wr_web_page_sk",
+        "bigint"
+      ],
+      [
+        "wr_reason_sk",
+        "bigint"
+      ],
+      [
+        "wr_order_number",
+        "bigint"
+      ],
+      [
+        "wr_return_quantity",
+        "bigint"
+      ],
+      [
+        "wr_return_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_return_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_return_amt_inc_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_fee",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_return_ship_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_refunded_cash",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_reversed_charge",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_account_credit",
+        "numeric(7,2)"
+      ],
+      [
+        "wr_net_loss",
+        "numeric(7,2)"
+      ]
+    ],
+    "web_sales": [
+      [
+        "ws_sold_date_sk",
+        "bigint"
+      ],
+      [
+        "ws_sold_time_sk",
+        "bigint"
+      ],
+      [
+        "ws_ship_date_sk",
+        "bigint"
+      ],
+      [
+        "ws_item_sk",
+        "bigint"
+      ],
+      [
+        "ws_bill_customer_sk",
+        "bigint"
+      ],
+      [
+        "ws_bill_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "ws_bill_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "ws_bill_addr_sk",
+        "bigint"
+      ],
+      [
+        "ws_ship_customer_sk",
+        "bigint"
+      ],
+      [
+        "ws_ship_cdemo_sk",
+        "bigint"
+      ],
+      [
+        "ws_ship_hdemo_sk",
+        "bigint"
+      ],
+      [
+        "ws_ship_addr_sk",
+        "bigint"
+      ],
+      [
+        "ws_web_page_sk",
+        "bigint"
+      ],
+      [
+        "ws_web_site_sk",
+        "bigint"
+      ],
+      [
+        "ws_ship_mode_sk",
+        "bigint"
+      ],
+      [
+        "ws_warehouse_sk",
+        "bigint"
+      ],
+      [
+        "ws_promo_sk",
+        "bigint"
+      ],
+      [
+        "ws_order_number",
+        "bigint"
+      ],
+      [
+        "ws_quantity",
+        "bigint"
+      ],
+      [
+        "ws_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_list_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_sales_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_ext_discount_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_ext_sales_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_ext_wholesale_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_ext_list_price",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_ext_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_coupon_amt",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_ext_ship_cost",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_net_paid",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_net_paid_inc_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_net_paid_inc_ship",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_net_paid_inc_ship_tax",
+        "numeric(7,2)"
+      ],
+      [
+        "ws_net_profit",
+        "numeric(7,2)"
+      ]
+    ],
+    "web_site": [
+      [
+        "web_site_sk",
+        "bigint"
+      ],
+      [
+        "web_site_id",
+        "text"
+      ],
+      [
+        "web_rec_start_date",
+        "date"
+      ],
+      [
+        "web_rec_end_date",
+        "date"
+      ],
+      [
+        "web_name",
+        "text"
+      ],
+      [
+        "web_open_date_sk",
+        "bigint"
+      ],
+      [
+        "web_close_date_sk",
+        "bigint"
+      ],
+      [
+        "web_class",
+        "text"
+      ],
+      [
+        "web_manager",
+        "text"
+      ],
+      [
+        "web_mkt_id",
+        "bigint"
+      ],
+      [
+        "web_mkt_class",
+        "text"
+      ],
+      [
+        "web_mkt_desc",
+        "text"
+      ],
+      [
+        "web_market_manager",
+        "text"
+      ],
+      [
+        "web_company_id",
+        "bigint"
+      ],
+      [
+        "web_company_name",
+        "text"
+      ],
+      [
+        "web_street_number",
+        "text"
+      ],
+      [
+        "web_street_name",
+        "text"
+      ],
+      [
+        "web_street_type",
+        "text"
+      ],
+      [
+        "web_suite_number",
+        "text"
+      ],
+      [
+        "web_city",
+        "text"
+      ],
+      [
+        "web_county",
+        "text"
+      ],
+      [
+        "web_state",
+        "text"
+      ],
+      [
+        "web_zip",
+        "text"
+      ],
+      [
+        "web_country",
+        "text"
+      ],
+      [
+        "web_gmt_offset",
+        "numeric(5,2)"
+      ],
+      [
+        "web_tax_percentage",
+        "numeric(5,2)"
+      ]
+    ]
+  },
+  "postgres": 190000,
+  "psycopg": "3.3.11",
+  "pyarrow": "26.0.1",
+  "pyiceberg": "0.12.0",
+  "rows": {
+    "call_center": 24,
+    "catalog_page": 12000,
+    "catalog_returns": 1439749,
+    "catalog_sales": 14401261,
+    "customer": 500000,
+    "customer_address": 250000,
+    "customer_demographics": 1920800,
+    "date_dim": 73049,
+    "household_demographics": 7200,
+    "income_band": 20,
+    "inventory": 133110000,
+    "item": 102000,
+    "promotion": 500,
+    "reason": 75,
+    "ship_mode": 30,
+    "store": 102,
+    "store_returns": 2875432,
+    "store_sales": 28800991,
+    "time_dim": 86400,
+    "warehouse": 10,
+    "web_page": 200,
+    "web_returns": 719217,
+    "web_sales": 7197566,
+    "web_site": 42
+  },
+  "source_sha256": "aca78fbf3cdbadec2d38932271f48100cdd05cf9d7ebfdf077b34ba1f28897e3"
+}

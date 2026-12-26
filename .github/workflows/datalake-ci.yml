@@ -92,6 +92,10 @@ jobs:
               - 'scripts/perf/tpcds/queries99/query4.sql'
               - 'scripts/perf/tpcds/queries99/query11.sql'
               - 'scripts/perf/tpcds/queries99/query78.sql'
+              - 'scripts/qualification/stock_reference.py'
+              - 'scripts/qualification/test_stock_reference.py'
+              - 'specs/lakehouse/modules/fixtures/stock-heap-equality-sf10.json'
+              - 'specs/lakehouse/modules/fixtures/stock-native-inputs-sf10.json'
               - 'specs/lakehouse/modules/fixtures/stock-reader-v1.json'
               - 'specs/lakehouse/modules/fixtures/embedded-reader-v1.json'
               - 'src/**'
@@ -733,6 +737,13 @@ jobs:
           initdb -D "$PGHOST/data" -A trust -U "$PGUSER" --no-locale
           pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses=''" -w start
           trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
+          # Exercise the independent reference before loading the extension.
+          python3 -m venv "$RUNNER_TEMP/r1-venv"
+          r1="$RUNNER_TEMP/r1-venv/bin/python"
+          "$r1" -m pip install 'pyiceberg[sql-sqlite,pyarrow]==0.10.0' 'pyarrow==20.0.0' 'psycopg[binary]==3.3.11'
+          createdb -T template0 -E UTF8 r1_test
+          R1_TEST_DSN=dbname=r1_test "$r1" -B scripts/qualification/test_stock_reference.py -v
+          dropdb r1_test
           python3 "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py"
           python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$RUNNER_TEMP/stock-pg19/bin" \
             --module "$(pg_config --pkglibdir)/anvai_lake_fdw.so" --server-limit 2

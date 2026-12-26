@@ -12,6 +12,20 @@ Use the original SQL on native PostgreSQL tables over the same typed, pinned dat
 
 PostgreSQL evaluates floating-point comparisons locally. A date or timestamp constant names its unit in the pruning interface, a decimal constant is text that names its kind, and all three are pushed; an integer is a JSON number there and text a JSON string. *(Superseded 2026-12-23: date and timestamp comparisons stayed local.)* *(Superseded 2026-12-24: decimal comparisons stayed local.)* Enabling another type requires agreement between the PostgreSQL comparison semantics, the Iceberg field and the physical Parquet statistics, including precision, time zone, rounding and NaNs. The shared kernel admits a group for a strict greater-than condition when its maximum exceeds the literal. Unknown comparisons retain candidates for the caller's exact filter.
 
+### Independent SF10 inputs for the stock reader
+
+The [stock comparison](fixtures/stock-heap-equality-sf10.md) made
+its native copies through the FDW. A decoding error shared by those
+copies and the foreign scans could go unnoticed. For new comparisons
+use the [independent load](fixtures/stock-native-inputs-sf10.md).
+It reads each of the 24 snapshots with PyIceberg and copies typed
+columns into PostgreSQL without using the extension to read rows.
+
+Recheck the identities against the foreign bindings for each new
+comparison. Require matching ordered column names and SQL types.
+Keep the result, order and tie checks above. A successful input load
+alone qualifies no query.
+
 ### Independent native replay of the 63 SF1 queries
 
 Stock PostgreSQL loaded all rows of the 24 pinned Parquet files into native tables. The corrected FDW read the same files through Iceberg. Each ran the original SQL with a 25-second statement cap. Native PostgreSQL completed 56 queries and the corrected FDW completed 54. All 51 pairs with two complete results matched on row count and typed multiset digest. The other 12 pairs lack a complete result from at least one arm. The replay checks returned values and multiplicity. Ordering and ties at a LIMIT require separate evidence. [Native executions](fixtures/tpcds-hotspots/result-audit/native-pg-sf1-returns.json) · [Corrected FDW executions](fixtures/tpcds-hotspots/result-audit/corrected-fdw-sf1-returns.json)
