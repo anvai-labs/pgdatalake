@@ -248,6 +248,12 @@ def exercise(db, directory):
         error = fails(db, "SELECT count(*) FROM signed; SELECT score FROM wrong")
         assert any(why == "signature" for _, why in seen[mark:]), seen[mark:]
         assert "403" in error and WRONG_SECRET not in error, error
+        # The same within one statement, in either order.
+        for statement in ("SELECT count(*) FROM signed, wrong", "SELECT count(*) FROM wrong, signed"):
+            mark = len(seen)
+            error = fails(db, statement)
+            assert any(why == "signature" for _, why in seen[mark:]), (statement, seen[mark:])
+            assert "403" in error and WRONG_SECRET not in error, error
 
         # A server that names no signing region still sends its mapping's
         # bearer token.
@@ -302,10 +308,13 @@ def exercise(db, directory):
             "service-not-a-name": ("HV024", f"CREATE SERVER x FOREIGN DATA WRAPPER lakehouse_fdw "
                                    f"OPTIONS ({transport}, catalog_signing_region 'r', catalog_signing_service 'Glue')",
                                    'option "catalog_signing_service" takes lower-case letters, digits and hyphens'),
+            "tab-in-a-token": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER bearer_srv OPTIONS ("
+                               "token E'hidden\\tvalue')",
+                               'a catalog token must not contain an ASCII control character'),
             # a signing credential typed as a token would be read as one
             "credential-as-token": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER bearer_srv OPTIONS ("
                                     "token E'\\001sigv4\\001r\\001glue\\001k\\001hidden\\001')",
-                                    'option "token" must not contain a control character'),
+                                    'a catalog token must not contain an ASCII control character'),
             "key-on-a-server": ("HV00D", f"CREATE SERVER x FOREIGN DATA WRAPPER lakehouse_fdw "
                                 f"OPTIONS ({transport}, catalog_secret_key 'hidden-value')",
                                 'option "catalog_secret_key" is not allowed on servers'),
@@ -346,14 +355,25 @@ def exercise(db, directory):
              wrapper="unchecked")
         face("raw_region", ", catalog_signing_region 'us east/1'", keys, wrapper="unchecked")
         face("key_on_server", signing + ", catalog_secret_key 'misplaced'", keys, wrapper="unchecked")
-        face("region_on_mapping", signing, keys + ", catalog_signing_service 'glue'", wrapper="unchecked")
+        face("service_on_mapping", signing, keys + ", catalog_signing_service 'glue'", wrapper="unchecked")
+        face("region_on_mapping", "", f", token '{BEARER}', catalog_signing_region '{REGION}'",
+             wrapper="unchecked")
+        face("token_on_server", signing + f", token '{BEARER}'", keys, wrapper="unchecked")
+        face("tab_token", "", ", token E'a\\tb'", wrapper="unchecked")
+        face("raw_service", signing + ", catalog_signing_service 'Glue'", keys, wrapper="unchecked")
+        face("raw_session", signing, keys + ", catalog_session_token E'a\\001b'", wrapper="unchecked")
         use.update({
-            "typed": ("HV024", 'option "token" must not contain a control character'),
+            "typed": ("HV024", 'a catalog token must not contain an ASCII control character'),
             "raw_control": ("HV024", 'option "catalog_secret_key" takes printable ASCII characters without a space'),
             "raw_delete": ("HV024", 'option "catalog_access_key" takes printable ASCII characters without a space'),
             "raw_region": ("HV024", 'option "catalog_signing_region" takes lower-case letters, digits and hyphens'),
             "key_on_server": ("HV00D", 'option "catalog_secret_key" is not allowed on servers'),
-            "region_on_mapping": ("HV00D", 'option "catalog_signing_service" is not allowed on user mappings'),
+            "service_on_mapping": ("HV00D", 'option "catalog_signing_service" is not allowed on user mappings'),
+            "region_on_mapping": ("HV00D", 'option "catalog_signing_region" is not allowed on user mappings'),
+            "token_on_server": ("HV00D", 'option "token" is not allowed on servers'),
+            "tab_token": ("HV024", 'a catalog token must not contain an ASCII control character'),
+            "raw_service": ("HV024", 'option "catalog_signing_service" takes lower-case letters, digits and hyphens'),
+            "raw_session": ("HV024", 'option "catalog_session_token" takes printable ASCII characters without a space'),
         })
         for name, (sqlstate, words) in use.items():
             refused(db, f"SELECT score FROM {name}", sqlstate, words)
@@ -379,7 +399,7 @@ def exercise(db, directory):
         # The one-shot scan function takes a token as an argument.
         refused(db, f"SELECT * FROM lakehouse.scan_files('{endpoint}', 'smoke', {typed}, '{db}', 'events', "
                 f"'{endpoint}', 'fixture', 'fixture-secret')",
-                "HV024", 'option "token" must not contain a control character')
+                "HV024", 'a catalog token must not contain an ASCII control character')
         results["scan_files"] = "HV024"
 
         # A managed table takes its mapping's token itself.
@@ -387,8 +407,16 @@ def exercise(db, directory):
             CREATE TABLE typed_managed(score bigint) USING lakehouse WITH (write_mode='staged');
             SELECT lakehouse.attach_table('typed_managed', '{db}.events', 'typed_srv');
             SELECT score FROM typed_managed;
-        """, "HV024", 'option "token" must not contain a control character')
+        """, "HV024", 'a catalog token must not contain an ASCII control character')
         results["typed_managed"] = "HV024"
+
+        # A publication credential mapping's token is held to the same rule.
+        refused(db, f"""
+            CREATE SERVER publication_srv FOREIGN DATA WRAPPER lakehouse_publication_credentials;
+            CREATE USER MAPPING FOR CURRENT_USER SERVER publication_srv OPTIONS (
+                token {typed}, s3_access_key 'k', s3_secret_key 's', purpose 'read');
+        """, "HV024", 'a catalog token must not contain an ASCII control character')
+        results["publication"] = "HV024"
 
         # A managed table does not sign: it refuses such a server.
         refused(db, f"""

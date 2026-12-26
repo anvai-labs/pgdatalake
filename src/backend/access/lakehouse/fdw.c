@@ -374,7 +374,8 @@ check_catalog_signing_value(const char *name, const char *value)
  * A bearer token holds no control character.  A leading 0x01 would make the
  * core read the token as a signing credential (catalog/credential.rs), and
  * no token a catalog issues holds one.  Checked by the validator and again
- * wherever a token is taken for use.
+ * wherever a token is taken for use, a publication credential mapping's
+ * included (managed_credentials.c).
  */
 void
 lakehouse_check_bearer_token(const char *token)
@@ -385,7 +386,7 @@ lakehouse_check_bearer_token(const char *token)
 		if (*c < 0x20 || *c == 0x7f)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
-					 errmsg("option \"token\" must not contain a control character")));
+					 errmsg("a catalog token must not contain an ASCII control character")));
 }
 
 /*

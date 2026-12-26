@@ -13,6 +13,7 @@
 #include "utils/acl.h"
 #include "utils/memutils.h"
 
+#include "lakehouse.h"
 #include "managed_credentials.h"
 
 #define LAKEHOUSE_CREDENTIAL_FDW "lakehouse_publication_credentials"
@@ -70,6 +71,8 @@ parse_credential_options(List *options, bool dedicated, const char **values)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("publication credential option length is outside the supported bounds")));
+		if (index == CREDENTIAL_BEARER)
+			lakehouse_check_bearer_token(value);
 		values[index] = value;
 	}
 	if (values[CREDENTIAL_BEARER] == NULL || values[CREDENTIAL_ACCESS_KEY] == NULL ||
@@ -120,7 +123,7 @@ copy_credential(const char *value, MemoryContext context)
 }
 
 void
-lakehouse_load_publication_material(PgDatalakePublicationCredentialMaterial * material,
+lakehouse_load_publication_material(PgDatalakePublicationCredentialMaterial *material,
 									Oid role, Oid server_id, Oid mapping_id,
 									const char *purpose, MemoryContext context)
 {

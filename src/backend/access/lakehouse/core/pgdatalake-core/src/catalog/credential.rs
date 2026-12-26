@@ -8,7 +8,7 @@
 //! service, access key, secret key and session token, each after one more
 //! such byte. PostgreSQL builds that string from a server's and a user
 //! mapping's options (`lakehouse_catalog_credential` in `fdw.c`). A user
-//! could type one as a token, so PostgreSQL refuses a control character in
+//! could type one as a token, so PostgreSQL refuses an ASCII control character in
 //! every token it takes (`lakehouse_check_bearer_token`): this module trusts
 //! its caller for that and does not check where the string came from.
 //!
