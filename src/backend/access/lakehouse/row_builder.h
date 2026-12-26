@@ -28,6 +28,10 @@ typedef struct LakehouseRowBuilder
 	int		   *attnos;			/* column read -> attribute, both from 0 */
 	int		   *slot_index;		/* attribute -> column read, or -1 */
 
+	/* The row that is built: the table's own, or one with fewer columns. */
+	int		   *out;			/* attribute -> its place in the row, or -1 */
+	int			nout;
+
 	/* Per attribute; set for the columns read. */
 	FmgrInfo   *in_funcs;
 	Oid		   *typioparams;
@@ -52,6 +56,15 @@ extern void lakehouse_row_builder_init(LakehouseRowBuilder *builder, TupleDesc d
 /* For a "cxt" that outlives the reader. Does nothing to a zeroed builder. */
 extern void lakehouse_row_builder_free(LakehouseRowBuilder *builder);
 
+/*
+ * Build rows of "nout" values instead of the table's: "out" has the place of
+ * every attribute of "desc", from 0, or -1. Each place needs one attribute. An
+ * attribute that is read but has no place is still converted, so a value that
+ * PostgreSQL cannot hold fails as it does in a full row.
+ */
+extern void lakehouse_row_builder_set_out(LakehouseRowBuilder *builder, TupleDesc desc,
+										  const int *out, int nout);
+
 /* Take the rows from this batch, which must stay valid while they are built. */
 extern void lakehouse_row_builder_set_batch(LakehouseRowBuilder *builder, TupleDesc desc,
 											const PgDatalakeRowBatch *batch,
@@ -67,6 +80,19 @@ extern void lakehouse_row_builder_set_source(LakehouseRowBuilder *builder, Tuple
  */
 extern void lakehouse_row_builder_fill(LakehouseRowBuilder *builder, TupleDesc desc,
 									   uint32 row, Datum *values, bool *isnull);
+
+/* Put the value of one attribute, from 0, in its place in the row, if any. */
+static inline void
+lakehouse_row_builder_put(const LakehouseRowBuilder *builder, int attno,
+						  Datum value, bool null, Datum *values, bool *isnull)
+{
+	int			place = builder->out[attno];
+
+	if (place < 0)
+		return;
+	values[place] = value;
+	isnull[place] = null;
+}
 
 /* The value of one attribute from its text, in the current memory context. */
 static inline Datum

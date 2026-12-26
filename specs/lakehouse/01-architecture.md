@@ -266,7 +266,9 @@ in that directory is authoritative. In outline:
   helper threads. The scan above does not know which one served a batch.
 - `row_builder.c` turns a batch into the values of a row: the columns read, the
   conversion of each and the memory of the current row. The managed scan, the
-  foreign scan and foreign `ANALYZE` each hold a builder and delegate to it. A
+  foreign scan and foreign `ANALYZE` each hold a builder and delegate to it. The
+  reader can name the place of each column in the row; without that the row has
+  the table's shape. A
   row's visibility, TID and slot stay with the reader.
 - `agg_pullup.c`, `count_exists.c`, `reader_quals.c`, `cte_pivot.c`,
   `grouped_membership.c` and `planner_rewrites.c` are the planner rewrites.

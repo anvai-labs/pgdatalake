@@ -301,6 +301,13 @@ extern const LakehouseHelperSource *lakehouse_scan_helper_source(TableScanDesc s
 /* NULL clears it */
 extern void lakehouse_scan_set_join_filter(TableScanDesc scan,
 										   struct LakehouseJoinFilter *filter);
+
+/*
+ * Fill slots of "nout" columns instead of the table's row (row_builder.h has
+ * the meaning of "out"). Before the first row; "out" must outlive the scan. The
+ * slots must be virtual ones.
+ */
+extern void lakehouse_scan_set_row(TableScanDesc scan, const int *out, int nout);
 extern ScanSession *lakehouse_scan_session(TableScanDesc scan);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,

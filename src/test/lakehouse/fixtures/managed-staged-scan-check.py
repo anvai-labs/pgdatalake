@@ -37,6 +37,16 @@ QUERIES = {
     "a correlated read": "SELECT o.score, (SELECT count(*) FROM {0} i WHERE i.score = o.score) FROM {0} o WHERE o.score IN (500, 3001)",
     "a repeated read": "SELECT g, count(score), sum(score) FROM generate_series(1, 3) g LEFT JOIN {0} ON true GROUP BY g",
     "every column": "SELECT * FROM {0}",
+    # A scan without a condition builds the row the plan asks for, in its order.
+    "columns in another order": "SELECT f, label, score FROM {0}",
+    "the last columns": "SELECT f, label FROM {0}",
+    "a column twice": "SELECT f, score, f FROM {0}",
+    "a column and a constant": "SELECT label, 7 FROM {0}",
+    # In a join the scans themselves get the repeated column and the expression.
+    "arms of a union": "SELECT f, g, score, x FROM (SELECT f, score, f AS g FROM {0} UNION ALL SELECT f, score, f + 1 FROM {0}) u "
+                       "JOIN generate_series(1, 5000, 7) x ON x = u.score",
+    "no column": "SELECT count(*) FROM {0} CROSS JOIN generate_series(1, 2)",
+    "a join on the second column": "SELECT a.f, b.label, a.score FROM {0} a JOIN (SELECT label, score FROM {0}) b USING (score)",
 }
 
 
@@ -135,6 +145,8 @@ def check(c):
         c.sql("".join(f"INSERT INTO {table} VALUES ({low}, 'tiny', 0.5);\n" for low in range(4001, 4201)))
 
     c.sql("ANALYZE st")
+    plan = c.sql(SERIAL + "EXPLAIN (VERBOSE, COSTS OFF) " + QUERIES["arms of a union"].format("st"))
+    assert re.search(r"LakehouseManagedScan\) on public.st\n +Output: st.f, st.f, st.score\n", plan), plan
     want = answers(c.db, SERIAL, "plain", False)
     assert all(want[name] for name in QUERIES if name != "nothing"), want
     for settings in (SERIAL, PARALLEL, WORKERS):
@@ -173,7 +185,10 @@ def check(c):
                     "a filter on a column not returned": (["score", "label", "f"], 2)}, seen
 
     # Every query of the comparison above had workers, and no row of the leader's.
+    # A read of no column is a plain scan, and the arms of a union have no parallel one.
     for name, query in QUERIES.items():
+        if name in ("no column", "arms of a union"):
+            continue
         text = c.sql("SET enable_material = off; " + WORKERS + ANALYZE + query.format("st"))
         launched = re.findall(r"Workers Launched: (\d+)", text)
         assert "Parallel " + MANAGED in text and launched and "0" not in launched, (name, text)

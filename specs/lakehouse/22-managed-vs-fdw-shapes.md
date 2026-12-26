@@ -363,6 +363,14 @@ for the line's absence on a cut, with and without overlay rows.
 
    `managed_ddl` (regress) pins what is refused and what works; `managed-scan-origin-check.py` runs statements that wait for a concurrent update and compare, store and return the `ctid` of a managed row.
 
+12. **Follow-up (2026-12-26) — a managed scan builds the plan's row** (`managed_scan.c`, `row_builder.c`) — *landed*. Core leaves out the projection of a foreign scan by asking it for every column of the table (`use_physical_tlist`: the unread ones are NULL), and never does so for a `CustomScan`. So the managed face filled a row of the table's width and core copied the columns the plan needs into a second one, for every row.
+   - *Now* the scan puts each value straight into the plan's result row. That needs a target list of distinct columns, no condition on the scan (core evaluates that on the row of the table), and no recheck of a locked row (`EvalPlanQual`). Any other scan works as before.
+   - *The plan does not change*, nor does `EXPLAIN`: the executor decides when it starts, in each worker too. The join filter finds its columns in the plan as before.
+   - *Not chosen:* returning every column, as a foreign scan does. A path cannot tell when a node above, such as a sort or a hash table, needs a small row, so those would grow.
+   - A column that is read but not in the target list, which a bound scan can have, is still converted, so a value that PostgreSQL cannot hold is refused as before.
+
+   `managed-staged-scan-check.py` compares such reads with a heap table: columns in another order, a repeated one, an expression, a constant and none, over published files, rows not yet published and the transaction's own rows, with and without workers.
+
 ## Superseded · 2026-12-22
 
 §2.1 and §3 said that under `dynamic` every plan makes one load-table
