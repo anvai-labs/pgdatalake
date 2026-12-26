@@ -182,6 +182,7 @@ extern bool lakehouse_IsBoundServerOption(const char *name);
 #define LAKEHOUSE_CATALOG_ACCESS_KEY "catalog_access_key"
 #define LAKEHOUSE_CATALOG_SECRET_KEY "catalog_secret_key"
 #define LAKEHOUSE_CATALOG_SESSION_TOKEN "catalog_session_token"
+extern void lakehouse_check_bearer_token(const char *token);
 extern char *lakehouse_catalog_credential(List *server_options,
 										  List *mapping_options);
 

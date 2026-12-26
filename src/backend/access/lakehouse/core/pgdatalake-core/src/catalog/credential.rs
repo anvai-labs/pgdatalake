@@ -3,12 +3,14 @@
 //! Every entry point that opens a catalog takes one credential string. For
 //! most catalogs it is a bearer token, sent as it is. A catalog behind AWS
 //! takes a signature instead, so the caller that wants one sends a signing
-//! credential in the same string: a lead byte no bearer token can hold (a
-//! control character is not allowed in a header value), the word `sigv4`,
-//! then region, service, access key, secret key and session token, each
-//! after one more such byte. PostgreSQL builds that string from a server's
-//! and a user mapping's options (`lakehouse_catalog_credential` in `fdw.c`);
-//! it is not something a user types.
+//! credential in the same string: the lead byte `0x01`, which no header value
+//! and so no usable bearer token can hold, the word `sigv4`, then region,
+//! service, access key, secret key and session token, each after one more
+//! such byte. PostgreSQL builds that string from a server's and a user
+//! mapping's options (`lakehouse_catalog_credential` in `fdw.c`). A user
+//! could type one as a token, so PostgreSQL refuses a control character in
+//! every token it takes (`lakehouse_check_bearer_token`): this module trusts
+//! its caller for that and does not check where the string came from.
 //!
 //! The string is as secret as a token and is treated as one: it is part of
 //! the keys a client is kept under, so two mappings never share a client,

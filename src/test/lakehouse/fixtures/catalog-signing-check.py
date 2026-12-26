@@ -8,7 +8,7 @@ that does not verify. Foreign tables on a server that names a signing region
 read through it; the cases pin the region, the service, the session token,
 what a wrong key gets, that a bearer server still sends its token, and each
 combination of options the extension refuses
-(specs/lakehouse/modules/09-cloud-profiles.md, "The first profile").
+(specs/lakehouse/modules/09-cloud-profiles.md, "Asking for signing").
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -26,7 +26,7 @@ from threading import Thread
 from urllib.parse import quote
 from uuid import uuid4
 
-from embedded_reader_fixture import V3_PARENT
+from embedded_reader_fixture import V3_PARENT, V3_UUID
 from publication_fixture import PSQL, sql
 
 guard = import_module("managed-v3-delete-guard")
@@ -182,12 +182,11 @@ def exercise(db, directory):
     with origin(objects, answers) as (endpoint, expect, seen):
         transport = f"endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}'"
 
-        def face(name, server_options, mapping_options, managed=False):
+        def face(name, server_options, mapping_options, wrapper="lakehouse_fdw"):
             """A server, its mapping and a foreign table `name` over the
-            fixture table. A distinct credential per face keeps one face's
-            kept answers from serving another."""
+            fixture table."""
             sql(db, f"""
-                CREATE SERVER {name}_srv FOREIGN DATA WRAPPER lakehouse_fdw
+                CREATE SERVER {name}_srv FOREIGN DATA WRAPPER {wrapper}
                     OPTIONS ({transport}{server_options});
                 CREATE USER MAPPING FOR CURRENT_USER SERVER {name}_srv
                     OPTIONS ({store}{mapping_options});
@@ -228,7 +227,7 @@ def exercise(db, directory):
                        {"key": "AKIDOTHER"}, {"session": SESSION}):
             expect[0] = dict(signed, **change)
             mark = len(seen)
-            error = fails(db, "SET lakehouse.instance_cache = off; SELECT score FROM signed")
+            error = fails(db, "SELECT score FROM signed")
             made = seen[mark:]
             assert made and all(why is not None for _, why in made), (change, made, error)
 
@@ -242,6 +241,13 @@ def exercise(db, directory):
         assert seen[mark:] and all(why == "signature" for _, why in seen[mark:]), seen[mark:]
         assert WRONG_SECRET not in error and SECRET_KEY not in error and "\x01" not in error, error
         results["wrong"] = error.splitlines()[0]
+
+        # One backend, two credentials: what the backend keeps for the first
+        # does not serve the second, which signs with the wrong key.
+        mark = len(seen)
+        error = fails(db, "SELECT count(*) FROM signed; SELECT score FROM wrong")
+        assert any(why == "signature" for _, why in seen[mark:]), seen[mark:]
+        assert "403" in error and WRONG_SECRET not in error, error
 
         # A server that names no signing region still sends its mapping's
         # bearer token.
@@ -276,11 +282,30 @@ def exercise(db, directory):
                               'option "catalog_signing_service" must not be empty'),
             "control-character": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER signed_srv OPTIONS ("
                                   "catalog_access_key 'k', catalog_secret_key E'hidden\\001value')",
-                                  'option "catalog_secret_key" must not contain a control character'),
+                                  'option "catalog_secret_key" takes printable ASCII characters without a space'),
             "line-break": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER signed_srv OPTIONS ("
                            "catalog_access_key 'k', catalog_secret_key 's', "
                            "catalog_session_token E'hidden\\nvalue')",
-                           'option "catalog_session_token" must not contain a control character'),
+                           'option "catalog_session_token" takes printable ASCII characters without a space'),
+            "delete-character": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER signed_srv OPTIONS ("
+                                 "catalog_access_key E'hidden\\177value', catalog_secret_key 's')",
+                                 'option "catalog_access_key" takes printable ASCII characters without a space'),
+            "beyond-ascii": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER signed_srv OPTIONS ("
+                             "catalog_access_key 'k', catalog_secret_key U&'hidden\\0085value')",
+                             'option "catalog_secret_key" takes printable ASCII characters without a space'),
+            "space-in-a-key": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER signed_srv OPTIONS ("
+                               "catalog_access_key 'k', catalog_secret_key 'hidden value')",
+                               'option "catalog_secret_key" takes printable ASCII characters without a space'),
+            "region-not-a-name": ("HV024", f"CREATE SERVER x FOREIGN DATA WRAPPER lakehouse_fdw "
+                                  f"OPTIONS ({transport}, catalog_signing_region 'us east/1')",
+                                  'option "catalog_signing_region" takes lower-case letters, digits and hyphens'),
+            "service-not-a-name": ("HV024", f"CREATE SERVER x FOREIGN DATA WRAPPER lakehouse_fdw "
+                                   f"OPTIONS ({transport}, catalog_signing_region 'r', catalog_signing_service 'Glue')",
+                                   'option "catalog_signing_service" takes lower-case letters, digits and hyphens'),
+            # a signing credential typed as a token would be read as one
+            "credential-as-token": ("HV024", "CREATE USER MAPPING FOR PUBLIC SERVER bearer_srv OPTIONS ("
+                                    "token E'\\001sigv4\\001r\\001glue\\001k\\001hidden\\001')",
+                                    'option "token" must not contain a control character'),
             "key-on-a-server": ("HV00D", f"CREATE SERVER x FOREIGN DATA WRAPPER lakehouse_fdw "
                                 f"OPTIONS ({transport}, catalog_secret_key 'hidden-value')",
                                 'option "catalog_secret_key" is not allowed on servers'),
@@ -308,12 +333,62 @@ def exercise(db, directory):
             "no_secret": ("HV00J", 'the user mapping lacks option "catalog_secret_key"'),
             "no_key": ("HV00J", 'the user mapping lacks option "catalog_access_key"'),
         }
+        # Objects made through a wrapper that has no validator can carry
+        # what the validator refuses. Each is refused again on use.
+        sql(db, "CREATE FOREIGN DATA WRAPPER unchecked HANDLER lakehouse.lakehouse_fdw_handler")
+        typed = f"E'\\001sigv4\\001{REGION}\\001glue\\001{ACCESS_KEY}\\001{SECRET_KEY}\\001'"
+        signing = f", catalog_signing_region '{REGION}'"
+        keys = f", catalog_access_key '{ACCESS_KEY}', catalog_secret_key '{SECRET_KEY}'"
+        face("typed", "", f", token {typed}", wrapper="unchecked")
+        face("raw_control", signing, ", catalog_access_key 'k', catalog_secret_key E'a\\001b'",
+             wrapper="unchecked")
+        face("raw_delete", signing, ", catalog_access_key E'a\\177b', catalog_secret_key 's'",
+             wrapper="unchecked")
+        face("raw_region", ", catalog_signing_region 'us east/1'", keys, wrapper="unchecked")
+        face("key_on_server", signing + ", catalog_secret_key 'misplaced'", keys, wrapper="unchecked")
+        face("region_on_mapping", signing, keys + ", catalog_signing_service 'glue'", wrapper="unchecked")
+        use.update({
+            "typed": ("HV024", 'option "token" must not contain a control character'),
+            "raw_control": ("HV024", 'option "catalog_secret_key" takes printable ASCII characters without a space'),
+            "raw_delete": ("HV024", 'option "catalog_access_key" takes printable ASCII characters without a space'),
+            "raw_region": ("HV024", 'option "catalog_signing_region" takes lower-case letters, digits and hyphens'),
+            "key_on_server": ("HV00D", 'option "catalog_secret_key" is not allowed on servers'),
+            "region_on_mapping": ("HV00D", 'option "catalog_signing_service" is not allowed on user mappings'),
+        })
         for name, (sqlstate, words) in use.items():
             refused(db, f"SELECT score FROM {name}", sqlstate, words)
             refused(db, f"EXPLAIN SELECT score FROM {name}", sqlstate, words)
+            refused(db, f'IMPORT FOREIGN SCHEMA "{db}" FROM SERVER {name}_srv INTO imported',
+                    sqlstate, words)
             results[name] = sqlstate
-        refused(db, f'IMPORT FOREIGN SCHEMA "{db}" FROM SERVER mixed_srv INTO imported', "HV00D",
-                "the user mapping has a bearer token")
+
+        # A scoped read loads its pointer through a client that cannot sign.
+        sql(db, f"""
+            CREATE SERVER scoped_srv FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS ({transport}{signing},
+                catalog_prefix 'enrolled', s3_region 'us-east-1',
+                storage_root '{location}', expected_table_uuid '{V3_UUID}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER scoped_srv OPTIONS ({store}{keys});
+            CREATE FOREIGN TABLE scoped(score bigint) SERVER scoped_srv
+                OPTIONS (table '{db}.events', snapshot_id '{V3_PARENT}');
+        """)
+        for statement in ("SELECT score FROM scoped", "EXPLAIN SELECT score FROM scoped"):
+            refused(db, statement, "0A000",
+                    "a scoped read binding cannot use a server that signs catalog requests")
+        results["scoped"] = "0A000"
+
+        # The one-shot scan function takes a token as an argument.
+        refused(db, f"SELECT * FROM lakehouse.scan_files('{endpoint}', 'smoke', {typed}, '{db}', 'events', "
+                f"'{endpoint}', 'fixture', 'fixture-secret')",
+                "HV024", 'option "token" must not contain a control character')
+        results["scan_files"] = "HV024"
+
+        # A managed table takes its mapping's token itself.
+        refused(db, f"""
+            CREATE TABLE typed_managed(score bigint) USING lakehouse WITH (write_mode='staged');
+            SELECT lakehouse.attach_table('typed_managed', '{db}.events', 'typed_srv');
+            SELECT score FROM typed_managed;
+        """, "HV024", 'option "token" must not contain a control character')
+        results["typed_managed"] = "HV024"
 
         # A managed table does not sign: it refuses such a server.
         refused(db, f"""

@@ -560,7 +560,10 @@ ExtractManagedIdentityAs(Oid relid, LakehouseOptions *opts, bool inventory,
 
 				if (strcmp(def->defname, "token") == 0 &&
 					opts->token == NULL)
+				{
 					opts->token = defGetString(def);
+					lakehouse_check_bearer_token(opts->token);
+				}
 				else if (strcmp(def->defname, "s3_access_key") == 0 &&
 						 opts->s3_access_key == NULL)
 					opts->s3_access_key = defGetString(def);

@@ -309,26 +309,46 @@ lakehouse_IsBoundServerOption(const char *name)
 		strcmp(name, "s3_region") == 0;
 }
 
+static void reject_misplaced_option(const char *defname, const char *object_kind,
+									int home_flag);
+
+/* The two signing options a server carries. */
 static bool
-is_catalog_signing_option(const char *name)
+is_catalog_signing_server_option(const char *name)
 {
 	return strcmp(name, LAKEHOUSE_CATALOG_SIGNING_REGION) == 0 ||
-		strcmp(name, LAKEHOUSE_CATALOG_SIGNING_SERVICE) == 0 ||
-		strcmp(name, LAKEHOUSE_CATALOG_ACCESS_KEY) == 0 ||
+		strcmp(name, LAKEHOUSE_CATALOG_SIGNING_SERVICE) == 0;
+}
+
+/* The three a user mapping carries. */
+static bool
+is_catalog_signing_mapping_option(const char *name)
+{
+	return strcmp(name, LAKEHOUSE_CATALOG_ACCESS_KEY) == 0 ||
 		strcmp(name, LAKEHOUSE_CATALOG_SECRET_KEY) == 0 ||
 		strcmp(name, LAKEHOUSE_CATALOG_SESSION_TOKEN) == 0;
 }
 
+static bool
+is_catalog_signing_option(const char *name)
+{
+	return is_catalog_signing_server_option(name) ||
+		is_catalog_signing_mapping_option(name);
+}
+
 /*
- * A signing option's value goes into a request header or the string the
- * core takes the credential in (catalog/credential.rs), where a control
- * character separates fields.  None has one, and only the session token may
- * be empty.  The error names the option, never the value.
+ * A signing option's value goes into a request header and into the string
+ * the core takes the credential in (catalog/credential.rs), where a control
+ * character separates fields.  The region and the service are lower-case
+ * letters, digits and hyphens, as AWS names them; a key or a session token
+ * is printable ASCII without a space.  Only the session token may be empty.
+ * The error names the option, never the value.
  */
 static void
 check_catalog_signing_value(const char *name, const char *value)
 {
 	const unsigned char *c;
+	bool		is_name = is_catalog_signing_server_option(name);
 
 	if (value[0] == '\0' &&
 		strcmp(name, LAKEHOUSE_CATALOG_SESSION_TOKEN) != 0)
@@ -336,11 +356,36 @@ check_catalog_signing_value(const char *name, const char *value)
 				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 				 errmsg("option \"%s\" must not be empty", name)));
 	for (c = (const unsigned char *) value; *c != '\0'; c++)
+	{
+		if (is_name ?
+			!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-') :
+			(*c <= 0x20 || *c >= 0x7f))
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+					 is_name ?
+					 errmsg("option \"%s\" takes lower-case letters, digits and hyphens",
+							name) :
+					 errmsg("option \"%s\" takes printable ASCII characters without a space",
+							name)));
+	}
+}
+
+/*
+ * A bearer token holds no control character.  A leading 0x01 would make the
+ * core read the token as a signing credential (catalog/credential.rs), and
+ * no token a catalog issues holds one.  Checked by the validator and again
+ * wherever a token is taken for use.
+ */
+void
+lakehouse_check_bearer_token(const char *token)
+{
+	const unsigned char *c;
+
+	for (c = (const unsigned char *) token; *c != '\0'; c++)
 		if (*c < 0x20 || *c == 0x7f)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
-					 errmsg("option \"%s\" must not contain a control character",
-							name)));
+					 errmsg("option \"token\" must not contain a control character")));
 }
 
 /*
@@ -373,6 +418,10 @@ lakehouse_catalog_credential(List *server_options, List *mapping_options)
 			region = defGetString(def);
 		else if (strcmp(def->defname, LAKEHOUSE_CATALOG_SIGNING_SERVICE) == 0)
 			service = defGetString(def);
+		/* a key on a server, made without the validator */
+		else if (is_catalog_signing_mapping_option(def->defname) ||
+				 strcmp(def->defname, "token") == 0)
+			reject_misplaced_option(def->defname, "servers", LOPT_SERVER);
 	}
 	foreach(lc, mapping_options)
 	{
@@ -386,6 +435,9 @@ lakehouse_catalog_credential(List *server_options, List *mapping_options)
 			secret_key = defGetString(def);
 		else if (strcmp(def->defname, LAKEHOUSE_CATALOG_SESSION_TOKEN) == 0)
 			session_token = defGetString(def);
+		else if (is_catalog_signing_server_option(def->defname))
+			reject_misplaced_option(def->defname, "user mappings",
+									LOPT_MAPPING);
 	}
 
 	if (region == NULL)
@@ -402,7 +454,10 @@ lakehouse_catalog_credential(List *server_options, List *mapping_options)
 					 errmsg("the user mapping has catalog signing keys, but its server does not sign"),
 					 errhint("Set option \"%s\" on the server, or remove the keys from the user mapping.",
 							 LAKEHOUSE_CATALOG_SIGNING_REGION)));
-		return token == NULL ? NULL : pstrdup(token);
+		if (token == NULL)
+			return NULL;
+		lakehouse_check_bearer_token(token);
+		return pstrdup(token);
 	}
 
 	if (token != NULL)
@@ -586,6 +641,8 @@ lakehouse_fdw_validator(PG_FUNCTION_ARGS)
 
 		if (is_catalog_signing_option(def->defname))
 			check_catalog_signing_value(def->defname, defGetString(def));
+		if (strcmp(def->defname, "token") == 0)
+			lakehouse_check_bearer_token(defGetString(def));
 
 		/* Validate writable and the physical layout at DDL and on use. */
 		if (catalog == ForeignTableRelationId &&
@@ -1059,6 +1116,16 @@ ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *o
 									LOPT_MAPPING);
 	}
 	opts->token = lakehouse_catalog_credential(server->options, um->options);
+
+	/*
+	 * A scoped read loads its catalog pointer through a client that sends a
+	 * bearer token and cannot sign.
+	 */
+	if (opts->token != NULL && opts->token[0] == '\001' &&
+		lakehouse_OptionsBindOrigin(opts))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a scoped read binding cannot use a server that signs catalog requests")));
 
 	if (table_opt == NULL)
 		ereport(ERROR,
