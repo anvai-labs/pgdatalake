@@ -110,6 +110,32 @@ match. An inconsistent native sequence invalidates the comparison.
 For unordered SQL compare multisets. Reject a reached unordered
 limit because there is no boundary proof.
 
+### Full ordering keys
+
+For files 1, 33 and 85 the outer ORDER BY lists every output
+column in position order, ascending with NULLs last. A tie at the
+limit can only substitute another copy of the same typed row on
+these inputs. Avoid repeating the correlated aggregate just to
+expand that group. In the loop above pass `single_pass=True` to
+`compare` for these three files only. This option was added after
+the archived runs. It supplies no new SF10 results.
+
+Use the same verified bindings. The option requires the pinned SQL
+and key list, UTF8 with libc C or POSIX ordering, and no nondefault
+column collation in either schema. The caller must still verify
+the input types and pins. Check the returned OIDs and modifiers
+for equality and accept only text, integer, bigint and numeric.
+The typed encoding rejects nonfinite decimals. UTF8 byte order on
+these text columns agrees with Unicode code point order. Compare
+integers and decimals exactly and put NULL after every value.
+
+Check that the native sequence is sorted and compare both fetched
+sequences row for row with duplicates intact. Record `full_key` as
+the order check when this comparison runs. Keep the expanded native
+check for partial keys, where different values may tie. The PG19
+fixture exercises each of the three original statements with 101
+tied qualifying rows and compares both methods at the 100-row limit.
+
 ## Offline checks
 
 Run `python3 -B scripts/perf/test_stock_results.py -v`. The archive

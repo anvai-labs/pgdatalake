@@ -63,6 +63,23 @@ class Contract(unittest.TestCase):
                     self.assertEqual(rank["types"], [[20, -1], *a["types"]])
                     self.assertEqual(rank["rows"], {63: 147, 69: 101}.get(i, a["rows"]))
 
+    def test_full_key(self):
+        from stock_results import full_key
+
+        rows = [("A", 1), ("A", 2), ("A", 2), ("A", None),
+                ("a", 0), ("é", -1), (None, 0)]
+        self.assertEqual(full_key(rows, rows), "MATCH")
+        self.assertEqual(full_key(rows, rows[::-1]), "MISMATCH")
+        self.assertEqual(full_key(rows[::-1], rows[::-1]), "INVALID_REFERENCE")
+        self.assertEqual(full_key(rows, rows[:-1]), "MISMATCH")
+        self.assertEqual(full_key([(Decimal("1.00"),)], [(Decimal("1"),)]), "MATCH")
+        self.assertEqual(full_key([], []), "MATCH")
+        self.assertEqual(full_key([(None,), ("a",)], []), "INVALID_REFERENCE")
+        with self.assertRaises(ValueError):
+            full_key([(True,)], [(1,)])
+        with self.assertRaises(ValueError):
+            full_key([(Decimal("NaN"),)], [])
+
     def test_corpus(self):
         cases = corpus()
         self.assertEqual(list(cases), list(range(1, 104)))
@@ -103,7 +120,7 @@ class Stock(unittest.TestCase):
         self.db.execute("CREATE SCHEMA sample")
         self.db.execute("SET LOCAL search_path = sample, pg_catalog")
 
-    def test_all_statements(self):
+    def create_tables(self):
         from psycopg import sql
 
         fixture = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
@@ -112,6 +129,51 @@ class Stock(unittest.TestCase):
             defs = sql.SQL(", ").join(sql.SQL("{} {}").format(sql.Identifier(k), sql.SQL(t))
                                       for k, t in fields)
             self.db.execute(sql.SQL("CREATE TABLE {} ({})").format(sql.Identifier(table), defs))
+
+    def test_single_pass(self):
+        self.create_tables()
+        self.db.execute("""
+            CREATE SCHEMA candidate;
+            INSERT INTO date_dim(d_date_sk,d_year) VALUES (1,2000),(2,2001);
+            INSERT INTO store(s_store_sk,s_state) VALUES (1,'TN');
+            INSERT INTO customer_address(ca_address_sk,ca_state)
+                VALUES (1,'AR'),(2,'TN');
+            INSERT INTO customer(c_customer_sk,c_customer_id,c_current_addr_sk)
+                SELECT i, 'é', 1 FROM generate_series(1,202) i
+                UNION ALL SELECT i+202, 'A', 2 FROM generate_series(1,202) i;
+            INSERT INTO store_returns(sr_returned_date_sk,sr_store_sk,
+                                      sr_customer_sk,sr_fee)
+                SELECT 1,1,i,i%2 FROM generate_series(1,202) i;
+            INSERT INTO web_returns(wr_returned_date_sk,wr_returning_addr_sk,
+                                    wr_returning_customer_sk,wr_return_amt)
+                SELECT 1,1,i,i%2 FROM generate_series(1,202) i;
+            INSERT INTO catalog_returns(cr_returned_date_sk,cr_returning_addr_sk,
+                                        cr_returning_customer_sk,cr_return_amt_inc_tax)
+                SELECT 2,2,i+202,i%2 FROM generate_series(1,202) i
+        """)
+        for table in ("customer", "customer_address", "date_dim", "store",
+                      "store_returns", "web_returns", "catalog_returns"):
+            self.db.execute(f"CREATE TABLE candidate.{table} AS TABLE sample.{table}")
+        cases = corpus()
+        for i in (1, 33, 85):
+            args = (self.db, self.db, *cases[i], "sample", "candidate")
+            regular = compare(*args)
+            self.assertEqual(regular["witness"]["rows"], 101)
+            result = compare(*args, single_pass=True)
+            self.assertEqual(result["status"], "MATCH")
+            self.assertEqual(result["native"]["rows"], 100)
+            self.assertEqual(result["native"], regular["native"])
+            self.assertNotIn("witness", result)
+        self.db.execute("DELETE FROM candidate.customer")
+        self.assertEqual(compare(*args, single_pass=True)["status"], "MISMATCH")
+        with self.assertRaises(ValueError):
+            compare(self.db, self.db, *cases[2], "sample", "candidate", single_pass=True)
+        self.db.execute('ALTER TABLE sample.customer ALTER c_customer_id TYPE text COLLATE "C"')
+        with self.assertRaises(ValueError):
+            compare(*args, single_pass=True)
+
+    def test_all_statements(self):
+        self.create_tables()
         for number, (query, order) in corpus().items():
             with self.subTest(number=number):
                 self.db.execute("EXPLAIN " + query)
