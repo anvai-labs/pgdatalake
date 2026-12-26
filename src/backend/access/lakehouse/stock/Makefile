@@ -31,6 +31,11 @@ EXTRA_CLEAN = .pgdatalake-build lakehouse-third-party-notices.txt lakehouse-rust
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
+# PGXS sets PORTNAME and supplies the bundle loader on macOS.
+ifeq ($(PORTNAME),darwin)
+SHLIB_LINK += -framework Security -framework CoreFoundation
+endif
+
 # The server headers declare all_rows_selectable() from 17.6 on and
 # collations_agree_on_equality() from 18.4 on.  VERSION_NUM is the server's
 # own number, so a suffix on the version text does not get past this.

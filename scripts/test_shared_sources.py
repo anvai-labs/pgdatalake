@@ -1,8 +1,9 @@
-"""Exercise the shared-source guard with the C preprocessor on tiny fixtures."""
+"""Exercise the shared-source guard and stock build flags on tiny fixtures."""
 
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,41 @@ import unittest
 
 
 GUARD = Path(__file__).with_name("check_shared_sources.py")
+
+
+class StockLinkTest(unittest.TestCase):
+    def test_frameworks_follow_pgxs_port(self):
+        stock = GUARD.resolve().parents[1] / "src/backend/access/lakehouse/stock"
+        make = shutil.which("gmake") or "make"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "pg_config").write_text(
+                'case "$1" in\n'
+                '  --version) echo PostgreSQL 19.0 ;;\n'
+                '  --pgxs) echo pgxs.mk ;;\n'
+                'esac\n'
+            )
+            for port in ("linux", "darwin"):
+                with self.subTest(port=port):
+                    (root / "pgxs.mk").write_text(
+                        f"PORTNAME := {port}\n"
+                        "VERSION_NUM := 190000\n"
+                        "shlib := mock.so\n"
+                        "SHLIB_LINK += -lpgxs_marker\n"
+                        "flags:\n\t@echo $(SHLIB_LINK)\n"
+                    )
+                    flags = subprocess.check_output(
+                        [make, "-s", "-f", stock / "Makefile",
+                         "PG_CONFIG=sh pg_config", "flags"],
+                        cwd=root, text=True,
+                    ).split()
+                    self.assertIn("-lpgxs_marker", flags)
+                    self.assertTrue(any(f.endswith("/libpgdatalake_core.a")
+                                        for f in flags))
+                    frameworks = [flags[i + 1] for i, flag in enumerate(flags)
+                                  if flag == "-framework"]
+                    expected = ["Security", "CoreFoundation"] if port == "darwin" else []
+                    self.assertCountEqual(frameworks, expected)
 
 
 class SharedSourceTest(unittest.TestCase):
