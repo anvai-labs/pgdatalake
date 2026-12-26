@@ -2,6 +2,10 @@
 
 *(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
 
+**2026-12-26.** The owner resumed only the
+[grouped aggregation shadow assessment](#grouped-aggregation-shadow-assessment)
+with spec 19. All other work above the frozen boundary remains paused.
+
 **2026-12-16 · Decision under [06e stage B](06e-lake-io-transition.md).**
 Extract file grouping inside the existing workspace first. Keep the
 [02d public interface](02d-embedded-published-reader.md#file-tiles-for-host-scheduling)
@@ -26,6 +30,46 @@ applies deletes and owns object leases. The planner accepts no credentials,
 catalog client, file paths or permission decisions. It cannot create a task
 or authorize a read. Python can drain a serial plan without scheduling tiles.
 Neither a faster serial scan nor new parallelism follows from this extraction.
+
+## Grouped aggregation shadow assessment
+
+The [portable module](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/aggregate.rs)
+prioritizes an **offline experiment**. A host first proves that sorted and
+hashed grouping have equivalent semantics with the same input and consumer.
+The host owns that proof, access checks, scope matching, estimates and grants.
+The function accepts no SQL, identifiers or permissions. It allocates no
+memory on the heap and performs no I/O. There is no executor call site.
+
+Supply the largest estimated full group count per instance, bytes per
+group including variable transition state and overhead, fixed bytes per
+instance, and the number of simultaneously live instances. Include skew
+and repeated partial groups. Never divide by worker count without evidence.
+Use checked integer arithmetic for both footprints.
+
+```text
+instance bytes = fixed bytes + full groups per instance × bytes per group
+total bytes    = instance bytes × simultaneous instances
+```
+
+Compare each footprint with its own budget. The second budget is what
+remains after other operators and concurrent work are accounted for.
+Equality fits the estimate. A zero budget is exhausted. Missing inputs,
+zero groups, zero group size, zero instances and overflow yield unknown
+pressure and abstention. Omit the hash estimate if costs are unbounded.
+Limited demand never discounts the hash footprint.
+
+| Host facts | Trial priority |
+|---|---|
+| Input already in full grouping order, demand known | Sorted |
+| Sorting is required and a consumer can exploit its order under possible early stop | Sorted |
+| Full demand, grouping order discarded, input needs sorting, both footprints fit | Hash |
+| Unknown order or demand, or any other combination | Abstain |
+
+Report pressure separately, including which budget is exceeded. A spill
+risk does not establish a cheaper alternative. The
+[decision and evidence gates](../19-query-shape-taxonomy-and-cost-model.md#shadow-aggregation-decision)
+apply before any host integration. The private Rust API is available for
+host experiments. No bindings or deployed capabilities change.
 
 ## Experiments and choices
 

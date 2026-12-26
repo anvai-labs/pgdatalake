@@ -230,6 +230,14 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-26 · Scoped restart.** The owner resumed
+[06f](modules/06f-portable-planning.md#grouped-aggregation-shadow-assessment)
+and [spec 19](19-query-shape-taxonomy-and-cost-model.md#shadow-aggregation-decision)
+only for an offline, shadow-only aggregation decision. The working split
+is a portable assessment plus host evidence from controlled experiments.
+Serving plans, telemetry capture, defaults and other frozen work stay
+unchanged.
+
 No new work starts on the items marked
 Frozen above, or on these tracks:
 

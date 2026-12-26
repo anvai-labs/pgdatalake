@@ -1,0 +1,1466 @@
+{
+  "server": 190000,
+  "version": "pgdatalake-core 0.1.0 (M0)",
+  "cases": [
+    {
+      "limit": null,
+      "work_mem_kib": 512,
+      "native": {
+        "rows": 21576,
+        "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+        "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+        "types": [
+          23,
+          23,
+          23,
+          20,
+          20
+        ]
+      },
+      "unconstrained": [
+        "Hashed",
+        "Merge Join"
+      ],
+      "sql_sha256": "c164a1690c828adf5754a82808bd3318437e6af11e17e02f70c5f23fd29b6911",
+      "trials": [
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.235031,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 13318,
+            "writes": 13389,
+            "producer_writes": 1699,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.325395,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 1053,
+            "writes": 1751,
+            "producer_writes": 1385,
+            "peak_kib": 1017,
+            "batches": 5,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk",
+              "Disk"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.292863,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 1218,
+            "writes": 1912,
+            "producer_writes": 1385,
+            "peak_kib": 1017,
+            "batches": 5,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.261268,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 2190,
+            "writes": 2226,
+            "producer_writes": 1699,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk",
+              "Disk"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.301065,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.279547,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.350521,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.296805,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.271373,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.292562,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.328129,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.209421,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        }
+      ]
+    },
+    {
+      "limit": null,
+      "work_mem_kib": 32768,
+      "native": {
+        "rows": 21576,
+        "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+        "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+        "types": [
+          23,
+          23,
+          23,
+          20,
+          20
+        ]
+      },
+      "unconstrained": [
+        "Hashed",
+        "Merge Join"
+      ],
+      "sql_sha256": "c164a1690c828adf5754a82808bd3318437e6af11e17e02f70c5f23fd29b6911",
+      "trials": [
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.249144,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.233996,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": 3097,
+            "batches": 1,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory",
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.23332,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": 3097,
+            "batches": 1,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.330021,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 21576.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory",
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.264475,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.16611,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.195577,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.246173,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.224538,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.193537,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.245443,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 21576,
+            "digest": "29b0af09c8e0b8dec41dc051e411bc53d6913566889c45b7ce004f5c7d7536a3",
+            "sequence": "1a69f3ee7db5e12d9e2bd39d3d09dd5b9d8c61d8f453afab452284eb7d0dcb58",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.220411,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        }
+      ]
+    },
+    {
+      "limit": 100,
+      "work_mem_kib": 512,
+      "native": {
+        "rows": 100,
+        "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+        "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+        "types": [
+          23,
+          23,
+          23,
+          20,
+          20
+        ]
+      },
+      "unconstrained": [
+        "Hashed",
+        "Merge Join"
+      ],
+      "sql_sha256": "19649c6aec9cc09caa62a77cfe8748c5b34ce7cc75c7ba64180444fc1fbb85c0",
+      "trials": [
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.361175,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 987,
+            "writes": 1699,
+            "producer_writes": 1699,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 151.0,
+            "input_rows": 262144.0,
+            "join_rows": 101.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.272037,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 939,
+            "writes": 1751,
+            "producer_writes": 1385,
+            "peak_kib": 1017,
+            "batches": 5,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 101.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk",
+              "Disk"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.226254,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 1104,
+            "writes": 1795,
+            "producer_writes": 1385,
+            "peak_kib": 1017,
+            "batches": 5,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.363575,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 2076,
+            "writes": 2109,
+            "producer_writes": 1699,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Disk",
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.371795,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.225975,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.415041,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.196648,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.242503,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.262583,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.316536,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.406822,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        }
+      ]
+    },
+    {
+      "limit": 100,
+      "work_mem_kib": 32768,
+      "native": {
+        "rows": 100,
+        "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+        "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+        "types": [
+          23,
+          23,
+          23,
+          20,
+          20
+        ]
+      },
+      "unconstrained": [
+        "Hashed",
+        "Merge Join"
+      ],
+      "sql_sha256": "19649c6aec9cc09caa62a77cfe8748c5b34ce7cc75c7ba64180444fc1fbb85c0",
+      "trials": [
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.146681,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 151.0,
+            "input_rows": 262144.0,
+            "join_rows": 101.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.140833,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": 3097,
+            "batches": 1,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 101.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory",
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.159523,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": 3097,
+            "batches": 1,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.302154,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          },
+          "profile": {
+            "reads": 0,
+            "writes": 0,
+            "producer_writes": 0,
+            "peak_kib": null,
+            "batches": null,
+            "groups": 32768.0,
+            "input_rows": 262144.0,
+            "join_rows": 21576.0,
+            "output_rows": 100.0,
+            "planned_groups": 26214,
+            "group_width": 24,
+            "sorts": [
+              "Memory",
+              "Memory"
+            ]
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.537986,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.256584,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.190228,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.468358,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.3434,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Merge Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.383551,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Hashed",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.234503,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        },
+        {
+          "strategy": "Sorted",
+          "join": "Hash Join",
+          "result": {
+            "rows": 100,
+            "digest": "03adda51b92ecf390efdcec25459692270595126302acc61b18dc144da464c80",
+            "sequence": "38ccf0b16ff0c15dd8dcc9d8403e137f1718c3466ef2496044becc02b65c1163",
+            "types": [
+              23,
+              23,
+              23,
+              20,
+              20
+            ]
+          },
+          "seconds": 0.319351,
+          "io": {
+            "catalog": 1,
+            "get": 16,
+            "head": 0,
+            "bytes": 800140
+          }
+        }
+      ]
+    }
+  ]
+}

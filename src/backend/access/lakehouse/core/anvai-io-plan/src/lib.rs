@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aggregate;
 pub mod direct;
 pub mod parquet;
 
