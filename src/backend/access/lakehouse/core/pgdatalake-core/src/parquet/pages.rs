@@ -7,12 +7,14 @@ use super::{
 };
 use crate::read_profile::ParquetRangePath;
 use anvai_io_contracts::predicate::ScanPredicate;
+use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
-use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder};
 use parquet::arrow::ProjectionMask;
+use parquet::errors::ParquetError;
 use parquet::file::metadata::page_index::PageIndexBuilder;
-use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::column_index::{ColumnIndexMetaData, PrimitiveColumnIndex};
 use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
@@ -28,10 +30,14 @@ const MAX_INDEX: u64 = 1024 * 1024;
 /// The indexes are at most this part of what the groups hold of the projection.
 const INDEX_SHARE: u64 = 16;
 
-/// What the pages of one group may take: they are in memory together.
-const MAX_GROUP: u64 = 16 * 1024 * 1024;
+/// What is held at once, with the bytes between the pages of one read.
+const MAX_WINDOW: u64 = 16 * 1024 * 1024;
 
-/// Pages this close come in one read.
+/// The first pages of a file: a reader that stops early pays for little more.
+const FIRST_WINDOW: u64 = 256 * 1024;
+
+/// Pages this close come in one read, while the bytes between pages exceed
+/// those of the pages by no more than this.
 const MAX_GAP: u64 = 64 * 1024;
 
 /// One read of pages, unless a single page is larger.
@@ -54,10 +60,23 @@ pub(super) struct PageChoice {
     pub(super) groups: Vec<usize>,
     /// Rows of the file.
     runs: Vec<Range<u64>>,
-    selection: RowSelection,
+    windows: Vec<Window>,
     metadata: ArrowReaderMetadata,
     /// Rows of the groups that are read, in pages that are not.
     pub(super) skipped: u64,
+}
+
+/// Rows of one group whose pages are held together.
+struct Window {
+    group: usize,
+    selection: RowSelection,
+}
+
+/// Where the pages of a column of one group lie, and their rows.
+struct Places {
+    dictionary: Option<Range<u64>>,
+    pages: Vec<Range<u64>>,
+    rows: Rows,
 }
 
 /// A condition on the groups of a file that are still to be read.
@@ -173,6 +192,27 @@ fn position(names: &[&str], field: &str) -> Option<usize> {
         .position(|name| !name.is_empty() && *name == field)
 }
 
+/// Whether an offset index can hold as many pages as its list declares. The
+/// decoder reserves memory for that number before it reads the first, and a
+/// process that does not get it ends. It does so only for a list that is the
+/// first field; seven bytes are the least a page takes.
+fn declares_what_it_holds(index: &[u8]) -> bool {
+    let [0x19, list, size @ ..] = index else {
+        return true;
+    };
+    if list >> 4 != 15 {
+        return true;
+    }
+    let mut pages = 0_u64;
+    for (number, &byte) in size.iter().take(5).enumerate() {
+        pages |= u64::from(byte & 0x7f) << (7 * number);
+        if byte & 0x80 == 0 {
+            return pages <= index.len() as u64 / 7;
+        }
+    }
+    false
+}
+
 /// The rows of each page, if the index fits the column: its pages lie in the
 /// column one behind the other, and their rows cover the group.
 fn page_rows(
@@ -239,7 +279,8 @@ fn column_pages(
         .iter()
         .map(|&count| u64::try_from(count).ok())
         .collect::<Option<_>>()?;
-    if nulls.len() != rows.len() || nulls.iter().sum::<u64>() != whole.null_count_opt()? {
+    let sum = nulls.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n))?;
+    if nulls.len() != rows.len() || sum != whole.null_count_opt()? {
         return None;
     }
     macro_rules! agree {
@@ -432,8 +473,9 @@ impl<'a> Question<'a> {
         index.allocate_offset_indexes(md.num_row_groups(), self.names.len());
         let mut groups = Vec::with_capacity(self.keep.len());
         let mut runs = Vec::new();
-        let mut chosen = Vec::new();
-        let (mut kept, mut total, mut before) = (0, 0, 0);
+        let mut windows = Vec::new();
+        let mut target = FIRST_WINDOW;
+        let (mut kept, mut total, mut before) = (0, 0, 0_u64);
         let mut start = 0_u64;
         for (number, group) in md.row_groups().iter().enumerate() {
             let count = u64::try_from(group.num_rows()).ok()?;
@@ -446,6 +488,9 @@ impl<'a> Question<'a> {
             let mut places = BTreeMap::new();
             let mut pages = BTreeMap::new();
             for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
+                if !declares_what_it_holds(cut(at)) {
+                    return None;
+                }
                 let places_of = decode_offset_index(cut(at)).ok()?;
                 let rows = page_rows(&places_of, group.column(leaf), count)?;
                 if let Some(at) = wanted.bounds.get(&(number, leaf)) {
@@ -463,14 +508,23 @@ impl<'a> Question<'a> {
             if rows.is_empty() {
                 continue;
             }
-            if !affordable(group, leaves, &places, &rows, ceiling) {
-                return None;
+            let columns = leaves
+                .iter()
+                .map(|leaf| {
+                    let (index, rows) = places.get(leaf)?;
+                    Places::new(group.column(*leaf), index, rows.clone())
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let count_of = usize::try_from(count).ok()?;
+            for rows in split(&columns, &rows, ceiling, &mut target)? {
+                let rows = rows
+                    .into_iter()
+                    .map(|run| run.start as usize..run.end as usize);
+                windows.push(Window {
+                    group: number,
+                    selection: RowSelection::from_consecutive_ranges(rows, count_of),
+                });
             }
-            // The selection counts the rows of the groups that are read.
-            chosen.extend(
-                rows.iter()
-                    .map(|run| (before + run.start) as usize..(before + run.end) as usize),
-            );
             runs.extend(rows.iter().map(|run| first + run.start..first + run.end));
             kept += rows.iter().map(|run| run.end - run.start).sum::<u64>();
             before = before.checked_add(count)?;
@@ -487,10 +541,7 @@ impl<'a> Question<'a> {
             .set_page_index(Some(Arc::new(index.build())))
             .build();
         Some(PageChoice {
-            selection: RowSelection::from_consecutive_ranges(
-                chosen.into_iter(),
-                usize::try_from(before).ok()?,
-            ),
+            windows,
             metadata: ArrowReaderMetadata::try_new(Arc::new(metadata), options).ok()?,
             skipped: before - kept,
             groups,
@@ -499,39 +550,134 @@ impl<'a> Question<'a> {
     }
 }
 
-/// Whether the wanted pages of one group fit in memory, and each in one read.
-fn affordable(
-    group: &RowGroupMetaData,
-    leaves: &BTreeSet<usize>,
-    places: &BTreeMap<usize, (OffsetIndexMetaData, Rows)>,
-    wanted: &[Range<u64>],
-    ceiling: u64,
-) -> bool {
-    let mut held = 0_u64;
-    for leaf in leaves {
-        let Some((index, rows)) = places.get(leaf) else {
-            return false;
+impl Places {
+    fn new(column: &ColumnChunkMetaData, index: &OffsetIndexMetaData, rows: Rows) -> Option<Self> {
+        let first = u64::try_from(column.data_page_offset()).ok()?;
+        let dictionary = match column.dictionary_page_offset() {
+            Some(at) => Some(u64::try_from(at).ok()?..first).filter(|at| at.start < at.end),
+            None => None,
         };
-        let column = group.column(*leaf);
-        let dictionary = column
-            .dictionary_page_offset()
-            .map_or(0, |at| (column.data_page_offset() - at).max(0) as u64);
-        let mut largest = dictionary;
-        held = held.saturating_add(dictionary);
-        for (page, rows) in index.page_locations().iter().zip(rows) {
-            // The first range that ends behind the start of the page.
-            let near = wanted.partition_point(|run| run.end <= rows.start);
-            if wanted.get(near).is_some_and(|run| run.start < rows.end) {
-                let size = page.compressed_page_size.max(0) as u64;
-                largest = largest.max(size);
-                held = held.saturating_add(size);
+        let pages = index
+            .page_locations()
+            .iter()
+            .map(|page| {
+                let start = u64::try_from(page.offset).ok()?;
+                Some(start..start.checked_add(u64::try_from(page.compressed_page_size).ok()?)?)
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            dictionary,
+            pages,
+            rows,
+        })
+    }
+}
+
+/// What the decoder asks for to read these rows, in the order of the file.
+fn due(columns: &[Places], wanted: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut found = Vec::new();
+    for column in columns {
+        found.extend(column.dictionary.clone());
+        let mut next = 0;
+        for run in wanted {
+            next = next.max(column.rows.partition_point(|page| page.end <= run.start));
+            while column
+                .rows
+                .get(next)
+                .is_some_and(|page| page.start < run.end)
+            {
+                found.push(column.pages[next].clone());
+                next += 1;
             }
         }
-        if largest > ceiling {
-            return false;
-        }
     }
-    held <= MAX_GROUP
+    found.sort_unstable_by_key(|range| range.start);
+    found
+}
+
+fn bytes(ranges: &[Range<u64>]) -> u64 {
+    ranges.iter().map(|range| range.end - range.start).sum()
+}
+
+/// What is held to decode the ranges due after those `before`: ranges of both
+/// are kept, the others come in reads with the bytes between them.
+fn held(before: &[Range<u64>], due: &[Range<u64>], ceiling: u64) -> u64 {
+    let (kept, fresh): (Vec<_>, Vec<_>) = due.iter().cloned().partition(|range| {
+        before
+            .binary_search_by_key(&range.start, |old| old.start)
+            .is_ok()
+    });
+    bytes(&kept) + bytes(&reads(&fresh, ceiling))
+}
+
+/// The wanted rows of one group in windows that end where a page ends. The
+/// first ones are small, later ones grow up to the limit. Nothing if a page
+/// exceeds a read of the host or the least window exceeds the limit.
+fn split(
+    columns: &[Places],
+    wanted: &[Range<u64>],
+    ceiling: u64,
+    target: &mut u64,
+) -> Option<Vec<Rows>> {
+    let every = due(columns, wanted);
+    if every.iter().any(|range| range.end - range.start > ceiling) {
+        return None;
+    }
+    let end = wanted.last()?.end;
+    let mut edges: Vec<u64> = columns
+        .iter()
+        .flat_map(|column| column.rows.iter().map(|page| page.end))
+        .filter(|&edge| edge < end)
+        .collect();
+    edges.push(end);
+    edges.sort_unstable();
+    edges.dedup();
+    let mut windows = Vec::new();
+    let mut before = Vec::new();
+    let mut decoded = 0_u64;
+    let mut from = wanted.first()?.start;
+    loop {
+        let least = edges.partition_point(|&edge| edge <= from);
+        let until = |edge: usize| {
+            let rows = common(wanted, std::slice::from_ref(&(from..edges[edge])));
+            let due = due(columns, &rows);
+            let size = held(&before, &due, ceiling);
+            (rows, due, size)
+        };
+        let mut best = until(least);
+        if best.2 > MAX_WINDOW {
+            return None;
+        }
+        // In growing steps first: the cost follows the size of the window.
+        let (mut low, mut high) = (least, edges.len());
+        let mut step = 1;
+        while high - low > 1 {
+            let middle = usize::midpoint(low, high).min(low.saturating_add(step));
+            step = step.saturating_mul(2);
+            let tried = until(middle);
+            if tried.2 <= *target {
+                (low, best) = (middle, tried);
+            } else {
+                high = middle;
+            }
+        }
+        let (rows, due, size) = best;
+        *target = (*target).max(size).saturating_mul(4).min(MAX_WINDOW);
+        decoded = decoded.saturating_add(bytes(&due));
+        windows.push(rows);
+        before = due;
+        let past = edges[low];
+        let Some(next) = wanted.iter().find(|run| run.end > past) else {
+            break;
+        };
+        from = next.start.max(past);
+    }
+    // A page is decoded once for each window it reaches into. Columns whose
+    // pages end at many different rows can make that dear.
+    if decoded > bytes(&every).saturating_mul(2) {
+        return (held(&[], &every, ceiling) <= MAX_WINDOW).then(|| vec![wanted.to_vec()]);
+    }
+    Some(windows)
 }
 
 /// Neighbouring ranges in one read, in the order of the file.
@@ -539,15 +685,24 @@ fn reads(due: &[Range<u64>], ceiling: u64) -> Vec<Range<u64>> {
     let mut sorted = due.to_vec();
     sorted.sort_unstable_by_key(|range| range.start);
     let mut out: Vec<Range<u64>> = Vec::new();
+    // Of the last read: the bytes asked for, and those between them.
+    let (mut asked, mut between) = (0, 0);
     for range in sorted {
+        let size = range.end - range.start;
         match out.last_mut() {
             Some(last)
                 if range.start.saturating_sub(last.end) <= MAX_GAP
+                    && between + range.start.saturating_sub(last.end) <= asked + size + MAX_GAP
                     && range.end.max(last.end) - last.start <= MAX_READ.min(ceiling) =>
             {
+                between += range.start.saturating_sub(last.end);
+                asked += size;
                 last.end = last.end.max(range.end);
             }
-            _ => out.push(range),
+            _ => {
+                (asked, between) = (size, 0);
+                out.push(range);
+            }
         }
     }
     out
@@ -589,36 +744,107 @@ impl PageChoice {
         SelectedRows::from_runs(self.runs.iter().cloned())
     }
 
-    /// Reads the pages group by group, each when its first row is asked for.
-    pub(super) fn read(
-        self,
-        ranged: &RangedReader,
-        projection: ProjectionMask,
-    ) -> Result<BatchReader, StorageError> {
-        let decode = |error: parquet::errors::ParquetError| StorageError::Decode(error.to_string());
-        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(self.metadata)
-            .with_projection(projection)
-            .with_batch_size(ranged.io.decode_batch_rows.get())
-            .with_row_groups(self.groups)
-            .with_row_selection(self.selection)
-            .build()
-            .map_err(decode)?;
-        let ranged = ranged.clone();
-        Ok(Box::new(std::iter::from_fn(move || loop {
-            match decoder.try_decode().map_err(decode) {
-                Ok(DecodeResult::Data(batch)) => return Some(Ok(batch)),
-                Ok(DecodeResult::Finished) => return None,
-                Ok(DecodeResult::NeedsData(due)) => {
-                    let pushed = fetch(&ranged, &due)
-                        .and_then(|parts| decoder.push_ranges(due, parts).map_err(decode));
-                    if let Err(error) = pushed {
-                        return Some(Err(error));
-                    }
-                }
-                Err(error) => return Some(Err(error)),
+    /// Reads the pages window by window, each when its first row is asked for.
+    pub(super) fn read(self, ranged: &RangedReader, projection: ProjectionMask) -> BatchReader {
+        let mut windows = Windows {
+            left: self.windows.into_iter(),
+            metadata: self.metadata,
+            projection,
+            ranged: ranged.clone(),
+            decoder: None,
+            held: Vec::new(),
+        };
+        Box::new(std::iter::from_fn(move || {
+            let next = windows.next_batch().transpose();
+            if matches!(next, Some(Err(_))) {
+                windows.left = Vec::new().into_iter();
+                windows.decoder = None;
             }
-        })))
+            next
+        }))
     }
+}
+
+struct Windows {
+    left: std::vec::IntoIter<Window>,
+    metadata: ArrowReaderMetadata,
+    projection: ProjectionMask,
+    ranged: RangedReader,
+    decoder: Option<ParquetPushDecoder>,
+    /// The pages of the window that is decoded, or of the one before it.
+    held: Vec<(Range<u64>, Bytes)>,
+}
+
+impl Windows {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>, StorageError> {
+        let decode = |error: ParquetError| StorageError::Decode(error.to_string());
+        loop {
+            let Some(decoder) = &mut self.decoder else {
+                let Some(window) = self.left.next() else {
+                    return Ok(None);
+                };
+                self.decoder = Some(
+                    ParquetPushDecoderBuilder::new_with_metadata(self.metadata.clone())
+                        .with_projection(self.projection.clone())
+                        .with_batch_size(self.ranged.io.decode_batch_rows.get())
+                        .with_row_groups(vec![window.group])
+                        .with_row_selection(window.selection)
+                        .build()
+                        .map_err(decode)?,
+                );
+                continue;
+            };
+            match decoder.try_decode().map_err(decode)? {
+                DecodeResult::Data(batch) => return Ok(Some(batch)),
+                DecodeResult::Finished => self.decoder = None,
+                DecodeResult::NeedsData(due) => {
+                    let parts = pages(&self.ranged, &mut self.held, &due)?;
+                    decoder.push_ranges(due, parts).map_err(decode)?;
+                }
+            }
+        }
+    }
+}
+
+/// The ranges due. One that is held already is not read again; the others that
+/// were held are let go before the next read.
+fn pages(
+    ranged: &RangedReader,
+    held: &mut Vec<(Range<u64>, Bytes)>,
+    due: &[Range<u64>],
+) -> Result<Vec<Bytes>, StorageError> {
+    let wanted: BTreeSet<_> = due.iter().map(|range| (range.start, range.end)).collect();
+    held.retain_mut(|(range, bytes)| {
+        // A copy, or the whole read it came with would stay.
+        let kept = wanted.contains(&(range.start, range.end));
+        if kept {
+            *bytes = Bytes::copy_from_slice(bytes);
+        }
+        kept
+    });
+    let kept: BTreeMap<u64, Bytes> = held
+        .drain(..)
+        .map(|(range, bytes)| (range.start, bytes))
+        .collect();
+    let mut parts: Vec<Option<Bytes>> = due
+        .iter()
+        .map(|range| kept.get(&range.start).cloned())
+        .collect();
+    let fresh: Vec<Range<u64>> = due
+        .iter()
+        .zip(&parts)
+        .filter(|(_, part)| part.is_none())
+        .map(|(range, _)| range.clone())
+        .collect();
+    let mut fetched = fetch(ranged, &fresh)?.into_iter();
+    for part in &mut parts {
+        if part.is_none() {
+            *part = fetched.next();
+        }
+    }
+    let parts: Vec<Bytes> = parts.into_iter().flatten().collect();
+    *held = due.iter().cloned().zip(parts.iter().cloned()).collect();
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -635,7 +861,6 @@ mod tests {
         ArrayRef, BooleanArray, Date32Array, Decimal128Array, Int32Array, Int64Array, StringArray,
         TimestampMicrosecondArray,
     };
-    use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;
     use parquet::basic::Type;
     use parquet::file::metadata::ColumnIndexBuilder;
@@ -919,6 +1144,72 @@ mod tests {
         assert!(!cost(&indexed, &any, RowDeletes::default()).1);
     }
 
+    /// The pages of nearly half of the rows come in windows: a reader that
+    /// stops pays for the first.
+    #[test]
+    fn a_reader_that_stops_early_reads_the_first_window() {
+        let fixture = RangeFixture::new(file(EnabledStatistics::Page));
+        let mut io = fixture.io.clone();
+        io.read_coalescing = true;
+        let bound = |value: i64| ("up".to_owned(), json!(value));
+        let below = |value| {
+            let (field, value) = bound(value);
+            ScanPredicate::Lt { field, value }
+        };
+        let (field, value) = bound(2_700);
+        let second = ScanPredicate::And(vec![ScanPredicate::Ge { field, value }, below(3_990)]);
+        let halves = ScanPredicate::Or(vec![below(1_300), second]);
+        let mut rows = ParquetRows::open_internal(
+            &io,
+            "data",
+            &["any", "text", "up", "near", "gaps"],
+            RowDeletes::default(),
+            Some(&halves),
+            Box::leak(Box::new(BlockCache::new(0))),
+            None,
+        )
+        .unwrap();
+        assert!(rows.page_rows_skipped > 0);
+        let opened = fixture.ranges().len();
+        assert!(rows.next_batch().unwrap().is_some());
+        let read =
+            |ranges: &[Range<usize>]| ranges.iter().map(ExactSizeIterator::len).sum::<usize>();
+        let first = read(&fixture.ranges()[opened..]);
+        while rows.next_batch().unwrap().is_some() {}
+        let all = read(&fixture.ranges()[opened..]);
+        assert!(
+            first <= FIRST_WINDOW as usize && first * 4 < all,
+            "{first} of {all}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn a_page_of_two_windows_is_read_once() {
+        let content: Vec<u8> = (0..400_000_u32).map(|at| (at / 7) as u8).collect();
+        let fixture = RangeFixture::new(content.clone());
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let ranged = RangedReader::new(&fixture.io, cache, "data", 400_000);
+        let mut held = Vec::new();
+        let mut asked = 0;
+        for (due, reads) in [
+            (vec![10..20, 100_000..100_500, 300_000..300_100], 3),
+            // The dictionary and the last page stay, the page between goes.
+            (vec![10..20, 200_000..200_500, 300_000..300_100], 1),
+            (vec![10..20, 100_000..100_500], 1),
+            (vec![10..20], 0),
+        ] {
+            let parts = pages(&ranged, &mut held, &due).unwrap();
+            for (range, part) in due.iter().zip(&parts) {
+                assert_eq!(part, &content[range.start as usize..range.end as usize]);
+            }
+            assert_eq!(parts.len(), due.len());
+            assert_eq!(held.len(), due.len());
+            assert_eq!(fixture.ranges().len() - asked, reads, "{due:?}");
+            asked += reads;
+        }
+    }
+
     fn column(kind: Type, statistics: Statistics) -> ColumnChunkMetaData {
         let field = SchemaType::primitive_type_builder("c", kind)
             .build()
@@ -1020,6 +1311,13 @@ mod tests {
         assert!(!used(&marked, whole(Some(1), Some(9), Some(11))));
         let unmarked = [(false, 1, 4, 2), (false, 2, 2, 10), (false, 3, 9, 0)];
         assert!(!used(&unmarked, whole(Some(1), Some(9), Some(12))));
+        // Counts whose sum wraps to that of the footer.
+        let wraps = [
+            (false, 1, 4, i64::MAX),
+            (false, 2, 2, i64::MAX),
+            (false, 3, 9, 14),
+        ];
+        assert!(!used(&wraps, whole(Some(1), Some(9), Some(12))));
         // Another type than the footer says.
         let short = Statistics::int32(Some(1), Some(9), None, Some(12), false);
         assert!(!used(&good, short));
@@ -1099,57 +1397,273 @@ mod tests {
             reads(&pages, u64::MAX),
             vec![0..8 * k * k, 8 * k * k..12 * k * k]
         );
-        let file = file(EnabledStatistics::Page);
-        let md = ArrowReaderMetadata::load(&Bytes::from(file), ArrowReaderOptions::new()).unwrap();
-        let group = md.metadata().row_group(0);
-        let fits = |sizes: &[i32], ceiling| {
-            let mut at = group.column(0).data_page_offset();
-            let mut found = Vec::new();
-            for (number, &size) in sizes.iter().enumerate() {
-                found.push((at, size, number as i64 * 10));
-                at += i64::from(size);
-            }
-            let rows = (0..sizes.len() as u64)
-                .map(|page| page * 10..page * 10 + 10)
-                .collect();
-            let places = BTreeMap::from([(0, (places(&found), rows))]);
-            // All pages but the first.
-            let wanted = 10..sizes.len() as u64 * 10;
-            let wanted = std::slice::from_ref(&wanted);
-            affordable(group, &BTreeSet::from([0]), &places, wanted, ceiling)
+        // The bytes between pages stay in proportion to those of the pages.
+        let far: Vec<_> = (0..40)
+            .map(|page| page * 50 * k..page * 50 * k + k)
+            .collect();
+        let read = reads(&far, u64::MAX);
+        assert!(bytes(&read) <= 2 * bytes(&far) + read.len() as u64 * MAX_GAP);
+        assert!((10..=40).contains(&read.len()), "{read:?}");
+    }
+
+    /// Columns with a dictionary and pages of the given sizes and rows.
+    fn laid_out(columns: &[(u64, &[(u64, u64)])]) -> Vec<Places> {
+        let mut at = 4;
+        let mut take = |size: u64| {
+            at += size;
+            at - size..at
         };
-        let mib = 1024 * 1024;
-        assert!(fits(&[mib, mib, mib], mib as u64));
-        assert!(!fits(&[1, mib, mib + 1], mib as u64));
-        assert!(
-            fits(&[mib + 1, mib, mib], mib as u64),
-            "the first is not read"
+        let mut found = Vec::new();
+        for (dictionary, pages) in columns {
+            let dictionary = Some(take(*dictionary)).filter(|at| at.start < at.end);
+            let mut row = 0;
+            let rows = pages.iter().map(|page| {
+                row += page.1;
+                row - page.1..row
+            });
+            let rows = rows.collect();
+            let pages = pages.iter().map(|page| take(page.0)).collect();
+            found.push(Places {
+                dictionary,
+                pages,
+                rows,
+            });
+        }
+        found
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn a_window_keeps_its_limits() {
+        const MIB: u64 = 1024 * 1024;
+        let sized = |sizes: &[u64], dictionary: u64, wanted: Range<u64>, ceiling: u64| {
+            let pages: Vec<_> = sizes.iter().map(|&size| (size, 10)).collect();
+            let columns = laid_out(&[(dictionary, &pages)]);
+            let mut target = MAX_WINDOW;
+            split(
+                &columns,
+                std::slice::from_ref(&wanted),
+                ceiling,
+                &mut target,
+            )
+            .map(|windows| windows.concat())
+        };
+        // A page or a dictionary beyond a read of the host, if it is wanted.
+        assert_eq!(sized(&[MIB; 3], 0, 10..30, MIB), Some(vec![10..30]));
+        assert_eq!(sized(&[1, MIB, MIB + 1], 0, 10..30, MIB), None);
+        assert_eq!(
+            sized(&[MIB + 1, MIB, MIB], 0, 10..30, MIB),
+            Some(vec![10..30])
         );
-        assert!(fits(&[mib, 8 * mib, 8 * mib], u64::MAX));
-        assert!(!fits(&[mib, 8 * mib, 8 * mib + 1], u64::MAX));
+        assert_eq!(sized(&[MIB; 3], MIB, 10..30, MIB), Some(vec![10..30]));
+        assert_eq!(sized(&[MIB; 3], MIB + 1, 10..30, MIB), None);
+        // More than the limit takes two windows, a page beyond it none.
+        let halves = sized(&[MIB, 8 * MIB, 8 * MIB + 1], 0, 10..30, u64::MAX);
+        assert_eq!(halves, Some(vec![10..20, 20..30]));
+        assert_eq!(sized(&[MAX_WINDOW], 0, 0..10, u64::MAX), Some(vec![0..10]));
+        assert_eq!(sized(&[MAX_WINDOW + 1], 0, 0..10, u64::MAX), None);
+        // The dictionary is held with the page, and so are the bytes between.
+        assert_eq!(sized(&[MAX_WINDOW - 5], 6, 0..10, u64::MAX), None);
+        let near = laid_out(&[(0, &[(8 * MIB - 10, 10), (20, 10), (8 * MIB - 10, 10)])]);
+        assert_eq!(
+            held(&[], &due(&near, &[0..10, 20..30]), u64::MAX),
+            16 * MIB - 20
+        );
+        let near = laid_out(&[(0, &[(k(200), 10), (k(60), 10), (k(200), 10)])]);
+        assert_eq!(held(&[], &due(&near, &[0..10, 20..30]), u64::MAX), k(460));
+    }
+
+    const fn k(count: u64) -> u64 {
+        count * 1024
+    }
+
+    #[test]
+    fn windows_grow_and_give_each_row_once() {
+        let mut dice = Dice(0x0BAD_CAFE);
+        for round in 0..300 {
+            let count = 100 + dice.below(4_000) as u64;
+            let shapes: Vec<(u64, Vec<(u64, u64)>)> = (0..=dice.below(6))
+                .map(|_| {
+                    let mut left = count;
+                    let mut pages = Vec::new();
+                    while left > 0 {
+                        let rows = left.min(1 + dice.below(400) as u64);
+                        pages.push((1 + dice.below(900_000) as u64, rows));
+                        left -= rows;
+                    }
+                    (dice.below(3) as u64 * 40_000, pages)
+                })
+                .collect();
+            let shapes: Vec<_> = shapes.iter().map(|(d, p)| (*d, p.as_slice())).collect();
+            let columns = laid_out(&shapes);
+            let mut wanted = Rows::new();
+            let mut row = dice.below(50) as u64;
+            while row < count {
+                let end = count.min(row + 1 + dice.below(300) as u64);
+                wanted.push(row..end);
+                row = end + 1 + dice.below(300) as u64;
+            }
+            if wanted.is_empty() {
+                continue;
+            }
+            let mut target = FIRST_WINDOW;
+            let Some(windows) = split(&columns, &wanted, u64::MAX, &mut target) else {
+                continue;
+            };
+            assert_eq!(joined(windows.concat()), wanted, "{round}");
+            assert!(windows.concat().is_sorted_by(|a, b| a.end <= b.start));
+            let mut before = Vec::new();
+            for rows in &windows {
+                let now = due(&columns, rows);
+                assert!(held(&before, &now, u64::MAX) <= MAX_WINDOW, "{round}");
+                before = now;
+            }
+        }
+        // Ten columns, forty pages of 100 KiB each: the first window is one page
+        // of each, and a few windows take the rest.
+        let pages = [(k(100), 10); 40];
+        let columns = laid_out(&[(0, pages.as_slice()); 10]);
+        let mut target = FIRST_WINDOW;
+        let wanted = 0..400;
+        let windows = split(
+            &columns,
+            std::slice::from_ref(&wanted),
+            u64::MAX,
+            &mut target,
+        )
+        .unwrap();
+        assert_eq!(windows[0], vec![0..10]);
+        assert!((3..=5).contains(&windows.len()), "{windows:?}");
+    }
+
+    /// The decoder would reserve memory for as many pages as the list says.
+    #[test]
+    fn an_offset_index_that_declares_too_many_pages_is_not_decoded() {
+        let mut huge = vec![0x19, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 0x07];
+        assert!(!declares_what_it_holds(&huge));
+        huge.extend([0; 700]);
+        assert!(!declares_what_it_holds(&huge));
+        // 707 bytes hold 101 pages of seven.
+        let mut full = vec![0; 707];
+        full[..3].copy_from_slice(&[0x19, 0xFC, 101]);
+        assert!(declares_what_it_holds(&full));
+        full[2] = 102;
+        assert!(!declares_what_it_holds(&full));
+        assert!(!declares_what_it_holds(&[0x19, 0xFC, 0x80]));
+        assert!(!declares_what_it_holds(&[
+            0x19, 0xFC, 0x80, 0x80, 0x80, 0x80, 0x80, 0
+        ]));
+        // What a writer leaves, with few pages and with many.
+        for page in [500, 8_000] {
+            let file = Bytes::from(paged(20_000, page));
+            let options = ArrowReaderOptions::new();
+            let md = ArrowReaderMetadata::load(&file, options).unwrap();
+            let column = md.metadata().row_group(0).column(0);
+            let at = place(
+                column.offset_index_offset(),
+                column.offset_index_length(),
+                file.len() as u64,
+            )
+            .unwrap();
+            let index = &file[at.start as usize..at.end as usize];
+            assert!(declares_what_it_holds(index));
+            assert!(decode_offset_index(index).is_ok());
+        }
+        // In a file, the damage costs the pages and no row.
+        let mut file = paged(20_000, 1_000);
+        let md = ArrowReaderMetadata::load(&Bytes::from(file.clone()), ArrowReaderOptions::new())
+            .unwrap();
+        let at = md.metadata().row_group(0).column(0).offset_index_offset();
+        let at = usize::try_from(at.unwrap()).unwrap();
+        assert_eq!(file[at..at + 2], [0x19, 0xFC]);
+        file[at + 2..at + 7].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x07]);
+        let mut rows = open(&memory(file), &one());
+        assert_eq!(rows.page_rows_skipped, 0);
+        assert_eq!(matches_of(&mut rows), 1);
+    }
+
+    /// With the length of the file known, the indexes come from the bytes read
+    /// with the footer only if all of them are there.
+    #[test]
+    fn indexes_partly_read_with_the_footer_are_read_again() {
+        for page in [20, 40, 60, 80, 100, 150, 250, 1_000] {
+            let file = paged(60_000, page);
+            let mut io = memory(file.clone())
+                .with_declared_len(file.len() as u64)
+                .with_read_window_growth(ReadWindowGrowth::Bulk);
+            io.read_coalescing = true;
+            assert_eq!(matches_of(&mut open(&io, &one())), 1, "{page}");
+        }
+    }
+
+    /// The memory of such a helper is counted by whole chunks.
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn a_helper_with_a_memory_budget_reads_whole_groups() {
+        use crate::memory::front;
+        std::thread::spawn(|| {
+            let io = memory(paged(20_000, 1_000));
+            assert!(open(&io, &one()).page_rows_skipped > 0);
+            front::install_helper(Some(crate::memory::read::ReadBudget::for_test(1 << 28)));
+            let mut rows = open(&io, &one());
+            assert_eq!(rows.page_rows_skipped, 0);
+            assert_eq!(matches_of(&mut rows), 1);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// One ascending column, with pages of so many rows.
+    fn paged(rows: i64, page: usize) -> Vec<u8> {
+        let values = Int64Array::from_iter_values((0..rows).map(|row| row * 1_000_003));
+        let batch = RecordBatch::try_from_iter([("up", Arc::new(values) as ArrayRef)]).unwrap();
+        let properties = WriterProperties::builder()
+            .set_data_page_row_count_limit(page)
+            .set_write_batch_size(page)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    fn one() -> ScanPredicate {
+        ScanPredicate::Eq {
+            field: "up".into(),
+            value: json!(5_000_015),
+        }
+    }
+
+    fn open(io: &StorageIo, predicate: &ScanPredicate) -> ParquetRows {
+        ParquetRows::open_internal(
+            io,
+            "data",
+            &["up"],
+            RowDeletes::default(),
+            Some(predicate),
+            Box::leak(Box::new(BlockCache::new(0))),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn matches_of(rows: &mut ParquetRows) -> usize {
+        let mut found = 0;
+        while let Some(view) = rows.next_batch().unwrap() {
+            let values = &view.cols[0].i64s;
+            let live = view.live_idx.iter();
+            found += live
+                .filter(|&&row| values[row as usize] == 5_000_015)
+                .count();
+        }
+        found
     }
 
     /// The index of pages that hold next to nothing costs more than they do,
     /// and one read of an index stays within the limit of the host.
     #[test]
     fn an_index_is_not_read_at_any_price() {
-        let file = |rows: i64, page: usize| {
-            let values = Int64Array::from_iter_values((0..rows).map(|row| row * 1_000_003));
-            let batch = RecordBatch::try_from_iter([("up", Arc::new(values) as ArrayRef)]).unwrap();
-            let properties = WriterProperties::builder()
-                .set_data_page_row_count_limit(page)
-                .set_write_batch_size(page)
-                .set_dictionary_enabled(false)
-                .build();
-            let mut writer =
-                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-            writer.write(&batch).unwrap();
-            writer.into_inner().unwrap()
-        };
-        let pred = ScanPredicate::Eq {
-            field: "up".into(),
-            value: json!(5_000_015),
-        };
         for (count, page, limit, pays) in [
             (20_000, 1_000, 1 << 20, true),
             (20_000, 10, 1 << 20, false),
@@ -1158,26 +1672,10 @@ mod tests {
         ] {
             let ranges = RangeAdmission::new(4, limit).unwrap();
             let token = ReadCancellation::default().with_range_admission(&ranges);
-            let mut rows = ParquetRows::open_internal(
-                &memory(file(count, page)).with_cancellation(token),
-                "data",
-                &["up"],
-                RowDeletes::default(),
-                Some(&pred),
-                Box::leak(Box::new(BlockCache::new(0))),
-                None,
-            )
-            .unwrap();
+            let io = memory(paged(count, page)).with_cancellation(token);
+            let mut rows = open(&io, &one());
             assert_eq!(rows.page_rows_skipped > 0, pays, "{page} {limit}");
-            let mut found = 0;
-            while let Some(view) = rows.next_batch().unwrap() {
-                found += view
-                    .live_idx
-                    .iter()
-                    .filter(|&&row| view.cols[0].i64s[row as usize] == 5_000_015)
-                    .count();
-            }
-            assert_eq!(found, 1);
+            assert_eq!(matches_of(&mut rows), 1);
         }
     }
 }

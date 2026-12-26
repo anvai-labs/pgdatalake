@@ -303,27 +303,40 @@ An index decides only when it agrees with the footer. Otherwise its column keeps
 every row, or, when the places of the pages are wrong, the file is read as
 before:
 
+- the list of the pages declares no more of them than its bytes can hold;
 - the pages lie in their column one behind the other, and their rows ascend
   from 0 to the end of the group;
 - the least and the greatest bound of all pages are the exact ones of the group;
 - the null counts add up to that of the group, and a page is marked as NULLs
   alone exactly when it counts as many as it has rows.
 
-A wrong bound inside those of its group passes these checks. As for every
-statistic, trust in the writer stays a prerequisite.
+Two kinds of damage pass these checks. A wrong bound or null count of a page
+that still fits those of its group can lose rows. A wrong first row of a page
+that still ascends pairs values of different rows, and deletes apply to the
+wrong ones. Neither raises an error. As for every statistic, trust in the writer
+stays a prerequisite.
 
 The indexes often come with the footer, whose last 16 KiB are one read.
 Otherwise one read brings them, of at most 1 MiB, one sixteenth of the
 compressed payload of the projection, and the largest range the host admits.
 Pages are left out only when that saves at least half of the rows of the groups
-that are left, and when the pages wanted of each group take at most 16 MiB, as
-they are held together. Pages up to 64 KiB apart come in one read of at most
-8 MiB. Scan helpers with a memory budget read whole groups. A row keeps its
-position in the file, by which deletes apply.
+that are left. Scan helpers with a memory budget read whole groups. A row keeps
+its position in the file, by which deletes apply.
+
+The wanted rows of a group are read in windows. The pages of one window are held
+together, with the dictionaries and the bytes between the pages. The first
+window of a file takes 256 KiB, or one page of each column where that is more,
+so that a `LIMIT` or an `EXISTS` pays for little it does not use. Each later one
+may take four times as much, up to 16 MiB. A file whose least window would take
+more is read as before. A page that reaches into the next window is kept, not
+read again. Where windows would decode more than twice the wanted bytes, a group
+is one window. Pages up to 64 KiB apart come in one read of at most 8 MiB, while
+the bytes between pages exceed those of the pages by no more than 64 KiB.
 
 Rows left out this way count as pruned where a runtime join filter must not
 take a scan for an empty table. `EXPLAIN (ANALYZE)` shows them as
-`Iceberg rows skipped by page`, when there are any. On a foreign table
+`Iceberg rows skipped by page`, when there are any. A group of which no page is
+left counts under `Iceberg row groups pruned` instead. On a foreign table
 `lakehouse.rowgroup_pruning = off` turns page skipping off too.
 
 One file of 42 MB from PyArrow 27, four groups of 262,144 rows, five `bigint`
@@ -332,12 +345,13 @@ cache, a server on the same machine, the median of three runs:
 
 | Condition | GETs, no indexes | MB | ms | GETs, indexes | MB | ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| one value, ordered column | 32 | 10.5 | 32 | 8 | 0.8 | 7 |
-| 10,486 values, ordered column | 32 | 10.5 | 32 | 8 | 1.6 | 9 |
-| 104,858 values, ordered column, more than half of its group | 32 | 10.5 | 37 | 33 | 10.5 | 38 |
-| one value, roughly ordered column | 32 | 10.5 | 34 | 8 | 1.6 | 9 |
-| one value, column without order | 107 | 42.0 | 99 | 108 | 42.0 | 96 |
-| `EXISTS`, found at once | 4 | 0.17 | 4 | 5 | 0.18 | 5 |
+| one value, ordered column | 32 | 10.5 | 38 | 8 | 0.8 | 7 |
+| 10,486 values, ordered column | 32 | 10.5 | 37 | 13 | 1.6 | 12 |
+| 104,858 values, ordered column, more than half of its group | 32 | 10.5 | 44 | 33 | 10.5 | 46 |
+| one value, roughly ordered column | 32 | 10.5 | 36 | 13 | 1.6 | 9 |
+| one value, column without order | 107 | 42.0 | 105 | 108 | 42.0 | 104 |
+| `EXISTS`, found at once | 4 | 0.17 | 5 | 5 | 0.18 | 5 |
+| `LIMIT 1` of 100,000 values, ordered column | 12 | 0.8 | 10 | 8 | 0.8 | 8 |
 
 Where nothing can be left out, the read of the indexes is lost.
 

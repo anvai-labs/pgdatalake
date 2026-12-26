@@ -190,6 +190,7 @@ def main(db, directory):
         if "helpers" in modes and len(os.sched_getaffinity(0)) > 3:
             plan = sql(db, modes["helpers"] + "EXPLAIN (ANALYZE) SELECT * FROM managed_indexed WHERE step = 5")
             assert "Lakehouse Helpers Started: 0" not in plan and "Lakehouse Helpers Started" in plan, plan
+            assert "Iceberg rows skipped by page" in plan, plan
         checked = 0
         total = "count(*), sum(up), sum(near), count(gaps), min(t), max(moment)"
         for condition, leaves_out in asked:

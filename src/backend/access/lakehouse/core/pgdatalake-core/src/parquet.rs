@@ -4055,7 +4055,7 @@ impl ParquetRows {
                 });
         let page_rows_skipped = page_choice.as_ref().map_or(0, |choice| choice.skipped);
         let batches: BatchReader = if let Some((choice, mask)) = page_choice.zip(page_projection) {
-            choice.read(&ranged, mask)?
+            choice.read(&ranged, mask)
         } else if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
         } else {
