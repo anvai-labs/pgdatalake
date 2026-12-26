@@ -7,6 +7,7 @@ from decimal import Decimal
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 import unittest
@@ -41,6 +42,201 @@ class NativeResultAuditTest(unittest.TestCase):
         self.assertGreaterEqual(record["rows"], 0)
         self.assertRegex(record[digest_key], r"^[0-9a-f]{64}$")
         return record["rows"], record[digest_key]
+
+    def test_stock_cte_archive(self):
+        # Also freeze the uncompressed historical observations, including
+        # fields outside the published tables. ZIP metadata may vary.
+        with zipfile.ZipFile(HOTSPOTS / "stock-cte-demand-sf10.zip") as archive:
+            members = sorted(archive.namelist())
+            digests = b"".join(hashlib.sha256(archive.read(k)).digest() for k in members)
+            self.assertEqual(hashlib.sha256(digests).hexdigest(),
+                             "5f10393963f8bac205c039ee6843b832cb27654113142a534a7ef4ef48649337")
+
+    def fixed_cte_settings(self, row):
+        varied = {"statement_timeout", "enable_nestloop", "lakehouse.cte_pivot", "lakehouse.cte_stats_hook"}
+        return {k: v for k, v in row["settings"].items() if k not in varied}
+
+    def check_cte_observation(self, r):
+        self.assertEqual(r["status"], "ok")
+        query = (REPO / "scripts/perf/tpcds/queries99" / f"query{r['q']}.sql").read_text()
+        if r["limit"] != "orig":
+            query, count = re.subn(r"(?i)limit\s+100\s*;?\s*$",
+                                   {"full": "", "one": "LIMIT 1"}[r["limit"]], query)
+            self.assertEqual(count, 1)
+        self.assertEqual(hashlib.sha256(query.encode()).hexdigest(), r["sql_sha256"])
+        settings = {k: v[0] for k, v in r["settings"].items()}
+        self.assertEqual(settings["lakehouse.stats_source"], "dynamic")
+        self.assertEqual(settings["lakehouse.cte_predicate_pushdown"], "off")
+        self.assertEqual(settings["lakehouse.cte_pivot"], "on" if "pivot" in r["arm"] else "off")
+        self.assertEqual(settings.get("lakehouse.cte_stats_hook"),
+                         None if r["label"] in ("baseline", "base", "fix") or r["arm"] == "native"
+                         else "on" if "stats" in r["arm"] else "off")
+        cap = 30 if r["mode"] == "plan" else 180 if r["arm"] == "native" else 120
+        self.assertEqual((r["cap"], settings["statement_timeout"]), (cap, str(cap * 1000)))
+        self.assertEqual(settings["lakehouse.plan_rows_scale"], "1")
+        self.assertEqual(settings["work_mem"], "262144")
+        self.assertEqual(settings["max_parallel_workers_per_gather"], "2")
+        self.assertEqual(settings["jit"], "off")
+        self.assertEqual(settings["enable_nestloop"], "off" if r["arm"] == "native" else "on")
+
+    def cte_times(self, runs):
+        times = sorted(r["wall_s"] for r in runs)
+        self.assertEqual(len(times), 3)
+        return f"{times[1]:.4f} ({times[0]:.4f}–{times[2]:.4f})"
+
+    def test_stock_cte_full_demand(self):
+        # Read the historical experiment as data. Never install its prototype.
+        with zipfile.ZipFile(HOTSPOTS / "stock-cte-demand-sf10.zip") as archive:
+            meta = json.loads(archive.read("manifest.json"))
+            rows = [json.loads(line) for line in archive.read("observations.jsonl").splitlines()]
+            self.assertEqual(hashlib.sha256(archive.read("candidate.patch")).hexdigest(),
+                             meta["patch_sha256"])
+        self.assertEqual(meta["inputs_sha256"],
+                         "363d63245ea58e15e2ef87cb4281650d4eecc5ba5ead0f0fbb99d6bb99cfb91e")
+        # All five identities from the immutable native receipt linked in the report,
+        # including snapshot_schema_id, which the earlier pivot receipt omits.
+        pins = json.dumps(meta["pins"], sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(pins).hexdigest(),
+                         "0989fae0a74d1ba11adf6fb8c50a7763ec683836866d2ca51b9e3d8f296fe684")
+        prior = read_json(HOTSPOTS / "stock-cte-sf10.json")
+        for name, identity in prior["pins"].items():
+            for key, value in identity.items():
+                self.assertEqual(meta["pins"][name][key], value)
+        controls = ("default", "stats", "pivot", "pivotstats")
+        for r in rows:
+            self.check_cte_observation(r)
+            self.assertEqual(self.fixed_cte_settings(r), self.fixed_cte_settings(rows[0]))
+            if r["mode"] != "plan":
+                self.assertEqual(r["limit"], "full")
+        matrix = [r for r in rows if r["label"] == "matrix"]
+        self.assertEqual(len(matrix), 40)
+        for q in (2, 4, 11, 78):
+            for limit in (("orig",) if q == 2 else ("orig", "full", "one")):
+                plans = [r for r in matrix if r["q"] == q and r["limit"] == limit]
+                self.assertEqual([r["arm"] for r in plans], list(controls))
+                for r in plans:
+                    self.assertEqual(r["mode"], "plan")
+                    self.assertEqual(r["stats_applied"] > 0, q != 2 and "stats" in r["arm"])
+                    if q == 2:
+                        self.assertEqual(r["nodes"], plans[0]["nodes"])
+                        self.assertEqual(r["cost"], plans[0]["cost"])
+
+        report = (HOTSPOTS / "stock-cte-demand-sf10.md").read_text()
+        for q, actual, estimates in [(4, 637, [138524292970400, 189]),
+                                     (11, 4274, [5458501107, 1202]), (78, 4451, [48, 12])]:
+            obs = [r for r in rows if r["q"] == q]
+            runs = [r for r in obs if r["mode"] == "run"]
+            native, = [r for r in runs if r["arm"] == "native"]
+            self.assertEqual(native["rows"], actual)
+            self.assertRegex(native["sequence"], r"^[0-9a-f]{64}$")
+            for r in runs:
+                self.assertEqual(self.result(r), self.result(native))
+                self.assertEqual(r["types"], native["types"])
+                self.assertEqual(r["sequence"], native["sequence"])
+            pair = ["pivot", "pivotstats"] if q == 11 else ["pivotstats", "pivot"]
+            order = [r["arm"] for r in runs if r["arm"] != "native" and r["label"] in ("exec", "pairs")]
+            self.assertEqual(order, pair + pair[::-1] + pair)
+            timings, blocks, producers = [], [], set()
+            for arm, estimate in zip(("pivot", "pivotstats"), estimates):
+                timings.append(self.cte_times(r for r in runs if r["label"] in ("exec", "pairs")
+                                              and r["arm"] == arm))
+                profile, = [r for r in obs if r["mode"] == "analyze"
+                            and r["label"] == "exec" and r["arm"] == arm]
+                # The producer uses hash joins. Only consumers have merge joins.
+                join = next(n for n in profile["nodes"] if n["Node Type"] == "Merge Join")
+                self.assertEqual((join["Plan Rows"], join["Actual Rows"], join["Actual Loops"]),
+                                 (estimate, actual, 1))
+                root = profile["nodes"][0]
+                producer, = [n for n in profile["nodes"] if n.get("Parent Relationship") == "InitPlan"]
+                self.assertEqual(producer["Actual Loops"], 1)
+                producers.add((producer["Plan Rows"], producer["Actual Rows"]))
+                self.assertEqual(profile["temp_writes"], root["Temp Written Blocks"])
+                self.assertEqual(profile["temp_reads"], root["Temp Read Blocks"])
+                blocks.append(f"{profile['temp_reads']:,} / {profile['temp_writes']:,}")
+            (planned, produced), = producers
+            self.assertIn(f"| {q} | {planned:,} | {produced:,.0f} | {blocks[0]} | {blocks[1]} |", report)
+            self.assertIn(f"| {q} | {actual:,} | {estimates[0]:,} | {estimates[1]:,} | "
+                          f"{timings[0]} | {timings[1]} |", report)
+
+    def test_stock_cte_filter_controls(self):
+        with zipfile.ZipFile(HOTSPOTS / "stock-cte-demand-sf10.zip") as archive:
+            meta = json.loads(archive.read("manifest.json"))
+            for name in ("filter", "combined"):
+                self.assertEqual(hashlib.sha256(archive.read(name + ".patch")).hexdigest(),
+                                 meta[name + "_patch_sha256"])
+            controls = [json.loads(line) for line in archive.read("date-plans.jsonl").splitlines()]
+            confirm = [json.loads(line) for line in archive.read("confirm.jsonl").splitlines()]
+            observations = [json.loads(line) for line in archive.read("observations.jsonl").splitlines()]
+        full, = [r for r in observations if r["q"] == 78 and r["arm"] == "native"]
+        orig, = [r for r in confirm if r["arm"] == "native"]
+        self.assertEqual((orig["limit"], orig["sql_sha256"], orig["rows"]), ("orig", sql_hash(78), 100))
+        self.assertEqual(len(confirm), 35)
+        for demand in ("orig", "full"):
+            self.assertEqual([r["label"] for r in confirm if r["mode"] == "run" and
+                              r["arm"] != "native" and r["limit"] == demand],
+                             ["base", "fix", "fix", "base", "base", "fix"] + ["both"] * 3)
+
+        query = (REPO / "scripts/perf/tpcds/queries99/query78.sql").read_text()
+        diagnostic = re.sub(r"(?i)limit\s+100\s*;?\s*$", "", query)
+        without, count = re.subn(r"(?m)^   and d_year in \(1999,1999\+1\)\n", "", diagnostic)
+        self.assertEqual(count, 2)
+        self.assertEqual([r["pivot"] for r in controls], [False, True] * 2)
+        aliases = ("date_dim", "date_dim_1")
+        original = [f"({a}.d_year = ANY ('{{1999,2000}}'::bigint[]))" for a in aliases]
+        pushed = [f"(({a}.d_year = 1999) OR ({a}.d_year = 2000))" for a in aliases]
+        repeated = [f"({left} AND {right})" for left, right in zip(original, pushed)]
+        for r, sql, estimate, predicates in zip(controls, (diagnostic, diagnostic, without, without),
+                                               (426, 4, 42970, 425), (original, repeated, [None] * 2, pushed)):
+            self.assertEqual(r["sql_sha256"], hashlib.sha256(sql.encode()).hexdigest())
+            self.assertEqual([n.get("Filter") for n in r["date"]], predicates)
+            for node in r["date"]:
+                self.assertEqual((node["Node Type"], node["Relation Name"], node["Plan Rows"]),
+                                 ("Foreign Scan", "date_dim", estimate))
+        report = (HOTSPOTS / "stock-cte-demand-sf10.md").read_text()
+        for r in confirm:
+            self.check_cte_observation(r)
+            self.assertEqual(self.fixed_cte_settings(r), self.fixed_cte_settings(full))
+            if r["q"] == 78 and r["mode"] in ("plan", "analyze"):
+                self.assertEqual(r["date_filters"], repeated if r["label"] == "base" else original)
+            if r["mode"] == "run":
+                ref = {"orig": orig, "full": full}[r["limit"]]
+                for key in ("types", "rows", "sequence", "digest", "sql_sha256"):
+                    self.assertEqual(r[key], ref[key])
+        for label, title in [("base", "Release"), ("fix", "Skip duplicate"),
+                             ("both", "Skip duplicate and estimate key")]:
+            obs = [r for r in confirm if r["label"] == label and r["q"] == 78]
+            self.assertEqual(Counter(r["limit"] for r in obs if r["mode"] == "run"),
+                             {"orig": 3, "full": 3})
+            self.assertCountEqual([r["limit"] for r in obs if r["mode"] == "plan"],
+                                  ["orig", "full", "one"])
+            profile, = [r for r in obs if r["mode"] == "analyze"]
+            self.assertEqual(profile["limit"], "full")
+            self.assertEqual(profile["sql_sha256"], full["sql_sha256"])
+            scans = [n for n in profile["nodes"] if n.get("Relation Name") == "date_dim"]
+            self.assertEqual(len(scans), 2)
+            date_estimate = 4 if label == "base" else 426
+            for scan in scans:
+                self.assertEqual((scan["Node Type"], scan["Plan Rows"], scan["Actual Rows"],
+                                  scan["Actual Loops"]), ("Foreign Scan", date_estimate, 243.67, 3))
+            producer, = [n for n in profile["nodes"] if n.get("Parent Relationship") == "InitPlan"]
+            self.assertEqual(producer["Actual Rows"], 454585)
+            self.assertEqual(producer["Plan Rows"], 321 if label == "base" else 33210)
+            self.assertEqual(producer["Actual Loops"], 1)
+            root = profile["nodes"][0]
+            join = next(n for n in profile["nodes"] if n["Node Type"] == "Merge Join")
+            self.assertEqual((join["Actual Rows"], join["Actual Loops"]), (full["rows"], 1))
+            self.assertEqual((root["Plan Rows"], root["Actual Rows"]), (join["Plan Rows"], full["rows"]))
+            self.assertEqual(profile["temp_writes"], root["Temp Written Blocks"])
+            self.assertIn(f"| {title} | {date_estimate} | {producer['Plan Rows']:,} | "
+                          f"{join['Plan Rows']:,} | {profile['temp_writes']:,} |", report)
+            times = [self.cte_times(r for r in obs if r["mode"] == "run" and r["limit"] == demand)
+                     for demand in ("orig", "full")]
+            row = "Both, separate series" if label == "both" else title
+            self.assertIn(f"| {row} | {times[0]} | {times[1]} |", report)
+            for r in obs:
+                self.assertEqual(r["arm"], "pivotstats" if label == "both" else "pivot")
+                if r["mode"] == "plan":
+                    self.assertEqual(r["stats_applied"] > 0, label == "both")
 
     def test_stock_sf10_grouped_cte_comparison(self):
         record = read_json(HOTSPOTS / "stock-cte-sf10.json")
