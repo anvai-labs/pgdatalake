@@ -22,9 +22,12 @@ records:
   under either setting (module 06d, Limitation); a query that disproves its
   arm is recorded ``ARM_INVALID``.
 - ``samples``: one timed execution, then, when that finished under
-  ``--adaptive-under`` seconds, one unrecorded warm-up and samples to
+  ``--adaptive-under`` seconds, one warm-up outside the sample count and samples to
   ``--samples-max``; otherwise the one. A pair gives a query the same count
   in both arms.
+- ``attempts``: execution outcomes including failures, warm-ups and the
+  first attempt before a retry. Samples keep both multiset and fetch-order
+  hashes. Only the multiset is compared automatically.
 - ``execution``: the per-backend origin ledger (all seven columns), the
   instance-wide delta (Gather workers included) and what the instance saw
   beyond this backend, beside the workers planned; the catalog requests of
@@ -61,7 +64,7 @@ import time
 from pathlib import Path
 
 import aws_cost
-from pinned_receipt import result_digest
+from pinned_receipt import result_fingerprints
 from read_policy_preference import S3Usage, s3_cost_usd
 from sweep99 import query_files
 
@@ -75,8 +78,13 @@ ORIGIN_SQL = ("SELECT head_gets, whole_gets, whole_bytes, range_gets, range_byte
 REQUEST_SQL = "SELECT lakehouse.request_stats()::text"
 SETTINGS_SQL = ("SELECT name, setting, source FROM pg_settings WHERE name = ANY(%s) "
                 "ORDER BY name")
+# Missing from pg_settings after loading the module is distinct from off.
+REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predicate_pushdown",
+            "lakehouse.cte_stats_hook", "lakehouse.group_estimates", "lakehouse.grouped_membership",
+            "lakehouse.nestloop_guard", "lakehouse.join_count_estimates",
+            "lakehouse.join_count_session", "lakehouse.join_count_capture")
 # Settings that change timings or plans; recorded once per arm.
-SETTINGS = ("work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
+SETTINGS = (*REWRITES, "work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
             "lakehouse.instance_cache", "lakehouse.instance_cache_memory", "lakehouse.instance_cache_dirs",
@@ -285,6 +293,7 @@ class Arm:
             raise ValueError(f"arm {self.name}: source must be dynamic or recorded")
         self.conn = self.cur = None
         self.settings = {}
+        self.before_planning = None
 
     def open(self, dsn):
         import psycopg2
@@ -295,6 +304,7 @@ class Arm:
         self.cur = self.conn.cursor()
         # The planner hooks exist in a backend only once the library is loaded.
         self.cur.execute("SELECT left(lakehouse.version(), 1)")
+        self.before_planning = "lakehouse.version()"
         for statement in self.set_statements:
             self.cur.execute(statement)
         self.cur.execute(SETTINGS_SQL, (list(SETTINGS),))
@@ -316,6 +326,8 @@ class Arm:
         statements = [s if not s.lower().startswith("set lakehouse.instance_cache_dirs ")
                       else "SET lakehouse.instance_cache_dirs (see settings)" for s in self.set_statements]
         return {"settings": self.settings, "statements": statements, "source": self.source,
+                "before_planning": self.before_planning,
+                "unavailable_rewrites": [name for name in REWRITES if name not in self.settings],
                 "pid": getattr(self, "pid", None)}
 
     def close(self):
@@ -366,23 +378,24 @@ class Arm:
 # ------------------------------------------------------------------- measuring
 
 def timed_execution(arm, sql):
-    """One timed execution: a sample (wall seconds, rows, digest) or a
-    failure ('timeout' or 'error', its message)."""
+    """Time execute and fetch. Return fingerprints or failure details outside the timer."""
     t0 = time.perf_counter()
     try:
         arm.cur.execute(sql)
         rows = arm.cur.fetchall()
     except Exception as e:      # noqa: BLE001 - every failure is a recorded outcome
-        reason = "timeout" if getattr(e, "pgcode", None) == TIMEOUT_SQLSTATE else "error"
-        return reason, str(e)[:200]
+        wall = time.perf_counter() - t0
+        state = getattr(e, "pgcode", None)
+        reason = "timeout" if state == TIMEOUT_SQLSTATE else "error"
+        return reason, str(e)[:200], wall, state
     wall = time.perf_counter() - t0
-    count, digest = result_digest(rows)
-    return wall, count, digest
+    return wall, *result_fingerprints(rows)
 
 
 def sample_of(outcome):
     """A sample as it is recorded; the digest's calculation is outside the timer."""
-    return {"wall_s": round(outcome[0], 3), "rows": outcome[1], "digest": outcome[2]}
+    return {"wall_s": round(outcome[0], 3), "rows": outcome[1], "digest": outcome[2],
+            "sequence_digest": outcome[3]}
 
 
 def failed(outcome):
@@ -445,12 +458,25 @@ def measure(arm, sql, opts, samples_for=None):
             rec["status"] = f"ARM_INVALID: session is on {rec['source']}, not {arm.source}"
             return rec
 
-    # ---- samples
+    # Keep attempt history across ledger resets. Only successful timed samples
+    # participate in the existing summary and multiset comparison.
+    rec["attempts"] = []
+
+    def attempt(phase, cap):
+        outcome = timed_execution(arm, sql)
+        error = failed(outcome)
+        rec["attempts"].append({
+            "phase": phase, "cap_s": cap, "status": outcome[0] if error else "ok",
+            "wall_s": round(outcome[2] if error else outcome[0], 3),
+            "sqlstate": outcome[3] if error else None,
+        })
+        return outcome
+
     arm.timeout(opts.cap)
     arm.reset()
     before_execution = dict(s1)
     attempts = 1
-    sample = timed_execution(arm, sql)
+    sample = attempt("sample", opts.cap)
     if failed(sample) and sample[0] == "timeout" and opts.retry_cap > opts.cap:
         # Preserve the first attempt for billing before resetting the sample ledger.
         first = optional_origin(arm)
@@ -462,7 +488,7 @@ def measure(arm, sql, opts, samples_for=None):
         arm.reset()
         rec["retried_at"] = opts.retry_cap
         attempts = 1
-        sample = timed_execution(arm, sql)
+        sample = attempt("retry", opts.retry_cap)
     if failed(sample):
         rec["status"] = f"{'TIMEOUT' if sample[0] == 'timeout' else 'RUN_FAIL'}: {sample[1]}"
     if rec["status"] == "ok" and "retried_at" in rec:
@@ -476,12 +502,12 @@ def measure(arm, sql, opts, samples_for=None):
         rec["samples"].append(sample_of(sample))
         for _ in range(warmups):
             attempts += 1
-            if failed(timed_execution(arm, sql)):
+            if failed(attempt("warmup", opts.cap)):
                 break
             rec["warmups"] += 1
         for _ in range(further):
             attempts += 1
-            more = timed_execution(arm, sql)
+            more = attempt("sample", opts.cap)
             if failed(more):
                 rec["status"] = f"RUN_FAIL: {more[1]}"
                 break

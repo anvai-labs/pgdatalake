@@ -73,8 +73,9 @@ class SampleRecordTests(unittest.TestCase):
     crashed summarizing tuples by name)."""
 
     def test_a_timed_outcome_is_a_sample_and_a_failure_is_not(self):
-        sample = sample_of((1.23456, 100, "ab" * 32))
-        self.assertEqual(sample, {"wall_s": 1.235, "rows": 100, "digest": "ab" * 32})
+        sample = sample_of((1.23456, 100, "ab" * 32, "cd" * 32))
+        self.assertEqual(sample, {"wall_s": 1.235, "rows": 100, "digest": "ab" * 32,
+                                  "sequence_digest": "cd" * 32})
         self.assertFalse(failed((1.0, 100, "ab" * 32)))
         self.assertTrue(failed(("timeout", "canceling statement due to statement timeout")))
         self.assertTrue(failed(("error", "relation does not exist")))
@@ -218,6 +219,10 @@ class ArmSpecTests(unittest.TestCase):
         # Simulate pg_settings returning only the names the arm requested.
         policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
                   "lakehouse.manifest_validation_concurrency": ["4", "session"]}
+        for name in ("cte_pivot", "cte_predicate_pushdown", "group_estimates", "agg_pullup",
+                     "join_count_estimates", "join_count_session", "join_count_capture", "nestloop_guard"):
+            policy["lakehouse." + name] = ["off", "default"]
+        policy["lakehouse.grouped_membership"] = ["auto", "default"]
         policy["lakehouse.instance_cache_memory"] = ["524288", "default"]
         policy["lakehouse.disk_cache_max_bytes"] = ["4194304", "default"]
         policy["lakehouse.instance_cache_dirs"] = ["/private/dir:32GiB", "configuration file"]
@@ -231,6 +236,10 @@ class ArmSpecTests(unittest.TestCase):
             arm.open("fixture")
         policy["lakehouse.instance_cache_dirs"][0] = "configured:32GiB"
         self.assertEqual(arm.settings, policy)
+        self.assertIn("lakehouse.cte_stats_hook", SETTINGS)
+        self.assertEqual(arm.identity()["unavailable_rewrites"], ["lakehouse.cte_stats_hook"])
+        self.assertEqual(arm.identity()["settings"]["lakehouse.cte_pivot"], ["off", "default"])
+        self.assertEqual(arm.identity()["before_planning"], "lakehouse.version()")
 
     def test_the_source_and_the_session_settings_come_apart(self):
         arm = Arm("recorded|source=recorded|lakehouse.stats_source=recorded|work_mem=64MB")
@@ -476,6 +485,35 @@ def _opts(**overrides):
 
 
 class MeasureAndPairTests(unittest.TestCase):
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_reordered_rows_keep_bag_and_change_sequence_without_reexecution(self):
+        rows = [(2,), (1,), (1,)]
+        arms = [_FakeArm("a", "dynamic", rows=rows), _FakeArm("b", "dynamic", rows=rows[::-1])]
+        a, b = [measure(arm, "SELECT 1", _opts(samples_max=1))["samples"][0] for arm in arms]
+        self.assertEqual(a["digest"], b["digest"])
+        self.assertEqual(a["sequence_digest"], hashlib.sha256(b"[2]\n[1]\n[1]\n").hexdigest())
+        self.assertNotEqual(a["sequence_digest"], b["sequence_digest"])
+        self.assertEqual([arm.query_executions for arm in arms], [1, 1])
+
+    @mock.patch("tpcds_sweep.time.sleep", lambda _: None)
+    def test_execution_error_keeps_state_without_retry_or_partial_sample(self):
+        arm = _FakeArm("a", "dynamic")
+        execute = arm.execute
+
+        class ReadError(Exception):
+            pgcode = "58030"
+
+        def fail_query(sql, params=None):
+            if sql == "SELECT 1":
+                raise ReadError("read failed")
+            return execute(sql, params)
+
+        arm.execute = fail_query
+        record = measure(arm, "SELECT 1", _opts())
+        self.assertEqual(record["samples"], [])
+        self.assertEqual([(a["status"], a["sqlstate"]) for a in record["attempts"]],
+                         [("error", "58030")])
+
     def test_both_runners_freeze_the_selected_source_before_the_first_arm(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -536,6 +574,11 @@ class MeasureAndPairTests(unittest.TestCase):
         rec = measure(arm, "SELECT 1", _opts(cap=10, retry_cap=30), samples_for=(1, 2))
         self.assertEqual(rec["status"], "ok")
         self.assertEqual(rec["retried_at"], 30)
+        self.assertEqual([(a["phase"], a["cap_s"], a["status"]) for a in rec["attempts"]],
+                         [("sample", 10, "timeout"), ("retry", 30, "ok")])
+        self.assertEqual(rec["attempts"][0]["sqlstate"], "57014")
+        self.assertGreaterEqual(rec["attempts"][0]["wall_s"], 0)
+        self.assertEqual(rec["attempts"][1]["wall_s"], rec["samples"][0]["wall_s"])
         self.assertEqual(len(rec["samples"]), 1)
         self.assertEqual(rec["warmups"], 0)
         self.assertEqual(arm.query_executions, 2)       # 1 timed-out + 1 retried, no further samples
@@ -597,6 +640,8 @@ class MeasureAndPairTests(unittest.TestCase):
         self.assertEqual(rec["status"], "ok")
         self.assertEqual((len(rec["samples"]), rec["warmups"], rec["executions"]), (3, 0, 4))
         self.assertEqual(rec["execution"]["origin"]["range_gets"], 8)
+        self.assertEqual([(a["phase"], a["status"]) for a in rec["attempts"]],
+                         [("sample", "ok"), ("warmup", "timeout"), ("sample", "ok"), ("sample", "ok")])
         row = sweep_rows("c", 1, "SELECT 1", "dynamic", rec)
         self.assertEqual(row["range_get"], 2.0)
 

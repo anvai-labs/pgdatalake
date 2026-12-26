@@ -148,6 +148,31 @@ The stock and fork FDWs exercise optional-estimate fallback on a pinned mixed-fo
 
 `lakehouse.column_stats_view(regclass)` returns one row per attribute whose field reported metrics: the type code, the counts with their coverage, and the bounds rendered through the attribute's own output function. It reaches the table's origin as `lakehouse.scan_files` does, so `EXECUTE` is revoked from `PUBLIC`, and it requires `SELECT` on the table besides: the counts and bounds describe the table's rows. An unavailable fetch is logged at `DEBUG1`.
 
+### Planner evidence in a sweep
+
+The [sweep](../../../scripts/perf/tpcds_sweep.py) calls `lakehouse.version()`
+before planning in each connection. Its arm identity records this step and
+the settings and sources visible in `pg_settings` after session overrides.
+`unavailable_rewrites` lists tracked planner switches absent from that view.
+This separates an unavailable hook from a registered switch set to off.
+The plan must still show that a rewrite fired. Check lazy first use separately.
+
+For paired and diagnostic runs, `attempts` records each sample, warm-up and
+retry with the cap, elapsed fetch time, status and SQLSTATE when available.
+The sweep retains the first timeout even if its retry succeeds. Its timeout
+classification uses SQLSTATE 57014, which can also mean a user cancellation.
+The execution ledger and its divisor still start at the last reset. The
+cost ledger includes the pre-retry attempt when measured. Keep attempts
+separate from EXPLAIN, the later analyzed execution and successful samples.
+
+Each successful sample retains its typed multiset `digest` and adds a
+`sequence_digest` over the same encoded rows in fetch order. Both hashes
+are computed after timing. Use sequence equality against the native
+reference for a total order. For partial orders, check the ordered groups
+and admissible boundary ties separately. The sweep's automatic comparison
+still uses the multiset alone. Neither hash proves that the two arms used
+the same input pins.
+
 ## Tests
 
 `fdw-dynamic-stats-check.py` builds a twenty-file table of one day per file and pins:

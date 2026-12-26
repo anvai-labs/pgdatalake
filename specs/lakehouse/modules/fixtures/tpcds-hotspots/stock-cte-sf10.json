@@ -1,0 +1,770 @@
+{
+  "build": "9d2def8dfb93431f362cda7e278e8d21eec314af",
+  "module_sha256": "e1ad9966390a92693ca34418979c38e9d434db8bf3548baf7d17d199e8fc2478",
+  "postgres": "19.0",
+  "extension": "0.1-fdw",
+  "scale": "SF10",
+  "pins": {
+    "customer": {
+      "metadata_location_sha256": "abd7873067002db42b70512c92965c08448c1af9a6aa737f3393dfcac58e14a4",
+      "schema_id": 0,
+      "snapshot_id": "4729625969012059599",
+      "uuid": "01a1f6c8-aba8-72fc-8ebc-d6531a708138"
+    },
+    "date_dim": {
+      "metadata_location_sha256": "d6c5d4986a1bd91af48f98adf64c2712136f0c408df9cb1c79a10dd04eeef894",
+      "schema_id": 0,
+      "snapshot_id": "4331476042592330844",
+      "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60"
+    },
+    "catalog_sales": {
+      "metadata_location_sha256": "0e32baf43964da39a7ec9692448666d89288e4db9387c9b2f50e9f99da131fb6",
+      "schema_id": 0,
+      "snapshot_id": "1016580327535227548",
+      "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48"
+    },
+    "store_sales": {
+      "metadata_location_sha256": "5bf20c11b26fd279138853dcc87d30c5857cd292cadb0918c695f14ccdf09a6b",
+      "schema_id": 0,
+      "snapshot_id": "4463670873295696396",
+      "uuid": "01a1f6c8-e619-77b6-84ff-0cffc3b86af7"
+    },
+    "web_sales": {
+      "metadata_location_sha256": "24f671ea185d555eeb04c07ad52af5c2b3eb1838f4d5fa21b572114cfb0f8535",
+      "schema_id": 0,
+      "snapshot_id": "9170420233320273276",
+      "uuid": "01a1f6c8-d60c-734c-9781-300bd536aecd"
+    }
+  },
+  "queries": {
+    "4": {
+      "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+      "default": {
+        "samples": [
+          {
+            "status": "timeout",
+            "cap_s": 90,
+            "wall_s": 90.2148,
+            "load": 2.87841796875,
+            "sqlstate": "57014"
+          }
+        ],
+        "plan": {
+          "node_counts": {
+            "Limit": 1,
+            "Append": 1,
+            "Aggregate": 6,
+            "Gather Merge": 1,
+            "Sort": 2,
+            "Hash Join": 6,
+            "Foreign Scan": 9,
+            "Hash": 6,
+            "Gather": 2,
+            "Nested Loop": 5,
+            "CTE Scan": 6
+          },
+          "filtered_aggregates": false,
+          "max_join": 1146031,
+          "root_cost": 5994287.37,
+          "cap_s": 30,
+          "wall_s": 0.1924
+        }
+      },
+      "pivot": {
+        "samples": [
+          {
+            "status": "ok",
+            "cap_s": 90,
+            "wall_s": 16.493,
+            "load": 2.8994140625,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92",
+            "sequence_digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92"
+          },
+          {
+            "status": "ok",
+            "cap_s": 90,
+            "wall_s": 16.2766,
+            "load": 6.84521484375,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92",
+            "sequence_digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92"
+          },
+          {
+            "status": "ok",
+            "cap_s": 90,
+            "wall_s": 13.578,
+            "load": 5.62646484375,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92",
+            "sequence_digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92"
+          }
+        ],
+        "plan": {
+          "node_counts": {
+            "Limit": 1,
+            "Aggregate": 4,
+            "Merge Append": 1,
+            "Subquery Scan": 3,
+            "Gather Merge": 3,
+            "Sort": 3,
+            "Hash Join": 6,
+            "Foreign Scan": 9,
+            "Hash": 6,
+            "Incremental Sort": 1,
+            "Merge Join": 5,
+            "CTE Scan": 6,
+            "Materialize": 5
+          },
+          "filtered_aggregates": true,
+          "max_join": 140821489951070,
+          "root_cost": 3592841691.49,
+          "cap_s": 30,
+          "wall_s": 0.1781
+        },
+        "analyze": {
+          "status": "ok",
+          "cap_s": 90,
+          "wall_s": 13.6264,
+          "execution_ms": 13462.201,
+          "temp_writes": 250377,
+          "temp_reads": 126949,
+          "planning_ms": 172.996,
+          "joins_and_cte_scans": [
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 108623,
+              "Actual Rows": 3588852.33,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 113742,
+              "Actual Rows": 3675322.33,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 58962,
+              "Actual Rows": 1901371.0,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 59257,
+              "Actual Rows": 1906142.33,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 29750,
+              "Actual Rows": 962000.67,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 29757,
+              "Actual Rows": 962114.0,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 140821489951070,
+              "Actual Rows": 101.0,
+              "Actual Loops": 1,
+              "Rows Removed by Join Filter": 43
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 3701040,
+              "Actual Rows": 30496.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 47123,
+              "Actual Rows": 49362.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 15708,
+              "Actual Rows": 49252.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 22829497758,
+              "Actual Rows": 396.0,
+              "Actual Loops": 1,
+              "Rows Removed by Join Filter": 337
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 3701040,
+              "Actual Rows": 17178.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 15708,
+              "Actual Rows": 36357.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 47123,
+              "Actual Rows": 37655.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 3701040,
+              "Actual Rows": 3625.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 15708,
+              "Actual Rows": 16864.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 47123,
+              "Actual Rows": 17271.0,
+              "Actual Loops": 1
+            }
+          ]
+        }
+      },
+      "native": {
+        "samples": [
+          {
+            "status": "ok",
+            "cap_s": 150,
+            "wall_s": 19.0278,
+            "load": 6.8896484375,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92",
+            "sequence_digest": "5564351336df22791c64df4dc46b88a562e8a66a91e57859e6874310215d4d92"
+          }
+        ],
+        "plan": {
+          "node_counts": {
+            "Limit": 1,
+            "Append": 1,
+            "Aggregate": 6,
+            "Gather Merge": 1,
+            "Sort": 2,
+            "Hash Join": 11,
+            "Seq Scan": 9,
+            "Hash": 11,
+            "Gather": 2,
+            "CTE Scan": 6
+          },
+          "filtered_aggregates": false,
+          "max_join": 1144844,
+          "root_cost": 4969865.87,
+          "cap_s": 30,
+          "wall_s": 0.0042
+        }
+      }
+    },
+    "11": {
+      "sql_sha256": "db89ac8c3f05007716aa62b907ea10de589987d51803bd09300e22fb192fde80",
+      "pivot": {
+        "samples": [
+          {
+            "status": "ok",
+            "cap_s": 90,
+            "wall_s": 9.6598,
+            "load": 2.77294921875,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1",
+            "sequence_digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1"
+          },
+          {
+            "status": "ok",
+            "cap_s": 90,
+            "wall_s": 7.138,
+            "load": 5.99267578125,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1",
+            "sequence_digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1"
+          },
+          {
+            "status": "ok",
+            "cap_s": 90,
+            "wall_s": 7.0693,
+            "load": 5.59375,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1",
+            "sequence_digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1"
+          }
+        ],
+        "plan": {
+          "node_counts": {
+            "Limit": 1,
+            "Aggregate": 3,
+            "Merge Append": 1,
+            "Subquery Scan": 2,
+            "Gather Merge": 2,
+            "Sort": 2,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Incremental Sort": 1,
+            "Merge Join": 3,
+            "CTE Scan": 4,
+            "Materialize": 3
+          },
+          "filtered_aggregates": true,
+          "max_join": 5520048775,
+          "root_cost": 2289605.16,
+          "cap_s": 30,
+          "wall_s": 0.1157
+        },
+        "analyze": {
+          "status": "ok",
+          "cap_s": 90,
+          "wall_s": 7.2313,
+          "execution_ms": 7098.202,
+          "temp_writes": 143062,
+          "temp_reads": 96984,
+          "planning_ms": 129.45,
+          "joins_and_cte_scans": [
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 108623,
+              "Actual Rows": 3563874.67,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 113742,
+              "Actual Rows": 3650011.33,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 29750,
+              "Actual Rows": 953633.67,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Hash Join",
+              "Plan Rows": 29757,
+              "Actual Rows": 953749.33,
+              "Actual Loops": 3
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 5520048775,
+              "Actual Rows": 101.0,
+              "Actual Loops": 1,
+              "Rows Removed by Join Filter": 81
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 1819898,
+              "Actual Rows": 4021.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 33044,
+              "Actual Rows": 6502.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 11015,
+              "Actual Rows": 6400.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "Merge Join",
+              "Plan Rows": 1819898,
+              "Actual Rows": 486.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 11015,
+              "Actual Rows": 2246.0,
+              "Actual Loops": 1
+            },
+            {
+              "Node Type": "CTE Scan",
+              "Plan Rows": 33044,
+              "Actual Rows": 2218.0,
+              "Actual Loops": 1
+            }
+          ]
+        }
+      },
+      "default": {
+        "samples": [
+          {
+            "status": "timeout",
+            "cap_s": 90,
+            "wall_s": 90.1314,
+            "load": 2.888671875,
+            "sqlstate": "57014"
+          }
+        ],
+        "plan": {
+          "node_counts": {
+            "Limit": 1,
+            "Append": 1,
+            "Aggregate": 4,
+            "Gather Merge": 1,
+            "Sort": 2,
+            "Hash Join": 4,
+            "Foreign Scan": 6,
+            "Hash": 4,
+            "Gather": 1,
+            "Nested Loop": 3,
+            "CTE Scan": 4
+          },
+          "filtered_aggregates": false,
+          "max_join": 1146031,
+          "root_cost": 4231681.76,
+          "cap_s": 30,
+          "wall_s": 0.1333
+        }
+      },
+      "native": {
+        "samples": [
+          {
+            "status": "ok",
+            "cap_s": 150,
+            "wall_s": 55.2273,
+            "load": 4.20166015625,
+            "rows": 100,
+            "types": [
+              25,
+              25,
+              25,
+              25
+            ],
+            "digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1",
+            "sequence_digest": "128fbec18ae615ecaf5da7e00ea4c711ca31ad30d32c54f5bc9868cff0bd28e1"
+          }
+        ],
+        "plan": {
+          "node_counts": {
+            "Limit": 1,
+            "Append": 1,
+            "Aggregate": 4,
+            "Gather Merge": 1,
+            "Sort": 2,
+            "Hash Join": 7,
+            "Seq Scan": 6,
+            "Hash": 7,
+            "Gather": 1,
+            "CTE Scan": 4
+          },
+          "filtered_aggregates": false,
+          "max_join": 1144844,
+          "root_cost": 3403532.17,
+          "cap_s": 30,
+          "wall_s": 0.0017
+        }
+      }
+    }
+  },
+  "timed_order": [
+    "11/pivot",
+    "11/default",
+    "4/default",
+    "4/pivot",
+    "11/native",
+    "4/native",
+    "4/pivot",
+    "11/pivot",
+    "11/pivot",
+    "4/pivot"
+  ],
+  "missing": [
+    "physical GET, HEAD, LIST and retry attempts",
+    "object bytes",
+    "launch lifetime and resource price"
+  ],
+  "cache_condition": "uncontrolled",
+  "native_input_receipt_sha256": "5abd7ee52a0276a4c71ccb6f49b225c346a5e2a3bca610c0123ec88869d78b84",
+  "overrides": {
+    "pivot": {
+      "lakehouse.cte_pivot": "on"
+    },
+    "native": {
+      "enable_nestloop": "off"
+    }
+  },
+  "control_plans": {
+    "2": {
+      "default": {
+        "sql_sha256": "dafd37ccffa75b466bfd38050670d1d73d18fee7bf7ae0cd6e295ed69615364d",
+        "status": "ok",
+        "wall_s": 0.0457,
+        "cap_s": 30,
+        "filtered_aggregates": false,
+        "node_counts": {
+          "Merge Join": 3,
+          "Aggregate": 2,
+          "Gather Merge": 1,
+          "Sort": 4,
+          "Hash Join": 1,
+          "Append": 1,
+          "Foreign Scan": 5,
+          "Hash": 1,
+          "CTE Scan": 2,
+          "Materialize": 1
+        },
+        "max_join": 8999511,
+        "root_cost": 1625029.77
+      },
+      "pivot": {
+        "sql_sha256": "dafd37ccffa75b466bfd38050670d1d73d18fee7bf7ae0cd6e295ed69615364d",
+        "status": "ok",
+        "wall_s": 0.0211,
+        "cap_s": 30,
+        "filtered_aggregates": false,
+        "node_counts": {
+          "Merge Join": 3,
+          "Aggregate": 2,
+          "Gather Merge": 1,
+          "Sort": 4,
+          "Hash Join": 1,
+          "Append": 1,
+          "Foreign Scan": 5,
+          "Hash": 1,
+          "CTE Scan": 2,
+          "Materialize": 1
+        },
+        "max_join": 8999511,
+        "root_cost": 1625029.77
+      }
+    },
+    "78": {
+      "pivot": {
+        "sql_sha256": "61c231e61d1d2d88393bc4553de019217faaaf5cab4bdbc6895e314e53e3c5fa",
+        "status": "ok",
+        "wall_s": 0.1087,
+        "cap_s": 30,
+        "filtered_aggregates": true,
+        "node_counts": {
+          "Limit": 1,
+          "Aggregate": 3,
+          "Merge Append": 1,
+          "Subquery Scan": 2,
+          "Gather Merge": 2,
+          "Sort": 2,
+          "Hash Join": 4,
+          "Foreign Scan": 6,
+          "Hash": 4,
+          "Incremental Sort": 1,
+          "Merge Join": 3,
+          "CTE Scan": 4,
+          "Materialize": 3
+        },
+        "max_join": 1098,
+        "root_cost": 2005763.88
+      },
+      "default": {
+        "sql_sha256": "61c231e61d1d2d88393bc4553de019217faaaf5cab4bdbc6895e314e53e3c5fa",
+        "status": "ok",
+        "wall_s": 0.1073,
+        "cap_s": 30,
+        "filtered_aggregates": false,
+        "node_counts": {
+          "Limit": 1,
+          "Append": 1,
+          "Aggregate": 3,
+          "Gather Merge": 2,
+          "Sort": 4,
+          "Hash Join": 4,
+          "Foreign Scan": 6,
+          "Hash": 4,
+          "Incremental Sort": 1,
+          "Nested Loop": 2,
+          "Merge Join": 1,
+          "CTE Scan": 4
+        },
+        "max_join": 114056,
+        "root_cost": 2103759.42
+      }
+    }
+  },
+  "date": "2026-12-25",
+  "session": "fresh connection per execution, version() before planning, C collation, 128 MiB shared_buffers, 2 GiB temp_file_limit",
+  "baseline_settings": {
+    "enable_nestloop": [
+      "on",
+      "default"
+    ],
+    "hash_mem_multiplier": [
+      "2",
+      "default"
+    ],
+    "jit": [
+      "off",
+      "session"
+    ],
+    "lakehouse.agg_pullup": [
+      "on",
+      "default"
+    ],
+    "lakehouse.cache_catalog_config": [
+      "on",
+      "default"
+    ],
+    "lakehouse.cache_enabled": [
+      "on",
+      "default"
+    ],
+    "lakehouse.catalog_concurrency": [
+      "8",
+      "default"
+    ],
+    "lakehouse.cross_execution_cache": [
+      "65536",
+      "default"
+    ],
+    "lakehouse.cte_pivot": [
+      "off",
+      "default"
+    ],
+    "lakehouse.cte_predicate_pushdown": [
+      "off",
+      "default"
+    ],
+    "lakehouse.disk_cache_max_bytes": [
+      "4194304",
+      "default"
+    ],
+    "lakehouse.group_estimates": [
+      "off",
+      "default"
+    ],
+    "lakehouse.grouped_membership": [
+      "auto",
+      "default"
+    ],
+    "lakehouse.instance_cache": [
+      "on",
+      "default"
+    ],
+    "lakehouse.instance_cache_memory": [
+      "524288",
+      "default"
+    ],
+    "lakehouse.join_key_pruning": [
+      "on",
+      "default"
+    ],
+    "lakehouse.manifest_validation_concurrency": [
+      "1",
+      "default"
+    ],
+    "lakehouse.range_validation_prefix": [
+      "off",
+      "default"
+    ],
+    "lakehouse.read_window_growth": [
+      "budgeted",
+      "default"
+    ],
+    "lakehouse.reuse_metadata": [
+      "auto",
+      "default"
+    ],
+    "lakehouse.reuse_scope": [
+      "statement",
+      "default"
+    ],
+    "lakehouse.rowgroup_pruning": [
+      "on",
+      "default"
+    ],
+    "lakehouse.scan_parallelism": [
+      "4",
+      "default"
+    ],
+    "lakehouse.skip_file_head": [
+      "on",
+      "default"
+    ],
+    "lakehouse.stats_memo_tables": [
+      "64",
+      "default"
+    ],
+    "lakehouse.stats_source": [
+      "dynamic",
+      "default"
+    ],
+    "lakehouse.table_max_age": [
+      "300",
+      "default"
+    ],
+    "lakehouse.validation_max_age": [
+      "300",
+      "default"
+    ],
+    "max_parallel_workers": [
+      "8",
+      "default"
+    ],
+    "max_parallel_workers_per_gather": [
+      "2",
+      "session"
+    ],
+    "work_mem": [
+      "262144",
+      "session"
+    ]
+  }
+}
