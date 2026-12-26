@@ -26,6 +26,12 @@ comparison. Require matching ordered column names and SQL types.
 Keep the result, order and tie checks above. A successful input load
 alone qualifies no query.
 
+The [independent comparison](fixtures/stock-results-sf10.md)
+matches 100 of 103 statements across two native index configurations.
+The three remaining foreign results need complete native references.
+For ordered statements use PostgreSQL peer groups to check sequence
+and retain every boundary peer when judging a limited result.
+
 ### Independent native replay of the 63 SF1 queries
 
 Stock PostgreSQL loaded all rows of the 24 pinned Parquet files into native tables. The corrected FDW read the same files through Iceberg. Each ran the original SQL with a 25-second statement cap. Native PostgreSQL completed 56 queries and the corrected FDW completed 54. All 51 pairs with two complete results matched on row count and typed multiset digest. The other 12 pairs lack a complete result from at least one arm. The replay checks returned values and multiplicity. Ordering and ties at a LIMIT require separate evidence. [Native executions](fixtures/tpcds-hotspots/result-audit/native-pg-sf1-returns.json) · [Corrected FDW executions](fixtures/tpcds-hotspots/result-audit/corrected-fdw-sf1-returns.json)
