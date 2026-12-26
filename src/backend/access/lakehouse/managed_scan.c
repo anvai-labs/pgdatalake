@@ -1123,16 +1123,43 @@ lakehouse_managed_scan_recheck(ScanState *node, TupleTableSlot *slot)
 	return true;
 }
 
+/*
+ * The next row, straight in the result slot (managed_direct_row).
+ *
+ * WHERE CURRENT OF finds a cursor's row in the scan slot of its scan: an empty
+ * one means that this scan is on no row, and the statement changes nothing,
+ * without an error. So the scan slot is kept on the same row. It has the row's
+ * identity alone, its columns are NULL. The result slot has none, as after a
+ * projection: an INSERT that stores the slot would show it as its new row's.
+ */
+static TupleTableSlot *
+managed_direct_next(ScanState *node)
+{
+	TupleTableSlot *row;
+	TupleTableSlot *here = node->ss_ScanTupleSlot;
+
+	ResetExprContext(node->ps.ps_ExprContext);
+	CHECK_FOR_INTERRUPTS();
+	row = lakehouse_managed_scan_next(node);
+	if (TupIsNull(row))
+	{
+		ExecClearTuple(here);
+		return row;
+	}
+	if (TTS_EMPTY(here))
+		ExecStoreAllNullTuple(here);
+	here->tts_tid = row->tts_tid;
+	here->tts_tableOid = row->tts_tableOid;
+	ItemPointerSetInvalid(&row->tts_tid);
+	row->tts_tableOid = InvalidOid;
+	return row;
+}
+
 static TupleTableSlot *
 lakehouse_managed_exec_custom_scan(CustomScanState *node)
 {
 	if (((LakehouseManagedScanState *) node)->row_out != NULL)
-	{
-		/* What ExecScan does for a scan with no condition and no projection. */
-		ResetExprContext(node->ss.ps.ps_ExprContext);
-		CHECK_FOR_INTERRUPTS();
-		return lakehouse_managed_scan_next(&node->ss);
-	}
+		return managed_direct_next(&node->ss);
 	return ExecScan(&node->ss,
 					(ExecScanAccessMtd) lakehouse_managed_scan_next,
 					(ExecScanRecheckMtd) lakehouse_managed_scan_recheck);

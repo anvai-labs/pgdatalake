@@ -115,6 +115,38 @@ def publish_during_read(c, publish):
     c.sql("ALTER TABLE st SET (write_mode = 'staged')")
 
 
+def few_of_many(c, publish):
+    """Two columns of a table with 200, from files and from rows not yet published."""
+    names = [f"c{i}" for i in range(1, 201)]
+    for table, how in (("many", " USING lakehouse WITH (write_mode = 'staged')"), ("many_plain", "")):
+        c.sql(f"CREATE TABLE {table}({', '.join(n + ' bigint' for n in names)}){how}")
+    c.sql(f"SELECT lakehouse.attach_table('many', '{c.db}.events_many', 'fdwcat')")
+    for low in (0, 100):
+        rows = f" SELECT {', '.join(f'nullif(g % 7, 3) * {i}' for i in range(1, 201))} FROM generate_series({low}, {low + 99}) g"
+        c.sql("INSERT INTO many" + rows + "; INSERT INTO many_plain" + rows)
+        if low == 0:
+            assert int(c.sql(publish.replace("'st'", "'many'"))) == 1
+    for query in ("SELECT c200, c7 FROM {0} ORDER BY 1, 2", "SELECT sum(c3), count(c150) FROM {0}",
+                  "SELECT a.c200, b.c1 FROM {0} a JOIN {0} b ON a.c2 = b.c2 ORDER BY 1, 2"):
+        for settings in (SERIAL, WORKERS):
+            assert c.sql(settings + query.format("many")) == c.sql(query.format("many_plain")), (settings, query)
+
+
+def current_of(c):
+    """A change through a cursor is refused, whatever columns the cursor reads."""
+    for columns in ("*", "label, score", "score", "score + 1", "ctid, score"):
+        for move in ("FETCH 3 FROM c", "MOVE 3 FROM c"):
+            for change in ("DELETE FROM st", "UPDATE st SET f = 77"):
+                writes.expect_error(c.db, f"BEGIN; DECLARE c CURSOR FOR SELECT {columns} FROM st; {move}; "
+                                    f"{change} WHERE CURRENT OF c", "0A000", "cannot be looked up by its ctid")
+    # A new row has no ctid, and does not show that of the row it was read from.
+    c.sql("CREATE TABLE parts(score bigint, label text) PARTITION BY RANGE (score); "
+          "CREATE TABLE part PARTITION OF parts DEFAULT USING lakehouse WITH (write_mode = 'staged'); "
+          f"SELECT lakehouse.attach_table('part', '{c.db}.events_part', 'fdwcat')")
+    got = c.sql("BEGIN; INSERT INTO parts SELECT score, label FROM st RETURNING ctid; ROLLBACK")
+    assert set(got.splitlines()) == {"(4294967295,0)"}, sorted(set(got.splitlines()))[:5]
+
+
 def check(c):
     both = "ALTER TABLE {0} DROP COLUMN obsolete; "
     columns = "(obsolete text, score bigint, label text, f float8)"
@@ -230,6 +262,8 @@ def check(c):
                     f"SET lakehouse.write_mode = '{second[0]}'; EXECUTE q").splitlines()
         assert got == [first[1], second[1]], (first, second, got)
     publish_during_read(c, publish)
+    current_of(c)
+    few_of_many(c, publish)
     c.report(case="managed-staged-scan", queries=len(QUERIES), plans=seen)
 
 

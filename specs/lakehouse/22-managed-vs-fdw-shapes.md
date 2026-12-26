@@ -367,9 +367,10 @@ for the line's absence on a cut, with and without overlay rows.
    - *Now* the scan puts each value straight into the plan's result row. That needs a target list of distinct columns, no condition on the scan (core evaluates that on the row of the table), and no recheck of a locked row (`EvalPlanQual`). Any other scan works as before.
    - *The plan does not change*, nor does `EXPLAIN`: the executor decides when it starts, in each worker too. The join filter finds its columns in the plan as before.
    - *Not chosen:* returning every column, as a foreign scan does. A path cannot tell when a node above, such as a sort or a hash table, needs a small row, so those would grow.
+   - *A cursor's position.* Core looks for the row of `WHERE CURRENT OF` in the scan's own slot, and takes an empty one for a scan that is on no row: the statement would change nothing, without an error. So the scan keeps that slot on the current row, with its `ctid` and without its columns, and the statement is refused as before (follow-up 10). The result row carries no `ctid`.
    - A column that is read but not in the target list, which a bound scan can have, is still converted, so a value that PostgreSQL cannot hold is refused as before.
 
-   `managed-staged-scan-check.py` compares such reads with a heap table: columns in another order, a repeated one, an expression, a constant and none, over published files, rows not yet published and the transaction's own rows, with and without workers.
+   `managed-staged-scan-check.py` compares reads with a heap table over published files, rows not yet published and the transaction's own rows: columns in another order, a repeated one, a constant and two of 200 columns with and without workers; a scan that itself gets a repeated column or an expression, which only the arm of a union does, and a read of no column, which is a plain scan, without. It also pins that a change through a cursor is refused whatever columns the cursor reads.
 
 ## Superseded · 2026-12-22
 
