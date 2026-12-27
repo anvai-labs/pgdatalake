@@ -55,6 +55,22 @@ returns a total for the same component. Keep a shared producer separate.
 The host must split a sequence whose repeat behavior changes or leave
 the affected measures unknown. No adapter calls this by default.
 
+**2026-12-27 · Related PostgreSQL control.** The
+[06f grouped experiment](06f-portable-planning.md#necessary-parameter-equality-in-shadow)
+keeps the parameter guard in the PostgreSQL fixture. Its
+[paired observations](fixtures/tpcds-hotspots/stock-grouped-guard.md)
+separate plan builds, cached uses and object requests. Count the shared
+producer once per execution that builds it and buffered consumer passes
+separately. A skipped scan can still issue requests. The
+[offline checks](../../../scripts/perf/test_grouped_guard.py) cover host
+declines and reconcile the observations. The [composition test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)
+uses [v1](06l-scan-controls.md#rust-evidence-v1) for a synthetic physical
+scan and `work::estimate` for host-supplied physical passes. It verifies
+the units and the fallback to unknown. The PostgreSQL controls record
+statement totals and cannot by themselves supply that pass breakdown.
+[Serving qualification](08d-join-cardinality.md#implementation-gates)
+remains open.
+
 Each field defaults to `Unknown`. A `Known` count represents a supplied
 value or computed estimate, with no implied confidence. An unknown pass
 count leaves all fields unknown. Zero passes give seven known zeroes.

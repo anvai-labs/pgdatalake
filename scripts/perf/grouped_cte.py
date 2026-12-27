@@ -42,25 +42,170 @@ def walk(node):
         yield from walk(child)
 
 
+def consumer_geometry(root):
+    """One grouped CTE and its self-join tree, in plan order.
+
+    EXPLAIN actuals are per loop and may reflect partial demand. Retain
+    missing counters as unknown. Never export literals or identifiers.
+    """
+    producer, = [n for n in walk(root) if n.get("Parent Relationship") == "InitPlan"]
+    label = producer.get("Subplan Name", "")
+    if producer["Node Type"] != "Aggregate" or not label.startswith("CTE ") or not label[4:]:
+        raise ValueError("expected one grouped CTE")
+    scans, joins = [], []
+
+    def visit(node, path):
+        children = [n for n in node.get("Plans", ()) if n is not producer]
+        kind = node["Node Type"]
+        counts = dict(path=path, planned=node.get("Plan Rows"), rows=node.get("Actual Rows"),
+                      loops=node.get("Actual Loops"))
+        if kind == "CTE Scan":
+            if children or node.get("CTE Name") != label[4:]:
+                raise ValueError("unrelated CTE consumer")
+            scans.append(dict(**counts, removed=node.get("Rows Removed by Filter")))
+        elif kind in ("Hash Join", "Merge Join", "Nested Loop"):
+            if len(children) != 2:
+                raise ValueError("ambiguous join inputs")
+            joins.append(dict(method=kind, kind=node.get("Join Type"), **counts,
+                              removed=node.get("Rows Removed by Join Filter")))
+            visit(children[0], path + "L")
+            visit(children[1], path + "R")
+        elif len(children) == 1:
+            visit(children[0], path)
+        else:
+            raise ValueError("unexpected consumer scope")
+
+    visit(root, "")
+    if not joins:
+        raise ValueError("expected a CTE self-join")
+    return dict(scans=scans, joins=joins)
+
+
+def catalog_domain(cur, relation_oid, attnum):
+    """Local statistics visible to the caller. Never resolve or scan a foreign input.
+
+    The host separately establishes the pin, statistics freshness and key
+    semantics. Even n_distinct = -1 cannot establish uniqueness.
+    """
+    cur.execute("""
+        SELECT c.reltuples, s.n_distinct, s.null_frac
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+          JOIN pg_catalog.pg_stats s ON s.schemaname = n.nspname
+                                    AND s.tablename = c.relname
+                                    AND s.attname = a.attname AND NOT s.inherited
+         WHERE c.oid = %s AND a.attnum = %s AND a.attnum > 0 AND NOT a.attisdropped
+           AND c.relkind IN ('r', 'f') AND NOT c.relhassubclass
+           AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+           AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+           AND NOT pg_catalog.row_security_active(c.oid)
+    """, (relation_oid, attnum))
+    stats = cur.fetchone()
+    if not stats:
+        return None
+    rows, ndv, null_fraction = stats
+    if (null_fraction != 0 or rows is None or ndv is None or not 0 < rows < 2**53
+            or not -1 <= ndv <= rows or ndv == 0):
+        return None
+    estimate = -ndv * rows if ndv < 0 else ndv
+    return max(1, round(estimate))
+
+
+def explain_count(value):
+    # EXPLAIN reports double-precision per-loop counts.
+    if type(value) not in (int, float) or not 0 <= value < 2**53 or int(value) != value:
+        raise ValueError("missing or imprecise count")
+    return int(value)
+
+
+def history_inputs(root, *, target, observed, complete, unique_key, strict_equality):
+    """Extract one authorized prior producer and its single-pass consumers.
+
+    Caller certifies a complete producer, one group per active non-null key
+    and strict equality on that key across all aliases. Scope is a triple of
+    opaque visibility, coverage and reader-profile identifiers. Never infer
+    these facts from query ID, costs, plan completion or column statistics.
+    """
+    if (complete is not True or unique_key is not True or strict_equality is not True
+            or type(target) is not tuple or len(target) != 3 or target != observed or
+            any(not isinstance(v, str) or not v.strip() or len(v) > 256 for v in target)):
+        return None
+    try:
+        producer, = [n for n in walk(root) if n.get("Parent Relationship") == "InitPlan"]
+        if (producer.get("Partial Mode") != "Simple" or not producer.get("Group Key")
+                or producer.get("Grouping Sets") or producer.get("Parallel Aware")
+                or explain_count(producer.get("Actual Loops")) != 1):
+            return None
+        groups = explain_count(producer.get("Actual Rows"))
+        if not groups:
+            return None
+        geometry = consumer_geometry(root)
+        if any(j["kind"] != "Inner" for j in geometry["joins"]):
+            return None
+        passes = []
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node is producer:
+                continue
+            if node.get("Parallel Aware") or explain_count(node.get("Actual Loops")) != 1:
+                return None
+            if node["Node Type"] == "CTE Scan":
+                passed = explain_count(node.get("Actual Rows"))
+                removed = explain_count(node.get("Rows Removed by Filter", None if "Filter" in node else 0))
+                if passed + removed > groups:
+                    return None
+                passes.append((passed, removed))
+            elif node["Node Type"] not in ("Sort", "Incremental Sort", "Materialize", "Hash",
+                                           "Hash Join", "Merge Join", "Nested Loop"):
+                return None
+            pending.extend(reversed(node.get("Plans", [])))
+        return groups, passes
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def collect_history(cur, relation_oid, attnum, root, *, target, observed, statistics_scope,
+                    complete, unique_key, strict_equality):
+    """Return only numeric inputs to grouped_keys::overlap for offline replay.
+
+    The host attests that the analyzed domain is current for this target.
+    pg_stats has no snapshot or predicate binding of its own.
+    """
+    if statistics_scope != target:
+        return None
+    sample = history_inputs(root, target=target, observed=observed, complete=complete,
+                            unique_key=unique_key, strict_equality=strict_equality)
+    if sample is None:
+        return None
+    groups, passes = sample
+    domain = catalog_domain(cur, relation_oid, attnum)
+    if domain is None or domain < groups:
+        return None
+    return domain, groups, passes
+
+
 def operators(root):
     """Check actual operators. GUC preferences alone cannot certify an arm."""
     nodes = list(walk(root))
     producer, = [n for n in nodes if n["Node Type"] == "Aggregate"]
     scan, = [n for n in nodes if n["Node Type"] == "Foreign Scan"]
     join, = [n for n in nodes if n["Node Type"].endswith(" Join") or n["Node Type"] == "Nested Loop"]
-    if (producer.get("Parent Relationship") != "InitPlan" or producer.get("Subplan Name") != "CTE totals"
-            or not any(n is scan for n in walk(producer)) or any(n.get("Workers Planned") for n in nodes)
-            or [n["CTE Name"] for n in walk(join) if n["Node Type"] == "CTE Scan"] != ["totals"] * 2):
+    consumer = consumer_geometry(root)
+    if (not any(n is scan for n in walk(producer)) or any(n.get("Workers Planned") for n in nodes)
+            or len(consumer["scans"]) != 2):
         raise ValueError("unexpected producer, scan, parallelism or consumer scope")
-    return producer, scan, join
+    return producer, scan, join, consumer
 
 
 def profile(root, strategy, method):
-    producer, scan, join = operators(root)
+    producer, scan, join, consumer = operators(root)
     if (producer["Strategy"] != strategy or join["Node Type"] != method
             or any(node["Actual Loops"] != 1 for node in (producer, scan, join))):
         raise ValueError("unexpected rescan or operator method")
-    return dict(reads=root["Temp Read Blocks"], writes=root["Temp Written Blocks"],
+    return dict(consumer=consumer,
+                reads=root["Temp Read Blocks"], writes=root["Temp Written Blocks"],
                 producer_writes=producer["Temp Written Blocks"], peak_kib=producer.get("Peak Memory Usage"),
                 batches=producer.get("HashAgg Batches"), groups=producer["Actual Rows"],
                 input_rows=scan["Actual Rows"], join_rows=join["Actual Rows"],
@@ -86,8 +231,6 @@ def io_counts(calls, responses):
 
 
 def fixture(cur, root):
-    from embedded_reader_fixture import materialize
-
     # Two groups per ordinary key, sparse periods, NULLs and one hot key.
     cur.execute("""
         CREATE TEMP TABLE source AS
@@ -97,6 +240,12 @@ def fixture(cur, root):
                CASE WHEN i %% 47 <> 0 THEN i %% 97 + 1 + i / 32768 END AS amount
         FROM generate_series(0, %s - 1) AS s(i)
     """, (ROWS,))
+    return source_objects(cur, root)
+
+
+def source_objects(cur, root):
+    from embedded_reader_fixture import materialize
+
     cur.execute("SELECT k, variant, period, amount FROM pg_temp.source")
     rows = cur.fetchall()
     fields = [{"id": i, "name": c.name, "type": "int", "required": False}
@@ -127,7 +276,7 @@ def result(cur, rows):
     return dict(rows=count, digest=digest, sequence=sequence, types=[c.type_code for c in cur.description])
 
 
-def exercise(cur, endpoint, calls, responses):
+def setup_source(cur, endpoint):
     cur.execute("""
         CREATE SCHEMA cte_probe;
         CREATE SERVER cte_probe FOREIGN DATA WRAPPER lakehouse_fdw
@@ -146,6 +295,10 @@ def exercise(cur, endpoint, calls, responses):
         SET LOCAL hash_mem_multiplier = 2;
         ANALYZE cte_probe.sales;
     """, (endpoint, endpoint))
+
+
+def exercise(cur, endpoint, calls, responses):
+    setup_source(cur, endpoint)
     cases = []
     for suffix in ("", " LIMIT 100"):
         cur.execute(QUERY.format("pg_temp.source") + suffix)
@@ -162,7 +315,7 @@ def exercise(cur, endpoint, calls, responses):
                 SET LOCAL enable_mergejoin = on;
                 SET LOCAL enable_nestloop = on;
                 EXPLAIN (FORMAT JSON) """ + query, (f"{memory}kB",))
-            agg, _, join = operators(cur.fetchone()[0][0]["Plan"])
+            agg, _, join, _ = operators(cur.fetchone()[0][0]["Plan"])
             cases.append(dict(limit=100 if suffix else None, work_mem_kib=memory, native=expected,
                               unconstrained=[agg["Strategy"], join["Node Type"]],
                               sql_sha256=sha256(query.encode()).hexdigest(), trials=trials))
@@ -192,7 +345,7 @@ def exercise(cur, endpoint, calls, responses):
                     options = "ANALYZE, BUFFERS, TIMING OFF, " if i == 0 else ""
                     cur.execute(f"EXPLAIN ({options}FORMAT JSON) EXECUTE grouped")
                     plan = cur.fetchone()[0][0]["Plan"]
-                    agg, _, join = operators(plan)
+                    agg, _, join, _ = operators(plan)
                     if (agg["Strategy"], join["Node Type"]) != (strategy, method):
                         raise ValueError(f"requested {strategy}, {method} at {memory} KiB, "
                                          f"got {agg['Strategy']}, {join['Node Type']}")

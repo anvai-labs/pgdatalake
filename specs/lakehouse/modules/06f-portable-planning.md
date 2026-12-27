@@ -75,6 +75,148 @@ risk does not establish a cheaper alternative. The
 apply before any host integration. The private Rust API is available for
 host experiments. No bindings or deployed capabilities change.
 
+### Filtered references to a grouped producer
+
+[Grouped key projection](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/grouped_keys.rs)
+is an offline input to the aggregation experiment. Use only a strict
+inner equality join of two or more filtered references to the same
+grouped result on the same key. The host proves consistent equality,
+visibility, pins, bindings and demand under the
+[history rules](08f-shadow-estimates.md). Exclude nullable join keys
+unless the host can account separately for their producer state.
+For whole-key sampling reject partial scans, outer or null-safe joins
+and row multiplication within a reference. Do not query an underlying
+table during planning to fill missing inputs.
+
+Select whole keys from an independently counted population, with equal
+inclusion probability. Include sampled keys with zero producer groups.
+For each key record the full group count, the rows passing each
+reference's filters and the number of joined tuples passing all
+residuals. Combine keys only if every count agrees. No identifier,
+literal or query number enters the projection. The host limits the
+number of buckets and references. Work grows with their product and
+scratch space with the number of references.
+
+For a key with filtered multiplicities `m[i]`, its equality join
+contributes `product(m[i])` tuples. The key occurs in every reference
+exactly when this is positive. Count keys per reference separately
+from rows. Sum over sampled keys before multiplying by the ratio of
+target keys to sampled keys. Round to the nearest whole row, with
+halves up and positive estimates at least one. Reject overflow,
+inconsistent counts or a sample size mismatch. A zero observation
+returns unknown for that measure. Missing overlap cannot prove an
+empty join. Neither key sampling nor the count checks eliminate skew
+or certify that the host selected a representative sample.
+
+Only the projected **producer groups** can supply the serial group
+count to the [shadow assessment](#grouped-aggregation-shadow-assessment).
+Retain the original estimate alongside it. Keep filtered rows, distinct
+counts, equality overlap and residual output as separate diagnostics.
+No worker split, grant, plan cost or path choice follows.
+
+### Bounds from a saved grouped execution
+
+For a cheaper retrospective check, the host can supply the
+[authorized catalog and plan counts](08f-shadow-estimates.md#grouped-execution-inputs).
+Require a complete producer with exactly one group per active,
+non-null key. All references must join by strict inner equality on that
+key. The host must independently establish these properties. A distinct
+count estimate cannot certify them.
+
+For each single-pass reference, take passed rows `p` and removed rows
+`r` from a saved execution of a producer with `G` groups. There can be
+`G - p - r` unread groups, so full filter membership lies in
+`[p, G - r]`. The intersection of all references has at least
+`max(0, G - sum(G - p))` keys and at most `min(G - r)`. These limits
+apply to the observed population before join residuals.
+
+Separately, given the estimated **unfiltered** key domain `D >= G`,
+model independent membership as `product(membership) / D^(references - 1)`.
+Use both endpoints and round outward once. Suppress the model on
+overflow or if its entire range contradicts the feasible counts. This
+range only varies the unread rows. Correlation and domain error can move
+the actual overlap outside it. The portable routine uses constant scratch
+space and one pass over counts. Never use either range for pruning,
+result cardinality after residuals, a memory grant or a serving decision.
+
+In the [paired execution control](fixtures/tpcds-hotspots/stock-grouped-capture.md)
+the same marginal counts admitted both complete and empty overlap.
+Only send the domain, groups and passed/removed counts to the independent
+model. Maintain the last observed equality result as a separate benchmark
+under identical authorized scope. Exclude it from model inputs and keep
+the native planner estimate for comparison.
+
+### Strict equality filters on grouped outputs
+
+The offline `equality_overlap` calculation takes a complete producer
+group count and two or more certified single-pass references. The
+[host](08f-shadow-estimates.md#grouped-execution-inputs) must match the
+full execution scope first. Retain the same strict inner join and
+one-group-per-key requirements. Each reference's **entire** filter must
+compare a deterministic grouped output to a non-null bound value by
+strict equality. The host assigns positive local ordinals for the output
+and the value's equivalence class under that comparison. Distinct classes
+on one output must be mutually exclusive. Never pass raw keys, bindings
+or display names as ordinals.
+
+The kernel sorts the caller's scratch slice by output and class. For
+repeated copies of a filter, intersect their membership intervals by
+taking the largest passed count and the smallest upper bound. Reject
+contradictory copies or a sum of distinct class minima greater than
+the group count. Two distinct classes on one output imply zero common
+keys. Validate all remaining evidence even then. Across unrelated outputs,
+combine the feasible bounds once per distinct predicate without assuming
+independence. Work is O(n log n) with no heap allocation in the kernel.
+
+The [stock control](fixtures/tpcds-hotspots/stock-grouped-capture.md#changing-one-binding-or-snapshot)
+uses only built-in int4 equality. This result is diagnostic. It cannot
+authorize a rewrite, suppress a scan or select a join.
+
+The [expression-tree control](fixtures/tpcds-hotspots/stock-grouped-capture.md#checking-postgresql-expression-trees)
+observes the analyzed PostgreSQL query at planner entry. The host must
+establish the binding of each reference, its full filter and the identity
+of the compared producer output. It must also map execution counters
+back to those references after join reordering. Output numbers are local
+to one producer. Equality classes are local to one statement. Neither
+is a key for history lookup. A missing proof leaves the original path
+and estimates intact.
+
+For [prepared statements](08f-shadow-estimates.md#prepared-grouped-executions),
+parameter positions are stable within a plan. Values and equivalence
+classes belong to the current execution. Keep a semantic requirement
+separate from historical overlap. If two references must match the same
+group and both demand strict equality on the same scalar output, any
+matching row requires the two non-null parameters to compare equal.
+Only the host can establish those preconditions and the safety of
+skipping evaluation. No numeric forecast can establish them.
+
+### Necessary parameter equality in shadow
+
+The [PostgreSQL fixture](../../../scripts/perf/grouped_guard.py)
+checks two statement-local
+(output, parameter) ordinal pairs, demand and a host skip-safety verdict.
+The host certifies the strict inner join on the complete, unique, non-null
+key of a single materialized producer, exactly two references, complete
+strict filters and deterministic, identical transitive equality semantics.
+Only full demand, verified safety, the same positive output ordinal and
+two distinct positive parameter ordinals yield a candidate. Sort the slot
+pair for a stable answer. Keep all original predicates. A matching pair
+of values alone never proves that any row passes.
+
+The [isolated host](08f-shadow-estimates.md#prepared-grouped-executions)
+must separately exclude observable skips, including errors and required
+access checks. Decline missing evidence. Neither estimated savings nor
+historical rates can override this gate. The [paired experiment](fixtures/tpcds-hotspots/stock-grouped-guard.md)
+uses a separate SQL copy. The shared crate supplies offline arithmetic.
+PostgreSQL owns parameter identity, guard selection and plan-cache policy.
+The [delivery ledger](06o-portable-advice.md) separates this experiment
+from the shared scan contract.
+
+*(Superseded 2026-12-27: the original shadow experiment exposed a guard
+candidate through the portable crate. That decision needs host-specific
+legality and evaluation guarantees, so it now stays entirely in the
+PostgreSQL fixture.)*
+
 ## Experiments and choices
 
 [Local extraction and mutation evidence](fixtures/portable-plan.md)

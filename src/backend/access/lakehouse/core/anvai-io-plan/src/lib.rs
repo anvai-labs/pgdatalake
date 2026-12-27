@@ -4,6 +4,7 @@
 
 pub mod aggregate;
 pub mod direct;
+pub mod grouped_keys;
 pub mod parquet;
 pub mod work;
 
