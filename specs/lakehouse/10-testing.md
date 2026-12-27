@@ -107,10 +107,14 @@ skipped attest on a pull request means only that nothing was signed; the
 `attest` jobs alone hold the permissions that sign.
 `scripts/test_stock_package_workflow.py` holds a copy of three jobs (the
 job that verifies the artifacts, which a signature waits for, and both of
-these), requires the workflow's to equal them whole, and checks the
-workflow's top-level keys and a few rules around the jobs (the events, the
-input, the other jobs' permissions, actions named by commit); it reads a
-key written twice as an error. It does not compare the jobs that build. No
+these) and requires the workflow's, as the test's own loader parses them
+and with the type of each value, to equal them. It also checks the
+workflow's top-level keys, that the jobs are exactly the six, and a few
+rules around the jobs (the events, the input, the other jobs' permissions,
+actions named by commit). Its loader is stricter than PyYAML's (a key
+written twice is an error; booleans and numbers only in their plain
+spellings) and is not GitHub's reader: a text the two read differently may
+exist. It does not compare the jobs that build. No
 pull request's checks run the attest path itself, and no manual run of the
 workflow has been made yet. The workflow's
 third-party images are pinned by digest: the

@@ -279,8 +279,9 @@ jobs:
   # repository's store whose certificate names exactly this workflow file at
   # this ref, this commit and a GitHub-hosted runner. "--repo" alone would
   # accept an attestation signed by any workflow of the repository.
-  # The step after it keeps the tarball's attestation as a file and verifies
-  # the tarball from that file with the same pins. The four last steps each
+  # The step after it keeps the tarball's attestation as a file, asking the
+  # store up to five times as the first step does, and verifies the tarball
+  # from that file with the same pins. The four last steps each
   # change one thing against that passing call and read the same file, so
   # the store and what it answers are out of them: another workflow file as
   # the signer, another commit, another ref, and a copy of the tarball with
@@ -289,9 +290,9 @@ jobs:
   # and for the changed copy that is one text, "verifying with issuer",
   # which gh gives whenever a signed attestation does not meet the signer
   # and digest it was asked for; the commit and the ref have texts of their
-  # own. The texts are in gh's source from 2.92.0 to 2.108.0, and are all gh
-  # prints when its output is not a terminal; a gh that words them otherwise
-  # fails these steps.
+  # own. The texts are in gh's source at 2.92.0, 2.106.0 and 2.108.0, the
+  # versions read for this job, and are all gh prints when its output is not
+  # a terminal; a gh that words them otherwise fails these steps.
   verify-attestations:
     name: verify-attestations (pg${{ matrix.major }})
     needs: [majors, attest]
@@ -344,10 +345,18 @@ jobs:
           set -- "$RUNNER_TEMP"/package/dist/anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz
           { [ "$#" = 1 ] && [ -f "$1" ]; } || { echo "FAIL: expected one tarball of this major" >&2; exit 1; }
           cp "$1" "$RUNNER_TEMP/tarball.tar.gz" || exit 1
-          gh attestation download "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
-              || { echo "FAIL: the attestation could not be downloaded" >&2; exit 1; }
-          # gh writes one file named after the digest into this directory,
-          # and reports success also when it found nothing to write
+          # gh writes one file named after the digest into this directory, and
+          # reports success also when it found nothing to write; the store may
+          # take a moment to serve what was just written
+          got=no
+          for try in 1 2 3 4 5; do
+              if gh attestation download "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                     && [ "$(ls -A | grep -c .)" != 0 ]; then
+                  got=yes; break
+              fi
+              sleep 15
+          done
+          [ "$got" = yes ] || { echo "FAIL: the attestation could not be downloaded" >&2; exit 1; }
           [ "$(ls -A | grep -c .)" = 1 ] || { echo "FAIL: expected one downloaded file" >&2; exit 1; }
           set -- *.jsonl
           { [ "$#" = 1 ] && [ -s "$1" ]; } || { echo "FAIL: no attestation was written" >&2; exit 1; }
