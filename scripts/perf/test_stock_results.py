@@ -91,11 +91,17 @@ class Contract(unittest.TestCase):
                     self.assertEqual(case["candidate"], native)
         load = run["native_load"]
         self.assertTrue(load["unchanged_after"])
+        for part in ("tables", "rows"):
+            self.assertEqual(set(load[part]), {
+                "catalog_returns", "customer", "customer_address", "date_dim",
+                "store", "store_returns", "web_returns"})
         for name, identity in load["tables"].items():
             self.assertEqual(identity, pinned["before"][name])
             self.assertEqual(load["rows"][name], pinned["rows"][name])
         single = run["single_pass"]["cases"]
         self.assertEqual(set(single), set(map(str, open_files)))
+        for key, case in single.items():
+            self.assertEqual(case["sql_sha256"], sha256(cases[int(key)][0].encode()).hexdigest())
         self.assertEqual((single["1"]["status"], single["1"]["phase"], single["1"]["state"]),
                          ("INCOMPLETE", "native", "57014"))
         for key in ("33", "85"):
