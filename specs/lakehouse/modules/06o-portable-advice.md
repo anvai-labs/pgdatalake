@@ -53,7 +53,12 @@
    The [projection check][sensitivity] separates planning requests
    from execution on two width controls, a correlated rescan and
    synthetic q28, q18, q54 and q68 inputs. It changes only an offline
-   one-pass score. Probe calibration and 08d qualification remain open.
+   one-pass score. The [repeat controls][demand] separate startup
+   requests from data GETs, HEADs and bytes for a known projection.
+   Check skipped work and buffered consumers independently. File opens,
+   general probe calibration and 08d qualification remain open.
+
+[demand]: fixtures/pg19-scan-shadow.md#repeat-demand
 
 [sensitivity]: fixtures/pg19-scan-shadow.md#projection-sensitivity
 [projection]: 06l-scan-controls.md#published-projection-bytes

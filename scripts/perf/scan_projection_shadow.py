@@ -54,6 +54,32 @@ def origin_work(calls, responses, phase):
                 data_head=sum(method == "HEAD" for method, _ in data))
 
 
+def reader_work(nodes, scans):
+    """Sum the serial FDW counters on the analyzed plan only."""
+    reports = [n for n in nodes if n["Node Type"] == "Foreign Scan"]
+    if len(reports) != scans or any(n.get("Parallel Aware") for n in reports):
+        raise ValueError("incomplete serial scan coverage")
+    try:
+        return dict(rescans=sum(n["Iceberg rescan calls"] for n in reports),
+                    groups=sum(n["Iceberg row groups examined"] for n in reports))
+    except KeyError as missing:
+        raise ValueError("missing reader counter") from missing
+
+
+def width_demand(wide, passes, *, skip_head=False):
+    """Fixture hypothesis for widths.id only, with reuse off.
+
+    Pay the non-Parquet part of a wide execution once even for a
+    skipped subplan. Repeat the data responses per full reader pass.
+    """
+    expected = wide.copy()
+    for total, data in (("get", "data_get"), ("head", "data_head"), ("bytes", "payload")):
+        count = 0 if skip_head and data == "data_head" else passes
+        expected[data] = count * wide[data]
+        expected[total] += expected[data] - wide[data]
+    return expected
+
+
 def inputs():
     """Column names and typed values for the four joins and a width control."""
     yield "widths", "id flag", [(i, 0) for i in range(2048)]
@@ -149,6 +175,7 @@ def observe(conn, query, calls, responses, level, expected, tables, block):
             assert len(evidence) == before, phase
         if phase == "plan":
             plan = rows[0][0][0]["Plan"]
+            scans = sum(n["Node Type"] == "Foreign Scan" for n in walk(plan))
             # Score before execution, with no access to analyzed rows or loops.
             estimate = shadow(walk(plan), evidence, tables, block)
             if level == "debug1":
@@ -157,6 +184,7 @@ def observe(conn, query, calls, responses, level, expected, tables, block):
                 assert not evidence and estimate is None
         elif phase == "analyze":
             nodes = list(walk(rows[0][0][0]["Plan"]))
+            phases[phase].update(reader_work(nodes, scans))
             loops = [(n["Node Type"], n["Alias"], n["Actual Loops"]) for n in nodes
                      if n["Node Type"] in ("Foreign Scan", "CTE Scan")]
         elif phase in ("execute", "repeat"):
@@ -164,7 +192,8 @@ def observe(conn, query, calls, responses, level, expected, tables, block):
                 assert rows == expected, phase
             else:
                 assert Counter(rows) == Counter(expected), phase
-            assert phases[phase]["payload"] > 0
+            if expected:
+                assert phases[phase]["payload"] > 0
     conn.execute("DEALLOCATE probe")
     return (plan, loops, phases, traffic), estimate
 
@@ -194,9 +223,17 @@ def main():
                                    user="postgres", dbname="postgres", autocommit=True,
                                    prepare_threshold=None)
 
+        # Declare demand before seeing any plans or executor counters.
+        passes = {"rescan": 3, "buffered": 1, "skip": 0, "no_head": 3}
         queries = {"wide": "SELECT id FROM widths", "narrow": "SELECT flag FROM widths",
                    "rescan": ("SELECT i, (SELECT sum(id) FROM widths WHERE id < i) "
                               "FROM generate_series(1, 3) i ORDER BY i")}
+        queries["buffered"] = ("WITH b AS MATERIALIZED (SELECT id FROM widths) "
+                               "SELECT i, (SELECT sum(id) FROM b WHERE id < i) "
+                               "FROM generate_series(1, 3) i ORDER BY i")
+        queries["skip"] = ("SELECT i, (SELECT sum(id) FROM widths WHERE id < i) "
+                           "FROM generate_series(1, 0) i ORDER BY i")
+        queries["no_head"] = queries["rescan"]
         for num in (28, 18, 54, 68):
             path = Path(__file__).parent / f"tpcds/queries99/query{num}.sql"
             queries[f"q{num}"] = path.read_text()
@@ -205,9 +242,12 @@ def main():
             block = int(conn.execute("SHOW block_size").fetchone()[0])
             conn.execute("SET search_path=truth")
             expected = {q: conn.execute(query).fetchall() for q, query in queries.items()}
+        assert expected["rescan"] == expected["buffered"] == expected["no_head"]
         controls = {}
         for q, query in queries.items():
-            assert expected[q], q
+            assert bool(expected[q]) == (q != "skip"), q
+            demand = (width_demand(calibration, passes[q], skip_head=q == "no_head")
+                      if q in passes else None)
             for level in ("warning", "debug1"):
                 with connect() as conn:
                     conn.execute("""SET jit=off; SET max_parallel_workers_per_gather=0;
@@ -215,13 +255,28 @@ def main():
                                     SET cpu_operator_cost=0.0025;
                                     SET lakehouse.stats_source=dynamic; SET lakehouse.reuse_scope=off;
                                     SET plan_cache_mode=force_generic_plan; SET statement_timeout='60s'""")
+                    if q == "no_head":
+                        conn.execute("SET lakehouse.skip_file_head=on")
                     record, estimate = observe(conn, query, calls, responses, level,
                                                expected[q], tables, block)
                 if level == "warning":
                     reference = record
                 else:
                     assert record == reference, q
-            plan, loops, phases, _ = record
+            plan, loops, phases, traffic = record
+            assert traffic["execute"] == traffic["repeat"] == traffic["analyze"], q
+            if q == "wide":
+                calibration = phases["execute"]
+                assert calibration["data_head"] == 1 and calibration["data_get"] > 0
+            if demand is not None:
+                assert phases["execute"] == demand, q
+                assert estimate["projected"] == controls["wide"]["projected"], q
+                scans = [("Foreign Scan", "widths", passes[q])]
+                if q == "buffered":
+                    scans.append(("CTE Scan", "b", 3))
+                assert loops == scans, loops
+                assert phases["analyze"]["groups"] == passes[q], q
+                assert phases["analyze"]["rescans"] == (3 if q in ("rescan", "no_head") else 0), q
             controls[q] = estimate
             # Check the controlled baseline to EXPLAIN's two displayed decimals.
             for n in walk(plan):
@@ -229,12 +284,10 @@ def main():
                     rows, _ = tables[n["Relation Name"]]
                     baseline = 10 * max(1, rows // 100) + 0.025 * n["Plan Rows"]
                     assert abs(n["Total Cost"] - baseline) <= 0.00501, n["Alias"]
-            if q == "rescan":
-                assert estimate["scans"] == 1 and loops == [("Foreign Scan", "widths", 3)], loops
             print(json.dumps(dict(case=q, block_size=block,
                                   sql_sha256=sha256(query.encode()).hexdigest(),
                                   result=result_fingerprints(expected[q]), estimate=estimate,
-                                  loops=loops, phases=phases)), flush=True)
+                                  loops=loops, phases=phases, demand=demand)), flush=True)
         wide, narrow = controls["wide"], controls["narrow"]
         assert wide["host"] == narrow["host"] and wide["projected"] > narrow["projected"]
         if block == 8192:

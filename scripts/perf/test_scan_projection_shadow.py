@@ -1,7 +1,7 @@
 """Unit checks for the offline, fixture-only PostgreSQL scan comparison."""
 import unittest
 
-from scan_projection_shadow import origin_work, shadow
+from scan_projection_shadow import origin_work, reader_work, shadow, width_demand
 
 
 class ProjectionShadow(unittest.TestCase):
@@ -33,3 +33,24 @@ class ProjectionShadow(unittest.TestCase):
             origin_work(calls, responses, "plan")
         with self.assertRaises(ValueError):
             origin_work(calls, responses[:2], "execute")
+
+    def test_reader_counts_are_independent_of_tasks_and_consumer_loops(self):
+        scan = {"Node Type": "Foreign Scan", "Iceberg scan tasks": 1,
+                "Iceberg rescan calls": 2, "Iceberg row groups examined": 3}
+        skipped = dict(scan, **{"Iceberg rescan calls": 0, "Iceberg row groups examined": 0})
+        nodes = [scan, skipped, {"Node Type": "CTE Scan", "Actual Loops": 20}]
+        self.assertEqual(reader_work(nodes, 2), {"rescans": 2, "groups": 3})
+        for partial in (nodes[:1], [scan, dict(scan, **{"Parallel Aware": True})],
+                        [scan, {"Node Type": "Foreign Scan"}]):
+            with self.assertRaises(ValueError):
+                reader_work(partial, 2)
+
+    def test_demand_separates_initialization_from_per_pass_data(self):
+        wide = dict(catalog=1, catalog_bytes=40, get=8, head=1, bytes=130,
+                    data_get=5, data_head=1, payload=100)
+        self.assertEqual(width_demand(wide, 0),
+                         dict(catalog=1, catalog_bytes=40, get=3, head=0, bytes=30,
+                              data_get=0, data_head=0, payload=0))
+        self.assertEqual(width_demand(wide, 3, skip_head=True),
+                         dict(catalog=1, catalog_bytes=40, get=18, head=0, bytes=330,
+                              data_get=15, data_head=0, payload=300))
