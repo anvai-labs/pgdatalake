@@ -6,8 +6,10 @@
 #
 # PostgreSQL 18 or 17 in place of 19: export what
 # "sh scripts/stock_package.sh compose-env <major>" prints (PG_IMAGE, the
-# pinned base image, and QUICKSTART_PGDATA_MOUNT, where that image keeps its
-# data) and keep both exported for every later command on the stack. A stack
+# pinned base image, QUICKSTART_PGDATA_MOUNT, where that image keeps its
+# data, and STOCK_PG_MAJOR, which this file does not read: the script's smoke
+# and collect do) and keep them exported for every later command on the
+# stack. A stack
 # started on one major does not start on another over its kept volumes: run
 # "down --volumes" first.
 #

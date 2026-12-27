@@ -21,7 +21,7 @@ SELECT count(*), min(at) FROM events;
 For PostgreSQL 18 or 17 in place of 19, export the values that select the major before the first command, and keep them exported for every later command on the stack:
 
 ```sh
-major_env=$(sh scripts/stock_package.sh compose-env 17) && export $major_env
+major_env=$(sh scripts/stock_package.sh compose-env 17) && export $(echo "$major_env")
 ```
 
 If the script fails, nothing is exported. `PG_IMAGE` is the official image of that major, pinned by digest in [`docker/pg-images`](docker/pg-images); `QUICKSTART_PGDATA_MOUNT` is where that image keeps its data; `STOCK_PG_MAJOR` tells the script's `smoke` and `collect` which major to expect. Each major omits what the first paragraph lists for it. A stack started on one major does not start on another over its kept volumes: remove it with `down --volumes` first.

@@ -9,9 +9,8 @@
 # the tarball on a plain PostgreSQL image of the same major. The majors are
 # the lines of stock/docker/pg-images, read once for both jobs; the leg for
 # 19 exports nothing and so runs the README's default quickstart. Nothing is
-# published: the files
-# stay with the workflow run for a few days. See "Package artifacts" in
-# src/backend/access/lakehouse/stock/README.md.
+# published: the files stay with the workflow run for a few days. See
+# "Package artifacts" in src/backend/access/lakehouse/stock/README.md.
 name: stock-package
 
 on:
@@ -21,6 +20,7 @@ on:
       - 'src/backend/access/lakehouse/**'
       - '.github/workflows/stock-package.yml'
       - 'scripts/stock_package.sh'
+      - 'scripts/test_stock_package.py'
       - 'scripts/reader_conformance.py'
   workflow_dispatch:
 
@@ -35,8 +35,10 @@ env:
   COMPOSE_FILE: src/backend/access/lakehouse/stock/docker/compose.yml
 
 jobs:
-  # One list of majors for the build legs and the verify legs: a major in
-  # pg-images cannot be built and left unverified.
+  # One list of majors for the build legs and the verify legs, from the
+  # script's own strict read of pg-images: a major cannot be built and left
+  # unverified with the quickstart check passing, and a line of pg-images the
+  # script cannot read fails here instead of dropping a major.
   majors:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -47,17 +49,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: The script's reading of pg-images refuses what it should
+        run: python3 -B scripts/test_stock_package.py -v
+
       - name: Read the majors from pg-images
         id: read
         run: |
-          majors=$(sed -n 's/^\([0-9][0-9]*\) .*/\1/p' src/backend/access/lakehouse/stock/docker/pg-images)
-          [ -n "$majors" ] || { echo "FAIL: pg-images names no major" >&2; exit 1; }
-          for major in $majors; do
-              sh scripts/stock_package.sh compose-env "$major" >/dev/null
-          done
-          # the default major, which the leg without exports builds, is among them
-          printf '%s\n' "$majors" | grep -qx 19 || { echo "FAIL: pg-images does not name PostgreSQL 19" >&2; exit 1; }
-          list="[$(printf '%s\n' "$majors" | paste -sd, -)]"
+          list=$(sh scripts/stock_package.sh majors)
           echo "majors: $list"
           echo "list=$list" >> "$GITHUB_OUTPUT"
 
@@ -164,7 +162,7 @@ jobs:
           ls dist | grep -vx SHA256SUMS | sort > "$RUNNER_TEMP/present"
           cmp "$RUNNER_TEMP/summed" "$RUNNER_TEMP/present" \
               || { echo "FAIL: SHA256SUMS does not name exactly the tarball and the source archive" >&2; exit 1; }
-          (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum -c --strict SHA256SUMS)
 
       - name: The two notices files are the copies the tarball carries
         run: |
@@ -172,6 +170,7 @@ jobs:
           for name in lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html; do
               cmp "$RUNNER_TEMP/package/notices/$name" "$RUNNER_TEMP/from-tarball/$name" \
                   || { echo "FAIL: $name differs from the copy in the tarball" >&2; exit 1; }
+              echo "$name: the kept copy equals the tarball's"
           done
 
       - name: Install the tarball on a plain PostgreSQL image of the same major

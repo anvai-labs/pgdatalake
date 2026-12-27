@@ -21,6 +21,9 @@
 #       Print, as NAME=value lines, what selects a PostgreSQL major (17, 18 or
 #       19) for the quickstart stack and for smoke and collect: PG_IMAGE,
 #       QUICKSTART_PGDATA_MOUNT and STOCK_PG_MAJOR. It needs no Docker.
+#   stock_package.sh majors
+#       Check pg-images and print the majors it names as a JSON list, for the
+#       package workflow's matrices. It needs no Docker.
 #
 # smoke and collect work on the major STOCK_PG_MAJOR names (19 when unset);
 # verify takes the major from the tarball's name.
@@ -31,16 +34,61 @@ set -eu
 DOCKER_DIR=src/backend/access/lakehouse/stock/docker
 COMPOSE="docker compose -f $DOCKER_DIR/compose.yml"
 
+# The majors the package is built for. pg-images names exactly these.
+MAJORS="17 18 19"
+
+is_major() {
+    case " $MAJORS " in
+    *" $1 "*) case "$1" in *" "*|"") return 1 ;; esac ;;
+    *) return 1 ;;
+    esac
+}
+
+# pg-images, read strictly; every reader goes through here. Each line is a
+# comment, empty, or "<major> postgres:<major>@sha256:<64 hex digits>": any
+# other line is refused, not skipped. No major twice, and the majors named
+# are exactly $MAJORS. Prints the image lines. STOCK_PG_IMAGES names another
+# file to read, for the script's own test.
+read_images() {
+    images_file=${STOCK_PG_IMAGES:-$DOCKER_DIR/pg-images}
+    [ -r "$images_file" ] || { echo "FAIL: cannot read $images_file" >&2; exit 1; }
+    seen=
+    lineno=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        case "$line" in
+        ''|'#'*) continue ;;
+        esac
+        printf '%s\n' "$line" | grep -Eqx '[0-9]+ postgres:[0-9]+@sha256:[0-9a-f]{64}' \
+            || { echo "FAIL: pg-images line $lineno is not '<major> postgres:<major>@sha256:<64 hex digits>'" >&2; exit 1; }
+        line_major=${line%% *}
+        tag=${line#* postgres:}
+        tag=${tag%%@*}
+        [ "$line_major" = "$tag" ] \
+            || { echo "FAIL: pg-images line $lineno pins postgres:$tag for PostgreSQL $line_major" >&2; exit 1; }
+        is_major "$line_major" \
+            || { echo "FAIL: pg-images line $lineno names PostgreSQL $line_major, which is not one of $MAJORS" >&2; exit 1; }
+        case " $seen " in
+        *" $line_major "*) echo "FAIL: pg-images line $lineno names PostgreSQL $line_major a second time" >&2; exit 1 ;;
+        esac
+        seen="$seen $line_major"
+        printf '%s\n' "$line"
+    done < "$images_file"
+    for want in $MAJORS; do
+        case " $seen " in
+        *" $want "*) ;;
+        *) echo "FAIL: pg-images has no line for PostgreSQL $want" >&2; exit 1 ;;
+        esac
+    done
+}
+
 # The pinned base image of a major, from pg-images. The line for 19 is also
 # the Dockerfile's default; a difference between the two is refused.
 pg_image() {
-    case "$1" in
-    17|18|19) ;;
-    *) echo "FAIL: PostgreSQL major '$1' is not one of 17, 18, 19" >&2; exit 1 ;;
-    esac
-    image=$(sed -n "s/^$1 \\(postgres:$1@sha256:[0-9a-f]\\{64\\}\\)\$/\\1/p" "$DOCKER_DIR/pg-images")
-    [ -n "$image" ] && [ "$(printf '%s\n' "$image" | grep -c .)" = 1 ] \
-        || { echo "FAIL: pg-images does not name one image pinned by digest for PostgreSQL $1" >&2; exit 1; }
+    is_major "$1" || { echo "FAIL: PostgreSQL major '$1' is not one of $MAJORS" >&2; exit 1; }
+    images=$(read_images)
+    image=$(printf '%s\n' "$images" | sed -n "s/^$1 //p")
+    [ -n "$image" ] || { echo "FAIL: pg-images has no line for PostgreSQL $1" >&2; exit 1; }
     if [ "$1" = 19 ] && [ "$image" != "$(sed -n 's/^ARG PG_IMAGE=//p' "$DOCKER_DIR/Dockerfile")" ]; then
         echo "FAIL: the image for PostgreSQL 19 in pg-images is not the Dockerfile's default" >&2; exit 1
     fi
@@ -148,6 +196,10 @@ compose-env)
     echo "PG_IMAGE=$image"
     echo "QUICKSTART_PGDATA_MOUNT=$(pgdata_mount "$major")"
     echo "STOCK_PG_MAJOR=$major"
+    ;;
+majors)
+    pg_image 19 >/dev/null
+    echo "[$(echo "$MAJORS" | tr ' ' ,)]"
     ;;
 smoke)
     major=${STOCK_PG_MAJOR:-19}
@@ -270,7 +322,7 @@ verify)
     echo "package verify: unpacked over $base as a user would, / unchanged, extension 0.1-fdw created on PostgreSQL $running OK"
     ;;
 *)
-    echo "usage: $0 smoke | collect <new directory> <version label> | verify <directory> | notices <tarball> [<new directory>] | compose-env <major>" >&2
+    echo "usage: $0 smoke | collect <new directory> <version label> | verify <directory> | notices <tarball> [<new directory>] | compose-env <major> | majors" >&2
     exit 2
     ;;
 esac
