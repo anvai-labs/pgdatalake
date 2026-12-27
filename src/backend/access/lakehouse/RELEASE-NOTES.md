@@ -57,6 +57,22 @@ describe each behaviour in full.
   `lakehouse.managed_tables` and `lakehouse.managed_table_attachments`,
   beside `INSERT` and `UPDATE`; grants on single columns no longer do. Where
   the table's record has settings to restore, the role must own the table.
+- **The scoped publication send follows the writer options (library only).**
+  Files that `lakehouse.dispatch_managed_publication_send` stores now follow
+  the table's writer options, its row's settings and the Iceberg table's
+  properties, as every other write does. Before, they were uncompressed and
+  without Bloom filters whatever the table asked for. Without any of these they
+  are now compressed with zstd. The two Bloom filter options are part of this.
+  - **This can stop a send that worked before.** An option or property value
+    that this writer does not support now stops the send before it stores a
+    file, except in the properties for Bloom filters. Iceberg allows more than
+    this writer does: for example the codec `gzip`, a
+    `write.target-file-size-bytes` below 32 MiB, or a
+    `write.parquet.row-group-size-bytes` above 128 MiB. The error names the
+    property. Correct it, or set the table option, which wins.
+  - The send still has 20 seconds. A very small `parquet_row_group_rows` can
+    exceed them on a wide table: with one row in each group, 30,000 rows of 100
+    columns did. Its rows stay unpublished; raise the option.
 - **An older library beside the 0.15 SQL** re-attaches tables without their
   settings and says nothing. `lakehouse.attach_table` by hand then sets them.
   Do that before any `lakehouse.set_table_option` on the table, which would
@@ -85,22 +101,8 @@ describe each behaviour in full.
     fails the next write. On a staged table the `INSERT` still commits, and its
     rows wait unpublished until the option is corrected. Dropping or renaming a
     listed column has the same effect.
-- **The scoped publication send follows the writer options (library only).**
-  Files that `lakehouse.dispatch_managed_publication_send` stores now follow
-  the table's writer options, its row's settings and the Iceberg table's
-  properties, as every other write does. Before, they were uncompressed and
-  without Bloom filters whatever the table asked for. Without any of these they
-  are now compressed with zstd. The two Bloom filter options are part of this.
-  - **This can stop a send that worked before.** An option or property value
-    that this writer does not support now stops the send before it stores a
-    file, except in the properties for Bloom filters. Iceberg allows more than
-    this writer does: for example the codec `gzip`, a
-    `write.target-file-size-bytes` below 32 MiB, or a
-    `write.parquet.row-group-size-bytes` above 128 MiB. The error names the
-    property. Correct it, or set the table option, which wins.
-  - The send still has 20 seconds. A very small `parquet_row_group_rows` can
-    exceed them on a wide table: with one row in each group, 30,000 rows of 100
-    columns did. Its rows stay unpublished; raise the option.
+  - The scoped publication send follows them, and the other writer options,
+    only from the library of 0.15 on (above).
 - **Updating.** Install the new library on every server and standby, restart
   them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
   has the extension. Until then `lakehouse.set_table_option` does not know the
@@ -224,7 +226,7 @@ the other two concern managed tables.
   only files up to a quarter of the target size (`max_input_file_bytes`).
   Writes to foreign tables, to managed tables in both write modes and by
   the rewrite follow these properties; the scoped publication send does
-  since the library of 0.14.
+  since the library of 0.15.
   - Filters are written for columns of type `smallint`, `integer`,
     `bigint`, `text`, `varchar`, `char(n)` and `name`. Our reads ask a
     filter for an equality or `IN` condition on the column (for a
