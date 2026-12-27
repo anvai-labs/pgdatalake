@@ -98,6 +98,83 @@ These checks do not isolate CPU cost, qualify a latency benefit or
 cover managed visibility. The live control uses the shipped getter.
 The older experiment above used a private session transport.
 
+## Projection sensitivity
+
+**Local runtime, 2026-12-27.** The [untimed check][shadow] uses the
+stock PG19.0 FDW from `928b7eb4dd502eb6dd72acdc449e4f305ab6f72e`.
+The local module's SHA-256 was
+`60ad8c838bb00077144bc677bee30746ef3cb6fe145628f8b8c98b962b44b7cb`.
+Run from the repository root with the installation above. This run
+used Python 3.12.16, psycopg 3.3.11, PyArrow 27.0.0 and avro-python3
+1.10.2.
+
+```sh
+python3 -B -m unittest discover -s scripts/perf \
+  -p test_scan_projection_shadow.py
+python3 -B scripts/perf/scan_projection_shadow.py \
+  --bindir "$(pg_config --bindir)" --module "$MODULE"
+```
+
+Use the four queries99 file numbers below with synthetic rows and
+only the required columns. Each table has one immutable Parquet
+file at fixture snapshot 501. The fixture copies footer sizes to
+manifest field IDs. Compare results with native PostgreSQL over the
+same rows. Each join query returned one row. This small input cannot
+reproduce the historical timeouts or establish generalization.
+
+In separate backends with dynamic sizing and reuse off, compare
+warning and DEBUG1 messages. Force a generic prepared plan. Check
+plain EXPLAIN plans, analyzed scan loops, fully fetched results and
+per-phase method, path and response length multisets across arms.
+PREPARE made no requests. Planning first occurred at EXPLAIN EXECUTE.
+Neither arm read Parquet during planning. The first execution, repeat
+and separate EXPLAIN ANALYZE had matching request and byte counts
+per case. Node timing and the execution summary were disabled.
+
+Before executing, sum PostgreSQL's displayed serial foreign scan costs
+once per planned node. Hold rows and decode cost fixed. Replace only
+the I/O term of [read planning][planning] at ten units per page.
+Compare floor(input rows / 100) with ceil(projected bytes / 8192),
+each at least one per scan. Require a matching multiset of relation
+IDs and snapshot IDs. The sum needs no pairing of repeated aliases.
+This sensitivity test uses known fixture input counts. The numbers
+are single-pass scan costs, excluding joins, startup probes, range
+geometry, cache effects and repeat demand.
+
+| Case | Scans | Host | Shadow | Projected B | Parquet B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wide | 1 | 251.20 | 81.20 | 19300 | 19629 |
+| Narrow | 1 | 251.20 | 61.20 | 99 | 428 |
+| Rescan | 1 | 217.07 | 47.07 | 19300 | 58887 |
+| q28 | 8 | 133.09 | 103.09 | 12462 | 20523 |
+| q18 | 8 | 133.17 | 93.17 | 7367 | 15428 |
+| q54 | 5 | 103.03 | 63.03 | 6961 | 12568 |
+| q68 | 19 | 243.67 | 203.67 | 10539 | 23737 |
+
+Parquet B counts data responses for **one execution**, including all
+loops. The correlated rescan ran three loops. The other foreign scans
+ran once each. The two q68 CTE scans each ran once and contribute no
+foreign scan charge. The shadow splits the tied width controls but
+cannot recover the repeat count or predict fetched bytes by itself.
+
+| Case | Plan calls | Plan body B | Execution calls |
+| --- | ---: | ---: | ---: |
+| Wide | 5 | 5882 | 10 |
+| Narrow | 5 | 5882 | 8 |
+| Rescan | 5 | 5882 | 22 |
+| q28 | 25 | 43484 | 76 |
+| q18 | 25 | 43484 | 68 |
+| q54 | 17 | 29710 | 50 |
+| q68 | 53 | 87010 | 173 |
+
+Calls include catalog GETs and object GETs and HEADs. JSON output
+separates catalog bytes from object bytes and includes SQL hashes
+and native result fingerprints. No elapsed times, deployment shape
+or tariff were collected. Withhold latency and monetary comparisons.
+
+[shadow]: ../../../../scripts/perf/scan_projection_shadow.py
+[planning]: ../../../../src/backend/access/lakehouse/read_planning.c
+
 ## Qualification still open
 
 The [archive](tpcds-join-cardinality/plan-selection.json)

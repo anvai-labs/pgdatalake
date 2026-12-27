@@ -49,9 +49,13 @@
    ordered results on two synthetic FDW pins. Plain EXPLAIN made zero
    fixture calls. The [test](../../../scripts/perf/test_q4_consumers.py)
    checks archived counters. The [live control][ceiling] caught a stale
-   overestimate and abstained on a low estimate. Probe costing and
-   08d qualification remain open.
+   overestimate and abstained on a low estimate.
+   The [projection check][sensitivity] separates planning requests
+   from execution on two width controls, a correlated rescan and
+   synthetic q28, q18, q54 and q68 inputs. It changes only an offline
+   one-pass score. Probe calibration and 08d qualification remain open.
 
+[sensitivity]: fixtures/pg19-scan-shadow.md#projection-sensitivity
 [projection]: 06l-scan-controls.md#published-projection-bytes
 [ceiling]: ../../../scripts/perf/check_scan_ceiling.py
 
