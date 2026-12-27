@@ -235,6 +235,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 	char	   *schema;
 	WriteSession *ws;
 	char		errbuf[1024] = {0};
+	int			open_sqlstate;
 	char		result[1025] = {0};
 
 	PreventInTransactionBlock(standalone_rewrite(fcinfo), "lakehouse.rewrite_data_files");
@@ -316,10 +317,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 	policy = lakehouse_write_policy_json(relid, foreign_table, staged, target);
 	lakehouse_origin_stats_prepare();
 	lakehouse_memory_configure();
-	ws = pg_datalake_write_new(opts.endpoint, opts.warehouse ? opts.warehouse : "",
-							   opts.token ? opts.token : "", opts.namespace, opts.table,
-							   opts.s3_endpoint, opts.s3_access_key, opts.s3_secret_key,
-							   schema, errbuf, sizeof(errbuf));
+	ws = lakehouse_write_open(&opts, schema, &open_sqlstate, errbuf, sizeof(errbuf));
 	PG_TRY();
 	{
 		Datum		values[9] = {0};
@@ -330,8 +328,10 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 		CHECK_FOR_INTERRUPTS();
 		if (!ws)
 			ereport(ERROR,
-					(errcode(ERRCODE_CONNECTION_EXCEPTION),
+					(errcode(open_sqlstate),
 					 errmsg("lakehouse could not open the rewrite session"),
+					 open_sqlstate == ERRCODE_FEATURE_NOT_SUPPORTED ?
+					 errdetail_internal("%s", errbuf) :
 					 errdetail("Check the mapping, table format and complete schema.")));
 		if (!pg_datalake_write_set_policy(ws, policy, lakehouse_read_interrupted,
 										  errbuf, sizeof(errbuf)))

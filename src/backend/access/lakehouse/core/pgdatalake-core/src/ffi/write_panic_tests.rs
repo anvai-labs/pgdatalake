@@ -78,6 +78,7 @@ fn opening_a_catalog_client_reports_a_panic() {
     let name = CString::new("t").unwrap();
     let columns = CString::new(COLUMNS).unwrap();
     let null = std::ptr::null();
+    let mut kind = 7;
     let ws = faulted("catalog client", |err, len| unsafe {
         pg_datalake_write_new(
             endpoint.as_ptr(),
@@ -91,9 +92,11 @@ fn opening_a_catalog_client_reports_a_panic() {
             columns.as_ptr(),
             err,
             len,
+            &raw mut kind,
         )
     });
     assert!(ws.is_null());
+    assert_eq!(kind, 0);
 
     let mut kind = 7;
     let location = faulted("catalog client", |err, len| unsafe {

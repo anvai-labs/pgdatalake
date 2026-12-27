@@ -2633,13 +2633,20 @@ pub unsafe extern "C" fn pg_datalake_write_last_commit_failure(
     unsafe { ws.as_ref() }.map_or(PgDatalakeCommitFailure::Other, |w| w.last_commit_failure)
 }
 
+/// Error class of `pg_datalake_write_new`, written through its `err_kind`
+/// out-parameter so the C host can map SQLSTATEs: 1 = the table has format
+/// version 3 or is partitioned, which the writer does not support; 0 = other,
+/// metadata that does not decode (another format version) included.
+pub const PG_DATALAKE_WRITE_ERR_UNSUPPORTED: i32 = 1;
+
 /// Open a write session. `schema_json` is `[{"name": ..., "type":
 /// "<iceberg type name>"}...]` — names must exist in the table's current
 /// schema (field-ids resolved server-side). Returns NULL + err message on
-/// any failure (no panics across the FFI).
+/// any failure (no panics across the FFI), and its class in `err_kind`.
 ///
 /// # Safety
-/// All `CStrings` must be valid NUL-terminated pointers.
+/// All `CStrings` must be valid NUL-terminated pointers; `err_kind` is NULL
+/// or writable.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_write_new(
     endpoint: *const c_char,
@@ -2653,7 +2660,14 @@ pub unsafe extern "C" fn pg_datalake_write_new(
     schema_json: *const c_char,
     err_buf: *mut c_char,
     err_len: usize,
+    err_kind: *mut i32,
 ) -> *mut WriteSession {
+    let set_kind = |kind: i32| {
+        if !err_kind.is_null() {
+            unsafe { *err_kind = kind };
+        }
+    };
+    set_kind(0);
     guarded(
         "lakehouse write open",
         std::ptr::null_mut(),
@@ -2761,7 +2775,12 @@ pub unsafe extern "C" fn pg_datalake_write_new(
             };
             let state = match client.write_table_open(&ns_refs, &table, &cols) {
                 Ok(s) => s,
-                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
+                Err(e) => {
+                    if matches!(e, crate::storage::StorageError::UnsupportedTable(_)) {
+                        set_kind(PG_DATALAKE_WRITE_ERR_UNSUPPORTED);
+                    }
+                    return fail(format!("lakehouse write open: {e}"), err_buf, err_len);
+                }
             };
             let columns: Vec<crate::writer::WriteColumn> = cols
                 .into_iter()
@@ -6744,6 +6763,7 @@ mod tests {
                 schema_json.as_ptr(),
                 err.as_mut_ptr(),
                 err.len(),
+                std::ptr::null_mut(),
             )
         };
         assert!(!ws.is_null(), "open: {}", {
@@ -7014,6 +7034,7 @@ mod tests {
                 schema_json.as_ptr(),
                 err.as_mut_ptr(),
                 err.len(),
+                std::ptr::null_mut(),
             )
         };
         assert!(!ws.is_null(), "write_new: {}", errmsg(&err));
@@ -7477,6 +7498,7 @@ mod tests {
                 schema_json.as_ptr(),
                 err.as_mut_ptr(),
                 err.len(),
+                std::ptr::null_mut(),
             )
         };
         assert!(!ws.is_null(), "write_new: {}", errmsg(&err));
@@ -8332,6 +8354,7 @@ mod tests {
                 schema_json.as_ptr(),
                 err.as_mut_ptr(),
                 err.len(),
+                std::ptr::null_mut(),
             )
         };
         assert!(!ws.is_null(), "write_new: {}", errmsg2(&err));
@@ -8531,6 +8554,7 @@ mod tests {
                 schema_json.as_ptr(),
                 err.as_mut_ptr(),
                 err.len(),
+                std::ptr::null_mut(),
             )
         };
         assert!(!ws.is_null(), "write_new: {}", errmsg3(&err));
