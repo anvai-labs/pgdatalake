@@ -55,7 +55,7 @@ jobs:
       - name: Read the majors from pg-images
         id: read
         run: |
-          list=$(sh scripts/stock_package.sh majors)
+          list=$(sh scripts/stock_package.sh majors) || exit 1
           echo "majors: $list"
           echo "list=$list" >> "$GITHUB_OUTPUT"
 

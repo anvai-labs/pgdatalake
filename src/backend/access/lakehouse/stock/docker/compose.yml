@@ -9,9 +9,8 @@
 # pinned base image, QUICKSTART_PGDATA_MOUNT, where that image keeps its
 # data, and STOCK_PG_MAJOR, which this file does not read: the script's smoke
 # and collect do) and keep them exported for every later command on the
-# stack. A stack
-# started on one major does not start on another over its kept volumes: run
-# "down --volumes" first.
+# stack. A stack started on one major does not start on another over its
+# kept volumes: run "down --volumes" first.
 #
 # Every credential here is a demo value for a throwaway stack. Do not point
 # this file at a real store or catalog.
