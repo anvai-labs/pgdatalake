@@ -62,7 +62,7 @@ SELECT lakehouse.set_table_option('ts', 'auto_publish', 'maybe');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', 't');
 SELECT lakehouse.set_table_option('ts', 'auto_publish', ' on ');
 SELECT lakehouse.check_table_publish_options(999999::regclass, NULL, NULL);
-SELECT lakehouse.set_table_option('ts', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('ts', 'no_such_setting', 'cow');
 SELECT lakehouse.set_table_option('ts', NULL, 'on');
 SELECT lakehouse.set_table_option(NULL, 'auto_publish', 'on');
 SELECT auto_publish, publish_max_delay, publish_target_bytes
@@ -161,6 +161,238 @@ SELECT lakehouse.set_table_option('ts', 'auto_publish', 'off');
 SELECT lakehouse.table_auto_publish('ts');
 UPDATE lakehouse.managed_tables SET publish_max_delay = NULL WHERE relid = 'ts'::regclass;
 
+-- write_mode in the row (extension 0.13): cow or staged. It is read where the
+-- table has no option of that name, ahead of the session's
+-- lakehouse.write_mode. The endpoint is dead, so only a staged table can be
+-- written and read here: a staged row never asks the catalog
+SHOW lakehouse.write_mode;
+CREATE TABLE tw (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw', 'ns.tw', 'ts_srv');
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'bogus');
+SELECT lakehouse.set_table_option('tw', 'write_mode', '');
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'STAGED');
+SELECT lakehouse.check_table_write_mode(999999::regclass, 'staged');
+SELECT lakehouse.check_table_write_mode(NULL, 'staged');
+SELECT lakehouse.check_table_write_mode('pg_class', 'staged');
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged');
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
+-- staged by its row alone, in a session in cow mode: the insert goes to the
+-- ledger, and a scan, count(*) and ANALYZE read the rows that wait there
+INSERT INTO tw SELECT g FROM generate_series(1, 3) g;
+SELECT count(*) AS pending_segments FROM lakehouse.lakehouse_delta_segments
+ WHERE relid = 'tw'::regclass AND NOT published;
+SELECT id FROM tw ORDER BY id;
+SELECT count(*) FROM tw;
+SELECT sum(id) FROM tw;
+ANALYZE tw;
+SELECT reltuples FROM pg_class WHERE oid = 'tw'::regclass;
+-- and so do parallel workers (a machine with fewer than three CPUs reads
+-- serially)
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET enable_seqscan = off;
+SET parallel_leader_participation = off;
+SELECT id FROM tw ORDER BY id;
+SELECT sum(id) FROM tw;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+RESET enable_seqscan;
+RESET parallel_leader_participation;
+-- another session, in cow mode too, reads them
+\! psql -XqAt -d regression_lakehouse -c "SELECT 'other_session_rows=' || count(id) FROM tw; SHOW lakehouse.write_mode;"
+-- the rows wait under the staged mode: a change away from it is refused, and
+-- so is a reset, which would hand the table to each session's setting
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw', 'write_mode', NULL);
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
+-- the value it has is no change, and the other settings are free
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged');
+SELECT lakehouse.set_table_option('tw', 'target_file_size', '64MB');
+SELECT lakehouse.set_table_option('tw', 'target_file_size', NULL);
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
+-- a cursor of the session's own that is open on the table would go on in
+-- the mode it began in: refused, whatever the value
+BEGIN;
+DECLARE tw_cur CURSOR FOR SELECT id FROM tw;
+FETCH 1 FROM tw_cur;
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged');
+ROLLBACK;
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged') FROM tw LIMIT 1;
+-- the table's option wins over the row. The row still may not leave staged
+-- while rows wait: a reset of the option falls to it
+ALTER TABLE tw SET (write_mode = 'staged');
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw', 'write_mode', NULL);
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
+SELECT id FROM tw ORDER BY id;
+-- with staged in the row, a reset of the option changes nothing and is
+-- allowed
+ALTER TABLE tw RESET (write_mode);
+SELECT id FROM tw ORDER BY id;
+-- an option of cow hides the row's staged: refused while rows wait
+ALTER TABLE tw SET (write_mode = 'cow');
+-- a row that said cow before the table got the option and its rows: a reset
+-- of the option would fall to the row's cow and is refused. The row keeps the
+-- value it has or goes to staged, and then the reset is allowed
+CREATE TABLE tw_opt (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw_opt', 'ns.tw_opt', 'ts_srv');
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', 'cow');
+ALTER TABLE tw_opt SET (write_mode = 'staged');
+INSERT INTO tw_opt VALUES (1), (2);
+ALTER TABLE tw_opt RESET (write_mode);
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', 'staged');
+ALTER TABLE tw_opt RESET (write_mode);
+SELECT id FROM tw_opt ORDER BY id;
+DROP TABLE tw_opt;
+-- a transaction that has written rows in one mode cannot give the table
+-- another
+CREATE TABLE tw_own (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw_own', 'ns.tw_own', 'ts_srv');
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'staged');
+BEGIN;
+INSERT INTO tw_own VALUES (1);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
+ROLLBACK;
+-- under an option the mode would not change, and the transaction's own rows
+-- count as waiting
+ALTER TABLE tw_own SET (write_mode = 'staged');
+BEGIN;
+INSERT INTO tw_own VALUES (1);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
+ROLLBACK;
+-- rows the transaction staged do not stop a reset that falls to staged in
+-- the row
+BEGIN;
+INSERT INTO tw_own VALUES (1);
+ALTER TABLE tw_own RESET (write_mode);
+SELECT id FROM tw_own;
+ROLLBACK;
+-- under the option staged the row cannot leave staged, also when nothing
+-- waits: a reset of the option that has read the row relies on it. The way
+-- to another value is to reset the option first
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'staged');
+ALTER TABLE tw_own RESET (write_mode);
+-- under the option cow the row is free while nothing waits
+ALTER TABLE tw_own SET (write_mode = 'cow');
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'staged');
+ALTER TABLE tw_own RESET (write_mode);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);
+
+-- a table that has grown since its last ANALYZE: the count that sizes the
+-- sample comes from the same rows
+CREATE TABLE tw_grow (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw_grow', 'ns.tw_grow', 'ts_srv');
+SELECT lakehouse.set_table_option('tw_grow', 'write_mode', 'staged');
+INSERT INTO tw_grow SELECT g FROM generate_series(1, 1000) g;
+ANALYZE tw_grow;
+SELECT reltuples FROM pg_class WHERE oid = 'tw_grow'::regclass;
+INSERT INTO tw_grow SELECT g FROM generate_series(1001, 3000) g;
+ANALYZE tw_grow;
+SELECT reltuples FROM pg_class WHERE oid = 'tw_grow'::regclass;
+DROP TABLE tw_grow;
+-- rows that a session in staged mode wrote to a table whose row holds
+-- nothing: a reset is no change and passes, cow is refused
+CREATE TABLE tw_sess (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw_sess', 'ns.tw_sess', 'ts_srv');
+SET lakehouse.write_mode = 'staged';
+INSERT INTO tw_sess VALUES (1);
+RESET lakehouse.write_mode;
+SELECT lakehouse.set_table_option('tw_sess', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_sess', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw_sess', 'write_mode', 'staged');
+SELECT count(id) FROM tw_sess;
+DROP TABLE tw_sess;
+
+-- a table with nothing waiting is free to change, and a prepared statement
+-- follows the row: its count comes from the ledger while the row says
+-- staged, and asks the catalog, which is dead here, once it says cow
+CREATE TABLE tw_free (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw_free', 'ns.tw_free', 'ts_srv');
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', 'staged');
+PREPARE tw_count AS SELECT count(*) FROM tw_free;
+PREPARE tw_scan AS SELECT count(id) FROM tw_free;
+EXECUTE tw_count;
+EXECUTE tw_scan;
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', 'cow');
+DO $$
+DECLARE
+    count_state text := 'answered';
+    scan_state text := 'answered';
+BEGIN
+    BEGIN
+        EXECUTE 'EXECUTE tw_count';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS count_state = RETURNED_SQLSTATE;
+    END;
+    BEGIN
+        EXECUTE 'EXECUTE tw_scan';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cow_in_row_count=% cow_in_row_scan=%', count_state, scan_state;
+END $$;
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', NULL);
+-- not set: the session decides, as before
+SET lakehouse.write_mode = 'staged';
+EXECUTE tw_count;
+EXECUTE tw_scan;
+-- cow in the row wins over a session in staged mode
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', 'cow');
+DO $$
+DECLARE
+    scan_state text := 'answered';
+BEGIN
+    BEGIN
+        EXECUTE 'EXECUTE tw_scan';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS scan_state = RETURNED_SQLSTATE;
+    END;
+    RAISE NOTICE 'cow_in_row_staged_session_scan=%', scan_state;
+END $$;
+RESET lakehouse.write_mode;
+DEALLOCATE tw_count;
+DEALLOCATE tw_scan;
+
+-- for the table's owner
+CREATE ROLE tw_other;
+GRANT USAGE ON SCHEMA lakehouse TO tw_other;
+GRANT SELECT, UPDATE ON lakehouse.managed_tables TO tw_other;
+SET ROLE tw_other;
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', 'staged');
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', NULL);
+SELECT lakehouse.check_table_write_mode('tw_free', 'staged');
+RESET ROLE;
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw_free'::regclass;
+REVOKE ALL ON lakehouse.managed_tables FROM tw_other;
+REVOKE USAGE ON SCHEMA lakehouse FROM tw_other;
+DROP ROLE tw_other;
+
+-- a table under capture is written staged whatever is set: a value is
+-- refused, and the row of an enrolled table cannot change at all
+INSERT INTO lakehouse.managed_capture_state (relid) VALUES ('tw_free'::regclass);
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', 'staged');
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', NULL);
+DELETE FROM lakehouse.managed_capture_state WHERE relid = 'tw_free'::regclass;
+
+-- a stored value that is neither, which only a write past the function
+-- leaves, is refused where the table is read or written
+UPDATE lakehouse.managed_tables SET write_mode = 'both' WHERE relid = 'tw_free'::regclass;
+SELECT count(id) FROM tw_free;
+INSERT INTO tw_free VALUES (1);
+SELECT lakehouse.set_table_option('tw_free', 'write_mode', NULL);
+
+DROP TABLE tw_free;
+DROP TABLE tw_own;
+DROP TABLE tw;
 DROP TABLE ts;
 DROP USER MAPPING FOR CURRENT_USER SERVER ts_srv;
 DROP SERVER ts_srv;

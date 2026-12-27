@@ -8,6 +8,62 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## Extension 0.13 (December 2026)
+
+- **A table's write mode without a table option (0.13).**
+  `lakehouse.set_table_option(table, 'write_mode', 'staged')` keeps the mode
+  in the table's row. The table's option of the same name wins over it, and
+  it wins over the session's `lakehouse.write_mode`. The call locks the table
+  against readers and writers until its transaction ends, and is refused
+  while the session itself has a cursor open on the table (`55006`). While
+  the table has rows that are not published yet it takes `staged` only,
+  also where the table has the option. While the table's option says
+  `staged`, a `staged` in the row cannot be changed or removed at all: run
+  `ALTER TABLE ... RESET (write_mode)` first, which leaves the table staged
+  by its row, and then set the row. `ALTER TABLE ... SET` or `RESET
+  (write_mode)` now takes its lock before its check, so such a statement and
+  a call of the function wait for each other's transaction to end. A
+  transaction that has already
+  changed the table cannot give it another mode (`0A000`): commit first. A
+  schema dump does not carry the value.
+- **A reader with an older snapshot (0.13).** A statement whose snapshot is
+  older than the change reads the table in the new mode with that snapshot:
+  a `REPEATABLE READ` or `SERIALIZABLE` transaction that began before the
+  change, and a statement that was already running in `READ COMMITTED` and
+  first reads the table afterwards (a query in a function it calls, also
+  from a cursor declared before). After a table is made staged and its base
+  is recorded, such a statement sees none of the lake's rows; the
+  transaction sees none until it ends. Change the mode while no such
+  transaction or long statement is open, or let them end before relying on
+  their answers. `ALTER TABLE ... SET (write_mode)` has always behaved so.
+- **Making a table staged that already has rows in the lake (0.13).** A
+  staged table reads the lake through a recorded base, and a table written
+  in `cow` mode has none. After the change its scans return none of the
+  lake's rows until `SELECT lakehouse.adopt_base('t')` or the next publish
+  records the base. Run both in one transaction, so that no other session
+  reads the table in between: `BEGIN; SELECT
+  lakehouse.set_table_option('t', 'write_mode', 'staged'); SELECT
+  lakehouse.adopt_base('t'); COMMIT;`. The call gives no notice. The table
+  option `write_mode = 'staged'` has always behaved so, and so does
+  `ALTER TABLE ... RESET (write_mode)` on a table whose option says `cow`
+  and whose row says `staged`: the reset makes it staged.
+- **The other settings of `lakehouse.set_table_option` (0.13)** now lock the
+  table (`ACCESS SHARE`) before its row. They took the same lock before,
+  after the row and as the extension's owner; they take it now as the
+  caller. An owner who has revoked every privilege on its table from itself
+  is therefore refused for these settings (`permission denied for table`),
+  and not for `write_mode`: grant the owner `SELECT` again.
+- **Updating.** Install the new library on every server and standby, restart
+  them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
+  has the extension.
+- **Going back.** A library older than 0.13 does not read the row's
+  `write_mode`, and says nothing. This is worse than for the row's other
+  settings: a table that is staged by its row alone is then read and written
+  in each session's mode, `cow` by default, and a session in `cow` mode does
+  not read its rows that are not published yet. Before going
+  back, publish each such table with `lakehouse.publish_staged`, or give it
+  the option: `ALTER TABLE ... SET (write_mode = 'staged')`.
+
 ## After #679, without a version step (December 2026)
 
 Nothing to do on an update beyond the new library. The two Bloom filter

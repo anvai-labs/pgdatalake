@@ -56,7 +56,9 @@ extern const char *lakehouse_reloptions_option(Datum reloptions, const char *nam
  * (extension 0.11; the writer settings 0.12).  A NULL text and
  * auto_publish_set = false are "not set".  Zero it before the first
  * lakehouse_table_settings_load.  writer[] is in the order of
- * lakehouse_writer_setting_names, which are also the columns' names.
+ * lakehouse_writer_setting_names, which are also the columns' names.  The
+ * row's write_mode (0.13) is not here: lakehouse_table_row_write_mode reads
+ * it alone, for every scan.
  */
 #define LAKEHOUSE_NUM_WRITER_SETTINGS 4
 extern const char *const lakehouse_writer_setting_names[LAKEHOUSE_NUM_WRITER_SETTINGS];
@@ -135,7 +137,7 @@ typedef struct LakehouseWriteEntry
 	 * in the message as the earlier name.
 	 */
 	char	   *relname;
-	int			write_mode;		/* resolved: reloption wins over GUC (R2) */
+	int			write_mode;		/* resolved: option, then row, then GUC */
 	WriteSession *ws;			/* FFI write session; NULL until 1st insert */
 	MemoryContext mcxt;			/* all entry allocations live here */
 	/* own-writes overlay: staged tuples, copied datum-wise into mcxt */
@@ -206,6 +208,7 @@ extern bool lakehouse_rel_is_capture_bound(Oid relid);
 extern int64 lakehouse_managed_cut_count(Oid relid);
 extern LakehouseWriteEntry *lakehouse_find_write_entry(Oid relid);
 extern bool lakehouse_has_unpublished_staged_rows(Relation rel);
+extern int	lakehouse_xact_change_mode(Oid relid);
 extern bool lakehouse_ddl_layout_is_fixed(Relation rel);
 extern bool lakehouse_has_pending_v3_tombstone(Relation rel);
 extern bool lakehouse_ddl_running_alter_table(void);
@@ -259,6 +262,16 @@ extern Oid	lakehouse_am_oid_if_exists(void);
 extern bool lakehouse_rel_is_managed(Oid relid);
 extern bool lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts);
 extern void install_lakehouse_managed_ddl(void);
+
+/*
+ * lakehouse.write_mode, a table's option and its row: 0 is "not set", and
+ * INVALID is a row's text that is neither mode.
+ */
+#define LAKEHOUSE_WRITE_MODE_COW		1
+#define LAKEHOUSE_WRITE_MODE_STAGED		2
+#define LAKEHOUSE_WRITE_MODE_INVALID	(-1)
+
+extern int	lakehouse_table_row_write_mode(Oid relid);
 extern int	lakehouse_rel_write_mode(Relation rel);
 extern bool lakehouse_rel_is_staged_write_mode(Relation rel);
 
