@@ -20,11 +20,12 @@
    estimate breaks. Distinguish a PostgreSQL tuplestore rescan from
    another storage pass. The indexed lookup control protects useful
    nested loops. These local records cannot qualify a release.
-2. [ ] Add the versioned, read-only scan evidence type and capability
+2. [x] Add the versioned, read-only scan evidence type and capability
    entry to the shared kernel. Test complete and partial coverage,
    missing fields, stale identity, deletes, bounds and observed zero.
    Expose a host-neutral Rust interface usable by all adapters. Keep
    the existing policy resolver and Python preferences wire unchanged.
+   See [Rust evidence v1](06l-scan-controls.md#rust-evidence-v1).
 3. [ ] Consume eligible facts in a PostgreSQL shadow experiment.
    Compare host estimates and physical observations with the unmodified
    plan, separating consumer work and probe costs. Prove no additional

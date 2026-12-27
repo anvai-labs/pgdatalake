@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod predicate;
 pub mod read_policy;
 pub mod run_input;
+pub mod scan_evidence;
 pub mod scan_unit;
 
 pub use error::StorageError;
