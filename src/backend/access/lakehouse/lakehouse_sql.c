@@ -314,6 +314,8 @@ pg_lakehouse_request_stats(PG_FUNCTION_ARGS)
 					 stats.table_answers_used);
 	appendStringInfo(&json, ", \"validations_skipped\": " UINT64_FORMAT,
 					 stats.validations_skipped);
+	appendStringInfo(&json, ", \"data_checks_skipped\": " UINT64_FORMAT,
+					 stats.data_checks_skipped);
 	pg_datalake_core_delivery_lifetime(&delivery);
 	appendStringInfoString(&json, ", \"delivery_v1\": ");
 	append_delivery(&json, &delivery, &request_delivery_base);

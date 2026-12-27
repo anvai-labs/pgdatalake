@@ -54,7 +54,10 @@ mapping before permitting a lease. Missing evidence takes the ordinary
 read path. Keep bound, catalog-vended, different-bucket, delete, and local
 reads outside this change. A cache candidate never grants access. Require
 the same signed conditional response against the strong validator and exact
-length as in §6.5 before lookup. Denial fails the read. Pin all later misses even
+length as in §6.5 before lookup. *(Amended 2026-12-27: where a superuser sets
+`lakehouse.data_validation_max_age`, one that any process received within the
+age may stand for it. The owner keeps when, and the reader decides,
+[spec 23 §6](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).)* Denial fails the read. Pin all later misses even
 when the owner disappears. Every lookup includes the validated generation.
 Treat unavailable storage or transport as a miss. A client cannot purge
 another client's entries or adjust instance capacity.
@@ -905,7 +908,9 @@ A failed instance probe cannot evict the backend's private copy. An HTTP
 error that disables a private pool must leave the independent owner usable.
 An embedded failure forgets only the affected object. An instance client
 cannot invalidate server entries, even after a denial. Each subsequent
-open still needs successful provider validation. Through the range-cache
+open still needs successful provider validation. *(Amended 2026-12-27: with
+`lakehouse.data_validation_max_age` above zero an earlier one may serve, and
+a denial ends the record of them, [spec 23 §6](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).)* Through the range-cache
 path, a leader starts the owner only after an eligible data plan exists.
 Budget-enabled session preparation can start the ledger owner earlier so
 eager delete files are admitted before they open. A manifest-only count

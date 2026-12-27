@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "host-integration")]
+use super::data_age::{self, DataAge};
 use super::{identity, store};
 use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
 
@@ -107,7 +109,7 @@ pub(crate) fn set_disk_capacity(bytes: u64) {
     });
 }
 
-type Id = [u8; 32];
+pub(super) type Id = [u8; 32];
 type Pool = Arc<Mutex<Index>>;
 type Reply = (Vec<u8>, ObjectMetadata);
 
@@ -532,6 +534,10 @@ pub(crate) struct Lease {
     id: Id,
     object: Id,
     len: u64,
+    /// Which earlier checks of this file count (spec 23 §6), `None` with the
+    /// setting at zero.
+    #[cfg(feature = "host-integration")]
+    data_age: Option<DataAge>,
     /// The first read's outcome, kept for every clone of this lease, an
     /// error too. An interrupted first read therefore fails later ones. A
     /// scan helper's lease cannot outlive one: `ScanPool::open` returns when
@@ -574,6 +580,7 @@ pub(crate) fn bind(
     identity: (uuid::Uuid, i64, i64),
     instance: Option<Client>,
     host: Host,
+    data_age: Option<DataAge>,
 ) -> Result<(), StorageError> {
     bind_in(
         io,
@@ -584,6 +591,8 @@ pub(crate) fn bind(
         Binding {
             validation_grant: None,
             max_age: ValidationMaxAge::default(),
+            // The study needs every request.
+            data_age: data_age.filter(|_| host.shadow.is_none()),
             shadow: host.shadow,
             meter: None,
             partition: instance.as_ref().map_or(RangeDomain::Unscoped, |c| {
@@ -605,6 +614,8 @@ enum Backend {
 }
 
 struct Binding<'a> {
+    #[cfg(feature = "host-integration")]
+    data_age: Option<DataAge>,
     validation_grant: Option<ValidationGrant>,
     max_age: ValidationMaxAge,
     shadow: Option<ValidationAgeShadow>,
@@ -635,6 +646,8 @@ pub(crate) fn bind_embedded(
         identity,
         data.owner.pool.clone(),
         Binding {
+            #[cfg(feature = "host-integration")]
+            data_age: None,
             validation_grant: required.and(data.owner.validation_grant.clone()),
             max_age: data.owner.max_age,
             shadow: data.owner.shadow.clone(),
@@ -705,6 +718,8 @@ fn bind_in(
     binding: Binding<'_>,
 ) -> Result<(), StorageError> {
     let Binding {
+        #[cfg(feature = "host-integration")]
+        data_age,
         validation_grant,
         max_age,
         shadow,
@@ -783,6 +798,8 @@ fn bind_in(
             id,
             object,
             len,
+            #[cfg(feature = "host-integration")]
+            data_age,
             pin: tokio::sync::OnceCell::new(),
         })
     };
@@ -815,7 +832,8 @@ fn mismatch() -> StorageError {
 }
 
 impl Lease {
-    /// Before the first response, no previous handle may serve a hit.
+    /// Before the first response, no previous handle may serve a hit, unless
+    /// a check that counts for a while stands for it (spec 23 §6).
     /// After an unsupported validator, the active handle can cache its own bytes.
     pub(crate) fn handle_only(&self) -> bool {
         matches!(self.pin.get(), Some(Ok(None)))
@@ -896,6 +914,20 @@ impl Lease {
         Ok(response)
     }
 
+    #[cfg(feature = "host-integration")]
+    fn taking(&self) -> Option<DataAge> {
+        self.data_age.filter(|rule| rule.takes())
+    }
+
+    /// Tell the owner of a check that succeeded, for the instance's later
+    /// scans. `asking` was taken before the request was sent.
+    #[cfg(feature = "host-integration")]
+    fn tell(&self, tag: &str, asking: Option<data_age::Check>) {
+        if let (Backend::Instance(client), Some(check)) = (&self.backend, asking) {
+            client.checked(self.id, self.len, tag, check);
+        }
+    }
+
     fn may_reuse(&self) -> bool {
         if !crate::cache::enabled() {
             return false;
@@ -920,7 +952,10 @@ impl Lease {
                 // An instance lease borrows the local policy gate only. Its
                 // failure must not evict a private copy with the same ID.
                 #[cfg(feature = "host-integration")]
-                if matches!(self.backend, Backend::Instance(_)) {
+                if let Backend::Instance(client) = &self.backend {
+                    if self.data_age.is_some() && !matches!(error, StorageError::ReadInterrupted) {
+                        client.doubt();
+                    }
                     return;
                 }
                 if matches!(error, StorageError::ReadInterrupted) {
@@ -1012,10 +1047,18 @@ impl Lease {
         let pin = self
             .pin
             .get_or_init(|| async {
+                #[cfg(feature = "host-integration")]
+                let (mut checked, asking) = (false, self.taking().map(DataAge::asking));
                 let candidate = match &self.backend {
                     _ if !self.may_reuse() => None,
                     #[cfg(feature = "host-integration")]
-                    Backend::Instance(client) => client.candidate(self.id),
+                    Backend::Instance(client) => match self.taking() {
+                        None => client.candidate(self.id),
+                        Some(age) => client.candidate_checked(self.id).map(|(len, tag, check)| {
+                            checked = age.counts(check, data_age::now());
+                            (len, tag)
+                        }),
+                    },
                     Backend::Local => ReaderCache::from_pool(&self.pool).candidate(&self.id),
                 };
                 if let Some((len, tag)) = candidate {
@@ -1027,8 +1070,17 @@ impl Lease {
                     {
                         return Err(mismatch());
                     }
+                    // Pinned to the validator: a range the cache lacks is
+                    // still a conditional request.
+                    #[cfg(feature = "host-integration")]
+                    if checked {
+                        store::record(store::Event::SkipData);
+                        return Ok(Some(tag));
+                    }
                     let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
                     let tag = self.probe(io, key, tag).await?;
+                    #[cfg(feature = "host-integration")]
+                    self.tell(&tag, asking);
                     if let Some(check) = check {
                         check.verified(self.id, self.len, &tag);
                     }
@@ -1052,6 +1104,10 @@ impl Lease {
                     .filter(|tag| store::s3_validator(tag))
                     .map(Arc::from);
                 first = Some(response);
+                #[cfg(feature = "host-integration")]
+                if let Some(tag) = &tag {
+                    self.tell(tag, asking);
+                }
                 Ok(tag)
             })
             .await

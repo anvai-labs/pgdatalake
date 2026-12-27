@@ -175,7 +175,7 @@ credentials; to the catalog and the store that is one principal, whichever
 PostgreSQL logins present it. A client whose token comes from a token provider
 shares nothing. The provider still decides every first read of a key or range
 (spec 21 I1, spec 23 R1), except for stored metadata as amended on
-2026-12-24 (next section). With the manifest-length open off every file open
+2026-12-24 and data files as amended on 2026-12-27 (next section). With the manifest-length open off every file open
 sends its length probe; with `lakehouse.skip_file_head = on` (2026-12-05,
 spec 23 §5) the probe is gone and the handle's first read is the footer's
 tail range, which still reaches the provider under the same credentials and
@@ -228,3 +228,14 @@ age has passed. A policy that
 refuses only `metadata.json` or single manifests is seen for those once the
 age has passed. Any role may set the age for itself: it is a cost setting,
 not an access control.
+
+*(Amended 2026-12-27.)* "Each handle still asks about … every data file" holds
+unless a superuser sets `lakehouse.data_validation_max_age` (0 by default, 600
+seconds at most). Then a check of a data file by any process of the server
+stands for a new one, for the same database, role mapping and credentials and
+for plain `SELECT`s only. A policy that refuses data files but not the
+manifest list is then seen once the age has passed. It is often seen sooner, when
+a scan that reads through the instance cache meets the refusal of a data file,
+but only the age is a bound to rely on. This one is an access decision, so an
+ordinary role cannot make it
+([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).

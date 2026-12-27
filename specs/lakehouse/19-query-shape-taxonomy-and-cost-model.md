@@ -139,7 +139,9 @@ decode. Each of the following breaks the first condition:
    holds the bytes ([21a](modules/21a-instance-ranges.md), [spec 23 §6](23-reader-reuse.md)).
    A uniquely named `metadata.json` and manifests checked within
    `lakehouse.validation_max_age` are the exception; the manifest list and
-   the data files are not.
+   the data files are not, except data files checked within
+   `lakehouse.data_validation_max_age`, off by default
+   ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
    A serial rescan reuses the scan's session and handle, so this floor of
    one round trip per object is paid once per handle per statement, not
    per pass. Unlike a buffer hit, it never reaches zero.

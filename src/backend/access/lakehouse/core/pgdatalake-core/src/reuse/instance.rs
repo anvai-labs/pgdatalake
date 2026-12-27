@@ -2,6 +2,7 @@
 //! per connection. The private socket name is supplied by the server only.
 use super::{Id, ReaderCache, Tier};
 use crate::memory::admission::Class;
+use crate::reuse::data_age::Check;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -292,6 +293,13 @@ enum Operation {
     Reserve,
     Release,
     Register,
+    /// Checks of data files (spec 23 §6), sent only under
+    /// `lakehouse.data_validation_max_age`: a candidate with its last check,
+    /// a check that succeeded, and one that did not. The time travels in
+    /// `start` and the write epoch in `epoch`. An older owner answers none.
+    CandidateChecked,
+    Checked,
+    Doubt,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -322,6 +330,21 @@ struct Request {
 }
 
 impl Request {
+    fn check(op: Operation, id: Id) -> Self {
+        Self {
+            op,
+            id,
+            length: 0,
+            tag: String::new(),
+            start: 0,
+            size: 0,
+            epoch: 0,
+            key: 0,
+            reservation: 0,
+            class: 0,
+        }
+    }
+
     fn ledger(op: Operation, key: u32, reservation: u64, class: GrantClass) -> Self {
         Self {
             op,
@@ -369,6 +392,40 @@ impl Client {
         let tag = std::str::from_utf8(tag).ok()?;
         super::store::s3_validator(tag)
             .then(|| (u64::from_be_bytes(len.try_into().unwrap()), Arc::from(tag)))
+    }
+
+    /// [`Self::candidate`] with its last check, whose time is zero when the
+    /// owner knows of none.
+    pub(super) fn candidate_checked(&self, id: Id) -> Option<(u64, Arc<str>, Check)> {
+        let reply = self.exchange(&Request::check(Operation::CandidateChecked, id), &[])?;
+        let mut words = [0; 3];
+        let mut rest = reply.as_slice();
+        for word in &mut words {
+            let (bytes, tail) = rest.split_first_chunk::<8>()?;
+            (*word, rest) = (u64::from_be_bytes(*bytes), tail);
+        }
+        let [len, at, writes] = words;
+        let tag = std::str::from_utf8(rest).ok()?;
+        super::store::s3_validator(tag).then(|| (len, Arc::from(tag), Check { at, writes }))
+    }
+
+    pub(super) fn checked(&self, id: Id, length: u64, tag: &str, check: Check) {
+        let _ = self.exchange(
+            &Request {
+                length,
+                tag: tag.to_owned(),
+                start: check.at,
+                epoch: check.writes,
+                ..Request::check(Operation::Checked, id)
+            },
+            &[],
+        );
+    }
+
+    /// A file was refused, missing or changed: no check of any file made so
+    /// far counts for a scan of the instance that looks one up from now on.
+    pub(in crate::reuse) fn doubt(&self) {
+        let _ = self.exchange(&Request::check(Operation::Doubt, [0; 32]), &[]);
     }
 
     pub(super) fn lookup(
@@ -616,6 +673,7 @@ pub(crate) mod local {
         AdmissionError, BackendGeneration, Class, Holder, Limits, ReservationId,
     };
     use crate::memory::host::{self, Host, HostError, Liveness, MarkerStore};
+    use crate::reuse::data_age::{Check, Checks};
     use std::cell::RefCell;
     use std::io::{self, Read, Write};
     use std::num::NonZeroU32;
@@ -668,7 +726,8 @@ pub(crate) mod local {
         let size = u32::from_be_bytes(count);
         let limit = match request.op {
             Operation::Candidate => 48,
-            Operation::Publish => 0,
+            Operation::CandidateChecked => 64,
+            Operation::Publish | Operation::Checked | Operation::Doubt => 0,
             Operation::Lookup => request.size,
             Operation::LookupTier => request.size + 1,
             Operation::Status => STATUS_MAX,
@@ -693,6 +752,7 @@ pub(crate) mod local {
     struct Owner {
         cache: ReaderCache,
         memory: Memory,
+        checks: Checks,
     }
 
     /// What the owner's ledger said to one of its own allocations.
@@ -868,7 +928,18 @@ pub(crate) mod local {
             op,
             Operation::Reserve | Operation::Release | Operation::Register
         );
-        if !matches!(op, Operation::Candidate | Operation::Status)
+        let bare = matches!(
+            op,
+            Operation::Candidate
+                | Operation::CandidateChecked
+                | Operation::Doubt
+                | Operation::Status
+        );
+        if *op == Operation::Checked {
+            if !super::super::store::s3_validator(tag) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        } else if !bare
             && !ledger_operation
             && (*size == 0
                 || *size > MAX_BODY
@@ -882,6 +953,29 @@ pub(crate) mod local {
                 .cache
                 .candidate(id)
                 .map(|(n, tag)| [n.to_be_bytes().as_slice(), tag.as_bytes()].concat()),
+            Operation::CandidateChecked => owner.cache.candidate(id).map(|(n, tag)| {
+                let Check { at, writes } = owner
+                    .checks
+                    .of(id, n, &tag)
+                    .unwrap_or(Check { at: 0, writes: 0 });
+                [n, at, writes]
+                    .iter()
+                    .flat_map(|word| word.to_be_bytes())
+                    .chain(tag.bytes())
+                    .collect()
+            }),
+            Operation::Checked => {
+                let check = Check {
+                    at: *start,
+                    writes: request.epoch,
+                };
+                owner.checks.note(*id, *length, tag, check);
+                None
+            }
+            Operation::Doubt => {
+                owner.checks.doubt();
+                None
+            }
             // Both lookup shapes share one charged path: the copy the owner
             // hands out is its own allocation, funded before it is made and
             // released once written; unfunded, the client reads the
@@ -1110,6 +1204,7 @@ pub(crate) mod local {
             Owner {
                 cache: ReaderCache::with_store(memory, store),
                 memory: budget,
+                checks: Checks::default(),
             },
         )));
         Ok(())
@@ -1250,4 +1345,4 @@ pub(crate) mod local {
 // The owner under test, `local`, exists only on Linux.
 #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
 #[path = "instance_tests.rs"]
-mod instance_tests;
+pub(crate) mod instance_tests;

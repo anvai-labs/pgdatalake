@@ -4331,6 +4331,9 @@ pub struct PgDatalakeRequestStats {
     /// Stored metadata served without a probe (spec 23 §6,
     /// `lakehouse.validation_max_age`).
     pub validations_skipped: u64,
+    /// Data files whose cached ranges were served without a probe (spec 23
+    /// §6, `lakehouse.data_validation_max_age`).
+    pub data_checks_skipped: u64,
 }
 
 impl PgDatalakeRequestStats {
@@ -4352,6 +4355,7 @@ impl PgDatalakeRequestStats {
             // The export fills this in too.
             table_answers_used: 0,
             validations_skipped: reuse.validations_skipped,
+            data_checks_skipped: reuse.data_checks_skipped,
         }
     }
 }
@@ -4631,11 +4635,28 @@ pub extern "C" fn pg_datalake_metadata_max_age_set(seconds: i32) {
     });
 }
 
+/// How long a check of a data file that any process of the instance made
+/// stands for a new one (spec 23 §6; `lakehouse.data_validation_max_age`),
+/// at most the ceiling of `lakehouse.table_max_age`. Zero always asks the
+/// provider. Read when a scan is prepared.
+///
+/// # Safety
+/// No pointers; always safe.
+#[cfg(feature = "host-integration")]
+#[no_mangle]
+pub extern "C" fn pg_datalake_data_max_age_set(seconds: i32) {
+    contained("data validation age", (), || {
+        crate::reuse::data_age::set_max_age(std::time::Duration::from_secs(
+            u64::try_from(seconds).unwrap_or(0),
+        ));
+    });
+}
+
 /// Register the instance-wide catalog write epoch: `read` returns it, `bump`
 /// moves it after every commit or table creation this process sends, with
 /// `true` when the change's outcome is unknown (the host then makes `read`
-/// return a value no kept answer matches for the ceiling of
-/// `lakehouse.table_max_age`). Both are called on the calling thread from
+/// return a value no kept answer matches, its top bit set, for the ceiling
+/// of `lakehouse.table_max_age`; a settled epoch never has that bit). Both are called on the calling thread from
 /// inside the core and must never throw. Called once when the library loads;
 /// until it is, the core keeps no table answer.
 ///
@@ -4684,6 +4705,8 @@ pub extern "C" fn pg_datalake_core_table_answers_ask(begin: bool) {
 pub extern "C" fn pg_datalake_core_table_answers_drop() {
     contained("table answers drop", (), || {
         crate::reuse::table_answers::clear_all();
+        #[cfg(feature = "host-integration")]
+        crate::reuse::data_age::end_all();
     });
 }
 
@@ -9087,6 +9110,7 @@ mod tests {
                 invalidated_discards: 6,
                 auth_failures: 7,
                 validations_skipped: 9,
+                data_checks_skipped: 10,
             },
             8,
         );
@@ -9104,6 +9128,7 @@ mod tests {
             ),
             (1, 2, 3, 8, 4, 5, 6, 7, 9)
         );
+        assert_eq!(stats.data_checks_skipped, 10);
     }
 
     /// The validator's counters reach the ledger the export reads, and the

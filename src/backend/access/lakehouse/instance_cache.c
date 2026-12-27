@@ -91,6 +91,7 @@ static bool instance_cache = true;
 static bool range_validation_prefix;
 static bool validation_age_shadow;
 static int	validation_max_age = PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS;
+static int	data_validation_max_age = 0;
 static char *validation_age_stats;
 static int	instance_memory_kb = INSTANCE_MEMORY_KB;
 static char *instance_cache_dirs;
@@ -119,6 +120,12 @@ assign_validation_max_age(int seconds, void *extra)
 	pg_datalake_metadata_max_age_set(seconds);
 	if (validation_age_shadow && seconds != validation_max_age)
 		pg_datalake_validation_shadow_configure(true, seconds);
+}
+
+static void
+assign_data_validation_max_age(int seconds, void *extra)
+{
+	pg_datalake_data_max_age_set(seconds);
 }
 
 static const char *
@@ -236,7 +243,7 @@ lakehouse_instance_cache_guc_init(void)
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
 							"How long an earlier check of a table's stored metadata stands for a new one, in seconds.",
 							"Within it, for at most ten minutes, a SELECT that may use kept table answers reads stored manifests, and a metadata.json with a UUID in its name, without asking the object store. "
-							"Any commit this instance sends ends every check at once. The manifest list and the data files are always checked. "
+							"Any commit this instance sends ends every check at once. The manifest list is always checked, and so are the data files unless lakehouse.data_validation_max_age is above zero. "
 							"Zero asks for each object. The validation age study measures this window.",
 #else
 							"Maximum age of a successful retained-data validation, in seconds.",
@@ -244,6 +251,16 @@ lakehouse_instance_cache_guc_init(void)
 #endif
 							&validation_max_age, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
 							0, INT_MAX, PGC_USERSET, GUC_UNIT_S, NULL, assign_validation_max_age, NULL);
+	DefineCustomIntVariable("lakehouse.data_validation_max_age",
+							"How long a check of a cached Parquet data file, by any process of this server, stands for a new one, in seconds.",
+#if LAKEHOUSE_PG_HAS_PLAN_MARK
+							"Zero asks the object store about every file. Within the age a plain SELECT may read cached parts of a file that was deleted, or that its credentials may no longer read. "
+							"Needs lakehouse.instance_cache. Any commit this instance sends ends every check at once. A refused data file met through that cache does too, but only the age is a bound to rely on.",
+#else
+							"Every check is still sent on this PostgreSQL version.",
+#endif
+							&data_validation_max_age, 0, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
+							PGC_SUSET, GUC_UNIT_S, NULL, assign_data_validation_max_age, NULL);
 	DefineCustomBoolVariable("lakehouse.validation_age_shadow",
 							 "Observe fixed 300- and 600-second Parquet validation windows in this backend.",
 							 "All provider checks of Parquet data still run. Assigning the setting starts or ends a study.",

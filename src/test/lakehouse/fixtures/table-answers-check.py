@@ -57,7 +57,7 @@ CHECKS = ("SELECT (s->>'validate_gets')::int, (s->'delivery_v1'->>'validation_pr
           "(s->>'validations_skipped')::int FROM lakehouse.request_stats() s")
 
 
-def metadata_checks(run, name, receipt):
+def metadata_checks(run, name, ns, receipt):
     """What lakehouse.validation_max_age saves, and what ends it."""
     def checks(query="SELECT count(k) FROM events"):
         """One statement's checks: of metadata, of data files, and of
@@ -95,6 +95,17 @@ def metadata_checks(run, name, receipt):
         "another backend's commit ends the checks", carried, data, after)
     again = checks()
     assert again[0] == 1 and again[2] > 0, again
+    # Data files (lakehouse.data_validation_max_age, off by default): a check
+    # of any backend stands for a new one until this instance commits, to any
+    # table (a commit to this one makes a snapshot with nothing cached).
+    run("SET lakehouse.data_validation_max_age = '5min'")
+    checks()
+    assert checks()[1] == 0, "a recent check of each data file"
+    sql(name, f"CREATE FOREIGN TABLE elsewhere (k bigint) SERVER s OPTIONS (table '{ns}.others', writable 'true'); "
+              "INSERT INTO elsewhere VALUES (5000); DROP FOREIGN TABLE elsewhere")
+    assert checks()[1] > 0, "another backend's commit ends the checks of data files"
+    assert checks()[1] == 0
+    run("RESET lakehouse.data_validation_max_age")
     # A statement that fails in the executor's last phase, where foreign keys
     # are checked, ends the checks as any failed statement does.
     run("CREATE TABLE parent (id int PRIMARY KEY)")
@@ -274,7 +285,7 @@ def main():
                 receipt["ledgers"] = {"first": first[1], "kept": kept[1], "stale": stale[1],
                                       "fresh": fresh[1], "after_other_backend": after[1],
                                       "after_own_commit": own[1]}
-                metadata_checks(run, name, receipt)
+                metadata_checks(run, name, ns, receipt)
                 explained_answers(run, ns, receipt)
             lists_together(name, ns, receipt)
             print(json.dumps(receipt), flush=True)

@@ -113,7 +113,9 @@ catalog_epoch_read(void)
 
 	/*
 	 * No shared epoch, or a change of unknown outcome may still land: an
-	 * answer kept under this value never matches again.
+	 * answer kept under this value never matches again. The count is this
+	 * process's own: the top bit tells the core not to compare it with
+	 * another process's (data_age.rs).
 	 */
 	return ++detached_epoch | (UINT64CONST(1) << 63);
 }

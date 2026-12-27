@@ -9,6 +9,8 @@
 pub(crate) mod authority;
 #[cfg(feature = "host-integration")]
 pub(crate) mod config_cache;
+#[cfg(feature = "host-integration")]
+pub(crate) mod data_age;
 pub(crate) mod identity;
 pub(crate) mod inventory;
 pub(crate) mod metadata_age;

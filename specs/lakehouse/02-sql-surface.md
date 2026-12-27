@@ -663,11 +663,27 @@ reads stored manifests, and a `metadata.json` with a UUID in its name,
 without asking the object store, for at most ten minutes. A commit this
 instance sends ends that at once, and so do a failure and the other events
 the rule below lists. The manifest
-list and the data files are always checked with the provider, so an expired
-snapshot or a revoked storage grant is seen by the next statement that reads
-a table with a snapshot ([rule](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
+list is always checked with the provider, and so are the data files at the
+default of the [next setting](#data-validation-max-age). An expired
+snapshot or a storage grant revoked for the list is therefore seen by the next statement
+that reads a table with a snapshot ([rule](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
 The age also chooses the configured window of the validation-age study. With the study enabled, changing the age starts a
 new study. [Lease admission and host overrides](23-reader-reuse.md#host-validation-max-age).
+
+### Data validation max age
+
+`lakehouse.data_validation_max_age` (seconds, 0 to 600, default 0, superuser)
+does the same for the data files, whose checks are always sent at the default.
+On PostgreSQL 19 and in the fork, a plain `SELECT` within the age reads cached
+ranges of a data file that any process of the server checked, without asking
+the object store. It pays where queries repeat over many files.
+
+An operator who sets it accepts this: for at most the age, a statement may
+answer from cached ranges of a data file that was deleted, or that its storage
+credentials may no longer read. A revoked grant that covers the table's
+manifest list is still refused in the next statement. For one role:
+`ALTER ROLE reports SET lakehouse.data_validation_max_age = '5min'`
+([rule](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 
 ## 6. Metadata views (`pg_lakehouse` schema)
 

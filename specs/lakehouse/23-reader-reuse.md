@@ -277,14 +277,15 @@ I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
 (§9; spec 21's Superseded section has the entry), and so did
 `lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
-there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). `lakehouse.validation_max_age` left it for table metadata on 2026-12-24, by the owner's decision of 2026-12-22, and departs from I1 for those objects within the age ([§6](#checks-that-count-for-a-while--2026-12-24)). I4 binds every later setting.
+there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). `lakehouse.validation_max_age` left it for table metadata on 2026-12-24, by the owner's decision of 2026-12-22, and departs from I1 for those objects within the age ([§6](#checks-that-count-for-a-while--2026-12-24)). I4 binds every later setting. `lakehouse.data_validation_max_age` (2026-12-27) follows it: off by default, and where a superuser turns it on it departs from I1 for data files within the age ([§6](#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 
 Three rules make the reuse tiers satisfy them:
 
 - **R1 — a shared handle only removes re-reads.** A key or range not yet
   read in the handle's context is always a cache miss and always reaches the
   provider, except a manifest or a uniquely named `metadata.json` whose
-  earlier check still counts ([§6](#checks-that-count-for-a-while--2026-12-24)).
+  earlier check still counts ([§6](#checks-that-count-for-a-while--2026-12-24)),
+  and a data file under the setting of [§6](#checks-of-data-files-that-count-for-a-while--2026-12-27).
   Sharing one handle inside a statement removes no provider
   decision for an object that statement has not read.
 - **R2 — a scope serves only its statement, and only while that statement
@@ -298,7 +299,9 @@ Three rules make the reuse tiers satisfy them:
   instance has been sent since ([§4](#table-answers-across-statements--2026-12-22)).
   A conditional GET decides whether cached bytes may be reused; for a
   uniquely named `metadata.json` and manifests one sent within
-  `lakehouse.validation_max_age` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)).
+  `lakehouse.validation_max_age` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)),
+  and for a data file one sent within `lakehouse.data_validation_max_age`, off
+  by default ([§6](#checks-of-data-files-that-count-for-a-while--2026-12-27)).
   A refusal fails closed.
 
 ## 4. Slice 1 — statement scope (implemented)
@@ -1219,7 +1222,7 @@ snapshot taken when the scan's plan is prepared: a parallel worker opens
 its files with the leader's value, which the exported plan carries (§4),
 and a scan opened outside the executor reads it too. Rows, plans and
 digests do not depend on it (I2). A first read of any data file still reaches
-the provider (I1, R1): the footer's tail range stands where the HEAD
+the provider (I1, R1 with the exceptions it names): the footer's tail range stands where the HEAD
 stood. Bound and scoped reads open their objects as the seam in §4 says.
 The format 2 deletion-vector path and the Parquet delete files, read
 whole, make the same requests under both settings.
@@ -1357,7 +1360,8 @@ credentials, so a revoked storage grant is refused in the next statement,
 one that the manifests alone could answer included. A table without a
 snapshot has no list: within the age a statement reads it as empty and asks
 the object store nothing, a revoked grant notwithstanding. Data files are checked by
-each handle as before.
+each handle as before, unless a superuser sets the age of
+[the next section](#checks-of-data-files-that-count-for-a-while--2026-12-27).
 
 A check of the other objects counts only while all of these hold.
 
@@ -1401,6 +1405,97 @@ Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
 write epoch (§4) and always ask. `validations_skipped` in
 `lakehouse.request_stats()` counts the requests not sent.
 [Rule](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/metadata_age.rs)
+
+### Checks of data files that count for a while · 2026-12-27
+
+Before a handle serves cached ranges of a data file it asks the provider for
+one byte of it ([21a](modules/21a-instance-ranges.md)). Every process that
+opens the file does, parallel workers included, one file after another.
+`lakehouse.data_validation_max_age` lets one such check stand for later ones
+in every process of the server. It is **off by default (0), at most 600
+seconds, and only a superuser sets it**: it is the deployment policy that
+"Admission" below asks for, by which an operator accepts the lag described
+here.
+
+**The record.** The instance cache's owner keeps, in memory, when each file
+was last shown unchanged and readable, for at most 16,384 files (a few
+megabytes, outside `lakehouse.memory_budget`); it forgets all of them when
+one more comes. It is told by the process that asked, of a check or of a
+cold handle's first read, with the time just before the request was sent.
+The owner decides nothing. A reader gets the time with the cached copy's
+length and validator, in the exchange it makes anyway, and decides itself.
+With the setting at zero no message differs from before.
+
+**A check counts only while all of these hold.**
+
+- It is of the same database, role mapping, credentials, endpoint, table,
+  snapshot, schema, object, length and strong validator.
+- It is younger than the age. A read it saved does not renew it. The clock
+  is the machine's own since its start, suspended time included.
+- The instance's write epoch is the one the scan was prepared under (§4,
+  "What ends a kept answer"): any commit of this instance, to any table,
+  ends every check for the scans prepared after it. While a commit's outcome
+  is unknown each process counts for itself, so nothing is compared and
+  every scan asks.
+- The statement may use a kept answer (§4, "A kept answer serves a plain
+  `SELECT` only"). Any other asks, and its checks are not recorded.
+- No query of this backend has failed since, in planning or as it ran, and
+  no lookup or kept answer of it: its next scans ask about everything checked
+  before. A utility command that fails, `ANALYZE` for one, is not a query in
+  this sense; the last rule covers a data file it could not read.
+- The validation-age study is off in this backend; it needs every request.
+- The owner has not been told since of a data file refused, missing, changed
+  or unreachable. When it is, it forgets every check and takes none that was
+  sent before. A scan with the setting above zero that reads the file through
+  the instance cache tells it, in any statement: a write or an `ANALYZE`,
+  which take and leave no check, too.
+
+This last rule ends checks early where it can. It is no guarantee; **the age is
+the only bound to rely on**. Nothing is told of a manifest or a delete file,
+or by a scan that does not read through the instance cache, for example: with
+`lakehouse.instance_cache`, `cache_enabled`, `reuse_scope` or
+`skip_file_head` off, or `disk_cache_max_bytes`, `cross_execution_cache` or
+`instance_cache_memory` at zero; without a running owner; of a managed table
+read through a bound root; or of a table whose storage endpoint and
+credentials are not set on the server and its user mapping. Nor by a backend at zero or in the
+validation-age study, by a cancelled read, or when the owner cannot take the
+message at once.
+
+A change of the setting ends no check, and neither does one of the settings
+of the metadata: a session that applies its own as it starts would otherwise
+gain nothing from the others. To ask, set zero.
+
+**Workers and helpers** never judge the statement themselves. The backend
+that prepares the scan decides once, on its own thread, and exports the age,
+the epoch and the time of its last failure with the plan. A worker uses them
+only with its own admission, credentials and handle. The age is measured when
+a file is opened, so a client that fetches a result in steps and opens one late
+asks if the check is old by then (a `DECLARE`d cursor always asks). As before,
+a handle that has opened a file does not ask again.
+
+**What it can miss, for at most the age.** A storage policy that comes to
+refuse data files but not the manifest list, and a data file deleted alone:
+ranges in the cache still answer. The first range that is not there fails the
+statement and, when the owner is told, ends every check. Because the manifest
+list is asked about by every handle, a revoked grant that covers it is refused in the next
+statement. Rows are never wrong: a data file never changes under its name,
+and a range the cache lacks is requested on condition of the validator the
+cached ones have.
+
+It needs the instance cache. Without one, with `lakehouse.reuse_scope = off`,
+for managed tables read through a bound root and on PostgreSQL 17 and 18,
+which have no shared write epoch, every file is asked about. A backend that
+loads the library during its first statement asks in that one. In the fork
+`data_checks_skipped` in `lakehouse.request_stats()` counts the files not
+asked about.
+
+A prototype of this record, timed on 2026-12-27 on a private server with 26
+SF10 queries, three samples each, one session repeating each query: the sum of
+the medians fell from 105.9 s to 79.2 s, and 2,498 checks to 1. The record was
+warm for every timed read, which is the best case. A receipt of the merged
+build is owed.
+[Rule](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/data_age.rs) ·
+[Fixture](../../src/test/lakehouse/fixtures/data-age-check.py)
 
 ### Bounded manifest validation
 
@@ -2002,7 +2097,9 @@ host-issued data access lease. On them the setting decides how long a check
 of table metadata counts ([§6](#checks-that-count-for-a-while--2026-12-24)), and selects the additional
 `hits_configured` and `conflicts_configured` window in the optional study;
 provider checks of data still run. A numeric preference alone never authorizes
-cross-statement reuse of data files.
+cross-statement reuse of data files. *(Amended 2026-12-27: a superuser may, for
+the whole server or a role, with `lakehouse.data_validation_max_age`, off by
+default, [§6](#checks-of-data-files-that-count-for-a-while--2026-12-27).)*
 
 [Core policy and grant](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validation_lease.rs) ·
 [SQL setting](02-sql-surface.md#validation-max-age)
@@ -2637,6 +2734,14 @@ handle from its checked mapping and validates the retained candidate
 under that handle. Recorded direct S3 uses a separate opted-in host
 budget and an independent lease on each open. Preserve §4 statement
 scope and the per-handle block cache lifetime.
+
+## Superseded · 2026-12-27
+
+Until this date every handle asked the provider about every data file at any
+setting (§6, "Data files are checked by each handle as before"; "for data
+files … at any setting" in the entry below). That is still so by default. By
+the owner's decision of 2026-12-27 a superuser may set an age within which a
+check by any process of the server counts ([§6](#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 
 ## Superseded · 2026-12-24
 

@@ -69,12 +69,21 @@ pub(crate) fn counts(_proof: Proof) -> bool {
     false
 }
 
-/// No proof taken so far counts any more: a statement or a load-table request
-/// of a lookup failed, or a kept or planned answer turned out not to serve. A later handle asks. The one that read by
+/// No check made so far counts any more for this backend, of metadata or of
+/// a data file: a statement or a load-table request of a lookup failed, or a kept or planned answer turned out not to serve. A later handle asks. The one that read by
 /// a check that no longer counts keeps those bytes, which are what the name
 /// stands for ([`super::validate`]).
 #[cfg(feature = "host-integration")]
 pub(crate) fn end_all() {
+    end_metadata();
+    super::data_age::end_all();
+}
+
+/// No proof of a metadata object taken so far counts any more. Settings end
+/// these alone: a session that sets one as it starts would otherwise take no
+/// check of a data file another process made.
+#[cfg(feature = "host-integration")]
+pub(crate) fn end_metadata() {
     ROUND.with(|round| round.set(round.get().wrapping_add(1)));
 }
 
@@ -85,7 +94,7 @@ pub(crate) fn end_all() {
 pub(crate) fn set_max_age(age: Duration) {
     let age = age.min(super::table_answers::MAX_AGE);
     if AGE.with(|cell| cell.replace(age)) != age {
-        end_all();
+        end_metadata();
     }
 }
 

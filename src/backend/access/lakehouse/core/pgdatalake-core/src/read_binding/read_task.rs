@@ -77,6 +77,11 @@ pub(crate) struct PreparedReadPlan {
     // Capture the host's client at admission, before any asynchronous opens.
     #[cfg(feature = "host-integration")]
     instance: Option<crate::reuse::ranges::Client>,
+    /// Which earlier checks of the data files count (spec 23 §6). Taken with
+    /// `instance`, on the thread that prepares the scan; a worker and a
+    /// helper read under the leader's.
+    #[cfg(feature = "host-integration")]
+    data_age: Option<crate::reuse::data_age::DataAge>,
     /// Where a helper's read keeps ranges: with the backend that lent it.
     #[cfg(feature = "host-integration")]
     range_host: Option<crate::reuse::ranges::Host>,
@@ -115,6 +120,10 @@ pub(crate) struct PlanExport {
     /// Workers must obtain their own mapping, handle and admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_bucket: Option<String>,
+    /// The leader's rule for earlier checks of the data files (spec 23 §6),
+    /// used only with the worker's own admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_age: Option<crate::reuse::data_age::DataAge>,
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +271,7 @@ impl PreparedReadPlan {
             // clones. A bound root was refused above if it had the grant.
             static_data_grant: self.static_data_grant,
             instance: self.instance.clone(),
+            data_age: self.data_age,
             range_host: Some(crate::reuse::ranges::Host::current()),
         })
     }
@@ -340,6 +350,11 @@ impl PreparedReadPlan {
         } else {
             None
         };
+        self.data_age = self
+            .instance
+            .as_ref()
+            .filter(|client| client.available())
+            .and_then(|_| crate::reuse::data_age::permit());
     }
 
     /// Serialize this prepared read for parallel workers.  The object-store
@@ -371,6 +386,7 @@ impl PreparedReadPlan {
                 }
                 _ => None,
             },
+            data_age: self.data_age,
         }
     }
 
@@ -394,12 +410,14 @@ impl PreparedReadPlan {
         secret_access_key: Option<String>,
     ) -> Result<Self, String> {
         let bucket = export.worker_bucket.take();
+        let data_age = export.data_age.take();
         let mut read = Self::from_export(export)?;
         read.set_s3_credentials(access_key_id, secret_access_key);
         if let Some(bucket) = bucket.filter(|_| crate::reuse::ranges::instance_enabled()) {
             if let Some(authority) = read.worker_authority(&bucket) {
                 read.authority = authority;
                 read = read.with_static_data_grant(true);
+                read.data_age = data_age;
             }
         }
         Ok(read)
@@ -479,6 +497,8 @@ impl PreparedReadPlan {
             direct_managed: false,
             instance: None,
             #[cfg(feature = "host-integration")]
+            data_age: None,
+            #[cfg(feature = "host-integration")]
             range_host: None,
             skip_file_head: e.skip_file_head,
         })
@@ -523,6 +543,8 @@ impl PreparedReadPlan {
             direct_managed: false,
             #[cfg(feature = "host-integration")]
             instance: None,
+            #[cfg(feature = "host-integration")]
+            data_age: None,
             #[cfg(feature = "host-integration")]
             range_host: None,
             authority,
@@ -810,6 +832,7 @@ impl PreparedReadPlan {
                             self.range_host
                                 .clone()
                                 .unwrap_or_else(crate::reuse::ranges::Host::current),
+                            self.data_age,
                         )?;
                     }
                     None => {}
@@ -1107,6 +1130,8 @@ mod v3_position_tests {
             direct_managed: false,
             instance: None,
             #[cfg(feature = "host-integration")]
+            data_age: None,
+            #[cfg(feature = "host-integration")]
             range_host: None,
             skip_file_head: false,
         }
@@ -1337,6 +1362,59 @@ mod v3_position_tests {
             let value = serde_json::to_value(other.to_export()).unwrap();
             assert!(value.get("worker_bucket").is_none());
         }
+    }
+
+    /// A worker always asks on its own account; it takes the leader's rule,
+    /// and only together with its own admission.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_worker_and_a_helper_read_under_the_leaders_rule_for_data_checks() {
+        use crate::reuse::ranges::instance::attach_catalog;
+        use crate::reuse::{data_age, scope};
+        let attach = |address: &str| attach_catalog(Some(address.into()), [1, 2, 3, 4], [b"r"; 4]);
+        let prepared = |writes| {
+            scope::enter_as(1, writes);
+            let leader = worker_range_leader();
+            scope::leave(1);
+            leader
+        };
+        let import = |leader: &PreparedReadPlan, plain: bool| {
+            let wire = serde_json::to_vec(&leader.to_export()).unwrap();
+            let export: PlanExport = serde_json::from_slice(&wire).unwrap();
+            scope::enter_as(2, true);
+            let read = if plain {
+                PreparedReadPlan::from_export(export)
+            } else {
+                PreparedReadPlan::from_worker_export(export, Some("k".into()), Some("s".into()))
+            };
+            scope::leave(2);
+            read.unwrap()
+        };
+        attach("owner");
+        assert_eq!(prepared(false).data_age, None, "off");
+        assert!(!serde_json::to_string(&prepared(false).to_export())
+            .unwrap()
+            .contains("data_age"));
+
+        data_age::set_max_age(std::time::Duration::from_secs(300));
+        let leader = prepared(false);
+        assert!(leader.data_age.unwrap().takes());
+        let helper = leader.helper_read(&ReadCancellation::default()).unwrap();
+        assert_eq!(helper.data_age, leader.data_age);
+        let write = prepared(true);
+        assert!(!write.data_age.unwrap().takes());
+        // The worker's own setting is not asked.
+        data_age::set_max_age(std::time::Duration::ZERO);
+        assert_eq!(import(&leader, false).data_age, leader.data_age);
+        assert_eq!(import(&leader, true).data_age, None);
+        data_age::set_max_age(std::time::Duration::from_secs(300));
+        assert_eq!(import(&write, false).data_age, write.data_age);
+        // No owner to ask: no record.
+        attach("");
+        assert_eq!(import(&leader, false).data_age, None);
+        assert_eq!(prepared(false).data_age, None);
+        data_age::set_max_age(std::time::Duration::ZERO);
+        attach_catalog(None, [0; 4], [b""; 4]);
     }
 
     #[test]

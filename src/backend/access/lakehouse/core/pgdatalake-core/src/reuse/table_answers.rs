@@ -283,7 +283,7 @@ impl Kept {
 /// for what a kept answer lacks (a column replaced under its old name), and
 /// the next one must not fail for the same reason.
 pub(crate) fn clear_all() {
-    super::metadata_age::end_all();
+    super::metadata_age::end_metadata();
     KEPT.with(|map| map.borrow_mut().clear());
 }
 
