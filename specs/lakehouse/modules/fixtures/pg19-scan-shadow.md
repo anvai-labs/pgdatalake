@@ -175,6 +175,42 @@ or tariff were collected. Withhold latency and monetary comparisons.
 [shadow]: ../../../../scripts/perf/scan_projection_shadow.py
 [planning]: ../../../../src/backend/access/lakehouse/read_planning.c
 
+## Repeat demand
+
+**Local runtime, 2026-12-27.** The same [check][shadow], module and
+commands above include four controls for the wide projection. Each
+plans one scan of the same file with 19,300 projected bytes. The
+correlated aggregate sums IDs below the outer value for each of
+three values. Materializing its input moves the repeated reads to
+a CTE scan. A zero-length outer series skips the correlated scan.
+The last control repeats the direct query with
+`lakehouse.skip_file_head` on. The fixture turns it off otherwise.
+
+Before each control, predict execution requests and response bytes
+from the wide execution. Charge one catalog and three metadata GETs
+once, even on a skip. Repeat the Parquet counts per hypothesized
+full pass, dropping the HEAD in the last control. The fixture sets
+the pass counts from the query shapes before planning. This tests
+accounting given demand. It cannot predict demand in a new plan.
+
+| Case | Passes | Rescans | Groups | HEAD | GET | Parquet B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide calibration | 1 | 0 | 1 | 1 | 5 | 19629 |
+| Direct | 3 | 3 | 3 | 3 | 15 | 58887 |
+| Buffered | 1 | 0 | 1 | 1 | 5 | 19629 |
+| Skipped | 0 | 0 | 0 | 0 | 0 | 0 |
+| Direct without HEAD | 3 | 3 | 3 | 0 | 15 | 58887 |
+
+HEAD and GET count Parquet requests only. All four predictions
+matched the observed totals. All three nonempty controls returned
+the same rows. The buffered CTE scan ran three loops. The serial
+foreign scan loops matched the stated passes. Rescans and groups
+are the FDW rescan calls and row groups examined in the separate
+EXPLAIN ANALYZE. Check these independently of the origin log.
+Adding one to rescan calls would overcount the direct case. Stock
+EXPLAIN exposes no direct count of opened files. Leave it unknown.
+Neither HEAD requests nor examined groups can stand in for opens.
+
 ## Qualification still open
 
 The [archive](tpcds-join-cardinality/plan-selection.json)
