@@ -56,7 +56,7 @@ Check your data if you used the feature named.
   when it was the statement that loaded the library, usually a session's
   first. Affected: builds that have #625 (2026-12-25) and not #677. #625
   refuses every other such statement with `0A000`; this one is now refused as
-  well. A build older than #625 refuses none: there the statement changed
+  well. A build older than #625 refuses none that way: there the statement changed
   nothing when the planner chose a TID scan, and the row that had the `ctid`
   by then under any other plan, in any statement. No record shows which row
   was changed. Still let through: a `ctid` cast to text
@@ -98,8 +98,9 @@ Check your data if you used the feature named.
   table whose published rows the same transaction has changed (`55000`).
   Commit first.
 - **`FETCH FIRST` on a cursor without `SCROLL` over a staged table (#639)**
-  is refused (`55000`) when the plan reads only some of the table's columns.
-  Before, every such scan read all columns and could start again.
+  is refused (`55000`) when the plan reads only some of the table's columns
+  or sends a condition to the files. Before, every scan of a staged table
+  read all columns of all files and could start again.
 - **Two parts of one statement that change the same managed table (#641)**,
   as in `WITH d AS (DELETE ...) DELETE ...`, are refused with `55000` also
   when the first part had deleted every row that the second meets. Before,
