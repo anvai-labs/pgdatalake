@@ -48,6 +48,22 @@ class Capture(TestCase):
         self.root["Plans"][2]["Actual Loops"] = 2
         self.assertIsNone(event(self.root, **self.options))
 
+    def test_no_residual_intersection_must_fit_both_marginals(self):
+        # With ten unique groups and seven matches per reference, at
+        # least four keys must be in both, even if the scans stop early.
+        for scan in self.root["Plans"][1:]:
+            scan["Actual Rows"] = 7
+            scan["Rows Removed by Filter"] = 3
+        for actual in (0, 3, 8):
+            self.root["Actual Rows"] = actual
+            self.assertIsNone(event(self.root, **self.options))
+        for actual in (4, 7):
+            self.root["Actual Rows"] = actual
+            self.assertEqual(event(self.root, **self.options)["equality"], actual)
+        self.root["Plans"][1]["Rows Removed by Filter"] = 1
+        self.root["Actual Rows"] = 3
+        self.assertIsNone(event(self.root, **self.options))
+
     def test_capture_switch_pairing_and_cost_evidence(self):
         first = dict(capture=True, elapsed_ns=7, io={"get": 3})
         later = [dict(first, capture=False, rows=0), dict(first, rows=0, io={"get": 4})]

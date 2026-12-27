@@ -167,3 +167,49 @@ The capture, scope, query-tree, prepared and guard passes took 2.294,
 field matched its archived receipt, using the repeat for the guard.
 The same local cost exclusions apply. The comparison establishes that
 the controls run independently of those patches.
+
+## Untimed request attribution
+
+27 December 2026 · [Object profiles](stock-grouped-requests.json) ·
+[Runner](../../../../../scripts/perf/grouped_requests.py)
+
+On the same shadow-only PG19 release binary and synthetic pin 501,
+the one-time condition skipped every Parquet request for conflicting
+parameters. All three metadata reads remained. The count below is per
+execution in the local control. GET counts and body bytes exclude REST.
+
+| Object | Full scan GETs | Full scan bytes | Skipped GETs | Skipped bytes |
+|---|---:|---:|---:|---:|
+| Metadata JSON | 1 | 1,655 | 1 | 1,655 |
+| Avro manifest list | 1 | 1,086 | 1 | 1,086 |
+| Avro data manifest | 1 | 1,505 | 1 | 1,505 |
+| Parquet data | 7 | 27,083 | 0 | 0 |
+| Total | 10 | 31,329 | 3 | 4,246 |
+
+The ordinary serial FDW opens its session in
+[BeginForeignScan](../../../../../src/backend/access/lakehouse/fdw_exec.c).
+A zero-loop node can still incur startup work. Preserve access checks
+and snapshot selection when evaluating any future delay to first demand.
+The aggregate COUNT and parallel paths have separate open rules.
+
+Use the disposable server and Python dependencies above and run
+`python3 scripts/perf/grouped_requests.py`. The fixture tests both
+recorded and dynamic statistics with reuse off and statement reuse.
+Within each setting run forced generic, forced custom and automatic
+planning with and without the synthetic condition. Use separate fresh
+prepared statements for plain EXPLAIN and actual execution so one does
+not advance the other's plan counters. Alternate conflict and agreement
+three times in that order. Collect the plan of the actual execution with
+auto_explain. Check all 144 result multisets against native PostgreSQL.
+No new extension module, timing comparison or cost claim is needed.
+
+Each profile maps a class to [GET count, response body bytes]. A case
+stores six profile indices per arm and the actual loops and output rows
+for executions. Recorded plain EXPLAIN issued no origin requests. With
+dynamic statistics the first plain EXPLAIN in this ordered run also read
+the three metadata objects. Later dynamic plans could still contact the
+catalog. Cache state was shared within the run. Neither the difference
+between successive calls nor a separate EXPLAIN identifies a particular
+execution's planning cost. Keep catalog, object and consumer counts
+separate. These whole-statement counters cannot populate v1 physical
+pass costs without independent attribution.

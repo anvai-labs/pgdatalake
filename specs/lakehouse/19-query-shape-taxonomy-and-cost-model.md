@@ -1120,8 +1120,12 @@ saved seven object GETs. Moving the only conflict from last to first
 raised the guarded automatic arm from six to eleven planner calls.
 Conflict frequency alone cannot price this choice.
 
-Next, attribute the three residual object GETs per skipped scan and
-check a representative distribution of prepared statement lifetimes,
+The [untimed attribution](modules/fixtures/tpcds-hotspots/stock-grouped-guard.md#untimed-request-attribution)
+identified metadata JSON, the Avro manifest list and the Avro data
+manifest on each skipped scan. No Parquet body was fetched. Dynamic
+planning could also contact the catalog. Account for these separately.
+
+Next, check a representative distribution of prepared statement lifetimes,
 early conflicts, plan origins and cache states in shadow. Compare total
 elapsed time and API attempts at matched results. Include verification
 and decision overhead before proposing any serving threshold. Keep

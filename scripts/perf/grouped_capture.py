@@ -58,7 +58,10 @@ def event(root, **proofs):
         planned = [explain_count(n) for n in planned]
     except ValueError:
         return None
-    if input_rows < groups or actual > min(passed for passed, _ in counts):
+    # Both observed subsets lie in the same unique key universe. With
+    # no residual, every shared key must appear in the complete join.
+    (left, _), (right, _) = counts
+    if input_rows < groups or not max(0, left + right - groups) <= actual <= min(left, right):
         return None
     return dict(version=1, input_rows=input_rows, groups=groups, planned_groups=planned[0],
                 equality=actual, planned_equality=planned[1],

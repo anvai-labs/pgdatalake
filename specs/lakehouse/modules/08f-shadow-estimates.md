@@ -43,7 +43,11 @@ Require exactly one matching notice when enabled and none when disabled.
 A numeric event separates input rows, planned and observed groups,
 per-consumer planned, passed and removed rows, and planned and observed
 join rows. Keep complete inner equality with no residual distinct from
-a final result after residuals. The receipt omits identifiers, plans,
+a final result after residuals. For a complete binary equality join on
+unique grouped keys, reject any observed count outside
+`[max(0, left_passed + right_passed - groups), min(left_passed, right_passed)]`.
+The grouped Python suites run together in the PR sentinel.
+The receipt omits identifiers, plans,
 bindings and keys. It cannot attest permission for another caller to
 reuse the observation. Raw diagnostic messages can contain query text.
 This test neither changes the production event schema nor enables capture
