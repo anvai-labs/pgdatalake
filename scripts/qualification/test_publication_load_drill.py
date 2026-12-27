@@ -2,7 +2,9 @@
 
 import unittest
 
-from publication_load_drill import (around_stamp, bound_seconds, delay_option,
+from publication_load_drill import (age_at_start_report, ages_at_publish_start,
+                                    around_stamp, bound_seconds,
+                                    delay_option,
                                     expected_policy, judge, ledger_lags, literal,
                                     parse_ledger, percentile, publish_durations, server_wide, setting_seconds,
                                     settle_seconds, sleep_seconds, summarize)
@@ -163,6 +165,52 @@ class LedgerTests(unittest.TestCase):
                          (before, after))
         self.assertEqual(publish_durations(ledger[:-1]), [3.0, 0.9])
         self.assertEqual(publish_durations([]), [])
+
+    def test_age_of_each_segment_when_its_publish_started(self):
+        # snapshot_id, staged_ms, commit_ms, xmin, start_ms
+        ledger = [(7, 1000, 9000, 41, 6000), (7, 4000, 9000, 41, 6000),
+                  (9, 8000, 15000, 43, 13500), (10, 20000, None, 44, 26000)]
+        # the publish without a commit time counts too: its start is known
+        self.assertEqual(ages_at_publish_start(ledger), [5.0, 2.0, 5.5, 6.0])
+        # a row staged after the publishing transaction began (its clock is
+        # the transaction's start) has a negative age, and is kept as it is
+        self.assertEqual(ages_at_publish_start([(7, 6200, 9000, 41, 6000)]), [-0.2])
+        self.assertEqual(ages_at_publish_start([]), [])
+
+    def test_age_at_start_report(self):
+        # staged_at, commit and publish start in ms; the lags (commit minus
+        # staged_at) are larger than the ages, so the two cannot be confused
+        ledger = [(7, 1000, 14000, 41, 6000), (7, 4000, 14000, 41, 6000),
+                  (9, 8000, 30000, 43, 17900)]
+        run = {"bound_s": 10, "lags": [13.0, 10.0, 22.0], "expected_samples": 600,
+               "unpublished_at_end": 0}
+        report = age_at_start_report(ledger, run)
+        self.assertEqual(report["age_at_publish_start"],
+                         {"count": 3, "p50_s": 5.0, "max_s": 9.9})
+        # the smallest age is under the bound and the largest decides
+        self.assertIs(report["age_at_publish_start_within_bound"], True)
+        self.assertEqual(report["age_at_publish_start_segments_not_covered"], 0)
+        over = age_at_start_report(ledger + [(10, 20000, 31000, 44, 30010)], run)
+        self.assertEqual(over["age_at_publish_start"]["max_s"], 10.01)
+        self.assertIs(over["age_at_publish_start_within_bound"], False)
+        # exactly at the bound is within it
+        at = age_at_start_report([(7, 1000, 14000, 41, 11000)], run)
+        self.assertIs(at["age_at_publish_start_within_bound"], True)
+        # the flag speaks of published segments only; the count beside it
+        # says how many it does not cover
+        left = age_at_start_report(ledger, dict(run, unpublished_at_end=4))
+        self.assertIs(left["age_at_publish_start_within_bound"], True)
+        self.assertEqual(left["age_at_publish_start_segments_not_covered"], 4)
+        self.assertIn("published segments only", left["age_at_publish_start_method"])
+        # nothing published: no flag, and the summary says so
+        none = age_at_start_report([], dict(run, unpublished_at_end=2))
+        self.assertEqual(none["age_at_publish_start"], {"count": 0})
+        self.assertIsNone(none["age_at_publish_start_within_bound"])
+        self.assertEqual(none["age_at_publish_start_segments_not_covered"], 2)
+        self.assertEqual(sorted(report), [
+            "age_at_publish_start", "age_at_publish_start_method",
+            "age_at_publish_start_segments_not_covered",
+            "age_at_publish_start_within_bound"])
 
     def test_literal(self):
         self.assertEqual(literal("a'b"), "'a''b'")

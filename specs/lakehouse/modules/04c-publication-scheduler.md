@@ -111,10 +111,11 @@ A table under bound capture is not the worker's to publish, and the function
 fails on it in the trigger that guards its row.
 
 The row holds the four writer options too (extension 0.12,
-[doc 02](../02-sql-surface.md)). Not done: `write_mode` has no row yet, and a
+[doc 02](../02-sql-surface.md)). Not done: a
 logical dump does not carry the row's values (`lakehouse.managed_table_attachments`
-holds the identity only). A library newer than the extension finds no such
-columns and reads every table as "not set".
+holds the identity only). *(2026-12-27: `write_mode` has its value in the row
+since extension 0.13, as the list above says.)* A library newer than the
+extension finds no such columns and reads every table as "not set".
 
 The two options on a server are for the managed tables attached to it. A
 foreign table on the same server does not read them, and its statements are
@@ -318,7 +319,12 @@ roadmap's R2 gate asks that the age of the oldest unpublished commit stays
 within the table's delay plus one worker sleep. *(Superseded 2026-12-24: the
 roadmap's gate now bounds a commit's age when its publication starts. This
 section and the drill keep the earlier measure, which adds the publication's
-duration and is the stricter one.)* The table's delay is its own
+duration and is the stricter one.)* *(2026-12-27: since 2026-12-25 the drill
+records the start of each publishing transaction and reports each publish's
+duration (the note of that date below). Since this date it also reports, in
+`age_at_publish_start`, a summary of the published segments' ages at that
+start: count, median, percentiles and maximum. Its verdict still judges the
+two earlier measures. No receipt holds the new field yet.)* The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
 after the one before than `publish_max_lag`, the instance's delay if that is
@@ -462,6 +468,18 @@ Not recorded: the cause of a failure, a run on a quiet machine, on a release
 build, against a store on another machine, at a sleep under 5 s, and on a
 managed table under bound capture.
 
+*(2026-12-27: the drill has nothing to sample on a table under bound capture.
+The worker's discovery leaves such a table out (`bound_capture_exclusion` in
+[publisher.c](../../../src/backend/access/lakehouse/publisher.c)),
+[`lakehouse.publication_status`](#status) does not count its segments, and
+`lakehouse.set_table_option` refuses its row
+([where a table's values come from](#where-a-tables-values-come-from)).
+Its publication is a dispatch that a caller starts, and scheduling it is
+behind the gate of [module 04b](04b-scoped-send-admission.md). The drill the
+roadmap's R2 gate still owes on such a table cannot be run until that path
+has a scheduler. Whether the item waits for it or leaves the gate is the
+owner's decision and is not made here.)*
+
 ## Acceptance cases
 
 Each is written to fail first.
@@ -498,6 +516,13 @@ Cases 8, 9 and 12 are cases F to I of
 [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
 
 ## Superseded
+
+On 2026-12-25 "the drill does not record when a publication starts" stopped
+holding (#651): the drill's copy of each published ledger row carries the
+start of the publishing transaction, and the receipt reports each publish's
+duration. Since 2026-12-27 the receipt also reports a summary of the
+published segments' ages at that start. The drill's verdict and the four
+receipts keep the earlier measure.
 
 On 2026-12-26 "the option store that the stock managed package introduces
 replaces that one source" (the table's reloptions) stopped holding: the row of
