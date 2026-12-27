@@ -105,16 +105,18 @@ whose entry cannot be removed. Both sets of jobs require the event
 `workflow_dispatch` and are not part of the `quickstart` check, so a
 skipped attest on a pull request means only that nothing was signed; the
 `attest` jobs alone hold the permissions that sign.
-`scripts/test_stock_package_workflow.py` holds a copy of three jobs (the
-job that verifies the artifacts, which a signature waits for, and both of
-these) and requires the workflow's, as the test's own loader parses them
-and with the type of each value, to equal them. It also checks the
-workflow's top-level keys, that the jobs are exactly the six, and a few
-rules around the jobs (the events, the input, the other jobs' permissions,
-actions named by commit). Its loader is stricter than PyYAML's (a key
-written twice is an error; booleans and numbers only in their plain
-spellings) and is not GitHub's reader: a text the two read differently may
-exist. It does not compare the jobs that build. No
+`scripts/test_stock_package_workflow.py` is a tripwire for review, not a
+security boundary: it holds a copy of three jobs (the job that verifies the
+artifacts, which a signature waits for, and both of these), parses the
+workflow with a loader of its own and reports a difference between a parsed
+job and its copy, so that a change to one of them fails the `majors` job
+until the copy changes in the same diff. It compares the workflow's
+top-level keys and settings and the job names in the same way, and applies
+the rules its docstring lists, as text and key comparisons, to the jobs.
+The boundary itself is the `attest` job's permissions and the event guard
+as GitHub enforces them, which this test does not show; its loader is not
+GitHub's reader, and a text the two read differently may exist. It does
+not compare the jobs that build. No
 pull request's checks run the attest path itself, and no manual run of the
 workflow has been made yet. The workflow's
 third-party images are pinned by digest: the

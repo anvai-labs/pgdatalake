@@ -225,9 +225,9 @@ jobs:
   # repository or of the artifact: it downloads the run's own artifact, checks
   # it again and signs. Its actions are named by commit, because the job's
   # permissions are theirs too, and no expression is written into its shell.
-  # scripts/test_stock_package_workflow.py compares this whole job, the next
-  # and verify-artifacts with the copies it holds: change a job and its copy
-  # together.
+  # scripts/test_stock_package_workflow.py compares this job, the next and
+  # verify-artifacts, as its own loader parses them, with copies it holds:
+  # change a job and its copy together.
   attest:
     name: attest (pg${{ matrix.major }})
     needs: [majors, verify-artifacts]
@@ -350,6 +350,7 @@ jobs:
           # take a moment to serve what was just written
           got=no
           for try in 1 2 3 4 5; do
+              rm -f -- *.jsonl || exit 1
               if gh attestation download "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
                      && [ "$(ls -A | grep -c .)" != 0 ]; then
                   got=yes; break
