@@ -318,7 +318,11 @@ roadmap's R2 gate asks that the age of the oldest unpublished commit stays
 within the table's delay plus one worker sleep. *(Superseded 2026-12-24: the
 roadmap's gate now bounds a commit's age when its publication starts. This
 section and the drill keep the earlier measure, which adds the publication's
-duration and is the stricter one.)* The table's delay is its own
+duration and is the stricter one.)* *(2026-12-27: the drill also records the
+start of each publishing transaction and reports, in `age_at_publish_start`,
+each published segment's age at that start, beside `publish_duration`. Its
+verdict still judges the two earlier measures. No receipt holds the new field
+yet.)* The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
 after the one before than `publish_max_lag`, the instance's delay if that is
@@ -462,6 +466,17 @@ Not recorded: the cause of a failure, a run on a quiet machine, on a release
 build, against a store on another machine, at a sleep under 5 s, and on a
 managed table under bound capture.
 
+*(2026-12-27: the drill has nothing to sample on a table under bound capture.
+The worker's discovery leaves such a table out (`bound_capture_exclusion` in
+[publisher.c](../../../src/backend/access/lakehouse/publisher.c)),
+[`lakehouse.publication_status`](#status) does not count its segments, and
+its row takes no delay ([where a table's values come from](#where-a-tables-values-come-from)).
+Its publication is a dispatch that a caller starts, and scheduling it is
+behind the gate of [module 04b](04b-scoped-send-admission.md). The drill the
+roadmap's R2 gate still owes on such a table cannot be run until that path
+has a scheduler. Whether the item waits for it or leaves the gate is the
+owner's decision and is not made here.)*
+
 ## Acceptance cases
 
 Each is written to fail first.
@@ -498,6 +513,11 @@ Cases 8, 9 and 12 are cases F to I of
 [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
 
 ## Superseded
+
+On 2026-12-27 "the drill does not record when a publication starts" stopped
+holding: the drill reports each published segment's age at the start of the
+publishing transaction. Its verdict and the four receipts keep the earlier
+measure.
 
 On 2026-12-26 "the option store that the stock managed package introduces
 replaces that one source" (the table's reloptions) stopped holding: the row of
