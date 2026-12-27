@@ -359,7 +359,7 @@ flush_batch(void)
 		Oid			owner;
 
 		PushActiveSnapshot(GetTransactionSnapshot());
-		extid = get_extension_oid("lakehouse", true);
+		extid = get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true);
 		owner = lakehouse_stats_destination_owner(table_destination, "table_stats", extid);
 		if (OidIsValid(owner) &&
 			lakehouse_stats_destination_owner(field_destination, "column_stats", extid) == owner)

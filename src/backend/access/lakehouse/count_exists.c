@@ -62,7 +62,8 @@ reader_source(RangeTblEntry *rte)
 		Oid			am = get_table_am_oid("lakehouse", true);
 
 		return OidIsValid(am) && get_rel_relam(rte->relid) == am &&
-			getExtensionOfObject(AccessMethodRelationId, am) == extid && builtin_reader_columns(rte->relid);
+			getExtensionOfObject(AccessMethodRelationId, am) == get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true) &&
+			builtin_reader_columns(rte->relid);
 	}
 #endif
 	return false;

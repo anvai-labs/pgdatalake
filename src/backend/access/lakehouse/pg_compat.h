@@ -54,6 +54,17 @@
 #endif
 
 /*
+ * The extension that owns the managed objects: the access method, the ledger,
+ * the statistics tables and their functions.  The fork has everything in one;
+ * on a stock server the reader is an extension without them.
+ */
+#ifdef LAKEHOUSE_STOCK_SERVER
+#define LAKEHOUSE_MANAGED_EXTENSION "lakehouse_managed"
+#else
+#define LAKEHOUSE_MANAGED_EXTENSION "lakehouse"
+#endif
+
+/*
  * The snapshot that a query names with FOR ... AS OF, or NULL: a field of the
  * fork's range table entry.  Elsewhere a table's own option names it.
  */

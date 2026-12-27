@@ -120,7 +120,7 @@ capture_table_owner(const char *name)
 	Form_pg_class form;
 	Oid			owner;
 
-	extension_id = get_extension_oid("lakehouse", false);
+	extension_id = get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, false);
 	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(table_id));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "lakehouse capture table %s is missing", name);

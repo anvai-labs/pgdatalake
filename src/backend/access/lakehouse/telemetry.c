@@ -156,7 +156,7 @@ is_managed_cut_count(PlannedStmt *pstmt)
 	pfree(name);
 	if (!cut_count)
 		return false;
-	extension = get_extension_oid("lakehouse", true);
+	extension = get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true);
 	return OidIsValid(extension) &&
 		getExtensionOfObject(ProcedureRelationId, function->funcid) == extension;
 }
@@ -670,7 +670,7 @@ telemetry_capture_end(QueryDesc *queryDesc, const ReaderExecution *execution,
 		return;
 
 	destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
-	extid = get_extension_oid("lakehouse", true);
+	extid = get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true);
 	if (!OidIsValid(destination) || !OidIsValid(extid) ||
 		getExtensionOfObject(RelationRelationId, destination) != extid)
 		return;
@@ -938,7 +938,7 @@ telemetry_flush(void)
 
 		in_telemetry_flush = true;
 		PushActiveSnapshot(GetTransactionSnapshot());
-		extid = get_extension_oid("lakehouse", true);
+		extid = get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true);
 		destination = get_relname_relid("query_stats", get_namespace_oid("lakehouse", true));
 		owner = lakehouse_stats_destination_owner(destination, "query_stats", extid);
 		if (!OidIsValid(owner))
