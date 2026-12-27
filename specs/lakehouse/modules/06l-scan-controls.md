@@ -130,6 +130,37 @@ cannot promise future work. Do not issue fresh remote calls to fill an
 unknown during planning. The host decides whether to apply a bound.
 The [delivery ledger](06o-portable-advice.md) records implementation.
 
+### Rust evidence v1
+
+The shared contracts crate exposes `scan_evidence::ScanEvidenceV1`.
+Its `capabilities()` reports revision 1 for in-memory Rust consumers.
+This describes a record type. It neither adds a settings field nor
+promises that a particular reader can report any given measurement.
+
+Supply an already resolved run input with its ordered projection and
+metadata witness. Bind the predicate including parameters, data and
+delete inventory, authorization and visibility context, and read
+conditions with host-supplied identities. Absence of a predicate means
+no restriction. Omit the record if scope is unknown. Revalidate access
+and freshness independently. This trusted interface cannot certify
+the supplied identities, coverage, counts or the future cache state.
+
+The `complete` accessor requires the supported revision, full coverage
+and identical scope. Diagnostic access through `observed` can include
+partial input. Never extrapolate that observation to a complete scan.
+Counts are unsigned 64-bit quantities. Each present measure carries
+manifest or observation origin and exact, inclusive lower or inclusive
+upper status. Unknown measures default to absent. Capability flags
+for point lookup and rewind distinguish absent from false.
+
+Report visible rows, data files, projected bytes and, separately for
+one initial pass and one repeat, requests, fetched bytes and decoded
+rows. For a verified inventory of published data files, the constructor
+`ScanFacts::from_inventory` records file count exactly and physical
+record count as an upper bound on visible rows. It supplies no network
+counts. Neither caller-owned overlays nor downstream join results fit
+that bound. This step provides no new SQL, ABI or serialized form.
+
 ## Expose intent through a single controller contract
 
 Preserve the [06e ownership and override order](06e-lake-io-transition.md#control-ownership-across-hosts).
