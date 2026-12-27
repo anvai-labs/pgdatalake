@@ -14,8 +14,11 @@ have no records from this archive. Missing evidence stays missing.
 ## Accumulation
 
 Run from the repository root. Keep output private. The optional
-second command reads a final [sweep][sweep] receipt from a pair or
-diagnostic pass with `--capture-plan`. Select an arm by name.
+second command reads a final [sweep][sweep] receipt captured with
+`--capture-plan`. Select the arm by name for pair and diagnostic
+passes. For a [plan pass][plan], use `cold` or `warm` to index plain
+EXPLAIN features under `planning`, without execution labels. Check the
+full set of table bindings first. See the 08c sweep instructions.
 
 ```sh
 python3 -B scripts/perf/sf10_shapes.py > index.jsonl
@@ -210,5 +213,6 @@ These are proposed checks. No external data or release claims here.
 [results]: ../08f-shadow-estimates.md#results-and-promotion-gate
 [gates]: ../08d-join-cardinality.md#implementation-gates
 [sweep]: ../../../../scripts/perf/tpcds_sweep.py
+[plan]: ../08c-tpcds-hotspots.md#sweep-evidence-contract--2026-12-13
 [taxi]: https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page
 [job]: https://github.com/gregrahn/join-order-benchmark

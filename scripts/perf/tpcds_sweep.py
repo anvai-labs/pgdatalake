@@ -39,7 +39,9 @@ The two arms of a pair run interleaved, query by query, alternating which arm
 goes first. Both may reuse instance ranges. Isolate owners for cold controls.
 
 Beside the pair (``--pass pair``): ``--pass plan`` explains each query in a
-fresh backend and in a warm one (cold and warm planning); ``--pass list``
+fresh backend and in a warm one (cold and warm planning). Add
+``--capture-plan`` to save the same EXPLAIN in verbose JSON without running
+the query. Keep these documents private. ``--pass list``
 runs once with query telemetry and ``lakehouse.telemetry_storage_attempts`` on and reads the
 object-store LIST attempts from ``lakehouse.query_stats`` (the leader's only);
 ``--pass diagnostic`` runs the arms with ``enable_nestloop = off`` and is
@@ -205,8 +207,8 @@ def explain_document(value):
 
 
 def analyze_facts(explain_json):
-    """Planning and execution time, and every foreign scan's estimate against
-    its actuals, from one EXPLAIN (ANALYZE, FORMAT JSON) document."""
+    """Read foreign scans from JSON EXPLAIN. Without ANALYZE the actuals
+    and execution time are absent."""
     root = explain_json[0]
     scans = []
 
@@ -569,16 +571,24 @@ def measure(arm, sql, opts, samples_for=None, *, record=None):
     return rec
 
 
-def explain_plan_arm(arm, sql, retry_cap):
+def explain_plan_arm(arm, sql, retry_cap, capture=False):
     """Explain ``sql`` once on ``arm``, record its plan ledger, and verify
     both the catalog proof and the session's ``lakehouse.stats_source``."""
     arm.timeout(retry_cap)
     arm.reset()
     try:
-        arm.cur.execute("EXPLAIN (COSTS ON, SETTINGS ON) " + sql)
-        plan = [line for (line,) in arm.cur.fetchall()]
+        extra = {}
+        if capture:
+            arm.cur.execute("EXPLAIN (COSTS ON, SETTINGS ON, VERBOSE, FORMAT JSON) " + sql)
+            document = explain_document(arm.cur.fetchone()[0])
+            scans = analyze_facts(document)["foreign_scans"]
+            relations = {scan["relation"] for scan in scans}
+            extra = dict(document=document, sql_sha256=hashlib.sha256(sql.encode()).hexdigest())
+        else:
+            arm.cur.execute("EXPLAIN (COSTS ON, SETTINGS ON) " + sql)
+            relations = foreign_scan_relations(line for (line,) in arm.cur.fetchall())
         origin, server, catalog, delivery = arm.ledgers()
-        defect = arm_defect(arm.source, catalog, foreign_scan_relations(plan), arm.scope_off())
+        defect = arm_defect(arm.source, catalog, relations, arm.scope_off())
         source = None
         if arm.source is not None:
             arm.cur.execute("SELECT current_setting('lakehouse.stats_source')")
@@ -588,7 +598,7 @@ def explain_plan_arm(arm, sql, retry_cap):
         return {"status": "ok" if not defect else f"ARM_INVALID: {defect}",
                 "source": source, "origin": origin, "catalog": catalog,
                 "server_origin": server, "delivery_v1": delivery, "request_usd": request_cost_usd(origin),
-                "arm_defect": defect}
+                "arm_defect": defect, **extra}
     except Exception as e:    # noqa: BLE001
         return {"status": f"EXPLAIN_FAIL: {str(e)[:150]}", "error": str(e)[:150],
                 "cost_origin": optional_origin(arm)}
@@ -615,7 +625,8 @@ def plan_only(dsn, queries, args, records, *, cost=None):
                 start = time.monotonic_ns()
                 if label == "cold":
                     arm.open(dsn)
-                entry[label] = explain_plan_arm(arm, sql, args.retry_cap)
+                capture = getattr(args, "capture_plan", False)
+                entry[label] = explain_plan_arm(arm, sql, args.retry_cap, capture)
                 entry[label]["connection"] = arm.identity()
                 if entry[label]["status"].startswith("ARM_INVALID"):
                     invalid += 1
@@ -832,7 +843,8 @@ def main():
                         help="NAME|source=dynamic|setting=value ... ; one or two arms")
     parser.add_argument("--pass", dest="pass_kind", choices=("pair", "plan", "list", "diagnostic"), default="pair")
     parser.add_argument("--capture-plan", action="store_true",
-                        help="retain full ANALYZE plans for successful pair/diagnostic runs "
+                        help="retain plain EXPLAIN plans for plan passes or separate ANALYZE "
+                             "plans for successful pair/diagnostic runs "
                              "(private output, may contain SQL literals and settings)")
     parser.add_argument("--samples-max", type=int, default=3)
     parser.add_argument("--adaptive-under", type=float, default=120.0)
@@ -852,8 +864,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= len(args.arms) <= 2:
         parser.error("one or two --arm")
-    if args.capture_plan and args.pass_kind not in ("pair", "diagnostic"):
-        parser.error("--capture-plan requires a pair or diagnostic pass")
+    if args.capture_plan and args.pass_kind == "list":
+        parser.error("--capture-plan requires a plan, pair or diagnostic pass")
     if args.pass_kind == "diagnostic":
         args.arms = [spec + "|enable_nestloop=off" for spec in args.arms]
     args.out.mkdir(parents=True, exist_ok=True)

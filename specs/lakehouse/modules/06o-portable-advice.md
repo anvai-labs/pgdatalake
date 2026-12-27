@@ -66,6 +66,11 @@
    separates projected bytes from observed origin traffic on files
    18 and 28. Their date join errors remain. Keep step 3 open for
    probe calibration and qualification against held-out cases.
+   Optional plan capture now retains the metered EXPLAIN for each
+   connection mode. Sweep and index tests check nested scans, source
+   validation, SQL identity and missing plans. The untimed stock PG19
+   check indexed 103 statements per mode with simulated meters.
+   Fresh SF10 inventory and held-out qualification remain open.
 
 [demand]: fixtures/pg19-scan-shadow.md#repeat-demand
 
