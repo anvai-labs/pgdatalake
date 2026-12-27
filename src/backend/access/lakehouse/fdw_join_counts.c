@@ -85,6 +85,7 @@ static LakehouseJoinCounts *dimension;
 static uint64 collecting_generation;
 static uint64 generation;
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+static bool shadow;
 static joinrel_setup_hook_type previous_hook;
 static planner_shutdown_hook_type previous_shutdown;
 static int	counts_id;
@@ -183,9 +184,15 @@ counts_xact(XactEvent event, void *arg)
 }
 
 static bool
+counts_context(void)
+{
+	return IsTransactionBlock() && !IsSubTransaction() && superuser();
+}
+
+static bool
 counts_allowed(void)
 {
-	return enabled && IsTransactionBlock() && !IsSubTransaction() && superuser();
+	return enabled && counts_context();
 }
 
 static LakehouseJoinCounts *
@@ -596,7 +603,8 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		previous_hook(root, join, outer, inner, sjinfo, clauses);
 
 	/* Decline if another plugin has taken over our finalization hook. */
-	if (!enabled || planner_shutdown_hook != finish_counts || !fact || !dimension || !counts_allowed() ||
+	if ((!enabled && !shadow) || planner_shutdown_hook != finish_counts ||
+		!fact || !dimension || !counts_context() ||
 		join->reloptkind != RELOPT_JOINREL || sjinfo->jointype != JOIN_INNER ||
 		f->reloptkind != RELOPT_BASEREL || d->reloptkind != RELOPT_BASEREL ||
 		fact->relid == dimension->relid || root->query_level != 1 ||
@@ -678,7 +686,21 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	pfree(input.data);
 	if (estimate >= 0 && fact->generation == generation && dimension->generation == generation)
 	{
-		Oid		   *role = MemoryContextAlloc(GetMemoryChunkContext(root->glob), sizeof(Oid));
+		Oid		   *role;
+
+		/*
+		 * Observation consumes the same complete counts. Leave both the
+		 * estimate and the role-dependent plan state untouched. An integer
+		 * rounding to 2^53 or above need not have survived float8 exactly.
+		 */
+		if (!enabled)
+		{
+			if (estimate < 9007199254740992.0)
+				elog(DEBUG1, "join shadow host=%.17g lower=%.0f upper=%.0f",
+					 join->rows, estimate, estimate);
+			return;
+		}
+		role = MemoryContextAlloc(GetMemoryChunkContext(root->glob), sizeof(Oid));
 
 		*role = GetUserId();
 		SetPlannerGlobalExtensionState(root->glob, counts_id, role);
@@ -705,6 +727,11 @@ lakehouse_join_counts_init(void)
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
 							 "Size eligible integer joins before grouping using complete frequencies.",
 							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.join_count_shadow",
+							 "Log counts at DEBUG1.",
+							 "Report eligible join counts without applying them when join_count_estimates is off.",
+							 &shadow, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
+							 check_session_counts, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.join_count_session",
 							 "Keep a committed join count pair for later transactions in this backend.",
 							 "Set before both refreshes. Turn off to discard the pair.",

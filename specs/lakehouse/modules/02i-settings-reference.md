@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-25)* The 74 settings the fork defines when it preloads the library
+*(2026-12-27)* The 75 settings the fork defines when it preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -12,7 +12,7 @@ what it costs, is in the owning spec; the ones most often changed are in
 superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
-**In the stock package** (`anvai_lake_fdw`, PostgreSQL 19) 59 of them exist,
+**In the stock package** (`anvai_lake_fdw`, PostgreSQL 19) 60 of them exist,
 with the same defaults but two: `cte_pivot` and `cte_predicate_pushdown` are off
 there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
 `publish_database`, `publish_max_delay`, `publish_max_lag`,
@@ -21,8 +21,9 @@ there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
 **On PostgreSQL 18** the package has 54: `table_max_age`, `nestloop_guard`,
-`join_count_capture`, `join_count_estimates` and `join_count_session` are not
-defined there. **On 17** it has 50: `cte_pivot`, `cte_predicate_pushdown`,
+`join_count_capture`, `join_count_estimates`, `join_count_session` and
+`join_count_shadow` are absent. **On 17** it has 50.
+`cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `validation_max_age` and `data_validation_max_age` exist on both, and no
 check is skipped there
@@ -66,6 +67,7 @@ metadata, which is ten minutes at most
 | `join_count_capture` | off | on, off | superuser | Collect join counts during complete serial foreign scans. |
 | `join_count_estimates` | off | on, off | superuser | Size eligible integer joins before grouping using complete frequencies. |
 | `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
+| `join_count_shadow` | off | on, off | superuser | Log counts at DEBUG1. |
 | `join_key_pruning` | on | on, off | superuser | Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan. |
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
 | `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |
@@ -114,6 +116,11 @@ metadata, which is ten minutes at most
 | `validation_age_stats` | (empty) | text | internal | Backend-local counters for the active validation age study. |
 | `validation_max_age` | 300 s | 0 to 2147483647 s | user | How long an earlier check of a table's stored metadata stands for a new one, in seconds. |
 | `write_mode` | cow | cow, staged | user | Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15). A table's option of the same name, and then its row of `lakehouse.managed_tables` (extension 0.13), win over it (spec 15 §3.7). |
+
+With `join_count_estimates` off, [join count observation][js]
+reports eligible counts without applying them to planner rows.
+
+[js]: ../08-maintenance.md#43-join-counts
 
 ## PostgreSQL settings a lakehouse query depends on
 

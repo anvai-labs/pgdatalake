@@ -100,6 +100,17 @@ coverage. Probe calibration, held-out cases and all 08d promotion
 requirements stay open. The timed sweep and transfer studies are on
 hold. No selector, serving hook or default change.
 
+## PostgreSQL join observation
+
+**2026-12-27 · Gate 2 shadow only.** The [first case][g2] uses
+the existing pinned FDW summaries. Compare direct and reversed
+integer joins, empty results and fallback. Keep estimation shared
+and planner state local. A managed read still needs evidence
+covering its visible cut. The earlier gate 2 holds below have
+only this exception.
+
+[g2]: 08d-join-cardinality.md#gate-2-shadow
+
 ## Offline join work
 
 **2026-12-27 · Changed snapshots complete.** In the
@@ -231,6 +242,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Resume gate 2 only for PostgreSQL observation.
+The offline experiments could not test the live join hook.
+No new sizing rule or statistics acquisition is authorized.
 
 2026-12-27. Extend the same-pin evidence of #733 only to a
 bounded local fixture. A nonzero replacement and removal test

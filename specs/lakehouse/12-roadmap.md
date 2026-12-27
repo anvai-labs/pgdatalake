@@ -241,6 +241,14 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-27 · Gate 2 shadow only.** The owner reopened
+[PostgreSQL observation][g2] for existing complete counts.
+Use the same Rust calculation and PostgreSQL eligibility checks.
+Keep new serving decisions, production reuse and other engines
+frozen. The earlier gate 2 holds below now have this exception.
+
+[g2]: modules/08d-join-cardinality.md#gate-2-shadow
+
 **2026-12-27 · Changed-snapshot experiment complete.** The owner
 authorized the [local file changes][delta] after #733. Exact
 counts survived three sales inventory changes with fixed build
@@ -526,6 +534,10 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. Narrow the gate 2 freeze after the local refresh
+work. Observing existing counts can test the planner boundary
+without changing the chosen plan. Release gates stay unchanged.
 
 2026-12-27. Allow a bounded local test of changed snapshots
 after #733. Recovering a missing count on unchanged inputs did

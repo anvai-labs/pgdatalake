@@ -131,7 +131,8 @@ def check_join_counts(sql, calls):
     if int(sql("SHOW server_version_num")) < 190000:
         # PostgreSQL 18 and older have no planner extension state: the estimates and
         # their capture are not built, and none of their settings exists.
-        for name in ("join_count_estimates", "join_count_capture", "join_count_session"):
+        for name in ("join_count_estimates", "join_count_capture", "join_count_session",
+                     "join_count_shadow"):
             try:
                 sql(f"SHOW lakehouse.{name}")
             except RuntimeError as error:
@@ -140,6 +141,7 @@ def check_join_counts(sql, calls):
                 raise AssertionError(f"lakehouse.{name} exists before PostgreSQL 19")
         return
     assert sql("SHOW lakehouse.join_count_estimates") == "off"
+    assert sql("SHOW lakehouse.join_count_shadow") == "off"
     setup = """BEGIN;
         SET LOCAL max_parallel_workers_per_gather=0;
         SET LOCAL lakehouse.stats_source=recorded;
@@ -208,6 +210,48 @@ def check_join_counts(sql, calls):
     opposite = ("SELECT f.sensor FROM calendar_keys d JOIN sale_keys f "
                 "ON d.at_limit=f.sensor WHERE 0=d.block_id")
     assert plans(setup, [opposite]) == [actual]
+
+    # Gate 2 observes complete counts without changing sizing or fetching
+    # statistics. Check both orientations and zero before the host floor.
+    disabled = "SET LOCAL lakehouse.join_count_estimates=off; SET LOCAL client_min_messages=debug1;"
+    observe = "SET LOCAL lakehouse.join_count_shadow=on;"
+    empty = query.replace("block_id=0", "block_id=100")
+    cases = [query, opposite, empty, *control, query.replace("f.sensor=d", "f.bucket=d")]
+
+    def observe_plans(prefix, queries):
+        messages = []
+        start = len(calls)
+        text = sql(prefix + "".join(
+            "SELECT 'plan-start'; EXPLAIN (FORMAT JSON) " + q + ";" for q in queries),
+            messages=messages)
+        documents = [json.loads(part) for part in text.split("plan-start\n")[1:]]
+        seen = re.findall(r"join shadow host=([0-9.e+]+) lower=(\d+) upper=(\d+)",
+                          "\n".join(messages))
+        return documents, seen, len(calls) - start
+
+    normal, hidden, requests = observe_plans(setup + disabled, cases)
+    shadow, reported, work = observe_plans(setup + disabled + observe, cases)
+    assert normal == shadow and not hidden and work == requests == refresh
+    assert reported == [(str(doc[0]["Plan"]["Plan Rows"]), str(n), str(n))
+                        for doc, n in zip(normal, [actual, actual, 0])], reported
+    # Existing sizing takes precedence if both switches are on.
+    sized, hidden, _ = observe_plans(setup + observe, [query])
+    assert not hidden and sized[0][0]["Plan"]["Plan Rows"] == actual
+    # A flag alone cannot populate either side. No reading on demand.
+    _, absent, work = observe_plans(plain + disabled + observe, [query])
+    assert not absent and not work
+    assert not observe_plans(setup.replace("estimates=on", "estimates=off") + disabled + observe,
+                             [query])[1]
+    assert sql(setup + disabled + observe + "SELECT count(*) FROM (" + query +
+               ") shadow_join").splitlines()[-1] == str(actual)
+    for change in ("SET LOCAL ROLE reader;", "SAVEPOINT nested;",
+                   "ALTER FOREIGN TABLE calendar_keys OPTIONS (SET snapshot_id '503');",
+                   "ALTER SERVER edge_srv OPTIONS (SET expected_table_uuid '" + str(uuid4()) + "');",
+                   "SET LOCAL plan_cache_mode=force_generic_plan; PREPARE probe(bigint) AS "
+                   + query.replace("block_id=0", "block_id=$1") + ";"):
+        command = "EXECUTE probe(0)" if "PREPARE" in change else query
+        assert not observe_plans(setup + disabled + observe + change, [command])[1]
+
     assert plans(setup + "SAVEPOINT nested;", [query]) == native[:1]
     assert plans(setup + "SET LOCAL ROLE reader;", [query]) == native[:1]
     assert plans(setup + "ALTER SERVER edge_srv OPTIONS (SET warehouse 'changed');",
@@ -286,10 +330,13 @@ def check_join_counts(sql, calls):
     assert plans(local + "COMMIT; SET lakehouse.join_count_session=on;" + second,
                  [query]) == native[:1]
     sql("ALTER ROLE reader SET lakehouse.join_count_session=on", error="22023")
+    sql("ALTER ROLE reader SET lakehouse.join_count_shadow=on", error="22023")
     committed = retain + "COMMIT;" + second
     start = len(calls)
     plans(committed, [])
     collected = len(calls) - start
+    kept, reports, work = observe_plans(committed + disabled + observe, [query])
+    assert reports == reported[:1] and kept == normal[:1] and work == collected
     start = len(calls)
     reused = plans(committed, [query + "; COMMIT;" + second, opposite])
     assert reused == [actual, actual], reused
@@ -610,7 +657,8 @@ def check(sql, endpoint, identity, calls, objects):
             assert "0A000" in str(error) and "requires PostgreSQL 18 or later" in str(error), error
         else:
             raise AssertionError("refresh_distinct ran on PostgreSQL 17")
-        for name in ("group_estimates", "join_count_estimates", "join_count_capture", "join_count_session"):
+        for name in ("group_estimates", "join_count_estimates", "join_count_capture", "join_count_session",
+                     "join_count_shadow"):
             try:
                 sql(f"SHOW lakehouse.{name}")
             except RuntimeError as error:
