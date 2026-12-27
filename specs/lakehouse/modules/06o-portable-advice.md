@@ -80,6 +80,10 @@ The [held-out control](08f-shadow-estimates.md#held-out-grouped-consumer-counts)
 keeps per-alias history and proof of parameter independence in the host.
 The existing grouped arithmetic consumes counts and local classes only.
 These observations add no scan passes or fields to the portable contract.
+The [joint control](fixtures/tpcds-hotspots/stock-grouped-joint.md)
+accounts separately for extra profile reads. Do not acquire those
+profiles in a serving planner. Reuse the existing scan contract and
+keep key membership private to the authorized host.
 [Serving qualification](08d-join-cardinality.md#implementation-gates)
 remains open.
 

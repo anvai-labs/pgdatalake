@@ -238,3 +238,45 @@ pub fn equality_overlap(
     }
     Some(least..=most)
 }
+
+/// Exact passing key counts for one predicate on the entire frame and
+/// on a host-certified common subset. No key or bitmap leaves the host.
+#[derive(Clone, Copy, Debug)]
+pub struct Membership {
+    pub total: u64,
+    pub covered: u64,
+}
+
+/// Bounds for the number of keys passing every predicate before residuals.
+/// The host establishes identical authorized key ordinals, scope and
+/// deterministic predicates. Each key has at most one row per reference.
+/// `common` counts the intersection on exactly the same `covered` keys
+/// in every reference. The complement need not resemble that subset.
+/// This offline diagnostic cannot certify identity or authorize pruning.
+#[must_use]
+pub fn covered_overlap(
+    keys: u64,
+    covered: u64,
+    common: u64,
+    filters: &[Membership],
+) -> Option<std::ops::RangeInclusive<u64>> {
+    if keys == 0 || filters.len() < 2 {
+        return None;
+    }
+    let remaining = keys.checked_sub(covered)?;
+    let (mut minimum, mut maximum) = (covered, covered);
+    let (mut low, mut high) = (remaining, remaining);
+    for filter in filters {
+        // Minimum intersection = population minus at most the sum of
+        // complements. Subtract one at a time to avoid summation overflow.
+        minimum = minimum.saturating_sub(covered.checked_sub(filter.covered)?);
+        maximum = maximum.min(filter.covered);
+        let unseen = filter.total.checked_sub(filter.covered)?;
+        low = low.saturating_sub(remaining.checked_sub(unseen)?);
+        high = high.min(unseen);
+    }
+    if !(minimum..=maximum).contains(&common) {
+        return None;
+    }
+    Some(common.checked_add(low)?..=common.checked_add(high)?)
+}
