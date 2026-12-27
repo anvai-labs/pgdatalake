@@ -81,7 +81,7 @@ def width_demand(wide, passes, *, skip_head=False):
 
 
 def inputs():
-    """Column names and typed values for the four joins and a width control."""
+    """Column names and typed values for the four joins and width controls."""
     yield "widths", "id flag", [(i, 0) for i in range(2048)]
     yield "date_dim", "d_date_sk d_moy d_year d_quarter_name", [
         (1, 4, 1999, "1999Q2"), (2, 4, 2000, "2000Q2"),
@@ -111,6 +111,9 @@ def inputs():
         (1, "1", "street", "city", "11111")]
     yield "income_band", "ib_income_band_sk", [(1,)]
     yield "promotion", "p_promo_sk", [(1,)]
+    # Distinct uncompressed text exceeds the row-based page allowance
+    # even with 32 KiB blocks. Keep the earlier width fixture intact.
+    yield "wide_rows", "payload", [(f"{i:0384d}",) for i in range(2048)]
 
 
 def populate(root, objects, conn):
@@ -228,6 +231,7 @@ def main():
         queries = {"wide": "SELECT id FROM widths", "narrow": "SELECT flag FROM widths",
                    "rescan": ("SELECT i, (SELECT sum(id) FROM widths WHERE id < i) "
                               "FROM generate_series(1, 3) i ORDER BY i")}
+        queries["wide_rows"] = "SELECT payload FROM wide_rows"
         queries["buffered"] = ("WITH b AS MATERIALIZED (SELECT id FROM widths) "
                                "SELECT i, (SELECT sum(id) FROM b WHERE id < i) "
                                "FROM generate_series(1, 3) i ORDER BY i")
@@ -290,6 +294,10 @@ def main():
                                   loops=loops, phases=phases, demand=demand)), flush=True)
         wide, narrow = controls["wide"], controls["narrow"]
         assert wide["host"] == narrow["host"] and wide["projected"] > narrow["projected"]
+        wide_rows = controls["wide_rows"]
+        assert wide_rows["host"] == wide["host"]
+        assert wide_rows["blocks"] > wide_rows["pages"]
+        assert wide_rows["shadow"] > wide_rows["host"]
         if block == 8192:
             assert wide["shadow"] > narrow["shadow"]
 
