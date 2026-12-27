@@ -241,6 +241,21 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-27 · Owner decision.** Of the [06f projections](modules/06f-portable-planning.md#filtered-references-to-a-grouped-producer),
+only the producer group count feeds the hash-versus-sort assessment.
+The later membership and overlap diagnostics never affected that choice.
+**Extend a diagnostic only after showing that it changes the decision
+it serves.** The owner closed the grouped experiment at #724.
+
+[08d gate 1](modules/08d-join-cardinality.md#implementation-gates) is
+the sole active offline cardinality stream. Gate 2, planner integration,
+real key mapping, runtime evidence collection, acquisition cost, and CPU
+and memory qualification stay frozen until the owner names them.
+Keep the [grouped fixtures](modules/06o-grouped-controls.md)
+for replay only. Retain `grouped_keys.rs` as experimental arithmetic.
+At gate 1 exit, name a second consumer or move the module beside the
+PostgreSQL adapter.
+
 **2026-12-27 · Offline join estimates.** The owner closed the
 [bounded scan experiment](modules/06o-portable-advice.md)
 on two SF10 files and resumed only
@@ -491,6 +506,11 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. The independent aggregation experiment authorized on
+26 December ends at #724. Additional overlap evidence could narrow join
+bounds without changing the grouping choice. The restart left telemetry
+capture unchanged and did not authorize #710’s test-only executor hook.
 
 2026-12-27. The two pinned scan cases close the bounded shadow check.
 Projection separated byte demand but left the date join errors.

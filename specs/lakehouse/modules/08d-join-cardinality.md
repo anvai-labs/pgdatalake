@@ -162,6 +162,19 @@ cuts. Report missing arms. Keep defaults unchanged.
 
 ## Implementation gates
 
+**2026-12-27 · Owner decision.** The [06f assessment](06f-portable-planning.md#filtered-references-to-a-grouped-producer)
+uses only the projected producer group count from that analysis. The
+later diagnostics did not change the hash-versus-sort choice. The
+[grouped track](06o-grouped-controls.md) closed at #724. Gate 1 is the
+single active offline cardinality stream. Compare summaries against
+bounded exact counts on filtered inputs. The frozen grouped fixtures
+remain available for replay.
+
+Gate 2, planner integration, real key mapping, runtime evidence collection,
+acquisition cost, and CPU and memory qualification stay frozen until
+the owner names them. Gate 1 exit triggers the [module placement decision](06f-portable-planning.md#grouped-aggregation-shadow-assessment).
+It does not start gate 2.
+
 1. For stats generation, compare compact key-frequency summaries with bounded
    exact summaries on filtered inputs. Measure sample bytes, refresh work,
    uncertainty and query-frequency amortization. Evaluate sparse overlap and
@@ -221,3 +234,9 @@ planner consumes this result.
 [Previous hotspot findings](08c-tpcds-hotspots.md) ·
 [Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
+
+## Superseded
+
+2026-12-27. The separate grouped investigation stops at #724.
+Narrowing membership bounds did not change the aggregation decision.
+The numbered gates describe dependencies. Only gate 1 is active.

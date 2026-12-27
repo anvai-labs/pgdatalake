@@ -37,6 +37,19 @@ Neither a faster serial scan nor new parallelism follows from this extraction.
 
 ## Grouped aggregation shadow assessment
 
+**2026-12-27 · Owner decision.** Only the projected producer group
+count from [filtered references](#filtered-references-to-a-grouped-producer)
+feeds the hash-versus-sort assessment. Later overlap diagnostics never
+changed which grouping method to try first. The owner closed the
+experiment at #724. Extend a diagnostic only after showing that it
+changes the decision it serves.
+
+Retain [grouped_keys.rs](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/grouped_keys.rs)
+in `anvai-io-plan` as experimental arithmetic. At the exit of
+[08d gate 1](08d-join-cardinality.md#implementation-gates), name a
+second consumer or move it beside the PostgreSQL adapter. The tests
+and offline example establish no second consumer.
+
 The [portable module](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/aggregate.rs)
 prioritizes an **offline experiment**. A host first proves that sorted and
 hashed grouping have equivalent semantics with the same input and consumer.
@@ -483,6 +496,10 @@ Preserve per-pull validation, prompt cancellation, error identity and
 successful EOF evidence across any change of delivery interface.
 
 ## Superseded
+
+2026-12-27. The 26 December restart no longer authorizes further
+grouped experiments. The consumer counts and overlap bounds are
+archived diagnostics because they did not inform the aggregation choice.
 
 2026-12-27. The owner expanded the 2026-12-26 restart to include
 [shared read estimates](06o-portable-advice.md) for independent host
