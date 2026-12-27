@@ -1,9 +1,12 @@
 # Stock package: image, quickstart and package artifacts.
 #
-# On a pull request that touches the package or its sources: build the image
-# with the image's own toolchain, run the quickstart end to end, restart it on
-# its kept volumes, collect the artifacts and install the tarball on a plain
-# PostgreSQL image. Nothing is published: see "Package artifacts" in
+# On a pull request that touches the package or its sources, for each of
+# PostgreSQL 17, 18 and 19: build the image with the image's own toolchain,
+# run the quickstart end to end, restart it on its kept volumes, collect the
+# artifacts and keep them with the run. A second job downloads them on a
+# clean runner, checks them against SHA256SUMS and installs the tarball on a
+# plain PostgreSQL image of the same major. Nothing is published: the files
+# stay with the workflow run for a few days. See "Package artifacts" in
 # src/backend/access/lakehouse/stock/README.md.
 name: stock-package
 
@@ -28,13 +31,24 @@ env:
   COMPOSE_FILE: src/backend/access/lakehouse/stock/docker/compose.yml
 
 jobs:
-  quickstart:
+  quickstart-major:
+    name: quickstart (pg${{ matrix.major }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        major: [17, 18, 19]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Select the PostgreSQL major
+        run: |
+          sh scripts/stock_package.sh compose-env "${{ matrix.major }}" > "$RUNNER_TEMP/major.env"
+          cat "$RUNNER_TEMP/major.env"
+          cat "$RUNNER_TEMP/major.env" >> "$GITHUB_ENV"
 
       - name: Build the image and start the quickstart stack
         run: docker compose up --build --wait --wait-timeout 300
@@ -46,13 +60,29 @@ jobs:
         run: |
           docker compose down
           docker compose up --wait --wait-timeout 300
+          # the restart found the data directory it left: the entrypoint
+          # initializes a new one only where none is there, and a new one
+          # would attach the same table again and read the same rows
+          docker compose logs --no-color postgres > "$RUNNER_TEMP/postgres.log"
+          if ! grep -q 'Skipping initialization' "$RUNNER_TEMP/postgres.log" ||
+             grep -q 'PostgreSQL init process complete' "$RUNNER_TEMP/postgres.log"; then
+              echo "FAIL: the restart did not start on the kept data directory" >&2; exit 1
+          fi
           sh scripts/stock_package.sh smoke
 
       - name: Collect the binary tarball and the source archive
-        run: sh scripts/stock_package.sh collect "$RUNNER_TEMP/dist" "${GITHUB_REF_NAME//\//-}"
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          sh scripts/stock_package.sh collect "$RUNNER_TEMP/package/dist" "${GITHUB_REF_NAME//\//-}"
+          sh scripts/stock_package.sh notices "$RUNNER_TEMP"/package/dist/anvai-lake-fdw-*.tar.gz "$RUNNER_TEMP/package/notices"
 
-      - name: Install the tarball on a plain PostgreSQL image
-        run: sh scripts/stock_package.sh verify "$RUNNER_TEMP/dist"
+      - name: Keep the package files with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-package-pg${{ matrix.major }}
+          path: ${{ runner.temp }}/package
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Show the stack's logs
         if: failure()
@@ -61,3 +91,48 @@ jobs:
       - name: Stop the stack
         if: always()
         run: docker compose down --volumes
+
+  verify-artifacts:
+    name: verify-artifacts (pg${{ matrix.major }})
+    needs: quickstart-major
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        major: [17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the package files of this major
+        uses: actions/download-artifact@v4
+        with:
+          name: stock-package-pg${{ matrix.major }}
+          path: ${{ runner.temp }}/package
+
+      - name: The files are the ones the run kept, for this major, with their notices
+        run: |
+          cd "$RUNNER_TEMP/package"
+          ls -l dist notices
+          [ "$(ls dist | grep -c .)" = 3 ] || { echo "FAIL: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; }
+          ls dist/anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz dist/anvai-lake-fdw-*-source.zip dist/SHA256SUMS >/dev/null
+          [ -s notices/lakehouse-third-party-notices.txt ] && [ -s notices/lakehouse-rust-library-notices.html ] \
+              || { echo "FAIL: a notices file is missing or empty" >&2; exit 1; }
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Install the tarball on a plain PostgreSQL image of the same major
+        run: sh scripts/stock_package.sh verify "$RUNNER_TEMP/package/dist"
+
+  # One check under the name the job had while it ran PostgreSQL 19 alone.
+  quickstart:
+    needs: [quickstart-major, verify-artifacts]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every major built, ran the quickstart and verified its package
+        run: |
+          [ "${{ needs.quickstart-major.result }}" = success ] && [ "${{ needs.verify-artifacts.result }}" = success ] \
+              || { echo "FAIL: quickstart-major ${{ needs.quickstart-major.result }}, verify-artifacts ${{ needs.verify-artifacts.result }}" >&2; exit 1; }

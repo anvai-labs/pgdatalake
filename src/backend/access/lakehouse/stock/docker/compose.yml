@@ -4,6 +4,13 @@
 #   docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml up --build --wait
 #   docker compose -f src/backend/access/lakehouse/stock/docker/compose.yml exec postgres psql -U postgres
 #
+# PostgreSQL 18 or 17 in place of 19: export what
+# "sh scripts/stock_package.sh compose-env <major>" prints (PG_IMAGE, the
+# pinned base image, and QUICKSTART_PGDATA_MOUNT, where that image keeps its
+# data) and keep both exported for every later command on the stack. A stack
+# started on one major does not start on another over its kept volumes: run
+# "down --volumes" first.
+#
 # Every credential here is a demo value for a throwaway stack. Do not point
 # this file at a real store or catalog.
 #
@@ -83,6 +90,10 @@ services:
     build:
       context: ../../../../../..
       dockerfile: src/backend/access/lakehouse/stock/docker/Dockerfile
+      args:
+        # No value: taken from the environment, and left to the Dockerfile's
+        # default (PostgreSQL 19) when PG_IMAGE is not set there.
+        - PG_IMAGE
     image: anvai-lake:quickstart
     depends_on:
       catalog-setup:
@@ -92,7 +103,10 @@ services:
     ports:
       - "127.0.0.1:${QUICKSTART_PGPORT:-55432}:5432"
     volumes:
-      - pg-data:/var/lib/postgresql
+      # The images of PostgreSQL 18 and later keep their data under
+      # /var/lib/postgresql; the image of 17 declares its own volume at
+      # /var/lib/postgresql/data, which a mount one level up would not reach.
+      - pg-data:${QUICKSTART_PGDATA_MOUNT:-/var/lib/postgresql}
       - ./quickstart.sql:/docker-entrypoint-initdb.d/10-lakehouse.sql:ro
     healthcheck:
       # Over TCP: the socket also answers during the entrypoint's init

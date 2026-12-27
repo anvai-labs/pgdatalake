@@ -1,4 +1,4 @@
-# Stock PostgreSQL 19 with the lakehouse extension (the stock package).
+# Stock PostgreSQL with the lakehouse extension (the stock package).
 #
 # Build from the repository root, so the build can see the shared sources:
 #   docker build -f src/backend/access/lakehouse/stock/docker/Dockerfile -t anvai-lake:dev .
@@ -8,7 +8,12 @@
 # module, the control file, the SQL scripts and the two notices files.
 #
 # The base image is pinned by digest (postgres:19 on Debian 13 when it was
-# taken). The Rust toolchain is the one core/rust-toolchain.toml names.
+# taken). PostgreSQL 18 and 17 build from the same file with another base:
+# pg-images beside this file names the pinned image of each major, and
+# "scripts/stock_package.sh compose-env <major>" prints it as PG_IMAGE. The
+# default below and the line for 19 in pg-images are the same image; the
+# script checks that. The Rust toolchain is the one core/rust-toolchain.toml
+# names.
 ARG PG_IMAGE=postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
 
 FROM ${PG_IMAGE} AS build
@@ -49,7 +54,7 @@ RUN make -j"$(nproc)" -C src/backend/access/lakehouse/stock \
 FROM ${PG_IMAGE}
 COPY --from=build /out/ /
 LABEL org.opencontainers.image.title="Anvai Lake stock package" \
-      org.opencontainers.image.description="PostgreSQL 19 with the lakehouse extension: Iceberg tables through a foreign data wrapper" \
+      org.opencontainers.image.description="PostgreSQL with the lakehouse extension: Iceberg tables through a foreign data wrapper" \
       org.opencontainers.image.source="https://github.com/anvai-labs/pgdatalake"
 # No licence label: the module links third-party Rust code under many
 # licences. The notices the build can collect are installed with the package;

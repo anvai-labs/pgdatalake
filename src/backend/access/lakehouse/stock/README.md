@@ -1,6 +1,6 @@
 # Stock PostgreSQL FDW
 
-This source-build preview targets Linux and an unmodified PostgreSQL 19, 18 (18.4 or later) or 17 (17.6 or later) installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard, the join-count estimates and the table answers kept across statements, and checks stored table metadata in every statement (`lakehouse.validation_max_age` saves no request there); PostgreSQL 17 also omits the CTE pivot, the CTE predicate pushdown, grouped membership and the distinct refresh; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The release artifacts and the container quickstart below are PostgreSQL 19 only. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
+This source-build preview targets Linux and an unmodified PostgreSQL 19, 18 (18.4 or later) or 17 (17.6 or later) installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard, the join-count estimates and the table answers kept across statements, and checks stored table metadata in every statement (`lakehouse.validation_max_age` saves no request there); PostgreSQL 17 also omits the CTE pivot, the CTE predicate pushdown, grouped membership and the distinct refresh; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The package artifacts and the container quickstart below exist for each of the three majors; PostgreSQL 19 is the default. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
 ## Quickstart with containers
 
@@ -18,19 +18,29 @@ INSERT INTO events SELECT g, now() FROM generate_series(1, 1000) g;
 SELECT count(*), min(at) FROM events;
 ```
 
+For PostgreSQL 18 or 17 in place of 19, export the two values that select the major before the first command, and keep them exported for every later command on the stack:
+
+```sh
+export $(sh scripts/stock_package.sh compose-env 17 | grep -v '^STOCK_PG_MAJOR=')
+```
+
+`PG_IMAGE` is the official image of that major, pinned by digest in [`docker/pg-images`](docker/pg-images); `QUICKSTART_PGDATA_MOUNT` is where that image keeps its data. Each major omits what the first paragraph lists for it. A stack started on one major does not start on another over its kept volumes: remove it with `down --volumes` first.
+
 Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens on `127.0.0.1:55432`; set `QUICKSTART_PGPORT` to use another port. If the port is taken, `up` fails at the `postgres` service: choose a free port and run `up` again with `--force-recreate`. The stack's network is `10.213.83.0/24`; if that range is in use on your network, export `QUICKSTART_SUBNET` with another one, and keep it exported with the same value for every later command on the stack: a command that sees another value replaces the network under the running containers. Every credential in that stack is a demo value: use it for a trial on one machine, never against a real store or catalog. `docker compose -f … down --volumes` removes it.
 
 ## Package artifacts
 
-`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry, and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same on pull requests that touch the package or its sources:
+`scripts/stock_package.sh collect <new directory> <label>` writes what a release would carry for one major (`STOCK_PG_MAJOR`, 19 when unset; `<major>` below), and [the package workflow](../../../../../.github/workflows/stock-package.yml) builds and checks the same for 17, 18 and 19 on pull requests that touch the package or its sources:
 
 | Artifact | Content |
 |---|---|
-| `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode, the two notices files), as built against the PostgreSQL 19 packages of the official image on Debian 13. The module needs that release's C library: it does not load on Debian 12. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL 19 from the PostgreSQL apt repository. |
-| `anvai-lake-fdw-<label>-source.zip` | The committed sources this package builds from. |
-| `SHA256SUMS` | Checksums of both. |
+| `anvai-lake-fdw-<label>-pg<major>-debian13-amd64.tar.gz` | The installed files (module, control file, SQL scripts, bitcode, the two notices files), as built against the PostgreSQL packages of the official image of that major on Debian 13; for 19 the name is `anvai-lake-fdw-<label>-pg19-debian13-amd64.tar.gz`, as before. The module needs that release's C library: it does not load on Debian 12. A tarball loads only on the major it names. Unpack with `tar -C / -xzf` on a Debian 13 PostgreSQL of that major from the PostgreSQL apt repository. |
+| `anvai-lake-fdw-<label>-source.zip` | The committed sources this package builds from, the same for every major. |
+| `SHA256SUMS` | Checksums of both. Each major has its own directory and its own `SHA256SUMS`. |
 
-`scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres:19` container that way and creates the extension.
+`scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres` container of the major the tarball's name carries, that way, and creates the extension.
+
+The workflow keeps each major's directory and the two notices files with its run for seven days (the run artifact `stock-package-pg<major>`), and a second job downloads them on a clean runner, checks them against `SHA256SUMS` and runs `verify`. A run artifact is not a release: it is readable only by a signed-in GitHub account, it expires, and it carries no signature or build provenance.
 
 Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
 

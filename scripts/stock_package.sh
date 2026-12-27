@@ -12,15 +12,58 @@
 #       Unpack the tarball over a plain PostgreSQL image, as the README
 #       tells a user to, and create the extension there. It reads only that
 #       directory and the base image named in the Dockerfile.
-#   stock_package.sh notices <tarball>
+#   stock_package.sh notices <tarball> [<new directory>]
 #       The check collect makes: the tarball carries the notices of the
-#       third-party code the module is built from. It needs no Docker.
+#       third-party code the module is built from. With a directory, the two
+#       notices files are also written there. It needs no Docker.
+#   stock_package.sh compose-env <major>
+#       Print, as NAME=value lines, what selects a PostgreSQL major (17, 18 or
+#       19) for the quickstart stack and for smoke and collect: PG_IMAGE,
+#       QUICKSTART_PGDATA_MOUNT and STOCK_PG_MAJOR. It needs no Docker.
+#
+# smoke and collect work on the major STOCK_PG_MAJOR names (19 when unset);
+# verify takes the major from the tarball's name.
 #
 # Run from the repository root.
 set -eu
 
 DOCKER_DIR=src/backend/access/lakehouse/stock/docker
 COMPOSE="docker compose -f $DOCKER_DIR/compose.yml"
+
+# The pinned base image of a major, from pg-images. The line for 19 is also
+# the Dockerfile's default; a difference between the two is refused.
+pg_image() {
+    case "$1" in
+    17|18|19) ;;
+    *) echo "FAIL: PostgreSQL major '$1' is not one of 17, 18, 19" >&2; exit 1 ;;
+    esac
+    image=$(sed -n "s/^$1 \\(postgres:$1@sha256:[0-9a-f]\\{64\\}\\)\$/\\1/p" "$DOCKER_DIR/pg-images")
+    [ -n "$image" ] && [ "$(printf '%s\n' "$image" | grep -c .)" = 1 ] \
+        || { echo "FAIL: pg-images does not name one image pinned by digest for PostgreSQL $1" >&2; exit 1; }
+    if [ "$1" = 19 ] && [ "$image" != "$(sed -n 's/^ARG PG_IMAGE=//p' "$DOCKER_DIR/Dockerfile")" ]; then
+        echo "FAIL: the image for PostgreSQL 19 in pg-images is not the Dockerfile's default" >&2; exit 1
+    fi
+    printf '%s\n' "$image"
+}
+
+# Where the official image of a major keeps its data: 18 and later under
+# /var/lib/postgresql, 17 in the volume it declares one level down.
+pgdata_mount() {
+    case "$1" in
+    17) echo /var/lib/postgresql/data ;;
+    *) echo /var/lib/postgresql ;;
+    esac
+}
+
+# The lowest minor release of a major the package supports, as
+# server_version_num (stock/README.md).
+min_version_num() {
+    case "$1" in
+    17) echo 170006 ;;
+    18) echo 180004 ;;
+    *) echo "${1}0000" ;;
+    esac
+}
 
 sql() {
     $COMPOSE exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 -Atq -c "$1"
@@ -81,6 +124,12 @@ check_notices() {
         "$notices_work/lakehouse-third-party-notices.txt")
     listed=$(grep -c '^Licence: ' "$notices_work/lakehouse-third-party-notices.txt" || true)
     library=$(wc -c < "$notices_work/lakehouse-rust-library-notices.html")
+    if [ -n "${2:-}" ]; then
+        mkdir "$2" \
+            && cp "$notices_work/lakehouse-third-party-notices.txt" \
+                  "$notices_work/lakehouse-rust-library-notices.html" "$2/" \
+            || { rm -rf "$notices_work"; echo "FAIL: the notices files cannot be written to $2" >&2; exit 1; }
+    fi
     rm -rf "$notices_work"
     [ "$named" = "$listed" ] \
         || { echo "FAIL: the third-party notices file does not list the crates its first line counts" >&2; exit 1; }
@@ -90,9 +139,23 @@ check_notices() {
 
 case "${1:-}" in
 notices)
-    check_notices "${2:?notices needs a tarball}"
+    check_notices "${2:?notices needs a tarball}" "${3:-}"
+    ;;
+compose-env)
+    major=${2:?compose-env needs a PostgreSQL major}
+    image=$(pg_image "$major")
+    echo "PG_IMAGE=$image"
+    echo "QUICKSTART_PGDATA_MOUNT=$(pgdata_mount "$major")"
+    echo "STOCK_PG_MAJOR=$major"
     ;;
 smoke)
+    major=${STOCK_PG_MAJOR:-19}
+    pg_image "$major" >/dev/null
+    running=$(sql "SELECT current_setting('server_version_num')")
+    [ "$((running / 10000))" = "$major" ] \
+        || { echo "FAIL: the stack runs PostgreSQL $((running / 10000)), expected $major" >&2; exit 1; }
+    [ "$running" -ge "$(min_version_num "$major")" ] \
+        || { echo "FAIL: the stack's PostgreSQL ($running) is older than the lowest supported release of $major" >&2; exit 1; }
     [ "$(sql "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "0.1-fdw" ] \
         || { echo "FAIL: the lakehouse extension is not installed at 0.1-fdw" >&2; exit 1; }
     before=$(sql "SELECT count(*) FROM events")
@@ -112,14 +175,19 @@ smoke)
     set -- $new
     [ "$2" = 1000 ] \
         || { echo "FAIL: the new snapshot records $2 added rows, expected 1000" >&2; exit 1; }
-    echo "quickstart smoke: $after rows through PostgreSQL; the catalog shows one new snapshot with 1000 added rows OK"
+    echo "quickstart smoke: $after rows through PostgreSQL $major ($running); the catalog shows one new snapshot with 1000 added rows OK"
     ;;
 collect)
     out=${2:?collect needs a new directory}
     label=${3:?collect needs a version label}
+    major=${STOCK_PG_MAJOR:-19}
+    base=$(pg_image "$major")
     mkdir "$out"
     work=$(mktemp -d)
-    docker build -q -f "$DOCKER_DIR/Dockerfile" --target build -t anvai-lake:build . >/dev/null
+    docker build -q -f "$DOCKER_DIR/Dockerfile" --build-arg "PG_IMAGE=$base" --target build -t anvai-lake:build . >/dev/null
+    built=$(docker run --rm --entrypoint sh anvai-lake:build -c 'echo "$PG_MAJOR"')
+    [ "$built" = "$major" ] \
+        || { echo "FAIL: the build stage is PostgreSQL '$built', expected $major" >&2; exit 1; }
     container=$(docker create anvai-lake:build)
     mkdir "$work/stage"
     docker cp "$container:/out/." "$work/stage/"
@@ -127,7 +195,7 @@ collect)
         || { echo "FAIL: the build stage did not install the module and its control file" >&2; exit 1; }
     arch=$(docker inspect --format '{{.Architecture}}' anvai-lake:build)
     os=$(docker run --rm --entrypoint sh anvai-lake:build -c '. /etc/os-release; echo "$ID$VERSION_ID"')
-    tarball="$out/anvai-lake-fdw-$label-pg19-$os-$arch.tar.gz"
+    tarball="$out/anvai-lake-fdw-$label-pg$major-$os-$arch.tar.gz"
     committed=$(git log -1 --format=%ct)
     [ -n "$committed" ] || { echo "FAIL: no commit time to date the tarball with" >&2; exit 1; }
     # The top-level entries, never "." itself: unpacked at /, an entry for
@@ -154,7 +222,12 @@ verify)
     out=${2:?verify needs the directory collect wrote}
     (cd "$out" && sha256sum -c SHA256SUMS >/dev/null)
     tarball=$(ls "$out"/anvai-lake-fdw-*.tar.gz)
-    base=$(sed -n 's/^ARG PG_IMAGE=//p' "$DOCKER_DIR/Dockerfile")
+    [ "$(printf '%s\n' "$tarball" | grep -c .)" = 1 ] \
+        || { echo "FAIL: $out does not hold exactly one tarball" >&2; exit 1; }
+    # the major the tarball's name carries decides the image it is unpacked on
+    major=$(basename "$tarball" | sed -n 's/^anvai-lake-fdw-.*-pg\([0-9][0-9]*\)-[^-]*-[^-]*\.tar\.gz$/\1/p')
+    [ -n "$major" ] || { echo "FAIL: the tarball's name carries no PostgreSQL major: $tarball" >&2; exit 1; }
+    base=$(pg_image "$major")
     container=$(docker run -d -e POSTGRES_PASSWORD=verify-password "$base")
     docker cp "$tarball" "$container:/tmp/package.tar.gz"
     mode=$(docker exec "$container" stat -c %a /)
@@ -190,10 +263,13 @@ verify)
     [ "$version" = "0.1-fdw" ] \
         || { echo "FAIL: the unpacked package installed extension version '$version'" >&2; exit 1; }
     docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -Atqc "SELECT lakehouse.version()" >/dev/null
-    echo "package verify: unpacked over $base as a user would, / unchanged, extension 0.1-fdw created OK"
+    running=$(docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -Atqc "SELECT current_setting('server_version_num')")
+    [ "$((running / 10000))" = "$major" ] \
+        || { echo "FAIL: the plain image runs PostgreSQL $((running / 10000)), the tarball is for $major" >&2; exit 1; }
+    echo "package verify: unpacked over $base as a user would, / unchanged, extension 0.1-fdw created on PostgreSQL $running OK"
     ;;
 *)
-    echo "usage: $0 smoke | collect <new directory> <version label> | verify <directory>" >&2
+    echo "usage: $0 smoke | collect <new directory> <version label> | verify <directory> | notices <tarball> [<new directory>] | compose-env <major>" >&2
     exit 2
     ;;
 esac
