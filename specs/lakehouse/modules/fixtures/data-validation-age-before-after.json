@@ -1,0 +1,982 @@
+{
+ "arms": {
+  "age_300": {
+   "lakehouse.data_validation_max_age": "300"
+  },
+  "asks": {
+   "lakehouse.data_validation_max_age": "0"
+  }
+ },
+ "build": {
+  "configuration": "release, assertions off, extension 0.13",
+  "package_sha256": "0590af251a80a1b58df2a571a72a9c95e896e84df46432d4e10316d9eb7883d1",
+  "source_sha": "a0cf26585a3c4b9fe69edf8b66c9303e2d89bf3a"
+ },
+ "cost": {
+  "billed_seconds": 6138,
+  "compute_usd": {
+   "on_demand": 2.2686,
+   "spot": 0.7911
+  },
+  "launch_utc": [
+   "2026-12-27T14:55:59Z",
+   "2026-12-27T16:38:17Z"
+  ],
+  "requests_usd": null,
+  "timed_run_seconds": 797
+ },
+ "date": "2026-12-27",
+ "document": "specs/lakehouse/modules/fixtures/data-validation-age-before-after.md",
+ "field_definitions": {
+  "data_file_checks": "Checks of data files sent during each sample by the whole server, parallel workers included.",
+  "disturbed_by": "Possible outside work (the storage host load includes serving this run) seen less than a minute before, during or after the query.",
+  "launch_utc": "Start of the measured server and end of the timed run; the whole of it is billed.",
+  "leader_checks_skipped": "data_checks_skipped of lakehouse.request_stats(): files the leader alone did not ask about.",
+  "package_sha256": "SHA-256 of the installed extension library.",
+  "query": "Number of the file in scripts/perf/tpcds/queries99.",
+  "requests_usd": "Null: no request is priced. Only checks of data files were counted, each a ranged GET of one byte.",
+  "samples_s": "Wall-clock seconds of the timed executions, in order. Two unrecorded executions, one per arm, came before them."
+ },
+ "queries": [
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     83,
+     83,
+     83
+    ],
+    "samples_s": [
+     5.5266,
+     5.6377,
+     5.5351
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     83,
+     83,
+     83
+    ],
+    "samples_s": [
+     6.5316,
+     6.6046,
+     6.8036
+    ]
+   },
+   "query": 2,
+   "rows": 2513,
+   "started_utc": "16:25:00"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     29,
+     29,
+     29
+    ],
+    "samples_s": [
+     0.7471,
+     0.7703,
+     0.7529
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     77,
+     77,
+     77
+    ],
+    "samples_s": [
+     2.0065,
+     1.9769,
+     1.9976
+    ]
+   },
+   "query": 6,
+   "rows": 51,
+   "started_utc": "16:25:51"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     41,
+     42,
+     42
+    ],
+    "samples_s": [
+     1.1042,
+     1.0813,
+     1.0573
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     124,
+     124,
+     124
+    ],
+    "samples_s": [
+     3.0556,
+     3.0538,
+     3.0347
+    ]
+   },
+   "query": 10,
+   "rows": 36,
+   "started_utc": "16:26:05"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     82,
+     86,
+     86
+    ],
+    "samples_s": [
+     7.7117,
+     7.7327,
+     7.6393
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     392,
+     397,
+     386
+    ],
+    "samples_s": [
+     10.3049,
+     10.3688,
+     10.2611
+    ]
+   },
+   "query": 14,
+   "rows": 100,
+   "started_utc": "16:26:22"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     35,
+     36,
+     37
+    ],
+    "samples_s": [
+     1.2002,
+     1.2303,
+     1.1891
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     103,
+     105,
+     105
+    ],
+    "samples_s": [
+     2.631,
+     2.7625,
+     2.6516
+    ]
+   },
+   "query": 18,
+   "rows": 0,
+   "started_utc": "16:27:35"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     8,
+     6,
+     8
+    ],
+    "samples_s": [
+     0.4297,
+     0.4361,
+     0.4284
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     16,
+     16,
+     16
+    ],
+    "samples_s": [
+     0.624,
+     0.6214,
+     0.6231
+    ]
+   },
+   "query": 22,
+   "rows": 100,
+   "started_utc": "16:27:52"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     28,
+     28,
+     30
+    ],
+    "samples_s": [
+     1.2252,
+     1.2306,
+     1.2565
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     83,
+     83,
+     83
+    ],
+    "samples_s": [
+     1.7088,
+     1.7114,
+     1.7191
+    ]
+   },
+   "disturbed_by": "one cargo process on the server host at 16:29:16; storage host 1-minute load 6.30 at 16:29:05",
+   "query": 26,
+   "rows": 0,
+   "started_utc": "16:27:57"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     27,
+     28,
+     27
+    ],
+    "samples_s": [
+     1.8841,
+     1.8265,
+     1.8459
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     78,
+     78,
+     78
+    ],
+    "samples_s": [
+     2.2401,
+     2.2655,
+     2.24
+    ]
+   },
+   "disturbed_by": "one cargo process on the server host at 16:29:16; storage host 1-minute load 6.30 at 16:29:05",
+   "query": 30,
+   "rows": 100,
+   "started_utc": "16:28:11"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     36,
+     36,
+     36
+    ],
+    "samples_s": [
+     6.8093,
+     6.8334,
+     6.8698
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     103,
+     103,
+     102
+    ],
+    "samples_s": [
+     7.3373,
+     7.5725,
+     7.5583
+    ]
+   },
+   "disturbed_by": "one cargo process on the server host at 16:29:16; storage host 1-minute load 6.30 at 16:29:05",
+   "query": 34,
+   "rows": 277,
+   "started_utc": "16:28:28"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     38,
+     38,
+     38
+    ],
+    "samples_s": [
+     1.5292,
+     1.5608,
+     1.5482
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     129,
+     129,
+     129
+    ],
+    "samples_s": [
+     3.7165,
+     3.7086,
+     3.7382
+    ]
+   },
+   "disturbed_by": "one cargo process on the server host at 16:29:16; storage host 1-minute load 6.30 at 16:29:05",
+   "query": 38,
+   "rows": 100,
+   "started_utc": "16:29:27"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     1,
+     1,
+     0
+    ],
+    "leader_checks_skipped": [
+     15,
+     15,
+     13
+    ],
+    "samples_s": [
+     16.59,
+     16.8659,
+     16.5829
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     39,
+     39,
+     39
+    ],
+    "samples_s": [
+     16.8486,
+     16.9813,
+     16.9827
+    ]
+   },
+   "disturbed_by": "one cargo process on the server host at 16:29:16; storage host 1-minute load 6.30 at 16:29:05",
+   "query": 42,
+   "rows": 2533,
+   "started_utc": "16:29:49"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     27,
+     27,
+     27
+    ],
+    "samples_s": [
+     0.818,
+     0.8142,
+     0.8116
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     75,
+     75,
+     75
+    ],
+    "samples_s": [
+     1.9667,
+     1.9719,
+     1.9672
+    ]
+   },
+   "query": 46,
+   "rows": 11,
+   "started_utc": "16:32:05"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     29,
+     29,
+     27
+    ],
+    "samples_s": [
+     1.8709,
+     2.02,
+     2.0116
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     78,
+     78,
+     78
+    ],
+    "samples_s": [
+     2.2131,
+     2.6554,
+     2.3101
+    ]
+   },
+   "query": 50,
+   "rows": 100,
+   "started_utc": "16:32:18"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     29,
+     27,
+     27
+    ],
+    "samples_s": [
+     1.0679,
+     1.0593,
+     1.0707
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     82,
+     81,
+     82
+    ],
+    "samples_s": [
+     2.066,
+     2.0682,
+     2.153
+    ]
+   },
+   "query": 54,
+   "rows": 51,
+   "started_utc": "16:32:39"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     56,
+     56,
+     56
+    ],
+    "samples_s": [
+     3.3146,
+     3.3801,
+     3.3062
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     160,
+     160,
+     160
+    ],
+    "samples_s": [
+     5.3973,
+     5.3623,
+     5.4459
+    ]
+   },
+   "query": 58,
+   "rows": 0,
+   "started_utc": "16:32:52"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     63,
+     64,
+     63
+    ],
+    "samples_s": [
+     1.7356,
+     1.7349,
+     1.7411
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     160,
+     159,
+     159
+    ],
+    "samples_s": [
+     4.5668,
+     4.5599,
+     4.5518
+    ]
+   },
+   "query": 62,
+   "rows": 7,
+   "started_utc": "16:33:29"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     13,
+     13,
+     13
+    ],
+    "samples_s": [
+     0.5858,
+     0.5895,
+     0.586
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     31,
+     31,
+     31
+    ],
+    "samples_s": [
+     1.7531,
+     0.8444,
+     0.8516
+    ]
+   },
+   "query": 66,
+   "rows": 100,
+   "started_utc": "16:33:56"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     3,
+     3,
+     3
+    ],
+    "samples_s": [
+     0.0412,
+     0.0424,
+     0.044
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     5,
+     5,
+     5
+    ],
+    "samples_s": [
+     0.1947,
+     0.1905,
+     0.1909
+    ]
+   },
+   "query": 70,
+   "rows": 0,
+   "started_utc": "16:34:03"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     29,
+     27,
+     29
+    ],
+    "samples_s": [
+     3.0209,
+     3.0226,
+     2.9845
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     145,
+     147,
+     144
+    ],
+    "samples_s": [
+     3.6279,
+     3.6262,
+     3.5786
+    ]
+   },
+   "query": 74,
+   "rows": 8,
+   "started_utc": "16:34:05"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     36,
+     36,
+     36
+    ],
+    "samples_s": [
+     4.5246,
+     4.6333,
+     4.5654
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     103,
+     102,
+     102
+    ],
+    "samples_s": [
+     5.09,
+     5.1106,
+     5.0943
+    ]
+   },
+   "query": 78,
+   "rows": 100,
+   "started_utc": "16:34:33"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     1,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     44,
+     45,
+     44
+    ],
+    "samples_s": [
+     14.3572,
+     14.2043,
+     14.2073
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     130,
+     130,
+     130
+    ],
+    "samples_s": [
+     14.7604,
+     14.9447,
+     14.9127
+    ]
+   },
+   "query": 82,
+   "rows": 100,
+   "started_utc": "16:35:12"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     31,
+     32,
+     31
+    ],
+    "samples_s": [
+     0.6071,
+     0.6188,
+     0.6112
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     88,
+     88,
+     88
+    ],
+    "samples_s": [
+     1.9001,
+     1.9281,
+     1.9075
+    ]
+   },
+   "query": 86,
+   "rows": 11,
+   "started_utc": "16:37:12"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     6,
+     5,
+     6
+    ],
+    "samples_s": [
+     0.4742,
+     0.4672,
+     0.5006
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     29,
+     29,
+     29
+    ],
+    "samples_s": [
+     0.8885,
+     0.8849,
+     0.8702
+    ]
+   },
+   "query": 90,
+   "rows": 100,
+   "started_utc": "16:37:26"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     15,
+     15,
+     12
+    ],
+    "samples_s": [
+     0.2662,
+     0.2703,
+     0.2612
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     58,
+     56,
+     56
+    ],
+    "samples_s": [
+     1.1766,
+     1.1612,
+     1.1818
+    ]
+   },
+   "query": 94,
+   "rows": 1,
+   "started_utc": "16:37:32"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     22,
+     20,
+     20
+    ],
+    "samples_s": [
+     0.7833,
+     0.7904,
+     0.7821
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     57,
+     57,
+     57
+    ],
+    "samples_s": [
+     1.616,
+     1.596,
+     1.8169
+    ]
+   },
+   "query": 98,
+   "rows": 1,
+   "started_utc": "16:37:41"
+  },
+  {
+   "age_300": {
+    "data_file_checks": [
+     0,
+     0,
+     0
+    ],
+    "leader_checks_skipped": [
+     27,
+     27,
+     27
+    ],
+    "samples_s": [
+     0.9397,
+     0.9366,
+     0.9293
+    ]
+   },
+   "asks": {
+    "data_file_checks": [
+     75,
+     75,
+     75
+    ],
+    "samples_s": [
+     2.0846,
+     2.0643,
+     2.0596
+    ]
+   },
+   "query": 102,
+   "rows": 15184,
+   "started_utc": "16:37:56"
+  }
+ ],
+ "reservation_utc": {
+  "granted": [
+   "2026-12-27T16:25:00Z",
+   "2026-12-27T16:53:00Z"
+  ],
+  "run": [
+   "2026-12-27T16:25:00Z",
+   "2026-12-27T16:38:17Z"
+  ]
+ },
+ "totals": {
+  "all_samples_lower": 25,
+  "data_file_checks_per_round": {
+   "age_300": [
+    2,
+    1,
+    0
+   ],
+   "asks": [
+    2503,
+    2507,
+    2493
+   ]
+  },
+  "lower_median": 26,
+  "median_of_medians_s": {
+   "age_300": 1.215,
+   "asks": 2.275
+  },
+  "ratio_geometric_mean": 0.556,
+  "round_sums_s": {
+   "age_300": [
+    79.16,
+    79.79,
+    79.12
+   ],
+   "asks": [
+    106.31,
+    106.6,
+    106.5
+   ]
+  },
+  "sum_of_medians_s": {
+   "age_300": 79.2,
+   "asks": 106.07
+  },
+  "sum_of_medians_without_disturbed_s": {
+   "age_300": 51.15,
+   "asks": 73.86
+  }
+ }
+}

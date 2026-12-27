@@ -1489,11 +1489,11 @@ loads the library during its first statement asks in that one. In the fork
 `data_checks_skipped` in `lakehouse.request_stats()` counts the files not
 asked about.
 
-A prototype of this record, timed on 2026-12-27 on a private server with 26
-SF10 queries, three samples each, one session repeating each query: the sum of
-the medians fell from 105.9 s to 79.2 s, and 2,498 checks to 1. The record was
-warm for every timed read, which is the best case. A receipt of the merged
-build is owed.
+**Measured** (2026-12-27, [receipt](modules/fixtures/data-validation-age-before-after.md)):
+over 26 SF10 queries on the merged build, one session repeating each query, the
+sum of the medians of three was 106.07 s at 0, the default, and 79.20 s at 300
+seconds; about 2,500 checks a round became at most 2. The record was warm for
+nearly every timed read, which is the best case.
 [Rule](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/data_age.rs) ·
 [Fixture](../../src/test/lakehouse/fixtures/data-age-check.py)
 

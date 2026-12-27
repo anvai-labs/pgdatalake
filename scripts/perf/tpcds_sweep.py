@@ -94,6 +94,7 @@ SETTINGS = (*REWRITES, "work_mem", "hash_mem_multiplier", "max_parallel_workers_
             "lakehouse.cache_enabled", "lakehouse.read_window_growth",
             "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.table_max_age",
             "lakehouse.catalog_concurrency", "lakehouse.validation_max_age",
+            "lakehouse.data_validation_max_age",
             "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",
             "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",
