@@ -13,7 +13,7 @@ describe each behaviour in full.
 From the change that made the version 0.9 (#648) to #679. The 0.9 step itself
 gives five SQL functions a fixed `search_path` and changes no behaviour.
 
-The stock package (`0.1-fdw`) reads foreign tables only and has no version
+The stock package (`0.1-fdw`) has foreign tables only and has no version
 step here. Of the entries below, the Bloom filter fix, the token refusal and
 signed catalog requests apply to it; the rest concern managed tables.
 
@@ -46,32 +46,39 @@ Check your data if you used the feature named.
   after an insert of the same transaction did not end; an open cursor changed
   with later writes of its transaction; and an `UPDATE ... FROM` or `MERGE`
   that met a row twice added two new rows. Each now behaves as on a heap
-  table: `UPDATE` changes the row once, and `MERGE` raises `21000`. Look for
-  doubled rows after such an `UPDATE` or `MERGE`.
+  table: `UPDATE` changes the row once, and `MERGE` raises `21000`. Affected:
+  builds without #641. Look for doubled rows after such an `UPDATE` or
+  `MERGE`.
 - **A write by `ctid` in the statement that loads the library (#677).** On a
   server that does not preload the library, an `UPDATE`, `DELETE` or `MERGE`
   that uses the `ctid` of its target, through a partitioned or inheritance
   parent of a managed table, changed whichever row had that `ctid` by then
   when it was the statement that loaded the library, usually a session's
-  first. Affected: every version. Since #625 (2026-12-25) every other such
-  statement is refused with `0A000`; builds older than that refuse none. It
-  is now refused in that statement as well. Still let through: a `ctid` cast
-  to text (`ctid::text = '(0,1)'`), where nothing checks that the table has
-  not changed since the read.
+  first. Affected: builds that have #625 (2026-12-25) and not #677. #625
+  refuses every other such statement with `0A000`; this one is now refused as
+  well. A build older than #625 refuses none: there the statement changed
+  nothing when the planner chose a TID scan, and the row that had the `ctid`
+  by then under any other plan, in any statement. No record shows which row
+  was changed. Still let through: a `ctid` cast to text
+  (`ctid::text = '(0,1)'`), where nothing checks that the table has not
+  changed since the read.
 - **A cursor moved backwards over a managed table (#671).** `FETCH BACKWARD`,
   `FETCH PRIOR` and the like over a plain scan of a managed table returned
   the following rows in place of the previous ones, without an error.
   Affected: every version. With `SCROLL` it now works. Without `SCROLL` it is
   refused (`55000`) when the scan of the managed table itself would have to
   go back; a plan that keeps its rows, such as one with a sort, moves
-  backwards as over a heap table.
+  backwards as over a heap table. The wrong rows went to the client; nothing
+  is stored that could be checked, unless the client wrote them somewhere.
 - **Bloom filters of some writers lost rows (#660).** A filter written by
   Arrow for Go 18.3 to 18.7 or parquet-go 0.31.0 to 0.32.1 could exclude a row
   group that held a matching row, in a query that compares a column of whole
   numbers with `=` or `IN`. Only filters of writers that were checked decide
   now. On an installation without the fix,
   `SET lakehouse.rowgroup_pruning = off` avoids it for a foreign table. It
-  does not for a managed table, which needs the fix.
+  does not for a managed table, which needs the fix. The rows were missing
+  from the answer only; check what was derived from such a query, as by
+  `INSERT ... SELECT` or an export.
 
 ### Changes that can refuse what worked before
 
@@ -82,13 +89,17 @@ Check your data if you used the feature named.
   (#679)** does not try again when another writer commits to the lake in
   between. It fails with `40001`, and `lakehouse.commit_retries` does not
   apply to it. Run the transaction again.
-- **A change of published rows while the lake is ahead of the table's base
-  (#679)** is refused with `55000`; the hint names `lakehouse.publish_staged`
-  or `lakehouse.adopt_base`. A change of a table pinned to a snapshot that is
-  not the newest is refused with `55000` and says how to clear the pin.
+- **A change of published rows when the lake moves ahead before the commit
+  (#679).** A transaction on a staged table that changed rows read from the
+  published base is refused at its commit with `55000` if another writer
+  committed to the lake since the statement and the table's base did not
+  move. The hint names `lakehouse.publish_staged` or `lakehouse.adopt_base`.
 - **`lakehouse.publish_staged` and `lakehouse.adopt_base` (#679)** refuse a
   table whose published rows the same transaction has changed (`55000`).
   Commit first.
+- **`FETCH FIRST` on a cursor without `SCROLL` over a staged table (#639)**
+  is refused (`55000`) when the plan reads only some of the table's columns.
+  Before, every such scan read all columns and could start again.
 - **Two parts of one statement that change the same managed table (#641)**,
   as in `WITH d AS (DELETE ...) DELETE ...`, are refused with `55000` also
   when the first part had deleted every row that the second meets. Before,
@@ -107,6 +118,15 @@ Check your data if you used the feature named.
   `lakehouse.ledger_drop_legacy_segments`, which was accepted before. Enroll
   it with `enroll_managed_capture` and then `reenrol_managed_capture` at the
   lake's head.
+
+### Errors that changed
+
+- **`55000` in place of `40001` (#679).** A change of rows that a staged read
+  took from the published base while the lake is ahead of that base, and a
+  change of a table pinned to a snapshot that is not the newest, failed with
+  `40001` on every try. They now fail with `55000`; the hint names
+  `lakehouse.publish_staged` or `lakehouse.adopt_base`, or says how to clear
+  the pin. A client that tries again on `40001` no longer does so for these.
 
 ### Changes in when rows reach the lake
 
