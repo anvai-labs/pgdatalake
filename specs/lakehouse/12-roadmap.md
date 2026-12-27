@@ -380,7 +380,9 @@ aggregation lands, and its design gets a module brief before any code.
 ## Milestone status
 
 The pre-release extension versions became one version, 0.1, on 2026-12-17 (#418).
-That is the baseline these tables describe. They were read on 2026-12-18.
+The tables were read on 2026-12-18. The four entries below
+marked with a reference to the December 27 check were revisited
+on that date. Other entries keep their own evidence dates.
 
 Each milestone below keeps its scope and its gate. The table under it gives
 every item one of three states, as the records support it:
@@ -414,8 +416,8 @@ is a statement about those sources.
 
 | Item | State | Record |
 |---|---|---|
-| Fresh-install and upgrade receipts from every supported predecessor | Landed | The pre-release versions are one version, 0.1. A fresh 0.1 install builds what a fresh 1.48 install builds (stock: 1.5-fdw), and the empty 1.48 → 0.1 bridge changes nothing. An installation below 1.48 has no update path in this build. A hygiene check installs 0.1 and runs every later upgrade script (#418, #422). [Record](PROGRESS.md#publication-safety-and-extension-packaging) |
-| Signed release artifact provenance | Open | The audit asked for it before a hosted rollout. No record of it was found. |
+| Install and upgrade receipts | Landed | [December 27 check][m01] |
+| Signed release provenance | Partial | [December 27 check][m01] |
 
 ## M1 — Read path, external tables
 - REST catalog client (config/loadTable, OAuth2 + token refresh, SigV4)
@@ -430,12 +432,54 @@ is a statement about those sources.
 
 | Item | State | Record |
 |---|---|---|
-| REST catalog client: `config` and `loadTable`, OAuth2 token refresh, SigV4 | Partial | Scoped catalog outcomes are qualified through the stock FDW (#99), and the catalog's configuration is read once per plan and once per backend (#421). OAuth token refresh is implemented ([04 §7](04-storage.md#7-transport-policy-2026-11-20-13-review-blocker-6)). The qualified profile is Lakekeeper with S3-compatible storage (audit). SigV4 and the other catalog profiles have no qualification receipt. |
+| REST catalog and request signing | Partial | [December 27 check][m01] |
 | Metadata model, v2 and v3 | Landed for reads | Pinned v2 and v3 read through one scoped Rust interface (#131); managed v3 anchor reads (#137); deletion vectors across evolved specs (#251); v3 reads across identity partition evolution (#253). |
 | MinIO/S3 file IO (read only), range GETs, footer parsing | Landed | The core builds the S3, HTTP and local filesystem transports ([workspace manifest](../../src/backend/access/lakehouse/core/pgdatalake-core/Cargo.toml)). Range receipts: bounded conditional ranges (#110), bounded prefetch (#169), coalesced reads (#114), ranges shared across workers and embedded scans (#314). |
 | `lakehouse_fdw`: `CREATE FOREIGN TABLE`, projection and qual pushdown, parallel scans, batch to slot conversion | Landed | Projection (#106), cardinality and manifest page estimates (#111), parallel scans from the leader's plan (#172), bound integer predicate pruning (#307). `IMPORT FOREIGN SCHEMA` is implemented in [fdw.c](../../src/backend/access/lakehouse/fdw.c). |
 | Type matrix, read side, with v2 equality and position deletes | Partial | Stock CI compares with Trino through position deletes and schema-only restore; fork and Rust fixtures cover more combinations, including v3 deletion-vector reads (audit). Delete keys bind to Parquet field IDs (#103), and equality deletes survive dropped columns (#298). Still missing: the supported delete and schema combinations at the release revision (audit). |
-| **Gate** | Partial | The SF1 99-query qualification apparatus is banked (#115). At SF10 there are 99 timed pairs, 68 with equal counts and digests, and the pinned rerun remains open ([record](PROGRESS.md#sf10-performance-qualification)). The audit found the hosted isolation and external TLS gate not run; no later record of it was found. |
+| **Gate** | Partial | [December 27 check][m01] |
+
+### December 27 check on M0 and M1
+
+**Install and upgrade.** The fork installs from 0.1 and updates
+through 0.15 (#731). CI checks the installed chain under a
+nondefault table access method (#422). The 1.48 to 0.1 bridge
+remains. Older fork versions have no direct path in this build.
+Stock uses 0.1-fdw with its own bridge from 1.5-fdw (#418).
+The stock package and quickstart cover PostgreSQL 17, 18 and 19
+(#711). See the [upgrade record][upgrades].
+
+**Signed provenance.** The [package workflow][package] in #725
+can sign and verify the tarball, source archive and checksums
+for each major on an explicit manual request. A signing run
+leaves a permanent public transparency log entry. A pull request
+run does not sign. Workflow support alone does not establish
+signed release artifacts or a published image.
+
+**REST catalog.** Configuration and table loads (#99, #421)
+and [OAuth token refresh][auth] have separate evidence from
+[SigV4][profiles]. The signer (#627) reaches foreign reads
+and schema import through server and mapping options (#659).
+A fixture checks those requests. Managed tables refuse a
+signing server. A live AWS receipt belongs to R1.1 (#722).
+
+**M1 gate.** The [stock PostgreSQL 19 repeat][repeat] in #700
+covers 99 query numbers in 103 SF10 statements. Of these, 102
+matched unchanged native SQL, including the reruns of files 33
+and 85. File 1 reached the native time cap. An equivalent rewrite
+matched. Whether that satisfies R1 remains an owner decision in
+the receipt. The older [performance pairs][perf] answer a
+different question. Hosted isolation and external TLS are operator
+work outside R1. The [release trains](#release-trains) still
+require the other stock checks and release artifacts.
+
+[m01]: #december-27-check-on-m0-and-m1
+[upgrades]: PROGRESS.md#publication-safety-and-extension-packaging
+[package]: ../../src/backend/access/lakehouse/stock/README.md
+[auth]: 04-storage.md#7-transport-policy-2026-11-20-13-review-blocker-6
+[profiles]: modules/09-cloud-profiles.md
+[repeat]: modules/fixtures/stock-results-sf10.md#repeat-on-2026-12-27
+[perf]: PROGRESS.md#sf10-performance-qualification
 
 ## M2 — Managed tables, writes
 - `lakehouse` TableAM: CREATE/ALTER/DROP; the access method is registered by
@@ -534,6 +578,11 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. Refresh the four M0 and M1 entries on installation,
+provenance, REST and results. The December 18 reading predates
+the stock repeat, signing workflow and later extension upgrades.
+Keep the original release gates.
 
 2026-12-27. Narrow the gate 2 freeze after the local refresh
 work. Observing existing counts can test the planner boundary
