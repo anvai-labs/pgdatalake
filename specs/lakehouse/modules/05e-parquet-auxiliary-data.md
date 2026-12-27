@@ -54,7 +54,7 @@ not a promise that it is built.
 | The same, time, binary, UUID | yes | no | no condition on these types is pushed |
 | Null counts | yes | yes, a missing count is unknown | none |
 | Column index, offset index | yes | whole numbers, booleans, dates, timestamps and decimals stored as integers; of every other type the null counts | bounds of text pages |
-| Bloom filters | by table property | whole numbers and text, up to 8 MiB for a file | the local options of **W2** |
+| Bloom filters | by local option or table property | whole numbers and text, up to 8 MiB for a file | done, **W2** |
 | Sorting columns | no | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
 | Page checksums | no | no | the library cannot write them, and checking those of others needs a feature we do not build; integrity is a decision of its own |
@@ -199,8 +199,17 @@ on a file of 45.6 MB an equality on a text that is in no group reads 3 ranges an
 | none | `write.parquet.bloom-filter-ndv.column.<name>` | rows of a group | 1 through the rows of a group |
 | none | `write.parquet.bloom-filter-max-bytes` | 1 MiB | 32 bytes through 1 MiB |
 
+`parquet_bloom_columns` holds SQL identifiers separated by commas, so a name
+without double quotes is folded to lower case. The two are options of a foreign
+table, options of a managed table, or since extension 0.14 settings in a managed
+table's row (`lakehouse.set_table_option`). They are the table's only, with no
+session setting.
+
 They resolve field by field in the order of
-[05d](05d-parquet-emission.md#policy). For these options the way to treat what we
+[05d](05d-parquet-emission.md#policy). The local list replaces the whole list that
+the properties give, and a local rate applies to every column with a filter,
+wherever the list comes from. A local rate alone asks for no filter. The two
+fields without a local name always come from the properties. For these options the way to treat what we
 cannot do differs from 05d, by the owner's second decision below:
 
 | Case | From the local option | From a table property |
@@ -215,6 +224,18 @@ writes to one table, of a publication, or of a rewrite. "Unknown" is a column
 that the PostgreSQL table does not declare, also when the Iceberg table has it.
 Iceberg's `write.parquet.bloom-filter-adaptive-enabled` is passed over in the
 same way: the library shrinks each filter by itself.
+
+**When the local columns are checked.** `CREATE` and `ALTER` check the list's
+grammar and the rate. `lakehouse.set_table_option` also checks that the table has
+each column with a type from the domain. A writer checks that again when it
+opens, because column changes can invalidate a list: for a direct write before
+its first row, for staged rows at their publication, so those wait until the
+option is corrected. `lakehouse.table_health` and
+`lakehouse.rewrite_data_files` refuse such a list too.
+
+**Not covered.** The scoped publication send
+(`lakehouse.prepare_managed_publication_send`) uses no write policy at all, so
+neither these options nor any other of 05d reach its files.
 
 The local options do not take `char(n)`. Its values are stored with their padding, while
 PostgreSQL ignores that padding when it compares. No comparison on it is pushed,
@@ -323,7 +344,7 @@ counts as in order by its bytes alone.
 | W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
 | R1 | Done 2026-12-26: the reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
 | R2 | Dropped 2026-12-25: text bounds that are not marked exact, as described above | |
-| W2 | Bloom filters with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) takes. By table property: done 2026-12-27. By local option: open | R1 |
+| W2 | Bloom filters with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) takes. By table property and by local option (extension 0.14): done 2026-12-27 | R1 |
 | W3 | Observed sort order in the footer and manifest | a reader that uses it: top N |
 
 Reading the page indexes, to skip pages, was reader work independent of these

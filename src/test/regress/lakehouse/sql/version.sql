@@ -38,7 +38,8 @@ $$;
 -- lakehouse--0.7--0.8.sql, 2026-12-24; 0.9 with lakehouse--0.8--0.9.sql,
 -- 2026-12-25; 0.10 with lakehouse--0.9--0.10.sql, 2026-12-25; 0.11 with
 -- lakehouse--0.10--0.11.sql, 2026-12-26; 0.12 with lakehouse--0.11--0.12.sql,
--- 2026-12-26; 0.13 with lakehouse--0.12--0.13.sql, 2026-12-27); bump it in
+-- 2026-12-26; 0.13 with lakehouse--0.12--0.13.sql, 2026-12-27; 0.14 with
+-- lakehouse--0.13--0.14.sql, 2026-12-27); bump it in
 -- the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.
@@ -383,5 +384,12 @@ SELECT a.attname, a.atttypid::regtype AS type, a.attnotnull
 SELECT p.oid::regprocedure AS function, p.proconfig
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'lakehouse' AND p.proname = 'check_table_write_mode';
+
+-- 0.14 (module 05e): the Bloom filter options in the same row
+SELECT a.attname, a.atttypid::regtype AS type, a.attnotnull
+  FROM pg_attribute a
+ WHERE a.attrelid = 'lakehouse.managed_tables'::regclass
+   AND a.attname IN ('parquet_bloom_columns', 'parquet_bloom_fpp')
+ ORDER BY a.attnum;
 
 DROP EXTENSION lakehouse;

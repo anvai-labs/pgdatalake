@@ -8,6 +8,39 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## Extension 0.14 (December 2026)
+
+- **Bloom filters by table option (0.14).** `parquet_bloom_columns` names the
+  columns whose new data files get Bloom filters, and `parquet_bloom_fpp`
+  their false-positive rate, 0.0001 through 0.1. Both are options of a
+  managed or a foreign table (`ALTER TABLE ... SET (parquet_bloom_columns =
+  'id, payload')`, `ALTER FOREIGN TABLE ... OPTIONS (ADD ...)`), and settings
+  of a managed table's row (`lakehouse.set_table_option`). The stock package
+  (`0.1-fdw`) has the foreign table options without a version step. A table
+  without them gets the files it got before.
+  - The list takes `integer`, `bigint`, `text` and `varchar` columns. Our
+    reads do not ask the filter of a `varchar` declared with a length.
+  - The list goes before the columns that the Iceberg table's properties
+    name, and the rate before their rates.
+  - A list or rate that is wrong is an error, unlike a property. A filter that
+    is too large for its column is left out, as with a property. A notice says
+    so only where the column holds at least 1 MiB in a file and none of its
+    groups has a filter.
+    The list's columns are checked when it is set through
+    `lakehouse.set_table_option`. An option set by `ALTER` with a wrong column
+    fails the next write. On a staged table the `INSERT` still commits, and its
+    rows wait unpublished until the option is corrected. Dropping or renaming a
+    listed column has the same effect.
+  - The scoped publication send does not follow them, nor any other writer
+    option.
+- **Updating.** Install the new library on every server and standby, restart
+  them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
+  has the extension. Until then `lakehouse.set_table_option` does not know the
+  two names, and the table options work.
+- **Going back.** An older library does not read the two values of a row, and
+  says nothing. It refuses a table that has one of the two table options, for
+  reads too, so reset or drop them first.
+
 ## Extension 0.13 (December 2026)
 
 - **A table's write mode without a table option (0.13).**

@@ -1598,6 +1598,7 @@ static const char *lakehouse_relopt_keys[] = {
 	"table", "endpoint", "warehouse", "s3_endpoint", "write_mode",
 	"auto_publish", "target_file_size", "parquet_compression",
 	"parquet_row_group_size", "parquet_row_group_rows",
+	"parquet_bloom_columns", "parquet_bloom_fpp",
 	LAKEHOUSE_PUBLISH_MAX_DELAY, LAKEHOUSE_PUBLISH_TARGET_BYTES,
 };
 #define LAKEHOUSE_NUM_RELOPTS lengthof(lakehouse_relopt_keys)
@@ -1679,6 +1680,7 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 								 "s3_endpoint, write_mode, auto_publish, "
 								 "target_file_size, parquet_compression, "
 								 "parquet_row_group_size, parquet_row_group_rows, "
+								 "parquet_bloom_columns, parquet_bloom_fpp, "
 								 "publish_max_delay, publish_target_bytes "
 								 "(credentials come from the attach row or "
 								 "secure settings, never table options).")));
@@ -1957,10 +1959,11 @@ lakehouse_reloptions_option(Datum reloptions, const char *name)
 	return value;
 }
 
-/* The writer options a table's row can hold (extension 0.12). */
+/* The writer options a table's row can hold (extension 0.12, the last two 0.14). */
 const char *const lakehouse_writer_setting_names[LAKEHOUSE_NUM_WRITER_SETTINGS] = {
 	"target_file_size", "parquet_compression",
 	"parquet_row_group_size", "parquet_row_group_rows",
+	"parquet_bloom_columns", "parquet_bloom_fpp",
 };
 
 /* A row's write_mode text as a mode: NULL is "not set". */
@@ -2295,6 +2298,7 @@ pg_lakehouse_check_table_write_option(PG_FUNCTION_ARGS)
 {
 	Oid			relid;
 	char	   *name;
+	char	   *value;
 	bool		known = false;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
@@ -2316,7 +2320,9 @@ pg_lakehouse_check_table_write_option(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("unrecognized writer setting \"%s\"", name)));
-	(void) lakehouse_write_option(name, text_to_cstring(PG_GETARG_TEXT_PP(2)), NULL);
+	value = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	(void) lakehouse_write_option(name, value, NULL);
+	lakehouse_check_write_option_columns(relid, name, value);
 	PG_RETURN_VOID();
 }
 

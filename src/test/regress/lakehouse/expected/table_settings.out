@@ -462,6 +462,99 @@ SELECT lakehouse.table_auto_publish('ts');
 (1 row)
 
 UPDATE lakehouse.managed_tables SET publish_max_delay = NULL WHERE relid = 'ts'::regclass;
+-- the Bloom filter options (extension 0.14): the names are SQL identifiers, and
+-- each has to be a column whose stored bytes are what an equality compares
+CREATE TABLE ts_bloom (id bigint, n integer, t text, v varchar(9), c char(9), d date,
+                       s smallint, "Mixed, ""x""" text, gone text) USING lakehouse;
+ALTER TABLE ts_bloom DROP COLUMN gone;
+SELECT lakehouse.attach_table('ts_bloom', 'ns.ts_bloom', 'ts_srv');
+ attach_table 
+--------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'ID, n,t , v,"Mixed, ""x"""');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', '1e-3');
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'id,,t');
+ERROR:  invalid parquet_bloom_columns "id,,t"
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', ' ');
+ERROR:  invalid parquet_bloom_columns " "
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'id, missing');
+ERROR:  parquet_bloom_columns names column "missing", which table "ts_bloom" does not have
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'gone');
+ERROR:  parquet_bloom_columns names column "gone", which table "ts_bloom" does not have
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'ctid');
+ERROR:  parquet_bloom_columns names column "ctid", which table "ts_bloom" does not have
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'id, c');
+ERROR:  parquet_bloom_columns names column "c" of type character
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 'd');
+ERROR:  parquet_bloom_columns names column "d" of type date
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', 's');
+ERROR:  parquet_bloom_columns names column "s" of type smallint
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', v)
+  FROM unnest(ARRAY['0.0001', '.1']) v;
+ set_table_option 
+------------------
+ 
+ 
+(2 rows)
+
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', '0.00009');
+ERROR:  parquet_bloom_fpp must be between 0.0001 and 0.1
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', '0.11');
+ERROR:  parquet_bloom_fpp must be between 0.0001 and 0.1
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', 'nan');
+ERROR:  invalid parquet_bloom_fpp "nan"
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', '-0.01');
+ERROR:  invalid parquet_bloom_fpp "-0.01"
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', '0x1p-7');
+ERROR:  invalid parquet_bloom_fpp "0x1p-7"
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_fpp', '0.01%');
+ERROR:  invalid parquet_bloom_fpp "0.01%"
+SELECT parquet_bloom_columns, parquet_bloom_fpp
+  FROM lakehouse.managed_tables WHERE relid = 'ts_bloom'::regclass;
+   parquet_bloom_columns    | parquet_bloom_fpp 
+----------------------------+-------------------
+ ID, n,t , v,"Mixed, ""x""" | .1
+(1 row)
+
+SELECT lakehouse.set_table_option('ts_bloom', 'parquet_bloom_columns', NULL);
+ set_table_option 
+------------------
+ 
+(1 row)
+
+SELECT parquet_bloom_columns, parquet_bloom_fpp
+  FROM lakehouse.managed_tables WHERE relid = 'ts_bloom'::regclass;
+ parquet_bloom_columns | parquet_bloom_fpp 
+-----------------------+-------------------
+                       | .1
+(1 row)
+
+-- as table options the same grammar, and the columns are asked by the writer
+ALTER TABLE ts_bloom SET (parquet_bloom_columns = 'id, "Mixed, ""x"""', parquet_bloom_fpp = 0.05);
+ALTER TABLE ts_bloom SET (parquet_bloom_columns = '');
+ERROR:  invalid parquet_bloom_columns ""
+ALTER TABLE ts_bloom SET (parquet_bloom_fpp = 1);
+ERROR:  parquet_bloom_fpp must be between 0.0001 and 0.1
+SELECT unnest(reloptions) FROM pg_class WHERE oid = 'ts_bloom'::regclass ORDER BY 1;
+                  unnest                  
+------------------------------------------
+ parquet_bloom_columns=id, "Mixed, ""x"""
+ parquet_bloom_fpp=0.05
+(2 rows)
+
+DROP TABLE ts_bloom;
 -- write_mode in the row (extension 0.13): cow or staged. It is read where the
 -- table has no option of that name, ahead of the session's
 -- lakehouse.write_mode. The endpoint is dead, so only a staged table can be

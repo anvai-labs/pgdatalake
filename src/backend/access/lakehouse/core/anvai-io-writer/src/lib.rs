@@ -164,6 +164,7 @@ impl GroupWriter {
             || fields
                 .iter()
                 .any(|f| f.metadata().contains_key("PARQUET:field_id"));
+        policy.notices(&schema)?;
         for field in fields {
             if field.name().is_empty() || !names.insert(field.name()) {
                 return Err("expected nonempty unique column names".into());

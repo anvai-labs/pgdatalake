@@ -109,8 +109,21 @@ Capture of staged rows requires no remote lookup. See the
 [writer policy](modules/05d-parquet-emission.md#policy) for Iceberg property
 names, group boundaries and file sizing.
 
-A managed table can hold the four in its row of `lakehouse.managed_tables`
-instead (extension 0.12), which needs no table option and so no core patch:
+Two more table options, without a session setting, ask for Bloom filters
+(library 0.14 and the stock package):
+
+```sql
+ALTER TABLE public.sessions SET (parquet_bloom_columns = 'id, payload', parquet_bloom_fpp = 0.01);
+ALTER FOREIGN TABLE analytics.events OPTIONS (ADD parquet_bloom_columns 'id, "Mixed Case"');
+```
+
+`parquet_bloom_columns` names `integer`, `bigint`, `text` or `varchar` columns.
+`parquet_bloom_fpp` is the false-positive rate, 0.0001 through 0.1, by default
+0.01. [Module 05e](modules/05e-parquet-auxiliary-data.md#options) has the rules,
+and how they go with the Iceberg table's own properties.
+
+A managed table can hold the six in its row of `lakehouse.managed_tables`
+instead (extension 0.12, the last two 0.14), which needs no table option and so no core patch:
 
 ```sql
 SELECT lakehouse.set_table_option('public.sessions', 'target_file_size', '64MB');

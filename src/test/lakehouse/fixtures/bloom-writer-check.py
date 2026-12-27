@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A table's properties decide which Bloom filters our own files carry.
+"""A table's options and properties decide which Bloom filters our own files carry.
 
 The same rows go into tables with the properties and into one without, as a
 foreign table and, on a fork build, as managed ones, against a catalog and
@@ -20,6 +20,11 @@ Pins:
   4. A rewrite of the files keeps the filters.
   5. A cancel or termination during the catalog's commit does not surface in the
      notice after it: the local transaction commits too.
+  6. The local options do the same without properties, from a table's option and
+     from its row, and go before the properties where a table has both. What
+     cannot be done as they say is an error before anything is uploaded. A name
+     that needs double quotes reaches its column, and a rate from the row counts
+     as one from the option.
 """
 
 from importlib import import_module
@@ -144,20 +149,80 @@ def check_interrupted(db, origin, name):
         assert sql(db, f"SELECT count(*) FROM done WHERE app = '{app}'") == "1", (app, "local part lost")
 
 
+def quiet(name):
+    """Asks for no filter, or by local options, which are followed or refused."""
+    return name == "plain" or name.startswith("local_")
+
+
+def check_rate(origin, made):
+    """The rate of 0.1 halves the default's filters, 128 KiB for each, from every store."""
+    sizes = [sum(map(len, committed(origin, name))) for name in made if name.startswith("local_")]
+    assert max(sizes) - min(sizes) < 64 << 10, sizes
+
+
+def check_names(db, origin, name):
+    """Names that SQL has to quote, one with a double quote inside."""
+    sql(db, f"""CREATE FOREIGN TABLE {name} ("MiXed" bigint, "a""b" text) SERVER catalog OPTIONS
+                    (table '{db}.{name}', writable 'true', parquet_bloom_columns '"MiXed", "a""b"');
+                INSERT INTO {name} SELECT g, 't' || g FROM generate_series(1, 1000) g""")
+    [body] = committed(origin, name)
+    assert pq.ParquetFile(io.BytesIO(body)).metadata.created_by.startswith(FILTERS)
+    assert sql(db, f"""SELECT count(*), max("a""b") FROM {name} WHERE "MiXed" = 7""") == "1|t7"
+
+
+def check_refused(db, origin):
+    """What the options cannot mean fails the write and leaves no object behind."""
+    before = set(origin["objects"])
+    for table, change, back, error in (
+            ("local_foreign", "ALTER FOREIGN TABLE local_foreign OPTIONS (SET parquet_bloom_columns 'k, c')",
+             "ALTER FOREIGN TABLE local_foreign OPTIONS (SET parquet_bloom_columns 'k, t')", "of type character"),
+            ("local_foreign", "ALTER FOREIGN TABLE local_foreign RENAME t TO u",
+             "ALTER FOREIGN TABLE local_foreign RENAME u TO t", "does not have"),
+            ("local_cow", "ALTER TABLE local_cow SET (parquet_bloom_columns = 'k, gone')",
+             "ALTER TABLE local_cow RESET (parquet_bloom_columns)", "does not have"),
+            # Past the check of set_table_option.
+            ("local_cow", "UPDATE lakehouse.managed_tables SET parquet_bloom_columns = 'k, c' WHERE relid = 'local_cow'::regclass",
+             "SELECT lakehouse.set_table_option('local_cow', 'parquet_bloom_columns', 'k, t')", "of type character")):
+        if sql(db, f"SELECT to_regclass('{table}') IS NULL") == "t":
+            continue
+        sql(db, change)
+        result = subprocess.run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db], encoding="utf-8", timeout=180,
+                                input=f"INSERT INTO {table} (k) VALUES (1)", capture_output=True)
+        assert result.returncode and "parquet_bloom_columns" in result.stderr and error in result.stderr, result.stderr
+        assert set(origin["objects"]) == before, change
+        sql(db, back)
+        sql(db, f"BEGIN; INSERT INTO {table} (k) VALUES (1); ROLLBACK")
+    if sql(db, "SELECT to_regclass('local_staged') IS NULL") == "t":
+        return
+    # Staged rows wait until the option is corrected.
+    sql(db, "ALTER TABLE local_staged SET (parquet_bloom_columns = 'k, c'); INSERT INTO local_staged (d) VALUES (-3)")
+    publish = "SELECT lakehouse.publish_staged('local_staged')"
+    result = subprocess.run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db], encoding="utf-8", timeout=180,
+                            input=publish, capture_output=True)
+    assert result.returncode and "of type character" in result.stderr, result.stderr
+    assert set(origin["objects"]) == before
+    sql(db, "ALTER TABLE local_staged SET (parquet_bloom_columns = 'k, t')")
+    sql(db, publish)
+    assert set(origin["objects"]) != before
+    assert sql(db, "SELECT count(*) FROM local_staged WHERE d = -3") == "1"
+
+
 def main(db, root):
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
-    names = ("plain", "foreign_", "cow", "staged")
+    names = ("plain", "foreign_", "cow", "staged", "local_foreign", "local_cow", "local_staged")
     tables = {}
-    for name in names:
+    quoted = (("MiXed", pa.int64(), "long"), ('a"b', pa.string(), "string"))
+    for name in (*names, "quoted"):
+        columns = quoted if name == "quoted" else COLUMNS
         location = f"s3://warehouse/{db}/{name}"
         directory = root / name
         directory.mkdir()
-        fields = [pruning.fid(c[0], c[1], n) for n, c in enumerate(COLUMNS, 1)]
-        ice = [{"id": n, "name": c[0], "required": False, "type": c[2]} for n, c in enumerate(COLUMNS, 1)]
+        fields = [pruning.fid(c[0], c[1], n) for n, c in enumerate(columns, 1)]
+        ice = [{"id": n, "name": c[0], "required": False, "type": c[2]} for n, c in enumerate(columns, 1)]
         pruning.write_iceberg_table(directory, location, uuid4(), fields, ice, [
             ("base.parquet", [pa.array([None], f.type) for f in fields], None)])
         metadata = json.loads((directory / "metadata.json").read_bytes())
-        metadata["properties"] = {} if name == "plain" else PROPERTIES
+        metadata["properties"] = PROPERTIES if name == "local_foreign" or not (quiet(name) or name == "quoted") else {}
         (directory / "metadata.json").write_text(json.dumps(metadata))
         for path in directory.iterdir():
             objects[f"/warehouse/{db}/{name}/{path.name}"] = path.read_bytes()
@@ -175,39 +240,47 @@ def main(db, root):
             CREATE TABLE done (app text);
             INSERT INTO heap VALUES (NULL, NULL, NULL, NULL, NULL);
             INSERT INTO heap SELECT {VALUES} FROM generate_series(1, {rows}) g""")
-        made = ["plain", "foreign_"]
+        made = ["plain", "foreign_", "local_foreign"]
         for name in made:
+            local = ", parquet_bloom_columns 'k, t', parquet_bloom_fpp '0.1'" if name == "local_foreign" else ""
             sql(db, f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS "
-                    f"(table '{db}.{name}', writable 'true', parquet_row_group_rows '{GROUP}')")
+                    f"(table '{db}.{name}', writable 'true', parquet_row_group_rows '{GROUP}'{local})")
         if sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1":
-            for name in ("cow", "staged"):
+            for name in ("cow", "staged", "local_cow", "local_staged"):
+                # An option of the table for one, its row for the other.
+                local = ", parquet_bloom_columns = 'k, t', parquet_bloom_fpp = 0.1" if name == "local_staged" else ""
                 sql(db, f"CREATE TABLE {name} ({declared}) USING lakehouse WITH "
-                        f"(write_mode = '{name}', parquet_row_group_rows = {GROUP}); "
+                        f"(write_mode = '{name.removeprefix('local_')}', parquet_row_group_rows = {GROUP}{local}); "
                         f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'catalog')")
                 made.append(name)
+            sql(db, "SELECT lakehouse.set_table_option('local_cow', 'parquet_bloom_columns', 'k, t'), "
+                    "lakehouse.set_table_option('local_cow', 'parquet_bloom_fpp', '0.1')")
         for name in made:
             # Two statements: a small file first, then a large one.
             for begin, end, large in ((1, 10, []), (11, rows, [TOO_LARGE])):
                 encoding = "UTF8" if large else "LATIN1"
                 lines = told(db, f"SET client_encoding = {encoding}; INSERT INTO {name} SELECT {VALUES} FROM generate_series({begin}, {end}) g")
-                if name == "staged":
+                if name.endswith("staged"):
                     assert lines == [], lines
-                    lines = told(db, f"SET client_encoding = {encoding}; SELECT lakehouse.publish_staged('staged')")
+                    lines = told(db, f"SET client_encoding = {encoding}; SELECT lakehouse.publish_staged('{name}')")
                 want = OPENED + large if large else [line.replace("日本", "??????") for line in OPENED]
-                assert sorted(lines) == ([] if name == "plain" else sorted(want)), (name, lines)
+                assert sorted(lines) == ([] if quiet(name) else sorted(want)), (name, lines)
             check_files(db, origin, name, NO_FILTER if name == "plain" else FILTERS, rows)
             check_answers(db, name, "plain", GROUPS)
+        check_rate(origin, made)
+        check_names(db, origin, "quoted")
         for name in made:
             pin = json.loads(origin["state"][name]["metadata"])["current-snapshot-id"]
             before = committed(origin, name)
             lines = told(db, f"SELECT * FROM lakehouse.rewrite_data_files('{name}', {pin}, min_input_files => 2, dry_run => false)")
-            assert sorted(lines) == ([] if name == "plain" else sorted([*OPENED, TOO_LARGE])), (name, lines)
+            assert sorted(lines) == ([] if quiet(name) else sorted([*OPENED, TOO_LARGE])), (name, lines)
             assert committed(origin, name) != before, name
         for name in made:
             check_answers(db, name, "plain", GROUPS)
         for name in {"foreign_", "cow"}.intersection(made):
             check_discarded(db, name)
             check_interrupted(db, origin, name)
+        check_refused(db, origin)
     return {"tables": made, "rows": rows}
 
 

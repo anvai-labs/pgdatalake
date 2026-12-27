@@ -74,7 +74,9 @@ impl Emission {
             Ok(arrow::datatypes::Field::new(&column.name, ty, true))
         });
         let fields = fields.collect::<Result<Vec<_>, StorageError>>()?;
-        Ok(self.policy.notices(&arrow::datatypes::Schema::new(fields)))
+        self.policy
+            .notices(&arrow::datatypes::Schema::new(fields))
+            .map_err(StorageError::Config)
     }
 
     pub(crate) fn num_rows(&self) -> usize {

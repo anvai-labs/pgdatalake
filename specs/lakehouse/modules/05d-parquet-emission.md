@@ -44,7 +44,8 @@ are design choices. This contract adds no new write authority.
 
 Resolve at open, field by field. Explicit repair target wins over relation
 options, then the settings in a managed table's row of
-`lakehouse.managed_tables` (extension 0.12, `lakehouse.set_table_option`),
+`lakehouse.managed_tables` (extension 0.12, `lakehouse.set_table_option`; the
+two Bloom filter options 0.14),
 then Iceberg table properties, then local defaults. Invalid selected
 values fail before upload. See [02](../02-sql-surface.md) for the SQL grammar.
 A staged table may be published by a different backend. Both manual and worker
@@ -59,8 +60,9 @@ staged capture and no credentials in options, dumps or diagnostics.
 | parquet_row_group_size | write.parquet.row-group-size-bytes | 32 MiB | 1 KiB through 128 MiB |
 | parquet_row_group_rows | local only | 262144 | 1 through 1048576 |
 
-The properties for Bloom filters are in [05e](05e-parquet-auxiliary-data.md#options).
-They never fail a write.
+The options and properties for Bloom filters are in
+[05e](05e-parquet-auxiliary-data.md#options). The properties never fail a write.
+The local options do when they cannot be followed.
 
 Keep matching [Iceberg properties](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
 in decimal bytes. Local overrides never rewrite a remote table's properties.

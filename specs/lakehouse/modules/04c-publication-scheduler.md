@@ -90,7 +90,7 @@ A table's values have two stores, and both are the table:
   by `lakehouse.set_table_option(table, name, value)` for `auto_publish`,
   `publish_max_delay` and `publish_target_bytes`. A NULL value resets one. It
   needs no core patch, so it is the store the stock managed package will use.
-  The row also holds the writer settings (0.12, doc 02) and the table's
+  The row also holds the writer settings (0.12 and 0.14, doc 02) and the table's
   `write_mode` (0.13,
   [spec 15 §3.7](../15-staged-writes-and-caching.md#37-where-a-tables-write-mode-comes-from-2026-12-27)).
   The caller owns the table and may write `lakehouse.managed_tables`, which
@@ -110,7 +110,8 @@ function then accepts a reset of either value or a change of `auto_publish`.
 A table under bound capture is not the worker's to publish, and the function
 fails on it in the trigger that guards its row.
 
-The row holds the four writer options too (extension 0.12,
+The row holds the six writer options too (extension 0.12, the two for Bloom
+filters 0.14,
 [doc 02](../02-sql-surface.md)). Not done: a
 logical dump does not carry the row's values (`lakehouse.managed_table_attachments`
 holds the identity only). *(2026-12-27: `write_mode` has its value in the row
@@ -145,6 +146,9 @@ wider range of the instance's settings. Before going back to one:
 - **Writer settings in rows (0.12).** A library older than 0.12 does not read
   the four writer settings of a row either, without a message: such a table
   then writes with its Iceberg properties or the fallback. The same remedy.
+  A library older than 0.14 ignores the two Bloom filter settings of a row in
+  the same way, but it refuses the options of those names: reset them before
+  going back.
 - **Write mode in rows (0.13).** A library older than 0.13 does not read the
   row's `write_mode`, without a message. A table that is staged by its row
   alone then follows each session's `lakehouse.write_mode`, and a session in
