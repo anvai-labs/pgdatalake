@@ -640,47 +640,55 @@ has named none, or it does not answer, ask the owner. No answer is no
 reservation, and no other session grants one.
 
 Reserve a shared machine with the coordinating session before a
-benchmark or any other run whose times are reported, a large data load,
-a soak or fault run, and a full build or full test suite on a machine
-other than the one the session works on. Builds and tests on the
-session's own machine need no reservation; they wait while a quiet
-reservation is active there.
+benchmark or any other run whose times go into a receipt or a claim, and
+before a large data load or a run meant to last hours. On a machine
+other than the one the session works on, reserve it also before a full
+build or a full test suite. Builds and tests on the session's own
+machine need no reservation; they wait while a quiet reservation that
+the session knows of is active there. A session that begins work on a
+shared machine first asks whether one is.
 
 - The request names the machine, what runs, what it reads or writes, the
   expected disk use and duration, and whether it needs quiet. A run that
-  can pause between its steps says where, and none of those points lies
-  inside a matched comparison.
+  can pause between its steps, to give the machine to another
+  reservation, says where; none of those points lies inside a paired
+  comparison.
 - A reservation that needs quiet holds its machine alone; reservations
   that need none may share one. Quiet means that no other session
   builds, tests, loads a server or starts a reviewer on that machine.
   The coordinating session grants a reservation with a start and an
-  expected end, and tells every session it knows of. Each confirms that
-  it has paused before the timed part starts; one that does not answer
-  is reported to the owner. The coordinating session reserves its own
-  runs by telling the others in the same way.
+  expected end, and tells every session it knows of. For a quiet
+  reservation each confirms that it has paused before the timed part
+  starts. One that does not answer is reported to the owner, and the
+  run waits for that session or for the owner's word. The coordinating
+  session reserves its own runs by telling the others in the same way.
 - The holder says when the run ends, also when it fails or stops early.
   A reservation that has not reported by its expected end is checked
   with its holder by the coordinating session. If the holder does not
   answer, the coordinating session or the owner releases it and tells
   the others; nobody else takes it over.
 - A reservation covers time on a machine and nothing else. It gives no
-  access to credentials and no merge, and it does not let the holder
-  start, stop or restart a service that its run did not start itself.
-  Each of these keeps its own rule (§5, §6) and, where one is needed,
-  the owner's word.
+  access to credentials and no merge, which keep their own rules (§5,
+  §6). It does not let the holder stop or restart a service that its
+  run did not start, or start one that belongs to the owner or to
+  another session; those need the owner's word.
 - The receipt of a reserved run names the reservation's start and end in
   UTC and what else the holder saw running on the machine. Receipts
   recorded earlier keep their form.
 - A request, an answer or a receipt that is posted or committed here
   follows §5's limits on private details: it names a machine only by a
-  name the repository already holds or by its role, and gives no paths,
-  addresses, user names, credentials or private resource names. Details
-  that cannot be public go to the owner.
-- An agent working for the owner that cannot reach the coordinating
-  session asks in a comment on its own open pull request, and opens a
-  draft one if it has none. The coordinating session or the owner
-  answers there with a comment whose first line begins `Reservation:`;
-  without that answer there is no reservation.
+  name the repository already holds or by its role, and gives no local
+  paths, addresses, user names, credentials or private resource names.
+  Details that cannot be public go to the owner.
+- An agent that cannot reach the coordinating session itself asks
+  through the session that launched it. An agent working for the owner
+  that no session launched asks in a comment on its own open pull
+  request; one with no pull request asks the owner. The coordinating
+  session or the owner answers there, from the account the sessions
+  share, with a comment whose first line begins `Reservation:` and that
+  either grants, with a start and an expected end, or refuses. A comment
+  from any other account is neither a request nor an answer, and without
+  a grant there is no reservation.
 
 There is no list of reservations in the repository. Ask the coordinating
 session.
