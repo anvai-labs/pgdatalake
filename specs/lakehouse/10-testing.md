@@ -106,17 +106,14 @@ whose entry cannot be removed. Both sets of jobs require the event
 skipped attest on a pull request means only that nothing was signed; the
 `attest` jobs alone hold the permissions that sign.
 `scripts/test_stock_package_workflow.py` is a tripwire for review, not a
-security boundary: it holds a copy of three jobs (the job that verifies the
-artifacts, which a signature waits for, and both of these), parses the
-workflow with a loader of its own and reports a difference between a parsed
-job and its copy, so that a change to one of them fails the `majors` job
-until the copy changes in the same diff. It compares the workflow's
-top-level keys and settings and the job names in the same way, and applies
-the rules its docstring lists, as text and key comparisons, to the jobs.
-The boundary itself is the `attest` job's permissions and the event guard
-as GitHub enforces them, which this test does not show; its loader is not
-GitHub's reader, and a text the two read differently may exist. It does
-not compare the jobs that build. No
+security boundary: a change to the workflow's signing-related jobs or
+top-level settings is meant to turn the `majors` job red until the copies
+held in that file are changed in the same diff, which is where a reviewer
+looks. Its rules are its code; this text does not restate them. The
+boundary is the `attest` job's permissions and the event guard as GitHub
+enforces them, and no test here shows how GitHub reads or enforces a
+workflow; the loader is the test's own. Its docstring lists what is known
+not to be covered, the jobs that build among them. No
 pull request's checks run the attest path itself, and no manual run of the
 workflow has been made yet. The workflow's
 third-party images are pinned by digest: the

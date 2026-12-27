@@ -74,7 +74,7 @@ jobs:
       - name: The script's reading of pg-images refuses what it should
         run: python3 -B scripts/test_stock_package.py -v
 
-      - name: The jobs a signature rests on are the reviewed ones, and only a manual run signs
+      - name: Workflow tripwire test
         run: python3 -B scripts/test_stock_package_workflow.py -v
 
       - name: Read the majors from pg-images
@@ -225,9 +225,8 @@ jobs:
   # repository or of the artifact: it downloads the run's own artifact, checks
   # it again and signs. Its actions are named by commit, because the job's
   # permissions are theirs too, and no expression is written into its shell.
-  # scripts/test_stock_package_workflow.py compares this job, the next and
-  # verify-artifacts, as its own loader parses them, with copies it holds:
-  # change a job and its copy together.
+  # scripts/test_stock_package_workflow.py holds copies of this job, the next
+  # and verify-artifacts: change a job and its copy together.
   attest:
     name: attest (pg${{ matrix.major }})
     needs: [majors, verify-artifacts]

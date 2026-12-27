@@ -1,74 +1,35 @@
 #!/usr/bin/env python3
-"""A tripwire for review on three jobs of the package workflow.
+"""A tripwire for review on the signing path of the package workflow.
 
 The attest path of .github/workflows/stock-package.yml does not run on a pull
-request. This test reads the workflow's text with the loader below and reports
-a problem when a parsed value differs from a value written in this file. What
-it is for: a change to one of three jobs, or to the top-level settings listed
-below, turns the majors job red until the copy held here is changed in the
-same diff, and that diff is where a reviewer looks.
+request. Purpose: a change to the workflow's signing-related jobs or
+top-level settings is meant to turn the majors job red until the copies held
+in this file are changed in the same diff, which is where a reviewer looks.
 
-It is not a security boundary. The boundary is the job's own permissions and
-the event guard as GitHub enforces them, and no test here shows how GitHub
-reads or enforces a workflow. The loader is this test's; a text that it and
-GitHub read differently may exist.
+The rules are the code of problems() and of Loader below; this text does not
+restate them. Read the code.
 
-What problems() does, in its order. "Equals" is same(): both values as
-typed() writes them, where a scalar carries its Python type and a mapping's
-keys are sorted.
+It is a tripwire for review, not a security boundary. The boundary is the
+job's permissions and the event guard as GitHub enforces them. No test here
+shows how GitHub reads or enforces a workflow. The loader is this test's own.
 
- 1. The set of top-level keys equals TOP.
- 2. env equals ENV.
- 3. The set of keys under on equals {pull_request, workflow_dispatch}.
- 4. The keys of workflow_dispatch equal {inputs}, those of inputs {attest},
-    those of attest {description, type, default}; type equals "boolean" and
-    default equals False.
- 5. permissions equals {contents: read}; concurrency equals
-    {group: GROUP, cancel-in-progress: True}.
- 6. The set of job names equals JOBS.
- 7. Each of the jobs verify-artifacts, attest and verify-attestations equals
-    its copy in HELD.
- 8. For attest and verify-attestations: "if" equals GUARD; a step's "uses",
-    where present, matches USES (owner/name@ and 40 hex digits); a step's
-    "run" does not contain "${{"; a step's keys are among name, uses, with,
-    run; the job's keys are among name, needs, if, runs-on, timeout-minutes,
-    permissions, strategy, env, steps; runs-on equals "ubuntu-24.04";
-    permissions equal the two mappings written in the code.
- 9. For each of the other four jobs: the job has no key "permissions"; it has
-    no step whose "uses", lower-cased, contains "attest"; it has no step whose
-    "run" contains the text "gh attestation".
-10. For verify-artifacts: the job's keys and its steps' keys are among two
-    lists; needs equals [majors, quickstart-major]; some step's "run"
-    contains the text "sha256sum -c --strict SHA256SUMS".
-11. The needs of quickstart equal [majors, quickstart-major,
-    verify-artifacts].
-
-Items 8 to 11 do not rest on the copies, so they are applied as well when a
-job and its copy are changed together.
-
-problems_of() does the same for a text. A text the loader refuses, and a
-parsed document that problems() does not handle (it raises TypeError,
-AttributeError or RecursionError), is reported as "not read". Two texts the
-loader reads to equal values (a comment, an anchor with its alias, another
-quoting or layout) are one workflow to this test.
-
-Not held and not compared:
+Known not to be covered, without claim of completeness:
 
 - What is built: the jobs majors and quickstart-major, the upload of the
   artifact, and the scripts and files they run. A change to them changes
-  what a later run signs without failing this test. Of those two jobs and of
-  quickstart this test looks at what items 9 and 11 name; a key of theirs
-  spelled in another case, or one GitHub does not know, is left to GitHub.
+  what a later run signs without failing this test.
+- A key of majors, quickstart-major or quickstart spelled in another case,
+  or one GitHub does not know.
 - The quickstart job's script and condition.
 - The pull_request event's branches and paths, including the lines that
   make this test run when the workflow changes; the input's description; the
   workflow's name.
-- verify-artifacts is held as it is, with actions named by tag and the major
-  written into its shell; item 8 is not applied to it.
+- How verify-artifacts names its actions and what it writes into its shell:
+  its copy below has actions by tag and the major in its script.
 - That the jobs work when run, that the commits named are the actions meant,
   or that a copy below is a good job.
 - An action or a command that signs or verifies under a name or a spelling
-  item 9 does not match.
+  the code does not look for.
 """
 import copy
 import json
@@ -87,7 +48,7 @@ GROUP = ("stock-package-${{ github.event_name == 'workflow_dispatch' && inputs.a
 TOP = {"name", "on", "concurrency", "permissions", "env", "jobs"}
 ENV = {"COMPOSE_FILE": "src/backend/access/lakehouse/stock/docker/compose.yml"}
 
-# The three jobs, as load() reads them. Comments are not part of them.
+# The held copies of three jobs.
 VERIFY_ARTIFACTS = {'name': 'verify-artifacts (pg${{ matrix.major }})',
  'needs': ['majors', 'quickstart-major'],
  'runs-on': 'ubuntu-24.04',
@@ -285,25 +246,7 @@ USES = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\Z")
 
 
 class Loader(yaml.SafeLoader):
-    """This test's reading of YAML. It is not GitHub's reader.
-
-    What the code below does, beyond yaml.SafeLoader:
-
-    - compose_scalar_node raises for a scalar that carries the tag "!", and
-      for a scalar that carries any tag and is not written plain (quoted, or
-      a block).
-    - construct_mapping raises when a key occurs twice in one mapping.
-    - SafeLoader's implicit resolvers for bool, int, float and timestamp are
-      removed. In their place a plain untagged scalar that matches BOOL, INT
-      or FLOAT (the patterns above, matched to the end of the scalar) is a
-      bool, an int read as decimal, or a float. A plain untagged scalar that
-      matches none of them is a str; that includes on, off, yes, no, 012,
-      0xA, 0b1010, 1_0, .inf and dates.
-    - Under an explicit !!bool, !!int or !!float a scalar that does not match
-      the same pattern raises.
-    - A merge key ("<<") raises, because construct_mapping constructs each
-      key and no constructor is registered for it.
-    """
+    """This test's own reading of YAML. It is not GitHub's reader."""
 
     def compose_scalar_node(self, anchor):
         event = self.peek_event()
@@ -353,7 +296,6 @@ Loader.add_constructor("tag:yaml.org,2002:float", Loader.strict_float)
 
 
 def typed(value):
-    """A value as text in which a scalar carries its Python type: 0, 0.0, False and "0" give four texts."""
     if isinstance(value, dict):
         return "{" + ",".join(sorted(typed(k) + ":" + typed(v) for k, v in value.items())) + "}"
     if isinstance(value, list):
@@ -376,11 +318,10 @@ def load(source=None):
 
 def needs(job):
     n = job.get("needs", [])
-    return [n] if isinstance(n, str) else list(n)
+    return [n] if isinstance(n, str) else n
 
 
 def problems(doc):
-    """The items of the module docstring, in their order; each problem as a sentence."""
     out = []
     if not isinstance(doc, dict) or set(doc) != TOP:
         out.append("the workflow's top-level keys differ from name, on, concurrency, permissions, env, jobs")
@@ -413,12 +354,10 @@ def problems(doc):
     if out:
         return out
 
-    # item 7
     for name, held in HELD.items():
         if not same(jobs[name], held):
             out.append("the job %s differs from the copy this test holds" % name)
 
-    # item 8: applied to the jobs themselves, so also to a copy changed with its job
     for name in SIGNING:
         job = jobs[name]
         if not same(job.get("if"), GUARD):
@@ -439,7 +378,6 @@ def problems(doc):
     if not same(jobs["verify-attestations"].get("permissions"), {"contents": "read", "attestations": "read"}):
         out.append("verify-attestations' permissions differ from contents: read, attestations: read")
 
-    # item 9: the other four jobs, by key and by text
     for name, job in jobs.items():
         if name in SIGNING:
             continue
@@ -451,7 +389,6 @@ def problems(doc):
             if "gh attestation" in str(step.get("run", "")):
                 out.append("a script of the job %s holds the text gh attestation" % name)
 
-    # item 10
     checked = jobs["verify-artifacts"]
     if set(checked) - {"name", "needs", "runs-on", "timeout-minutes", "strategy", "steps"} or any(
             set(s) - {"name", "uses", "with", "run"} for s in checked.get("steps", [])):
@@ -461,14 +398,12 @@ def problems(doc):
     if not any("sha256sum -c --strict SHA256SUMS" in str(s.get("run", "")) for s in checked.get("steps", [])):
         out.append("verify-artifacts does not name the checksum command")
 
-    # item 11: on a pull request attest and verify-attestations are skipped
     if not same(needs(jobs["quickstart"]), ["majors", "quickstart-major", "verify-artifacts"]):
         out.append("the quickstart check waits for something other than majors, quickstart-major, verify-artifacts")
     return out
 
 
 def problems_of(source):
-    """The same for a text; what the loader refuses or problems() does not handle is "not read"."""
     try:
         return problems(load(source))
     except (yaml.YAMLError, ValueError, TypeError, AttributeError, RecursionError) as e:
@@ -683,9 +618,6 @@ class Workflow(unittest.TestCase):
                 self.assertNotEqual(broken(change), [], name + " was not caught")
 
     def test_a_text_read_two_ways_is_named(self):
-        # texts, where a parsed copy does not show the case: a key written
-        # twice, spellings of booleans and numbers, tags, a merge key, and
-        # shapes problems() does not handle
         source = text()
         good = ("  pull_request:\n    branches: [lakehouse-dev, main]\n  workflow_dispatch:\n"
                 "    inputs:\n      attest: {description: x, type: boolean, default: false}\n")
@@ -716,9 +648,9 @@ class Workflow(unittest.TestCase):
             "the default is the word false": swap(source, "        default: false\n", "        default: 'false'\n"),
             "a merge key in attest": swap(
                 source, "\n  attest:\n    name: attest", "\n  attest:\n    <<: {continue-on-error: true}\n    name: attest"),
-            "fail-fast is on": swap(
+            "continue-on-error is on in verify-attestations": swap(
                 source, "    needs: [majors, attest]\n", "    needs: [majors, attest]\n    continue-on-error: on\n"),
-            # spellings PyYAML reads as the held boolean or number
+            # spellings of booleans and numbers
             "the default is !!bool off": swap(source, "        default: false\n", "        default: !!bool off\n"),
             "the default is !!bool no": swap(source, "        default: false\n", "        default: !!bool no\n"),
             "the default is 0": swap(source, "        default: false\n", "        default: 0\n"),
@@ -744,11 +676,14 @@ class Workflow(unittest.TestCase):
             "the default is ! false": swap(source, "        default: false\n", "        default: ! false\n"),
             "attest's timeout is !!int \"10\\n\"": in_attest("    timeout-minutes: 10\n", '    timeout-minutes: !!int "10\\n"\n'),
             "attest's fail-fast is !!bool \"false\\n\"": in_attest("      fail-fast: false\n", '      fail-fast: !!bool "false\\n"\n'),
-            # shapes problems() does not handle
+            # other shapes
             "a key that is a list": swap(source, "\npermissions:\n  contents: read\n", "\npermissions:\n  ? [a, b]\n  : read\n"),
             "the inputs are a list": swap(
                 source, "    inputs:\n      attest:\n", "    inputs: [attest]\n    unused:\n      attest:\n"),
             "attest's timeout is a timestamp": in_attest("    timeout-minutes: 10\n", "    timeout-minutes: !!timestamp 2001-01-01\n"),
+            "quickstart's needs is a mapping": swap(
+                source, "    needs: [majors, quickstart-major, verify-artifacts]\n",
+                "    needs: {majors: , quickstart-major: , verify-artifacts: }\n"),
             "a seventh job": source + "\n  extra:\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n",
             "the input is required": swap(source, "        default: false\n", "        default: false\n        required: true\n"),
             "a second default in another case": swap(
@@ -759,7 +694,7 @@ class Workflow(unittest.TestCase):
                 self.assertNotEqual(problems_of(changed), [], name + " was not caught")
 
     def test_a_breakage_carried_into_the_copy_is_still_named(self):
-        # a job and its copy changed together: items 8 to 11 name these
+        # a job and its copy changed together
         def both(change):
             doc = copy.deepcopy(load())
             change(doc)
@@ -792,6 +727,8 @@ class Workflow(unittest.TestCase):
             "verify-artifacts may sign": lambda d: d["jobs"]["verify-artifacts"].update(
                 permissions={"id-token": "write"}),
             "verify-artifacts beside the build": lambda d: d["jobs"]["verify-artifacts"].update(needs=["majors"]),
+            "verify-artifacts' needs is a mapping": lambda d: d["jobs"]["verify-artifacts"].update(
+                needs={"majors": None, "quickstart-major": None}),
         }
         for name, change in cases.items():
             with self.subTest(name):
