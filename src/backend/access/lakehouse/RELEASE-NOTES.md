@@ -8,6 +8,25 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## Extension 0.12, after #679 (December 2026)
+
+No version step, and nothing to do on an update beyond the new library.
+
+- **A server stop in builds with assertions is fixed (#684).** In such a
+  build, `DELETE` or `UPDATE ... WHERE CURRENT OF` a cursor on a managed row
+  that is not published yet stopped the server, and so did a plain `DELETE`
+  of such a row on a table with a `BEFORE DELETE ... FOR EACH ROW` trigger.
+  Both are now refused with `0A000`, as for a published row. No stop was
+  seen in a build without assertions; the fixtures run with them.
+- **The `ctid` of a row that is not published yet (#684)** reads
+  `(4294967295,2)`; it was `(4294967295,0)`. All such rows still share the
+  one value.
+- **Bloom filters are read in several requests where one would be too large
+  (#680).** Filters whose bytes lie apart in a file are fetched in several
+  reads, up to 8 MiB of filters for a file, so more files can skip row
+  groups. A row group whose filter is in none of the reads is read as
+  before.
+
 ## Extension 0.9 to 0.12 (December 2026)
 
 From the change that made the version 0.9 (#648) to #679. The 0.9 step itself
