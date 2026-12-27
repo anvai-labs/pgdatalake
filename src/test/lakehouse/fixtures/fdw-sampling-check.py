@@ -51,10 +51,10 @@ def fixture(directory, identity, *, invalid=False):
     return objects
 
 
-def sample_snapshot(directory, name, fields, paths, rows_per_file):
+def sample_snapshot(directory, name, fields, paths, rows_per_file, *, metrics=None):
     location = f"s3://warehouse/sampling/{name}"
     helper = import_module("managed-analyze-check")
-    helper.write_snapshot(directory, location, uuid4(), fields, paths, rows_per_file)
+    helper.write_snapshot(directory, location, uuid4(), fields, paths, rows_per_file, metrics=metrics)
     objects = {f"/warehouse/sampling/{name}/{p.name}": p.read_bytes() for p in directory.iterdir()}
     objects[f"/v1/local/namespaces/sampling/tables/{name}"] = json.dumps({
         "metadata-location": f"{location}/metadata.json",

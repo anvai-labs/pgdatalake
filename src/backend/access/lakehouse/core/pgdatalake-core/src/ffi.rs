@@ -1690,6 +1690,35 @@ pub unsafe extern "C" fn pg_datalake_stats_head_field_name(
         .map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
 }
 
+/// Copy a single field's complete manifest column size in bytes from
+/// the existing head. A false result leaves the output untouched.
+///
+/// # Safety
+/// `head` must be NULL or a live statistics head. A non-NULL `out` must
+/// be writable, aligned and disjoint from the head.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_field_bytes_v1(
+    head: *const PgDatalakeStatsHead,
+    idx: u64,
+    out: *mut u64,
+) -> bool {
+    use anvai_io_contracts::scan_evidence::{Measure, Origin};
+
+    let Some(facts) = unsafe { head.as_ref() }
+        .and_then(|h| h.stats().field_projection(usize::try_from(idx).ok()?))
+    else {
+        return false;
+    };
+    let Measure::Exact(bytes, Origin::Manifest) = facts.projected_bytes else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    unsafe { out.write(bytes) };
+    true
+}
+
 /// Write field `idx`'s metrics to `out`, the shape
 /// [`pg_datalake_scan_column_stats_v2`] writes. Returns false and writes
 /// nothing when the head is NULL, `idx` is out of range or `out` is NULL.
@@ -1708,7 +1737,7 @@ pub unsafe extern "C" fn pg_datalake_stats_head_column_stats(
             .ok()
             .and_then(|i| h.stats().fields.get(i))
         {
-            Some((_, stats)) => unsafe { out.write(*stats) },
+            Some((_, stats, _)) => unsafe { out.write(*stats) },
             None => return false,
         },
         _ => return false,

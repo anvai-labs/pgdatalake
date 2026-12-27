@@ -191,6 +191,38 @@ The existing dynamic statistics DEBUG1 message in PostgreSQL adds
 the published row ceiling and data file count as detail on success.
 Keep the digest private. No planner decision consumes the new facts.
 
+### Published projection bytes
+
+For each top-level primitive field, sum the manifest `column_sizes`
+by Iceberg field ID over every data task in the statistics head.
+Reuse the inventory checks above. A complete nonnegative sum in
+unsigned 64-bit range gives `projected_bytes` for that one field,
+exact for the reported sizes. Zero is valid, including an empty
+inventory. A missing size, negative size or overflow leaves the
+measure absent. Exclude delete files. Keep the unprojected facts
+independent of the choice of fields. A memo hit reuses these sums.
+
+The read-only C getter `pg_datalake_stats_head_field_bytes_v1` uses
+the same zero-based schema index as the column statistics getter.
+It returns false without writing on absent evidence, an invalid
+index or a null argument.
+
+In the PostgreSQL FDW, report a DEBUG1 sum for the distinct projected
+attributes, including local filters. Use only an available dynamic
+entry for this relation and snapshot selector in the planning cycle.
+Require a plain base relation checked as the caller, table SELECT
+and unambiguous attribute matches. A view checked as another role
+cannot use the caller's entry. Nested planning shares this memo, so
+also require the role that populated the entry to match the active
+role. This condition applies only to the diagnostic. Abstain for
+an empty attribute list (including whole-row references), incomplete
+coverage or overflow.
+Do not open a head to obtain this diagnostic.
+
+This measures published data columns before pruning. It excludes
+footer reads, extra fields required by deletes, range coalescing and
+cache effects. Leave fetched bytes, repeat work and host costs alone.
+
 ## Expose intent through a single controller contract
 
 Preserve the [06e ownership and override order](06e-lake-io-transition.md#control-ownership-across-hosts).

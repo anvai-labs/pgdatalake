@@ -58,6 +58,7 @@
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
+#include "common/int.h"
 #include "fmgr.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
@@ -152,6 +153,8 @@ typedef struct StatBound
 typedef struct LakehouseAttrStats
 {
 	PgDatalakeColumnStats stat;
+	uint64		column_bytes;
+	bool		has_column_bytes;
 	bool		matched;
 	bool		ambiguous;		/* two schema fields name this attribute */
 	/* The statistics tuple handed to the planner, built once per cycle. */
@@ -164,6 +167,7 @@ typedef struct LakehouseAttrStats
 typedef struct LakehouseRelStats
 {
 	Oid			relid;
+	Oid			loaded_as;		/* role that populated this entry */
 	char	   *selector;		/* NULL: the current snapshot */
 	bool		available;		/* the snapshot's metadata was read */
 	bool		scoped_pin;		/* use only local estimates for rewrite costs */
@@ -1010,22 +1014,10 @@ stats_head_open(const LakehouseOptions *opts, const char *rte_selector)
 	return head;
 }
 
-/*
- * The statistics of one table at one snapshot, fetched at most once per
- * planning cycle. A table whose metadata cannot be read is remembered as
- * unavailable, so the cycle does not retry it.
- */
+/* A diagnostic may inspect the current cycle but must never open a head. */
 static LakehouseRelStats *
-lakehouse_stats_get(Oid relid, const char *selector)
+lakehouse_stats_find(Oid relid, const char *selector)
 {
-#ifndef LAKEHOUSE_STOCK_FDW
-	bool		managed = false;
-#endif
-	bool		declined = false;
-	LakehouseRelStats *volatile entry;
-	MemoryContext optcxt;
-	MemoryContext oldcxt;
-	PgDatalakeStatsHead *volatile head = NULL;
 	ListCell   *lc;
 
 	if (lakehouse_stats_ctx == NULL)
@@ -1042,9 +1034,36 @@ lakehouse_stats_get(Oid relid, const char *selector)
 			return known;
 	}
 
+	return NULL;
+}
+
+/*
+ * The statistics of one table at one snapshot, fetched at most once per
+ * planning cycle. A table whose metadata cannot be read is remembered as
+ * unavailable, so the cycle does not retry it.
+ */
+static LakehouseRelStats *
+lakehouse_stats_get(Oid relid, const char *selector)
+{
+#ifndef LAKEHOUSE_STOCK_FDW
+	bool		managed = false;
+#endif
+	bool		declined = false;
+	LakehouseRelStats *volatile entry;
+	MemoryContext optcxt;
+	MemoryContext oldcxt;
+	PgDatalakeStatsHead *volatile head = NULL;
+
+	if (lakehouse_stats_ctx == NULL)
+		return NULL;
+	entry = lakehouse_stats_find(relid, selector);
+	if (entry != NULL)
+		return entry;
+
 	oldcxt = MemoryContextSwitchTo(lakehouse_stats_ctx);
 	entry = (LakehouseRelStats *) palloc0(sizeof(LakehouseRelStats));
 	entry->relid = relid;
+	entry->loaded_as = GetUserId();
 	entry->selector = selector != NULL ? pstrdup(selector) : NULL;
 	lakehouse_stats_memo = lappend(lakehouse_stats_memo, entry);
 
@@ -1144,6 +1163,9 @@ lakehouse_stats_get(Oid relid, const char *selector)
 					if (entry->attrs[a].matched)
 						entry->attrs[a].ambiguous = true;
 					entry->attrs[a].matched = true;
+					entry->attrs[a].has_column_bytes =
+						pg_datalake_stats_head_field_bytes_v1(head, idx,
+															  &entry->attrs[a].column_bytes);
 				}
 				table_close(rel, NoLock);
 				pg_datalake_stats_head_free(head);
@@ -1230,6 +1252,46 @@ stats_checked_as_caller(RelOptInfo *rel)
 {
 	return rel != NULL &&
 		(!OidIsValid(rel->userid) || rel->userid == GetUserId());
+}
+
+/*
+ * GetForeignPlan supplies distinct positive attribute numbers for the
+ * output and local quals. NIL can mean a whole row or no columns.
+ */
+void
+lakehouse_stats_report_projection(RelOptInfo *baserel, Oid relid,
+								  const char *selector, List *attrs)
+{
+	LakehouseRelStats *entry;
+	ListCell   *lc;
+	uint64		bytes = 0;
+
+	if (attrs == NIL || !lakehouse_stats_dynamic() ||
+		!message_level_is_interesting(DEBUG1) ||
+		!stats_checked_as_caller(baserel) ||
+		baserel->reloptkind != RELOPT_BASEREL)
+		return;
+	/* Nested planners share this memo even when the active role changes. */
+	entry = lakehouse_stats_find(relid, selector);
+	if (entry == NULL || !entry->available || entry->loaded_as != GetUserId() ||
+		pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		return;
+
+	foreach(lc, attrs)
+	{
+		int			attno = lfirst_int(lc);
+		LakehouseAttrStats *st;
+
+		if (attno <= 0 || attno > entry->natts)
+			return;
+		st = &entry->attrs[attno - 1];
+		if (!st->matched || st->ambiguous || !st->has_column_bytes ||
+			pg_add_u64_overflow(bytes, st->column_bytes, &bytes))
+			return;
+	}
+	ereport(DEBUG1,
+			(errmsg("lakehouse: published projection bytes %llu for relation %u, snapshot %lld",
+					(unsigned long long) bytes, relid, (long long) entry->snapshot_id)));
 }
 
 /* Borrow the same immutable per-cycle tuple for early and core costing. */
