@@ -159,6 +159,11 @@ change log plus that query. The log grows without bound in train R3:
 snapshot expiry and binpack compaction reduce its metadata and file count
 and keep every row, and dropping superseded change rows is a delete, which
 is train R4.
+*(2026-12-27: snapshot expiry is train R2b of the
+[release trains](../12-roadmap.md#release-trains), and by the owner's
+decision of that day R3 does not wait for R2b. Until R2b lands, expiry is
+not available to a change table, which keeps every snapshot and file it has
+written; binpack compaction stays in R2.)*
 
 ### Who writes the change row
 
