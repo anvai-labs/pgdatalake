@@ -8,24 +8,34 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
-## Extension 0.12, after #679 (December 2026)
+## After #679, without a version step (December 2026)
 
-No version step, and nothing to do on an update beyond the new library.
+Nothing to do on an update beyond the new library. The Bloom filter entry
+applies to the stock package (`0.1-fdw`) too; the other two concern managed
+tables.
 
 - **A server stop in builds with assertions is fixed (#684).** In such a
-  build, `DELETE` or `UPDATE ... WHERE CURRENT OF` a cursor on a managed row
-  that is not published yet stopped the server, and so did a plain `DELETE`
-  of such a row on a table with a `BEFORE DELETE ... FOR EACH ROW` trigger.
-  Both are now refused with `0A000`, as for a published row. No stop was
-  seen in a build without assertions; the fixtures run with them.
-- **The `ctid` of a row that is not published yet (#684)** reads
-  `(4294967295,2)`; it was `(4294967295,0)`. All such rows still share the
-  one value.
+  build these stopped the server when they reached a managed row that is not
+  published yet: `DELETE` or `UPDATE ... WHERE CURRENT OF` a cursor on it,
+  and a `DELETE` of it on a table with a `BEFORE DELETE ... FOR EACH ROW`
+  trigger. By reading, an `UPDATE` or a `MERGE` action on a table with a
+  `BEFORE UPDATE` row trigger met the same assertion; no test runs that
+  case. Each is now refused with `0A000`, as on a published row. A build
+  without assertions refused them already, with the same errors; that is by
+  reading, and no such build was run.
+- **The `ctid` that a scan shows for a row that is not published yet
+  (#684)** is `(4294967295,2)`; it was `(4294967295,0)`. All such rows share
+  it in a scan. `RETURNING ctid` still shows `(4294967295,0)` for a new row.
 - **Bloom filters are read in several requests where one would be too large
   (#680).** Filters whose bytes lie apart in a file are fetched in several
   reads, up to 8 MiB of filters for a file, so more files can skip row
   groups. A row group whose filter is in none of the reads is read as
-  before.
+  before, and one without a filter no longer leaves the file's other groups
+  undecided. Where groups are left after the first condition, the filters
+  of a second condition on another column are asked too. The cost: a scan
+  that stops early has read the filters before it knows that it will, now
+  in one request for each run of neighbouring groups and for up to two
+  conditions, within the same 8 MiB for a file.
 
 ## Extension 0.9 to 0.12 (December 2026)
 
