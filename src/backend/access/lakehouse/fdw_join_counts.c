@@ -558,10 +558,8 @@ matches_input(PlannerInfo *root, RelOptInfo *rel, LakehouseJoinCounts *c)
 		rel->lateral_relids || !rte->perminfoindex ||
 		OidIsValid(getRTEPermissionInfo(root->parse->rteperminfos, rte)->checkAsUser))
 		return false;
-#ifndef LAKEHOUSE_STOCK_FDW
-	if (rte->lakehouse_snapshot)
+	if (lakehouse_rte_snapshot(rte) != NULL)
 		return false;
-#endif
 	return GetUserId() == c->role && c->generation == generation &&
 		(c->composite || !retained || matches_pin(c));
 }

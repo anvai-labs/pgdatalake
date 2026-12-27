@@ -243,11 +243,7 @@ lakehouse_stats_dynamic(void)
 static const char *
 stats_rte_selector(RangeTblEntry *rte)
 {
-#ifndef LAKEHOUSE_STOCK_FDW
-	return rte->lakehouse_snapshot;
-#else
-	return NULL;
-#endif
+	return lakehouse_rte_snapshot(rte);
 }
 
 /* ---------------------------------------------------------------------
@@ -1670,10 +1666,8 @@ stats_batch_level_relids(PlannerInfo *root, bool built)
 		}
 		/* a table this cycle already looked at: its walk takes the memo */
 		selector = NULL;
-#ifndef LAKEHOUSE_STOCK_FDW
 		if (rte->relkind == RELKIND_FOREIGN_TABLE)
-			selector = rte->lakehouse_snapshot;
-#endif
+			selector = lakehouse_rte_snapshot(rte);
 		if (stats_memo_holds(rte->relid, selector))
 			continue;
 		if (stats_relation_ours(rte->relid, rte->relkind))

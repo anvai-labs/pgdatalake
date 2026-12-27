@@ -79,10 +79,8 @@ pinned_reader(Query *q, RangeTblEntry *rte, Oid extid)
 		OidIsValid(getRTEPermissionInfo(q->rteperminfos, rte)->checkAsUser) ||
 		!lakehouse_is_fdw_relation(rte->relid, extid))
 		return false;
-#ifndef LAKEHOUSE_STOCK_FDW
-	if (rte->lakehouse_snapshot)
+	if (lakehouse_rte_snapshot(rte) != NULL)
 		return false;
-#endif
 	rel = table_open(rte->relid, NoLock);
 	constraints = RelationGetDescr(rel)->constr;
 	has_virtual = constraints && constraints->has_generated_virtual;

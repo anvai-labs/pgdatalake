@@ -1798,7 +1798,7 @@ auto_publish_value(const char *value)
 static bool
 decode_lakehouse_reloptions(Relation rel, LakehouseOptions *opts)
 {
-	bytea	   *raw = rel->rd_options;
+	bytea	   *raw = LAKEHOUSE_PG_HAS_AM_RELOPTIONS ? rel->rd_options : NULL;
 	LakehouseRelOptions *ro;
 	char	   *p;
 	int			i;
@@ -7290,6 +7290,7 @@ lakehouse_relation_vacuum(Relation rel, const VacuumParams *params,
 
 /* ---------------- index callbacks ---------------- */
 
+#if LAKEHOUSE_PG_HAS_TABLE_INDEX_SCAN
 static void
 lakehouse_index_scan_begin(IndexScanDesc scan, uint32 flags)
 {
@@ -7308,8 +7309,6 @@ lakehouse_index_scan_end(IndexScanDesc scan)
 	LAKEHOUSE_UNSUPPORTED("indexes", "29");
 }
 
-/* ---------------- tid / row-version callbacks ---------------- */
-
 static bool
 lakehouse_fetch_tid(Relation rel, ItemPointer tid, Snapshot snapshot,
 					bool *all_dead)
@@ -7317,6 +7316,37 @@ lakehouse_fetch_tid(Relation rel, ItemPointer tid, Snapshot snapshot,
 	LAKEHOUSE_UNSUPPORTED("TID fetches", "27");
 	return false;				/* unreachable */
 }
+#else
+static struct IndexFetchTableData *
+lakehouse_index_fetch_begin(Relation rel, uint32 flags)
+{
+	LAKEHOUSE_UNSUPPORTED("indexes", "29");
+	return NULL;				/* unreachable */
+}
+
+static void
+lakehouse_index_fetch_reset(struct IndexFetchTableData *data)
+{
+	LAKEHOUSE_UNSUPPORTED("indexes", "29");
+}
+
+static void
+lakehouse_index_fetch_end(struct IndexFetchTableData *data)
+{
+	LAKEHOUSE_UNSUPPORTED("indexes", "29");
+}
+
+static bool
+lakehouse_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
+							Snapshot snapshot, TupleTableSlot *slot,
+							bool *call_again, bool *all_dead)
+{
+	LAKEHOUSE_UNSUPPORTED("indexes", "29");
+	return false;				/* unreachable */
+}
+#endif
+
+/* ---------------- tid / row-version callbacks ---------------- */
 
 /*
  * Row-version fetch (slice 28): the executor calls this on every UPDATE
@@ -7938,11 +7968,18 @@ static const TableAmRoutine lakehouse_tableam_methods = {
 	.parallelscan_initialize = lakehouse_parallelscan_initialize,
 	.parallelscan_reinitialize = lakehouse_parallelscan_reinitialize,
 
+#if LAKEHOUSE_PG_HAS_TABLE_INDEX_SCAN
 	.index_scan_begin = lakehouse_index_scan_begin,
 	.index_scan_reset = lakehouse_index_scan_reset,
 	.index_scan_end = lakehouse_index_scan_end,
 
 	.fetch_tid = lakehouse_fetch_tid,
+#else
+	.index_fetch_begin = lakehouse_index_fetch_begin,
+	.index_fetch_reset = lakehouse_index_fetch_reset,
+	.index_fetch_end = lakehouse_index_fetch_end,
+	.index_fetch_tuple = lakehouse_index_fetch_tuple,
+#endif
 	.tuple_fetch_row_version = lakehouse_tuple_fetch_row_version,
 	.tuple_tid_valid = lakehouse_tuple_tid_valid,
 	.tuple_get_latest_tid = lakehouse_tuple_get_latest_tid,
@@ -7981,7 +8018,9 @@ static const TableAmRoutine lakehouse_tableam_methods = {
 	.scan_set_tidrange = lakehouse_scan_set_tidrange,
 	.scan_getnextslot_tidrange = lakehouse_scan_getnextslot_tidrange,
 
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
 	.amoptions = lakehouse_relation_reloptions,
+#endif
 };
 
 /*
