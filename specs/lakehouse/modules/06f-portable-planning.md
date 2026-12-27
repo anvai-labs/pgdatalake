@@ -1,5 +1,9 @@
 # Portable planning and embedded comparison
 
+The [portable advice track](06o-portable-advice.md) records the
+2026-12-27 scope for shared estimates and adapter qualification.
+Keep serving decisions and release gates separate.
+
 *(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
 
 **2026-12-26.** The owner resumed only the
@@ -314,6 +318,10 @@ Preserve per-pull validation, prompt cancellation, error identity and
 successful EOF evidence across any change of delivery interface.
 
 ## Superseded
+
+2026-12-27. The owner expanded the 2026-12-26 restart to include
+[shared read estimates](06o-portable-advice.md) for independent host
+optimizers. Other frozen work remains paused.
 
 **2026-12-16 · Single-crate packaging.** The historical
 [detached Cargo probe](fixtures/reader-conformance/README.md) extracted

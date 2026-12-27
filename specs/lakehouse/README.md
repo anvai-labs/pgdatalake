@@ -1,5 +1,9 @@
 # PostgreSQL Lakehouse (`pgdatalake`) — Fork Design Specs
 
+Track shared read strategy, host adapters and their qualification in
+the portable planning ledger.
+See [portable advice](modules/06o-portable-advice.md).
+
 > **[TPC-DS SF100 PoC settings](../../scripts/perf/sf100.md)**
 > For qualified S3 storage, start with `auto_prefix` and width 1 for
 > shared runs. Compare width 4 for a single manifest-heavy reader.

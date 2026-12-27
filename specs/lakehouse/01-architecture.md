@@ -1,5 +1,9 @@
 # 01 — Architecture
 
+Host adapters supply typed evidence. Anvai Lake I/O estimates physical
+work and plans authorized file coverage. Hosts own relational planning.
+See [portable advice](modules/06o-portable-advice.md).
+
 The [embedded published reader](modules/02d-embedded-published-reader.md) defines the in-process boundary for host adapters. The PostgreSQL FDW and the managed published arm share admitted Iceberg work. PostgreSQL owns execution permissions, SQL residuals, the managed cut and staged overlay.
 
 ## 1. Two kinds of Iceberg tables, one core

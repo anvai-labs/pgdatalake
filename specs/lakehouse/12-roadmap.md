@@ -230,6 +230,13 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-27 · Portable read policy and planning.** The owner resumed
+[06o](modules/06o-portable-advice.md) through adapter qualification.
+Follow its ledger for dependencies, technical debt and acceptance.
+This exception includes the relevant portions of 06e, 06f, 02d and
+spec 19. Keep R1 and R2 in order. No source move, serving selector,
+new default, distributed scheduler or unrelated freeze is changed.
+
 **2026-12-26 · Scoped restart.** The owner resumed
 [06f](modules/06f-portable-planning.md#grouped-aggregation-shadow-assessment)
 and [spec 19](19-query-shape-taxonomy-and-cost-model.md#shadow-aggregation-decision)
@@ -464,6 +471,11 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. The aggregation-only restart of 2026-12-26 no longer
+defines the entire planning scope. The owner requested common read
+intelligence across native PostgreSQL, DataFusion and embedded hosts.
+The earlier aggregation assessment retains its own offline boundary.
 
 2026-12-18 · Milestones M1 to M4 carried estimates in weeks: two to four,
 three to five, two to four and two to three. The audit carried a Gantt chart,

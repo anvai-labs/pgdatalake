@@ -1,5 +1,16 @@
 # Lakehouse contribution rules
 
+## Portable planning
+
+Follow the [shared plan](specs/lakehouse/modules/06o-portable-advice.md)
+and update its delivery ledger with each slice. Keep physical work
+estimates and read policies in Anvai Lake I/O. Map capabilities and
+settings at host boundaries. Leave legal plans, visibility and scheduling
+with the host. Start in shadow mode. Preserve serving defaults and
+test equivalent inputs, declines and host-specific fallbacks.
+
+## Landing
+
 Follow [the repository rules](specs/lakehouse/RULES.md) for this fork.
 
 When `lakehouse-dev` advances, keep the PR head unchanged. Reuse green
