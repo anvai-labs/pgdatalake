@@ -15,9 +15,12 @@
 # A manual run with the input "attest" set also signs a build provenance
 # attestation for each major's three files and then verifies it (the last
 # two jobs). That writes to the repository's public attestation store and to
-# a public transparency log, and cannot be taken back. It never happens on a
-# pull request: both jobs require the event to be workflow_dispatch, and
-# they alone hold the permissions it needs.
+# a public transparency log. The log entry, which names the repository, this
+# workflow, the ref and the commit, cannot be removed; the stored copy can be
+# deleted from the repository's list of attestations, and "gh attestation
+# verify --repo" then no longer finds it. It never happens on a pull request:
+# both jobs require the event to be workflow_dispatch, and the signing job
+# alone holds the permissions that sign.
 name: stock-package
 
 on:
@@ -35,12 +38,16 @@ on:
       attest:
         description: >-
           Sign a public build provenance attestation for the files of each
-          major, then verify it. Not reversible.
+          major, then verify it. The public transparency-log entry cannot
+          be removed.
         type: boolean
         default: false
 
+# A newer run for the same ref cancels an older one, except a manual run that
+# signs: it has a group of its own, so no other run cancels it between one
+# major's signature and the next, and it cancels none.
 concurrency:
-  group: stock-package-${{ github.ref }}
+  group: stock-package-${{ github.event_name == 'workflow_dispatch' && inputs.attest == true && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -67,7 +74,7 @@ jobs:
       - name: The script's reading of pg-images refuses what it should
         run: python3 -B scripts/test_stock_package.py -v
 
-      - name: Only a manual run can attest, and only its two jobs hold the permissions
+      - name: The two attest jobs are the reviewed ones, and only a manual run reaches them
         run: python3 -B scripts/test_stock_package_workflow.py -v
 
       - name: Read the majors from pg-images
@@ -214,8 +221,12 @@ jobs:
   # runner, produced files with these digests. It is signed with a
   # certificate issued for this run and stored with the repository; for a
   # public repository the signature also goes to a public transparency log.
-  # This job builds nothing and runs nothing from the checkout: it downloads
-  # the run's own artifact, checks it again and signs.
+  # This job builds nothing, checks out nothing and runs no file of the
+  # repository or of the artifact: it downloads the run's own artifact, checks
+  # it again and signs. Its actions are named by commit, because the job's
+  # permissions are theirs too, and no expression is written into its shell.
+  # scripts/test_stock_package_workflow.py compares this whole job, and the
+  # next, with the copy it holds: change both together.
   attest:
     name: attest (pg${{ matrix.major }})
     needs: [majors, verify-artifacts]
@@ -230,33 +241,50 @@ jobs:
       fail-fast: false
       matrix:
         major: ${{ fromJSON(needs.majors.outputs.list) }}
+    env:
+      MAJOR: ${{ matrix.major }}
     steps:
       - name: Download the package files of this major
-        uses: actions/download-artifact@v4
+        # actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: stock-package-pg${{ matrix.major }}
           path: ${{ runner.temp }}/package
 
       - name: The files are the three verify-artifacts checked
         run: |
-          cd "$RUNNER_TEMP/package/dist"
-          [ "$(ls | grep -c .)" = 3 ] || { echo "FAIL: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; }
-          ls anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS >/dev/null || exit 1
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          [ "$(ls -A | grep -c .)" = 3 ] || { echo "FAIL: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; }
+          ls anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS >/dev/null || exit 1
+          # SHA256SUMS names exactly the other two files, and both match
+          sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS | sort > "$RUNNER_TEMP/summed" || exit 1
+          ls -A | grep -vx SHA256SUMS | sort > "$RUNNER_TEMP/present" || exit 1
+          cmp "$RUNNER_TEMP/summed" "$RUNNER_TEMP/present" \
+              || { echo "FAIL: SHA256SUMS does not name exactly the tarball and the source archive" >&2; exit 1; }
           sha256sum -c --strict SHA256SUMS || exit 1
           sha256sum ./*
 
       - name: Attest the tarball, the source archive and SHA256SUMS
-        # actions/attest v4.2.2; the one action here that signs, so by commit
+        # actions/attest v4.2.2
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
-          subject-path: ${{ runner.temp }}/package/dist/*
+          subject-path: |
+            ${{ runner.temp }}/package/dist/anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz
+            ${{ runner.temp }}/package/dist/anvai-lake-fdw-*-source.zip
+            ${{ runner.temp }}/package/dist/SHA256SUMS
 
   # The check a user of a file would make, made here against this run: each
   # of the three files of each major has a provenance attestation in this
-  # repository's store that was signed by this workflow file, from this ref
-  # and this commit, on a GitHub-hosted runner. "--repo" alone would accept an
-  # attestation signed by any workflow of the repository; the three pins close
-  # that, and the last two steps show that the pins and the digest decide.
+  # repository's store whose certificate names exactly this workflow file at
+  # this ref, this commit and a GitHub-hosted runner. "--repo" alone would
+  # accept an attestation signed by any workflow of the repository.
+  # The three steps after it each change one thing and require gh's own
+  # reason for the refusal, so that a failure of the network or of the store
+  # is not taken for one: another workflow file as the signer, another
+  # commit, and a changed file. A wrong ref has no step of its own. The
+  # reasons are the error texts in the source of gh 2.92.0, which is all gh
+  # prints when its output is not a terminal; a gh that words them otherwise
+  # fails these steps.
   verify-attestations:
     name: verify-attestations (pg${{ matrix.major }})
     needs: [majors, attest]
@@ -272,25 +300,28 @@ jobs:
         major: ${{ fromJSON(needs.majors.outputs.list) }}
     env:
       GH_TOKEN: ${{ github.token }}
-      SIGNER: ${{ github.repository }}/.github/workflows/stock-package.yml
+      MAJOR: ${{ matrix.major }}
+      IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/stock-package.yml@${{ github.ref }}
+      OTHER_IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/datalake-ci.yml@${{ github.ref }}
     steps:
       - name: Download the package files of this major
-        uses: actions/download-artifact@v4
+        # actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: stock-package-pg${{ matrix.major }}
           path: ${{ runner.temp }}/package
 
       - name: Each file has an attestation from this workflow, ref and commit
         run: |
-          cd "$RUNNER_TEMP/package/dist"
-          [ "$(ls | grep -c .)" = 3 ] || { echo "FAIL: expected three files" >&2; exit 1; }
-          for f in anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS; do
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          [ "$(ls -A | grep -c .)" = 3 ] || { echo "FAIL: expected three files" >&2; exit 1; }
+          for f in anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS; do
               [ -f "$f" ] || { echo "FAIL: $f is missing" >&2; exit 1; }
               ok=no
               # the store may take a moment to serve what was just written
               for try in 1 2 3 4 5; do
                   if gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
-                         --signer-workflow "$SIGNER" --source-ref "$GITHUB_REF" \
+                         --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
                          --source-digest "$GITHUB_SHA" --deny-self-hosted-runners; then
                       ok=yes; break
                   fi
@@ -299,24 +330,44 @@ jobs:
               [ "$ok" = yes ] || { echo "FAIL: no attestation verifies for $f" >&2; exit 1; }
           done
 
-      - name: Another workflow's name as the signer is refused
+      - name: Another workflow file as the signer is refused
         run: |
-          cd "$RUNNER_TEMP/package/dist"
-          for f in anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz; do
-              if gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
-                     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/datalake-ci.yml"; then
-                  echo "FAIL: $f verified with another workflow as its signer" >&2; exit 1
-              fi
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          for f in anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz; do
+              out=$(gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+                        --cert-identity "$OTHER_IDENTITY" --source-ref "$GITHUB_REF" \
+                        --source-digest "$GITHUB_SHA" --deny-self-hosted-runners 2>&1) \
+                  && { echo "FAIL: $f verified with another workflow as its signer" >&2; exit 1; }
+              printf '%s\n' "$out"
+              printf '%s\n' "$out" | grep -q 'verifying with issuer' \
+                  || { echo "FAIL: refused, but not for the signer" >&2; exit 1; }
+          done
+
+      - name: Another commit is refused
+        run: |
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          for f in anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz; do
+              out=$(gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+                        --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
+                        --source-digest 0000000000000000000000000000000000000000 \
+                        --deny-self-hosted-runners 2>&1) \
+                  && { echo "FAIL: $f verified with another commit as its source" >&2; exit 1; }
+              printf '%s\n' "$out"
+              printf '%s\n' "$out" | grep -q 'expected SourceRepositoryDigest to be' \
+                  || { echo "FAIL: refused, but not for the commit" >&2; exit 1; }
           done
 
       - name: A changed file is refused
         run: |
-          cd "$RUNNER_TEMP/package/dist"
-          for f in anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz; do
-              cp "$f" "$RUNNER_TEMP/changed.tar.gz"
-              printf x >> "$RUNNER_TEMP/changed.tar.gz"
-              if gh attestation verify "$RUNNER_TEMP/changed.tar.gz" --repo "$GITHUB_REPOSITORY" \
-                     --signer-workflow "$SIGNER"; then
-                  echo "FAIL: a changed copy of $f verified" >&2; exit 1
-              fi
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          for f in anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz; do
+              cp "$f" "$RUNNER_TEMP/changed.tar.gz" || exit 1
+              printf x >> "$RUNNER_TEMP/changed.tar.gz" || exit 1
+              out=$(gh attestation verify "$RUNNER_TEMP/changed.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                        --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
+                        --source-digest "$GITHUB_SHA" --deny-self-hosted-runners 2>&1) \
+                  && { echo "FAIL: a changed copy of $f verified" >&2; exit 1; }
+              printf '%s\n' "$out"
+              printf '%s\n' "$out" | grep -q 'no attestations found' \
+                  || { echo "FAIL: refused, but not for the digest" >&2; exit 1; }
           done

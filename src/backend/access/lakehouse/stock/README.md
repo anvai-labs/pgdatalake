@@ -44,19 +44,30 @@ The workflow keeps each major's directory and the two notices files with its run
 
 ### Build provenance
 
-A manual run of the workflow with its input `attest` set signs a build provenance attestation for the three files of each major (the `attest (pg<major>)` jobs) and then verifies it (the `verify-attestations (pg<major>)` jobs). No pull request does this: both sets of jobs run only when the event is `workflow_dispatch` and the input is set, and they alone hold the permissions it needs. The guard keeps a pull request's run from signing by accident; it is not a barrier against someone who can push a changed workflow to this repository, and an attestation therefore says which ref and commit it was built from. No such run has been made yet, so no file has an attestation today.
+A manual run of the workflow with its input `attest` set signs a build provenance attestation for the three files of each major (the `attest (pg<major>)` jobs) and then verifies it (the `verify-attestations (pg<major>)` jobs). No pull request does this: both sets of jobs run only when the event is `workflow_dispatch` and the input is set, and the `attest` jobs alone hold the permissions that sign (the `verify-attestations` jobs may only read attestations). The guard keeps a pull request's run from signing by accident; it is not a barrier against someone who can push a changed workflow to this repository, and an attestation therefore says which ref and commit it was built from. No such run has been made yet, so no file has an attestation today; no manual run of this workflow has been made at all.
 
-What the attestation says: this workflow file, at the named commit and ref of this repository, on a GitHub-hosted runner, produced files with these SHA-256 digests. It is signed with a short-lived certificate issued to that run and kept in the repository's attestation store; because the repository is public the signature is also written to a public transparency log, and neither can be taken back. To check a file, with the GitHub CLI signed in:
+To start one, with the GitHub CLI and the right to run workflows in this repository:
+
+```sh
+# builds, runs the quickstart and verifies the packages from a branch; signs nothing
+gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <branch>
+# the same, and then signs and verifies an attestation for each major's files
+gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <branch> -f attest=true
+```
+
+Make the first of the two first: it shows that the workflow runs from that branch before anything is signed. The second writes a public record. Its entry in the transparency log, which names this repository, the workflow file, the ref and the commit, cannot be removed. The copy in the repository's attestation store can be deleted (the repository's Actions page, "Attestations", or the REST API), and a check with `--repo` then no longer finds it. Running all jobs of such a run again builds the files again and signs their new digests under the same names and commit.
+
+What the attestation says: this workflow file, at the named commit and ref of this repository, on a GitHub-hosted runner, produced files with these SHA-256 digests. It is signed with a short-lived certificate issued to that run and kept in the repository's attestation store; because the repository is public the signature is also written to a public transparency log. To check a file, with the GitHub CLI signed in:
 
 ```sh
 gh attestation verify anvai-lake-fdw-<label>-pg<major>-debian13-amd64.tar.gz \
     --repo anvai-labs/pgdatalake \
-    --signer-workflow anvai-labs/pgdatalake/.github/workflows/stock-package.yml \
+    --cert-identity https://github.com/anvai-labs/pgdatalake/.github/workflows/stock-package.yml@refs/heads/<branch> \
     --source-ref refs/heads/<branch> --source-digest <commit> \
     --deny-self-hosted-runners
 ```
 
-`--repo` alone accepts an attestation signed by any workflow of the repository; the other flags name the workflow, the ref and the commit, and the `verify-attestations` jobs use all of them. They also show that a changed copy of the tarball, and another workflow's name as the signer, are refused.
+`--repo` alone accepts an attestation signed by any workflow of the repository. `--cert-identity` requires the certificate to name exactly this workflow file at that ref (`--signer-workflow` would take the path as a prefix), and the other flags name the ref, the commit and a GitHub-hosted runner; the `verify-attestations` jobs use all of them. They then change one thing at a time and require the tool's own reason for refusing: another workflow file as the signer, another commit, and a copy of the tarball with one byte added. A wrong ref has no such step.
 
 What it does not say:
 
