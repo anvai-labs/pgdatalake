@@ -307,7 +307,7 @@ and says nothing of pending work.
 | 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
 | 3 | **Landed.** `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in extension 0.6. | The same fixture: a failing table is retried 2, 4 and 8 seconds apart while a healthy one beside it publishes at its deadline; the view shows pending work, the last failure and the retry time, by `SELECT` privilege; a manual publish ends a backoff. |
 | 4 | **Landed** (#597). The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, and its worker guard is corrected. | The `fork-tests` CI job: it proves the guard refuses beside a worker, then runs the fixture. |
-| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. | [The load drill](#the-load-drill) and its four receipts, two of them failures. |
+| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. *(2026-12-27: its verdict judges each segment's age at the start of its publication; see [the load drill](#the-load-drill).)* | [The load drill](#the-load-drill) and its four receipts, two of them failures. |
 
 Each slice updates this table when it lands.
 
@@ -324,7 +324,17 @@ records the start of each publishing transaction and reports each publish's
 duration (the note of that date below). Since this date it also reports, in
 `age_at_publish_start`, a summary of the published segments' ages at that
 start: count, median, percentiles and maximum. Its verdict still judges the
-two earlier measures. No receipt holds the new field yet.)* The table's delay is its own
+two earlier measures. No receipt holds the new field yet.)* *(2026-12-27, the
+owner's decision of that day: the drill's verdict judges that age, in
+`age_at_publish_start_within_bound`, with at least one published segment.
+The sampled age and the ledger lag are reported, each with its own answer on
+the bound (`sampled_oldest_age_within_bound`, `ledger_lag_within_bound`), and
+decide nothing. A publication that starts within the bound and then runs
+long passes; `publish_duration` reports how long each ran. A publisher that
+publishes nothing, or leaves a segment unpublished after the drain, still
+fails. What this section says below about the two measures, the four
+receipts and their verdicts describes the drill as it was until this date.
+No receipt under the new verdict exists yet.)* The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
 after the one before than `publish_max_lag`, the instance's delay if that is
@@ -480,6 +490,11 @@ roadmap's R2 gate still owes on such a table cannot be run until that path
 has a scheduler. Whether the item waits for it or leaves the gate is the
 owner's decision and is not made here.)*
 
+*(2026-12-27, the owner's decisions of that day: that drill leaves the R2
+gate until the bound path has a scheduler. The run on a quiet machine stays
+owed, at a delay of 60 s with a sleep of 30 s and at a delay of 5 s with a
+sleep of 5 s.)*
+
 ## Acceptance cases
 
 Each is written to fail first.
@@ -516,6 +531,11 @@ Cases 8, 9 and 12 are cases F to I of
 [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
 
 ## Superseded
+
+On 2026-12-27 "The drill's verdict and the four receipts keep the earlier
+measure" and "Its verdict still judges the two earlier measures" stopped
+holding for the verdict: by the owner's decision it judges a segment's age
+at the start of its publication. The four receipts keep the earlier measure.
 
 On 2026-12-25 "the drill does not record when a publication starts" stopped
 holding (#651): the drill's copy of each published ledger row carries the

@@ -7,7 +7,8 @@ from publication_load_drill import (age_at_start_report, ages_at_publish_start,
                                     delay_option,
                                     expected_policy, judge, ledger_lags, literal,
                                     parse_ledger, percentile, publish_durations, server_wide, setting_seconds,
-                                    settle_seconds, sleep_seconds, summarize)
+                                    settle_seconds, sleep_seconds, summarize,
+                                    timing_report, within)
 
 
 class FakeDb:
@@ -212,6 +213,61 @@ class LedgerTests(unittest.TestCase):
             "age_at_publish_start_segments_not_covered",
             "age_at_publish_start_within_bound"])
 
+    def test_within_uses_the_values_as_measured(self):
+        self.assertIsNone(within([], 10))
+        self.assertIs(within([1.0, 10.0], 10), True)
+        # the summary would show 10.0; the answer on the bound must not
+        self.assertEqual(summarize([10.004])["max_s"], 10.0)
+        self.assertIs(within([10.004], 10), False)
+        self.assertIs(within([-0.5], 10), True)
+        report = age_at_start_report([(7, 1000, 14000, 41, 11004)],
+                                     {"bound_s": 10, "unpublished_at_end": 0})
+        self.assertEqual(report["age_at_publish_start"]["max_s"], 10.0)
+        self.assertIs(report["age_at_publish_start_within_bound"], False)
+        self.assertIn("as measured", report["age_at_publish_start_method"])
+        self.assertIn("negative age", report["age_at_publish_start_method"])
+        self.assertIn("statement of its own", report["age_at_publish_start_method"])
+
+    def test_timing_report(self):
+        # staged_at, commit, publish start in ms: ages at start 5, 2 and 9.9 s,
+        # lags 13, 10 and 22 s, sampled ages up to 12 s, bound 10 s
+        ledger = [(7, 1000, 14000, 41, 6000), (7, 4000, 14000, 41, 6000),
+                  (9, 8000, 30000, 43, 17900)]
+        run = {"bound_s": 10, "ages": [0.0, 12.0, 3.0], "lags": [13.0, 10.0, 22.0],
+               "unpublished_at_end": 0}
+        report = timing_report(ledger, run)
+        self.assertEqual(report["sampled_oldest_age"],
+                         {"count": 3, "p50_s": 3.0, "max_s": 12.0})
+        self.assertIs(report["sampled_oldest_age_within_bound"], False)
+        self.assertEqual(report["ledger_lag"],
+                         {"count": 3, "p50_s": 13.0, "max_s": 22.0})
+        self.assertIs(report["ledger_lag_within_bound"], False)
+        self.assertEqual(report["age_at_publish_start"],
+                         {"count": 3, "p50_s": 5.0, "max_s": 9.9})
+        self.assertIs(report["age_at_publish_start_within_bound"], True)
+        # two publishes: 8 s and 12.1 s from start to commit, in commit order
+        self.assertEqual(report["publish_duration"],
+                         {"count": 2, "p50_s": 8.0, "max_s": 12.1})
+        # each earlier measure has its own answer
+        mixed = timing_report(ledger, dict(run, ages=[0.0, 9.0], lags=[10.0, 10.01]))
+        self.assertIs(mixed["sampled_oldest_age_within_bound"], True)
+        self.assertIs(mixed["ledger_lag_within_bound"], False)
+        mixed = timing_report(ledger, dict(run, ages=[10.01], lags=[10.0]))
+        self.assertIs(mixed["sampled_oldest_age_within_bound"], False)
+        self.assertIs(mixed["ledger_lag_within_bound"], True)
+        empty = timing_report([], dict(run, ages=[], lags=[]))
+        self.assertIsNone(empty["sampled_oldest_age_within_bound"])
+        self.assertIsNone(empty["ledger_lag_within_bound"])
+        self.assertIsNone(empty["age_at_publish_start_within_bound"])
+        self.assertEqual(empty["publish_duration"], {"count": 0})
+        self.assertEqual(sorted(report), [
+            "age_at_publish_start", "age_at_publish_start_method",
+            "age_at_publish_start_segments_not_covered",
+            "age_at_publish_start_within_bound", "earlier_measures_note",
+            "ledger_lag", "ledger_lag_within_bound", "publish_duration",
+            "publish_duration_method", "sampled_oldest_age",
+            "sampled_oldest_age_within_bound"])
+
     def test_literal(self):
         self.assertEqual(literal("a'b"), "'a''b'")
         self.assertEqual(literal("x"), "'x'")
@@ -229,7 +285,10 @@ class SettingSourceTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
+    # start_ages: each published segment's age when its publication started,
+    # the one timing measure the verdict judges
     GOOD = dict(bound_s=10, ages=[0.0, 4.0, 10.0] * 40, lags=[5.2, 10.0, 0.4],
+                start_ages=[4.9, 10.0, -0.2],
                 expected_samples=120, sample_errors=0, segments_without_commit_time=0,
                 inserted=600, insert_errors=0, achieved_rate=5.0, declared_rate=5.0,
                 failures=0, unpublished_at_end=0, published_rows=600, read_rows=600,
@@ -240,24 +299,38 @@ class JudgeTests(unittest.TestCase):
 
     def test_pass_at_the_edges(self):
         self.assertEqual(self.verdict(), [])
-        self.assertEqual(self.verdict(ages=[10.0] * 114), [])
+        self.assertEqual(self.verdict(start_ages=[10.0] * 114), [])
+        self.assertEqual(self.verdict(start_ages=[-3.0]), [])
         self.assertEqual(self.verdict(achieved_rate=4.75), [])
         self.assertEqual(self.verdict(achieved_rate=1.9, declared_rate=2.0), [])
         self.assertEqual(self.verdict(ages=[1.0] * 38, expected_samples=40), [])
 
+    def test_the_earlier_measures_decide_nothing(self):
+        # a publication that starts in time and then runs long passes: the
+        # sampled age and the ledger lag are far over the bound
+        self.assertEqual(self.verdict(ages=[0.0, 4.0, 300.0] * 40), [])
+        self.assertEqual(self.verdict(lags=[5.2, 300.0, 0.4]), [])
+        self.assertEqual(self.verdict(ages=[250.0] * 120, lags=[400.0] * 3), [])
+        # and they do not save a run whose publication started late
+        late = self.verdict(start_ages=[4.9, 10.01], ages=[1.0] * 120, lags=[1.0])
+        self.assertEqual(len(late), 1)
+        self.assertIn("a publication started 10.01s after", late[0])
+        # no lag at all is not a reason of its own: the segments without a
+        # commit time are counted, and nothing published is named below
+        self.assertEqual(self.verdict(lags=[]), [])
+
     def test_each_failure_is_named(self):
         cases = {
-            "was sampled at 10.01s": dict(ages=[1.0] * 119 + [10.01]),
-            "was sampled at 10.02s": dict(ages=[10.02] + [1.0] * 119),
+            "a publication started 10.01s after": dict(start_ages=[1.0] * 119 + [10.01]),
+            "a publication started 10.02s after": dict(start_ages=[10.02] + [1.0] * 119),
+            "a publication started 10.50s after": dict(start_ages=[10.5] + [1.0] * 500),
+            "over the bound of 10s": dict(start_ages=[5.0, 10.004]),
+            "no segment was published": dict(start_ages=[]),
             "only 37 of about 40 samples": dict(ages=[1.0] * 37, expected_samples=40),
-            "marked published 10.03s after": dict(lags=[1.0, 2.0, 10.03, 3.0]),
             "no age was sampled": dict(ages=[]),
             "never showed pending work": dict(ages=[0.0] * 120),
             "only 113 of about 120 samples": dict(ages=[1.0] * 113),
             "1 samples failed": dict(sample_errors=1),
-            "marked published 10.50s after": dict(lags=[10.5] + [1.0] * 500),
-            "marked published 10.01s after": dict(lags=[5.0, 10.01]),
-            "ledger lag could be computed": dict(lags=[]),
             "have no commit time": dict(segments_without_commit_time=1),
             "no row was inserted": dict(inserted=0, published_rows=0, read_rows=0,
                                         distinct_ids=0),
@@ -278,35 +351,43 @@ class JudgeTests(unittest.TestCase):
                 reasons = self.verdict(**change)
                 self.assertTrue(any(text in r for r in reasons), reasons)
 
+    def test_a_publisher_that_never_publishes_fails(self):
+        # nothing published: no start age, every segment left, no row published
+        reasons = self.verdict(start_ages=[], lags=[], unpublished_at_end=600,
+                               published_rows=0, ages=[0.0] + [300.0] * 119)
+        self.assertTrue(any("no segment was published" in r for r in reasons), reasons)
+        self.assertTrue(any("600 segments were still unpublished" in r
+                            for r in reasons), reasons)
+        self.assertTrue(any("0 rows are in published segments" in r
+                            for r in reasons), reasons)
+        # the last segments left behind fail the run though every published
+        # one started in time
+        reasons = self.verdict(unpublished_at_end=3, published_rows=597)
+        self.assertEqual(len(reasons), 2, reasons)
+
     def test_a_run_of_full_size_at_another_bound(self):
         ok = dict(bound_s=90, ages=[61.0] * 606, lags=[61.2] * 3000,
+                  start_ages=[60.9] * 3000,
                   expected_samples=606, inserted=3000, published_rows=3000,
                   read_rows=3000, distinct_ids=3000)
         self.assertEqual(self.verdict(**ok), [])
-        self.assertEqual(self.verdict(**{**ok, "ages": [90.0] * 606,
-                                         "lags": [90.0] * 3000}), [])
+        self.assertEqual(self.verdict(**{**ok, "start_ages": [90.0] * 3000}), [])
         for at in (0, 3, 5, 1500, 2997, 2999):
-            lags = [61.2] * 3000
-            lags[at] = 90.01
-            with self.subTest(lag_at=at):
-                self.assertEqual(len(self.verdict(**{**ok, "lags": lags})), 1)
-        for at in (0, 1, 300, 604, 605):
-            ages = [61.0] * 606
-            ages[at] = 90.01
-            with self.subTest(age_at=at):
-                self.assertEqual(len(self.verdict(**{**ok, "ages": ages})), 1)
+            start_ages = [60.9] * 3000
+            start_ages[at] = 90.01
+            with self.subTest(start_age_at=at):
+                self.assertEqual(len(self.verdict(**{**ok, "start_ages": start_ages})), 1)
         # under this bound, over the other test's
-        self.assertEqual(self.verdict(**{**ok, "lags": [11.0] * 3000,
-                                         "ages": [11.0] * 606}), [])
+        self.assertEqual(self.verdict(**{**ok, "start_ages": [11.0] * 3000}), [])
 
     def test_a_bound_under_ten_seconds(self):
-        self.assertEqual(len(self.verdict(bound_s=7, ages=[1.0] * 119 + [7.5],
-                                          lags=[5.0])), 1)
-        self.assertEqual(len(self.verdict(bound_s=7, ages=[1.0] * 120,
-                                          lags=[5.0, 7.5])), 1)
+        self.assertEqual(len(self.verdict(bound_s=7, start_ages=[1.0] * 119 + [7.5])), 1)
+        self.assertEqual(self.verdict(bound_s=7, start_ages=[7.0], lags=[5.0, 7.5],
+                                      ages=[1.0] * 119 + [7.5]), [])
 
     def test_one_fault_gives_one_reason(self):
-        self.assertEqual(len(self.verdict(lags=[5.0, 10.01])), 1)
+        self.assertEqual(len(self.verdict(start_ages=[5.0, 10.01])), 1)
+        self.assertEqual(len(self.verdict(start_ages=[])), 1)
         self.assertEqual(len(self.verdict(wrong_values=1)), 1)
 
 
