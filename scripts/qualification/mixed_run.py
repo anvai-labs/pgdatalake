@@ -260,6 +260,41 @@ def refusals(s):
     return out
 
 
+def table_ddl(relation, remote, server, delay_s):
+    """The statements that make one of the run's tables.
+
+    Every setting goes through lakehouse.set_table_option, into the table's
+    row, and none through WITH (...): the stock package has no table options,
+    so this one form runs on both builds. The table is attached first, since
+    a setting needs the table's row, and it is empty when its write mode is
+    set. delay_s None leaves the delay to the instance.
+    """
+    settings = [("write_mode", "staged"), ("auto_publish", "on")]
+    if delay_s is not None:
+        settings.append(("publish_max_delay", f"{int(delay_s)}s"))
+    out = [f"CREATE TABLE {relation} (id bigint, val text) USING lakehouse;",
+           f"SELECT lakehouse.attach_table('{relation}'::regclass, '{remote}',"
+           f" '{server}');"]
+    out += [f"SELECT lakehouse.set_table_option('{relation}'::regclass, '{k}', '{v}');"
+            for k, v in settings]
+    return "\n".join(out) + "\n"
+
+
+def rewrite_statement(relation, pin):
+    """The one statement that rewrites a table's small files.
+
+    The server accepts the call only as a direct function scan of a client's
+    own SELECT whose select list holds plain columns (or row_to_json of the
+    row) and whose arguments are constants: an expression over a column, such
+    as coalesce(), makes it "cannot be executed from a function or procedure".
+    A NULL new_snapshot therefore arrives as an empty field. dry_run defaults
+    to true.
+    """
+    return ("SELECT status, files_in, files_out, new_snapshot"
+            f" FROM lakehouse.rewrite_data_files('{relation}',"
+            f" snapshot_id => {int(pin)}, dry_run => false)")
+
+
 def judge_row_check(check):
     """One read of one table during the run.
 
@@ -864,6 +899,7 @@ def main(argv=None):
                 " (SELECT oid FROM pg_roles WHERE rolname = current_user)") != "0":
         raise SystemExit("run as the role the publisher worker runs as")
     instance_delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
+    publish_database = db.value("SHOW lakehouse.publish_database")
     lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
     delay_s, delay_source = expected_policy(args.delay, instance_delay_s)
     bound_s = bound_seconds(delay_s, lag_s, instance_delay_s)
@@ -937,12 +973,7 @@ def main(argv=None):
                 FOR EACH ROW WHEN (OLD.published) EXECUTE FUNCTION public.{RECORD}();
         """]
         for name in names:
-            ddl.append(f"""
-                CREATE TABLE {local[name]} (id bigint, val text) USING lakehouse
-                    WITH (write_mode = 'staged', auto_publish = 'on'{table_delay});
-                SELECT lakehouse.attach_table('{local[name]}'::regclass,
-                    '{NAMESPACE}.{name}', '{SERVER}');
-            """)
+            ddl.append(table_ddl(local[name], f"{NAMESPACE}.{name}", SERVER, args.delay))
         db.run("".join(ddl))
         created_sql = True
         for name in names:
@@ -1139,10 +1170,7 @@ def main(argv=None):
                     began, t = time.time(), time.monotonic()
                     # a plain standalone SELECT, never in a transaction block;
                     # dry_run defaults to true
-                    out, state = db.attempt(
-                        "SELECT status, files_in, files_out, coalesce(new_snapshot::text,"
-                        " '') FROM lakehouse.rewrite_data_files("
-                        f"'{local[name]}', snapshot_id => {pin}, dry_run => false)")
+                    out, state = db.attempt(rewrite_statement(local[name], pin))
                     seconds = time.monotonic() - t
                     with lock:
                         windows[name].append((began, began + seconds))
@@ -1299,7 +1327,9 @@ def main(argv=None):
             "reservation": {"start_utc": args.reservation_start,
                             "end_utc": args.reservation_end,
                             "also_ran": args.also_ran},
-            "settings": {**settings, "publish_max_delay_s": delay_s,
+            "settings": {**settings, "publish_database": publish_database,
+                         "table_settings_set_by": "lakehouse.set_table_option",
+                         "publish_max_delay_s": delay_s,
                          "publish_max_delay_source": delay_source,
                          "instance_publish_max_delay_s": instance_delay_s,
                          "publish_max_lag_s": lag_s,

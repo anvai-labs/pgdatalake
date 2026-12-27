@@ -9,6 +9,7 @@ from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
                        judge_row_check, judge_rows, key, ledger_ceiling,
                        memory_report, parse_writers, process_report, quarters,
                        refusals, side_of, sqlstate_of, table_of, verdicts)
+from mixed_run import rewrite_statement, table_ddl
 from mixed_run import (NOT_EXERCISED, NOT_READ, REWRITE_STEPS, ages_by_window,
                        commits_per_minute, median, metadata_facts,
                        publish_points, rewrite_step, segments_per_publish,
@@ -580,6 +581,45 @@ class NotExercised(unittest.TestCase):
         self.assertIn("refuses", text)
         self.assertIn("expiry", text)
         self.assertIn("expiry", DOES_NOT_SHOW["rewrite"])
+
+
+
+class TableDdl(unittest.TestCase):
+    def test_settings_go_through_set_table_option_and_none_through_with(self):
+        sql = table_ddl("public.mix_run_t0", "mixrun.t0", "mixrun_srv", 60)
+        lines = sql.splitlines()
+        self.assertEqual(lines[0], "CREATE TABLE public.mix_run_t0 (id bigint, val text)"
+                                   " USING lakehouse;")
+        self.assertNotIn("WITH", sql)
+        self.assertIn("attach_table('public.mix_run_t0'::regclass, 'mixrun.t0',"
+                      " 'mixrun_srv')", lines[1])
+        self.assertEqual(lines[2:], [
+            "SELECT lakehouse.set_table_option('public.mix_run_t0'::regclass,"
+            " 'write_mode', 'staged');",
+            "SELECT lakehouse.set_table_option('public.mix_run_t0'::regclass,"
+            " 'auto_publish', 'on');",
+            "SELECT lakehouse.set_table_option('public.mix_run_t0'::regclass,"
+            " 'publish_max_delay', '60s');"])
+
+    def test_no_delay_leaves_it_to_the_instance(self):
+        sql = table_ddl("public.mix_run_t0", "mixrun.t0", "mixrun_srv", None)
+        self.assertNotIn("publish_max_delay", sql)
+        self.assertEqual(sql.count("set_table_option"), 2)
+
+
+class RewriteStatement(unittest.TestCase):
+    def test_the_select_list_holds_plain_columns_only(self):
+        sql = rewrite_statement("mix_run_t0", 1885765201833977080)
+        head, tail = sql.split(" FROM ", 1)
+        self.assertEqual(head, "SELECT status, files_in, files_out, new_snapshot")
+        self.assertNotIn("(", head)
+        self.assertEqual(tail, "lakehouse.rewrite_data_files('mix_run_t0',"
+                               " snapshot_id => 1885765201833977080, dry_run => false)")
+        self.assertNotIn(";", sql)
+
+    def test_a_pin_that_is_not_a_number_is_refused(self):
+        with self.assertRaises(ValueError):
+            rewrite_statement("mix_run_t0", "1); DROP TABLE x; --")
 
 
 if __name__ == "__main__":
