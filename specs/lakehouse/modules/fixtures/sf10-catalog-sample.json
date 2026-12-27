@@ -1,0 +1,48 @@
+{
+  "python": "3.12.16",
+  "budget": 512,
+  "cap": 15000000,
+  "catalog_sales": {
+    "pin": "1016580327535227548",
+    "field_ids": [1],
+    "files": 55,
+    "rows": 14401261,
+    "ranges": 110,
+    "inventory_sha256": "d5f3e1af9ce4987d951c9aec0f4895f995863f649a8bf94b87e9c793e8bd3a86",
+    "range_body_bytes": 3890692
+  },
+  "date_dim": {
+    "pin": "4331476042592330844",
+    "field_ids": [1, 7, 9, 16],
+    "files": 1,
+    "rows": 73049,
+    "ranges": 5,
+    "inventory_sha256": "0fbcbe888258a5dfcb7c9a94d4282179f07fac2b760801079db36a77051a5609",
+    "range_body_bytes": 284476
+  },
+  "cases": [
+    {
+      "ordinal": 18,
+      "domain": 274,
+      "exact": 1594247,
+      "host": 53552,
+      "sample_rows": 28160,
+      "strata": [1601208.881, 1624815.572, 1597087.439, 1584354.09, 1601740.152, 1597672.26, 1625772.922, 1616017.576, 1592498.711, 1580243.846, 1600231.117, 1595629.287, 1577105.195, 1578202.016, 1600172.922, 1593995.406],
+      "prefix": [null, null, null, null, null, null, 2604091.655, null, null, null, null, 2604091.655, null, null, null, null],
+      "files_with_hits": 14,
+      "prefixes_with_hits": 8
+    },
+    {
+      "ordinal": 28,
+      "domain": 214,
+      "exact": 1498004,
+      "host": 41586,
+      "sample_rows": 28160,
+      "strata": [1494055.053, 1519393.43, 1502007.455, 1515111.512, 1435195.461, 1501316.82, 1489009.402, 1479186.105, 1447897.557, 1524096.465, 1510596.74, 1514369.004, 1501826.752, 1506985.5, 1543709.613, 1525523.314],
+      "prefix": [null, 14339891.99, null, null, null, null, null, null, 14331709.455, null, null, null, null, 14335800.723, 10614793.087, null],
+      "files_with_hits": 25,
+      "prefixes_with_hits": 11
+    }
+  ],
+  "private_manifest_sha256": "72420298654b4a3128d442f836bbc320997c093326ef2b717b8b157a034f7fc1"
+}

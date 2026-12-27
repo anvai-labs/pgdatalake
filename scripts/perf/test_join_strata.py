@@ -63,3 +63,76 @@ class Strata(unittest.TestCase):
                                    ([[3]], [3.0], 1), ([[1]], [1], 0)):
             with self.assertRaises(ValueError):
                 self.run_case(files, keys, limit)
+
+    def test_equal_budget_prefix_and_strata(self):
+        from join_strata import compare_layouts
+
+        files = [[], [1] * 20, [2] * 80]
+        result = compare_layouts(self.scope, self.fact, files, self.dim, [2, 2, None],
+                                 per_file=2, seeds=range(16), max_rows=103)
+        self.assertEqual(list(result), list(range(16)))
+        for seed, (sample, prefix) in result.items():
+            self.assertEqual(sample, self.run_case(files, [2, 2, None], seed=seed))
+            self.assertEqual(prefix.exact, 160)
+            self.assertEqual(prefix.sample_rows, sample.sample_rows)
+            self.assertIn(prefix.estimate, (None, 200))
+            self.assertIn(prefix.lower, (0, 8))
+            self.assertEqual(prefix.upper - prefix.lower, 192)
+        self.assertEqual({p.estimate for _, p in result.values()}, {None, 200})
+
+    def test_prefix_crosses_files_and_census_proves_zero(self):
+        from join_strata import compare_layouts
+
+        with patch("join_strata.Random.shuffle", return_value=None):
+            for keys, expected in (([3, 3], 4), ([None], 0)):
+                result = compare_layouts(self.scope, self.fact, [[1], [], [3, 3]],
+                                         self.dim, keys, per_file=2, seeds=[3], max_rows=5)
+                sample, prefix = result[3]
+                self.assertEqual(prefix, sample)
+                self.assertEqual(prefix.estimate, expected)
+                self.assertEqual(prefix.lower, prefix.upper)
+
+    def test_layouts_refuse_mismatches_and_bad_seeds(self):
+        from join_strata import compare_layouts
+
+        def trial(target, seeds):
+            return compare_layouts(target, self.fact, [[2]], self.dim, [2],
+                                   per_file=1, seeds=seeds, max_rows=2)
+
+        self.assertIsNone(trial(self.scope[::-1], [1]))
+        for invalid in ([], [1, 1], [True], ["one"]):
+            with self.assertRaises(ValueError):
+                trial(self.scope, invalid)
+
+    def test_pinned_catalog_sales(self):
+        import json
+        from statistics import median
+
+        from sf10_shapes import ESTIMATES, FIXTURES, inventory
+
+        inventory()  # Verify the archived estimates and plan archive by digest.
+        old = json.loads(ESTIMATES.read_bytes())["scales"]["sf10"]
+        pilot = json.loads((FIXTURES / "sf10-projection.json").read_bytes())
+        record = json.loads((FIXTURES / "sf10-catalog-sample.json").read_bytes())
+        for table in ("catalog_sales", "date_dim"):
+            pin, data = old["pins"][table], record[table]
+            self.assertEqual((data["pin"], data["files"], data["rows"]),
+                             (pin["snapshot_id"], pin["file_count"], pin["physical_rows"]))
+        self.assertEqual([r["ordinal"] for r in record["cases"]], [18, 28])
+        for case in record["cases"]:
+            q = case["ordinal"]
+            prior, = [e for e in old["estimates"]
+                      if e["query"] == q and e["fact"] == "catalog_sales"]
+            self.assertIsNone(prior["shadow_rows"])
+            self.assertEqual(case["domain"], prior["domain_rows"])
+            truth = case["exact"]
+            self.assertEqual(truth, prior["held_out_pairs"])
+            run, = [r for r in pilot["runs"] if r["ordinal"] == q]
+            self.assertIn([12, case["host"], truth], run["hash_joins"])
+            self.assertEqual(case["sample_rows"], record["budget"] * record["catalog_sales"]["files"])
+            self.assertEqual(len(case["prefix"]), 16)
+            self.assertEqual(case["prefix"].count(None), 14 if q == 18 else 12)
+            self.assertEqual(len(case["strata"]), 16)
+            errors = [max(v / truth, truth / v) for v in case["strata"]]
+            self.assertEqual((round(median(errors), 3), round(max(errors), 3)),
+                             (1.005, 1.020) if q == 18 else (1.011, 1.044))

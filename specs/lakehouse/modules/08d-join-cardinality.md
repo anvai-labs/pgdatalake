@@ -231,6 +231,81 @@ read savings. Gate 1 still needs real pinned coverage, refresh and
 sample bytes, uncertainty and cost amortization. No PostgreSQL
 planner consumes this result.
 
+### Catalog-sales date keys at SF10
+
+**2026-12-27 · Untimed local runtime evidence.** Revisit the two
+SF10 catalog-sales abstentions in [08f][catalog-prior]. Compare two
+sampling methods with 28160 fact positions each. Can covering
+every file recover the two filtered date joins? The [record][catalog]
+stores estimated rows in seed order, rounded to three decimals.
+A null estimate means abstention. Error is the larger ratio of
+estimate to exact or its inverse, for estimates that exist.
+
+| File | Exact pairs | Host | Prefix misses | Median error¹ | Max error¹ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 18 | 1594247 | 53552 | 14/16 | 1.005 | 1.020 |
+| 28 | 1498004 | 41586 | 12/16 | 1.011 | 1.044 |
+
+¹ Stratified, 16 estimates each. The host rows are from node 12 of
+the [analyzed pilot][catalog-pilot].
+Results cover two known edges on one layout. The 16 seeds measure
+sensitivity to sampling. These are untimed replays.
+
+Use the SF10 manifest pins and predicates from the [archive][catalog-old].
+Keep the caller's authorization and verify current UUIDs, snapshots,
+schema and field IDs, file counts, ordered inventories and row totals
+before and after extraction. Require no deletes. Match the earlier
+private inventory digests over path, row count and size tuples sorted
+by path. Read each Parquet file in row order, checking field IDs and
+row counts. Keep paths and raw vectors private.
+
+- Probe field 1 is the unfiltered catalog-sales sold date key. Retain
+  all 14401261 positions, including 71973 NULLs.
+- Build field 1 is the date key. For 18 select quarters 2001Q1 through
+  2001Q3 by field 16. For 28 select months 4 through 10 in 1999 by
+  fields 9 and 7. The complete domains had 274 and 214 distinct keys
+  respectively, no duplicates or NULLs. The exact counts agreed with
+  independent Arrow membership counts and the archived join labels.
+
+Call [compare_layouts][catalog-code] with the ordered probe vectors,
+each filtered build vector, verified column identities and a combined
+row limit of 15000000. Run seeds 0 through 15 in CPython 3.12.16.
+For each seed use a fresh Random instance to sample 512 positions
+per file. Start a separate Random at the same seed to shuffle the file
+order. Take the same total positions from the start of that sequence.
+Scale prefix matches by total rows divided by positions taken.
+Apply the same bounds and refusal rule. This clustering control does
+not reconstruct an earlier ANALYZE sample.
+
+Each prefix fits in one file. Just 14 of 55 files had any match for
+18 and 25 for 28. Inspecting the first 28160 positions in each file
+found hits in only 8 and 11 files respectively. File coverage matters
+even with millions of qualifying pairs. A point estimate remains
+uncertain. The deterministic bounds leave 14373101 positions unseen.
+
+**Acquisition.** The owner confirmed a nonexclusive slot on the LAN
+rig and storage machine from 19:33 to 19:53 UTC. Released at 19:35:11
+UTC. PostgreSQL, Docker, Trino, a runner listener and agents were
+present on the rig. Garage and Lakekeeper served the fixture.
+
+The single extraction read 110 ranges and 3890692 response bytes
+for the fact key and 5 ranges and 284476 bytes for the date fields.
+These include footer reads and exclude metadata discovery, catalog
+traffic and local replay. The same vectors served both joins, all
+seeds and the exact check. At eight bytes per probe key the sample
+has 225280 value bytes before validity or indexing. This is a logical
+budget. The extraction read the full projected columns. There is no
+measured reduction in acquisition work or claim about timing or money.
+Launch intervals, resources, tariffs, complete HTTP attempts, network
+and storage charges are unavailable. Gate 1 stays open for independent
+layouts, uncertainty, refresh work and reuse across queries.
+
+[catalog]: fixtures/sf10-catalog-sample.json
+[catalog-old]: fixtures/shadow-integer-join.json
+[catalog-prior]: 08f-shadow-estimates.md#results-and-promotion-gate
+[catalog-pilot]: fixtures/sf10-projection.json
+[catalog-code]: ../../../scripts/perf/join_strata.py
+
 [Previous hotspot findings](08c-tpcds-hotspots.md) ·
 [Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)

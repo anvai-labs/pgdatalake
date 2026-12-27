@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import chain, islice
 from random import Random
 
 
@@ -40,12 +41,25 @@ class Comparison:
 
 def compare(target, probe, files, build, keys, *, per_file, seed, max_rows):
     """Sample without replacement per file. Count the reference separately."""
+    results = compare_layouts(target, probe, files, build, keys,
+                              per_file=per_file, seeds=[seed], max_rows=max_rows)
+    return None if results is None else results[seed][0]
+
+
+def compare_layouts(target, probe, files, build, keys, *, per_file, seeds, max_rows):
+    """Return stratified and shuffled-file prefix results per seed.
+
+    The prefix is a clustering control, not a replay of an FDW sampler.
+    Both use the same number of probe positions, including NULLs.
+    """
     if not isinstance(probe, Column) or not isinstance(build, Column):
         raise ValueError("expected column identities")
     if target != (probe, build):
         return None
+    seeds = list(seeds)
     if not (type(per_file) is int and per_file > 0 and type(max_rows) is int
-            and max_rows > 0 and type(seed) is int):
+            and max_rows > 0 and seeds and all(type(s) is int for s in seeds)
+            and len(set(seeds)) == len(seeds)):
         raise ValueError("invalid sample controls")
     if (not isinstance(files, Sequence) or not isinstance(keys, Sequence)
             or any(not isinstance(v, Sequence) for v in files)):
@@ -59,18 +73,37 @@ def compare(target, probe, files, build, keys, *, per_file, seed, max_rows):
             raise ValueError("expected integer keys or NULL")
 
     counts = Counter(k for k in keys if k is not None)
+    sampled = sum(min(per_file, len(v)) for v in files)
+    unseen = (total - sampled) * max(counts.values(), default=0)
+    trials = {}
+    for seed in seeds:
+        estimate, hits = _stratified(files, counts, per_file, seed)
+        order = list(files)
+        Random(seed).shuffle(order)
+        matches = sum(counts[k] for k in islice(chain.from_iterable(order), sampled))
+        prefix = Fraction(matches * total, sampled) if sampled else Fraction()
+        trials[seed] = ((estimate, hits), (prefix, matches))
+
+    exact = sum(counts[k] for vector in files for k in vector)
+
+    def report(point, lower):
+        upper = lower + unseen
+        return Comparison(None if not lower and upper else point,
+                          lower, upper, exact, sampled, total, len(keys))
+
+    return {seed: (report(*sample), report(*prefix))
+            for seed, (sample, prefix) in trials.items()}
+
+
+def _stratified(files, counts, per_file, seed):
     rng = Random(seed)
     estimate = Fraction()
-    lower = sampled = 0
+    lower = 0
     for vector in files:
         size = len(vector)
         if size:
             n = min(size, per_file)
             hits = sum(counts[vector[i]] for i in rng.sample(range(size), n))
             lower += hits
-            sampled += n
             estimate += Fraction(hits * size, n)
-    upper = lower + (total - sampled) * max(counts.values(), default=0)
-    point = None if not lower and upper else estimate
-    exact = sum(counts[k] for vector in files for k in vector)
-    return Comparison(point, lower, upper, exact, sampled, total, len(keys))
+    return estimate, lower
