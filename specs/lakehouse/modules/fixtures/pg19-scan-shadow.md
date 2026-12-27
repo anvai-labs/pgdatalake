@@ -145,11 +145,21 @@ geometry, cache effects and repeat demand.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Wide | 1 | 251.20 | 81.20 | 19300 | 19629 |
 | Narrow | 1 | 251.20 | 61.20 | 99 | 428 |
+| Wide rows | 1 | 251.20 | 1031.20 | 798274 | 799232 |
 | Rescan | 1 | 217.07 | 47.07 | 19300 | 58887 |
 | q28 | 8 | 133.09 | 103.09 | 12462 | 20523 |
 | q18 | 8 | 133.17 | 93.17 | 7367 | 15428 |
 | q54 | 5 | 103.03 | 63.03 | 6961 | 12568 |
 | q68 | 19 | 243.67 | 203.67 | 10539 | 23737 |
+
+Wide and narrow select integer columns. Wide rows selects a single
+text column from a separate file with the same 2,048 input rows.
+Each distinct value occupies 384 ASCII bytes before Parquet encoding.
+The fixture writes without compression. The 20 pages from the row
+heuristic become 98 blocks at 8 KiB each. This raises the offline
+score by 780 units. The check requires both the host cost tie with
+wide and the increase. It establishes sensitivity in both directions.
+Whether the change improves plan choice remains open.
 
 Parquet B counts data responses for **one execution**, including all
 loops. The correlated rescan ran three loops. The other foreign scans
@@ -161,6 +171,7 @@ cannot recover the repeat count or predict fetched bytes by itself.
 | --- | ---: | ---: | ---: |
 | Wide | 5 | 5882 | 10 |
 | Narrow | 5 | 5882 | 8 |
+| Wide rows | 5 | 5735 | 10 |
 | Rescan | 5 | 5882 | 22 |
 | q28 | 25 | 43484 | 76 |
 | q18 | 25 | 43484 | 68 |

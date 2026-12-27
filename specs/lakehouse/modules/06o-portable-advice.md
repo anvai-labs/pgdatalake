@@ -51,9 +51,10 @@
    checks archived counters. The [live control][ceiling] caught a stale
    overestimate and abstained on a low estimate.
    The [projection check][sensitivity] separates planning requests
-   from execution on two width controls, a correlated rescan and
-   synthetic q28, q18, q54 and q68 inputs. It changes only an offline
-   one-pass score. The [repeat controls][demand] separate startup
+   from execution on three width controls, a correlated rescan and
+   synthetic q28, q18, q54 and q68 inputs. At equal host cost, the
+   offline one-pass score rises for wide text and falls for the two
+   integer projections. The [repeat controls][demand] separate startup
    requests from data GETs, HEADs and bytes for a known projection.
    Check skipped work and buffered consumers independently. File opens,
    general probe calibration and 08d qualification remain open.
