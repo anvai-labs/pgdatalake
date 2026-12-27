@@ -2,7 +2,8 @@
 
 import unittest
 
-from publication_load_drill import (around_stamp, bound_seconds, delay_option,
+from publication_load_drill import (ages_at_publish_start, around_stamp, bound_seconds,
+                                    delay_option,
                                     expected_policy, judge, ledger_lags, literal,
                                     parse_ledger, percentile, publish_durations, server_wide, setting_seconds,
                                     settle_seconds, sleep_seconds, summarize)
@@ -163,6 +164,17 @@ class LedgerTests(unittest.TestCase):
                          (before, after))
         self.assertEqual(publish_durations(ledger[:-1]), [3.0, 0.9])
         self.assertEqual(publish_durations([]), [])
+
+    def test_age_of_each_segment_when_its_publish_started(self):
+        # snapshot_id, staged_ms, commit_ms, xmin, start_ms
+        ledger = [(7, 1000, 9000, 41, 6000), (7, 4000, 9000, 41, 6000),
+                  (9, 8000, 15000, 43, 13500), (10, 20000, None, 44, 26000)]
+        # the publish without a commit time counts too: its start is known
+        self.assertEqual(ages_at_publish_start(ledger), [5.0, 2.0, 5.5, 6.0])
+        # a row staged after the publishing transaction began (its clock is
+        # the transaction's start) has a negative age, and is kept as it is
+        self.assertEqual(ages_at_publish_start([(7, 6200, 9000, 41, 6000)]), [-0.2])
+        self.assertEqual(ages_at_publish_start([]), [])
 
     def test_literal(self):
         self.assertEqual(literal("a'b"), "'a''b'")

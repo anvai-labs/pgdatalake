@@ -62,6 +62,19 @@ drill makes no independent read of the remote table.
 The receipt reports how long each publish took: from the start of the
 publishing transaction to its commit. Reported, not judged.
 
+Since 2026-12-24 the roadmap's gate bounds a commit's age when the
+publication that takes it starts, not the two measures above, which add the
+time the publication takes. The receipt reports that age for every segment:
+the start of the publishing transaction minus the segment's `staged_at`, and
+whether its largest value is within the bound. The worker starts that
+transaction just before it calls `lakehouse.publish_staged` for the table,
+so its start is the publication's start; the trigger's copy carries it. A
+publish that failed and was tried again shows only the start of the attempt
+that succeeded, and such a run fails anyway. The verdict still follows the
+two earlier, stricter measures: a run that passes them meets the gate's
+bound, and a run that fails them alone does not show the gate's bound was
+missed; read the reported age for that.
+
 The receipt also reports, per publish (one ledger commit), two intervals
 around the stamp the writer puts on the publish's first snapshot
 (`timestamp-ms`). Before that stamp lie the wait for the worker, the claim,
@@ -289,6 +302,17 @@ def publish_durations(ledger_rows):
     spans = {xmin: (commit_ms, start_ms)
              for _, _, commit_ms, xmin, start_ms in ledger_rows if commit_ms is not None}
     return [(commit - start) / 1000.0 for commit, start in sorted(spans.values())]
+
+
+def ages_at_publish_start(ledger_rows):
+    """Seconds from each segment's staging to the start of the transaction
+    that published it: the age the roadmap's gate bounds since 2026-12-24.
+
+    A segment staged by a transaction that began after the publishing one,
+    and committed before its snapshot, has a small negative age.
+    """
+    return [(start_ms - staged_ms) / 1000.0
+            for _, staged_ms, _, _, start_ms in ledger_rows]
 
 
 def around_stamp(ledger_rows, snapshot_ms):
@@ -626,6 +650,7 @@ def main(argv=None):
             f" extract(epoch FROM publish_started) * 1000 FROM public.{RECORD}"))
         lags, without_commit_time = ledger_lags(ledger)
         staged_to_stamp, stamp_to_commit = around_stamp(ledger, snapshot_ms)
+        start_ages = ages_at_publish_start(ledger)
         worst_row = max((r for r in ledger if r[2] is not None),
                         key=lambda r: r[2] - r[1], default=None)
 
@@ -683,6 +708,15 @@ def main(argv=None):
                                  " minus its staged_at (the start of the inserting"
                                  " transaction). Other sessions see the commit some"
                                  " milliseconds after its timestamp; nothing bounds that",
+            "age_at_publish_start": summarize(start_ages),
+            "age_at_publish_start_within_bound": (max(start_ages) <= bound_s
+                                                  if start_ages else None),
+            "age_at_publish_start_method": "for every published segment, the start of the"
+                                           " publishing transaction minus its staged_at."
+                                           " This is the age the roadmap's gate bounds since"
+                                           " 2026-12-24. Reported; the verdict follows the"
+                                           " sampled age and the ledger lag, which add the"
+                                           " publish's duration",
             "worst_lag_staged_at_utc": utc(worst_row[1] / 1000.0) if worst_row else None,
             "publishes": len({r[3] for r in ledger}),
             "publish_duration": summarize(publish_durations(ledger)),
