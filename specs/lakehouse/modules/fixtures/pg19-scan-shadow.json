@@ -1,0 +1,35 @@
+{
+  "evidence": "local runtime",
+  "date": "2026-12-27",
+  "sha256": {
+    "probe.json": "9c3c49654aa06d1202797d705b4d5062b174076570fea65653aef7470b4ed97a",
+    "probe.log": "5006eafac147c26fa225f2ffd7fb3ee999c7ae83264250aad200302092987b38",
+    "probe.py": "80adaa72b64d6dad27f8cd832fa4df592072f40886f803bc529dd284ff81bec3",
+    "probe.c": "f9bd75de092aa9eda46d7c2bd3e2320bde4dcd08a7577e6b51127923bdb758d5",
+    "probe.so": "a739b568942c653eda9dfdf44d56b8e410e067e3cfd578882e235283d47ce014",
+    "scan_shadow": "1f1b64382ea6f95d8e76c8a6a06a55a4361d58a6d43685290404b27bdf27ef6c",
+    "scan_shadow.rs": "f800e04e713fece82f5cbd6c51c195bab4ab7022e9a0f5129088333fafb5ea00"
+  },
+  "extract": [
+    {
+      "pin": 4472353693936935357,
+      "planned": 78910,
+      "actual": 78910.0,
+      "requests": [
+        28,
+        1297381
+      ],
+      "observation": "Upper(78910, Manifest) Exact(2, Manifest) repeat_requests=Absent"
+    },
+    {
+      "pin": 5937529057399860446,
+      "planned": 78919,
+      "actual": 78919.0,
+      "requests": [
+        13,
+        1299119
+      ],
+      "observation": "Upper(78919, Manifest) Exact(3, Manifest) repeat_requests=Absent"
+    }
+  ]
+}

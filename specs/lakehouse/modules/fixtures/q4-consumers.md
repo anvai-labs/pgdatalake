@@ -73,6 +73,9 @@ the guard on. Fields are dimension scan type, loops, local hits plus
 reads at that node, fixture requests and response bytes. Buffer accesses
 are 25 versus 4,425. These are not physical device read counts.
 
+The [PostgreSQL observer](pg19-scan-shadow.md) compares a supplied
+manifest bound with planner rows on the two synthetic inputs.
+
 ## Offline check
 
 ```sh

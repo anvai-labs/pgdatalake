@@ -85,3 +85,20 @@ class Q4Evidence(unittest.TestCase):
             self.assertEqual(scan[:3], ['Seq Scan', 1, 4425])
             self.assertEqual(indexed[3:], [[18, 464614], [17, 481095]][i])
             self.assertEqual(indexed[3:], scan[3:])
+
+    def test_pg19_shadow_extract(self):
+        record = json.loads((FIXTURES / 'pg19-scan-shadow.json').read_text())
+        raw = json.dumps(record['extract']).encode()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         record['sha256']['probe.json'])
+        self.assertEqual(len(record['extract']), 2)
+        for i, row in enumerate(record['extract']):
+            count = [78910, 78919][i]
+            self.assertEqual(row['actual'], count)
+            self.assertEqual(row['planned'], count)
+            self.assertEqual(row['observation'],
+                             f'Upper({count}, Manifest) Exact({i + 2}, Manifest) '
+                             'repeat_requests=Absent')
+            replay = self.data['synthetic'][i]['replay']
+            self.assertEqual(row['requests'], replay[0][2:])
+            self.assertEqual(row['requests'], replay[1][2:])
