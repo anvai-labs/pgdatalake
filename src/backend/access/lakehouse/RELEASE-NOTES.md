@@ -10,9 +10,9 @@ describe each behaviour in full.
 
 ## After #679, without a version step (December 2026)
 
-Nothing to do on an update beyond the new library. The Bloom filter entry
-applies to the stock package (`0.1-fdw`) too; the other two concern managed
-tables.
+Nothing to do on an update beyond the new library. The two Bloom filter
+entries apply to the stock package (`0.1-fdw`) too, the second one for its
+direct writes through foreign tables; the other two concern managed tables.
 
 - **A server stop in builds with assertions is fixed (#684).** In such a
   build these stopped the server when they reached a managed row that is not
@@ -35,6 +35,19 @@ tables.
   that stops early has read the filters before it knows that it will, now
   in one request for each run of neighbouring groups and for up to two
   conditions, within the same 8 MiB for a file.
+- **The writer adds Bloom filters where a table's properties ask for them
+  (#685).** The properties are Iceberg's:
+  `write.parquet.bloom-filter-enabled.column.<name>`, with
+  `write.parquet.bloom-filter-fpp.column.<name>`,
+  `write.parquet.bloom-filter-ndv.column.<name>` and
+  `write.parquet.bloom-filter-max-bytes`. Files written for such a column
+  of type `integer`, `bigint`, `text` or `varchar` then carry filters that
+  let later reads skip row groups. A table without these properties gets
+  the files it got before. Filters make files larger, and a filter above a
+  quarter of its column's compressed data in a row group is left out. A
+  property that cannot be followed (a column the PostgreSQL table does not
+  declare or of another type, a value that is not a number or outside its
+  range) gives a notice, not an error.
 
 ## Extension 0.9 to 0.12 (December 2026)
 
