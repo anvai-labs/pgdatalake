@@ -119,6 +119,9 @@ class ArmDefectTests(unittest.TestCase):
         self.assertIn("validations_skipped", CATALOG_KEYS)
         self.assertIn("lakehouse.validation_max_age", SETTINGS)
 
+    def test_a_receipt_records_the_age_of_data_file_checks(self):
+        self.assertIn("lakehouse.data_validation_max_age", SETTINGS)
+
     def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
         # a planning cycle shares one configuration response (spec 23 §4)
         defect = arm_defect("dynamic", {"catalog_config_gets": 2, "catalog_load_table_gets": 3},
