@@ -1,0 +1,1135 @@
+#!/usr/bin/env python3
+"""R2 mixed run: append, publish and maintenance on staged tables.
+
+The roadmap's R2 gate asks that "a 24-hour mixed append, publish and
+maintenance run ends with no invariant violation". By the owner's decision of
+2026-12-27 the maintenance of this run is a binpack rewrite
+(`lakehouse.rewrite_data_files`) and nothing else: no snapshot expiry and no
+orphan removal. This script is that run and names the invariants it checks.
+
+The workload
+- Writers insert one row per transaction into staged tables with
+  `auto_publish` on, each at a declared rate. Writer w inserts the keys
+  w * 10^9 + n for n = 0, 1, 2, ... with the value 'mix-<key>'.
+- The publisher worker publishes. The script never calls
+  `lakehouse.publish_staged`: every publication of the run is the worker's.
+- Each table is rewritten once per --rewrite-interval, the tables in turn.
+  The rewrite refuses a table with a pending segment (55000) and takes its
+  locks without waiting (55P03), so before a rewrite the script holds that
+  table's writers, waits until the worker has published what is pending (at
+  most the bound and 30 s more), rewrites, and lets the writers go on. The
+  held writers then catch up at no more than twice their rate. The other
+  tables are written and published throughout. So "mixed" here means
+  appends, publications and rewrites interleaved on one server and one
+  worker, and a rewrite that never meets a pending append of its own table.
+
+The invariants. Each has its own verdict in the receipt, with what it does
+not show; the run passes when all pass.
+
+1. rows: no row lost or doubled. At every check the table, read through the
+   extension, holds for each writer the keys 0..m-1 once each, where m lies
+   between the inserts acknowledged when the read began and those started
+   when it ended, and every row carries its value. At the end, with all
+   published, the table and the lake hold exactly the inserted keys; the lake
+   is read by a reader of its own (PyIceberg), not through the extension.
+2. publication_age: the load drill's verdict. For every published segment the
+   start of the publishing transaction minus the segment's `staged_at` is
+   within the table's delay plus one worker sleep, at least one segment was
+   published for each table, and none is unpublished at the end.
+3. rewrite: a rewrite changes no row. With the table's writers held and its
+   ledger empty, the row count and an order-independent checksum of
+   (key, value) are equal before and after, the data-file count does not
+   rise, the call's own answer agrees with the file counts, and every table
+   had at least one rewrite that replaced files.
+4. errors: no insert fails (the specs name no error a plain staged INSERT may
+   retry on), the status view never shows a failed publish, and a rewrite
+   fails only with a state the specs name for it and only until a retry
+   succeeds: 55P03 (a busy writer or publisher), 55000 (a pending segment),
+   40001 (the main moved) and 40003 (an outcome that could not be verified,
+   retried with the same arguments).
+5. ledger: pending work does not grow without bound. At every sample a
+   table's pending segments are at most
+   2 * ceil(2 * rate * (bound + sample interval)), where the inner 2 is the
+   catch-up factor and the outer 2 is an allowance for the time a
+   publication takes, on which the gate sets no bound. Pending bytes and the
+   ledger relation's size are reported and not judged.
+6. memory: the resident size of the publisher worker and of the server's
+   backends is sampled and reported. The specs give no limit, so this
+   invariant reports and decides nothing.
+
+A run also fails when it did not do what it declares: under 95% of the
+declared rate, under 95% of the expected samples or checks, or a failed
+sample or check.
+
+The script refuses to start when a setting would leave an invariant without
+a judgement (see refusals()), when the server does not meet what the load
+drill asks of it (the worker, `track_commit_timestamp`, server-wide
+settings, the worker's role), and when the lake reader cannot read the empty
+tables it has just created.
+
+The lake reader is this file run with --lake-keys by a Python that has
+PyIceberg and can reach the object store: --lake-python names the command
+(default: this interpreter). With the fixture stack the store's endpoint is
+the one inside the stack's network, so the command is usually a container
+run on that network with this file mounted at the same path.
+
+It creates remote tables mixrun.t0..tN (and the namespace if absent), local
+tables mix_run_t0..tN, the wrapper mixrun_wrapper with its server, and the
+record table and trigger mix_run_published, and drops them at the end. If a
+run was killed, drop those by hand. It needs Python 3 and `psql`; the lake
+reader needs PyIceberg with PyArrow.
+
+The ages are an operational distribution over a sustained load, not timing
+samples of a benchmark arm (RULES section 10). The run loads a machine for
+its whole duration: reserve the machine first (RULES section 10.2) and give
+the reservation to the receipt with --reservation-start, --reservation-end
+and --also-ran.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+from publication_load_drill import (MIN_SHARE, Psql, ages_at_publish_start,
+                                    bound_seconds, catalog_prefix, delay_option,
+                                    expected_policy, ledger_lags, literal,
+                                    parse_ledger, publish_durations, rest,
+                                    setting_seconds, settle_seconds,
+                                    sleep_seconds, summarize, utc, within)
+
+NAMESPACE = "mixrun"
+LOCAL_PREFIX = "mix_run_t"
+WRAPPER = "mixrun_wrapper"
+SERVER = "mixrun_srv"
+RECORD = "mix_run_published"
+STRIDE = 10 ** 9                # keys of writer w: w * STRIDE + n
+CATCH_UP = 2                    # a held writer catches up at most this fast
+PUBLISH_ALLOWANCE = 2           # the ledger ceiling's factor for a publication's time
+REWRITE_TRIES = 5
+REWRITE_RETRY_S = 2
+# what the specs name for the rewrite (module 08, "SQL and packaging")
+REWRITE_RETRYABLE = {
+    "55P03": "a busy local writer or publisher",
+    "55000": "a pending staged segment",
+    "40001": "a changed main",
+    "40003": "a commit whose outcome could not be verified; retried with the same inputs",
+}
+REWRITE_DONE = ("replaced", "replayed")
+# process names the side log counts; a name absent here is not looked for
+WATCHED = ("cc1", "cc1plus", "rustc", "cargo", "ninja", "meson", "make", "ld",
+           "clang", "Runner.Worker", "pytest")
+
+DOES_NOT_SHOW = {
+    "rows": "Between two checks a row could be absent and return. The checks read"
+            " through the extension; only the last one is compared with a reader of"
+            " its own. A reader that pinned an older snapshot is not exercised, and"
+            " neither are UPDATE, DELETE, a crash or a restart.",
+    "publication_age": "How long a publication ran: the gate sets no bound on it."
+                       " staged_at is the start of the inserting transaction, which"
+                       " overstates the age a little. Rows inserted while their"
+                       " table's writers were held do not exist, so the time around a"
+                       " rewrite carries fewer segments.",
+    "rewrite": "A rewrite that meets a pending append or a publication of the same"
+               " table: the script holds the table's writers and waits for an empty"
+               " ledger first, because the rewrite refuses otherwise. The checksum"
+               " is of key and value as the extension reads them, not of the files'"
+               " bytes. No snapshot is expired and no file removed, so what a"
+               " rewrite leaves behind is not looked at.",
+    "errors": "Errors the server logged without failing a statement, and publish"
+              " failures that began and cleared between two samples of the status"
+              " view.",
+    "ledger": "Bytes are reported, not judged: the ceiling is in segments. The"
+              " ceiling is the script's own, derived from the rate and the bound;"
+              " the specs state none. Dead rows of the ledger relation are the"
+              " server's autovacuum's to remove; its size is reported.",
+    "memory": "Whether the growth, if any, is a leak: resident size includes shared"
+              " memory a process has touched, and the specs give no limit. Nothing"
+              " is judged.",
+}
+
+
+def key(writer, n):
+    return writer * STRIDE + n
+
+
+def table_of(writer, tables):
+    """The table a writer inserts into: the writers are dealt round."""
+    return writer % tables
+
+
+def checksum(pairs):
+    """Order-independent checksum of (key, value) pairs: the sum over the rows
+    of the first 15 hex digits of md5('<key>:<value>'). CHECKSUM_SQL is the
+    same sum in SQL."""
+    return sum(int(hashlib.md5(f"{k}:{v}".encode()).hexdigest()[:15], 16)
+               for k, v in pairs)
+
+
+CHECKSUM_SQL = ("coalesce(sum(('x' || substr(md5(id::text || ':' || val), 1, 15))"
+                "::bit(60)::bigint::numeric), 0)")
+WRONG_SQL = "count(*) FILTER (WHERE val IS DISTINCT FROM 'mix-' || id)"
+
+
+def ledger_ceiling(rate, bound_s, sample_s):
+    """The most pending segments a table may show at a sample."""
+    return PUBLISH_ALLOWANCE * math.ceil(CATCH_UP * rate * (bound_s + sample_s))
+
+
+def refusals(s):
+    """Why a run with these settings must not start: each reason names an
+    invariant that would be left without a judgement. Empty when it may."""
+    out = []
+    if s["duration_s"] <= 0 or s["rate"] <= 0:
+        return ["the duration and the rate must be positive"]
+    if s["tables"] < 1 or s["writers"] < s["tables"]:
+        out.append("every table needs a writer: --writers must be at least --tables"
+                   " (rows, ledger)")
+    if s["sleep_s"] < 2:
+        out.append("at a worker sleep of one second the bound leaves no time beyond"
+                   " the worker's own floor; set lakehouse.publish_max_lag to 2 or"
+                   " more (publication_age)")
+    if s["duration_s"] < 2 * s["bound_s"]:
+        out.append(f"the run is shorter than twice the bound of {s['bound_s']}s:"
+                   " too few publications to judge (publication_age)")
+    if s["rewrite_interval_s"] <= s["bound_s"] + 30:
+        out.append("a rewrite waits up to the bound and 30 s for an empty ledger;"
+                   " --rewrite-interval must be longer than that (rewrite)")
+    elif s["rewrite_interval_s"] * 2 > s["duration_s"]:
+        out.append("--rewrite-interval is over half the run: a table could end"
+                   " without a rewrite that replaced files (rewrite)")
+    if s["check_interval_s"] * 2 > s["duration_s"]:
+        out.append("--check-interval is over half the run: fewer than two row"
+                   " checks (rows)")
+    if s["sample_interval_s"] > s["bound_s"]:
+        out.append("--sample-interval is longer than the bound: pending work would"
+                   " be sampled less than once per publication (ledger)")
+    if s["rate"] * s["duration_s"] >= STRIDE:
+        out.append(f"a writer would insert {STRIDE} keys or more: the key ranges of"
+                   " two writers would meet (rows)")
+    return out
+
+
+def judge_row_check(check):
+    """One read of one table during the run.
+
+    check: {"table", "writers": {w: (rows, distinct, min_n, max_n)} as read,
+    "bounds": {w: (lo, hi)} for the table's writers, "wrong_values"}.
+    lo is the count of inserts acknowledged before the read began, hi the
+    count started when it ended.
+    """
+    reasons = []
+    name = check["table"]
+    seen = check["writers"]
+    for w in sorted(set(seen) - set(check["bounds"])):
+        reasons.append(f"{name}: rows with keys of writer {w}, which does not write"
+                       " to this table")
+    for w, (lo, hi) in sorted(check["bounds"].items()):
+        rows, distinct, min_n, max_n = seen.get(w, (0, 0, None, None))
+        if rows != distinct:
+            reasons.append(f"{name}: writer {w} has {rows} rows but {distinct}"
+                           " distinct keys (a doubled row)")
+        if distinct and (min_n != 0 or max_n != distinct - 1):
+            reasons.append(f"{name}: writer {w} has {distinct} distinct keys from"
+                           f" {min_n} to {max_n}, not 0 to {distinct - 1} (a lost row)")
+        if not lo <= distinct <= hi:
+            reasons.append(f"{name}: writer {w} has {distinct} keys; {lo} inserts"
+                           f" were acknowledged before the read and {hi} started by"
+                           " its end")
+    if check["wrong_values"]:
+        reasons.append(f"{name}: {check['wrong_values']} rows do not carry their value")
+    return reasons
+
+
+def judge_final_rows(final):
+    """The last read of one table, with nothing pending and no writer running.
+
+    final: {"table", "inserted": {w: n}, "table_side": side, "lake_side": side
+    or None}; a side is {"writers": {w: (rows, distinct, min_n, max_n)},
+    "wrong_values", "rows", "checksum"}.
+    """
+    reasons = []
+    name = final["table"]
+    sides = [("the table", final["table_side"])]
+    if final["lake_side"] is None:
+        reasons.append(f"{name}: the lake was not read")
+    else:
+        sides.append(("the lake", final["lake_side"]))
+    for label, side in sides:
+        exact = {w: (n, n) for w, n in final["inserted"].items()}
+        reasons += [f"{label}: {r}" for r in judge_row_check(
+            {"table": name, "writers": side["writers"], "bounds": exact,
+             "wrong_values": side["wrong_values"]})]
+        if side["rows"] != sum(final["inserted"].values()):
+            reasons.append(f"{label}: {name} has {side['rows']} rows,"
+                           f" {sum(final['inserted'].values())} were inserted")
+    if len(sides) == 2 and (final["table_side"]["checksum"]
+                            != final["lake_side"]["checksum"]):
+        reasons.append(f"{name}: the checksum of the table's rows is not the lake's")
+    return reasons
+
+
+def expected_checks(duration_s, interval_s, tables):
+    """Row checks a run should make: one round per interval after the first,
+    less the one the end of the inserting may cut off."""
+    return max(0, int(duration_s / interval_s) - 1) * tables
+
+
+def judge_rows(checks, finals, expected_checks, check_errors):
+    reasons = []
+    for check in checks:
+        reasons += judge_row_check(check)
+    for final in finals:
+        reasons += judge_final_rows(final)
+    if not finals:
+        reasons.append("no final read was made")
+    if len(checks) < MIN_SHARE * expected_checks:
+        reasons.append(f"only {len(checks)} of about {expected_checks} row checks"
+                       " were made")
+    if check_errors:
+        reasons.append(f"{check_errors} row checks failed to run")
+    return reasons
+
+
+def judge_publication_age(per_table, bound_s):
+    """The load drill's timing verdict, for every table.
+
+    per_table: {name: {"start_ages": [...], "unpublished_at_end": n,
+    "without_commit_time": n, "published_rows": n, "inserted": n}}.
+    """
+    reasons = []
+    for name, t in sorted(per_table.items()):
+        ages = t["start_ages"]
+        if not ages:
+            reasons.append(f"{name}: no segment was published")
+        elif not within(ages, bound_s):
+            reasons.append(f"{name}: a publication started {max(ages):.2f}s after a"
+                           f" segment it took was staged, over the bound of {bound_s}s")
+        if t["unpublished_at_end"]:
+            reasons.append(f"{name}: {t['unpublished_at_end']} segments were still"
+                           " unpublished at the end")
+        if t["without_commit_time"]:
+            reasons.append(f"{name}: {t['without_commit_time']} published segments"
+                           " have no commit time")
+        if t["published_rows"] != t["inserted"]:
+            reasons.append(f"{name}: {t['published_rows']} rows are in published"
+                           f" segments, {t['inserted']} were inserted")
+    return reasons
+
+
+def judge_rewrite(r):
+    """One rewrite that returned an answer.
+
+    r: {"table", "status", "files_in", "files_out", "new_snapshot",
+    "before": (rows, checksum, files), "after": (rows, checksum, files)}.
+    """
+    reasons = []
+    name = r["table"]
+    (rows0, sum0, files0), (rows1, sum1, files1) = r["before"], r["after"]
+    if rows0 != rows1:
+        reasons.append(f"{name}: {rows0} rows before a rewrite, {rows1} after")
+    if sum0 != sum1:
+        reasons.append(f"{name}: the checksum of the rows changed over a rewrite")
+    if files1 > files0:
+        reasons.append(f"{name}: {files0} data files before a rewrite, {files1} after")
+    if r["status"] in REWRITE_DONE:
+        if r["new_snapshot"] is None:
+            reasons.append(f"{name}: a rewrite answered '{r['status']}' without a"
+                           " new snapshot")
+        if not 0 < r["files_out"] < r["files_in"]:
+            reasons.append(f"{name}: a rewrite replaced {r['files_in']} files by"
+                           f" {r['files_out']}")
+        elif files1 != files0 - r["files_in"] + r["files_out"]:
+            reasons.append(f"{name}: a rewrite of {r['files_in']} files into"
+                           f" {r['files_out']} left {files1} of {files0}")
+    elif r["status"] == "noop":
+        if r["new_snapshot"] is not None or files1 != files0:
+            reasons.append(f"{name}: a rewrite answered 'noop' and the table changed")
+    else:
+        reasons.append(f"{name}: a rewrite answered '{r['status']}'")
+    return reasons
+
+
+def judge_rewrites(rewrites, tables, undrained):
+    """Every rewrite, and that every table had one that replaced files.
+
+    undrained: how often a table's ledger was not empty within the bound and
+    30 s after its writers were held, so that no rewrite was tried.
+    """
+    reasons = []
+    for r in rewrites:
+        reasons += judge_rewrite(r)
+    for name in tables:
+        if not any(r["table"] == name and r["status"] in REWRITE_DONE
+                   for r in rewrites):
+            reasons.append(f"{name}: no rewrite replaced files")
+    if undrained:
+        reasons.append(f"{undrained} times a table's ledger was not empty within the"
+                       " bound and 30 s after its writers were held")
+    return reasons
+
+
+def judge_errors(e):
+    """e: {"insert_errors": {sqlstate: n}, "rewrite_errors": {sqlstate: n},
+    "rewrites_given_up": n, "publish_failure_samples": n,
+    "publish_sqlstates": [...], "sample_errors": n}."""
+    reasons = []
+    for state, n in sorted(e["insert_errors"].items()):
+        reasons.append(f"{n} inserts failed with {state}")
+    for state, n in sorted(e["rewrite_errors"].items()):
+        if state not in REWRITE_RETRYABLE:
+            reasons.append(f"{n} rewrites failed with {state}, which the specs do"
+                           " not name for a rewrite")
+    if e["rewrites_given_up"]:
+        reasons.append(f"{e['rewrites_given_up']} rewrites still failed after"
+                       f" {REWRITE_TRIES} tries")
+    if e["publish_failure_samples"]:
+        states = ", ".join(sorted(e["publish_sqlstates"])) or "no state recorded"
+        reasons.append(f"{e['publish_failure_samples']} samples showed a failed"
+                       f" publish ({states})")
+    if e["sample_errors"]:
+        reasons.append(f"{e['sample_errors']} samples failed to run")
+    return reasons
+
+
+def judge_ledger(pending, ceiling, expected_samples):
+    """pending: {table: [pending segments at each sample]}."""
+    reasons = []
+    for name, values in sorted(pending.items()):
+        if len(values) < MIN_SHARE * expected_samples:
+            reasons.append(f"{name}: only {len(values)} of about {expected_samples}"
+                           " samples were taken")
+        if values and max(values) > ceiling:
+            reasons.append(f"{name}: {max(values)} segments were pending at a"
+                           f" sample, over the ceiling of {ceiling}")
+        if values and max(values) <= 0:
+            reasons.append(f"{name}: no sample showed pending work")
+    if not pending:
+        reasons.append("no table was sampled")
+    return reasons
+
+
+def quarters(values):
+    """The maximum of the first and of the last quarter of a series: reported
+    beside the ceiling, to show a drift the ceiling does not catch."""
+    if len(values) < 4:
+        return None
+    q = len(values) // 4
+    return {"first_quarter_max": max(values[:q]), "last_quarter_max": max(values[-q:])}
+
+
+def memory_report(samples):
+    """samples: [{"publisher_kb": n or None, "backends_kb": n}], in time
+    order. Reported only: the specs give no limit."""
+    pub = [s["publisher_kb"] for s in samples if s["publisher_kb"] is not None]
+    back = [s["backends_kb"] for s in samples]
+    if not samples:
+        return {"samples": 0, "note": "the server's processes could not be read"
+                                      " (not on this machine, or not permitted)"}
+    out = {"samples": len(samples),
+           "backends_kb": {"first": back[0], "last": back[-1], "max": max(back)}}
+    if pub:
+        out["publisher_kb"] = {"first": pub[0], "last": pub[-1], "max": max(pub),
+                               **(quarters(pub) or {})}
+    return out
+
+
+def judge_load(inserted, planned, sample_count, expected_samples):
+    reasons = []
+    if inserted < MIN_SHARE * planned:
+        reasons.append(f"{inserted} rows were inserted, under {MIN_SHARE:.0%} of the"
+                       f" {planned} the declared rate gives")
+    if sample_count < MIN_SHARE * expected_samples:
+        reasons.append(f"only {sample_count} of about {expected_samples} samples"
+                       " were taken")
+    return reasons
+
+
+def process_report(counts, samples):
+    """The side log in words that claim no more than it saw."""
+    if not samples:
+        return {"samples": 0, "note": "no process sample was taken"}
+    out = {"samples": samples, "names_looked_for": list(WATCHED), "seen": {}}
+    for name in WATCHED:
+        n = counts.get(name, 0)
+        if n:
+            out["seen"][name] = f"in {n} of {samples} samples"
+    absent = [name for name in WATCHED if not counts.get(name, 0)]
+    out["not_seen"] = f"no process named {', '.join(absent)} in {samples} samples"
+    out["note"] = ("names only, sampled; a process with another name, or one that"
+                   " ran between two samples, is not in this log")
+    return out
+
+
+def verdicts(parts):
+    """parts: {invariant: reasons or None}; None marks one that only reports.
+    Returns the receipt's invariants and the overall verdict."""
+    out = {}
+    for name, reasons in parts.items():
+        entry = {"does_not_show": DOES_NOT_SHOW[name]} if name in DOES_NOT_SHOW else {}
+        if reasons is None:
+            out[name] = {"verdict": "REPORTED, NOT JUDGED", "reasons": [], **entry}
+        else:
+            out[name] = {"verdict": "PASS" if not reasons else "FAIL",
+                         "reasons": reasons, **entry}
+    failed = any(v["verdict"] == "FAIL" for v in out.values())
+    return out, "FAIL" if failed else "PASS"
+
+
+def parse_writers(text):
+    """psql's `writer|rows|distinct|min_n|max_n` lines as a dict."""
+    out = {}
+    for line in text.splitlines():
+        w, rows, distinct, min_n, max_n = (int(x) for x in line.split("|"))
+        out[w] = (rows, distinct, min_n, max_n)
+    return out
+
+
+WRITERS_SQL = (f"SELECT id / {STRIDE}, count(*), count(DISTINCT id),"
+               f" min(id % {STRIDE}), max(id % {STRIDE}) FROM {{table}} GROUP BY 1")
+
+
+def side_of(pairs):
+    """A side of the final comparison from (key, value) pairs."""
+    by_writer = {}
+    wrong = 0
+    for k, v in pairs:
+        by_writer.setdefault(k // STRIDE, []).append(k % STRIDE)
+        wrong += v != f"mix-{k}"
+    return {"writers": {w: (len(ns), len(set(ns)), min(ns), max(ns))
+                        for w, ns in by_writer.items()},
+            "wrong_values": wrong, "rows": len(pairs), "checksum": checksum(pairs)}
+
+
+# ---- the lake reader: this file, run by a Python that has PyIceberg ----
+
+def lake_keys(argv):
+    """Prints, as JSON, a side for each named remote table."""
+    spec = json.loads(argv[0])
+    from pyiceberg.catalog import load_catalog      # only this mode needs it
+    catalog = load_catalog("mixrun", **spec["properties"])
+    out = {}
+    for name in spec["tables"]:
+        rows = catalog.load_table(f"{NAMESPACE}.{name}").scan(
+            selected_fields=("id", "val")).to_arrow()
+        side = side_of(list(zip(rows.column("id").to_pylist(),
+                                rows.column("val").to_pylist())))
+        side["writers"] = {str(w): v for w, v in side["writers"].items()}
+        out[name] = side
+    print(json.dumps(out))
+    return 0
+
+
+def read_lake(command, properties, names):
+    """Runs the lake reader; a dict of sides, or raises RuntimeError."""
+    spec = json.dumps({"properties": properties, "tables": names})
+    done = subprocess.run(command + [os.path.abspath(__file__), "--lake-keys", spec],
+                          capture_output=True, text=True, timeout=3600)
+    if done.returncode != 0:
+        raise RuntimeError("the lake reader failed: " + done.stderr.strip()[-400:])
+    out = json.loads(done.stdout)
+    for side in out.values():
+        side["writers"] = {int(w): tuple(v) for w, v in side["writers"].items()}
+    return out
+
+
+def sqlstate_of(stderr):
+    """The SQLSTATE in psql's message at VERBOSITY=sqlstate, or 'unknown'."""
+    found = re.search(r"(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})\b", stderr)
+    return found.group(1) if found else "unknown"
+
+
+class Sql(Psql):
+    """The drill's psql runner, with the SQLSTATE of a failure."""
+
+    def attempt(self, sql):
+        """(output, None) or (None, sqlstate) of one statement."""
+        done = subprocess.run(
+            self.base + ["-tAq", "-v", "VERBOSITY=sqlstate", "-f", "-"],
+            input=sql, text=True, capture_output=True, env=self.env)
+        if done.returncode == 0:
+            return done.stdout.strip(), None
+        return None, sqlstate_of(done.stderr)
+
+
+def rss_kb(pid):
+    """A postgres process's resident size in kB, or None."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="ascii") as f:
+            if not f.read().startswith("postgres"):
+                return None
+        with open(f"/proc/{pid}/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def watched_now():
+    """The watched names that have a process now, or None off Linux."""
+    seen = set()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name in WATCHED:
+            seen.add(name)
+    return seen
+
+
+def create_remote(uri, prefix, names):
+    """Creates the remote tables; returns whether it created the namespace."""
+    status, _ = rest(uri, "POST", f"/v1/{prefix}/namespaces",
+                     {"namespace": [NAMESPACE], "properties": {}})
+    if status not in (200, 201, 409):
+        raise SystemExit(f"namespace create: HTTP {status}")
+    created_namespace = status != 409
+    made = []
+    for name in names:
+        status, _ = rest(uri, "POST", f"/v1/{prefix}/namespaces/{NAMESPACE}/tables", {
+            "name": name,
+            "schema": {"type": "struct", "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": False},
+                {"id": 2, "name": "val", "type": "string", "required": False}]},
+            "properties": {"format-version": "2"},
+            "write": {"order": {"order-id": 0, "fields": []}}})
+        if status != 200:
+            drop_remote(uri, prefix, made, created_namespace)
+            raise SystemExit(f"create of {NAMESPACE}.{name}: HTTP {status} (409: it"
+                             " exists; another run may be going, or one left it)")
+        made.append(name)
+    return created_namespace
+
+
+def drop_remote(uri, prefix, names, drop_namespace):
+    done = True
+    for name in names:
+        status, _ = rest(uri, "DELETE",
+                         f"/v1/{prefix}/namespaces/{NAMESPACE}/tables/{name}?purge=true")
+        done = done and status in (204, 404)
+    if drop_namespace:
+        status, _ = rest(uri, "DELETE", f"/v1/{prefix}/namespaces/{NAMESPACE}")
+        done = done and status in (204, 404)
+    return done
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--lake-keys"]:
+        return lake_keys(argv[1:])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--duration", type=int, default=24 * 3600,
+                    help="seconds of inserting (default 86400; the trial passes 3600)")
+    ap.add_argument("--tables", type=int, default=2)
+    ap.add_argument("--writers", type=int, default=2,
+                    help="dealt round over the tables (default 2)")
+    ap.add_argument("--rate", type=float, default=2.5,
+                    help="insert transactions per second of each writer (default 2.5)")
+    ap.add_argument("--delay", type=int,
+                    help="publish_max_delay of the run's tables in seconds (default:"
+                         " none, the tables follow the instance)")
+    ap.add_argument("--rewrite-interval", type=int, default=1800,
+                    help="seconds between two rewrites of one table (default 1800)")
+    ap.add_argument("--sample-interval", type=int, default=5,
+                    help="seconds between samples of status, ledger and memory")
+    ap.add_argument("--check-interval", type=int, default=300,
+                    help="seconds between row checks of every table (default 300)")
+    ap.add_argument("--dbname", default=os.environ.get("PGDATABASE", "postgres"))
+    ap.add_argument("--psql", default=os.environ.get("PSQL", "psql"))
+    ap.add_argument("--catalog", default="http://localhost:8181/catalog")
+    ap.add_argument("--s3", default="http://localhost:9000")
+    ap.add_argument("--warehouse", default="smoke")
+    ap.add_argument("--s3-access-key", default="lakehouse-test",
+                    help="the fixture stack's synthetic key")
+    ap.add_argument("--s3-secret-key", default="lakehouse-test-password",
+                    help="the fixture stack's synthetic secret")
+    ap.add_argument("--lake-python", default=sys.executable,
+                    help="the command that runs this file as the lake reader: a"
+                         " Python with PyIceberg that can reach the store")
+    ap.add_argument("--lake-property", action="append", default=[],
+                    help="name=value for PyIceberg's catalog, replacing a default;"
+                         " repeat for each")
+    ap.add_argument("--commit", default="unknown")
+    ap.add_argument("--build", default="unknown",
+                    help="the build type, for the receipt")
+    ap.add_argument("--fixture", action="append", default=[])
+    ap.add_argument("--reservation-start", default="not given",
+                    help="the reservation's start in UTC (RULES section 10.2)")
+    ap.add_argument("--reservation-end", default="not given",
+                    help="its expected end in UTC; the holder corrects it at the end")
+    ap.add_argument("--also-ran", action="append", default=[],
+                    help="what else the holder saw running; repeat for each")
+    ap.add_argument("--receipt", help="write the receipt as JSON to this path; a"
+                                      " .progress file beside it is rewritten at"
+                                      " every row check")
+    args = ap.parse_args(argv)
+    table_delay = delay_option(args.delay)
+
+    db = Sql(args.psql, args.dbname)
+    if db.value("SELECT count(*) FROM pg_stat_activity"
+                " WHERE backend_type = 'lakehouse publisher'"
+                " AND datname = current_database()") == "0":
+        raise SystemExit("no lakehouse publisher worker serves this database")
+    if db.value("SHOW track_commit_timestamp") != "on":
+        raise SystemExit("the run needs track_commit_timestamp = on")
+    version = db.value("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
+    if not version:
+        raise SystemExit("the lakehouse extension is not installed in this database")
+    if db.value("SELECT count(*) FROM pg_stat_activity"
+                " WHERE backend_type = 'lakehouse publisher'"
+                " AND datname = current_database() AND usesysid IS DISTINCT FROM"
+                " (SELECT oid FROM pg_roles WHERE rolname = current_user)") != "0":
+        raise SystemExit("run as the role the publisher worker runs as")
+    instance_delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
+    lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
+    delay_s, delay_source = expected_policy(args.delay, instance_delay_s)
+    bound_s = bound_seconds(delay_s, lag_s, instance_delay_s)
+    settings = {
+        "duration_s": args.duration, "tables": args.tables, "writers": args.writers,
+        "rate": args.rate, "bound_s": bound_s,
+        "sleep_s": sleep_seconds(delay_s, lag_s, instance_delay_s),
+        "rewrite_interval_s": args.rewrite_interval,
+        "sample_interval_s": args.sample_interval,
+        "check_interval_s": args.check_interval,
+    }
+    refused = refusals(settings)
+    if refused:
+        raise SystemExit("the run would leave an invariant unjudged:\n  "
+                         + "\n  ".join(refused))
+
+    names = [f"t{i}" for i in range(args.tables)]
+    local = {name: f"{LOCAL_PREFIX}{i}" for i, name in enumerate(names)}
+    writers_of = {name: [w for w in range(args.writers)
+                         if table_of(w, args.tables) == i]
+                  for i, name in enumerate(names)}
+    per_table_rate = {name: args.rate * len(ws) for name, ws in writers_of.items()}
+    ceiling = ledger_ceiling(max(per_table_rate.values()), bound_s,
+                             args.sample_interval)
+    properties = {"type": "rest", "uri": args.catalog, "warehouse": args.warehouse,
+                  "s3.endpoint": args.s3, "s3.access-key-id": args.s3_access_key,
+                  "s3.secret-access-key": args.s3_secret_key}
+    for item in args.lake_property:
+        name, _, value = item.partition("=")
+        properties[name] = value
+    lake_command = shlex.split(args.lake_python)
+
+    prefix = catalog_prefix(args.catalog, args.warehouse)
+    created_namespace = create_remote(args.catalog, prefix, names)
+    created_sql = False
+    try:
+        try:
+            empty = read_lake(lake_command, properties, names)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+            raise SystemExit("the lake reader cannot read the new tables, so the last"
+                             f" comparison could not be made (rows): {err}")
+        if sorted(empty) != sorted(names) or any(s["rows"] for s in empty.values()):
+            raise SystemExit("the lake reader did not return the new tables empty")
+        ddl = [f"""
+            CREATE FOREIGN DATA WRAPPER {WRAPPER}
+                HANDLER lakehouse.lakehouse_fdw_handler;
+            CREATE SERVER {SERVER} FOREIGN DATA WRAPPER {WRAPPER}
+                OPTIONS (endpoint {literal(args.catalog)},
+                         warehouse {literal(args.warehouse)},
+                         s3_endpoint {literal(args.s3)});
+            CREATE USER MAPPING FOR CURRENT_USER SERVER {SERVER}
+                OPTIONS (s3_access_key {literal(args.s3_access_key)},
+                         s3_secret_key {literal(args.s3_secret_key)});
+            CREATE TABLE public.{RECORD} (relid oid, snapshot_id bigint,
+                staged_at timestamptz, row_count bigint,
+                publish_started timestamptz DEFAULT now());
+            CREATE FUNCTION public.{RECORD}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF OLD.relid IN (SELECT c.oid FROM pg_catalog.pg_class c
+                                  WHERE c.relnamespace = 'public'::regnamespace
+                                    AND c.relname LIKE '{LOCAL_PREFIX}%') THEN
+                    INSERT INTO public.{RECORD} VALUES (OLD.relid,
+                        OLD.published_snapshot_id, OLD.staged_at, OLD.row_count);
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER {RECORD} AFTER DELETE ON lakehouse.lakehouse_delta_segments
+                FOR EACH ROW WHEN (OLD.published) EXECUTE FUNCTION public.{RECORD}();
+        """]
+        for name in names:
+            ddl.append(f"""
+                CREATE TABLE {local[name]} (id bigint, val text) USING lakehouse
+                    WITH (write_mode = 'staged', auto_publish = 'on'{table_delay});
+                SELECT lakehouse.attach_table('{local[name]}'::regclass,
+                    '{NAMESPACE}.{name}', '{SERVER}');
+            """)
+        db.run("".join(ddl))
+        created_sql = True
+        for name in names:
+            policy = db.value(
+                "SELECT extract(epoch FROM max_delay)::bigint, max_delay_source"
+                f" FROM lakehouse.publish_policy('{local[name]}'::regclass)").split("|")
+            if policy != [str(delay_s), delay_source]:
+                raise SystemExit(f"{local[name]} has the delay {policy[0] or 'off'}"
+                                 f" from '{policy[1]}', not {delay_s} from"
+                                 f" '{delay_source}'")
+        settle_s = settle_seconds(delay_s, lag_s, instance_delay_s)
+        time.sleep(settle_s)
+
+        lock = threading.Lock()
+        stop = threading.Event()        # the end of the inserting
+        done = threading.Event()        # the end of the sampling
+        hold = {name: threading.Event() for name in names}
+        idle = {w: threading.Event() for w in range(args.writers)}
+        acked = [0] * args.writers      # inserts acknowledged
+        begun = [0] * args.writers      # inserts started
+        insert_errors, rewrite_errors = {}, {}
+        counters = {"rewrites_given_up": 0, "undrained": 0, "sample_errors": 0,
+                    "check_errors": 0, "publish_failure_samples": 0,
+                    "process_samples": 0, "samples": 0}
+        publish_sqlstates, process_counts = set(), {}
+        pending = {name: [] for name in names}
+        pending_bytes = {name: [] for name in names}
+        ledger_size, loads, memory, checks, rewrites = [], [], [], [], []
+        period = 1.0 / args.rate
+        t0 = time.monotonic()
+        started = time.time()
+        end_at = t0 + args.duration
+
+        def writer(w):
+            name = names[table_of(w, args.tables)]
+            n, last = 0, 0.0
+            while not stop.is_set():
+                if hold[name].is_set():
+                    idle[w].set()
+                    time.sleep(0.2)
+                    continue
+                idle[w].clear()
+                # behind its schedule a writer runs at most CATCH_UP times its rate
+                due = max(t0 + n * period, last + period / CATCH_UP)
+                if due >= end_at:
+                    break
+                now = time.monotonic()
+                if due > now:
+                    stop.wait(due - now)
+                    continue
+                with lock:
+                    begun[w] = n + 1
+                last = time.monotonic()
+                _, state = db.attempt(f"INSERT INTO {local[name]} VALUES"
+                                      f" ({key(w, n)}, 'mix-{key(w, n)}')")
+                with lock:
+                    if state is None:
+                        acked[w] = n + 1
+                    else:
+                        insert_errors[state] = insert_errors.get(state, 0) + 1
+                n += 1
+            idle[w].set()
+
+        def pending_of(name):
+            return int(db.value("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+                                f" WHERE relid = '{local[name]}'::regclass"
+                                " AND NOT published"))
+
+        def sampler():
+            next_at = time.monotonic()
+            while not done.is_set():
+                try:
+                    out = db.value(
+                        "SELECT c.relname, s.pending_segments, s.pending_bytes,"
+                        " s.consecutive_failures, coalesce(s.last_error_sqlstate, '')"
+                        " FROM lakehouse.publication_status s JOIN pg_class c"
+                        " ON c.oid = s.relation"
+                        f" WHERE c.relname LIKE '{LOCAL_PREFIX}%'")
+                    for line in out.splitlines():
+                        rel, segs, size, fails, state = line.split("|")
+                        name = "t" + rel[len(LOCAL_PREFIX):]
+                        pending[name].append(int(segs))
+                        pending_bytes[name].append(int(size))
+                        if int(fails):
+                            counters["publish_failure_samples"] += 1
+                            publish_sqlstates.add(state or "none")
+                    ledger_size.append(int(db.value(
+                        "SELECT pg_total_relation_size("
+                        "'lakehouse.lakehouse_delta_segments')")))
+                    pids = [line.split("|") for line in db.value(
+                        "SELECT pid, backend_type FROM pg_stat_activity").splitlines()]
+                    sizes = [(kind, rss_kb(pid)) for pid, kind in pids]
+                    if any(size is not None for _, size in sizes):
+                        memory.append({
+                            "publisher_kb": max((size for kind, size in sizes
+                                                 if kind == "lakehouse publisher"
+                                                 and size is not None), default=None),
+                            "backends_kb": sum(size for _, size in sizes
+                                               if size is not None)})
+                    counters["samples"] += 1
+                except (subprocess.CalledProcessError, ValueError, KeyError):
+                    counters["sample_errors"] += 1
+                try:
+                    with open("/proc/loadavg", encoding="ascii") as f:
+                        loads.append(float(f.read().split()[0]))
+                except (OSError, ValueError):
+                    pass
+                seen = watched_now()
+                if seen is not None:
+                    counters["process_samples"] += 1
+                    for name in seen:
+                        process_counts[name] = process_counts.get(name, 0) + 1
+                next_at += args.sample_interval
+                done.wait(max(0.0, next_at - time.monotonic()))
+
+        def write_progress():
+            if args.receipt:
+                with lock:
+                    state = {"started_utc": utc(started), "now_utc": utc(time.time()),
+                             "acked": list(acked), "row_checks": len(checks),
+                             "rewrites": len(rewrites), "insert_errors": insert_errors,
+                             "rewrite_errors": rewrite_errors, **counters}
+                tmp = args.receipt + ".progress.tmp"
+                with open(tmp, "w", encoding="utf-8") as out:
+                    out.write(json.dumps(state, indent=2) + "\n")
+                os.replace(tmp, args.receipt + ".progress")
+
+        def checker():
+            next_at = time.monotonic() + args.check_interval
+            while not stop.wait(max(0.0, next_at - time.monotonic())):
+                for name in names:
+                    with lock:
+                        lo = {w: acked[w] for w in writers_of[name]}
+                    try:
+                        out = db.value(
+                            WRITERS_SQL.format(table=local[name]) + ";"
+                            f" SELECT {WRONG_SQL} FROM {local[name]}")
+                    except subprocess.CalledProcessError:
+                        counters["check_errors"] += 1
+                        continue
+                    with lock:
+                        hi = {w: begun[w] for w in writers_of[name]}
+                    lines = out.splitlines()
+                    checks.append({"table": name,
+                                   "writers": parse_writers("\n".join(lines[:-1])),
+                                   "bounds": {w: (lo[w], hi[w]) for w in lo},
+                                   "wrong_values": int(lines[-1])})
+                write_progress()
+                next_at += args.check_interval
+
+        def fingerprint(name):
+            rows, total = db.value(f"SELECT count(*), {CHECKSUM_SQL}"
+                                   f" FROM {local[name]}").split("|")
+            pin, files = db.value("SELECT snapshot_id_resolved, file_count FROM"
+                                  f" lakehouse.table_health('{local[name]}')").split("|")
+            return (int(rows), int(total), int(files)), int(pin)
+
+        def rewrite(name):
+            hold[name].set()
+            try:
+                limit = time.monotonic() + 30
+                while not all(idle[w].is_set() for w in writers_of[name]):
+                    if time.monotonic() > limit:
+                        break
+                    time.sleep(0.2)
+                limit = time.monotonic() + bound_s + 30
+                while pending_of(name):
+                    if time.monotonic() > limit or stop.is_set():
+                        counters["undrained"] += not stop.is_set()
+                        return
+                    time.sleep(1)
+                for attempt in range(REWRITE_TRIES):
+                    before, pin = fingerprint(name)
+                    out, state = db.attempt(
+                        "SELECT status, files_in, files_out, coalesce(new_snapshot::text,"
+                        " '') FROM lakehouse.rewrite_data_files("
+                        f"'{local[name]}', snapshot_id => {pin}, dry_run => false)")
+                    if state is None:
+                        after, _ = fingerprint(name)
+                        status, files_in, files_out, new = out.split("|")
+                        rewrites.append({
+                            "table": name, "status": status, "files_in": int(files_in),
+                            "files_out": int(files_out),
+                            "new_snapshot": int(new) if new else None,
+                            "before": before, "after": after,
+                            "at_utc": utc(time.time())})
+                        return
+                    with lock:
+                        rewrite_errors[state] = rewrite_errors.get(state, 0) + 1
+                    if state not in REWRITE_RETRYABLE:
+                        return
+                    time.sleep(REWRITE_RETRY_S)
+                counters["rewrites_given_up"] += 1
+            except (subprocess.CalledProcessError, ValueError):
+                with lock:
+                    rewrite_errors["unknown"] = rewrite_errors.get("unknown", 0) + 1
+            finally:
+                hold[name].clear()
+
+        def maintainer():
+            step = args.rewrite_interval / len(names)
+            turn = 0
+            next_at = time.monotonic() + step
+            while not stop.wait(max(0.0, next_at - time.monotonic())):
+                rewrite(names[turn % len(names)])
+                turn += 1
+                next_at += step
+
+        threads = [threading.Thread(target=writer, args=(w,), daemon=True)
+                   for w in range(args.writers)]
+        others = [threading.Thread(target=f, daemon=True)
+                  for f in (sampler, checker, maintainer)]
+        for t in threads + others:
+            t.start()
+        for t in threads:
+            t.join()
+        stop.set()
+        insert_seconds = time.monotonic() - t0
+        others[1].join(timeout=600)
+        others[2].join(timeout=bound_s + 600)
+
+        drain_limit = time.monotonic() + bound_s + 30
+        while time.monotonic() < drain_limit:
+            if not any(pending_of(name) for name in names):
+                break
+            time.sleep(1)
+        drain_seconds = time.monotonic() - t0 - insert_seconds
+        done.set()
+        others[0].join(timeout=60)
+
+        try:
+            lake = read_lake(lake_command, properties, names)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+            print(f"the last lake read failed: {err}", file=sys.stderr)
+            lake = {}
+        finals, per_table, timing = [], {}, {}
+        for name in names:
+            inserted = {w: acked[w] for w in writers_of[name]}
+            rows, total = db.value(f"SELECT count(*), {CHECKSUM_SQL}"
+                                   f" FROM {local[name]}").split("|")
+            finals.append({
+                "table": name, "inserted": inserted, "lake_side": lake.get(name),
+                "table_side": {
+                    "writers": parse_writers(db.value(
+                        WRITERS_SQL.format(table=local[name]))),
+                    "wrong_values": int(db.value(
+                        f"SELECT {WRONG_SQL} FROM {local[name]}")),
+                    "rows": int(rows), "checksum": int(total)}})
+            ledger = parse_ledger(db.value(
+                "SELECT snapshot_id, extract(epoch FROM staged_at) * 1000,"
+                " extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000, xmin,"
+                f" extract(epoch FROM publish_started) * 1000 FROM public.{RECORD}"
+                f" WHERE relid = '{local[name]}'::regclass"))
+            lags, without = ledger_lags(ledger)
+            ages = ages_at_publish_start(ledger)
+            per_table[name] = {
+                "start_ages": ages, "unpublished_at_end": pending_of(name),
+                "without_commit_time": without, "inserted": sum(inserted.values()),
+                "published_rows": int(db.value(
+                    f"SELECT coalesce(sum(row_count), 0) FROM public.{RECORD}"
+                    f" WHERE relid = '{local[name]}'::regclass"))}
+            timing[name] = {
+                "age_at_publish_start": summarize(ages),
+                "age_at_publish_start_within_bound": within(ages, bound_s),
+                "ledger_lag": summarize(lags),
+                "publish_duration": summarize(publish_durations(ledger)),
+                "publishes": len({r[3] for r in ledger}),
+                "pending_segments_max": max(pending[name], default=None),
+                "pending_bytes_max": max(pending_bytes[name], default=None),
+                "pending_segments_drift": quarters(pending[name]),
+                "rows_inserted": sum(inserted.values()),
+                "rewrites": [r for r in rewrites if r["table"] == name]}
+
+        total_seconds = insert_seconds + drain_seconds
+        expected_samples = int(total_seconds / args.sample_interval)
+        planned = int(args.rate * args.duration) * args.writers
+        invariants, verdict = verdicts({
+            "rows": judge_rows(checks, finals,
+                               expected_checks(args.duration, args.check_interval,
+                                               len(names)),
+                               counters["check_errors"]),
+            "publication_age": judge_publication_age(per_table, bound_s),
+            "rewrite": judge_rewrites(rewrites, names, counters["undrained"]),
+            "errors": judge_errors({
+                "insert_errors": insert_errors, "rewrite_errors": rewrite_errors,
+                "rewrites_given_up": counters["rewrites_given_up"],
+                "publish_failure_samples": counters["publish_failure_samples"],
+                "publish_sqlstates": publish_sqlstates,
+                "sample_errors": counters["sample_errors"]}),
+            "ledger": judge_ledger(pending, ceiling, expected_samples),
+            "memory": None,
+            "declared_load": judge_load(sum(acked), planned, counters["samples"],
+                                        expected_samples),
+        })
+        receipt = {
+            "run": "mixed append, publish and rewrite run (R2 gate)",
+            "evidence": "local runtime against the emulator fixture stack"
+                        " (RULES section 10)",
+            "commit": args.commit, "build": args.build,
+            "assertions": db.value("SHOW debug_assertions"),
+            "server_version": db.value("SHOW server_version"),
+            "extension_version": version, "fixtures": args.fixture,
+            "started_utc": utc(started), "ended_utc": utc(time.time()),
+            "reservation": {"start_utc": args.reservation_start,
+                            "end_utc": args.reservation_end,
+                            "also_ran": args.also_ran},
+            "settings": {**settings, "publish_max_delay_s": delay_s,
+                         "publish_max_delay_source": delay_source,
+                         "instance_publish_max_delay_s": instance_delay_s,
+                         "publish_max_lag_s": lag_s,
+                         "waited_before_first_insert_s": settle_s,
+                         "maintenance": "lakehouse.rewrite_data_files, binpack, the"
+                                        " call's defaults; no expiry, no orphan removal"},
+            "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay"
+                          " if on))",
+            "ledger_ceiling_segments": ceiling,
+            "ledger_ceiling_rule": f"{PUBLISH_ALLOWANCE} * ceil({CATCH_UP} * a table's"
+                                   " rate * (bound + sample interval))",
+            "load": {"rows_inserted": sum(acked), "rows_planned": planned,
+                     "insert_seconds": round(insert_seconds, 1),
+                     "drain_seconds": round(drain_seconds, 1)},
+            "errors_counted": {
+                "insert": insert_errors, "rewrite": rewrite_errors,
+                "rewrite_states_the_specs_name": REWRITE_RETRYABLE,
+                "insert_states_the_specs_name": "none"},
+            "tables": timing,
+            "row_checks": len(checks),
+            "samples": counters["samples"],
+            "ledger_relation_bytes": ({"first": ledger_size[0], "last": ledger_size[-1],
+                                       "max": max(ledger_size)} if ledger_size else None),
+            "memory": memory_report(memory),
+            "host_load_1min": ({"min": min(loads), "max": max(loads)} if loads
+                               else "not available on this platform"),
+            "processes": process_report(process_counts, counters["process_samples"]),
+            "lake_read_method": "PyIceberg, a scan of each remote table at its"
+                                " current snapshot, run once after the drain",
+            "invariants": invariants,
+            "verdict": verdict,
+        }
+        text = json.dumps(receipt, indent=2)
+        print(text)
+        if args.receipt:
+            with open(args.receipt, "w", encoding="utf-8") as out:
+                out.write(text + "\n")
+        return 0 if verdict == "PASS" else 1
+    finally:
+        if created_sql:
+            try:
+                db.run("".join(f"DROP TABLE IF EXISTS {local[name]};" for name in names)
+                       + f" DROP FOREIGN DATA WRAPPER IF EXISTS {WRAPPER} CASCADE;"
+                       f" DROP FUNCTION IF EXISTS public.{RECORD}() CASCADE;"
+                       f" DROP TABLE IF EXISTS public.{RECORD}")
+            except subprocess.CalledProcessError:
+                print("cleanup: could not drop the run's SQL objects", file=sys.stderr)
+        if not drop_remote(args.catalog, prefix, names, created_namespace):
+            print("cleanup: could not drop the run's remote tables or namespace",
+                  file=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
