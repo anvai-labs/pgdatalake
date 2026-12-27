@@ -113,8 +113,14 @@ The [first comparison](../../../scripts/perf/join_strata.py)
 tests whether sampling each file can catch matches a prefix misses.
 [Tests](../../../scripts/perf/test_join_strata.py) cover clusters,
 unequal weights, duplicates, NULL, sparse overlap and refusal.
-The historical catalog-sales declines remain unresolved. Require
-pinned per-file keys and complete build domains before judging them.
+The [SF10 replay][sample] produced estimates at all 16 seeds on both
+catalog-sales date joins. The equal-budget prefix missed 26 of 32
+cases. The tests check scope rejection, duplicate keys, sample sizes,
+exact counts and the archived comparison. These are known pins.
+Keep gate 1 open for independent layouts, uncertainty and acquisition
+and refresh costs. No PostgreSQL hook or default changes.
+
+[sample]: 08d-join-cardinality.md#catalog-sales-date-keys-at-sf10
 
 ## Cumulative work arithmetic
 
