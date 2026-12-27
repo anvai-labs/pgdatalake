@@ -34,15 +34,20 @@ def shape(plan):
     return dict(features=features, shape=sha256(json.dumps(topology).encode()).hexdigest())
 
 
-def analysis(record, entry, arm):
-    """Keep the sweep's separate ANALYZE apart from timed execution samples."""
+def analysis(record, entry, arm, *, planning=False):
+    """Separate planning features, ANALYZE labels and timed samples."""
     if arm not in entry:
         return dict(status="missing")
     sample = entry[arm]
     if entry.get("pair") == "DIGEST_MISMATCH" or sample["status"] != "ok":
         return dict(status="excluded")
+    if planning and not sample.get("document"):
+        return dict(status="no_document")
     if sample["sql_sha256"] != record["sql_sha256"]:
         raise ValueError("sweep SQL mismatch")
+    if planning:
+        root, = sample["document"]
+        return dict(status="captured", **shape(root["Plan"]))
     document = sample.get("analyze", {}).get("document")
     if not document:
         return dict(status="no_document")
@@ -163,13 +168,15 @@ def inventory():
 def attach(records, data, arm):
     sweep = json.loads(data)
     receipt = sweep["receipt"]
-    if receipt["pass"] not in ("pair", "diagnostic") or arm not in receipt["arms"]:
-        raise ValueError("expected a pair or diagnostic sweep with the named arm")
+    if receipt["pass"] not in ("plan", "pair", "diagnostic") or arm not in receipt["arms"]:
+        raise ValueError("expected a plan, pair or diagnostic sweep with the named arm")
+    planning = receipt["pass"] == "plan"
     digest = sha256(data).hexdigest()
     for record in records:
         entry = sweep["queries"].get(str(record["ordinal"]), {})
-        record["analysis"] = dict(receipt_sha256=digest, arm=arm,
-                                  **analysis(record, entry, arm))
+        result = analysis(record, entry, arm, planning=planning)
+        record["planning" if planning else "analysis"] = dict(
+            receipt_sha256=digest, arm=arm, **result)
 
 
 if __name__ == "__main__":

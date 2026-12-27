@@ -484,6 +484,9 @@ class _FakeArm:
             for k, v in self.plan_catalog.items():
                 self._catalog[k] += v
             self._last = [("Foreign Scan on store_sales  (cost=0.00..1.00 rows=10 width=4)",)]
+            if "FORMAT JSON" in sql:
+                scan = {"Node Type": "Foreign Scan", "Relation Name": "store_sales"}
+                self._last = [([{"Plan": {"Node Type": "Gather", "Plans": [scan]}}],)]
         elif sql == "SELECT current_setting('lakehouse.stats_source')":
             self._last = [(self.reported_source,)]
         elif sql.startswith("EXPLAIN (ANALYZE"):
@@ -770,6 +773,22 @@ class MeasureAndPairTests(unittest.TestCase):
             for rec in (explain_plan_arm(arm, "SELECT 1", 900), measure(arm, "SELECT 1", _opts())):
                 self.assertIn("expired", rec["status"])
                 self.assertIsNone(rec["cost_origin"])
+
+    def test_plan_capture_uses_the_metered_explain_and_checks_nested_scans(self):
+        sql = "SELECT 1"
+        for catalog, expected in ((None, "ok"), ({}, "ARM_INVALID")):
+            arm = _FakeArm("cold", "dynamic", plan_catalog=catalog)
+            rec = explain_plan_arm(arm, sql, 90, capture=True)
+            self.assertTrue(rec["status"].startswith(expected), rec)
+            self.assertEqual(rec["sql_sha256"], hashlib.sha256(sql.encode()).hexdigest())
+            self.assertEqual(rec["document"][0]["Plan"]["Node Type"], "Gather")
+            self.assertEqual(rec["origin"]["whole_gets"], 3)
+            self.assertEqual(arm.query_executions, 0)
+            self.assertEqual(len(arm.log), 1)
+            self.assertNotIn("ANALYZE", arm.log[0][2])
+        plain = explain_plan_arm(_FakeArm("warm", "dynamic"), sql, 90)
+        self.assertNotIn("document", plain)
+        self.assertNotIn("sql_sha256", plain)
 
     def test_explain_plan_arm_checks_catalog_proof_and_session_stats_source(self):
         good = _FakeArm("cold", "dynamic")

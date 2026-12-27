@@ -89,3 +89,28 @@ class Shapes(unittest.TestCase):
         attach(records, data, "base")
         self.assertEqual(records[3]["analysis"]["status"], "excluded")
         self.assertEqual(records[0]["analysis"]["status"], "missing")
+
+    def test_plan_only_index_has_no_execution_labels(self):
+        from sf10_shapes import attach
+
+        records = inventory()
+        node = {"Node Type": "Foreign Scan", "Plan Rows": 10, "Plan Width": 5,
+                "Relation Name": "private", "Total Cost": 7, "Filter": "private"}
+        rec = dict(status="ok", document=[{"Plan": node}], sql_sha256=records[0]["sql_sha256"])
+        sweep = {"receipt": {"pass": "plan", "arms": {"cold": {}, "warm": {}}},
+                 "queries": {"1": {"cold": rec, "warm": {"status": "ARM_INVALID"}}}}
+        attach(records, json.dumps(sweep).encode(), "cold")
+        result = records[0]["planning"]
+        self.assertEqual(result["features"], plan_features(node))
+        self.assertNotIn("analysis", records[0])
+        self.assertNotIn("labels", result)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(records[1]["planning"]["status"], "missing")
+        attach(records, json.dumps(sweep).encode(), "warm")
+        self.assertEqual(records[0]["planning"]["status"], "excluded")
+        rec["sql_sha256"] = "wrong"
+        with self.assertRaises(ValueError):
+            attach(records, json.dumps(sweep).encode(), "cold")
+        sweep["queries"]["1"]["cold"] = {"status": "ok"}
+        attach(records, json.dumps(sweep).encode(), "cold")
+        self.assertEqual(records[0]["planning"]["status"], "no_document")

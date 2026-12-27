@@ -682,6 +682,28 @@ and Reader continues to consume only authorized, completed bounds.
   original SQL on PG and translated SQL on DuckDB. Only report normalized
   example rows when both engines reproduce their measured digests.
   Normalized examples may hide type differences. Retain typed digests.
+* For a fresh plan inventory use `--pass plan --capture-plan` on
+  [the PostgreSQL sweep](../../../scripts/perf/tpcds_sweep.py).
+  Give one arm. Set the statistics source and declare the check
+  separately, for example
+  `--arm 'probe|lakehouse.stats_source=dynamic|source=dynamic'`.
+  Check all 24 table bindings and snapshots before a full pass.
+  The 22-table [fixture](../../../scripts/perf/tpcds/ddl.sql)
+  lacks `inventory` and `ship_mode`.
+  * Save verbose JSON with settings from the same metered EXPLAIN,
+    once per statement in a new backend (`cold`) and once in a
+    shared backend (`warm`). These labels describe connection reuse.
+    They make no assertion about caches. No ANALYZE or second
+    planning call is needed for capture. Keep all raw output private.
+  * Pass the final receipt to
+    [the index](../../../scripts/perf/sf10_shapes.py) with
+    `--sweep` and either `--arm cold` or `--arm warm`. Use a separate
+    index per arm. The `planning` field records the receipt digest
+    and status. It includes features only for successful captures
+    with matching SQL. Keep failures, missing queries and absent
+    documents distinct. Check coverage explicitly before scheduling
+    executions. Preserve per-query settings and planning ledgers in
+    the source receipt. These plans supply no execution labels.
 * `--capture-plan` on PG pair and diagnostic passes adds VERBOSE and
   SETTINGS to the existing separate ANALYZE with BUFFERS, saving the full
   JSON array in `analyze.document` on success. Keep the output private.
