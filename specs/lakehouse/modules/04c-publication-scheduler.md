@@ -320,7 +320,8 @@ within the table's delay plus one worker sleep. *(Superseded 2026-12-24: the
 roadmap's gate now bounds a commit's age when its publication starts. This
 section and the drill keep the earlier measure, which adds the publication's
 duration and is the stricter one.)* *(Superseded 2026-12-27 for the drill's
-verdict: the second note of that date below.)* *(2026-12-27: since
+verdict: the note below that says "the drill's verdict judges that
+age".)* *(2026-12-27: since
 2026-12-25 the drill records the start of each publishing transaction and reports each publish's
 duration (the note of that date below). Since this date it also reports, in
 `age_at_publish_start`, a summary of the published segments' ages at that
