@@ -307,7 +307,7 @@ and says nothing of pending work.
 | 2 | **Landed.** The two rules and the computed sleep, with `publish_max_delay` and `publish_target_bytes`. No SQL object changes. | [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh): a small table coalesces, a table over the target by the sum of its segments publishes at once, a row waits to its deadline, and a segment committed during a slow cycle is taken right after it. |
 | 3 | **Landed.** `lakehouse.publisher_state`, backoff and `lakehouse.publication_status`, in extension 0.6. | The same fixture: a failing table is retried 2, 4 and 8 seconds apart while a healthy one beside it publishes at its deadline; the view shows pending work, the last failure and the retry time, by `SELECT` privilege; a manual publish ends a backoff. |
 | 4 | **Landed** (#597). The PyIceberg read of a staged append ([staged-publish-check.sh](../../../src/test/lakehouse/fixtures/staged-publish-check.sh)) runs in CI, and its worker guard is corrected. | The `fork-tests` CI job: it proves the guard refuses beside a worker, then runs the fixture. |
-| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. *(2026-12-27: its verdict judges each segment's age at the start of its publication; see [the load drill](#the-load-drill).)* | [The load drill](#the-load-drill) and its four receipts, two of them failures. |
+| 5 | **Landed.** The R2 load drill: inserts at a declared rate for ten minutes, sampling `oldest_age` each second and computing each segment's lag from the ledger. *(2026-12-27: its verdict judges each segment's age at the start of its publication; see [the load drill](#the-load-drill).)* | [The load drill](#the-load-drill) and its four receipts, two of them failures. *(2026-12-27: and two receipts under the verdict of that date, both passes, from a machine that was not quiet throughout.)* |
 
 Each slice updates this table when it lands.
 
@@ -338,7 +338,10 @@ bound plus 30 s after the last insert: a last publication still running then
 fails the run for its unpublished segments. That limit is the drill's own,
 not a miss of the bound. What this section says below about the two measures, the four
 receipts and their verdicts describes the drill as it was until this date.
-No receipt under the new verdict exists yet.)* The table's delay is its own
+No receipt under the new verdict exists yet.)* *(Superseded 2026-12-27: two
+receipts under the new verdict exist; see
+[the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)*
+The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
 after the one before than `publish_max_lag`, the instance's delay if that is
@@ -511,6 +514,59 @@ roadmap's R2 gate still owes on such a table cannot be run until that path
 has a scheduler. Whether the item waits for it or leaves the gate is the
 owner's decision and is not made here.)*
 
+### Receipts under the verdict of 2026-12-27
+
+Two runs were made on 2026-12-27 with the drill of that date, whose verdict
+judges a segment's age at the start of its publication. They are
+local-runtime evidence against the emulator fixture stack
+([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
+of `07b40b7b4f6` with extension 0.13, at 5 rows a second for 600 seconds
+(3,000 rows, one segment each). The catalog and the object store ran as
+containers on the same workstation; each receipt names their images by
+digest.
+
+| Run | Bound | Age at publication start, median / p95 / p99 / max | Publications, longest | Sampled age, max | Ledger lag, max | Load | Verdict |
+|---|---|---|---|---|---|---|---|
+| Delay 60 s, sleep 30 s, the defaults ([receipt](fixtures/publication-load-drill-defaults-2026-12-27-receipt.json)) | 90 s | 30.57 s / 57.6 s / 60.0 s / 61.0 s | 10, 0.10 s | 60.85 s | 61.08 s | 0.41 to 6.95 | Pass |
+| Delay 5 s, sleep 5 s ([receipt](fixtures/publication-load-drill-tight-2026-12-27-receipt.json)) | 10 s | 2.98 s / 5.68 s / 5.94 s / 6.01 s | 102, 0.15 s | 6.03 s | 6.10 s | 0.41 to 9.12 | Pass |
+
+In both runs every one of the 3,000 segments was published and has an age
+at its publication's start, nothing was unpublished at the end, and the two
+earlier measures were within the bound as well.
+
+**The machine was not quiet throughout.** The runs were made under one
+reservation of the workstation
+([RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)),
+from 17:27:08 to 17:47:22 UTC: the default run from 17:27:08 to 17:37:15 and
+the other from 17:37:15 to 17:47:22. The three other sessions known to the
+reserving session confirmed that they had paused before the first run
+started. A side log sampled the machine's load and its build processes
+every 10 seconds, 61 samples a run:
+
+- During the default run, 12 samples in a row, from 17:32:20 to 17:34:10
+  UTC, show a build that was not the reserving session's: `ninja -j8`, a
+  `cargo build --locked --release` and compiler processes, up to 18
+  processes in a sample. The one-minute load in those samples was 0.87 to
+  6.95.
+- During the other run, 5 samples in a row, from 17:40:56 to 17:41:36 UTC,
+  show a `cargo test --locked --offline` with compiler and linker
+  processes, up to 21 in a sample. The one-minute load in those samples was
+  2.64 to 9.12.
+- These builds were not started by the reserving session; their origin was
+  not established.
+- One of the reserving session's own agents ran a few seconds of shell
+  syntax checks on a script during the reservation.
+
+So the quiet condition did not hold in 17 of the 122 samples, about 3 of
+the 20 minutes. Whether these two receipts stand for the gate's run on a quiet
+machine, or a repeat is needed, is the owner's decision and is not made
+here.
+
+Not shown by these receipts: a release build, a cloud catalog or store, a
+store on another machine, more than one table, a rate other than 5 rows a
+second, a sleep under 5 s, and an independent read of the remote table (the
+read-back is through the extension's reader).
+
 *(2026-12-27, the owner's decisions of that day: that drill leaves the R2
 gate until the bound path has a scheduler. The run on a quiet machine stays
 owed, at a delay of 60 s with a sleep of 30 s and at a delay of 5 s with a
@@ -552,6 +608,12 @@ Cases 8, 9 and 12 are cases F to I of
 [publisher-deadline-check.sh](../../../src/test/lakehouse/fixtures/publisher-deadline-check.sh).
 
 ## Superseded
+
+On 2026-12-27 "No receipt under the new verdict exists yet" and "No receipt
+holds the new field yet" stopped holding: two receipts of that date hold the
+field and were judged by the new verdict
+([the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27)).
+The machine was not quiet throughout those runs.
 
 On 2026-12-27 "The drill's verdict and the four receipts keep the earlier
 measure" and "Its verdict still judges the two earlier measures" stopped
