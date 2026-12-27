@@ -64,13 +64,18 @@ publishing transaction to its commit. Reported, not judged.
 
 Since 2026-12-24 the roadmap's gate bounds a commit's age when the
 publication that takes it starts, not the two measures above, which add the
-time the publication takes. The receipt reports that age for every segment:
-the start of the publishing transaction minus the segment's `staged_at`, and
-whether its largest value is within the bound. The worker starts that
+time the publication takes. The receipt reports a summary of that age over
+the published segments (count, median, percentiles, maximum): the start of
+the publishing transaction minus the segment's `staged_at`, which is the
+start of the inserting transaction, so a segment staged while the publish
+was already open has a small negative age. It also says whether the largest
+value is within the bound, and how many segments were still unpublished at
+the end, which that answer does not cover. The worker starts that
 transaction just before it calls `lakehouse.publish_staged` for the table,
 so its start is the publication's start; the trigger's copy carries it. A
 publish that failed and was tried again shows only the start of the attempt
-that succeeded, and such a run fails anyway. The verdict still follows the
+that succeeded, so the reported age is then no smaller than at the first
+attempt. The verdict still follows the
 two earlier, stricter measures: a run that passes them meets the gate's
 bound, and a run that fails them alone does not show the gate's bound was
 missed; read the reported age for that.
@@ -313,6 +318,32 @@ def ages_at_publish_start(ledger_rows):
     """
     return [(start_ms - staged_ms) / 1000.0
             for _, staged_ms, _, _, start_ms in ledger_rows]
+
+
+def age_at_start_report(ledger_rows, run):
+    """The receipt's fields on the age at a publication's start.
+
+    `run` is what judge() reads: its bound is the one the verdict uses, and
+    its count of segments unpublished at the end says what the answer on the
+    bound leaves out.
+    """
+    ages = ages_at_publish_start(ledger_rows)
+    return {
+        "age_at_publish_start": summarize(ages),
+        "age_at_publish_start_within_bound": (max(ages) <= run["bound_s"]
+                                              if ages else None),
+        "age_at_publish_start_segments_not_covered": run["unpublished_at_end"],
+        "age_at_publish_start_method": "a summary over published segments only: the start"
+                                       " of the publishing transaction minus the segment's"
+                                       " staged_at, which is the start of the inserting"
+                                       " transaction, so an age can be slightly negative."
+                                       " Segments still unpublished at the end have no"
+                                       " such age; their count is beside the answer on"
+                                       " the bound. This is the age the roadmap's gate"
+                                       " bounds since 2026-12-24. Reported; the verdict"
+                                       " follows the sampled age and the ledger lag, which"
+                                       " add the publish's duration",
+    }
 
 
 def around_stamp(ledger_rows, snapshot_ms):
@@ -650,7 +681,6 @@ def main(argv=None):
             f" extract(epoch FROM publish_started) * 1000 FROM public.{RECORD}"))
         lags, without_commit_time = ledger_lags(ledger)
         staged_to_stamp, stamp_to_commit = around_stamp(ledger, snapshot_ms)
-        start_ages = ages_at_publish_start(ledger)
         worst_row = max((r for r in ledger if r[2] is not None),
                         key=lambda r: r[2] - r[1], default=None)
 
@@ -708,15 +738,7 @@ def main(argv=None):
                                  " minus its staged_at (the start of the inserting"
                                  " transaction). Other sessions see the commit some"
                                  " milliseconds after its timestamp; nothing bounds that",
-            "age_at_publish_start": summarize(start_ages),
-            "age_at_publish_start_within_bound": (max(start_ages) <= bound_s
-                                                  if start_ages else None),
-            "age_at_publish_start_method": "for every published segment, the start of the"
-                                           " publishing transaction minus its staged_at."
-                                           " This is the age the roadmap's gate bounds since"
-                                           " 2026-12-24. Reported; the verdict follows the"
-                                           " sampled age and the ledger lag, which add the"
-                                           " publish's duration",
+            **age_at_start_report(ledger, run),
             "worst_lag_staged_at_utc": utc(worst_row[1] / 1000.0) if worst_row else None,
             "publishes": len({r[3] for r in ledger}),
             "publish_duration": summarize(publish_durations(ledger)),
