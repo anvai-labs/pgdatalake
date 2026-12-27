@@ -20,6 +20,8 @@ struct Options {
     parquet_row_group_size: Option<u64>,
     parquet_row_group_rows: Option<u64>,
     parquet_compression: Option<String>,
+    parquet_bloom_columns: Option<Vec<String>>,
+    parquet_bloom_fpp: Option<f64>,
     default_target_file_size: Option<u64>,
     default_parquet_row_group_size: Option<u64>,
     default_parquet_row_group_rows: Option<u64>,
@@ -91,9 +93,12 @@ impl WritePolicy {
         )
     }
 
-    /// What files of this schema will not have although the table asks for it.
-    #[must_use]
-    pub fn notices(&self, schema: &arrow::datatypes::Schema) -> Vec<String> {
+    /// What files of this schema will not have although a table property asks
+    /// for it.
+    ///
+    /// # Errors
+    /// When a local option asks for it.
+    pub fn notices(&self, schema: &arrow::datatypes::Schema) -> Result<Vec<String>, String> {
         self.blooms.notices(schema)
     }
 
@@ -145,7 +150,12 @@ impl WritePolicy {
             group_bytes: group_bytes.min(target_bytes),
             group_rows: group_rows as usize,
             codec,
-            blooms: Arc::new(Blooms::resolve(properties, rows)),
+            blooms: Arc::new(Blooms::resolve(
+                properties,
+                rows,
+                opts.parquet_bloom_columns.as_deref(),
+                opts.parquet_bloom_fpp,
+            )?),
         })
     }
 }

@@ -1,5 +1,5 @@
-//! Bloom filters a table asks for by its Iceberg properties (05e). None are
-//! written unless a column is named.
+//! Bloom filters a table asks for by its local options or its Iceberg
+//! properties (05e). None are written unless a column is named.
 use anvai_io_plan::parquet::bloom_filter_pays;
 use arrow::datatypes::{DataType, Field, Schema};
 use parquet::bloom_filter::Sbbf;
@@ -20,6 +20,8 @@ const MAX_BYTES: &str = "write.parquet.bloom-filter-max-bytes";
 const ADAPTIVE: &str = "write.parquet.bloom-filter-adaptive-enabled";
 
 const DEFAULT_FPP: f64 = 0.01;
+const LEAST_FPP: f64 = 0.0001;
+const MOST_FPP: f64 = 0.1;
 const LARGEST: u32 = 1 << 20;
 
 /// Filters stay in memory until their file ends. This many bytes per file,
@@ -36,6 +38,8 @@ struct Bloom {
 #[derive(Debug, Default)]
 pub(crate) struct Blooms {
     columns: BTreeMap<String, Bloom>,
+    /// The columns come from the local option, which has to be followed.
+    local: bool,
     max_bytes: u32,
     notices: Vec<String>,
 }
@@ -73,9 +77,58 @@ fn number(
 }
 
 impl Blooms {
-    pub(crate) fn resolve(properties: &BTreeMap<String, String>, group_rows: u32) -> Self {
-        let mut found = Self::default();
+    /// Field by field: a local list of columns replaces the one of the
+    /// properties, and a local rate that of every column.
+    pub(crate) fn resolve(
+        properties: &BTreeMap<String, String>,
+        group_rows: u32,
+        local_columns: Option<&[String]>,
+        local_fpp: Option<f64>,
+    ) -> Result<Self, String> {
+        if local_fpp.is_some_and(|fpp| !(LEAST_FPP..=MOST_FPP).contains(&fpp)) {
+            return Err("invalid parquet_bloom_fpp".into());
+        }
+        let mut found = Self {
+            local: local_columns.is_some(),
+            ..Self::default()
+        };
         let notices = &mut found.notices;
+        let columns = match local_columns {
+            Some(columns) => columns.iter().map(String::as_str).collect(),
+            None => Self::enabled(properties, notices),
+        };
+        for column in columns {
+            let rows = f64::from(group_rows);
+            let fpp = local_fpp.unwrap_or_else(|| {
+                let key = format!("{FPP}{column}");
+                number(properties, &key, DEFAULT_FPP, LEAST_FPP, MOST_FPP, notices)
+            });
+            let ndv = format!("{NDV}{column}");
+            let ndv = number(properties, &ndv, rows, 1.0, rows, notices) as u64;
+            found.columns.insert(column.to_owned(), Bloom { fpp, ndv });
+        }
+        if found.columns.is_empty() {
+            return Ok(found);
+        }
+        let largest = f64::from(LARGEST);
+        found.max_bytes = number(properties, MAX_BYTES, largest, 32.0, largest, notices) as u32;
+        if properties
+            .get(ADAPTIVE)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        {
+            notices.push(format!(
+                "table property \"{ADAPTIVE}\" has no effect, each filter is fitted to its values"
+            ));
+        }
+        Ok(found)
+    }
+
+    /// The columns whose properties ask for a filter.
+    fn enabled<'a>(
+        properties: &'a BTreeMap<String, String>,
+        notices: &mut Vec<String>,
+    ) -> Vec<&'a str> {
+        let mut columns = Vec::new();
         for (key, value) in properties {
             let Some(column) = key.strip_prefix(ENABLED) else {
                 continue;
@@ -90,27 +143,9 @@ impl Blooms {
                     continue;
                 }
             }
-            let rows = f64::from(group_rows);
-            let fpp = format!("{FPP}{column}");
-            let fpp = number(properties, &fpp, DEFAULT_FPP, 0.0001, 0.1, notices);
-            let ndv = format!("{NDV}{column}");
-            let ndv = number(properties, &ndv, rows, 1.0, rows, notices) as u64;
-            found.columns.insert(column.to_owned(), Bloom { fpp, ndv });
+            columns.push(column);
         }
-        if found.columns.is_empty() {
-            return found;
-        }
-        let largest = f64::from(LARGEST);
-        found.max_bytes = number(properties, MAX_BYTES, largest, 32.0, largest, notices) as u32;
-        if properties
-            .get(ADAPTIVE)
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
-        {
-            notices.push(format!(
-                "table property \"{ADAPTIVE}\" has no effect, each filter is fitted to its values"
-            ));
-        }
-        found
+        columns
     }
 
     fn of(&self, field: &Field) -> Option<&Bloom> {
@@ -126,8 +161,9 @@ impl Blooms {
         schema.fields().iter().any(|field| self.of(field).is_some())
     }
 
-    /// What this writer does not do as the properties say, for this schema.
-    pub(crate) fn notices(&self, schema: &Schema) -> Vec<String> {
+    /// What this writer does not do as the properties say, for this schema. An
+    /// error for the local option.
+    pub(crate) fn notices(&self, schema: &Schema) -> Result<Vec<String>, String> {
         let mut notices = self.notices.clone();
         for column in self.columns.keys() {
             let reason = match schema.fields().iter().find(|field| field.name() == column) {
@@ -136,11 +172,14 @@ impl Blooms {
                 Some(field) if self.of(field).is_none() => "names a column of another type",
                 Some(_) => continue,
             };
+            if self.local {
+                return Err(format!("parquet_bloom_columns: \"{column}\" {reason}"));
+            }
             notices.push(format!(
                 "table property \"{ENABLED}{column}\" {reason}, writing no Bloom filter"
             ));
         }
-        notices
+        Ok(notices)
     }
 
     /// Part of the identity of a rewrite. Empty without filters.

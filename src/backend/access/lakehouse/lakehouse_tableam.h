@@ -60,7 +60,7 @@ extern const char *lakehouse_reloptions_option(Datum reloptions, const char *nam
  * row's write_mode (0.13) is not here: lakehouse_table_row_write_mode reads
  * it alone, for every scan.
  */
-#define LAKEHOUSE_NUM_WRITER_SETTINGS 4
+#define LAKEHOUSE_NUM_WRITER_SETTINGS 6
 extern const char *const lakehouse_writer_setting_names[LAKEHOUSE_NUM_WRITER_SETTINGS];
 
 typedef struct LakehouseTableSettings

@@ -238,7 +238,7 @@ fn a_property_names_a_column_exactly() {
         ("enabled.column.MiXed", "true"),
         ("enabled.column.größe \"1\"", "true"),
     ]);
-    assert_eq!(asked.notices(&batch.schema()), Vec::<String>::new());
+    assert_eq!(asked.notices(&batch.schema()), Ok(Vec::new()));
     let files = encode(&asked, &batch);
     let has = names.map(|name| filters(&files[0], name)[0].is_some());
     assert_eq!(has, [true, true, false, true]);
@@ -270,7 +270,7 @@ fn a_filter_keeps_to_the_bytes_and_rates_asked_for() {
 #[test]
 fn what_is_not_done_is_told() {
     let schema = rows(0, 1).schema();
-    let told = |entries: &[(&str, &str)]| policy(entries).notices(&schema);
+    let told = |entries: &[(&str, &str)]| policy(entries).notices(&schema).unwrap();
     assert_eq!(told(&[]), Vec::<String>::new());
     assert_eq!(told(&ALL[..5]), Vec::<String>::new());
     // Without a filter the other properties ask for nothing.
@@ -321,6 +321,75 @@ fn what_is_not_done_is_told() {
             matches!(&found[..], [one] if one.contains(part)),
             "{found:?}"
         );
+    }
+}
+
+/// The policy of local options beside table properties.
+fn local(options: &str, entries: &[(&str, &str)]) -> Result<WritePolicy, String> {
+    let json = format!(r#"{{"parquet_row_group_rows":{ROWS}{options}}}"#);
+    WritePolicy::resolve(&json, &properties(entries))
+}
+
+#[test]
+fn a_local_option_goes_before_the_property_of_its_field() {
+    let batch = rows(0, ROWS);
+    let sizes = |options: &str, entries: &[(&str, &str)]| {
+        let asked = local(options, entries).unwrap();
+        assert_eq!(asked.notices(&batch.schema()), Ok(Vec::new()), "{options}");
+        let files = encode(&asked, &batch);
+        ["wide", "text"].map(|name| {
+            let filter = filters(&files[0], name).remove(0);
+            filter.map(|filter| filter.num_blocks() * 32)
+        })
+    };
+    let text = r#","parquet_bloom_columns":["text"]"#;
+    let rate = r#","parquet_bloom_fpp":0.1"#;
+    let both = format!("{text}{rate}");
+    let wide = ("enabled.column.wide", "true");
+    assert_eq!(sizes(text, &[]), [None, Some(64 << 10)]);
+    assert_eq!(sizes(&both, &[]), [None, Some(32 << 10)]);
+    // The list replaces that of the properties, also what they say wrongly.
+    let wrong = [
+        wide,
+        ("enabled.column.gone", "true"),
+        ("enabled.column.day", "yes"),
+    ];
+    assert_eq!(sizes(text, &wrong), [None, Some(64 << 10)]);
+    // Each other field still comes from its property.
+    let fields = [("fpp.column.text", "0.1"), ("max-bytes", "32")];
+    assert_eq!(sizes(text, &fields[..1]), [None, Some(32 << 10)]);
+    assert_eq!(sizes(text, &fields), [None, Some(32)]);
+    assert_eq!(
+        sizes(text, &[("ndv.column.text", "100")]),
+        [None, Some(128)]
+    );
+    // The local rate is that of every column, and asks for none itself.
+    assert_eq!(sizes(rate, &[]), [None, None]);
+    let rated = [wide, ("fpp.column.wide", "nonsense")];
+    let alone = sizes("", &[wide])[0].unwrap();
+    assert_eq!(sizes(rate, &rated), [Some(alone / 2), None]);
+}
+
+#[test]
+fn a_local_option_that_cannot_be_followed_is_an_error() {
+    let schema = rows(0, 1).schema();
+    for (column, part) in [
+        ("day", "names a column of another type"),
+        ("gone", "names no column declared here"),
+    ] {
+        let options = format!(r#","parquet_bloom_columns":["text","{column}"]"#);
+        let asked = local(&options, &[]).unwrap();
+        let error = asked.notices(&schema).unwrap_err();
+        assert_eq!(error, format!("parquet_bloom_columns: \"{column}\" {part}"));
+        assert_eq!(GroupWriter::new(schema.clone(), asked).err(), Some(error));
+    }
+    for rate in ["0.00009", "0.11", "0", "-1"] {
+        let options = format!(r#","parquet_bloom_fpp":{rate}"#);
+        assert!(local(&options, &[]).is_err(), "{rate}");
+    }
+    for rate in ["0.0001", "0.1"] {
+        let options = format!(r#","parquet_bloom_fpp":{rate}"#);
+        assert!(local(&options, &[]).is_ok(), "{rate}");
     }
 }
 

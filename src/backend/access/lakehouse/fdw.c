@@ -47,8 +47,11 @@
 #include "miscadmin.h"
 #include "access/parallel.h"
 #include "port/atomics.h"
+#include "utils/builtins.h"
 #include "utils/injection_point.h"
+#include "utils/json.h"
 #include "utils/rel.h"
+#include "utils/varlena.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_collation.h"
@@ -134,6 +137,8 @@ static const LakehouseOptSpec lakehouse_opt_specs[] = {
 	{"parquet_compression", LOPT_TABLE},
 	{"parquet_row_group_size", LOPT_TABLE},
 	{"parquet_row_group_rows", LOPT_TABLE},
+	{"parquet_bloom_columns", LOPT_TABLE},
+	{"parquet_bloom_fpp", LOPT_TABLE},
 };
 
 /*
@@ -183,6 +188,52 @@ lakehouse_writer_guc_init(void)
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 }
 
+/* The names in a parquet_bloom_columns, written as SQL identifiers. */
+static List *
+bloom_column_names(const char *value)
+{
+	List	   *names;
+
+	if (!SplitIdentifierString(pstrdup(value), ',', &names) || names == NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid parquet_bloom_columns \"%s\"", value),
+				 errhint("Give column names separated by commas, in double quotes where SQL needs them.")));
+	return names;
+}
+
+/*
+ * The part of an option's check that needs the table: each column that is to
+ * have a Bloom filter exists and has a type whose stored bytes are what an
+ * equality compares.  That leaves out char(n), which is stored with padding
+ * that PostgreSQL ignores.  Column DDL can make a valid option invalid, so the
+ * writer asks again.
+ */
+void
+lakehouse_check_write_option_columns(Oid relid, const char *key, const char *value)
+{
+	if (strcmp(key, "parquet_bloom_columns") != 0)
+		return;
+	foreach_ptr(char, name, bloom_column_names(value))
+	{
+		AttrNumber	attnum = get_attnum(relid, name);
+		Oid			type;
+
+		if (attnum <= 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_COLUMN),
+					 errmsg("parquet_bloom_columns names column \"%s\", which table \"%s\" does not have",
+							name, get_rel_name(relid))));
+		type = get_atttype(relid, attnum);
+		if (type != INT4OID && type != INT8OID && type != TEXTOID && type != VARCHAROID)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("parquet_bloom_columns names column \"%s\" of type %s",
+							name, format_type_be(type)),
+					 errhint("A Bloom filter can be written for integer, bigint, text and varchar columns.")));
+	}
+}
+
 /*
  * Check at DDL and again at use, including for a wrapper created without
  * our validator. Byte sizes use pg_size_bytes so that 4GB and 4294967296
@@ -213,6 +264,42 @@ lakehouse_write_option(const char *key, const char *value, StringInfo policy)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("invalid parquet_compression \"%s\"", value),
 				 errhint("Use zstd, snappy or uncompressed.")));
+	}
+	if (strcmp(key, "parquet_bloom_columns") == 0)
+	{
+		const char *separator = "";
+		List	   *names = bloom_column_names(value);
+
+		if (policy == NULL)
+			return true;
+		appendStringInfoString(policy, ",\"parquet_bloom_columns\":[");
+		foreach_ptr(char, name, names)
+		{
+			appendStringInfoString(policy, separator);
+			escape_json(policy, pg_server_to_any(name, strlen(name), PG_UTF8));
+			separator = ",";
+		}
+		appendStringInfoChar(policy, ']');
+		return true;
+	}
+	if (strcmp(key, "parquet_bloom_fpp") == 0)
+	{
+		char	   *end;
+		double		rate = strtod(value, &end);
+
+		/* strtod alone would take a space, a sign, nan and hexadecimal */
+		if (((value[0] < '0' || value[0] > '9') && value[0] != '.') ||
+			value[strspn(value, "0123456789.eE+-")] != '\0' || *end != '\0')
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid parquet_bloom_fpp \"%s\"", value)));
+		if (!(rate >= 0.0001 && rate <= 0.1))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("parquet_bloom_fpp must be between 0.0001 and 0.1")));
+		if (policy != NULL)
+			appendStringInfo(policy, ",\"parquet_bloom_fpp\":%.17g", rate);
+		return true;
 	}
 	if (strcmp(key, "target_file_size") == 0)
 	{
@@ -354,13 +441,14 @@ lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int6
 
 		if (target_override > 0 && strcmp(def->defname, "target_file_size") == 0)
 			continue;
-		lakehouse_write_option(def->defname, defGetString(def), &policy);
+		if (lakehouse_write_option(def->defname, defGetString(def), &policy))
+			lakehouse_check_write_option_columns(relid, def->defname, defGetString(def));
 	}
 #ifndef LAKEHOUSE_STOCK_FDW
 
 	/*
-	 * A managed table's row can hold the same four (extension 0.12).  The
-	 * table's option wins, so the row gives only what no option set.
+	 * A managed table's row can hold the same options.  The table's option
+	 * wins, so the row gives only what no option set.
 	 */
 	if (!foreign_table)
 	{
@@ -381,8 +469,10 @@ lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int6
 				if (strcmp(lfirst_node(DefElem, lc)->defname, name) == 0)
 					option_set = true;
 			}
-			if (!option_set)
-				lakehouse_write_option(name, settings.writer[i], &policy);
+			if (option_set)
+				continue;
+			lakehouse_write_option(name, settings.writer[i], &policy);
+			lakehouse_check_write_option_columns(relid, name, settings.writer[i]);
 		}
 	}
 #endif
