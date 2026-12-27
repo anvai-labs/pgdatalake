@@ -1,21 +1,24 @@
 """Unit checks for the offline, fixture-only PostgreSQL scan comparison."""
+import json
 import unittest
+from zipfile import ZipFile
 
 from scan_projection_shadow import origin_work, reader_work, shadow, width_demand
 
 
 class ProjectionShadow(unittest.TestCase):
     def test_equal_host_costs_split_by_physical_projection(self):
-        # (input rows, relation oid) are supplied by the fixture.
-        tables = {"columns": (2048, 42)}
-        plan = [{"Node Type": "Foreign Scan", "Relation Name": "columns", "Total Cost": 251.2}]
+        # (input rows, relation oid, snapshot) are supplied by the fixture.
+        tables = {"columns": (2048, 42, 501)}
+        plan = [{"Node Type": "Foreign Scan", "Relation Name": "columns",
+                 "Plan Rows": 2048, "Total Cost": 251.2}]
         self.assertEqual(shadow(plan, [(19300, 42, 501)], tables, 8192)["shadow"], 81.2)
         self.assertEqual(shadow(plan, [(99, 42, 501)], tables, 8192)["shadow"], 61.2)
 
     def test_one_pass_per_planned_scan_never_per_consumer_loop(self):
-        tables = {"t": (20, 2)}
+        tables = {"t": (40, 2, 501)}
         node = {"Node Type": "Foreign Scan", "Relation Name": "t", "Total Cost": 11,
-                "Actual Loops": 9}
+                "Plan Rows": 40, "Actual Loops": 9}
         plan = [node, node, {"Node Type": "CTE Scan", "Actual Loops": 20}]
         report = shadow(plan, [(8193, 2, 501), (0, 2, 501)], tables, 8192)
         self.assertEqual(report["projected"], 8193)
@@ -54,3 +57,54 @@ class ProjectionShadow(unittest.TestCase):
         self.assertEqual(width_demand(wide, 3, skip_head=True),
                          dict(catalog=1, catalog_bytes=40, get=18, head=0, bytes=330,
                               data_get=15, data_head=0, payload=300))
+
+    def test_separate_pins_and_per_scan_cost_check(self):
+        tables = {"sales": (28800991, 12, 4463670873295696396),
+                  "store": (102, 13, 2947563152956253264)}
+        scans = [{"Node Type": "Foreign Scan", "Relation Name": name,
+                  "Plan Rows": rows, "Total Cost": cost}
+                 for name, rows, cost in (("sales", 28800991, 3600114.78), ("store", 102, 12.55))]
+        evidence = [(8192, 13, tables["store"][2]), (8193, 12, tables["sales"][2])]
+        report = shadow(scans, evidence, tables, 8192)
+        self.assertEqual(report["blocks"], 3)
+        self.assertEqual(report["pages"], 288010)
+        swapped = [(size, oid, evidence[1 - i][2]) for i, (size, oid, _) in enumerate(evidence)]
+        self.assertIsNone(shadow(scans, swapped, tables, 8192))
+        # The historical store cost disagrees with the controlled page term.
+        # A compensating error on another scan must not hide that.
+        scans[1]["Total Cost"] = 32.55
+        scans[0]["Total Cost"] -= 20
+        self.assertIsNone(shadow(scans, evidence, tables, 8192))
+
+    def test_sf10_projection_pilot(self):
+        from sf10_shapes import FIXTURES, REPLAY, inventory
+
+        pilot = json.loads((FIXTURES / "sf10-projection.json").read_bytes())
+        index = {r["ordinal"]: r for r in inventory()}
+        with ZipFile(REPLAY) as archive:
+            pins = json.loads(archive.read("manifest.json"))["scales"]["sf10"]["pins"]
+            controls = {r["query"]: r for r in map(json.loads,
+                        archive.read("sf10/executions.jsonl").splitlines())
+                        if r["arm"] == "hash_control"}
+        tables = {name: (p["physical_rows"], oid, int(p["snapshot_id"]))
+                  for oid, (name, p) in enumerate(pins.items(), 1)}
+        self.assertEqual([r["ordinal"] for r in pilot["runs"]], [18, 28])
+        for run in pilot["runs"]:
+            q = run["ordinal"]
+            self.assertEqual(run["sql_sha256"], index[q]["sql_sha256"])
+            self.assertEqual(run["typed_digest"], controls[q]["typed_digest"])
+            self.assertEqual([s["level"] for s in run["samples"]],
+                             ["warning", "debug1", "debug1", "warning"])
+            nodes = []
+            for name, rows, cost in run["scans"]:
+                nodes.append({"Node Type": "Foreign Scan", "Relation Name": name,
+                              "Plan Rows": rows, "Total Cost": cost})
+            evidence = [(size, tables[name][1], int(pin))
+                        for name, pin, sizes in run["projection"] for size in sizes]
+            self.assertEqual(shadow(nodes, evidence, tables, int(pilot["settings"]["block_size"])),
+                             run["score"])
+            self.assertEqual(sum(pins[n]["file_count"] for n, *_ in run["scans"]),
+                             run["opened"])
+            self.assertEqual(run["scan_loops"], len(nodes))
+            self.assertEqual(run["execution"]["range_bytes"] + run["execution"]["whole_bytes"],
+                             run["body_bytes"])

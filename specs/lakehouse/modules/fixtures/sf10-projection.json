@@ -1,0 +1,99 @@
+{
+  "source": "e68090cb272a18ee223b353f7ac36d2ab2f3ccac",
+  "lakehouse_so_sha256": "e2d486c22d4bbcaae1bfaf6b059d6234d0610211efc63eda483e57632ba1d993",
+  "settings": {"block_size": "8192", "cpu_operator_cost": "0.0025", "jit": "off", "lakehouse.cache_enabled": "off", "lakehouse.file_open_concurrency": "1", "lakehouse.join_key_pruning": "off", "lakehouse.nestloop_guard": "on", "lakehouse.parallel_small_ranges": "off", "lakehouse.plan_rows_max": "1e+12", "lakehouse.plan_rows_scale": "1", "lakehouse.read_coalescing": "on", "lakehouse.read_window_growth": "budgeted", "lakehouse.reuse_scope": "statement", "lakehouse.rowgroup_pruning": "on", "lakehouse.skip_file_head": "on", "lakehouse.stats_source": "dynamic", "lakehouse.telemetry": "on", "lakehouse.telemetry_plan_rows": "on", "lakehouse.telemetry_storage_attempts": "on", "max_parallel_workers_per_gather": "0", "plan_cache_mode": "force_generic_plan", "statement_timeout": "120000", "work_mem": "65536"},
+  "planning": {"head_gets": 0, "range_bytes": 0, "range_gets": 0, "stream_bytes": 0, "stream_gets": 0, "whole_bytes": 186266, "whole_gets": 25, "catalog_config": 1, "catalog_table": 6},
+  "shape": "538d52098b048b26b177d370f3709711f03ec10f3db7b2d9ae21b164a27b15c7",
+  "runs": [
+    {
+      "ordinal": 18,
+      "sql_sha256": "ad8206951f60811a0d2f5357f94afbda02757645fa1b06e0b2e0e92080ea720b",
+      "plan_fingerprint": "d150ce6e3ae719afe8e76b0c1424ecb179625f2e6fdad2c0f5a55276286abc94",
+      "typed_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "result_rows": 0,
+      "scans": [
+        ["store_sales", 28800991, 3600114.77],
+        ["date_dim", 91, 7302.27],
+        ["catalog_sales", 14401261, 1800151.52],
+        ["date_dim", 273, 7306.82],
+        ["store_returns", 2875432, 359425.8],
+        ["date_dim", 273, 7306.82],
+        ["store", 102, 12.55],
+        ["item", 102000, 12750.0]
+      ],
+      "hash_joins": [
+        [3, 1, 0],
+        [4, 1, 0],
+        [5, 1, 0],
+        [6, 34264, 803599],
+        [11, 1, 17],
+        [12, 53552, 1594247],
+        [17, 10371, 404102]
+      ],
+      "execution": {"head_gets": 0, "range_bytes": 255237113, "range_gets": 824, "stream_bytes": 0, "stream_gets": 0, "whole_bytes": 202430, "whole_gets": 29, "catalog_config": 0, "catalog_table": 6},
+      "body_bytes": 255439543,
+      "scan_loops": 8,
+      "opened": 139,
+      "score": {"blocks": 30890, "pages": 463986, "projected": 253011743, "host": 5794370.55, "shadow": 1463410.55, "scans": 8},
+      "projection": [
+        ["catalog_sales", "1016580327535227548", [66553328]],
+        ["date_dim", "4331476042592330844", [217084, 217084, 217084]],
+        ["item", "3689458578731196815", [3985181]],
+        ["store", "2947563152956253264", [445]],
+        ["store_returns", "6174734757306391082", [32905949]],
+        ["store_sales", "4463670873295696396", [148915588]]
+      ],
+      "samples": [
+        {"start": "2026-12-27T17:37:40.643202+00:00", "level": "warning", "explain_ms": 162.145, "elapsed_s": 34.410223, "load1": [0.90625, 0.716796875]},
+        {"start": "2026-12-27T17:38:15.230758+00:00", "level": "debug1", "explain_ms": 134.896, "elapsed_s": 34.722915, "load1": [0.716796875, 0.9521484375]},
+        {"start": "2026-12-27T17:42:30.397146+00:00", "level": "debug1", "explain_ms": 131.071, "elapsed_s": 34.054002, "load1": [4.4599609375, 2.83984375]},
+        {"start": "2026-12-27T17:43:04.647958+00:00", "level": "warning", "explain_ms": 153.674, "elapsed_s": 33.782304, "load1": [2.83984375, 1.86767578125]}
+      ]
+    },
+    {
+      "ordinal": 28,
+      "sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+      "plan_fingerprint": "d5c9de0b6d1202ad5c1c4464b26e2c8b07ae72da3e39977fe6792e1ceff1884b",
+      "typed_digest": "82835b5e605f6f6a3e924443b3eb5655646e3697b26ba4e2edbee96245cd29f3",
+      "result_rows": 1,
+      "scans": [
+        ["store_sales", 28800991, 3600114.77],
+        ["date_dim", 29, 7300.73],
+        ["catalog_sales", 14401261, 1800151.52],
+        ["date_dim", 212, 7305.3],
+        ["store_returns", 2875432, 359425.8],
+        ["date_dim", 212, 7305.3],
+        ["store", 102, 12.55],
+        ["item", 102000, 12750.0]
+      ],
+      "hash_joins": [
+        [3, 1, 1],
+        [4, 1, 1],
+        [5, 1, 1],
+        [6, 10919, 259750],
+        [11, 1, 12],
+        [12, 41586, 1498004],
+        [17, 8054, 261255]
+      ],
+      "execution": {"head_gets": 0, "range_bytes": 390510917, "range_gets": 1187, "stream_bytes": 0, "stream_gets": 0, "whole_bytes": 202430, "whole_gets": 29, "catalog_config": 0, "catalog_table": 6},
+      "body_bytes": 390713347,
+      "scan_loops": 8,
+      "opened": 139,
+      "score": {"blocks": 47403, "pages": 463986, "projected": 388283822, "host": 5794365.97, "shadow": 1628535.97, "scans": 8},
+      "projection": [
+        ["catalog_sales", "1016580327535227548", [113920416]],
+        ["date_dim", "4331476042592330844", [216329, 216329, 216329]],
+        ["item", "3689458578731196815", [3985181]],
+        ["store", "2947563152956253264", [826]],
+        ["store_returns", "6174734757306391082", [39106173]],
+        ["store_sales", "4463670873295696396", [230622239]]
+      ],
+      "samples": [
+        {"start": "2026-12-27T17:39:01.762106+00:00", "level": "warning", "explain_ms": 159.85, "elapsed_s": 51.545561, "load1": [0.8857421875, 1.16015625]},
+        {"start": "2026-12-27T17:39:53.556143+00:00", "level": "debug1", "explain_ms": 173.557, "elapsed_s": 51.526266, "load1": [1.16015625, 0.94677734375]},
+        {"start": "2026-12-27T17:40:45.434313+00:00", "level": "debug1", "explain_ms": 147.954, "elapsed_s": 54.618998, "load1": [0.94677734375, 8.71142578125]},
+        {"start": "2026-12-27T17:41:40.280984+00:00", "level": "warning", "explain_ms": 156.217, "elapsed_s": 49.748433, "load1": [8.71142578125, 4.4599609375]}
+      ]
+    }
+  ]
+}

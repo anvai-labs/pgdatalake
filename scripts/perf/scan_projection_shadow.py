@@ -19,8 +19,10 @@ from pinned_receipt import result_fingerprints
 def shadow(nodes, evidence, tables, block):
     """Replace the I/O term only, once per planned serial scan.
 
-    This fixture knows every unfiltered input count, has no deletes or
-    inheritance and uses dynamic sizing at scale one. Repeated aliases
+    The caller verifies one schema, role and pinned inventory, unique
+    relation names, no deletes or inheritance, serial dynamic sizing at
+    scale one and cpu_operator_cost 0.0025. Each input supplies unfiltered
+    rows, relation OID and snapshot ID in that order. Repeated aliases
     can be pooled because the sum needs no pairing within a relation.
     """
     scans = [n for n in nodes if n["Node Type"] == "Foreign Scan"]
@@ -29,11 +31,19 @@ def shadow(nodes, evidence, tables, block):
         return None
     inputs = [tables[n["Relation Name"]] for n in scans]
     evidence = list(evidence)
-    if Counter((oid, 501) for _, oid in inputs) != Counter((oid, pin) for _, oid, pin in evidence):
+    expected = Counter((oid, pin) for _, oid, pin in inputs)
+    if expected != Counter((oid, pin) for _, oid, pin in evidence):
         return None
     # read_planning.c prices ten units per page and floors rows/100.
     # Retain the one-page minimum for a known zero. Unknowns abstain above.
-    pages = sum(max(1, rows // 100) for rows, _ in inputs)
+    pages = 0
+    for scan, (rows, _, _) in zip(scans, inputs, strict=True):
+        count = max(1, min(rows // 100, 2147483647))
+        # Verify each displayed cost to EXPLAIN's two decimal places.
+        baseline = 10 * count + 0.025 * scan["Plan Rows"]
+        if not abs(scan["Total Cost"] - baseline) <= 0.00501:
+            return None
+        pages += count
     blocks = sum(max(1, (size + block - 1) // block) for size, _, _ in evidence)
     cost = sum(n["Total Cost"] for n in scans)
     return dict(scans=len(scans), projected=sum(size for size, _, _ in evidence),
@@ -146,7 +156,7 @@ def populate(root, objects, conn):
         conn.execute(f"CREATE FOREIGN TABLE public.{name} ({cols}) SERVER lab "
                      f"OPTIONS (table 'sampling.{name}')")
         oid, = conn.execute(f"SELECT 'public.{name}'::regclass::oid").fetchone()
-        tables[name] = (len(rows), oid)
+        tables[name] = (len(rows), oid, 501)
     return tables
 
 
@@ -282,12 +292,6 @@ def main():
                 assert phases["analyze"]["groups"] == passes[q], q
                 assert phases["analyze"]["rescans"] == (3 if q in ("rescan", "no_head") else 0), q
             controls[q] = estimate
-            # Check the controlled baseline to EXPLAIN's two displayed decimals.
-            for n in walk(plan):
-                if n["Node Type"] == "Foreign Scan":
-                    rows, _ = tables[n["Relation Name"]]
-                    baseline = 10 * max(1, rows // 100) + 0.025 * n["Plan Rows"]
-                    assert abs(n["Total Cost"] - baseline) <= 0.00501, n["Alias"]
             print(json.dumps(dict(case=q, block_size=block,
                                   sql_sha256=sha256(query.encode()).hexdigest(),
                                   result=result_fingerprints(expected[q]), estimate=estimate,

@@ -62,6 +62,10 @@
    across 103 statements and compares two archived families. Keep
    execution labels separate from planning features. Reserve external
    workloads for transfer checks after freezing the model.
+   The [pinned pilot](fixtures/sf10-shapes.md#pinned-projection-pilot)
+   separates projected bytes from observed origin traffic on files
+   18 and 28. Their date join errors remain. Keep step 3 open for
+   probe calibration and qualification against held-out cases.
 
 [demand]: fixtures/pg19-scan-shadow.md#repeat-demand
 

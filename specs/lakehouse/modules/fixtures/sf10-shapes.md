@@ -99,6 +99,86 @@ coverage and keep separate probe and analysis costs. Size the full
 103-statement sweep from this pilot. Check the remaining tables and
 pins before expanding. The index alone cannot certify freshness.
 
+## Pinned projection pilot
+
+**2026-12-27 · Local runtime evidence.** The owner confirmed the
+coordinated quiet reservation on the LAN query and storage machines
+from 17:30 to 19:00 UTC. Released at 17:44 UTC. PostgreSQL and Docker
+were present on both, with runner listeners, browser and agent
+processes on the query machine and nginx, Garage and Lakekeeper on
+storage. No assumption of idle machines or cold storage.
+
+The [receipt](sf10-projection.json) identifies the Linux fork build
+by source and installed module digest. Use a Meson release build with
+`-Ddatalake=enabled`, private PG20devel with lakehouse preloaded and
+publisher off, one role and six public-schema foreign tables pinned
+to the [archive][zip] SF10 manifest. Match table UUID, current snapshot,
+file count and physical rows. Check zero delete files and current
+field order against the reference attachment. Match sorted file path,
+row count and size tuples on the private attachments. Recheck the
+reference inventories and schemas after the run. These checks passed.
+The archive does not certify historical schema identity.
+
+ANALYZE each table once before the pairs. Use the sweep SQL and
+recorded settings with a fresh backend per sample. Pair client message
+levels warning and debug1 in that order for 18 then 28. Reverse both
+orders for the second pairs. Two samples per level per file, all
+completed. Reset origin and request counters before each phase.
+
+1. PREPARE recorded zero object reads and catalog config and table GETs.
+2. Plain verbose JSON EXPLAIN EXECUTE planned the forced generic plan.
+   Each observation had 25 whole reads, 186266 body bytes, one catalog
+   config GET and six table loads. No extra reads were visible with
+   debug1. Keep client EXPLAIN milliseconds separate from execution.
+3. Save the plan fingerprint and features before executing. For debug1,
+   match published projection bytes by relation OID and snapshot with
+   multiplicity. Freeze the offline score before execution.
+4. Time EXECUTE through fetch-all on the client. Each backend reported
+   two generic uses and zero custom uses. Each execution had six
+   catalog table loads. Record one-minute query host load before and
+   after. Plan fingerprints and typed results agreed within each file.
+   Typed results matched the archived hash controls. File 18 returned
+   no rows and 28 returned one, a weak check on row semantics.
+
+Replay with `python3 -B -m unittest discover -s scripts/perf`
+and `-p test_scan_projection_shadow.py`. Scans list relation, estimated
+rows and displayed total cost. Projection lists relation, snapshot
+and a multiset of byte counts. Substitute local relation numbers for
+OIDs. Check each serial cost at scale one before replacing the
+ten-unit page term with ten units per 8192-byte projected block,
+rounding up per scan with a minimum of one. Sum once per scan.
+
+| File | Host scan sum | Shadow sum | Projected bytes | Body bytes | Reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 18 | 5794370.55 | 1463410.55 | 253011743 | 255439543 | 853 |
+| 28 | 5794365.97 | 1628535.97 | 388283822 | 390713347 | 1216 |
+
+Execution totals per sample include whole and range reads. HTTP
+attempts are unknown on this route despite a zero scoped counter.
+Both shapes matched. Each execution opened 139 files and examined
+139 groups across eight scan loops with zero rescans. The host page
+term was identical. Projected size distinguished the two workloads
+but excludes other work such as metadata reads. The scores are in
+planner units. Neither arm fed them to the planner. No speedup or
+calibration follows from the difference.
+
+Hash joins list event node, estimated rows and actual rows, one loop
+each. The direct date joins at nodes 6, 12 and 17 underestimated by
+23 to 39 times across the two files. Changing the page term leaves
+that error intact. Keep these estimates separate from the historical
+join experiment. Reader settings and build differ from that archive.
+
+The eight executions took 344.41 seconds in sum and returned 2.58 GB
+of origin bodies. At this two-file mean, four executions each across
+103 statements would need about 4.9 hours and 133 GB before planning
+and setup. This is capacity arithmetic for a single shape. Inventory
+the other pins and plans first, then budget separate reservations by
+shape and timeout risk. The wider sweep and 08d gate 4 remain open.
+
+No monetary comparison. The pilot lacks complete launch intervals,
+allocated vCPU and memory, dated regional rates, GET, HEAD and LIST
+attempt coverage, and storage and network charges.
+
 ## Transfer checks
 
 Use all statements for coverage. Freeze whole template families
