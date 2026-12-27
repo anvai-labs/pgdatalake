@@ -39,6 +39,14 @@
    planning I/O, no serving path changes and identical row semantics.
    Record each [qualification case](08d-join-cardinality.md)
    separately before any proposal to change defaults.
+   The [PG19 observer](fixtures/pg19-scan-shadow.md) matched plans and
+   ordered results on two synthetic FDW pins. Plain EXPLAIN made zero
+   fixture calls. The [test](../../../scripts/perf/test_q4_consumers.py)
+   checks archived counters. The [live control][ceiling] caught a stale
+   overestimate and abstained on a low estimate. Probe costing and
+   08d qualification remain open.
+
+[ceiling]: ../../../scripts/perf/check_scan_ceiling.py
 
 Record tests and status with each implementation change. These steps
 do not gate R1 or R2. Python and ProximaDB adapter changes wait for
