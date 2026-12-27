@@ -1,0 +1,99 @@
+{
+  "drill": "publication load drill (module 04c, R2 gate)",
+  "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
+  "commit": "07b40b7b4f6df762b478870670c76cbe3d58c203",
+  "build": "cassert",
+  "fixtures": [
+    "lakekeeper=quay.io/lakekeeper/catalog@sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991",
+    "s3=chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
+  ],
+  "extension_version": "0.13",
+  "started_utc": "2026-12-27T17:53:22Z",
+  "settings": {
+    "publish_max_delay_s": 60,
+    "publish_max_delay_source": "table",
+    "instance_publish_max_delay_s": 3600,
+    "publish_max_lag_s": 30,
+    "publish_target_bytes": 134217728,
+    "publish_target_bytes_source": "instance"
+  },
+  "bound_s": 90,
+  "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay if on))",
+  "waited_before_first_insert_s": 0,
+  "load": {
+    "declared_rate_per_s": 5.0,
+    "declared_duration_s": 600,
+    "rows_inserted": 3000,
+    "inserts_failed": 0,
+    "achieved_rate_per_s": 5.0,
+    "longest_gap_between_inserts_s": 0.21,
+    "insert_seconds": 600.0,
+    "drain_seconds": 6.9
+  },
+  "sampled_oldest_age": {
+    "count": 607,
+    "p50_s": 30.62,
+    "p95_s": 57.85,
+    "p99_s": 60.05,
+    "max_s": 60.85
+  },
+  "sampled_oldest_age_within_bound": true,
+  "ledger_lag": {
+    "count": 3000,
+    "p50_s": 30.72,
+    "p95_s": 57.74,
+    "p99_s": 60.14,
+    "max_s": 61.06
+  },
+  "ledger_lag_within_bound": true,
+  "earlier_measures_note": "the sampled age and the ledger lag add the time a publication takes. Until 2026-12-27 the verdict judged them; they are reported and decide nothing",
+  "age_at_publish_start": {
+    "count": 3000,
+    "p50_s": 30.63,
+    "p95_s": 57.66,
+    "p99_s": 60.06,
+    "max_s": 60.98
+  },
+  "age_at_publish_start_within_bound": true,
+  "age_at_publish_start_segments_not_covered": 0,
+  "age_at_publish_start_method": "a summary over published segments only: the start of the publishing transaction minus the segment's staged_at (the start of the inserting transaction, which overstates the age a little). A segment whose inserting transaction began after the publishing one has a slightly negative age. The answer on the bound uses the largest age as measured, not the rounded maximum shown. Segments still unpublished at the end have no such age; their count is beside the answer and was read by a statement of its own just before the published segments were, so a publish between the two reads is in both. This is the age the roadmap's gate bounds since 2026-12-24, and since 2026-12-27 the one timing measure the verdict judges",
+  "publish_duration": {
+    "count": 10,
+    "p50_s": 0.08,
+    "max_s": 0.09
+  },
+  "publish_duration_method": "per publish: from the start of the publishing transaction to its commit timestamp. Reported; the gate sets no bound on it",
+  "sampled_method": "one-second samples of lakehouse.publication_status.oldest_age during the inserts and the drain. They run in step with the inserts and miss what happens between them",
+  "longest_gap_between_samples_s": 1.03,
+  "worst_sample_at_utc": "2026-12-27T17:58:25Z",
+  "samples_failed": 0,
+  "ledger_lag_method": "for every published segment, pg_xact_commit_timestamp of the publish (the commit that deleted its ledger row) minus its staged_at (the start of the inserting transaction). Other sessions see the commit some milliseconds after its timestamp; nothing bounds that",
+  "worst_lag_staged_at_utc": "2026-12-27T17:58:26Z",
+  "publishes": 10,
+  "staged_to_first_snapshot_stamp": {
+    "count": 10,
+    "p50_s": 60.96,
+    "max_s": 61.03
+  },
+  "first_snapshot_stamp_to_ledger_commit": {
+    "count": 10,
+    "p50_s": 0.04,
+    "max_s": 0.04
+  },
+  "stamp_method": "per publish (one ledger commit): the stamp is the smallest timestamp-ms of its snapshots. The first interval starts at the publish's oldest staged_at. Before the stamp lie the wait for the worker, the claim, the publish's catalog reads and the first data file's upload; after it the manifest uploads, the catalog commit, further snapshots and the ledger commit. The intervals do not tell a late worker from a slow catalog or a slow store",
+  "host_load_1min": {
+    "min": 0.23,
+    "max": 2.29
+  },
+  "worst_consecutive_publish_failures": 0,
+  "unpublished_segments_at_end": 0,
+  "rows_in_published_segments": 3000,
+  "rows_read_back": 3000,
+  "distinct_ids_read_back": 3000,
+  "rows_with_a_wrong_value": 0,
+  "read_back_method": "through the extension's reader; no independent read of the remote table",
+  "remote_snapshots": 10,
+  "verdict_measure": "a segment's age when its publication starts (age_at_publish_start), since 2026-12-27",
+  "verdict": "PASS",
+  "reasons": []
+}
