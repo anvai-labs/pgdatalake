@@ -7,6 +7,9 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
+from pyarrow import parquet
+from pyarrow.fs import FileSelector, S3FileSystem
+
 from publication_fixture import HDR, SEG, sql
 
 admission = importlib.import_module("publication-admission-check")
@@ -17,6 +20,22 @@ cut = importlib.import_module("managed-cut-check")
 PREPARE = "lakehouse.prepare_managed_publication_send"
 GRANTS = "lakehouse.publication_native_send_grants"
 ATTEMPTS = "lakehouse.publication_attempts"
+
+
+def store():
+    return S3FileSystem(access_key="lakehouse-test", secret_key="lakehouse-test-password",
+                        endpoint_override="http://127.0.0.1:9000", region="us-east-1")
+
+
+def data_files(root):
+    found = store().get_file_info(FileSelector(root.removeprefix("s3://") + "/data", recursive=True))
+    return {file.path for file in found if file.is_file}
+
+
+def codecs(path):
+    footer = parquet.read_metadata(path, filesystem=store())
+    return {footer.row_group(group).column(column).compression
+            for group in range(footer.num_row_groups) for column in range(footer.num_columns)}
 
 
 def approved_target(namespace, endpoint, prefix, authority, table, root, binding, incarnation):
@@ -136,12 +155,23 @@ def exercise(db, role):
         assert len(gets) == 2 and not posts
         assert sql(db, f"SELECT count(*) FROM {ATTEMPTS}") == "0"
 
+        # The worker takes the table's writer options (module 05d). One that
+        # cannot be followed is refused before any request.
+        sql(db, "ALTER TABLE events SET (parquet_bloom_columns='gone')")
+        sql(db, call, error="42703")
+        assert len(gets) == 2 and not posts
+        sql(db, "ALTER TABLE events RESET (parquet_bloom_columns);"
+                "ALTER TABLE events SET (parquet_compression='snappy')")
+        before = data_files(root)
+
         receipt = json.loads(sql(db, call))
         assert receipt["status"] == "prepared_discarded"
         assert receipt["expected_parent"] == str(parent)
         assert int(receipt["proposed_snapshot"]) > 0 and int(receipt["proposed_snapshot"]) != parent
         assert 0 < receipt["proposal_bytes"] <= 65536
         assert gets == [(route, "Bearer fixture-send")] * 3
+        [written] = data_files(root) - before
+        assert codecs(written) == {"SNAPPY"}
         assert not posts and sql(db, f"SELECT count(*) FROM {ATTEMPTS}") == "0"
         assert sql(db, f"SELECT owner_generation FROM {HDR} WHERE operation_id='{op}'") == "1"
         assert sql(db, f"SELECT published,row_count FROM {SEG} WHERE seg_id={segment}") == "f|2"

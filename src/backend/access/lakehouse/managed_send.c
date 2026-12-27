@@ -33,6 +33,7 @@
 #include "utils/uuid.h"
 #include "utils/wait_event.h"
 
+#include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
 #include "managed_credentials.h"
 #include "pg_datalake_core.h"
@@ -363,6 +364,14 @@ load_prepare_work(ManagedSendHold *request, ManagedSendWork *work,
 	relation = table_open(work->source_relid, AccessShareLock);
 	inputs->schema = copy_prepare_json(lakehouse_build_schema_json(RelationGetDescr(relation)),
 									   context, &inputs->schema_len);
+
+	/*
+	 * The files follow the table's writer options, as those of the publisher
+	 * do.  The second look at the scope, under the WAL locks, writes nothing.
+	 */
+	if (include_members)
+		inputs->write_options = copy_prepare_json(lakehouse_write_policy_json(work->source_relid, false, true, 0),
+												  context, &inputs->write_options_len);
 	table_close(relation, NoLock);
 	work->mapping = DatumGetObjectId(prepare_field(row, desc, 4));
 	work->server = DatumGetObjectId(prepare_field(row, desc, 5));

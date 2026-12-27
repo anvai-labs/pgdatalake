@@ -233,9 +233,11 @@ its first row, for staged rows at their publication, so those wait until the
 option is corrected. `lakehouse.table_health` and
 `lakehouse.rewrite_data_files` refuse such a list too.
 
-**Not covered.** The scoped publication send
-(`lakehouse.prepare_managed_publication_send`) uses no write policy at all, so
-neither these options nor any other of 05d reach its files.
+The scoped publication send
+(`lakehouse.prepare_managed_publication_send`,
+`lakehouse.dispatch_managed_publication_send`) follows these options and
+properties and the others of 05d too. Its worker checks the local ones before its
+first request. A property that cannot be followed gives no notice there.
 
 The local options do not take `char(n)`. Its values are stored with their padding, while
 PostgreSQL ignores that padding when it compares. No comparison on it is pushed,

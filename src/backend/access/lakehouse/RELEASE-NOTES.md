@@ -85,8 +85,14 @@ describe each behaviour in full.
     fails the next write. On a staged table the `INSERT` still commits, and its
     rows wait unpublished until the option is corrected. Dropping or renaming a
     listed column has the same effect.
-  - The scoped publication send does not follow them, nor any other writer
-    option.
+- **The scoped publication send follows the writer options (library only).**
+  Files that `lakehouse.dispatch_managed_publication_send` stores now follow
+  the table's writer options, its row's settings and the Iceberg table's
+  properties, as every other write does. Before, they were uncompressed and
+  without Bloom filters whatever the table asked for. Without any of these they
+  are now compressed with zstd. An option or property value that is not valid
+  now stops the send before it stores a file, except in the properties for
+  Bloom filters. The two Bloom filter options are part of this.
 - **Updating.** Install the new library on every server and standby, restart
   them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
   has the extension. Until then `lakehouse.set_table_option` does not know the
@@ -210,7 +216,7 @@ the other two concern managed tables.
   only files up to a quarter of the target size (`max_input_file_bytes`).
   Writes to foreign tables, to managed tables in both write modes and by
   the rewrite follow these properties; the scoped publication send does
-  not yet.
+  since the library of 0.14.
   - Filters are written for columns of type `smallint`, `integer`,
     `bigint`, `text`, `varchar`, `char(n)` and `name`. Our reads ask a
     filter for an equality or `IN` condition on the column (for a

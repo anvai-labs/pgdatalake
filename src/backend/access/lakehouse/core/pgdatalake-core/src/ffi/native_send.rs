@@ -34,6 +34,7 @@ const MAX_CHAIN_BYTES: usize = 12 * 1024;
 /// chain therefore never crowds out a target that passes its own bound.
 pub(crate) const MAX_JOB_BYTES: usize = MAX_DESCRIPTOR_BYTES + MAX_CHAIN_BYTES + 1024;
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+const MAX_WRITE_OPTIONS_BYTES: usize = 64 * 1024;
 
 /// Purpose-specific material copied from an independently approved send grant.
 /// The target is that grant's bounded JSON descriptor, separate from the job.
@@ -58,6 +59,10 @@ pub struct PgDatalakeNativeSendInputs {
     pub request_len: usize,
     pub schema: *const u8,
     pub schema_len: usize,
+    /// The writer options of the table, as `pg_datalake_write_set_policy`
+    /// takes them.
+    pub write_options: *const u8,
+    pub write_options_len: usize,
     pub members: *const PgDatalakeNativeSendMember,
     pub member_count: usize,
     pub credentials: *const PgDatalakeNativeSendCredentials,
@@ -151,6 +156,16 @@ unsafe fn prepare_native_send(
     }
     let columns: Vec<NativeSendColumn> =
         bounded_json(input.schema, input.schema_len, MAX_SCHEMA_BYTES)?;
+    if input.write_options.is_null()
+        || !(1..=MAX_WRITE_OPTIONS_BYTES).contains(&input.write_options_len)
+    {
+        return None;
+    }
+    let write_options = std::str::from_utf8(std::slice::from_raw_parts(
+        input.write_options,
+        input.write_options_len,
+    ))
+    .ok()?;
     let credentials = input.credentials.as_ref()?;
     let target = bounded_json(
         credentials.target,
@@ -190,7 +205,8 @@ unsafe fn prepare_native_send(
             manifest_timeout: Duration::from_secs(4),
         },
     )
-    .ok()?;
+    .ok()?
+    .with_write_options(write_options);
 
     let mut members = Vec::with_capacity(input.member_count);
     let mut rows = 0usize;

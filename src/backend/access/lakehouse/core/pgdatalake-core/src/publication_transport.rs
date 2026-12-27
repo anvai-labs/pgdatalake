@@ -22,7 +22,8 @@ use crate::publication_claim::{
 use crate::read_binding::{checked_endpoint, valid_component, valid_path, ScopedReadRoot};
 use crate::snapshot_write::{write_table_snapshot, NewDataFile, SnapshotParams};
 use crate::storage::{parse_location, Location, S3Options, StorageError, StorageIo};
-use crate::writer::{parse_row_json, BatchWriter, WriteColumn};
+use crate::writer::emission::{Emission, Encoded, WritePolicy};
+use crate::writer::{parse_row_json, WriteColumn};
 
 /// Immutable target facts provided by trusted enrollment, independently of
 /// the catalog response. Each worker gets the original descriptor on replay.
@@ -121,6 +122,7 @@ pub struct ScopedPublisher {
     expires_at: SystemTime,
     columns: Vec<(String, IcebergType)>,
     limits: PublicationLimits,
+    write_options: String,
 }
 
 fn canonical_endpoint(endpoint: &str, storage: bool) -> Result<String, StorageError> {
@@ -220,7 +222,17 @@ impl ScopedPublisher {
             expires_at: credentials.expires_at,
             columns,
             limits,
+            write_options: "{}".into(),
         })
+    }
+
+    /// The table's writer options (05d), as every other writer of the host
+    /// gets them. Without this call its Iceberg properties and the fixed
+    /// defaults decide.
+    #[must_use]
+    pub(crate) fn with_write_options(mut self, json: &str) -> Self {
+        json.clone_into(&mut self.write_options);
+        self
     }
 
     fn open_object(&self, location: &Location) -> Result<StorageIo, StorageError> {
@@ -315,11 +327,13 @@ impl ScopedPublisher {
         Ok(metadata)
     }
 
-    fn writer(
+    /// Encode the members as the table's write policy says. Nothing is stored
+    /// before every row and the policy have passed.
+    fn encode(
         &self,
         base: &TableMetadata,
         members: &[CapturedMember],
-    ) -> Result<BatchWriter, StorageError> {
+    ) -> Result<Vec<Encoded>, StorageError> {
         let schema = base.current_schema().expect("validated staged base");
         let mismatch = || {
             StorageError::Config(
@@ -347,7 +361,16 @@ impl ScopedPublisher {
             });
         }
 
-        let mut writer = BatchWriter::new(columns.clone())?;
+        let mut writer = Emission::new(columns.clone())?;
+        writer.policy = WritePolicy::resolve(&self.write_options, &base.properties)
+            .map_err(StorageError::Config)?;
+        writer.required_ids = schema
+            .fields
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.id)
+            .collect();
+        let mut files = Vec::new();
         for member in members {
             let rows: Vec<serde_json::Value> = serde_json::from_slice(&member.payload)
                 .map_err(|_| StorageError::Decode("invalid captured segment JSON".into()))?;
@@ -365,10 +388,11 @@ impl ScopedPublisher {
                         "captured row contains a null for a required Iceberg field".into(),
                     ));
                 }
-                writer.push(&cells)?;
+                files.extend(writer.push(&cells).map_err(StorageError::Config)?);
             }
         }
-        Ok(writer)
+        files.extend(writer.finish().map_err(StorageError::Config)?);
+        Ok(files)
     }
 }
 
@@ -539,7 +563,7 @@ impl PublicationCatalog for ScopedPublisher {
             }
         }
 
-        let mut writer = self.writer(&base, members)?;
+        let encoded = self.encode(&base, members)?;
         let carried_manifests = if let Some(snapshot) = base.current_snapshot() {
             let path = &snapshot.manifest_list;
             if !scoped_manifest_location(&self.target.table_root, path) {
@@ -570,21 +594,31 @@ impl PublicationCatalog for ScopedPublisher {
             unreachable!("validated S3 root");
         };
         let io = self.open_object(&location)?;
-        let file = writer.write_file(&io, &format!("{key}/data"), 0)?;
+        let mut files = Vec::with_capacity(encoded.len());
+        for (seq, file) in encoded.into_iter().enumerate() {
+            let object = format!("{key}/data/{}-{}-{seq}.parquet", file.rows, Uuid::new_v4());
+            // The admitted batch bounds the file, and this handle only takes
+            // bytes: its credentials are the binding's.
+            let mut bytes = Vec::with_capacity(file.bytes);
+            std::io::Read::read_to_end(&mut &file.spool, &mut bytes)
+                .map_err(|error| StorageError::Config(format!("Parquet spool: {error}")))?;
+            io.put_bytes_new(&object, bytes)?;
+            files.push(NewDataFile {
+                file_path: format!("s3://{bucket}/{object}"),
+                record_count: file.rows as i64,
+                file_size_in_bytes: file.bytes as i64,
+                column_sizes: file.stats.column_sizes,
+                value_counts: file.stats.value_counts,
+                null_value_counts: file.stats.null_value_counts,
+                lower_bounds: file.stats.lower_bounds,
+                upper_bounds: file.stats.upper_bounds,
+            });
+        }
         let snapshot_id = ((Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
         let written = write_table_snapshot(
             &io,
             &self.target.table_root,
-            &[NewDataFile {
-                file_path: format!("s3://{bucket}/{}", file.key),
-                record_count: file.record_count,
-                file_size_in_bytes: file.file_size_in_bytes,
-                column_sizes: file.column_sizes,
-                value_counts: file.value_counts,
-                null_value_counts: file.null_value_counts,
-                lower_bounds: file.lower_bounds,
-                upper_bounds: file.upper_bounds,
-            }],
+            &files,
             SnapshotParams {
                 snapshot_id,
                 timestamp_ms: SystemTime::now()
