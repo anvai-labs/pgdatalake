@@ -81,6 +81,19 @@ impl fmt::Display for CarrierAhead {
 
 impl Error for CarrierAhead {}
 
+/// The writer cannot follow the table's options or properties, so no file was
+/// stored. The reason names an Iceberg property by its key, never its value.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WritePolicyRefused(pub String);
+
+impl fmt::Display for WritePolicyRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the publication's files cannot be written: {}", self.0)
+    }
+}
+
+impl Error for WritePolicyRefused {}
+
 /// The mode reported by the ledger's bounded, read-only discovery query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -393,7 +406,9 @@ impl PreparedManagedSend {
 /// `carrier_ahead`; a carrier of this ledger that holds some of the members
 /// fails with `CarrierAdopted` at stage `carrier_adoption`, naming that
 /// carrier, those members and the generation this call acquired the claim
-/// at, for the ledger to adopt before the remainder is claimed again.
+/// at, for the ledger to adopt before the remainder is claimed again. Writer
+/// options or properties that cannot be followed fail with
+/// `WritePolicyRefused` at stage `write_policy`, only when a file is needed.
 pub fn prepare_publication_send(
     catalog: &ScopedPublisher,
     admitted: PublicationDispatchHint,
@@ -590,6 +605,12 @@ fn prepare_unsent(
                     generation: claim.generation,
                 }),
                 "carrier_adoption",
+            );
+        }
+        SendPreparation::Unwritable { reason } => {
+            return stage(
+                Err::<_, WritePolicyRefused>(WritePolicyRefused(reason)),
+                "write_policy",
             );
         }
         SendPreparation::Ready(request) => (request, false),

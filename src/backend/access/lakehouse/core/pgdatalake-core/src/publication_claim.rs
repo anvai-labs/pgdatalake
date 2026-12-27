@@ -90,6 +90,9 @@ pub enum SendPreparation {
     /// its walk passes the carrier over. The carrier gets no attempt and is
     /// never certified, because it also holds rows the restore undid.
     Adopted { snapshot: i64, carried: Vec<i64> },
+    /// The writer cannot follow the table's options or properties. Nothing is
+    /// stored; the claim stays unsent until its owner corrects them.
+    Unwritable { reason: String },
 }
 
 /// The operator supplies this adapter with the claim's approved route and

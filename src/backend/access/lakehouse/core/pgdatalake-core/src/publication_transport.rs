@@ -122,7 +122,7 @@ pub struct ScopedPublisher {
     expires_at: SystemTime,
     columns: Vec<(String, IcebergType)>,
     limits: PublicationLimits,
-    write_options: String,
+    write_options: Option<String>,
 }
 
 fn canonical_endpoint(endpoint: &str, storage: bool) -> Result<String, StorageError> {
@@ -222,7 +222,7 @@ impl ScopedPublisher {
             expires_at: credentials.expires_at,
             columns,
             limits,
-            write_options: "{}".into(),
+            write_options: Some("{}".into()),
         })
     }
 
@@ -230,8 +230,8 @@ impl ScopedPublisher {
     /// gets them. Without this call its Iceberg properties and the fixed
     /// defaults decide.
     #[must_use]
-    pub(crate) fn with_write_options(mut self, json: &str) -> Self {
-        json.clone_into(&mut self.write_options);
+    pub(crate) fn with_write_options(mut self, json: Option<&str>) -> Self {
+        self.write_options = json.map(Into::into);
         self
     }
 
@@ -332,6 +332,7 @@ impl ScopedPublisher {
     fn encode(
         &self,
         base: &TableMetadata,
+        policy: WritePolicy,
         members: &[CapturedMember],
     ) -> Result<Vec<Encoded>, StorageError> {
         let schema = base.current_schema().expect("validated staged base");
@@ -362,8 +363,7 @@ impl ScopedPublisher {
         }
 
         let mut writer = Emission::new(columns.clone())?;
-        writer.policy = WritePolicy::resolve(&self.write_options, &base.properties)
-            .map_err(StorageError::Config)?;
+        writer.policy = policy;
         writer.required_ids = schema
             .fields
             .iter()
@@ -392,6 +392,15 @@ impl ScopedPublisher {
             }
         }
         files.extend(writer.finish().map_err(StorageError::Config)?);
+        // The snapshot marks every member as published, so a row that no file
+        // holds would be lost.
+        let captured: i64 = members.iter().map(|m| i64::from(m.row_count)).sum();
+        let written: i64 = files.iter().map(|file| file.rows as i64).sum();
+        if written != captured {
+            return Err(StorageError::Decode(format!(
+                "the files hold {written} of {captured} captured rows"
+            )));
+        }
         Ok(files)
     }
 }
@@ -563,7 +572,17 @@ impl PublicationCatalog for ScopedPublisher {
             }
         }
 
-        let encoded = self.encode(&base, members)?;
+        // Resolved only now: a claim that main already holds needs no file
+        // (05d), so options that cannot be followed must not stop it.
+        let policy = match &self.write_options {
+            Some(options) => WritePolicy::resolve(options, &base.properties),
+            None => Err("the table's writer options cannot be used".into()),
+        };
+        let policy = match policy {
+            Ok(policy) => policy,
+            Err(reason) => return Ok(SendPreparation::Unwritable { reason }),
+        };
+        let encoded = self.encode(&base, policy, members)?;
         let carried_manifests = if let Some(snapshot) = base.current_snapshot() {
             let path = &snapshot.manifest_list;
             if !scoped_manifest_location(&self.target.table_root, path) {

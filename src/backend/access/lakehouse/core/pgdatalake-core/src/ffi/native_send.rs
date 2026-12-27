@@ -1,5 +1,6 @@
 //! Process-local preparation for a native managed publisher.
 
+use std::ffi::c_char;
 use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use crate::publication_transport::{
 use crate::publication_worker::{
     prepare_publication_send, CapturedMember, CarrierAdopted, CarrierAhead, ClaimState,
     NativeSendAuthorization, PreparedManagedSend, PublicationChain, PublicationClaim,
-    PublicationDispatchHint, WorkerFailure, MAX_PUBLICATION_MEMBERS,
+    PublicationDispatchHint, WorkerFailure, WritePolicyRefused, MAX_PUBLICATION_MEMBERS,
 };
 
 pub const PG_DATALAKE_NATIVE_SEND_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -93,6 +94,10 @@ pub struct PgDatalakeNativeSendProposal {
     pub adopted: bool,
     pub adopted_len: usize,
     pub adopted_segments: [i64; 256],
+    /// The writer cannot follow the table's options or properties. The owner is
+    /// NULL, nothing was stored, and `reason` says why in ASCII, ending in NUL.
+    pub unwritable: bool,
+    pub reason: [c_char; 256],
 }
 
 // The fixed array above is MAX_BOUND_MEMBERS wide. The literal is what the
@@ -156,16 +161,16 @@ unsafe fn prepare_native_send(
     }
     let columns: Vec<NativeSendColumn> =
         bounded_json(input.schema, input.schema_len, MAX_SCHEMA_BYTES)?;
-    if input.write_options.is_null()
-        || !(1..=MAX_WRITE_OPTIONS_BYTES).contains(&input.write_options_len)
-    {
+    // NULL when the caller could not build them: the caller keeps its error, and
+    // the send fails only if it needs a file.
+    let write_options = if input.write_options.is_null() {
+        None
+    } else if (1..=MAX_WRITE_OPTIONS_BYTES).contains(&input.write_options_len) {
+        let options = std::slice::from_raw_parts(input.write_options, input.write_options_len);
+        Some(std::str::from_utf8(options).ok()?)
+    } else {
         return None;
-    }
-    let write_options = std::str::from_utf8(std::slice::from_raw_parts(
-        input.write_options,
-        input.write_options_len,
-    ))
-    .ok()?;
+    };
     let credentials = input.credentials.as_ref()?;
     let target = bounded_json(
         credentials.target,
@@ -244,7 +249,8 @@ unsafe fn prepare_native_send(
 /// and return its unique owner. Failure returns NULL with an empty view,
 /// except for a refusal, which names its carrier, and for an adoption, which
 /// names the carrier and the members it holds through `adopted`,
-/// `adopted_len` and `adopted_segments` and has no owner. A proposal rebuilt
+/// `adopted_len` and `adopted_segments` and has no owner, and for writer
+/// options that cannot be followed (`unwritable`, `reason`). A proposal rebuilt
 /// from a carrier on `main` that already holds the members sets `carried`.
 /// An unconfirmed owner can be dropped without I/O. Preparation may finish
 /// immutable PUTs while the caller's cancellation is pending.
@@ -288,6 +294,18 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
                         adopted_segments,
                         ..empty_proposal()
                     });
+                } else if let Some(refused) = failure.source.downcast_ref::<WritePolicyRefused>() {
+                    let mut proposal = empty_proposal();
+                    proposal.unwritable = true;
+                    let last = proposal.reason.len() - 1;
+                    let text = refused
+                        .0
+                        .bytes()
+                        .filter(|byte| (b' '..=b'~').contains(byte));
+                    for (slot, byte) in proposal.reason[..last].iter_mut().zip(text) {
+                        *slot = byte as c_char;
+                    }
+                    view.write(proposal);
                 }
                 return None;
             }
@@ -306,6 +324,7 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
             adopted: false,
             adopted_len: 0,
             adopted_segments: [0; crate::catalog::publication::MAX_BOUND_MEMBERS],
+            ..empty_proposal()
         });
         Some(Box::into_raw(prepared))
     })
@@ -327,6 +346,8 @@ fn empty_proposal() -> PgDatalakeNativeSendProposal {
         adopted: false,
         adopted_len: 0,
         adopted_segments: [0; crate::catalog::publication::MAX_BOUND_MEMBERS],
+        unwritable: false,
+        reason: [0; 256],
     }
 }
 

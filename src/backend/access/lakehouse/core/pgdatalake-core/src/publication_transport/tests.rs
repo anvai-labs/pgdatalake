@@ -31,7 +31,8 @@ fn ready(preparation: SendPreparation) -> crate::catalog::commit::PreparedPublic
         SendPreparation::Ready(preparation) => preparation,
         SendPreparation::Carried(_)
         | SendPreparation::Refused { .. }
-        | SendPreparation::Adopted { .. } => {
+        | SendPreparation::Adopted { .. }
+        | SendPreparation::Unwritable { .. } => {
             panic!("the fixture's head is not a carrier of this claim")
         }
     }
@@ -604,7 +605,7 @@ fn the_sent_file_follows_the_write_policy() {
         remote.state.lock().unwrap().catalog["metadata"]["properties"] = properties;
         let mut publisher = publisher(target(&remote.endpoint()))
             .unwrap()
-            .with_write_options(options);
+            .with_write_options(Some(options));
         publisher.limits.captured_rows = 6000;
         publisher.limits.captured_bytes = 1 << 20;
         // Enough distinct, scattered values for a filter to be worth its size.
@@ -659,30 +660,121 @@ fn the_sent_file_follows_the_write_policy() {
     }
 }
 
+/// Rows in files that no manifest names, or in none, would be marked as
+/// published and lost.
+#[test]
+fn every_captured_row_reaches_a_file_the_snapshot_names() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::RowAccessor;
+
+    let remote = FakeProviders::start();
+    let columns: Vec<_> = (0..10).map(|i| format!("c{i}")).collect();
+    {
+        let mut state = remote.state.lock().unwrap();
+        let fields: Vec<_> = (0..10)
+            .map(|i| json!({"id": i + 1, "name": columns[i], "required": false, "type": "long"}))
+            .collect();
+        state.catalog["metadata"]["schemas"][0]["fields"] = json!(fields);
+    }
+    // One row in each group fills the footer, which closes a file early.
+    let mut publisher = publisher(target(&remote.endpoint()))
+        .unwrap()
+        .with_write_options(Some(r#"{"parquet_row_group_rows":1}"#));
+    publisher.columns = columns
+        .into_iter()
+        .map(|name| (name, IcebergType::Long))
+        .collect();
+    publisher.limits.captured_rows = 8000;
+    publisher.limits.captured_bytes = 1 << 20;
+    let members: Vec<_> = [0..4000_i64, 4000..8000]
+        .into_iter()
+        .zip(11..)
+        .map(|(ids, segment_id)| CapturedMember {
+            segment_id,
+            row_count: 4000,
+            payload: serde_json::to_vec(&ids.map(|id| vec![id; 10]).collect::<Vec<_>>()).unwrap(),
+        })
+        .collect();
+    ready(publisher.prepare(&claim(), &members).unwrap());
+
+    let state = remote.state.lock().unwrap();
+    let object = |path: &str| state.objects[&path.replacen("s3:/", "", 1)].clone();
+    let list = state
+        .object_writes
+        .iter()
+        .find_map(|path| crate::manifest::parse_manifest_list(&state.objects[path]).ok())
+        .unwrap();
+    let mut rows = Vec::new();
+    let mut named = 0;
+    for manifest in list {
+        for entry in crate::manifest::parse_manifest(&object(&manifest.manifest_path)).unwrap() {
+            named += 1;
+            let bytes = object(&entry.data_file.file_path);
+            assert_eq!(entry.data_file.file_size_in_bytes, bytes.len() as i64);
+            let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+            let before = rows.len();
+            for row in file.get_row_iter(None).unwrap() {
+                let row = row.unwrap();
+                assert_eq!(row.get_long(0).unwrap(), row.get_long(9).unwrap());
+                rows.push(row.get_long(0).unwrap());
+            }
+            assert_eq!(entry.data_file.record_count, (rows.len() - before) as i64);
+        }
+    }
+    assert!(named > 2, "only {named} files: this must split");
+    let stored = state
+        .object_writes
+        .iter()
+        .filter(|path| path.ends_with(".parquet"));
+    assert_eq!(stored.count(), named);
+    rows.sort_unstable();
+    assert_eq!(rows, (0..8000).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_write_policy_that_cannot_be_followed_stores_nothing() {
+    let codec = "write.parquet.compression-codec";
     let cases = [
-        (r#"{"parquet_bloom_columns":["gone"]}"#, json!({})),
-        (r#"{"parquet_compression":"lzo"}"#, json!({})),
-        ("{", json!({})),
-        ("{}", json!({"write.parquet.row-group-size-bytes": "many"})),
+        (None, json!({}), "writer options"),
+        (Some(r#"{"parquet_compression":"lzo"}"#), json!({}), codec),
+        (Some("{"), json!({}), "invalid writer options"),
+        (Some("{}"), json!({codec: "gzip"}), codec),
+        (
+            Some("{}"),
+            json!({"write.parquet.row-group-size-bytes": "many"}),
+            "write.parquet.row-group-size-bytes",
+        ),
     ];
-    for (options, properties) in cases {
+    for (options, properties, named) in cases {
         let remote = FakeProviders::start();
         remote.state.lock().unwrap().catalog["metadata"]["properties"] = properties;
         let publisher = publisher(target(&remote.endpoint()))
             .unwrap()
             .with_write_options(options);
-        assert!(
-            matches!(
-                publisher.prepare(&claim(), &[member()]),
-                Err(StorageError::Config(_))
-            ),
-            "{options}"
-        );
+        let (hint, claim) = acquired_send();
+        let error = prepare_publication_send(
+            &publisher,
+            hint,
+            &claim,
+            &[member()],
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.stage, "write_policy", "{options:?}");
+        assert!(error.to_string().contains(named), "{error}");
         let state = remote.state.lock().unwrap();
         assert!(state.object_writes.is_empty() && state.posts.is_empty());
     }
+
+    // SQL checks the list first; the writer refuses it too.
+    let remote = FakeProviders::start();
+    let publisher = publisher(target(&remote.endpoint()))
+        .unwrap()
+        .with_write_options(Some(r#"{"parquet_bloom_columns":["gone"]}"#));
+    assert!(publisher.prepare(&claim(), &[member()]).is_err());
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.object_writes, [] as [String; 0]);
 }
 
 #[test]
@@ -848,9 +940,9 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     input.request = request_bytes.as_ptr();
     input.request_len = request_bytes.len();
 
-    input.write_options = std::ptr::null();
+    input.write_options_len = 0;
     assert!(prepare(&input, &credentials).0.is_null());
-    input.write_options = write_options.as_ptr();
+    input.write_options_len = write_options.len();
 
     credentials.material.expires_unix_seconds = 0;
     assert!(prepare(&input, &credentials).0.is_null());
@@ -891,6 +983,20 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         let state = remote.state.lock().unwrap();
         assert!(state.reads.is_empty() && state.object_reads.is_empty());
         assert!(state.object_writes.is_empty() && state.posts.is_empty());
+    }
+
+    // Options the caller could not build stop a send that needs a file, by name.
+    input.write_options = std::ptr::null();
+    let (handle, view) = prepare(&input, &credentials);
+    input.write_options = write_options.as_ptr();
+    assert!(handle.is_null() && view.unwritable && !view.refused && !view.adopted);
+    let reason = unsafe { std::ffi::CStr::from_ptr(view.reason.as_ptr()) };
+    assert!(reason.to_str().unwrap().contains("writer options"));
+    {
+        let mut state = remote.state.lock().unwrap();
+        assert!(state.object_writes.is_empty() && state.posts.is_empty());
+        state.reads.clear();
+        state.object_reads.clear();
     }
 
     let (mut handle, view) = prepare(&input, &credentials);
@@ -1280,7 +1386,10 @@ fn a_carrier_holding_the_members_is_recorded_and_confirmed_by_lookup() {
     let (hint, mut claim) = acquired_send();
     stamp_head_for_lookup(&remote, &hex_digest(claim.identity.input_digest));
     claim.chain = Some(PublicationChain::default());
-    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let publisher = publisher(target(&remote.endpoint()))
+        .unwrap()
+        // It writes no file, so it needs no writer options.
+        .with_write_options(None);
     let carried = prepare_publication_send(
         &publisher,
         hint,

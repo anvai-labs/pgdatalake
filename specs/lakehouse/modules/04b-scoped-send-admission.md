@@ -216,6 +216,8 @@ candidate snapshot and request byte count with status
 termination. A provider operation in progress can finish before the worker
 observes termination. A stale or unavailable prerequisite rolls back the
 load and returns SQLSTATE without transmitting provider diagnostics.
+An Iceberg table property that the writer cannot follow is the exception:
+the error names its key, never its value.
 The receipt carries no credentials, exact proposal body or handle. The
 diagnostic creates no WAL send intent and changes no catalog reference.
 

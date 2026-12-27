@@ -90,9 +90,17 @@ describe each behaviour in full.
   the table's writer options, its row's settings and the Iceberg table's
   properties, as every other write does. Before, they were uncompressed and
   without Bloom filters whatever the table asked for. Without any of these they
-  are now compressed with zstd. An option or property value that is not valid
-  now stops the send before it stores a file, except in the properties for
-  Bloom filters. The two Bloom filter options are part of this.
+  are now compressed with zstd. The two Bloom filter options are part of this.
+  - **This can stop a send that worked before.** An option or property value
+    that this writer does not support now stops the send before it stores a
+    file, except in the properties for Bloom filters. Iceberg allows more than
+    this writer does: for example the codec `gzip`, a
+    `write.target-file-size-bytes` below 32 MiB, or a
+    `write.parquet.row-group-size-bytes` above 128 MiB. The error names the
+    property. Correct it, or set the table option, which wins.
+  - The send still has 20 seconds. A very small `parquet_row_group_rows` can
+    exceed them on a wide table: with one row in each group, 30,000 rows of 100
+    columns did. Its rows stay unpublished; raise the option.
 - **Updating.** Install the new library on every server and standby, restart
   them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
   has the extension. Until then `lakehouse.set_table_option` does not know the

@@ -29,6 +29,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/uuid.h"
 #include "utils/wait_event.h"
@@ -122,6 +123,7 @@ typedef struct ManagedSendWork
 	Oid			server;
 	Oid			source_relid;
 	bytea	   *claim_digest;
+	ErrorData  *options_error;	/* why inputs.write_options is NULL */
 } ManagedSendWork;
 
 typedef struct ManagedSendResult
@@ -328,6 +330,51 @@ load_prepare_members(HeapTuple row, TupleDesc desc, PgDatalakeNativeSendInputs *
 	inputs->members = members;
 }
 
+/*
+ * The writer options, which already are UTF-8.  A carrier on main can settle
+ * the claim without a file, so options that cannot be used stop the send only
+ * when it needs one (05d).  Their error is kept until then.
+ */
+static void
+load_prepare_options(ManagedSendWork *work, MemoryContext context)
+{
+	MemoryContext caller = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(caller);
+	PG_TRY();
+	{
+		char	   *policy = lakehouse_write_policy_json(work->source_relid, false, true, 0);
+
+		work->inputs.write_options = (const uint8 *) MemoryContextStrdup(context, policy);
+		work->inputs.write_options_len = strlen(policy);
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(caller);
+		CurrentResourceOwner = owner;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error;
+		int			category;
+
+		MemoryContextSwitchTo(context);
+		error = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(caller);
+		CurrentResourceOwner = owner;
+
+		/* Keep only what the table's owner can correct. */
+		category = ERRCODE_TO_CATEGORY(error->sqlerrcode);
+		if (category != ERRCODE_DATA_EXCEPTION &&
+			category != ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)
+			ReThrowError(error);
+		work->options_error = error;
+	}
+	PG_END_TRY();
+}
+
 static void
 load_prepare_work(ManagedSendHold *request, ManagedSendWork *work,
 				  MemoryContext context, bool include_members)
@@ -370,8 +417,7 @@ load_prepare_work(ManagedSendHold *request, ManagedSendWork *work,
 	 * do.  The second look at the scope, under the WAL locks, writes nothing.
 	 */
 	if (include_members)
-		inputs->write_options = copy_prepare_json(lakehouse_write_policy_json(work->source_relid, false, true, 0),
-												  context, &inputs->write_options_len);
+		load_prepare_options(work, context);
 	table_close(relation, NoLock);
 	work->mapping = DatumGetObjectId(prepare_field(row, desc, 4));
 	work->server = DatumGetObjectId(prepare_field(row, desc, 5));
@@ -627,6 +673,13 @@ prepare_send_work(ManagedSendHold *hold, ManagedSendWork *work,
 							   "The operation or its approval changed during the dispatch, so no hold was recorded; the publication stays unsent until the operator recovers the table." :
 							   "The publication stays unsent until the operator recovers the table.")));
 		}
+		if (proposal->unwritable && work->options_error != NULL)
+			ThrowErrorData(work->options_error);
+		if (proposal->unwritable)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("managed publication is not sent: %s", proposal->reason),
+					 errdetail("The publication stays unsent until the setting is one this writer supports.")));
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("managed publication preparation did not produce a bounded proposal")));
