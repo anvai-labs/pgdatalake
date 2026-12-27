@@ -9,6 +9,10 @@ from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
                        judge_row_check, judge_rows, key, ledger_ceiling,
                        memory_report, parse_writers, process_report, quarters,
                        refusals, side_of, sqlstate_of, table_of, verdicts)
+from mixed_run import (NOT_EXERCISED, NOT_READ, REWRITE_STEPS, ages_by_window,
+                       commits_per_minute, median, metadata_facts,
+                       publish_points, rewrite_step, segments_per_publish,
+                       timeout_refusals, trend)
 
 
 def settings(**changes):
@@ -433,6 +437,149 @@ class LoadAndReportTests(unittest.TestCase):
                          ["errors", "ledger", "memory", "publication_age", "rewrite",
                           "rows"])
         self.assertTrue(all(len(text) > 40 for text in DOES_NOT_SHOW.values()))
+
+
+class Timeouts(unittest.TestCase):
+    def test_both_off_may_start(self):
+        self.assertEqual(timeout_refusals({"lock_timeout": "0",
+                                           "statement_timeout": "0"}), [])
+
+    def test_each_set_refuses_and_names_itself(self):
+        for name in ("lock_timeout", "statement_timeout"):
+            values = {"lock_timeout": "0", "statement_timeout": "0", name: "5000"}
+            out = timeout_refusals(values)
+            self.assertEqual(len(out), 1)
+            self.assertIn(name, out[0])
+            self.assertIn("5000", out[0])
+
+    def test_unread_setting_refuses(self):
+        out = timeout_refusals({"lock_timeout": "0"})
+        self.assertEqual(len(out), 1)
+        self.assertIn("statement_timeout could not be read", out[0])
+
+
+class RewriteSteps(unittest.TestCase):
+    def test_each_named_state_has_its_step(self):
+        self.assertEqual(rewrite_step("55P03"), "pause")
+        self.assertEqual(rewrite_step("40003"), "same")
+        self.assertEqual(rewrite_step("40001"), "repin")
+        self.assertEqual(rewrite_step("55000"), "drain")
+
+    def test_steps_cover_exactly_the_states_the_specs_name(self):
+        self.assertEqual(set(REWRITE_STEPS), set(REWRITE_RETRYABLE))
+
+    def test_other_states_end_the_attempt(self):
+        for state in ("57014", "XX000", "unknown", "42501"):
+            self.assertIsNone(rewrite_step(state))
+
+    def test_noop_under_min_input_files_passes(self):
+        r = good_rewrite(status="noop", files_in=0, files_out=0, new_snapshot=None,
+                         before=(100, 4242, 2), after=(100, 4242, 2))
+        r["small_files_before"] = 2
+        self.assertEqual(judge_rewrite(r), [])
+
+    def test_a_table_with_noops_only_still_fails(self):
+        r = good_rewrite(status="noop", files_in=0, files_out=0, new_snapshot=None,
+                         before=(100, 4242, 2), after=(100, 4242, 2))
+        self.assertEqual(judge_rewrites([r], ["t0"], 0), ["t0: no rewrite replaced files"])
+
+
+class Trends(unittest.TestCase):
+    def test_median(self):
+        self.assertEqual(median([3, 1, 2]), 2)
+        self.assertEqual(median([4, 1, 3, 2]), 2.5)
+
+    def test_too_few_values_compare_nothing(self):
+        out = trend([(i, 1.0) for i in range(7)])
+        self.assertEqual(out["count"], 7)
+        self.assertNotIn("last_over_first", out)
+        self.assertIn("note", out)
+
+    def test_growth_shows_in_the_ratio(self):
+        out = trend([(i, 1.0 + i) for i in range(16)])
+        self.assertEqual(out["first_quarter_median_s"], 2.5)
+        self.assertEqual(out["last_quarter_median_s"], 14.5)
+        self.assertEqual(out["last_over_first"], 5.8)
+
+    def test_points_are_taken_in_time_order(self):
+        rising = [(i, float(i + 1)) for i in range(8)]
+        self.assertEqual(trend(list(reversed(rising))), trend(rising))
+        self.assertGreater(trend(rising)["last_over_first"], 1)
+
+    def test_flat_series_has_ratio_one(self):
+        self.assertEqual(trend([(i, 0.5) for i in range(12)])["last_over_first"], 1.0)
+
+    def test_zero_first_quarter_gives_no_ratio(self):
+        out = trend([(i, 0.0 if i < 4 else 1.0) for i in range(16)])
+        self.assertIsNone(out["last_over_first"])
+
+    def test_commits_per_minute(self):
+        self.assertEqual(commits_per_minute(9000, 3600), 150.0)
+        self.assertIsNone(commits_per_minute(10, 0))
+
+    def test_publish_points_one_per_transaction_without_unknown_commits(self):
+        rows = [(1, 0.0, 2500.0, 7, 2000.0), (1, 500.0, 2500.0, 7, 2000.0),
+                (2, 900.0, None, 8, 3000.0), (3, 100.0, 1400.0, 6, 1000.0)]
+        self.assertEqual(publish_points(rows), [(1.0, 0.4), (2.0, 0.5)])
+
+    def test_segments_per_publish(self):
+        rows = [(1, 0, 1, 7, 1), (1, 0, 1, 7, 1), (1, 0, 1, 7, 1), (2, 0, 1, 8, 1)]
+        self.assertEqual(segments_per_publish(rows),
+                         {"publishes": 2, "min": 1, "median": 2.0, "max": 3})
+        self.assertEqual(segments_per_publish([]), {"publishes": 0})
+
+
+class Metadata(unittest.TestCase):
+    def test_counts_snapshots_and_bytes(self):
+        raw = b'{"metadata": {"snapshots": [{}, {}, {}]}}'
+        out = metadata_facts(raw)
+        self.assertEqual(out["snapshots"], 3)
+        self.assertEqual(out["load_table_reply_bytes"], len(raw))
+        self.assertTrue(out["manifests"].startswith(NOT_READ))
+
+    def test_a_table_without_snapshots(self):
+        self.assertEqual(metadata_facts(b'{"metadata": {}}')["snapshots"], 0)
+
+    def test_a_reply_without_metadata_is_an_error(self):
+        with self.assertRaises(KeyError):
+            metadata_facts(b'{"error": "x"}')
+        with self.assertRaises(ValueError):
+            metadata_facts(b'not json')
+
+
+class Windows(unittest.TestCase):
+    def test_split_and_rise(self):
+        points = [(10, 30.0), (105, 80.0), (140, 70.0), (300, 40.0)]
+        out = ages_by_window(points, [(100, 110)], 30)
+        self.assertEqual(out["in_windows"], {"count": 2, "max_s": 80.0})
+        self.assertEqual(out["outside"], {"count": 2, "max_s": 40.0})
+        self.assertEqual(out["rise_s"], 40.0)
+        self.assertEqual(out["windows"], 1)
+
+    def test_tail_decides_the_edge(self):
+        self.assertEqual(ages_by_window([(141, 9.0)], [(100, 110)], 30)
+                         ["in_windows"]["count"], 0)
+        self.assertEqual(ages_by_window([(140, 9.0)], [(100, 110)], 30)
+                         ["in_windows"]["count"], 1)
+        self.assertEqual(ages_by_window([(99.9, 9.0)], [(100, 110)], 30)
+                         ["in_windows"]["count"], 0)
+
+    def test_no_window_or_no_outside_gives_no_rise(self):
+        self.assertIsNone(ages_by_window([(1, 5.0)], [], 30)["rise_s"])
+        self.assertIsNone(ages_by_window([(1, 5.0)], [(0, 2)], 0)["rise_s"])
+
+    def test_a_fall_is_negative(self):
+        out = ages_by_window([(1, 5.0), (50, 9.0)], [(0, 2)], 0)
+        self.assertEqual(out["rise_s"], -4.0)
+
+
+class NotExercised(unittest.TestCase):
+    def test_names_the_refused_race_and_expiry(self):
+        text = " ".join(NOT_EXERCISED)
+        self.assertIn("racing an append of its own table", text)
+        self.assertIn("refuses", text)
+        self.assertIn("expiry", text)
+        self.assertIn("expiry", DOES_NOT_SHOW["rewrite"])
 
 
 if __name__ == "__main__":

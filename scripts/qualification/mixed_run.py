@@ -46,7 +46,10 @@ not show; the run passes when all pass.
    fails only with a state the specs name for it and only until a retry
    succeeds: 55P03 (a busy writer or publisher), 55000 (a pending segment),
    40001 (the main moved) and 40003 (an outcome that could not be verified,
-   retried with the same arguments).
+   retried with the same arguments). After 55P03 the same call is made again
+   after a pause; after 40003 the identical snapshot and settings are sent
+   again; after 40001 the base is read again; after 55000 the script waits
+   for an empty ledger again and then reads the base. Each state is counted.
 5. ledger: pending work does not grow without bound. At every sample a
    table's pending segments are at most
    2 * ceil(2 * rate * (bound + sample interval)), where the inner 2 is the
@@ -61,7 +64,27 @@ A run also fails when it did not do what it declares: under 95% of the
 declared rate, under 95% of the expected samples or checks, or a failed
 sample or check.
 
-The script refuses to start when a setting would leave an invariant without
+The rewrite is one standalone SELECT with `dry_run => false` (the call's
+default is a dry run), pinned to `snapshot_id_resolved` of
+`lakehouse.table_health(<table>)`, read with the table's ledger empty and its
+writers held. A table that has had no publication has no base: no rewrite is
+tried and the receipt says so. A rewrite that finds fewer small files than
+`min_input_files` answers `noop`, which passes; each table must still have
+one rewrite that replaced files.
+
+Reported and not judged: insert commits per table per minute and segments per
+publication; the publish and the rewrite duration with the medians of the
+first and the last quarter of the run and their ratio; at each rewrite the
+snapshot count and the size of the catalog's load-table reply, which carries
+the table's metadata (the manifests of the current snapshot are counted
+once, by the lake reader at the end); and for each table the largest age at
+a publication's start while another table was being rewritten, since one
+worker publishes all tables in turn and waits behind a rewrite.
+
+The script refuses to start when `lock_timeout` or `statement_timeout` is
+set for the run's role and database (an insert or a publish that waits
+behind a rewrite could then fail by the setting), when a setting would
+leave an invariant without
 a judgement (see refusals()), when the server does not meet what the load
 drill asks of it (the worker, `track_commit_timestamp`, server-wide
 settings, the worker's role), and when the lake reader cannot read the empty
@@ -97,6 +120,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 from publication_load_drill import (MIN_SHARE, Psql, ages_at_publish_start,
                                     bound_seconds, catalog_prefix, delay_option,
@@ -123,6 +147,23 @@ REWRITE_RETRYABLE = {
     "40003": "a commit whose outcome could not be verified; retried with the same inputs",
 }
 REWRITE_DONE = ("replaced", "replayed")
+# what the script does after each of those states (rewrite_step)
+REWRITE_STEPS = {
+    "55P03": "pause",   # a lock was busy: the same call again after a pause
+    "40003": "same",    # outcome unknown: the identical snapshot and settings again
+    "40001": "repin",   # the base moved or the snapshot was wrong: read the base again
+    "55000": "drain",   # a segment is pending: wait for an empty ledger, then read again
+}
+TIMEOUTS = ("lock_timeout", "statement_timeout")
+NOT_READ = "not read"
+NOT_EXERCISED = [
+    "A rewrite racing an append of its own table: the product refuses a rewrite"
+    " while a segment is pending (55000) or a writer holds the table (55P03), so"
+    " the script holds the table's writers and waits for an empty ledger first.",
+    "Snapshot expiry and orphan-file removal: none runs, by the owner's decision"
+    " of 2026-12-27. Snapshots, manifests and replaced files accumulate for the"
+    " whole run, and the behaviour of a table under expiry is not shown.",
+]
 # process names the side log counts; a name absent here is not looked for
 WATCHED = ("cc1", "cc1plus", "rustc", "cargo", "ninja", "meson", "make", "ld",
            "clang", "Runner.Worker", "pytest")
@@ -142,7 +183,9 @@ DOES_NOT_SHOW = {
                " ledger first, because the rewrite refuses otherwise. The checksum"
                " is of key and value as the extension reads them, not of the files'"
                " bytes. No snapshot is expired and no file removed, so what a"
-               " rewrite leaves behind is not looked at.",
+               " rewrite leaves behind is not looked at, and neither is a table"
+               " under expiry. A rewrite's duration, the snapshot count and the"
+               " size of the catalog's reply are reported and not judged.",
     "errors": "Errors the server logged without failing a statement, and publish"
               " failures that began and cleared between two samples of the status"
               " view.",
@@ -468,6 +511,113 @@ def process_report(counts, samples):
     return out
 
 
+def timeout_refusals(values):
+    """Why a run must not start with these timeouts, as pg_settings gives
+    them for the run's role and database ('0' is off). With one set, an
+    insert that waits behind a rewrite can fail with 55P03 or 57014 and the
+    worker can record a failed publish, and either would be the setting's
+    doing, not the product's."""
+    out = []
+    for name in TIMEOUTS:
+        value = values.get(name)
+        if value is None:
+            out.append(f"{name} could not be read (errors)")
+        elif value.strip() != "0":
+            out.append(f"{name} is {value.strip()} ms for this role and database:"
+                       " a wait behind a rewrite could then fail an insert or a"
+                       " publish; set it to 0 (errors)")
+    return out
+
+
+def rewrite_step(state):
+    """What follows a failed rewrite: 'pause', 'same', 'repin' or 'drain'
+    (REWRITE_STEPS), or None for a state that ends the attempt."""
+    return REWRITE_STEPS.get(state)
+
+
+def median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def trend(points):
+    """A duration over the run: the medians of the first and of the last
+    quarter of the (time, seconds) points in time order, and their ratio.
+    Reported only. Under eight points there is no quarter of two."""
+    values = [v for _, v in sorted(points)]
+    out = {"count": len(values)}
+    if len(values) < 8:
+        out["note"] = "fewer than eight values: no quarters compared"
+        return out
+    q = len(values) // 4
+    first, last = median(values[:q]), median(values[-q:])
+    out.update({"first_quarter_median_s": round(first, 3),
+                "last_quarter_median_s": round(last, 3),
+                "last_over_first": round(last / first, 2) if first > 0 else None})
+    return out
+
+
+def commits_per_minute(segments, seconds):
+    """Insert commits of one table per minute: each makes one segment. The
+    size of a publication's note, and so of the table's metadata, depends on
+    the segments per publication, which this rate and the delay decide."""
+    return round(segments * 60.0 / seconds, 1) if seconds > 0 else None
+
+
+def publish_points(ledger_rows):
+    """(start in s, duration in s) of each publishing transaction (one xmin)
+    whose commit time is known."""
+    spans = {xmin: (start_ms / 1000.0, (commit_ms - start_ms) / 1000.0)
+             for _, _, commit_ms, xmin, start_ms in ledger_rows
+             if commit_ms is not None}
+    return sorted(spans.values())
+
+
+def segments_per_publish(ledger_rows):
+    """How many segments each publishing transaction took: min, median, max."""
+    counts = {}
+    for _, _, _, xmin, _ in ledger_rows:
+        counts[xmin] = counts.get(xmin, 0) + 1
+    if not counts:
+        return {"publishes": 0}
+    values = list(counts.values())
+    return {"publishes": len(values), "min": min(values),
+            "median": median(values), "max": max(values)}
+
+
+def metadata_facts(raw):
+    """From the catalog's load-table reply: the snapshot count and the reply's
+    size in bytes. The reply carries the table's metadata, so its size stands
+    for the metadata file's; the file itself is not read."""
+    body = json.loads(raw)
+    return {"snapshots": len(body["metadata"].get("snapshots", [])),
+            "load_table_reply_bytes": len(raw),
+            "manifests": NOT_READ + " (the lake reader counts them once, at the end)"}
+
+
+def ages_by_window(points, windows, tail_s):
+    """A table's ages at publication start, split by whether the publication
+    started while another table was being rewritten.
+
+    points: [(publication start in s, age in s)]; windows: [(from, to)] of the
+    rewrite calls on OTHER tables; a publication counts as inside up to tail_s
+    after a window, because one worker publishes all tables in turn and waits
+    behind a rewrite. Reported only."""
+    inside, outside = [], []
+    for at, age in points:
+        hit = any(lo <= at <= hi + tail_s for lo, hi in windows)
+        (inside if hit else outside).append(age)
+    out = {"windows": len(windows),
+           "in_windows": {"count": len(inside),
+                          "max_s": round(max(inside), 2) if inside else None},
+           "outside": {"count": len(outside),
+                       "max_s": round(max(outside), 2) if outside else None}}
+    out["rise_s"] = (round(max(inside) - max(outside), 2)
+                     if inside and outside else None)
+    return out
+
+
 def verdicts(parts):
     """parts: {invariant: reasons or None}; None marks one that only reports.
     Returns the receipt's invariants and the overall verdict."""
@@ -517,11 +667,17 @@ def lake_keys(argv):
     catalog = load_catalog("mixrun", **spec["properties"])
     out = {}
     for name in spec["tables"]:
-        rows = catalog.load_table(f"{NAMESPACE}.{name}").scan(
-            selected_fields=("id", "val")).to_arrow()
+        table = catalog.load_table(f"{NAMESPACE}.{name}")
+        rows = table.scan(selected_fields=("id", "val")).to_arrow()
         side = side_of(list(zip(rows.column("id").to_pylist(),
                                 rows.column("val").to_pylist())))
         side["writers"] = {str(w): v for w, v in side["writers"].items()}
+        try:
+            current = table.current_snapshot()
+            side["manifests"] = (len(current.manifests(table.io)) if current else 0)
+            side["snapshots"] = len(table.metadata.snapshots)
+        except Exception:                           # reported only, never judged
+            side["manifests"] = side["snapshots"] = None
         out[name] = side
     print(json.dumps(out))
     return 0
@@ -590,6 +746,18 @@ def watched_now():
         if name in WATCHED:
             seen.add(name)
     return seen
+
+
+def probe_metadata(uri, prefix, name):
+    """metadata_facts of one remote table, or the reason it was not read."""
+    try:
+        with urllib.request.urlopen(
+                f"{uri}/v1/{prefix}/namespaces/{NAMESPACE}/tables/{name}",
+                timeout=30) as reply:
+            return metadata_facts(reply.read())
+    except (OSError, ValueError, KeyError) as err:
+        return {"snapshots": NOT_READ, "load_table_reply_bytes": NOT_READ,
+                "manifests": NOT_READ, "reason": type(err).__name__}
 
 
 def create_remote(uri, prefix, names):
@@ -707,7 +875,10 @@ def main(argv=None):
         "sample_interval_s": args.sample_interval,
         "check_interval_s": args.check_interval,
     }
-    refused = refusals(settings)
+    timeouts = dict(line.split("|") for line in db.value(
+        "SELECT name, setting FROM pg_settings WHERE name IN"
+        " ('lock_timeout', 'statement_timeout')").splitlines())
+    refused = refusals(settings) + timeout_refusals(timeouts)
     if refused:
         raise SystemExit("the run would leave an invariant unjudged:\n  "
                          + "\n  ".join(refused))
@@ -793,6 +964,7 @@ def main(argv=None):
         acked = [0] * args.writers      # inserts acknowledged
         begun = [0] * args.writers      # inserts started
         insert_errors, rewrite_errors = {}, {}
+        no_base, windows = [], {name: [] for name in names}
         counters = {"rewrites_given_up": 0, "undrained": 0, "sample_errors": 0,
                     "check_errors": 0, "publish_failure_samples": 0,
                     "process_samples": 0, "samples": 0}
@@ -925,9 +1097,20 @@ def main(argv=None):
         def fingerprint(name):
             rows, total = db.value(f"SELECT count(*), {CHECKSUM_SQL}"
                                    f" FROM {local[name]}").split("|")
-            pin, files = db.value("SELECT snapshot_id_resolved, file_count FROM"
-                                  f" lakehouse.table_health('{local[name]}')").split("|")
-            return (int(rows), int(total), int(files)), int(pin)
+            # without a snapshot argument: the published base of a staged table
+            pin, files, small = db.value(
+                "SELECT snapshot_id_resolved, file_count, small_files FROM"
+                f" lakehouse.table_health('{local[name]}')").split("|")
+            return (int(rows), int(total), int(files)), int(pin), int(small)
+
+        def drained(name):
+            limit = time.monotonic() + bound_s + 30
+            while pending_of(name):
+                if time.monotonic() > limit or stop.is_set():
+                    counters["undrained"] += not stop.is_set()
+                    return False
+                time.sleep(1)
+            return True
 
         def rewrite(name):
             hold[name].set()
@@ -937,31 +1120,51 @@ def main(argv=None):
                     if time.monotonic() > limit:
                         break
                     time.sleep(0.2)
-                limit = time.monotonic() + bound_s + 30
-                while pending_of(name):
-                    if time.monotonic() > limit or stop.is_set():
-                        counters["undrained"] += not stop.is_set()
-                        return
-                    time.sleep(1)
+                if not drained(name):
+                    return
+                # before its first publication a staged table has no base, and
+                # the rewrite is refused: none is tried
+                if db.value(f"SELECT count(*) FROM public.{RECORD}"
+                            f" WHERE relid = '{local[name]}'::regclass") == "0":
+                    no_base.append({"table": name, "at_utc": utc(time.time())})
+                    return
+                step, states = "repin", []
+                before = pin = small = None
                 for attempt in range(REWRITE_TRIES):
-                    before, pin = fingerprint(name)
+                    if step == "drain" and not drained(name):
+                        return
+                    if step in ("repin", "drain"):
+                        # read with the ledger empty and the writers held
+                        before, pin, small = fingerprint(name)
+                    began, t = time.time(), time.monotonic()
+                    # a plain standalone SELECT, never in a transaction block;
+                    # dry_run defaults to true
                     out, state = db.attempt(
                         "SELECT status, files_in, files_out, coalesce(new_snapshot::text,"
                         " '') FROM lakehouse.rewrite_data_files("
                         f"'{local[name]}', snapshot_id => {pin}, dry_run => false)")
+                    seconds = time.monotonic() - t
+                    with lock:
+                        windows[name].append((began, began + seconds))
                     if state is None:
-                        after, _ = fingerprint(name)
+                        after, _, _ = fingerprint(name)
                         status, files_in, files_out, new = out.split("|")
                         rewrites.append({
                             "table": name, "status": status, "files_in": int(files_in),
                             "files_out": int(files_out),
                             "new_snapshot": int(new) if new else None,
                             "before": before, "after": after,
+                            "small_files_before": small,
+                            "seconds": round(seconds, 3), "began_s": began,
+                            "retried_after": states,
+                            **probe_metadata(args.catalog, prefix, name),
                             "at_utc": utc(time.time())})
                         return
+                    states.append(state)
                     with lock:
                         rewrite_errors[state] = rewrite_errors.get(state, 0) + 1
-                    if state not in REWRITE_RETRYABLE:
+                    step = rewrite_step(state)
+                    if step is None:
                         return
                     time.sleep(REWRITE_RETRY_S)
                 counters["rewrites_given_up"] += 1
@@ -1007,7 +1210,7 @@ def main(argv=None):
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             print(f"the last lake read failed: {err}", file=sys.stderr)
             lake = {}
-        finals, per_table, timing = [], {}, {}
+        finals, per_table, timing, ledgers = [], {}, {}, {}
         for name in names:
             inserted = {w: acked[w] for w in writers_of[name]}
             rows, total = db.value(f"SELECT count(*), {CHECKSUM_SQL}"
@@ -1025,6 +1228,7 @@ def main(argv=None):
                 " extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000, xmin,"
                 f" extract(epoch FROM publish_started) * 1000 FROM public.{RECORD}"
                 f" WHERE relid = '{local[name]}'::regclass"))
+            ledgers[name] = ledger
             lags, without = ledger_lags(ledger)
             ages = ages_at_publish_start(ledger)
             per_table[name] = {
@@ -1038,7 +1242,24 @@ def main(argv=None):
                 "age_at_publish_start_within_bound": within(ages, bound_s),
                 "ledger_lag": summarize(lags),
                 "publish_duration": summarize(publish_durations(ledger)),
+                "publish_duration_over_time": trend(publish_points(ledger)),
                 "publishes": len({r[3] for r in ledger}),
+                "segments_per_publish": segments_per_publish(ledger),
+                "commits_per_minute": commits_per_minute(len(ledger), insert_seconds),
+                "rewrite_duration_over_time": trend(
+                    [(r["began_s"], r["seconds"]) for r in rewrites
+                     if r["table"] == name and r["status"] in REWRITE_DONE]),
+                "age_at_publish_start_while_another_table_is_rewritten":
+                    ages_by_window(
+                        [(start_ms / 1000.0, (start_ms - staged_ms) / 1000.0)
+                         for _, staged_ms, _, _, start_ms in ledger],
+                        [w for other in names if other != name
+                         for w in windows[other]],
+                        settings["sleep_s"]),
+                "at_the_end": ({"snapshots": lake[name].get("snapshots"),
+                                "manifests_of_the_current_snapshot":
+                                    lake[name].get("manifests")}
+                               if name in lake else NOT_READ),
                 "pending_segments_max": max(pending[name], default=None),
                 "pending_bytes_max": max(pending_bytes[name], default=None),
                 "pending_segments_drift": quarters(pending[name]),
@@ -1083,6 +1304,8 @@ def main(argv=None):
                          "instance_publish_max_delay_s": instance_delay_s,
                          "publish_max_lag_s": lag_s,
                          "waited_before_first_insert_s": settle_s,
+                         "lock_timeout_ms": timeouts.get("lock_timeout"),
+                         "statement_timeout_ms": timeouts.get("statement_timeout"),
                          "maintenance": "lakehouse.rewrite_data_files, binpack, the"
                                         " call's defaults; no expiry, no orphan removal"},
             "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay"
@@ -1095,6 +1318,8 @@ def main(argv=None):
                      "drain_seconds": round(drain_seconds, 1)},
             "errors_counted": {
                 "insert": insert_errors, "rewrite": rewrite_errors,
+                "after_a_rewrite_state": REWRITE_STEPS,
+                "rewrites_not_tried_for_want_of_a_base": no_base,
                 "rewrite_states_the_specs_name": REWRITE_RETRYABLE,
                 "insert_states_the_specs_name": "none"},
             "tables": timing,
@@ -1108,6 +1333,12 @@ def main(argv=None):
             "processes": process_report(process_counts, counters["process_samples"]),
             "lake_read_method": "PyIceberg, a scan of each remote table at its"
                                 " current snapshot, run once after the drain",
+            "reported_not_judged": "commits per minute, segments per publish, publish"
+                                   " and rewrite duration over time, snapshot count"
+                                   " and load-table reply size at each rewrite,"
+                                   " manifests at the end, and the ages while another"
+                                   " table is rewritten",
+            "not_exercised": NOT_EXERCISED,
             "invariants": invariants,
             "verdict": verdict,
         }
