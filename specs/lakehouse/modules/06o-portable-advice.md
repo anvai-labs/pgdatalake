@@ -120,6 +120,23 @@ projected bytes and fetched ranges. Adapt fetch strategy only within
 the assigned coverage and grant. A retry must preserve visible row
 multiplicity. No independent join choice per tile.
 
+## Cumulative work arithmetic
+
+Step A lives in the Rust planning crate, module `work`. Its pure
+`estimate` function takes an optional pass count and two `Work` values.
+The first describes one initial pass and the second one repeat. It
+returns a total for the same component. Keep a shared producer separate.
+The host must split a sequence whose repeat behavior changes or leave
+the affected measures unknown. No adapter calls this by default.
+
+Each field defaults to `Unknown`. A `Known` count represents a supplied
+value or computed estimate, with no implied confidence. An unknown pass
+count leaves all fields unknown. Zero passes give seven known zeroes.
+One pass ignores all repeat fields. For a used dimension, a known
+`Overflow` in either nonnegative term takes precedence over missing
+evidence in the other. Otherwise missing evidence propagates. Both
+multiplication and addition check the unsigned 64-bit limit.
+
 ## Delivery ledger
 
 Keep this list current in the implementation commit. Each entry needs
@@ -136,7 +153,7 @@ not release dates. None gates R1 or R2.
                                       E + F + G --> H --> I
 ```
 
-- [ ] A. Define checked work estimates for first and repeated passes.
+- [x] A. Define checked work estimates for first and repeated passes.
   Test missing counts, zero, overflow and independent work dimensions.
 - [ ] B. After A, bind provenance, capability and budget checks to a
   typed request. Test precedence, explicit zero, cancellation, invalid
