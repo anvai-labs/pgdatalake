@@ -29,6 +29,12 @@
      counts, the empty inventory, refusals, memo hits and the DEBUG1
      detail. This is inventory evidence only. The host still owns
      admission and complete scope matching.
+   - [x] 2c. [Projected bytes][projection]
+     from manifest column sizes. Check coverage by field ID, deletes,
+     zero, overflow and unsupported types. The [live control][ceiling]
+     compares two equally costed dynamic FDW projections with distinct
+     physical sizes against Parquet metadata. Check filter columns,
+     duplicate references, plans, results and origin requests.
 3. [ ] Consume eligible facts in a PostgreSQL shadow experiment.
    Use the getter on an existing head. Include a case where planner
    rows exceed the ceiling. Record abstention when the bound cannot
@@ -46,6 +52,7 @@
    overestimate and abstained on a low estimate. Probe costing and
    08d qualification remain open.
 
+[projection]: 06l-scan-controls.md#published-projection-bytes
 [ceiling]: ../../../scripts/perf/check_scan_ceiling.py
 
 Record tests and status with each implementation change. These steps

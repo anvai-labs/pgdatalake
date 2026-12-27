@@ -2260,6 +2260,8 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 				   &used_attrs);
 	pull_varattnos((Node *) scan_clauses, baserel->relid, &used_attrs);
 	projection_attrs = lakehouse_projection_attrs(used_attrs);
+	lakehouse_stats_report_projection(baserel, foreigntableid, selector,
+									  projection_attrs);
 	bms_free(used_attrs);
 
 	/*

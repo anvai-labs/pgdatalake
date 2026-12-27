@@ -250,6 +250,13 @@ fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
     assert_eq!(facts.data_files, 1);
     assert_ne!(facts.inventory, [0; 32]);
     assert!(!unsafe { pg_datalake_stats_head_scan_facts_v1(head, ptr::null_mut()) });
+    let mut bytes = 42;
+    // This manifest omits column sizes even for the valid first field.
+    assert!(!unsafe { pg_datalake_stats_head_field_bytes_v1(head, 0, &raw mut bytes) });
+    assert!(!unsafe { pg_datalake_stats_head_field_bytes_v1(head, 1, &raw mut bytes) });
+    assert!(!unsafe { pg_datalake_stats_head_field_bytes_v1(head, 0, ptr::null_mut()) });
+    assert!(!unsafe { pg_datalake_stats_head_field_bytes_v1(ptr::null(), 0, &raw mut bytes) });
+    assert_eq!(bytes, 42);
     let saved = facts;
     assert!(!unsafe { pg_datalake_stats_head_scan_facts_v1(ptr::null(), &raw mut facts) });
     assert_eq!(facts, saved);

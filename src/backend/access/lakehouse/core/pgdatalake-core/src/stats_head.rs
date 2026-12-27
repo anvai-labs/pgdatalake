@@ -31,7 +31,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
-use anvai_io_contracts::scan_evidence::ScanFacts;
+use anvai_io_contracts::scan_evidence::{Measure, Origin, ScanFacts};
 use anvai_io_contracts::scan_unit::{write_inventory, InventoryDelete, InventoryFile};
 use uuid::Uuid;
 
@@ -61,8 +61,44 @@ pub struct TableStats {
     pub rows: i64,
     /// Published inventory digest and manifest facts, independent of read conditions.
     pub scan: Option<([u8; 32], ScanFacts)>,
-    /// Per schema field, in schema order: the field's name and its metrics.
-    pub fields: Vec<(String, PgDatalakeColumnStats)>,
+    /// In schema order: name, column statistics and published column bytes.
+    pub fields: Vec<(String, PgDatalakeColumnStats, Measure)>,
+}
+
+impl TableStats {
+    /// Project the inventory onto a single schema field, before pruning.
+    pub(crate) fn field_projection(&self, idx: usize) -> Option<ScanFacts> {
+        let (_, mut facts) = self.scan?;
+        facts.projected_bytes = self.fields.get(idx)?.2;
+        Some(facts)
+    }
+}
+
+/// Sum reported sizes only for a top-level leaf with complete coverage.
+/// The manifest describes the data columns, not delete or reader work.
+fn column_bytes(
+    field: &crate::catalog::metadata::Field,
+    files: &[&crate::manifest::DataFile],
+) -> Measure {
+    use crate::catalog::metadata::IcebergType;
+
+    if matches!(
+        field.r#type,
+        IcebergType::Unknown
+            | IcebergType::Variant
+            | IcebergType::Struct(_)
+            | IcebergType::Map(_)
+            | IcebergType::List(_)
+    ) {
+        return Measure::Absent;
+    }
+    files
+        .iter()
+        .try_fold(0_u64, |sum, file| {
+            let size = *file.column_sizes.get(&field.id)?;
+            sum.checked_add(u64::try_from(size).ok()?)
+        })
+        .map_or(Measure::Absent, |n| Measure::Exact(n, Origin::Manifest))
 }
 
 /// Compose a table's statistics from a planned walk, as the scan session does.
@@ -81,7 +117,13 @@ pub(crate) fn compose(
     let fields = schema
         .fields
         .iter()
-        .map(|f| (f.name.clone(), column_stats_c(f, rows, &files)))
+        .map(|f| {
+            (
+                f.name.clone(),
+                column_stats_c(f, rows, &files),
+                column_bytes(f, &files),
+            )
+        })
         .collect();
     TableStats {
         metadata_location,
@@ -263,7 +305,7 @@ impl PgDatalakeStatsHead {
         let names = stats
             .fields
             .iter()
-            .map(|(name, _)| std::ffi::CString::new(name.as_str()).unwrap_or_default())
+            .map(|(name, _, _)| std::ffi::CString::new(name.as_str()).unwrap_or_default())
             .collect();
         let location = std::ffi::CString::new(stats.metadata_location.as_str()).unwrap_or_default();
         Self {
@@ -327,6 +369,54 @@ mod tests {
     };
 
     const UUID: Uuid = Uuid::from_u128(0x9c12_d441_03fe_11ed_8122_d358_e75d_12eb);
+
+    #[test]
+    fn manifest_projection_requires_complete_field_sizes() {
+        use anvai_io_contracts::scan_evidence::{Measure, Origin};
+
+        crate::read_task_tests::with_retained_locator_plan(|read| {
+            let mut plan = read.plan().clone();
+            let mut schema = read.schema().clone();
+            schema.fields.reverse();
+            let idx = schema.fields.iter().position(|f| f.id == 7).unwrap();
+            schema.fields[idx].name = "renamed".into();
+            let measure = |p: &ScanPlan, s: &Schema| {
+                compose(p, s, String::new(), p.table_uuid, String::new())
+                    .field_projection(idx)
+                    .unwrap()
+                    .projected_bytes
+            };
+            plan.tasks[0].entry.data_file.column_sizes.insert(7, 19);
+            plan.tasks[1].entry.data_file.column_sizes.remove(&7);
+            assert_eq!(measure(&plan, &schema), Measure::Absent);
+            plan.tasks[1].entry.data_file.column_sizes.insert(7, -1);
+            assert_eq!(measure(&plan, &schema), Measure::Absent);
+            plan.tasks[1].entry.data_file.column_sizes.insert(7, 23);
+            plan.delete_tasks[0]
+                .entry
+                .data_file
+                .column_sizes
+                .insert(7, 100);
+            assert_eq!(
+                measure(&plan, &schema),
+                Measure::Exact(42, Origin::Manifest)
+            );
+            for task in &mut plan.tasks {
+                task.entry.data_file.column_sizes.insert(7, 0);
+            }
+            assert_eq!(measure(&plan, &schema), Measure::Exact(0, Origin::Manifest));
+            for task in &mut plan.tasks {
+                task.entry.data_file.column_sizes.insert(7, i64::MAX);
+            }
+            plan.tasks.push(plan.tasks[0].clone());
+            assert_eq!(measure(&plan, &schema), Measure::Absent);
+            plan.tasks.clear();
+            plan.delete_tasks.clear();
+            assert_eq!(measure(&plan, &schema), Measure::Exact(0, Origin::Manifest));
+            schema.fields[idx].r#type = crate::catalog::metadata::IcebergType::Struct(vec![]);
+            assert_eq!(measure(&plan, &schema), Measure::Absent);
+        });
+    }
 
     #[test]
     fn manifest_facts_bound_rows_with_deletes() {
