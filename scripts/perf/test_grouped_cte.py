@@ -48,6 +48,33 @@ class GroupedControls(unittest.TestCase):
         self.assertEqual((p["writes"], p["producer_writes"], p["reads"]), (7, 4, 5))
         self.assertEqual((p["peak_kib"], p["batches"]), (20, 2))
 
+    def test_profile_follows_binding_and_records_geometry_without_names(self):
+        self.producer["Subplan Name"] = "CTE renamed counts"
+        self.join.update({"Plan Rows": 81, "Join Type": "Inner", "Rows Removed by Join Filter": 4})
+        for i, scan in enumerate(self.join["Plans"]):
+            scan.update({"CTE Name": "renamed counts", "Plan Rows": 7, "Actual Rows": i + 2,
+                         "Actual Loops": 1, "Filter": "private predicate", "Rows Removed by Filter": 6 - i})
+        geometry = probe.profile(self.root, "Hashed", "Merge Join")["consumer"]
+        self.assertEqual(geometry["joins"], [dict(path="", method="Merge Join", kind="Inner",
+                                                   planned=81, rows=2, loops=1, removed=4)])
+        self.assertEqual([s["removed"] for s in geometry["scans"]], [6, 5])
+        self.assertNotIn("renamed", str(geometry))
+        self.assertNotIn("private", str(geometry))
+
+    def test_join_geometry_preserves_branches_and_missing_observations(self):
+        outer = deepcopy(self.join)
+        outer["Node Type"] = "Hash Join"
+        outer["Plans"][1] = self.join
+        self.root["Plans"][1] = outer
+        geometry = probe.consumer_geometry(self.root)
+        self.assertEqual([j["path"] for j in geometry["joins"]], ["", "R"])
+        self.assertEqual([s["path"] for s in geometry["scans"]], ["L", "RL", "RR"])
+        self.assertIsNone(geometry["scans"][1]["removed"])
+        self.assertIsNone(geometry["scans"][1]["rows"])
+        self.root["Plans"].append(deepcopy(self.producer))
+        with self.assertRaises(ValueError):
+            probe.consumer_geometry(self.root)
+
     def test_refuse_substitution_and_ambiguous_scopes(self):
         for node, field, value in [(self.join, "Node Type", "Hash Join"),
                                    (self.producer, "Strategy", "Sorted"),

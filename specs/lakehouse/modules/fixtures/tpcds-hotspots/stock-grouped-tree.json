@@ -1,0 +1,39 @@
+{
+  "setup": {
+    "catalog": 3,
+    "get": 14,
+    "head": 0,
+    "bytes": 35643
+  },
+  "pass_ns": 1604097970,
+  "cases": {
+    "same": {"rows": 2048, "proof": [[2, 1], [2, 1]], "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}, "bounds": [2048, 2048], "groups": 4096, "consumers": [[20, 2048, 2048], [20, 2048, 2048]]},
+    "right_key": {"rows": 2048, "proof": [[2, 1], [2, 1]], "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}, "bounds": [2048, 2048], "groups": 4096, "consumers": [[20, 2048, 2048], [20, 2048, 2048]]},
+    "exclusive": {"rows": 0, "proof": [[2, 1], [2, 2]], "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}, "bounds": [0, 0], "groups": 4096, "consumers": [[20, 2048, 2048], [20, 2048, 2048]]},
+    "different_outputs": {"rows": 32, "proof": [[2, 1], [3, 1]], "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}, "bounds": [0, 64], "groups": 4096, "consumers": [[20, 2048, 2048], [20, 64, 4032]]},
+    "renamed_reordered": {"rows": 64, "proof": [[1, 1], [1, 1]], "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}, "bounds": [64, 64], "groups": 4096, "consumers": [[20, 64, 4032], [20, 64, 4032]]},
+    "wrong_null_check": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    "widen": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "identity_cast": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "folded_cast": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "unknown_literal": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "null": {"rows": 0, "proof": null, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+    "null_safe": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "other_operator": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "other_comparison": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "join_residual": {"rows": 0, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "filter_residual": {"rows": 32, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "same_side": {"rows": 32, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "or": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "nullable_domain": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "wrong_key": {"rows": 1024, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "extra_group": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "outer": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "limit": {"rows": 1, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "aggregate_filter": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    "aggregate_argument": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "other_aggregate": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "projection": {"rows": 2048, "proof": null, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+    "inline": {"rows": 2048, "proof": null, "io": {"catalog": 2, "get": 18, "head": 0, "bytes": 55852}}
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "results": {
+    "generic": [
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": [2048, 2048], "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 0, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 0, "forecast": [0, 0], "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 0, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 1024, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"origin": "generic", "rows": 1024, "forecast": [1024, 1024], "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ],
+    "custom": [
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": [2048, 2048], "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": [0, 0], "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": true, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 1024, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"origin": "custom", "rows": 1024, "forecast": [1024, 1024], "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ],
+    "auto": [
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": [2048, 2048], "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": [0, 0], "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 0, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 1024, "forecast": null, "planned": true, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"origin": "generic", "rows": 1024, "forecast": [1024, 1024], "planned": false, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]
+  },
+  "guarded": {
+    "generic": [
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 0, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "generic", "rows": 0, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 0, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "generic", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "generic", "rows": 1024, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"origin": "generic", "rows": 1024, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": true, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ],
+    "custom": [
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": null, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": null, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": null, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 1024, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"origin": "custom", "rows": 1024, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ],
+    "auto": [
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": null, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": null, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 0, "forecast": null, "planned": null, "cost": 574.08, "estimate": 0, "loops": 0, "one_time": true, "io": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246}},
+      {"origin": "custom", "rows": 2048, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"origin": "custom", "rows": 1024, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"origin": "custom", "rows": 1024, "forecast": null, "planned": null, "cost": 758.74, "estimate": 1, "loops": 1, "one_time": false, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]
+  },
+  "setup": {"catalog": 3, "get": 14, "head": 0, "bytes": 35643},
+  "checks": {"catalog": 3, "get": 30, "head": 0, "bytes": 93987},
+  "pass_ns": 2334666604
+}

@@ -1,0 +1,39 @@
+{
+  "domain": 4096,
+  "capture": [
+    true,
+    false,
+    true,
+    true,
+    false,
+    false,
+    true
+  ],
+  "origins": [
+    {
+      "catalog": 1,
+      "get": 13,
+      "head": 0,
+      "bytes": 34199
+    }
+  ],
+  "setup_io": {
+    "catalog": 3,
+    "get": 18,
+    "head": 0,
+    "bytes": 41136
+  },
+  "pass_ns": 2254615264,
+  "cases": [
+    {"prior": {"version": 1, "input_rows": 4096, "groups": 4096, "planned_groups": 2800, "equality": 1024, "planned_equality": 5, "consumers": [[933, 2048, 2048], [14, 2048, 2048]]}, "prediction": {"possible": [0, 2048], "independent": [1024, 1024]}, "later_rows": [1024, 1024, 1024, 1024, 1024, 1024], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [10937885, 10838223, 10543578, 10430991, 10300228, 10623503]},
+    {"prior": {"version": 1, "input_rows": 4096, "groups": 4096, "planned_groups": 2800, "equality": 2048, "planned_equality": 1, "consumers": [[14, 2048, 2048], [14, 2048, 2048]]}, "prediction": {"possible": [0, 2048], "independent": [1024, 1024]}, "later_rows": [2048, 2048, 2048, 2048, 2048, 2048], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [11753181, 10152801, 10735921, 10888009, 10345234, 10350819]},
+    {"prior": {"version": 1, "input_rows": 4096, "groups": 4096, "planned_groups": 2800, "equality": 0, "planned_equality": 1, "consumers": [[14, 2048, 2048], [14, 2048, 2048]]}, "prediction": {"possible": [0, 2048], "independent": [1024, 1024]}, "later_rows": [0, 0, 0, 0, 0, 0], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [10906885, 10351791, 10218257, 10193171, 9868665, 10182281]},
+    {"prior": {"version": 1, "input_rows": 4096, "groups": 4096, "planned_groups": 2800, "equality": 32, "planned_equality": 1, "consumers": [[14, 64, 4032], [14, 2048, 2048]]}, "prediction": {"possible": [0, 64], "independent": [32, 32]}, "later_rows": [32, 32, 32, 32, 32, 32], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [11216921, 9973827, 9745982, 10140238, 9650551, 9742884]},
+    {"prior": {"version": 1, "input_rows": 4096, "groups": 4096, "planned_groups": 2800, "equality": 64, "planned_equality": 1, "consumers": [[14, 64, 4032], [14, 64, 4032]]}, "prediction": {"possible": [0, 64], "independent": [1, 1]}, "later_rows": [64, 64, 64, 64, 64, 64], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [10965154, 9776329, 11566981, 11101517, 10101303, 9910697]},
+    {"prior": {"version": 1, "input_rows": 16384, "groups": 4096, "planned_groups": 4096, "equality": 1024, "planned_equality": 7, "consumers": [[1365, 2048, 2048], [20, 2048, 2048]]}, "prediction": {"possible": [0, 2048], "independent": [1024, 1024]}, "later_rows": [1024, 1024, 1024, 1024, 1024, 1024], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [12946849, 12129003, 11504971, 11588231, 11649417, 11604740]},
+    {"prior": {"version": 1, "input_rows": 16384, "groups": 4096, "planned_groups": 4096, "equality": 2048, "planned_equality": 1, "consumers": [[20, 2048, 2048], [20, 2048, 2048]]}, "prediction": {"possible": [0, 2048], "independent": [1024, 1024]}, "later_rows": [2048, 2048, 2048, 2048, 2048, 2048], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [12802846, 11818153, 11888968, 12055083, 11952506, 12344790]},
+    {"prior": {"version": 1, "input_rows": 16384, "groups": 4096, "planned_groups": 4096, "equality": 0, "planned_equality": 1, "consumers": [[20, 2048, 2048], [20, 2048, 2048]]}, "prediction": {"possible": [0, 2048], "independent": [1024, 1024]}, "later_rows": [0, 0, 0, 0, 0, 0], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [12739527, 11744769, 11541867, 11750000, 11560757, 11566592]},
+    {"prior": {"version": 1, "input_rows": 16384, "groups": 4096, "planned_groups": 4096, "equality": 32, "planned_equality": 1, "consumers": [[20, 64, 4032], [20, 2048, 2048]]}, "prediction": {"possible": [0, 64], "independent": [32, 32]}, "later_rows": [32, 32, 32, 32, 32, 32], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [12413976, 11202876, 11251246, 11025662, 12486498, 13408610]},
+    {"prior": {"version": 1, "input_rows": 16384, "groups": 4096, "planned_groups": 4096, "equality": 64, "planned_equality": 1, "consumers": [[20, 64, 4032], [20, 64, 4032]]}, "prediction": {"possible": [0, 64], "independent": [1, 1]}, "later_rows": [64, 64, 64, 64, 64, 64], "origin": [0, 0, 0, 0, 0, 0, 0], "elapsed_ns": [12026922, 11765197, 11478170, 11105370, 11122062, 11314014]}
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "setup_io": {
+    "catalog": 3,
+    "get": 14,
+    "head": 0,
+    "bytes": 35643
+  },
+  "pass_ns": 1305666724,
+  "cases": [
+    {"rows": 2048, "forecast": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    {"rows": 2048, "forecast": [2048, 2048], "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    {"rows": 0, "forecast": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    {"rows": 0, "forecast": [0, 0], "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    {"rows": 2048, "forecast": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31397}},
+    {"rows": 1024, "forecast": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31917}},
+    {"rows": 1024, "forecast": [1024, 1024], "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31917}},
+    {"rows": 64, "forecast": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31917}},
+    {"rows": 64, "forecast": [64, 64], "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31917}},
+    {"rows": 0, "forecast": null, "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31917}},
+    {"rows": 0, "forecast": [0, 64], "io": {"catalog": 1, "get": 11, "head": 0, "bytes": 31917}}
+  ]
+}

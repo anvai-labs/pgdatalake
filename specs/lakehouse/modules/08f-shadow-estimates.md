@@ -10,6 +10,101 @@ Fork 1.29 and stock PG19 FDW 1.1-fdw expose operator-invoked SQL diagnostics. Th
 
 A normalized query ID groups different literals and can span plan changes. Use it to find candidates. Before reusing a measurement, establish the authorized input, pin, exact predicates and bindings, projection, demand and physical read policy. The catalog's existing privilege and RLS checks apply through pg_stats. Query-event inspection requires access to the source event. [PostgreSQL planner statistics](https://www.postgresql.org/docs/19/planner-stats.html) · [pg_stat_statements](https://www.postgresql.org/docs/19/pgstatstatements.html) · [auto_explain](https://www.postgresql.org/docs/19/auto-explain.html) · [Plan-row instrumentation](https://github.com/anvai-labs/pgdatalake/pull/152)
 
+## Grouped execution inputs
+
+The offline [profiler](../../../scripts/perf/grouped_cte.py) accepts an
+authorized saved EXPLAIN ANALYZE tree and the relation OID and attribute
+number for the unfiltered key domain. The host must check access to the
+saved plan, the scope of the ANALYZE sample and continued authorization
+before calling `collect_history`. Supply matching visibility, coverage
+and reader-profile identifiers. Include the exact predicates, bindings,
+demand and immutable inputs in coverage. These identifiers record host
+attestations. They confer no privileges and cannot establish freshness
+from the catalogs alone.
+
+Use only current, caller-visible non-inherited statistics on a plain
+table or foreign table without children or active row security. Resolve
+negative `n_distinct` against `reltuples`. Decline missing, nullable or
+inconsistent observations. Require a complete simple grouped producer
+and once-executed inner self-join consumers. Exclude LIMIT, rescans and
+parallel consumers. Keep unread rows explicit in the
+[portable calculation](06f-portable-planning.md#bounds-from-a-saved-grouped-execution).
+Only counts cross that boundary.
+
+The fork's current optional plan-row event omits grouped producers and
+CTE scans. Stock FDW users also need a separate saved plan for this
+experiment. Neither a normalized query ID nor the current event suffices.
+No capture setting changes or additional ANALYZE runs are required to
+replay already qualified inputs.
+
+The [isolated capture experiment](fixtures/tpcds-hotspots/stock-grouped-capture.md)
+uses transaction-local auto_explain on synthetic stock FDW calls.
+Require exactly one matching notice when enabled and none when disabled.
+A numeric event separates input rows, planned and observed groups,
+per-consumer planned, passed and removed rows, and planned and observed
+join rows. Keep complete inner equality with no residual distinct from
+a final result after residuals. The receipt omits identifiers, plans,
+bindings and keys. It cannot attest permission for another caller to
+reuse the observation. Raw diagnostic messages can contain query text.
+This test neither changes the production event schema nor enables capture
+on a serving system.
+
+The [scope control](../../../scripts/perf/grouped_scope.py) matches
+visibility, reader profile, table identity, snapshot, exact template and
+typed bindings before consuming a prior event. Equality class numbers
+can repeat after a binding changes. Never use them for history lookup.
+The synthetic host constructs SQL and its proof from the same operands
+and maps reordered scans back to their producer outputs. It supplies
+only counts and local class ordinals to the
+[portable calculation](06f-portable-planning.md#strict-equality-filters-on-grouped-outputs).
+Its fixed role and profile are valid only inside this isolated transaction.
+A serving adapter would need fresh authorization, actual expression
+identity, operator, type and collation checks and complete pin coverage
+including deletes. No proof follows from matching SQL text alone.
+
+The [test-only planner observer](../../../src/test/lakehouse/fixtures/grouped-proof.c)
+emits local output and class ordinals for a narrow grouped shape.
+The [paired fixture](../../../scripts/perf/grouped_tree.py) separately
+checks single-pass execution, completed demand and binding of counters.
+An unknown proof differs from a proved zero. Never treat missing counters
+as zeros or a planner notice as authorization. The observer is loaded
+only by the isolated test. A serving integration would need to keep the
+proof in backend memory, avoid reparsing, revalidate the current execution
+scope and respect the capture switch.
+
+### Prepared grouped executions
+
+The [prepared-plan fixture](../../../scripts/perf/grouped_prepared.py)
+uses PG19 SQL PREPARE and EXECUTE. For two external int4 parameters the
+test module appends a copyable integer list to `PlannedStmt.extension_state`.
+It contains only two output ordinals and their two parameter numbers.
+Both generic and custom plans defer comparison. Never put parameter
+values, prior classifications or an authorization decision in the mark.
+
+After the previous ExecutorStart hook succeeds, inspect only the current
+execution's static, constant int4 parameters. Decline NULLs, missing
+slots, mismatched types and lazy fetch or compilation hooks. Plain
+EXPLAIN emits no bound observation. The host checks current authorization,
+pin and exact typed bindings separately. The fixture compares the
+executor's classes against the supplied values and admits only complete,
+matched observations into its one-entry history. Never reuse a result
+because a statement name, query identifier or class pair repeats.
+See the [receipt](fixtures/tpcds-hotspots/stock-grouped-capture.md#prepared-executions-and-a-parameter-check).
+This is a session-local test module with no serving hook registration.
+
+The [guard experiment](fixtures/tpcds-hotspots/stock-grouped-guard.md)
+keeps the planned output and slot ordinals and the safety verdict
+inside the PostgreSQL fixture. Only the known synthetic producer can
+receive that verdict. See the
+[06f boundary](06f-portable-planning.md#necessary-parameter-equality-in-shadow).
+The test runner applies an accepted condition to a copy of that same
+template. Never transfer a verdict across real statements, pins, roles
+or schema changes. The separate timing backend records planner calls,
+thread CPU and wall time, cached ExecutorRun calls and wall time, generic
+and custom uses, client time and origin I/O. Keep sample order and the
+position of conflicts in this synthetic workload. Do not log real bindings
+or infer the plan chosen from the number of planner calls.
+
 ## Shadow an integer equality join
 
 For an unfiltered fact input with a built-in smallint, integer or bigint key, supply the complete authorized build keys after filtering. Duplicates contribute duplicate pairs. NULL keys do not match. An operator studying pinned inputs can issue the following in its authorized benchmark session.

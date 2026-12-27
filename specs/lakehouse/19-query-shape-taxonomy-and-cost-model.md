@@ -1054,7 +1054,85 @@ takes group and memory estimates and has no SQL rewrite authority.
 Qualify the experiment against unchanged results, pruning, requests,
 temp traffic and latency before changing any default.
 
-Next, hold the input joins and worker topology fixed on real shapes where
+The [offline grouped CTE profiler](../../scripts/perf/grouped_cte.py)
+matches one aggregate producer to its self-join consumers by the binding
+in EXPLAIN. Record per-loop rows, estimates, loops, filter removals and
+join methods and types in the profile. A path of left and right inputs
+locates each node without carrying names or filter text. Missing counts
+stay unknown. A LIMIT can stop a consumer early. These fields describe
+the observed execution and cannot supply a complete domain by themselves.
+
+For a simple inner equality join without a residual, compare the product
+of estimated input rows divided by estimated join rows across siblings.
+A repeated ratio near PostgreSQL's default distinct count of 200 suggests
+a missing estimate. Check the plan and the host's available statistics
+before drawing that conclusion. In particular, the stock FDW lacks the
+fork's CTE statistics hook. Test the propagation of authorized key
+statistics through grouping separately from the effect of removing a
+duplicate filter. A group key containing multiple columns does not imply
+that any individual join column is unique.
+
+The [grouped key projection](modules/06f-portable-planning.md#filtered-references-to-a-grouped-producer)
+tests whether a complete key sample can separate four errors in a
+repeated CTE. Compare producer groups, reference filter selectivity,
+distinct-key overlap with duplicate fanout and the remaining join
+predicates. Test on disjoint keys. Keep full-query plan estimates out
+of held-out comparisons unless they have the same demand and scope.
+Use measurements only for controlled sensitivity tests. The grouping
+decision has no authority to issue probes, collect new events or change
+a PostgreSQL plan.
+
+In the [disjoint SF10 key replay](modules/fixtures/tpcds-hotspots/stock-grouped-keys.md),
+group errors stayed below 0.3% but join errors were larger. Independent
+reference selectivity was often more accurate than sample overlap on
+these inputs. Retain both baselines and test correlated filters and
+duplicate fanout before considering a selector.
+
+The [saved-plan replay](modules/fixtures/tpcds-hotspots/stock-grouped-keys.md#reusing-existing-statistics-and-saved-plans)
+used catalog statistics and prior per-filter counts without a new object
+request. Two of three actual overlaps fell outside the independent
+model's range. Keep the [06f bounds](modules/06f-portable-planning.md#bounds-from-a-saved-grouped-execution)
+diagnostic. The [stock capture control](modules/fixtures/tpcds-hotspots/stock-grouped-capture.md)
+then tested later executions under
+[matching scope](modules/08f-shadow-estimates.md#grouped-execution-inputs).
+Aligned and disjoint filters gave identical marginal counts. The prior
+join count repeated exactly under fixed bindings and snapshot. Capture
+added no object requests in that control. Leave serving unchanged.
+The [binding and snapshot control](modules/fixtures/tpcds-hotspots/stock-grouped-capture.md#changing-one-binding-or-snapshot)
+withheld historical counts after either changed. With a matching scope,
+[certified equality](modules/06f-portable-planning.md#strict-equality-filters-on-grouped-outputs)
+resolved repeated and disjoint filters on one grouped output. Unrelated
+outputs still require overlap evidence. The subsequent
+[PG19 planner observation](modules/fixtures/tpcds-hotspots/stock-grouped-capture.md#checking-postgresql-expression-trees)
+admitted five of 28 shapes and declined the remaining 23. Only checked
+expression identities and counts enter the portable calculation. The
+literal control uses statement-local constants. The
+[prepared execution control](modules/fixtures/tpcds-hotspots/stock-grouped-capture.md#prepared-executions-and-a-parameter-check)
+binds values afresh for generic and custom plans. A separate explicit
+SQL condition on the two parameters saved 21 of 100 object GETs in
+automatic mode. PostgreSQL also chose more custom plans. This is a
+diagnostic opportunity. No serving rewrite is enabled.
+
+The [PostgreSQL shadow decision](modules/06f-portable-planning.md#necessary-parameter-equality-in-shadow)
+requires certified skip safety. In the [paired guard control](modules/fixtures/tpcds-hotspots/stock-grouped-guard.md)
+a forced condition suppressed a real producer error. Each safe conflict
+saved seven object GETs. Moving the only conflict from last to first
+raised the guarded automatic arm from six to eleven planner calls.
+Conflict frequency alone cannot price this choice.
+
+Next, attribute the three residual object GETs per skipped scan and
+check a representative distribution of prepared statement lifetimes,
+early conflicts, plan origins and cache states in shadow. Compare total
+elapsed time and API attempts at matched results. Include verification
+and decision overhead before proposing any serving threshold. Keep
+guard selection and consumer recurrence with PostgreSQL. Use the
+[shared arithmetic](modules/06o-portable-advice.md#cumulative-work-arithmetic)
+only for components with stable repeat behavior. A buffered CTE rescan
+does not establish another storage pass. Keep
+[filtered rescans](modules/fixtures/sf10-gap/README.md#filtered-cte-rescans)
+separate from single-pass observations.
+
+Hold the input joins and worker topology fixed on real shapes where
 possible. Measure both demands, worker skew, sort and hash peaks, and
 regressions under concurrent load. Qualify each host separately with
 matched results, pins and I/O. The shadow result has no authority over
