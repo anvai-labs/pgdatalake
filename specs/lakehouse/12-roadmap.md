@@ -247,20 +247,23 @@ The later membership and overlap diagnostics never affected that choice.
 **Extend a diagnostic only after showing that it changes the decision
 it serves.** The owner closed the grouped experiment at #724.
 
-[08d gate 1](modules/08d-join-cardinality.md#implementation-gates) is
-the sole active offline cardinality stream. Gate 2, planner integration,
+**2026-12-27 · Offline gate 1 closed.** The final [q28 check][sparse]
+counted 12 filtered pairs by both methods. The full summaries kept
+nearly one entry per complete row. No cardinality stream remains
+active under this restart. Gate 2, planner integration,
 real key mapping, runtime evidence collection, acquisition cost, and CPU
 and memory qualification stay frozen until the owner names them.
 Keep the [grouped fixtures](modules/06o-grouped-controls.md)
-for replay only. Retain `grouped_keys.rs` as experimental arithmetic.
-At gate 1 exit, name a second consumer or move the module beside the
-PostgreSQL adapter.
+for replay only. No second consumer was identified. Move
+`grouped_keys.rs` to PostgreSQL replay support under #729.
+
+[sparse]: modules/08d-join-cardinality.md#sf10-q28-filtered-overlap
 
 **2026-12-27 · Offline join estimates.** The owner closed the
 [bounded scan experiment](modules/06o-portable-advice.md)
 on two SF10 files and resumed only
 [08d gate 1](modules/08d-join-cardinality.md#implementation-gates).
-Compare file samples with bounded exact counts offline. Keep gate 2
+That comparison and the final overlap check are complete. Keep gate 2
 integration, the timed sweep, the spec 19 selector and other frozen
 work on hold. This does not change release criteria.
 
@@ -506,6 +509,10 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. The offline gate 1 restart ends at the bounded q28
+comparison required by #728. Exact coverage resolved that edge.
+The remaining economic and integration questions stay frozen.
 
 2026-12-27. The independent aggregation experiment authorized on
 26 December ends at #724. Additional overlap evidence could narrow join

@@ -102,8 +102,17 @@ hold. No selector, serving hook or default change.
 
 ## Offline join work
 
-Start [08d gate 1](08d-join-cardinality.md#implementation-gates)
-only. The [planning inventory][plans] found candidate edges in 87
+**2026-12-27 · Closed.** [08d gate 1][exit] ended with the
+[SF10 q28 overlap][final]. Exact summaries and a separate SQL
+join each yielded 12 pairs. Nearly every complete key was unique.
+Acquisition, refresh and transfer remain unqualified. Gate 2 stays
+frozen. With no second consumer identified, move `grouped_keys.rs`
+to PostgreSQL replay support, tracked separately in #729.
+
+[final]: 08d-join-cardinality.md#sf10-q28-filtered-overlap
+
+The owner resumed only offline estimates.
+The [planning inventory][plans] found candidate edges in 87
 statements. Reusing a backend changed planning reads but none of the
 103 plan trees. No execution results were collected.
 
@@ -118,7 +127,7 @@ catalog-sales date joins. The equal-budget prefix missed 26 of 32
 cases. The tests check scope rejection, duplicate keys, sample sizes,
 exact counts and the archived comparison. These are known pins.
 
-**2026-12-27 · Owner decision.** [Gate 1 exit][exit] now requires
+**2026-12-27 · Owner decision.** [Gate 1 exit][exit] required
 one bounded offline SF10 q28 composite comparison. Record the
 estimate with bounds or an abstention, then close. At exit name
 a second consumer for `grouped_keys.rs` or move it beside the
@@ -204,6 +213,9 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Close the one remaining comparison from #728. The
+verified overlap resolves the count on these pins only.
 
 2026-12-27. Replace the open gate 1 checklist after #727. Date
 accuracy alone did not resolve scan exposure. The remaining offline
