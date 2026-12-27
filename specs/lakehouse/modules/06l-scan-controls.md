@@ -1,5 +1,9 @@
 # One read policy across disjoint scan tiles
 
+The [portable advice track](06o-portable-advice.md) records the
+2026-12-27 scope for shared estimates and adapter qualification.
+Keep serving decisions and release gates separate.
+
 **2026-12-21 · Design target.** Controllers describe intent and grant
 resources. Anvai Lake I/O chooses local physical work. The host schedules
 the result. A change in transfer strategy must leave ownership of visible

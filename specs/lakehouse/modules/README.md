@@ -1,5 +1,9 @@
 # Anvai Lake module specifications
 
+The [portable advice track](06o-portable-advice.md) records the
+2026-12-27 scope for shared estimates and adapter qualification.
+Keep serving decisions and release gates separate.
+
 Start with the module you are implementing and [the shared contracts](00-integration-contracts.md). The product and rollout decisions remain in [Anvai Lake product](../17-anvai-lake-product.md) and [DML](../18-anvai-lake-dml.md). Module specs own implementation decisions and tests. The shared contract owns interface semantics.
 
 | Work package | Read next | Primary source ownership | First independent delivery |

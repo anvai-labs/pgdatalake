@@ -1,5 +1,9 @@
 # 00 — Goals, Non-Goals, Principles
 
+Let independent optimizers share physical read evidence without
+requiring a SQL engine for embedded Arrow reads.
+See [portable advice](modules/06o-portable-advice.md).
+
 ## Goals
 
 0. **Format-generic lakehouse, iceberg-first.** The shared core

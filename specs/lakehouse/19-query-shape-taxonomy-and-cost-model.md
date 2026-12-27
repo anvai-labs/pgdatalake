@@ -1,5 +1,9 @@
 # Query-shape taxonomy, telemetry, and the cost-model ladder
 
+The 2026-12-27 restart covers portable work estimates and host shadow
+comparisons. Keep join legality and final costs in each optimizer.
+See [portable advice](modules/06o-portable-advice.md).
+
 *(2026-12-22: no new work starts on the telemetry-backed plan selector of this document until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](12-roadmap.md#frozen-tracks))*
 
 **2026-12-26.** The owner resumed only the

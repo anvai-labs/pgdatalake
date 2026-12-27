@@ -1,5 +1,9 @@
 # Embedded published Iceberg reader
 
+The [portable advice track](06o-portable-advice.md) records the
+2026-12-27 scope for shared estimates and adapter qualification.
+Keep serving decisions and release gates separate.
+
 *(2026-12-22: no new work starts on the embedded reader hosts of this module until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
 
 **Python decode target · 2026-12-21.** Both `scan_local` and `scan_glue`
