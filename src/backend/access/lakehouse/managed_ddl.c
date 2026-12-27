@@ -465,7 +465,12 @@ lakehouse_ddl_reloption_is_set(Relation rel, const char *name)
  *     until it is set back: a SET to another mode, or a RESET of a set
  *     option, is refused until they are published.  Setting it to the mode
  *     the rows live under ("staged") is no flip: it pins the read path
- *     against the session GUC, and is allowed.
+ *     against the session GUC, and is allowed.  So is a RESET that falls to
+ *     "staged" in the table's row of lakehouse.managed_tables (extension
+ *     0.13), which is read where the option is not set: the mode stays.  A
+ *     RESET that falls to "cow" in the row, or to no value there, is the
+ *     flip.  lakehouse.set_table_option keeps the same rule for the row
+ *     (pg_lakehouse_check_table_write_mode).
  *
  * auto_publish is free to change.  A capture-bound table is left to the
  * certified publication path, as the column-layout guards do.  The
@@ -522,6 +527,14 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 					bool		pin = !is_reset && def->arg != NULL &&
 						IsA(def->arg, String) &&
 						strcmp(strVal(def->arg), "staged") == 0;
+
+					/*
+					 * a RESET that falls to "staged" in the row keeps the
+					 * mode
+					 */
+					if (is_reset && !unset &&
+						lakehouse_table_row_write_mode(relid) == LAKEHOUSE_WRITE_MODE_STAGED)
+						pin = true;
 
 					if (!unset && !pin &&
 						lakehouse_has_unpublished_staged_rows(rel))

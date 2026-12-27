@@ -48,7 +48,8 @@ rule is the scan's own (`lakehouse_scan_common_setup` and
 the write-state, RLS and inheritance gates already are:
 
 - the relation resolves to the staged write mode (`lakehouse_rel_write_mode`:
-  the `write_mode` reloption, else the session GUC). A cow table keeps every
+  the `write_mode` reloption, else since extension 0.13 the table's row of
+  `lakehouse.managed_tables`, else the session GUC). A cow table keeps every
   row in the remote table. A table switched from staged to cow keeps its
   ledger rows, and neither a scan nor the count reads them;
 - the relation has exactly one attach row, and it carries no time-travel pin
@@ -296,7 +297,14 @@ capture-bound table is left to the certified publication path).
   refused (`0A000`, hint: publish first) while unpublished staged rows exist.
   `SET (write_mode = 'staged')` is no flip: it pins the read path against
   the GUC and is allowed — the way to protect a table from a session that
-  changes `lakehouse.write_mode`. A quoted value is the only kind that can
+  changes `lakehouse.write_mode`. *(2026-12-27, extension 0.13: the table's
+  row can hold the mode too, and is read where the option is not set. A
+  `RESET` of a set option that falls to `staged` in the row is no flip and
+  is allowed; one that falls to `cow` there, or to no value, stays refused.
+  `lakehouse.set_table_option` keeps the same rule for the row, under a lock
+  that keeps writers out;
+  [spec 15 §3.7](../15-staged-writes-and-caching.md#37-where-a-tables-write-mode-comes-from-2026-12-27).)*
+  A quoted value is the only kind that can
   spell the pin: a bare number parses to another node kind, which the
   guard never reads as a string (the review of this slice caught exactly
   that — a crash from the guard itself), and neither is a value omitted

@@ -128,6 +128,17 @@ explicit target, until it is reset; an `INSERT` into a staged table still
 commits, and its rows wait unpublished. A schema dump does not carry the row's
 values.
 
+The row holds the table's `write_mode` too (extension 0.13):
+`SELECT lakehouse.set_table_option('public.sessions', 'write_mode', 'staged')`.
+The table's option wins over it, and it wins over the session's
+`lakehouse.write_mode`. The call locks the table against readers and writers
+until its transaction ends, and while the table has rows not yet published it
+takes `staged` only. A transaction that has already changed the table cannot
+give it another mode. A table written in `cow` mode that is made staged shows
+none of its rows in the lake until `SELECT lakehouse.adopt_base('t')` or the
+next publish records its base
+([spec 15 §3.7](15-staged-writes-and-caching.md#37-where-a-tables-write-mode-comes-from-2026-12-27)).
+
 Only the relation owner or a role with equivalent authority can change
 the table options. They belong to the table, so a server or a user mapping
 cannot supply them. Schema dumps carry the explicit values, including

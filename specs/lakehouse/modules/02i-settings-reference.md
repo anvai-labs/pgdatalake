@@ -111,7 +111,7 @@ metadata, which is ten minutes at most
 | `validation_age_shadow` | off | on, off | superuser | Observe fixed 300- and 600-second Parquet validation windows in this backend. |
 | `validation_age_stats` | (empty) | text | internal | Backend-local counters for the active validation age study. |
 | `validation_max_age` | 300 s | 0 to 2147483647 s | user | How long an earlier check of a table's stored metadata stands for a new one, in seconds. |
-| `write_mode` | cow | cow, staged | user | Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15). |
+| `write_mode` | cow | cow, staged | user | Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15). A table's option of the same name, and then its row of `lakehouse.managed_tables` (extension 0.13), win over it (spec 15 §3.7). |
 
 ## PostgreSQL settings a lakehouse query depends on
 

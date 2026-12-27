@@ -8,6 +8,33 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## Extension 0.13 (December 2026)
+
+- **A table's write mode without a table option (0.13).**
+  `lakehouse.set_table_option(table, 'write_mode', 'staged')` keeps the mode
+  in the table's row. The table's option of the same name wins over it, and
+  it wins over the session's `lakehouse.write_mode`. The call locks the table
+  against readers and writers until its transaction ends. While the table has
+  rows that are not published yet it takes `staged` only. A transaction that
+  has already changed the table cannot give it another mode (`0A000`): commit
+  first. A schema dump does not carry the value.
+- **Making a table staged that already has rows in the lake (0.13).** A
+  staged table reads the lake through a recorded base, and a table written
+  in `cow` mode has none. After the change its scans return none of the
+  lake's rows until `SELECT lakehouse.adopt_base('t')` or the next publish
+  records the base. Run `lakehouse.adopt_base` right after the change. The
+  table option `write_mode = 'staged'` has always behaved so.
+- **Updating.** Install the new library on every server and standby, restart
+  them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
+  has the extension.
+- **Going back.** A library older than 0.13 does not read the row's
+  `write_mode`, and says nothing. This is worse than for the row's other
+  settings: a table that is staged by its row alone is then read and written
+  in each session's mode, `cow` by default, and a session in `cow` mode does
+  not read its rows that are not published yet. Before going
+  back, publish each such table with `lakehouse.publish_staged`, or give it
+  the option: `ALTER TABLE ... SET (write_mode = 'staged')`.
+
 ## After #679, without a version step (December 2026)
 
 Nothing to do on an update beyond the new library. The Bloom filter entry

@@ -140,7 +140,10 @@ published base, since a publish now deletes the ledger rows it published
 (spec 15 §4.3), and 0.11 (`lakehouse--0.10--0.11.sql`) lets
 `lakehouse.set_table_option` set a managed table's publish options in its row
 of `lakehouse.managed_tables` (04c), and 0.12 (`lakehouse--0.11--0.12.sql`)
-its four writer options too (doc 02). A library older than the rule of 0.10 can
+its four writer options too (doc 02), and 0.13 (`lakehouse--0.12--0.13.sql`)
+its write mode (spec 15 §3.7). A library older than 0.13 does not read that
+mode: before going back, give each such table the option
+(`ALTER TABLE ... SET (write_mode = ...)`). A library older than the rule of 0.10 can
 count such a table wrongly:
 see "Superseded" in spec 15 before going back, and update the extension in
 every database when the new library is loaded. A
