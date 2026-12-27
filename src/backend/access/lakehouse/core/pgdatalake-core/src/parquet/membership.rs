@@ -1,19 +1,29 @@
 //! Optional evidence for flat membership of signed integers and of texts. A missing or
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
-use super::{ParquetMetaData, ParquetRangePath, RangedReader, StorageError};
+use super::{ParquetMetaData, ParquetRangePath, RangeBatch, RangedReader, StorageError};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::datatypes::{DataType, Schema};
 use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData};
 use parquet::{basic::Type, bloom_filter::Sbbf};
+use std::cmp::Reverse;
 use std::ops::Range;
 
-/// One read of filters. Iceberg writers give each column 1 MiB in each group
+/// All reads of filters for a file. Iceberg writers give each column 1 MiB in each group
 /// unless told otherwise, and a file has about four groups.
-const MAX_SPAN: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_SPAN: u64 = 8 * 1024 * 1024;
 
-/// What the only group left must hold of the column, before a request that may
-/// save nothing else is worth it.
+/// What a read of filters must cover of the column, before a request that may
+/// save nothing else is worth it. One read for the filters of several groups is exempt,
+/// when it is for the first condition.
 const MIN_ONE_GROUP: u64 = 1024 * 1024;
+
+/// Conditions whose filters are asked for in one file. Each after the first adds
+/// its requests, one by one or as many together as the scan has slots, before the
+/// groups that are left can be read.
+const MAX_CONDITIONS: usize = 2;
+
+/// Filters this close come in one read, when there are several.
+const MAX_GAP: u64 = 64 * 1024;
 
 /// The values one of which a column must hold.
 enum Keys<'a> {
@@ -88,51 +98,105 @@ fn texts(parts: &[ScanPredicate]) -> Option<(&str, Keys<'_>)> {
     Some((column, Keys::Texts(keys.collect::<Option<_>>()?)))
 }
 
-// Admit one bounded read only: no round trip per group, no offsets without
-// lengths, no overlapping intervals. The filters of other columns may lie
-// between, for a writer puts those of one group side by side. What is read,
-// with all that lies between, is at most a quarter of what the column holds,
-// and no more than the host admits in one range: this read is optional.
-fn ranges(
+/// One read, and the groups whose filters lie in it.
+#[derive(Debug, PartialEq)]
+struct Run {
+    span: Range<u64>,
+    /// The place in the list of groups, and the filter's place in the read.
+    filters: Vec<(usize, Range<usize>)>,
+    /// What these groups hold of the column.
+    payload: u64,
+}
+
+impl Run {
+    fn size(&self) -> u64 {
+        self.span.end - self.span.start
+    }
+
+    /// What is read, with all that lies between the filters, is at most a
+    /// quarter of what the column holds in these groups.
+    fn pays(&self) -> bool {
+        self.size() * 4 <= self.payload
+    }
+}
+
+/// The reads of filters for the groups left. One read takes them all where it
+/// may: the filters of other columns can lie between, for a writer puts those
+/// of one group side by side. Otherwise several reads take neighbours, each
+/// worth a request by itself. A group without a filter, or whose filter is in
+/// no read, stays undecided. Nothing if the filters share bytes.
+fn runs(
     md: &ParquetMetaData,
     keep: &[usize],
     ordinal: usize,
     footer: u64,
     physical: Type,
     ceiling: u64,
-) -> Option<(Range<u64>, Vec<Range<usize>>)> {
+    budget: u64,
+) -> Option<Vec<Run>> {
     if !(1..=1024).contains(&keep.len()) {
         return None;
     }
-    let mut start = 0;
-    let mut end = 0;
-    let mut payload = 0_u64;
-    let mut blocks = Vec::with_capacity(keep.len());
-    for &index in keep {
+    let mut found: Vec<(usize, Range<u64>, u64)> = Vec::with_capacity(keep.len());
+    for (place, &index) in keep.iter().enumerate() {
         let column = md.row_group(index).columns().get(ordinal)?;
         if column.column_type() != physical || column.file_path().is_some() {
             return None;
         }
-        let offset = u64::try_from(column.bloom_filter_offset()?).ok()?;
-        let length = u64::try_from(column.bloom_filter_length()?).ok()?;
-        if blocks.is_empty() {
-            start = offset;
-            end = start;
-        }
-        if offset < 4 || offset < end || length < 32 {
+        let at = column
+            .bloom_filter_offset()
+            .zip(column.bloom_filter_length());
+        let Some((offset, length)) = at else {
+            continue;
+        };
+        let start = u64::try_from(offset).ok()?;
+        let length = u64::try_from(length).ok()?;
+        let end = start.checked_add(length)?;
+        let before = found.last().map_or(4, |(_, last, _)| last.end);
+        if start < before || length < 32 || end > footer {
             return None;
         }
-        end = offset.checked_add(length)?;
-        if end > footer || end - start > MAX_SPAN.min(ceiling) {
-            return None;
+        let payload = u64::try_from(column.compressed_size()).ok()?;
+        found.push((place, start..end, payload));
+    }
+    let limit = budget.min(ceiling);
+    let run = |part: &[(usize, Range<u64>, u64)]| {
+        let span = part.first()?.1.start..part.last()?.1.end;
+        let place = |at: u64| usize::try_from(at - span.start).ok();
+        Some(Run {
+            filters: part
+                .iter()
+                .map(|(group, at, _)| Some((*group, place(at.start)?..place(at.end)?)))
+                .collect::<Option<_>>()?,
+            payload: part
+                .iter()
+                .try_fold(0_u64, |sum, (_, _, payload)| sum.checked_add(*payload))?,
+            span,
+        })
+    };
+    let whole = run(&found)?;
+    if whole.size() <= limit && whole.pays() {
+        let alone = found.len() == 1 && whole.payload < MIN_ONE_GROUP;
+        return (!alone).then(|| vec![whole]);
+    }
+    let mut runs = Vec::new();
+    let mut left = budget;
+    let mut first = 0;
+    for next in 1..=found.len() {
+        let near = found.get(next).is_some_and(|(_, at, _)| {
+            at.start - found[next - 1].1.end <= MAX_GAP && at.end - found[first].1.start <= limit
+        });
+        if near {
+            continue;
         }
-        payload = payload.checked_add(u64::try_from(column.compressed_size()).ok()?)?;
-        blocks.push(usize::try_from(offset - start).ok()?..usize::try_from(end - start).ok()?);
+        let part = run(&found[first..next])?;
+        first = next;
+        if part.size() <= limit.min(left) && part.pays() && part.payload >= MIN_ONE_GROUP {
+            left -= part.size();
+            runs.push(part);
+        }
     }
-    if keep.len() == 1 && payload < MIN_ONE_GROUP {
-        return None;
-    }
-    ((end - start) * 4 <= payload).then_some((start..end, blocks))
+    (!runs.is_empty()).then_some(runs)
 }
 
 fn decode(data: &[u8]) -> Option<Sbbf> {
@@ -208,41 +272,65 @@ pub(super) fn prune(
     names: &[&str],
     pred: &ScanPredicate,
     keep: &mut Vec<usize>,
+    mut budget: u64,
 ) -> Result<(), StorageError> {
     let Some(&footer) = ranged.ahead.footer_start.get() else {
         return Ok(());
     };
     let mut found = Vec::new();
     memberships(pred, &mut found);
-    // One read at most: the first membership whose column has usable filters.
-    let ceiling = ranged.io.range_ceiling();
-    let Some((index, keys, physical, (span, blocks))) =
-        found.into_iter().find_map(|(field, keys)| {
-            let index = names.iter().position(|n| !n.is_empty() && *n == field)?;
-            let physical = keys.physical(schema.field(index).data_type())?;
-            let ranges = ranges(md, keep, index, footer, physical, ceiling)?;
-            Some((index, keys, physical, ranges))
-        })
-    else {
-        return Ok(());
-    };
-    if !trusted(md.file_metadata()) {
+    if found.is_empty() || !trusted(md.file_metadata()) {
         return Ok(());
     }
-    let bytes = ranged.fetch(span, ParquetRangePath::Coalesced)?;
-    let mut blocks = blocks.into_iter();
-    keep.retain(|&group| {
-        let Some(filter) = blocks
-            .next()
-            .and_then(|block| bytes.get(block))
-            .and_then(decode)
-            .filter(|filter| holds_bounds(filter, md.row_group(group).column(index)))
+    let ceiling = ranged.io.range_ceiling();
+    for asked in 0..MAX_CONDITIONS {
+        // The one whose filters speak of the most groups, then the one with the
+        // fewest requests, then the first.
+        let usable = found.iter().filter_map(|(field, keys)| {
+            let index = names.iter().position(|n| !n.is_empty() && n == field)?;
+            let physical = keys.physical(schema.field(index).data_type())?;
+            let runs = runs(md, keep, index, footer, physical, ceiling, budget)?;
+            let worth = asked == 0 || runs.iter().all(|run| run.payload >= MIN_ONE_GROUP);
+            let groups: usize = runs.iter().map(|run| run.filters.len()).sum();
+            worth.then_some((*field, index, keys, physical, runs, Reverse(groups)))
+        });
+        let Some((field, index, keys, physical, runs, _)) =
+            usable.min_by_key(|(.., runs, groups)| (*groups, runs.len()))
         else {
-            return true;
+            return Ok(());
         };
-        keys.may_be_in(&filter, physical)
-    });
+        let spans: Vec<Range<u64>> = runs.iter().map(|run| run.span.clone()).collect();
+        let mut absent = vec![false; keep.len()];
+        for (run, bytes) in runs.iter().zip(fetch(ranged, &spans)?) {
+            budget = budget.saturating_sub(run.size());
+            for (place, block) in &run.filters {
+                let column = md.row_group(keep[*place]).column(index);
+                absent[*place] = bytes
+                    .get(block.clone())
+                    .and_then(decode)
+                    .filter(|filter| holds_bounds(filter, column))
+                    .is_some_and(|filter| !keys.may_be_in(&filter, physical));
+            }
+        }
+        let mut absent = absent.into_iter();
+        keep.retain(|_| !absent.next().unwrap_or(false));
+        found.retain(|(other, _)| *other != field);
+    }
     Ok(())
+}
+
+/// The bytes of each span, asked for together where the scan has the slots.
+pub(super) fn fetch(
+    ranged: &RangedReader,
+    spans: &[Range<u64>],
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    if ranged.io.range_prefetch_concurrency > 1 && spans.len() > 1 {
+        return ranged.fetch_ranges_concurrent(spans, RangeBatch::ContinuedGroup);
+    }
+    spans
+        .iter()
+        .map(|span| ranged.fetch(span.clone(), ParquetRangePath::Coalesced))
+        .collect()
 }
 
 /// A writer whose filters decide, for tests that write with our library.
@@ -289,19 +377,20 @@ mod tests {
         const MIB: i64 = 1024 * 1024;
         let read = |md: &ParquetMetaData, ceiling: u64| {
             let keep: Vec<usize> = (0..md.num_row_groups()).collect();
-            ranges(md, &keep, 0, u64::MAX, Type::BYTE_ARRAY, ceiling)
-                .map(|(span, blocks)| (span.end - span.start, blocks.len()))
+            let runs = runs(md, &keep, 0, u64::MAX, Type::BYTE_ARRAY, ceiling, MAX_SPAN)?;
+            assert_eq!(runs.len(), 1);
+            Some((runs[0].size(), runs[0].filters.len()))
         };
         // Four filters of 1 MiB, the default of Iceberg writers, and eight.
         assert_eq!(read(&file(4, MIB, 64 * MIB), u64::MAX), Some((4 << 20, 4)));
         assert_eq!(read(&file(8, MIB, 64 * MIB), u64::MAX), Some((8 << 20, 8)));
-        assert_eq!(read(&file(9, MIB, 64 * MIB), u64::MAX), None);
+        // The ninth stays undecided.
+        assert_eq!(read(&file(9, MIB, 64 * MIB), u64::MAX), Some((8 << 20, 8)));
         // A quarter of the column, not a byte less.
         assert_eq!(read(&file(4, MIB, 4 * MIB), u64::MAX), Some((4 << 20, 4)));
         assert_eq!(read(&file(4, MIB, 4 * MIB - 1), u64::MAX), None);
         // What the host admits in one range.
         assert_eq!(read(&file(4, MIB, 64 * MIB), 4 << 20), Some((4 << 20, 4)));
-        assert_eq!(read(&file(4, MIB, 64 * MIB), (4 << 20) - 1), None);
         // The only group needs a column of 1 MiB, more need none.
         assert_eq!(read(&file(1, 32, MIB), u64::MAX), Some((32, 1)));
         assert_eq!(read(&file(1, 32, MIB - 1), u64::MAX), None);
@@ -313,6 +402,109 @@ mod tests {
         assert_eq!(read(&spaced(3, 31, 32, MIB), u64::MAX), None);
         assert_eq!(read(&spaced(3, 0, 32, MIB), u64::MAX), None);
         assert_eq!(read(&spaced(2, -32, 32, MIB), u64::MAX), None);
+    }
+
+    #[test]
+    fn several_reads_take_the_filters_that_one_cannot() {
+        const MIB: i64 = 1024 * 1024;
+        const KIB: i64 = 1024;
+        let read = |md: &ParquetMetaData, ceiling: u64| {
+            let keep: Vec<usize> = (0..md.num_row_groups()).collect();
+            let found = runs(md, &keep, 0, u64::MAX, Type::BYTE_ARRAY, ceiling, MAX_SPAN);
+            let found = found.unwrap_or_default().into_iter();
+            found
+                .map(|run| {
+                    let groups = run.filters.iter().map(|(group, _)| *group);
+                    (run.size(), groups.collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        // The host admits two filters in a range.
+        let four = file(4, MIB, 64 * MIB);
+        assert_eq!(
+            read(&four, 2 << 20),
+            [(2 << 20, vec![0, 1]), (2 << 20, vec![2, 3])]
+        );
+        assert_eq!(read(&four, (1 << 20) - 1), []);
+        // Filters of other columns between them are more than a quarter: each
+        // alone. Together they keep to 8 MiB, and the other groups are read.
+        let apart = spaced(40, 1200 * KIB, 256 * KIB, 2 * MIB);
+        let found = read(&apart, u64::MAX);
+        assert_eq!(found.len(), 32);
+        assert!(found
+            .iter()
+            .all(|(size, groups)| (*size, groups.len()) == (256 << 10, 1)));
+        // A filter above a quarter of its column, or of a small column.
+        assert_eq!(
+            read(&spaced(40, 1200 * KIB, 256 * KIB, MIB - 1), u64::MAX),
+            []
+        );
+        assert_eq!(read(&spaced(48, 200 * KIB, 32, MIB - 1), u64::MAX), []);
+        // Neighbours come together, up to what the host admits.
+        let near = read(&spaced(40, 70 * KIB, 60 * KIB, MIB), 1 << 20);
+        let groups: Vec<usize> = near.iter().map(|(_, groups)| groups.len()).collect();
+        assert_eq!((groups, near[0].0), (vec![14, 14, 12], 970 << 10));
+        // The quarter counts what lies between.
+        assert_eq!(
+            read(&spaced(40, 90 * KIB, 30 * KIB, 200 * KIB), u64::MAX),
+            []
+        );
+    }
+
+    #[test]
+    fn a_group_without_a_filter_stays_undecided() {
+        const MIB: i64 = 1024 * 1024;
+        let whole = file(4, 1024, MIB);
+        let groups = whole
+            .row_groups()
+            .iter()
+            .enumerate()
+            .map(|(number, group)| {
+                if number != 1 {
+                    return group.clone();
+                }
+                let column = group.column(0).clone().into_builder();
+                let column = column.set_bloom_filter_offset(None).build().unwrap();
+                let builder = group
+                    .clone()
+                    .into_builder()
+                    .set_column_metadata(vec![column]);
+                builder.build().unwrap()
+            });
+        let md = ParquetMetaData::new(whole.file_metadata().clone(), groups.collect());
+        let read = |keep: &[usize]| {
+            runs(&md, keep, 0, u64::MAX, Type::BYTE_ARRAY, u64::MAX, MAX_SPAN).map(|runs| {
+                runs[0]
+                    .filters
+                    .iter()
+                    .map(|(place, _)| *place)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Places in the list of groups left, not numbers of groups.
+        assert_eq!(read(&[0, 1, 2, 3]), Some(vec![0, 2, 3]));
+        assert_eq!(read(&[1, 3]), Some(vec![1]));
+        assert_eq!(read(&[1]), None);
+        // The only filter left is worth a request by itself, or is not read.
+        let small = |payload| {
+            let column = md.row_group(0).column(0).clone().into_builder();
+            let column = column.set_total_compressed_size(payload).build().unwrap();
+            let group = md.row_group(0).clone().into_builder();
+            let group = group.set_column_metadata(vec![column]).build().unwrap();
+            let groups = vec![group, md.row_group(1).clone()];
+            let md = ParquetMetaData::new(md.file_metadata().clone(), groups);
+            runs(
+                &md,
+                &[0, 1],
+                0,
+                u64::MAX,
+                Type::BYTE_ARRAY,
+                u64::MAX,
+                MAX_SPAN,
+            )
+            .is_some()
+        };
+        assert_eq!((small(MIB), small(MIB - 1)), (true, false));
     }
 
     #[test]

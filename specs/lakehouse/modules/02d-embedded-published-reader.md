@@ -1158,7 +1158,9 @@ Use file and row-group bounds first. A [Parquet Bloom filter](https://parquet.ap
 can exclude equality or positive membership only when every possible key
 is definitely absent under the verified physical encoding. A positive
 probe retains the candidate. Cost the additional reads against projected
-data reads. Never issue one speculative GET per group. A
+data reads. Never issue one speculative GET per group,
+except for a Bloom filter within the limits of
+[02g](02g-predicate-evidence.md#implemented-optional-bloom-strategy). A
 [page index](https://parquet.apache.org/docs/file-format/pageindex/)
 requires consistent column and offset indexes, compatible ordering and
 a validated row mapping across projected columns and deletes. Without that

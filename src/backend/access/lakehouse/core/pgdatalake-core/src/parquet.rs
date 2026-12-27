@@ -3996,7 +3996,15 @@ impl ParquetRows {
                     }
                 }
                 if !budgeted {
-                    membership::prune(&ranged, md, &arrow_schema, &names, pred, &mut keep)?;
+                    membership::prune(
+                        &ranged,
+                        md,
+                        &arrow_schema,
+                        &names,
+                        pred,
+                        &mut keep,
+                        membership::MAX_SPAN,
+                    )?;
                 }
                 if let Some(mask) = &page_projection {
                     let options =
@@ -11063,7 +11071,7 @@ mod pos_delete_applicability_tests {
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::{BloomFilterPosition, WriterProperties};
         const ROWS: usize = 40_000;
-        let file = |groups: usize, width: usize, distinct: u64| {
+        let bytes_of = |groups: usize, width: usize, distinct: u64| {
             // Even numbers, each in every group, and texts made of them.
             let numbers = |group: usize| (0..ROWS).map(move |n| (n * 7919 + group) % ROWS * 2);
             let batches: Vec<_> = (0..groups)
@@ -11092,8 +11100,9 @@ mod pos_delete_applicability_tests {
             for batch in &batches {
                 writer.write(batch).unwrap();
             }
-            RangeFixture::new(writer.into_inner().unwrap())
+            writer.into_inner().unwrap()
         };
+        let file = |groups, width, distinct| RangeFixture::new(bytes_of(groups, width, distinct));
         let read_with = |io: &StorageIo, fixture: &RangeFixture, predicate: &ScanPredicate| {
             let before = fixture.ranges().len();
             let mut rows = ParquetRows::open_internal(
@@ -11134,22 +11143,340 @@ mod pos_delete_applicability_tests {
         let (_, found, all) = read(&many, &text(778, 40));
         assert_eq!(found, 3);
         assert!(bytes * 4 < all, "{bytes} of {all}");
-        // They and those of `n` between lie within 1 MiB, not within 256 KiB. A
-        // host that admits no such range gets its rows without the filters.
-        for (kib, skipped) in [(1024, 3), (256, 0)] {
+        // They and those of `n` between lie within 1 MiB, not within 256 KiB: a
+        // host that admits no such range gets them in several.
+        for (kib, slots) in [(1024, 1), (256, 1), (256, 4)] {
             let owner = RangeAdmission::new(2, kib * 1024).unwrap();
             let token = ReadCancellation::default().with_range_admission(&owner);
-            let io = many.io.clone().with_cancellation(token);
-            assert_eq!(read_with(&io, &many, &text(777, 40)).0, skipped, "{kib}");
+            let mut io = many.io.clone().with_cancellation(token);
+            io.range_prefetch_concurrency = slots;
+            assert_eq!(read_with(&io, &many, &text(777, 40)).0, 3, "{kib}");
             let (pruned, found, _) = read_with(&io, &many, &text(778, 40));
             assert_eq!((pruned, found), (0, 3), "{kib}");
         }
+        // A group without a filter is read, and the others are still decided.
+        let partly = without_filter(bytes_of(3, 40, ROWS as u64), 1, "t");
+        let partly = RangeFixture::new(partly);
+        assert_eq!(read(&partly, &text(777, 40)).0, 2);
+        let (pruned, found, _) = read(&partly, &text(778, 40));
+        assert_eq!((pruned, found), (0, 3));
         // One group.
         assert_eq!(read(&file(1, 40, ROWS as u64), &text(777, 40)).0, 1);
         // One small group is read without asking: the request could save little.
         assert_eq!(read(&file(1, 10, ROWS as u64), &text(777, 10)).0, 0);
         // The filters of `n` are more than a quarter of its values here.
         assert_eq!(read(&file(3, 6, 4 * ROWS as u64), &number(777)).0, 0);
+    }
+
+    /// The same file, but its footer names no filter for one column of a group.
+    fn without_filter(data: Vec<u8>, group: usize, name: &str) -> Vec<u8> {
+        let data = Bytes::from(data);
+        let md = ArrowReaderMetadata::load(&data, ArrowReaderOptions::new()).unwrap();
+        let md = md.metadata();
+        let groups = md.row_groups().iter().enumerate().map(|(number, meta)| {
+            let columns = meta.columns().iter().map(|column| {
+                let named = column.column_descr().name() == name;
+                let mut column = column.clone().into_builder();
+                if number == group && named {
+                    column = column.set_bloom_filter_offset(None);
+                    column = column.set_bloom_filter_length(None);
+                }
+                column.build().unwrap()
+            });
+            let meta = meta.clone().into_builder();
+            meta.set_column_metadata(columns.collect()).build().unwrap()
+        });
+        let changed = ParquetMetaData::new(md.file_metadata().clone(), groups.collect());
+        let footer = u32::from_le_bytes(data[data.len() - 8..][..4].try_into().unwrap());
+        let mut bytes = data[..data.len() - 8 - footer as usize].to_vec();
+        parquet::file::metadata::ParquetMetaDataWriter::new(&mut bytes, &changed)
+            .finish()
+            .unwrap();
+        bytes
+    }
+
+    /// Of two conditions the one whose filters speak of more groups is asked,
+    /// in whatever order they come.
+    #[test]
+    fn a_partly_filtered_column_does_not_displace_a_full_one() {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        let file = |rows: usize| {
+            let texts = (0..3 * rows).map(|n| format!("{:040}", n * 7919 % rows * 2));
+            let texts: ArrayRef = Arc::new(StringArray::from_iter_values(texts));
+            let batch = RecordBatch::try_from_iter([("a", texts.clone()), ("b", texts)]).unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(rows))
+                .set_dictionary_enabled(false)
+                .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+                .set_bloom_filter_enabled(true)
+                .set_bloom_filter_position(BloomFilterPosition::End)
+                .set_created_by(TRUSTED_WRITER.to_owned())
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.into_inner().unwrap()
+        };
+        let is = |field: &str, n: usize| ScanPredicate::Eq {
+            field: field.into(),
+            value: format!("{n:040}").into(),
+        };
+        let absent = |field: &str| is(field, 777);
+        let partly = RangeFixture::new(without_filter(file(40_000), 1, "a"));
+        // Less than 1 MiB in all groups: worth one condition, not another.
+        let small = RangeFixture::new(file(7_000));
+        let second = ScanPredicate::And(vec![is("a", 778), absent("b")]);
+        for (fixture, predicate, skipped) in [
+            (&partly, absent("a"), 2),
+            (&partly, absent("b"), 3),
+            (
+                &partly,
+                ScanPredicate::And(vec![absent("a"), absent("b")]),
+                3,
+            ),
+            (
+                &partly,
+                ScanPredicate::And(vec![absent("b"), absent("a")]),
+                3,
+            ),
+            (&partly, second.clone(), 3),
+            (&small, second.clone(), 0),
+            (&small, absent("b"), 3),
+        ] {
+            let rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["a", "b"],
+                RowDeletes::default(),
+                Some(&predicate),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            assert_eq!(rows.row_groups_pruned, skipped, "{predicate:?}");
+        }
+    }
+
+    /// Two conditions are asked. First the one whose filters speak of the most
+    /// groups, then the one with the fewest requests, then the first in the
+    /// statement.
+    #[test]
+    fn a_second_condition_is_asked_for_the_groups_left() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        const ROWS: usize = 150_000;
+        // The filters of all columns lie side by side: one request for those of
+        // the wide `t` and `u`, one for each of `n`.
+        let numbers = || (0..3 * ROWS).map(|n| (n * 7919 % ROWS * 2) as i64);
+        let texts = StringArray::from_iter_values(numbers().map(|n| format!("{n:040}")));
+        let texts: ArrayRef = Arc::new(texts);
+        let batch = RecordBatch::try_from_iter([
+            ("t", texts.clone()),
+            ("n", Arc::new(Int64Array::from_iter_values(numbers())) as _),
+            ("u", texts),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(ROWS))
+            .set_dictionary_enabled(false)
+            .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+            .set_bloom_filter_enabled(true)
+            .set_bloom_filter_fpp(0.01)
+            .set_bloom_filter_position(BloomFilterPosition::End)
+            .set_created_by(TRUSTED_WRITER.to_owned())
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let data = Bytes::from(bytes.clone());
+        let full = RangeFixture::new(bytes.clone());
+        let partly = RangeFixture::new(without_filter(bytes, 1, "t"));
+        let text = |field: &str, n: i64| ScanPredicate::Eq {
+            field: field.into(),
+            value: format!("{n:040}").into(),
+        };
+        let number = |n: i64| ScanPredicate::Eq {
+            field: "n".into(),
+            value: n.into(),
+        };
+        // Groups skipped, and requests for filters.
+        let read = |fixture: &RangeFixture, parts: Vec<ScanPredicate>| {
+            let before = fixture.ranges().len();
+            let rows = ParquetRows::open_internal(
+                &fixture.io,
+                "data",
+                &["t", "n", "u"],
+                RowDeletes::default(),
+                Some(&ScanPredicate::And(parts)),
+                Box::leak(Box::new(BlockCache::new(0))),
+                None,
+            )
+            .unwrap();
+            let filters = |range: &std::ops::Range<usize>| range.len() > 100 * 1024;
+            let ranges = fixture.ranges();
+            let asked = ranges[before..].iter().filter(|range| filters(range));
+            (rows.row_groups_pruned, asked.count())
+        };
+        // Odd values are in no group, even ones in each.
+        let (no, yes) = (777, 778);
+        assert_eq!(read(&full, vec![text("t", no)]), (3, 1));
+        assert_eq!(read(&full, vec![number(no)]), (3, 3));
+        for (t, n, expected) in [(no, yes, (3, 1)), (no, no, (3, 1)), (yes, no, (3, 4))] {
+            assert_eq!(read(&full, vec![text("t", t), number(n)]), expected);
+            assert_eq!(read(&full, vec![number(n), text("t", t)]), expected);
+        }
+        // The first of equals, and one column once.
+        assert_eq!(read(&full, vec![text("t", no), text("u", yes)]), (3, 1));
+        assert_eq!(read(&full, vec![text("t", yes), text("u", no)]), (3, 2));
+        assert_eq!(read(&full, vec![text("t", yes), text("t", no)]), (0, 1));
+        // No third condition.
+        let three = vec![text("t", yes), text("u", yes), number(no)];
+        assert_eq!(read(&full, three), (0, 2));
+        // All requests of a file share one budget: here two groups of `n` remain.
+        let md = ArrowReaderMetadata::load(&data, ArrowReaderOptions::new()).unwrap();
+        let filter = |group: usize, column: usize| {
+            let column = md.metadata().row_group(group).column(column);
+            let start = column.bloom_filter_offset().unwrap() as u64;
+            start..start + column.bloom_filter_length().unwrap() as u64
+        };
+        let (texts, one) = (filter(0, 0).start..filter(2, 0).end, filter(0, 1));
+        let ranged = RangedReader::new(
+            &full.io,
+            Box::leak(Box::new(BlockCache::new(0))),
+            "data",
+            data.len() as u64,
+        );
+        ranged.ahead.footer_start.set(data.len() as u64).unwrap();
+        let keep = |second: ScanPredicate, budget: u64| {
+            let mut keep = vec![0, 1, 2];
+            membership::prune(
+                &ranged,
+                md.metadata(),
+                md.schema(),
+                &["t", "n", "u"],
+                &ScanPredicate::And(vec![text("t", yes), second]),
+                &mut keep,
+                budget,
+            )
+            .unwrap();
+            keep
+        };
+        let texts = texts.end - texts.start;
+        let two = texts + 2 * (one.end - one.start);
+        assert_eq!(keep(number(no), two), [2]);
+        // One request for `u` would exceed it too.
+        assert_eq!(keep(text("u", no), two), [2]);
+        // All of `n` in three requests come before two groups of `t` in one.
+        assert_eq!(read(&partly, vec![text("t", no), number(no)]), (3, 3));
+    }
+
+    /// Several requests for filters are on their way together, as many as the
+    /// scan has slots, and their bytes come back in order.
+    #[test]
+    fn requests_for_filters_overlap() {
+        use std::sync::atomic::AtomicBool;
+        let bytes: Vec<u8> = (0..4096_u32).map(|n| (n / 16) as u8).collect();
+        let spans = [16..48, 1600..1632, 3200..3232];
+        for slots in [2, 4] {
+            let fixture = RangeFixture::new(bytes.clone());
+            let mut io = fixture.io.clone();
+            io.range_prefetch_concurrency = slots;
+            let cache = Box::leak(Box::new(BlockCache::new(0)));
+            let ranged = RangedReader::new(&io, cache, "data", 4096);
+            let held = Arc::new(AtomicBool::new(false));
+            // The first two answers wait, so that a third request needs a slot.
+            let first = fixture.hold_next_range_and_complete(held.clone());
+            let second = fixture.hold_next_range_and_complete(held.clone());
+            std::thread::scope(|scope| {
+                let read = scope.spawn(|| membership::fetch(&ranged, &spans).unwrap());
+                let together = slots.min(spans.len());
+                let mut count = fixture.overlapping(&held, 0, together);
+                if slots < spans.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    count = fixture.ranges().len();
+                }
+                drop((first, second));
+                let read = read.join().unwrap();
+                assert_eq!(count, together);
+                for (span, found) in spans.iter().zip(read) {
+                    assert_eq!(found, bytes[span.start as usize..span.end as usize]);
+                }
+            });
+        }
+    }
+
+    /// Each filter speaks of its own group, also when one before it is gone and
+    /// when several requests bring them.
+    #[test]
+    fn a_bloom_filter_decides_for_its_own_group() {
+        use crate::published_reader::{RangeAdmission, ReadCancellation};
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{BloomFilterPosition, WriterProperties};
+        const ROWS: usize = 100_000;
+        // The bounds of group 0 rule it out. The others share a range, and none
+        // holds a value of another.
+        let value = |group: usize, n: usize| {
+            let first = if group == 0 { 'a' } else { 'k' };
+            format!("{first}{:039}", n * 4 + group)
+        };
+        let batches: Vec<_> = (0..4)
+            .map(|group| {
+                let text = StringArray::from_iter_values((0..ROWS).map(|n| value(group, n)));
+                RecordBatch::try_from_iter([("t", Arc::new(text) as ArrayRef)]).unwrap()
+            })
+            .collect();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(ROWS))
+            .set_dictionary_enabled(false)
+            .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+            .set_data_page_size_limit(64 * 1024)
+            .set_bloom_filter_enabled(true)
+            .set_bloom_filter_max_ndv(ROWS as u64)
+            .set_bloom_filter_position(BloomFilterPosition::End)
+            .set_created_by(TRUSTED_WRITER.to_owned())
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batches[0].schema(), Some(properties)).unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        let fixture = RangeFixture::new(writer.into_inner().unwrap());
+        // One request, or one for each filter of 128 KiB.
+        for (kib, slots) in [(1024, 1), (256, 1), (256, 4)] {
+            let owner = RangeAdmission::new(2, kib * 1024).unwrap();
+            let token = ReadCancellation::default().with_range_admission(&owner);
+            let mut io = fixture.io.clone().with_cancellation(token);
+            io.range_prefetch_concurrency = slots;
+            for group in 1..4 {
+                let predicate = ScanPredicate::Eq {
+                    field: "t".into(),
+                    value: value(group, 777).into(),
+                };
+                let mut rows = ParquetRows::open_internal(
+                    &io,
+                    "data",
+                    &["t"],
+                    RowDeletes::default(),
+                    Some(&predicate),
+                    Box::leak(Box::new(BlockCache::new(0))),
+                    None,
+                )
+                .unwrap();
+                let mut found = 0;
+                while let Some(view) = rows.next_batch().unwrap() {
+                    found += view.live_idx.len();
+                }
+                assert_eq!((rows.row_groups_pruned, found), (3, 1), "{kib} {group}");
+            }
+        }
     }
 
     /// A condition reads the groups it keeps as a scan without one reads all:
