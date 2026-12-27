@@ -208,6 +208,7 @@ extern bool lakehouse_rel_is_capture_bound(Oid relid);
 extern int64 lakehouse_managed_cut_count(Oid relid);
 extern LakehouseWriteEntry *lakehouse_find_write_entry(Oid relid);
 extern bool lakehouse_has_unpublished_staged_rows(Relation rel);
+extern bool lakehouse_rows_wait_staged(Relation rel);
 extern int	lakehouse_xact_change_mode(Oid relid);
 extern bool lakehouse_ddl_layout_is_fixed(Relation rel);
 extern bool lakehouse_has_pending_v3_tombstone(Relation rel);
@@ -270,6 +271,7 @@ extern void install_lakehouse_managed_ddl(void);
 #define LAKEHOUSE_WRITE_MODE_COW		1
 #define LAKEHOUSE_WRITE_MODE_STAGED		2
 #define LAKEHOUSE_WRITE_MODE_INVALID	(-1)
+extern int	lakehouse_write_mode;	/* the session's setting */
 
 extern int	lakehouse_table_row_write_mode(Oid relid);
 extern int	lakehouse_rel_write_mode(Relation rel);

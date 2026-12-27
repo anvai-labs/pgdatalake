@@ -321,14 +321,19 @@ def exercise(db, directory):
         # The identity keys of a table with rows are fixed: setting
         # warehouse or s3_endpoint to another value is refused (it served
         # another table's files through these columns before the guard);
-        # the rows are unchanged after the refusals.
-        for statement in ("ALTER TABLE events SET (warehouse = 'drift')",
+        # the rows are unchanged after the refusals. This table's identity
+        # is its attach row, so without a table option the option's own
+        # validation answers first.
+        for statement in ("ALTER TABLE events SET (table = 'ns.other', endpoint = 'http://10.0.0.9:9000', "
+                          "warehouse = 'drift', s3_endpoint = 'http://10.0.0.9:9000')",
+                          "ALTER TABLE events SET (warehouse = 'drift')",
                           "ALTER TABLE events SET (s3_endpoint = 'http://10.0.0.9:9000')"):
             try:
                 sql(db, statement)
                 raise AssertionError(f"not refused: {statement}")
             except RuntimeError as e:
-                assert "not supported on a managed table once its identity is fixed" in str(e), e
+                words = "once its identity is fixed" if "table = " in statement else 'the "table" option is required'
+                assert words in str(e), e
         assert sql(db, "SELECT count(*) FROM events").strip() == str(total)
         print(json.dumps({"case": "managed-identity-keys-guarded", "rows": total}), flush=True)
 

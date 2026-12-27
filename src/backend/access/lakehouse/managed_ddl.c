@@ -78,28 +78,26 @@
  * database.  It acts only on an ALTER TABLE that adds or drops a column,
  * changes a column's type, nullability or expression, adds or drops a
  * constraint (deciding a NOT NULL one alone), attaches a relation as a
- * partition (examining the relation being attached), sets or resets a
- * relation option, or sets the access method, and on a column RENAME of a
+ * partition (examining the relation being attached), sets the access
+ * method, or names one of the options below, and on a column RENAME of a
  * table or materialized view (a RenameStmt), only on a relation of this
  * access method (lakehouse_am_oid_if_exists() is InvalidOid where the
  * extension is not installed), and only for the relation's owner (core
- * refuses everyone else afterwards, as it would have anyway).  It holds no
- * lock when it
- * returns: a share lock held into standard_ProcessUtility's lock request
- * turned two concurrent identical ALTERs on one heap table into a
- * lock-upgrade deadlock, on tables this extension does not own.  Each
- * relation is locked AccessShare for its read and released again
- * (lakehouse_ddl_open/close); a relation that changes after the pre-check
- * is re-resolved and locked by core itself.
+ * refuses everyone else afterwards, as it would have anyway).  But for the
+ * lock described last, it holds no lock when it returns: a share lock held
+ * into standard_ProcessUtility's lock request turned two concurrent identical
+ * ALTERs on one heap table into a lock-upgrade deadlock, on tables this
+ * extension does not own.  Each relation is locked AccessShare for its read
+ * and released again (lakehouse_ddl_open/close); a relation that changes
+ * after the pre-check is re-resolved and locked by core itself.
  *
- * One exception: a SET or RESET of write_mode on a relation of this access
- * method takes SHARE UPDATE EXCLUSIVE ahead of the pre-check and keeps it
- * (lakehouse_ddl_lock_write_mode).  That is the lock the statement takes
- * next, it conflicts with itself, and it is asked for while this backend
- * holds no lock of the hook's on the relation, so two such statements queue
- * and do not deadlock.  The pre-check of the mode reads the table's row of
- * lakehouse.managed_tables and its option; what it found must still hold
- * when the statement changes the option.
+ * The relation options are checked elsewhere, by an object access hook that
+ * core calls once it has changed the relation's pg_class row
+ * (lakehouse_ddl_check_new_reloptions).  A check ahead of the statement would
+ * have to repeat core's lookup of the name and its reading of the values, and
+ * what it found could change before core took its lock.  The utility hook only
+ * takes that check's lock early, on a table of this access method and for its
+ * owner, and keeps it (lakehouse_ddl_lock_for_options).
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -109,7 +107,9 @@
 #include "access/relscan.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
@@ -123,6 +123,8 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/guc_tables.h"
 #include "utils/rel.h"
@@ -275,8 +277,8 @@ lakehouse_ddl_refuse_pending_v3_tombstone(Relation rel, bool bound, const char *
 			 errdetail("\"%s\" has a pending managed v3 tombstone. The change needs a fresh enrollment,"
 					   " which a pending tombstone forbids until the ledger row is removed or the relation is dropped.",
 					   relname),
-			 errhint("Create a new table with the wanted columns and copy the rows (INSERT ... SELECT); on a disposable table, a superuser can instead remove the tombstone: DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = '%s'::regclass.",
-					 relname)));
+			 errhint("Create a new table with the wanted columns and copy the rows (INSERT ... SELECT); on a disposable table, a superuser can instead remove the tombstone: DELETE FROM lakehouse.managed_v3_tombstones WHERE relid = %s::regclass.",
+					 quote_literal_cstr(relname))));
 }
 
 /*
@@ -412,117 +414,21 @@ lakehouse_ddl_guard_set_access_method(Oid relid, const char *amname)
 }
 
 /*
- * Refuse DROP COLUMN on a managed table that still has legacy staged rows,
- * or that is capture-bound with a pending managed v3 tombstone.  `cmds` are
- * the statement's subcommands; only the columns the relation actually has
- * count (a missing one is core's `IF EXISTS` NOTICE).  The relation's
- * inheritance children are checked too when the statement recurses (not
- * `ALTER TABLE ONLY`), because core applies the DROP to them as well.
+ * The options of a managed table that a change is checked for: the mode, and
+ * the identity keys, which name the remote table.
  */
-/*
- * Is `name` among the relation's pg_class.reloptions (a "name=value"
- * element)?  RESET of an option that is not set is core's no-op, so it is
- * nothing to refuse.
- */
-static bool
-lakehouse_ddl_reloption_is_set(Relation rel, const char *name)
+static const char *const guarded_options[] = {
+	"write_mode", "table", "endpoint", "warehouse", "s3_endpoint",
+};
+
+/* The options that a pg_class row holds; a copy, or a null pointer for none. */
+static Datum
+lakehouse_ddl_tuple_reloptions(HeapTuple tup, TupleDesc desc)
 {
-	HeapTuple	tup;
-	Datum		opts;
-	Datum	   *datums;
-	bool	   *nulls;
-	int			n;
 	bool		isnull;
-	bool		found = false;
-	size_t		len = strlen(name);
+	Datum		value = heap_getattr(tup, Anum_pg_class_reloptions, desc, &isnull);
 
-	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(RelationGetRelid(rel)));
-	opts = SysCacheGetAttr(RELOID, tup, Anum_pg_class_reloptions, &isnull);
-	if (isnull)
-	{
-		ReleaseSysCache(tup);
-		return false;
-	}
-	deconstruct_array_builtin(DatumGetArrayTypeP(opts), TEXTOID, &datums,
-							  &nulls, &n);
-	for (int i = 0; i < n && !found; i++)
-	{
-		char	   *elem;
-
-		if (nulls[i])
-			continue;
-		elem = TextDatumGetCString(datums[i]);
-		found = strncmp(elem, name, len) == 0 && elem[len] == '=';
-		pfree(elem);
-	}
-	ReleaseSysCache(tup);
-	return found;
-}
-
-/*
- * Does the statement set or reset the option write_mode?
- */
-static bool
-lakehouse_ddl_touches_write_mode(List *cmds)
-{
-	ListCell   *lc;
-	ListCell   *lo;
-
-	foreach(lc, cmds)
-	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype != AT_SetRelOptions &&
-			cmd->subtype != AT_ResetRelOptions)
-			continue;
-		foreach(lo, (List *) cmd->def)
-		{
-			DefElem    *def = lfirst_node(DefElem, lo);
-
-			if (def->defnamespace == NULL &&
-				strcmp(def->defname, "write_mode") == 0)
-				return true;
-		}
-	}
-	return false;
-}
-
-/*
- * Take the statement's lock ahead of the pre-check of write_mode, and keep
- * it to the end of the transaction.
- *
- * The pre-check lets a RESET pass where the table's row says "staged", and a
- * SET or RESET pass where no rows wait.  Read under a lock that is let go,
- * either answer could be undone before the statement has its own lock:
- * lakehouse.set_table_option could move the row, and another ALTER TABLE
- * could take the option away and put it back, with a writer staging rows in
- * between; the reset then left committed rows that no scan read.  SHARE
- * UPDATE EXCLUSIVE keeps both out (the function takes ACCESS EXCLUSIVE, the
- * other statement this lock), from before the reads until the statement's
- * transaction ends.  It does not keep a writer out: a row staged between the
- * check "no rows wait" and the change is as it was (spec 15 section 3.7).
- *
- * The relation is told by its pg_class row, read without a lock, so that the
- * hook takes no lock on a relation that is not of this access method.  The
- * caller has checked that the user owns it.  Both are looked at again once
- * the lock is held, and the lock is given back if the relation is gone, is
- * no longer ours or has changed hands: core then speaks for itself.  Only
- * the relation the statement names is locked; SET and RESET of an option do
- * not recurse.
- */
-static void
-lakehouse_ddl_lock_write_mode(Oid relid, List *cmds)
-{
-	Oid			amoid = lakehouse_am_oid_if_exists();
-
-	if (!OidIsValid(amoid) || !lakehouse_ddl_touches_write_mode(cmds) ||
-		get_rel_relam(relid) != amoid)
-		return;
-	LockRelationOid(relid, ShareUpdateExclusiveLock);
-	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)) ||
-		get_rel_relam(relid) != amoid ||
-		!object_ownercheck(RelationRelationId, relid, GetUserId()))
-		UnlockRelationOid(relid, ShareUpdateExclusiveLock);
+	return isnull ? PointerGetDatum(NULL) : PointerGetDatum(DatumGetArrayTypePCopy(value));
 }
 
 /*
@@ -532,166 +438,245 @@ lakehouse_ddl_lock_write_mode(Oid relid, List *cmds)
  *   - the identity keys (table, endpoint, warehouse, s3_endpoint) name the
  *     remote table the rows were written for.  Once the table has an
  *     identity or staged rows, re-pointing them would project another
- *     table's files by this table's column list: a SET is refused, and so
- *     is a RESET of a key that is set (RESET of an unset one is a no-op).
+ *     table's files by this table's column list: a change is refused.
  *   - write_mode selects where scans read a staged table's rows (the ledger
  *     overlay, or the catalog base under another mode).  Flipping it while
  *     unpublished staged rows exist makes those rows vanish from every scan
- *     until it is set back: a SET to another mode, or a RESET of a set
- *     option, is refused until they are published.  Setting it to the mode
- *     the rows live under ("staged") is no flip: it pins the read path
- *     against the session GUC, and is allowed.  So is a RESET that falls to
- *     "staged" in the table's row of lakehouse.managed_tables (extension
- *     0.13), which is read where the option is not set: the rows that wait
- *     are still read.  Under the option "staged" the mode stays; under the
- *     option "cow" that reset makes the table staged, as the function does
- *     for a table without the option.  A RESET that falls to "cow" in the
- *     row, or to no value there, is the flip.  lakehouse.set_table_option
- *     keeps the same rule for the row (pg_lakehouse_check_table_write_mode).
- *     The statement's lock is held from before these reads
- *     (lakehouse_ddl_lock_write_mode).
+ *     until it is set back: a change to another mode, or a RESET, is refused
+ *     until they are published.  Setting it to the mode the rows live under
+ *     ("staged") is no flip: it pins the read path against the session GUC,
+ *     and is allowed.  So is a RESET that falls to "staged" in the table's
+ *     row of lakehouse.managed_tables (extension 0.13), which is read where
+ *     the option is not set.  A RESET that falls to "cow" in the row, or to
+ *     no value there, is the flip: each session's setting then decides,
+ *     which may be "cow" in another session whatever it is in this one.
+ *     lakehouse.set_table_option keeps the same rule for the row
+ *     (pg_lakehouse_check_table_write_mode).
+ *     A change to another mode than the one this transaction has changed
+ *     the table in is refused too, as by that function: the changes are
+ *     committed in their mode, and the table's scans would not read them.
+ *
+ * Core calls this for the relation it has changed, with the options as it
+ * stored them.  So the name, the caller's right, the spelling of a value and
+ * what the statement recurses to are all core's to settle.  The old options
+ * are those the system cache still has: the change becomes visible after this
+ * returns.  An option that keeps its value is no change.  An error here undoes
+ * the change.
+ *
+ * ACCESS EXCLUSIVE, kept to the end of the transaction, is taken before
+ * anything else is read.  Most often the statement has it already
+ * (lakehouse_ddl_lock_for_options); core alone holds SHARE UPDATE EXCLUSIVE
+ * by now, which admits a writer.  With the lock a writer has then committed
+ * its rows or gone, and none stages rows and no scan of another session opens
+ * until the new options are committed or gone.  Every other SET or RESET and
+ * lakehouse.set_table_option wait as well.
  *
  * auto_publish is free to change.  A capture-bound table is left to the
- * certified publication path, as the column-layout guards do.  The
- * relation's inheritance children and partitions are checked too when the
- * statement recurses (not ALTER TABLE ONLY).
+ * certified publication path, as the column-layout guards do.
  */
 static void
-lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
+lakehouse_ddl_check_new_reloptions(Oid relid)
 {
+	Oid			amoid = lakehouse_am_oid_if_exists();
+	Relation	pgclass;
 	Relation	rel;
-	ListCell   *lc;
-	ListCell   *lo;
+	HeapTuple	tup;
+	SysScanDesc scan;
+	ScanKeyData key;
+	Datum		before;
+	Datum		after;
 	const char *identity_key = NULL;
-	bool		refuse = false;
-	bool		own_cow = false;
+	const char *mode = NULL;
+	bool		mode_changes = false;
 	char	   *relname;
 
-	rel = lakehouse_ddl_open(relid);
-	if (rel == NULL)
+	if (!OidIsValid(amoid) || get_rel_relam(relid) != amoid)
 		return;
 
-	if (lakehouse_ddl_is_managed(rel) && !lakehouse_rel_is_capture_bound(relid))
+	pgclass = table_open(RelationRelationId, AccessShareLock);
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for relation %u", relid);
+	before = lakehouse_ddl_tuple_reloptions(tup, RelationGetDescr(pgclass));
+	ReleaseSysCache(tup);
+
+	/*
+	 * This command's own row, which no other snapshot shows yet.  Core also
+	 * calls where the command left the row alone (ENABLE TRIGGER), and then
+	 * another session's GRANT can move it from under this scan: a row that is
+	 * not found is not ours, and its options have not changed.
+	 */
+	ScanKeyInit(&key, Anum_pg_class_oid, BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relid));
+	scan = systable_beginscan(pgclass, ClassOidIndexId, true, SnapshotSelf, 1, &key);
+	tup = systable_getnext(scan);
+	after = HeapTupleIsValid(tup) ?
+		lakehouse_ddl_tuple_reloptions(tup, RelationGetDescr(pgclass)) : before;
+	systable_endscan(scan);
+	table_close(pgclass, AccessShareLock);
+
+	for (int i = 0; i < lengthof(guarded_options); i++)
 	{
-		foreach(lc, cmds)
+		const char *old = lakehouse_reloptions_option(before, guarded_options[i]);
+		const char *new = lakehouse_reloptions_option(after, guarded_options[i]);
+
+		if (old == new || (old != NULL && new != NULL && strcmp(old, new) == 0))
+			continue;
+		if (i == 0)
 		{
-			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-			if (cmd->subtype != AT_SetRelOptions &&
-				cmd->subtype != AT_ResetRelOptions)
-				continue;
-			foreach(lo, (List *) cmd->def)
-			{
-				DefElem    *def = lfirst_node(DefElem, lo);
-				bool		is_reset = cmd->subtype == AT_ResetRelOptions;
-
-				/*
-				 * Only an unnamespaced option is ours: toast.table and the
-				 * like are core's (stored under their namespace, ignored by
-				 * the option decoder), never an identity key of ours.
-				 */
-				if (def->defnamespace != NULL)
-					continue;
-				if (strcmp(def->defname, "write_mode") == 0)
-				{
-					bool		unset = is_reset &&
-						!lakehouse_ddl_reloption_is_set(rel, "write_mode");
-
-					/*
-					 * a SET's value is a String only when quoted: a bare
-					 * number or a type name parses to another node kind,
-					 * which core's validation then rejects. Only a String can
-					 * spell the pin -- never read another node kind as one
-					 * (that crashed the backend).
-					 */
-					bool		pin = !is_reset && def->arg != NULL &&
-						IsA(def->arg, String) &&
-						strcmp(strVal(def->arg), "staged") == 0;
-
-					/*
-					 * a RESET that falls to "staged" in the row leaves a
-					 * staged table: whatever waits, and whatever a writer
-					 * stages under the option until the reset is done, is
-					 * read after it.  The row and the option stay as read
-					 * here until then: the caller holds SHARE UPDATE
-					 * EXCLUSIVE, which lakehouse.set_table_option and any
-					 * other SET or RESET of the option wait for.  What the
-					 * transaction itself has changed in the cow mode is
-					 * committed in it, and the table does not become staged
-					 * around it.
-					 */
-					if (is_reset && !unset &&
-						lakehouse_table_row_write_mode(relid) == LAKEHOUSE_WRITE_MODE_STAGED)
-					{
-						int			changed = lakehouse_xact_change_mode(relid);
-
-						pin = true;
-						if (changed != 0 && changed != LAKEHOUSE_WRITE_MODE_STAGED)
-							own_cow = refuse = true;
-					}
-
-					if (!unset && !pin &&
-						lakehouse_has_unpublished_staged_rows(rel))
-						refuse = true;
-				}
-				else if (strcmp(def->defname, "table") == 0 ||
-						 strcmp(def->defname, "endpoint") == 0 ||
-						 strcmp(def->defname, "warehouse") == 0 ||
-						 strcmp(def->defname, "s3_endpoint") == 0)
-				{
-					bool		unset = is_reset &&
-						!lakehouse_ddl_reloption_is_set(rel, def->defname);
-
-					if (!unset && lakehouse_ddl_layout_is_fixed(rel))
-					{
-						refuse = true;
-						if (identity_key == NULL)
-							identity_key = def->defname;
-					}
-				}
-			}
+			mode_changes = true;
+			mode = new;
 		}
+		else if (identity_key == NULL)
+			identity_key = guarded_options[i];
 	}
-	relname = pstrdup(quote_qualified_identifier(
-												 get_namespace_name_or_temp(rel->rd_rel->relnamespace),
-												 RelationGetRelationName(rel)));
-	lakehouse_ddl_close(rel);
+	if (!mode_changes && identity_key == NULL)
+		return;
 
-	if (refuse)
+	rel = relation_open(relid, AccessExclusiveLock);
+	if (lakehouse_rel_is_capture_bound(relid))
 	{
-		if (identity_key != NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("lakehouse: SET or RESET (%s) is not supported on a managed table once its identity is fixed",
-							identity_key),
-					 errdetail("\"%s\" has an identity or staged rows: its rows were written for the remote table they name; re-pointing the identity would project another table's files by this table's column list.",
-							   relname),
-					 errhint("Create a new table attached to the wanted remote table and copy the rows (INSERT ... SELECT).")));
-		if (own_cow)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("lakehouse: RESET (write_mode) is not supported on a managed table this transaction has changed in the \"cow\" mode"),
-					 errdetail("The row of \"%s\" says \"staged\": the reset would make the table staged, and its scans would not read what the transaction has changed.",
-							   relname),
-					 errhint("Commit the transaction first.")));
+		relation_close(rel, NoLock);
+		return;
+	}
+	relname = quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+										 RelationGetRelationName(rel));
+
+	if (identity_key != NULL && lakehouse_ddl_layout_is_fixed(rel))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("lakehouse: SET or RESET (write_mode) is not supported on a managed table with unpublished staged rows"),
-				 errdetail("Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan."),
-				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
-						 relname)));
-	}
+				 errmsg("lakehouse: SET or RESET (%s) is not supported on a managed table once its identity is fixed",
+						identity_key),
+				 errdetail("\"%s\" has an identity or staged rows: its rows were written for the remote table they name; re-pointing the identity would project another table's files by this table's column list.",
+						   relname),
+				 errhint("Create a new table attached to the wanted remote table and copy the rows (INSERT ... SELECT).")));
 
-	if (recurse)
+	if (mode_changes)
 	{
-		List	   *children = find_inheritance_children(relid, NoLock);
+		int			changed = lakehouse_xact_change_mode(relid);
+		int			target;
 
-		foreach(lc, children)
-			lakehouse_ddl_guard_reloptions(lfirst_oid(lc), cmds, recurse);
-		list_free(children);
+		/* core stores any text: one that is no mode fails the table's scans */
+		if (mode == NULL)
+			target = lakehouse_table_row_write_mode(relid);
+		else if (strcmp(mode, "staged") == 0)
+			target = LAKEHOUSE_WRITE_MODE_STAGED;
+		else if (strcmp(mode, "cow") == 0)
+			target = LAKEHOUSE_WRITE_MODE_COW;
+		else
+			target = LAKEHOUSE_WRITE_MODE_INVALID;
+
+		if (target != LAKEHOUSE_WRITE_MODE_STAGED && lakehouse_rows_wait_staged(rel))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: SET or RESET (write_mode) is not supported on a managed table with unpublished staged rows"),
+					 errdetail("Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan."),
+					 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged(%s::regclass).",
+							 quote_literal_cstr(relname))));
+
+		if (target == 0)
+			target = lakehouse_write_mode;
+		if (changed != 0 && changed != target)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: SET or RESET (write_mode) is not supported on a managed table this transaction has changed in another mode"),
+					 errdetail("The changes to \"%s\" were made in the \"%s\" mode and are committed in it; under another mode the table's scans would not read them.",
+							   relname,
+							   changed == LAKEHOUSE_WRITE_MODE_STAGED ? "staged" : "cow"),
+					 errhint("Commit the transaction first.")));
+	}
+	relation_close(rel, NoLock);
+}
+
+/*
+ * Take the lock of that check ahead of a statement that names one of the
+ * options.  Core would first take SHARE UPDATE EXCLUSIVE and write the
+ * pg_class row, and the check would then wait for the table's readers and
+ * writers with both in hand: a TRUNCATE or a GRANT of such a transaction would
+ * deadlock with it.
+ *
+ * Nothing is decided here.  The name is looked up again once the lock is held,
+ * and a lock on a table it no longer means is given back, as core's lookup
+ * does; where it changes its meaning after that, the check still takes its
+ * lock.  A statement that core refuses at once, for its kind, its relation's
+ * kind, its caller or its transaction, must not wait.
+ */
+static void
+lakehouse_ddl_lock_for_options(AlterTableStmt *stmt)
+{
+	Oid			amoid = lakehouse_am_oid_if_exists();
+	Oid			held = InvalidOid;
+	bool		named = false;
+	ListCell   *lc;
+	ListCell   *lo;
+
+	if (!OidIsValid(amoid) || XactReadOnly)
+		return;
+	foreach(lc, stmt->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype != AT_SetRelOptions && cmd->subtype != AT_ResetRelOptions)
+			continue;
+		foreach(lo, (List *) cmd->def)
+		{
+			DefElem    *def = lfirst_node(DefElem, lo);
+
+			for (int i = 0; i < lengthof(guarded_options); i++)
+				if (def->defnamespace == NULL && strcmp(def->defname, guarded_options[i]) == 0)
+					named = true;
+		}
+	}
+	if (!named)
+		return;
+	for (;;)
+	{
+		Oid			relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+		char		kind = OidIsValid(relid) ? get_rel_relkind(relid) : '\0';
+		bool		wanted = ((stmt->objtype == OBJECT_TABLE && kind == RELKIND_RELATION) ||
+							  ((stmt->objtype == OBJECT_TABLE || stmt->objtype == OBJECT_MATVIEW) &&
+							   kind == RELKIND_MATVIEW)) &&
+			get_rel_relam(relid) == amoid &&
+			object_ownercheck(RelationRelationId, relid, GetUserId());
+
+		if (wanted && relid == held)
+			return;
+		if (OidIsValid(held))
+			UnlockRelationOid(held, AccessExclusiveLock);
+		if (!wanted)
+			return;
+		LockRelationOid(relid, AccessExclusiveLock);
+		held = relid;
 	}
 }
 
+static object_access_hook_type prev_object_access_hook = NULL;
+
+/*
+ * Core has changed a relation's pg_class row, and nobody sees the change yet.
+ * This runs in every database and for every such change: the check returns at
+ * once for a relation that is not of this access method.  Core also asks
+ * whether there is any such hook (managed_trigger.c has one too), and then
+ * works out the search path again at each use of its cached form.
+ */
+static void
+lakehouse_ddl_relation_altered(ObjectAccessType access, Oid classId, Oid objectId,
+							   int subId, void *arg)
+{
+	if (prev_object_access_hook)
+		prev_object_access_hook(access, classId, objectId, subId, arg);
+	if (access == OAT_POST_ALTER && classId == RelationRelationId && subId == 0)
+		lakehouse_ddl_check_new_reloptions(objectId);
+}
+
+/*
+ * Refuse DROP COLUMN on a managed table that still has legacy staged rows,
+ * or that is capture-bound with a pending managed v3 tombstone.  `cmds` are
+ * the statement's subcommands; only the columns the relation actually has
+ * count (a missing one is core's `IF EXISTS` NOTICE).  The relation's
+ * inheritance children are checked too when the statement recurses (not
+ * `ALTER TABLE ONLY`), because core applies the DROP to them as well.
+ */
 static void
 lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 {
@@ -725,8 +710,8 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 					 errmsg("lakehouse: DROP COLUMN is not supported on a managed table with unpublished staged rows"),
 					 errdetail("Staged rows keep the columns the table had when they were written; dropping a column they carry would leave every scan of \"%s\" failing.",
 							   relname),
-					 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
-							 relname)));
+					 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged(%s::regclass).",
+							 quote_literal_cstr(relname))));
 		}
 		lakehouse_ddl_refuse_pending_v3_tombstone(rel,
 												  lakehouse_rel_is_capture_bound(relid),
@@ -992,7 +977,6 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 	bool		any_drop = false;
 	bool		any_fixed = false;
 	bool		any_am = false;
-	bool		any_relopts = false;
 	bool		any_fingerprint = false;
 	bool		any_attach = false;
 	const char *amname = NULL;
@@ -1038,11 +1022,8 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 			any_am = true;
 			amname = cmd->name;
 		}
-		if (cmd->subtype == AT_SetRelOptions ||
-			cmd->subtype == AT_ResetRelOptions)
-			any_relopts = true;
 	}
-	if (!any_drop && !any_fixed && !any_am && !any_relopts && !any_fingerprint &&
+	if (!any_drop && !any_fixed && !any_am && !any_fingerprint &&
 		!any_attach)
 		return;
 
@@ -1072,12 +1053,6 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 											stmt->relation->inh);
 		if (any_attach)
 			lakehouse_ddl_guard_attach_partition(stmt->cmds);
-		if (any_relopts)
-		{
-			lakehouse_ddl_lock_write_mode(relid, stmt->cmds);
-			lakehouse_ddl_guard_reloptions(relid, stmt->cmds,
-										   stmt->relation->inh);
-		}
 	}
 }
 
@@ -1304,7 +1279,12 @@ lakehouse_ddl_process_utility(PlannedStmt *pstmt, const char *queryString,
 	LakehouseIdentityTrack track;
 
 	if (is_alter_table)
+	{
+		/* look the name up as core will: not in a cache that is behind */
+		AcceptInvalidationMessages();
 		lakehouse_ddl_guard_alter_table((AlterTableStmt *) pstmt->utilityStmt);
+		lakehouse_ddl_lock_for_options((AlterTableStmt *) pstmt->utilityStmt);
+	}
 	if (IsA(pstmt->utilityStmt, RenameStmt))
 		lakehouse_ddl_guard_rename((RenameStmt *) pstmt->utilityStmt);
 	lakehouse_ddl_identity_capture(pstmt->utilityStmt, &track);
@@ -1337,5 +1317,7 @@ install_lakehouse_managed_ddl(void)
 		return;
 	prev_process_utility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = lakehouse_ddl_process_utility;
+	prev_object_access_hook = object_access_hook;
+	object_access_hook = lakehouse_ddl_relation_altered;
 	installed = true;
 }

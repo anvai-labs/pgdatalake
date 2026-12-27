@@ -236,6 +236,12 @@ ALTER TABLE ddl_t SET (write_mode = 'staged');
 ALTER TABLE ddl_t SET (write_mode = 30);
 -- a value omitted entirely is no pin either
 ALTER TABLE ddl_t SET (write_mode);
+-- the hint is a statement that runs, whatever the table is called
+CREATE TABLE "ddl it's" (id int) USING lakehouse
+    WITH (write_mode = 'staged', table = 'ns.q', endpoint = 'http://127.0.0.1:1', warehouse = 'w', s3_endpoint = 'http://127.0.0.1:1');
+INSERT INTO "ddl it's" VALUES (1);
+ALTER TABLE "ddl it's" RESET (write_mode);
+DROP TABLE "ddl it's";
 -- a namespaced option is core's, not an identity key of ours: not refused
 -- (core stores it under its namespace; the option decoder ignores it)
 ALTER TABLE ddl_t SET (toast.table = 'ns.other');

@@ -1536,12 +1536,10 @@ lakehouse_managed_open_scan(LakehouseManagedScanState *state, EState *estate)
  * parallel-aware leader's scan has been open since executor start
  * (BeginCustomScan), even for LIMIT 0.
  *
- * What the hook decided cannot change under a scan that opens later, with one
- * exception.  The statement keeps its lock on the table and a capture policy
- * change takes ACCESS EXCLUSIVE; and core refuses this transaction a write to
- * an existing table in parallel mode.  But another session may switch the table
- * to staged mode under a weaker lock.  The leader's scan then reads it in that
- * mode, as it does in a serial run.
+ * What the hook decided cannot change under a scan that opens later.  The
+ * statement keeps its lock on the table, and a capture policy change and a
+ * change of the write mode take ACCESS EXCLUSIVE; and core refuses this
+ * transaction a write to an existing table in parallel mode.
  */
 
 /*

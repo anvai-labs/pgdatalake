@@ -557,6 +557,10 @@ def exercise(db, adapter, endpoint, requests, catalog_replies, role, restart_dir
             "not a generated column")
     refused(db, "ALTER TABLE events ADD COLUMN g bigint GENERATED ALWAYS AS (id + 1) STORED;", "0A000",
             "rebuilding a managed table")
+    # The options of a bound table are left to the certified path too.
+    sql(db, "BEGIN; ALTER TABLE events SET (write_mode = 'cow');"
+            " ALTER TABLE events SET (table = 'ns.other', endpoint = 'http://127.0.0.1:1', warehouse = 'w',"
+            " s3_endpoint = 'http://127.0.0.1:1'); ROLLBACK;")
     assert not requests, requests
     foreground("ALTER TABLE events ALTER COLUMN extra TYPE varchar(20);")
     refused(db, "SELECT id FROM events;", "55000", "source schema changed")

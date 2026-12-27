@@ -21,11 +21,29 @@ describe each behaviour in full.
   `staged`, a `staged` in the row cannot be changed or removed at all: run
   `ALTER TABLE ... RESET (write_mode)` first, which leaves the table staged
   by its row, and then set the row. `ALTER TABLE ... SET` or `RESET
-  (write_mode)` now takes its lock before its check, so such a statement and
-  a call of the function wait for each other's transaction to end. A
-  transaction that has already
-  changed the table cannot give it another mode (`0A000`): commit first. A
+  (write_mode)` now takes the same lock for its check, where it used to let
+  readers and writers go on; so does a change of the options `table`,
+  `endpoint`, `warehouse` and `s3_endpoint` of a managed table. Such a
+  statement waits for every open transaction that has read or written the
+  table, and new readers and writers queue behind it: set `lock_timeout`
+  on a busy table. Run it first in its transaction: after a read or a write of
+  the table there, it can deadlock (`40P01`) with another transaction that
+  has used the table and then runs a `TRUNCATE`, such a change or another
+  strong command on it, as any `ALTER TABLE` that takes this lock can. In a
+  session that has not loaded the library the statement gets the lock late,
+  and any `GRANT` or DDL on the table by a transaction it waits for can
+  deadlock with it.
+  A transaction that has already changed the table cannot give it another
+  mode in either way (`0A000`, "this transaction has changed"): commit or
+  roll back, then change the mode. An `ALTER TABLE` with several `SET` lists
+  is checked list by list: give a new table its `table`, `endpoint` and
+  `warehouse` in one list. A
   schema dump does not carry the value.
+- **Put `lakehouse` in `shared_preload_libraries`.** The checks of the options
+  above hold in every session. Those of the other `ALTER TABLE` commands do
+  not hold until a session has loaded the library, which it does when it
+  first opens a lakehouse table. A `DROP COLUMN` there passes while committed
+  rows wait to be published, and every scan of the table then fails.
 - **A reader with an older snapshot (0.13).** A statement whose snapshot is
   older than the change reads the table in the new mode with that snapshot:
   a `REPEATABLE READ` or `SERIALIZABLE` transaction that began before the
