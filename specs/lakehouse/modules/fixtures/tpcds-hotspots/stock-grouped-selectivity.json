@@ -1,0 +1,77 @@
+{
+  "setup": {"catalog": 3, "get": 14, "head": 0, "bytes": 35643},
+  "cases": [
+    {"snapshot": 501, "mode": "force_generic_plan", "same_output": true, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 13, "head": 0, "bytes": 35575}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 2048], "bounds": [2048, 2048]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 2048, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 2048], "bounds": [2048, 2048]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 2048, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+    ]},
+    {"snapshot": 501, "mode": "force_generic_plan", "same_output": true, "skew": true, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1536, 2560], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2560, 1536], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [1536, 1536], "bounds": [1536, 1536]}, "groups": 4096, "planned": [20, 20], "actual": [1536, 1536], "join_plan": 1, "join_actual": 1536, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2560, 2560], "bounds": [2560, 2560]}, "groups": 4096, "planned": [20, 20], "actual": [2560, 2560], "join_plan": 1, "join_actual": 2560, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+    ]},
+    {"snapshot": 501, "mode": "force_generic_plan", "same_output": false, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+    ]},
+    {"snapshot": 501, "mode": "force_custom_plan", "same_output": true, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 2048], "bounds": [2048, 2048]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 2048, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 2048], "bounds": [2048, 2048]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 2048], "join_plan": 1, "join_actual": 2048, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+    ]},
+    {"snapshot": 501, "mode": "force_custom_plan", "same_output": true, "skew": true, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1536, 2560], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2560, 1536], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [1536, 1536], "bounds": [1536, 1536]}, "groups": 4096, "planned": [20, 20], "actual": [1536, 1536], "join_plan": 1, "join_actual": 1536, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2560, 2560], "bounds": [2560, 2560]}, "groups": 4096, "planned": [20, 20], "actual": [2560, 2560], "join_plan": 1, "join_actual": 2560, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+    ]},
+    {"snapshot": 501, "mode": "force_custom_plan", "same_output": false, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+      {"forecast": {"consumers": [2048, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+    ]},
+    {"snapshot": 502, "mode": "force_generic_plan", "same_output": true, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 13, "head": 0, "bytes": 36095}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 1024], "bounds": [1024, 1024]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 1024, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 1024], "bounds": [1024, 1024]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 1024, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]},
+    {"snapshot": 502, "mode": "force_generic_plan", "same_output": true, "skew": true, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [768, 1792], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1792, 768], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [768, 768], "bounds": [768, 768]}, "groups": 4096, "planned": [20, 20], "actual": [768, 768], "join_plan": 1, "join_actual": 768, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1792, 1792], "bounds": [1792, 1792]}, "groups": 4096, "planned": [20, 20], "actual": [1792, 1792], "join_plan": 1, "join_actual": 1792, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]},
+    {"snapshot": 502, "mode": "force_generic_plan", "same_output": false, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]},
+    {"snapshot": 502, "mode": "force_custom_plan", "same_output": true, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 1024], "bounds": [1024, 1024]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 1024, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 1024], "bounds": [1024, 1024]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 1024], "join_plan": 1, "join_actual": 1024, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]},
+    {"snapshot": 502, "mode": "force_custom_plan", "same_output": true, "skew": true, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [768, 1792], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1792, 768], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [768, 768], "bounds": [768, 768]}, "groups": 4096, "planned": [20, 20], "actual": [768, 768], "join_plan": 1, "join_actual": 768, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1792, 1792], "bounds": [1792, 1792]}, "groups": 4096, "planned": [20, 20], "actual": [1792, 1792], "join_plan": 1, "join_actual": 1792, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]},
+    {"snapshot": 502, "mode": "force_custom_plan", "same_output": false, "skew": false, "runs": [
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": null, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+      {"forecast": {"consumers": [1024, 64], "bounds": [0, 64]}, "groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+    ]}
+  ]
+}

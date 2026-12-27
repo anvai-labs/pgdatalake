@@ -1125,6 +1125,14 @@ identified metadata JSON, the Avro manifest list and the Avro data
 manifest on each skipped scan. No Parquet body was fetched. Dynamic
 planning could also contact the catalog. Account for these separately.
 
+The [held-out consumer control](modules/08f-shadow-estimates.md#held-out-grouped-consumer-counts)
+recovered 48 of 48 individual counts on new parameter pairs with
+previously seen unary filters. The same-output cases gave 16 exact
+joins. On different outputs, equal marginal counts admitted both zero
+and 32 matches. Keep the feasible interval and test joint evidence
+before proposing point estimates. These execution-time observations
+cannot retroactively inform a cached generic plan.
+
 Next, check a representative distribution of prepared statement lifetimes,
 early conflicts, plan origins and cache states in shadow. Compare total
 elapsed time and API attempts at matched results. Include verification

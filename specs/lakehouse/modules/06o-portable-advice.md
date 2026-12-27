@@ -76,6 +76,10 @@ uses [v1](06l-scan-controls.md#rust-evidence-v1) for a synthetic physical
 scan and `work::estimate` for host-supplied physical passes. It verifies
 the units and the fallback to unknown. The PostgreSQL controls record
 statement totals and cannot by themselves supply that pass breakdown.
+The [held-out control](08f-shadow-estimates.md#held-out-grouped-consumer-counts)
+keeps per-alias history and proof of parameter independence in the host.
+The existing grouped arithmetic consumes counts and local classes only.
+These observations add no scan passes or fields to the portable contract.
 [Serving qualification](08d-join-cardinality.md#implementation-gates)
 remains open.
 
