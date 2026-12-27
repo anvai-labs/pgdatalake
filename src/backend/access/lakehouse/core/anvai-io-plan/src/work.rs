@@ -42,10 +42,9 @@ pub struct Work {
     pub requests: Amount,
     pub fetched_bytes: Amount,
     pub decoded_bytes: Amount,
+    pub decoded_rows: Amount,
     pub rows_inspected: Amount,
     pub rows_emitted: Amount,
-    pub temp_read_bytes: Amount,
-    pub temp_written_bytes: Amount,
 }
 
 /// Combine the first pass with the remaining passes at a stable repeat cost.
@@ -63,9 +62,8 @@ pub fn estimate(passes: Option<u64>, first: Work, repeat: Work) -> Work {
         requests: total(first.requests, repeat.requests),
         fetched_bytes: total(first.fetched_bytes, repeat.fetched_bytes),
         decoded_bytes: total(first.decoded_bytes, repeat.decoded_bytes),
+        decoded_rows: total(first.decoded_rows, repeat.decoded_rows),
         rows_inspected: total(first.rows_inspected, repeat.rows_inspected),
         rows_emitted: total(first.rows_emitted, repeat.rows_emitted),
-        temp_read_bytes: total(first.temp_read_bytes, repeat.temp_read_bytes),
-        temp_written_bytes: total(first.temp_written_bytes, repeat.temp_written_bytes),
     }
 }

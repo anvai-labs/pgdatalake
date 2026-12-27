@@ -67,6 +67,7 @@ mod row_file;
 pub mod scan;
 #[cfg(feature = "host-integration")]
 mod scan_helpers;
+pub mod scan_work;
 #[cfg(feature = "host-integration")]
 pub mod session;
 #[cfg(feature = "host-integration")]

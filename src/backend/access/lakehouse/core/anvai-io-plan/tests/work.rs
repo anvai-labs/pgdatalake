@@ -34,8 +34,7 @@ fn unused_inputs_cannot_poison_an_estimate() {
             decoded_bytes: Known(0),
             rows_inspected: Known(0),
             rows_emitted: Known(0),
-            temp_read_bytes: Known(0),
-            temp_written_bytes: Known(0),
+            decoded_rows: Known(0),
         }
     );
     assert_eq!(estimate(Some(1), pass, missing), pass);
@@ -51,14 +50,11 @@ fn cache_hits_can_still_require_decode_and_local_work() {
         decoded_bytes: Known(200),
         rows_inspected: Known(70),
         rows_emitted: Known(11),
-        temp_read_bytes: Known(0),
-        temp_written_bytes: Known(23),
+        decoded_rows: Known(60),
     };
     let repeat = Work {
         requests: Known(0),
         fetched_bytes: Known(0),
-        temp_read_bytes: Known(23),
-        temp_written_bytes: Known(0),
         ..first
     };
     assert_eq!(
@@ -69,8 +65,7 @@ fn cache_hits_can_still_require_decode_and_local_work() {
             decoded_bytes: Known(800),
             rows_inspected: Known(280),
             rows_emitted: Known(44),
-            temp_read_bytes: Known(69),
-            temp_written_bytes: Known(23),
+            decoded_rows: Known(240),
         }
     );
 }

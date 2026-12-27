@@ -6,35 +6,10 @@ use anvai_io_contracts::scan_evidence::{
     Coverage, EvidenceScope, Measure, Origin, Pass, ScanEvidenceV1, ScanFacts,
 };
 use anvai_io_plan::grouped_keys::{overlap, FilterPass};
-use anvai_io_plan::work::{estimate, Amount, Work};
+use anvai_io_plan::work::{Amount, Work};
+use pgdatalake_core::scan_work::physical_work;
 use serde_json::Value;
 use Amount::{Known, Unknown};
-
-// The host supplies a target only after checking authorization, currency
-// and attribution to a physical scan. Never pass statement-level counters.
-fn physical_work(
-    record: &ScanEvidenceV1,
-    verified_target: Option<&EvidenceScope>,
-    physical_passes: Option<u64>,
-) -> Option<Work> {
-    fn point(value: Measure) -> Amount {
-        match value {
-            Measure::Exact(n, Origin::Observation) => Known(n),
-            _ => Unknown,
-        }
-    }
-    let pass = |p: Pass| Work {
-        requests: point(p.requests),
-        fetched_bytes: point(p.fetched_bytes),
-        ..Work::default()
-    };
-    let scan = record.complete(1, verified_target?)?;
-    Some(estimate(
-        physical_passes,
-        pass(scan.first),
-        pass(scan.repeat),
-    ))
-}
 
 fn scope() -> EvidenceScope {
     let record: Value = serde_json::from_str(include_str!("fixtures/run-input-v1.json")).unwrap();
@@ -92,6 +67,7 @@ fn buffered_consumers_do_not_multiply_storage_work() {
             Work {
                 requests: Known(7),
                 fetched_bytes: Known(300),
+                decoded_rows: Known(80),
                 ..Work::default()
             }
         );
@@ -99,6 +75,7 @@ fn buffered_consumers_do_not_multiply_storage_work() {
     let cached = physical_work(&record, Some(&target), Some(3)).unwrap();
     assert_eq!(cached.requests, Known(7));
     assert_eq!(cached.fetched_bytes, Known(300));
+    assert_eq!(cached.decoded_rows, Known(240));
     assert_eq!(cached.decoded_bytes, Unknown);
     assert_eq!(cached.rows_inspected, Unknown);
     assert_eq!(cached.rows_emitted, Unknown);
@@ -127,6 +104,7 @@ fn bounds_are_not_points_and_unused_repeats_do_not_matter() {
     let mut sample = facts();
     sample.repeat.requests = Measure::Upper(3, Origin::Observation);
     sample.repeat.fetched_bytes = Measure::Lower(100, Origin::Observation);
+    sample.repeat.decoded_rows = Measure::Exact(80, Origin::Manifest);
     let record = ScanEvidenceV1::new(target.clone(), Coverage::Complete, sample).unwrap();
     assert_eq!(
         physical_work(&record, Some(&target), Some(1))
@@ -165,4 +143,16 @@ fn inventory_and_capability_flags_cannot_supply_observed_pass_costs() {
         physical_work(&record, Some(&target), Some(1)),
         Some(Work::default())
     );
+}
+
+#[test]
+fn observed_decode_overflow_is_independent_of_cached_requests() {
+    let target = scope();
+    let record = ScanEvidenceV1::new(target.clone(), Coverage::Complete, facts()).unwrap();
+    let work = physical_work(&record, Some(&target), Some(u64::MAX)).unwrap();
+    assert_eq!(work.decoded_rows, Amount::Overflow);
+    assert_eq!(work.requests, Known(7));
+    assert_eq!(work.fetched_bytes, Known(300));
+    assert_eq!(work.decoded_bytes, Unknown);
+    assert_eq!(work.rows_inspected, Unknown);
 }
