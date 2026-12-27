@@ -960,6 +960,7 @@ stats_head_open(const LakehouseOptions *opts, const char *rte_selector)
 	char		errbuf[1024];
 	PgDatalakeReadStatus status;
 	PgDatalakeStatsHead *head;
+	PgDatalakeScanFactsV1 facts;
 	char	   *sel_json;
 
 	lakehouse_origin_stats_prepare();
@@ -1000,7 +1001,12 @@ stats_head_open(const LakehouseOptions *opts, const char *rte_selector)
 					: "read from the origin",
 					(long long) pg_datalake_stats_head_rows(head),
 					(long long) pg_datalake_stats_head_snapshot(head),
-					pg_datalake_stats_head_location(head))));
+					pg_datalake_stats_head_location(head)),
+			 pg_datalake_stats_head_scan_facts_v1(head, &facts)
+			 ? errdetail_internal("published row ceiling %llu, data files %llu",
+								  (unsigned long long) facts.row_upper,
+								  (unsigned long long) facts.data_files)
+			 : 0));
 	return head;
 }
 

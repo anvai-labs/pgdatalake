@@ -244,6 +244,15 @@ fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
     assert!(!head.is_null());
     assert_eq!(status, PgDatalakeReadStatus::ReadOk);
     assert!(!unsafe { pg_datalake_stats_head_hit(head) });
+    let mut facts = PgDatalakeScanFactsV1::default();
+    assert!(unsafe { pg_datalake_stats_head_scan_facts_v1(head, &raw mut facts) });
+    assert_eq!(facts.row_upper, 3);
+    assert_eq!(facts.data_files, 1);
+    assert_ne!(facts.inventory, [0; 32]);
+    assert!(!unsafe { pg_datalake_stats_head_scan_facts_v1(head, ptr::null_mut()) });
+    let saved = facts;
+    assert!(!unsafe { pg_datalake_stats_head_scan_facts_v1(ptr::null(), &raw mut facts) });
+    assert_eq!(facts, saved);
     assert_eq!(unsafe { pg_datalake_stats_head_rows(head) }, 3);
     assert_eq!(unsafe { pg_datalake_stats_head_snapshot(head) }, 42);
     assert_eq!(unsafe { pg_datalake_stats_head_field_count(head) }, 1);
@@ -281,6 +290,9 @@ fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
 
     let mark = origin.mark();
     let head = args.open(&mut status, &mut err, None);
+    let mut cached = PgDatalakeScanFactsV1::default();
+    assert!(unsafe { pg_datalake_stats_head_scan_facts_v1(head, &raw mut cached) });
+    assert_eq!(cached, saved);
     assert!(unsafe { pg_datalake_stats_head_hit(head) });
     assert_eq!(unsafe { pg_datalake_stats_head_snapshot(head) }, 42);
     let served = origin.since(mark);
