@@ -407,8 +407,13 @@ Removal is the last step, and each step before it lands with its own tests.
 
 *(2026-12-27: by the owner's decision steps 4 to 6 are no part of the
 roadmap's R2 gate. They are the train R2b of
-[the roadmap](../12-roadmap.md#release-trains), after R2, and R2 ships with
-steps 1 to 3. Until step 6 lands nothing here removes a snapshot or a file.
+[the roadmap](../12-roadmap.md#release-trains), after R2. R2 keeps the
+read-only report of orphan candidates, which is steps 1 and 2 and today is in
+the fork only: step 2's state says "not in the stock package". Step 3's state
+says what of it has landed. Its inline expiry needs a removal and so comes
+with R2b; whether R2 waits for the rest of step 3 is not decided. Today
+nothing here removes a snapshot or a file: step 5 will remove snapshots from
+a table's metadata, and step 6 will delete objects.
 Whether snapshot expiry run from another engine is safe on a table this
 extension writes has not been checked.)*
 

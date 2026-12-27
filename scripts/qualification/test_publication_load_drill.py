@@ -3,8 +3,8 @@
 import unittest
 
 from publication_load_drill import (age_at_start_report, ages_at_publish_start,
-                                    around_stamp, bound_seconds,
-                                    delay_option,
+                                    around_stamp, bound_seconds, build_run,
+                                    delay_option, finish_receipt,
                                     expected_policy, judge, ledger_lags, literal,
                                     parse_ledger, percentile, publish_durations, server_wide, setting_seconds,
                                     settle_seconds, sleep_seconds, summarize,
@@ -140,10 +140,68 @@ class LedgerTests(unittest.TestCase):
     def test_ledger_keeps_every_digit_of_a_snapshot_id(self):
         rows = parse_ledger("1885377268565939685|1798041563123.456000|1798041569000.5|812|1798041568000.9\n"
                             "-9223372036854775807|1000.000000||813|900")
-        self.assertEqual(rows, [(1885377268565939685, 1798041563123, 1798041569000, 812,
-                                 1798041568000),
-                                (-9223372036854775807, 1000, None, 813, 900)])
+        # the times keep the fraction of a millisecond the server gives
+        self.assertEqual(rows, [(1885377268565939685, 1798041563123.456, 1798041569000.5,
+                                 812, 1798041568000.9),
+                                (-9223372036854775807, 1000.0, None, 813, 900.0)])
+        self.assertIsInstance(rows[0][0], int)
+        self.assertIsInstance(rows[0][3], int)
         self.assertEqual(parse_ledger(""), [])
+
+    def test_a_fraction_of_a_millisecond_over_the_bound_is_over_it(self):
+        # staged at ...000.100 ms, started 10 s and 0.4 ms later
+        rows = parse_ledger("7|1798041563000.100000|1798041580000.000000|41"
+                            "|1798041573000.500000")
+        report = age_at_start_report(rows, {"bound_s": 10, "unpublished_at_end": 0})
+        self.assertIs(report["age_at_publish_start_within_bound"], False)
+        rows = parse_ledger("7|1798041563000.100000|1798041580000.000000|41"
+                            "|1798041573000.100000")
+        report = age_at_start_report(rows, {"bound_s": 10, "unpublished_at_end": 0})
+        self.assertIs(report["age_at_publish_start_within_bound"], True)
+
+    COUNTS = dict(expected_samples=120, sample_errors=0, inserted=600, insert_errors=0,
+                  achieved_rate=5.0, declared_rate=5.0, failures=0, unpublished_at_end=0,
+                  published_rows=600, read_rows=600, distinct_ids=600, wrong_values=0)
+
+    def test_the_run_the_verdict_reads(self):
+        # ages at start 5, 2 and 9.9 s; lags 13, 10 and 22 s; one row more
+        # without a commit time, whose age at start (6 s) still counts
+        ledger = [(7, 1000, 14000, 41, 6000), (7, 4000, 14000, 41, 6000),
+                  (9, 8000, 30000, 43, 17900), (10, 20000, None, 44, 26000)]
+        run = build_run(10, [0.0, 12.0], ledger, self.COUNTS)
+        self.assertEqual(run["bound_s"], 10)
+        self.assertEqual(run["ages"], [0.0, 12.0])
+        self.assertEqual(run["start_ages"], [5.0, 2.0, 9.9, 6.0])
+        self.assertEqual(run["lags"], [13.0, 10.0, 22.0])
+        self.assertEqual(run["segments_without_commit_time"], 1)
+        for name, value in self.COUNTS.items():
+            self.assertEqual(run[name], value)
+        # the lags are over the bound and the ages at start are not: a run
+        # that took one for the other would fail here
+        self.assertEqual(judge(build_run(10, [0.0, 12.0] * 60, ledger[:3], self.COUNTS)), [])
+        late = judge(build_run(10, [0.0, 1.0] * 60, [(7, 1000, 12000, 41, 11500)], self.COUNTS))
+        self.assertEqual(len(late), 1)
+        self.assertIn("a publication started 10.50s after", late[0])
+
+    def test_the_receipt_carries_the_timing_fields_and_names_its_measure(self):
+        ledger = [(7, 1000, 14000, 41, 6000), (9, 8000, 30000, 43, 17900)]
+        run = build_run(10, [0.0, 12.0] * 60, ledger, self.COUNTS)
+        receipt = finish_receipt({"drill": "d", "bound_s": 10}, ledger, run,
+                                 {"publishes": 2})
+        self.assertEqual(list(receipt)[:2], ["drill", "bound_s"])
+        self.assertEqual(list(receipt)[-4:],
+                         ["publishes", "verdict_measure", "verdict", "reasons"])
+        for name, value in timing_report(ledger, run).items():
+            self.assertEqual(receipt[name], value)
+        self.assertIn("age_at_publish_start", receipt["verdict_measure"])
+        self.assertIn("since 2026-12-27", receipt["verdict_measure"])
+        self.assertEqual(receipt["verdict"], "PASS")
+        self.assertEqual(receipt["reasons"], [])
+        late = [(7, 1000, 14000, 41, 11500)]
+        failed = finish_receipt({}, late, build_run(10, [0.0, 1.0] * 60, late, self.COUNTS), {})
+        self.assertEqual(failed["verdict"], "FAIL")
+        self.assertEqual(failed["reasons"], judge(build_run(10, [0.0, 1.0] * 60, late, self.COUNTS)))
+        self.assertEqual(len(failed["reasons"]), 1)
 
     def test_lags(self):
         lags, missing = ledger_lags([(7, 1000, 6000, 1, 0), (7, 3500, 6000, 1, 0),
@@ -301,6 +359,9 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(self.verdict(), [])
         self.assertEqual(self.verdict(start_ages=[10.0] * 114), [])
         self.assertEqual(self.verdict(start_ages=[-3.0]), [])
+        # a negative age is under the bound however large: only an age over
+        # the bound is a miss
+        self.assertEqual(self.verdict(start_ages=[-11.0, 1.0]), [])
         self.assertEqual(self.verdict(achieved_rate=4.75), [])
         self.assertEqual(self.verdict(achieved_rate=1.9, declared_rate=2.0), [])
         self.assertEqual(self.verdict(ages=[1.0] * 38, expected_samples=40), [])

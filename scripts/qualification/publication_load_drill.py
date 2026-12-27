@@ -28,11 +28,14 @@ enough unless a cycle that was running when the table was created is still
 running at its end; the first rows can then exceed the bound.
 
 A worker that finds a segment just short of its deadline wakes again one
-floor second later, so a segment can wait publish_max_delay + 1 second for
-the claim on a healthy worker. What the bound leaves for the publish itself
-is the sleep minus that second. At a sleep of one second (publish_max_lag of
-0 or 1) it leaves nothing, and the drill refuses to run: it would fail a
-healthy publisher.
+floor second later, so on a healthy worker the publication that takes a
+segment can start publish_max_delay + 1 second after its staging, and later
+by what the scan and the tables published before it take. Under the measure
+the verdict judges, what the bound leaves beyond that second is the sleep
+minus it. At a sleep of one second (publish_max_lag of 0 or 1) it leaves
+nothing, and the drill refuses to run: it would fail a healthy publisher.
+(Until 2026-12-27 the same refusal stood for the earlier measures, where
+that remainder was the time left for the publish itself.)
 
 One measure is judged against the bound, since 2026-12-27: a commit's age
 when the publication that takes it starts, described after the two measures
@@ -84,7 +87,11 @@ starts within the bound and then runs for a long time passes, by the owner's
 decision of 2026-12-24 that the gate sets no bound of its own on that time.
 A publisher that never publishes still fails (no segment is published, and
 segments are left at the end), and so does one that leaves any segment
-unpublished after the drain. The receipt reports how long each publish took,
+unpublished after the drain. The drain ends when nothing is unpublished, and
+at the latest the bound plus 30 seconds after the last insert: a last
+publication that is still running then leaves its segments unpublished and
+fails the run, by this limit of the drill's and not by a miss of the bound.
+The receipt reports how long each publish took,
 from the start of the publishing transaction to its commit, and whether the
 two earlier measures were within the bound: read those for the time a
 publication takes.
@@ -283,17 +290,20 @@ def judge(run):
 
 
 def parse_ledger(text):
-    """psql's `snapshot_id|staged_ms|commit_ms|xmin|start_ms` lines as tuples of ints.
+    """psql's `snapshot_id|staged_ms|commit_ms|xmin|start_ms` lines as tuples.
 
     The snapshot id is read as an integer: a float cannot hold its 19 digits.
-    commit_ms is None where the server has no commit time for the row.
+    The three times are floats of milliseconds and keep the fraction the
+    server gives (its timestamps have microseconds); a float holds a time of
+    today to under a microsecond. commit_ms is None where the server has no
+    commit time for the row.
     """
     rows = []
     for line in text.splitlines():
         snapshot_id, staged_ms, commit_ms, xmin, start_ms = line.split("|")
-        rows.append((int(snapshot_id), int(float(staged_ms)),
-                     int(float(commit_ms)) if commit_ms else None, int(xmin),
-                     int(float(start_ms))))
+        rows.append((int(snapshot_id), float(staged_ms),
+                     float(commit_ms) if commit_ms else None, int(xmin),
+                     float(start_ms)))
     return rows
 
 
@@ -334,7 +344,9 @@ def within(values, bound):
     """Whether the largest value is within the bound; None without values.
 
     The comparison uses the values as they are, not the two decimals a
-    summary shows: 10.004 s at a bound of 10 s is over it.
+    summary shows: 10.004 s at a bound of 10 s is over it. The values from
+    the ledger are differences of the server's timestamps, read with their
+    microseconds (parse_ledger).
     """
     return max(values) <= bound if values else None
 
@@ -387,6 +399,34 @@ def timing_report(ledger_rows, run):
         "publish_duration_method": "per publish: from the start of the publishing"
                                    " transaction to its commit timestamp. Reported; the"
                                    " gate sets no bound on it",
+    }
+
+
+def build_run(bound_s, ages, ledger_rows, counts):
+    """What judge() reads: the bound, the sampled ages, what the ledger rows
+    give (each segment's age at its publication's start, the lags and the
+    count of segments without a commit time) and the run's counts."""
+    lags, without_commit_time = ledger_lags(ledger_rows)
+    return {
+        "bound_s": bound_s, "ages": ages, "lags": lags,
+        "start_ages": ages_at_publish_start(ledger_rows),
+        "segments_without_commit_time": without_commit_time,
+        **counts,
+    }
+
+
+def finish_receipt(head, ledger_rows, run, tail):
+    """The receipt: the head, the timing fields, the tail, then the measure
+    the verdict judges, the verdict and its reasons."""
+    reasons = judge(run)
+    return {
+        **head,
+        **timing_report(ledger_rows, run),
+        **tail,
+        "verdict_measure": "a segment's age when its publication starts"
+                           " (age_at_publish_start), since 2026-12-27",
+        "verdict": "PASS" if not reasons else "FAIL",
+        "reasons": reasons,
     }
 
 
@@ -698,7 +738,10 @@ def main(argv=None):
         # never shorter than the planned time: the last row's period counts
         insert_seconds = max(time.monotonic() - t0, planned * period)
 
-        # the last rows are published within the bound; allow one publish more
+        # the drain: wait until nothing is unpublished, at most the bound and
+        # 30 s more after the last insert. That limit is the drill's own, not
+        # the gate's: a last publication still running at it leaves segments
+        # unpublished, and the run fails for those, not for a miss of the bound
         pending_sql = ("SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
                        f" WHERE relid = '{LOCAL_TABLE}'::regclass AND NOT published")
         drain_deadline = time.monotonic() + bound_s + 30
@@ -723,25 +766,20 @@ def main(argv=None):
             "SELECT snapshot_id, extract(epoch FROM staged_at) * 1000,"
             " extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000, xmin,"
             f" extract(epoch FROM publish_started) * 1000 FROM public.{RECORD}"))
-        lags, without_commit_time = ledger_lags(ledger)
         staged_to_stamp, stamp_to_commit = around_stamp(ledger, snapshot_ms)
         worst_row = max((r for r in ledger if r[2] is not None),
                         key=lambda r: r[2] - r[1], default=None)
 
-        run = {
-            "bound_s": bound_s, "ages": ages, "lags": lags,
-            "start_ages": ages_at_publish_start(ledger),
+        run = build_run(bound_s, ages, ledger, {
             "expected_samples": int(insert_seconds + drain_seconds),
             "sample_errors": sample_errors[0],
-            "segments_without_commit_time": without_commit_time,
             "inserted": inserted, "insert_errors": insert_errors,
             "achieved_rate": inserted / insert_seconds, "declared_rate": args.rate,
             "failures": worst_failures[0], "unpublished_at_end": unpublished,
             "published_rows": published_rows, "read_rows": read_rows,
             "distinct_ids": distinct_ids, "wrong_values": wrong_values,
-        }
-        reasons = judge(run)
-        receipt = {
+        })
+        receipt = finish_receipt({
             "drill": "publication load drill (module 04c, R2 gate)",
             "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
             "commit": args.commit,
@@ -770,7 +808,7 @@ def main(argv=None):
                 "insert_seconds": round(insert_seconds, 1),
                 "drain_seconds": round(drain_seconds, 1),
             },
-            **timing_report(ledger, run),
+        }, ledger, run, {
             "sampled_method": "one-second samples of lakehouse.publication_status.oldest_age"
                               " during the inserts and the drain. They run in step with"
                               " the inserts and miss what happens between them",
@@ -805,17 +843,13 @@ def main(argv=None):
             "read_back_method": "through the extension's reader; no independent read of"
                                 " the remote table",
             "remote_snapshots": len(snapshot_ms),
-            "verdict_measure": "a segment's age when its publication starts"
-                               " (age_at_publish_start), since 2026-12-27",
-            "verdict": "PASS" if not reasons else "FAIL",
-            "reasons": reasons,
-        }
+        })
         text = json.dumps(receipt, indent=2)
         print(text)
         if args.receipt:
             with open(args.receipt, "w", encoding="utf-8") as out:
                 out.write(text + "\n")
-        return 0 if not reasons else 1
+        return 0 if receipt["verdict"] == "PASS" else 1
     finally:
         if created_sql:
             try:
