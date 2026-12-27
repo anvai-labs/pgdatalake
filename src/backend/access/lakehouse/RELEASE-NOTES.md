@@ -18,14 +18,13 @@ tables.
   build these stopped the server when they reached a managed row that is not
   published yet: `DELETE` or `UPDATE ... WHERE CURRENT OF` a cursor on it,
   and a `DELETE` of it on a table with a `BEFORE DELETE ... FOR EACH ROW`
-  trigger. By reading, an `UPDATE` or a `MERGE` action on a table with a
-  `BEFORE UPDATE` row trigger met the same assertion; no test runs that
-  case. Each is now refused with `0A000`, as on a published row. A build
+  trigger. Each is now refused with `0A000`, as on a published row. A build
   without assertions refused them already, with the same errors; that is by
   reading, and no such build was run.
 - **The `ctid` that a scan shows for a row that is not published yet
   (#684)** is `(4294967295,2)`; it was `(4294967295,0)`. All such rows share
-  it in a scan. `RETURNING ctid` still shows `(4294967295,0)` for a new row.
+  it in a scan. `RETURNING ctid` still shows `(4294967295,0)` for a new row,
+  except where an `INSERT ... SELECT` shows the `ctid` of a row it read.
 - **Bloom filters are read in several requests where one would be too large
   (#680).** Filters whose bytes lie apart in a file are fetched in several
   reads, up to 8 MiB of filters for a file, so more files can skip row
