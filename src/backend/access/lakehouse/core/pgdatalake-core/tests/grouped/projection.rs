@@ -1,5 +1,5 @@
+use super::grouped_keys::{project, KeyBucket};
 use anvai_io_plan::aggregate::{assess, Demand, HashState, Order, Pressure, Priority, Shape};
-use anvai_io_plan::grouped_keys::{project, KeyBucket};
 
 fn bucket(keys: u64, groups: u64, counts: &[u64], survivors: u64) -> KeyBucket<'_> {
     KeyBucket {

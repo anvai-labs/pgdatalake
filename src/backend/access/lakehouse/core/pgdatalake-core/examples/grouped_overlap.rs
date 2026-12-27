@@ -7,7 +7,12 @@
 //! With --covered, supply keys, covered keys, common covered keys,
 //! then total and covered memberships per predicate.
 
-use anvai_io_plan::grouped_keys::{
+#![forbid(unsafe_code)]
+
+#[path = "../tests/grouped/grouped_keys.rs"]
+pub mod grouped_keys;
+
+use grouped_keys::{
     covered_overlap, equality_overlap, overlap, EqualityFilter, FilterPass, Membership,
 };
 use std::process::ExitCode;

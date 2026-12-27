@@ -87,15 +87,15 @@ The held-out outcomes were collected for validation. Acquiring this
 evidence required full native processing. It does not demonstrate a
 cheap source of planner statistics.
 
-The [count vectors](../../../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_keys.txt)
+The [count vectors](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/grouped_keys.txt)
 carry no key values. Each block starts with the ordinal and three full
 counts, followed by partition sizes and eight expected forecasts. Each
 remaining line contains eight key frequencies, groups per key, survivors
 per key and per-reference multiplicities. The
-[replay](../../../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_keys.rs)
-passes only the sampled frequencies and frame sizes to the library.
+[replay](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/projection.rs)
+passes only the sampled frequencies and frame sizes to the test module.
 From the Rust workspace run
-`cargo test --locked -p anvai-io-plan --test grouped_keys -- --nocapture`.
+`cargo test --locked -p pgdatalake-core --test grouped_scan grouped::projection:: -- --nocapture`.
 The saved counts reproduce the arithmetic independently of the heap.
 There were no timed comparisons, object requests or provider cost
 measurements in this check.
@@ -133,12 +133,12 @@ also returned no estimate. The disposable role and test relation were
 rolled back. Prior ANALYZE and plan capture incurred their own costs.
 This check measures neither future accuracy nor latency or cost savings.
 
-Each line of the [numeric receipt](../../../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_history.txt)
+Each line of the [numeric receipt](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/grouped_history.txt)
 gives the test ordinal, estimated domain, producer groups and one pair
 of passed and removed counts per reference in plan order. The
-[replay](../../../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_history.rs)
+[replay](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/history.rs)
 checks the marginal counts against the complete population above,
 allowing for join reordering. Run
-`cargo test --locked -p anvai-io-plan --test grouped_history` from the
+`cargo test --locked -p pgdatalake-core --test grouped_scan grouped::history::` from the
 Rust workspace. See [input requirements](../../08f-shadow-estimates.md#grouped-execution-inputs)
 and [calculation](../../06f-portable-planning.md#bounds-from-a-saved-grouped-execution).

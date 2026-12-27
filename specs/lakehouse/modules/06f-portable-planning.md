@@ -44,11 +44,14 @@ changed which grouping method to try first. The owner closed the
 experiment at #724. Extend a diagnostic only after showing that it
 changes the decision it serves.
 
-Retain [grouped_keys.rs](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/grouped_keys.rs)
-in `anvai-io-plan` as experimental arithmetic. At the exit of
-[08d gate 1](08d-join-cardinality.md#implementation-gates), name a
-second consumer or move it beside the PostgreSQL adapter. The tests
-and offline example establish no second consumer.
+**2026-12-27 · Placement for [gate 1 exit](08d-join-cardinality.md#gate-1-exit).**
+No second consumer was identified. Keep [grouped_keys.rs](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/grouped_keys.rs)
+beside the PostgreSQL adapter as test support. The PostgreSQL replay
+and its [offline example](../../../src/backend/access/lakehouse/core/pgdatalake-core/examples/grouped_overlap.rs)
+share one implementation. Neither library exports it. The portable
+aggregation assessment remains in `anvai-io-plan`. This placement
+satisfies only the module requirement. The SF10 comparison and the
+decision to close the gate remain separate under 08d.
 
 The [portable module](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/aggregate.rs)
 prioritizes an **offline experiment**. A host first proves that sorted and
@@ -90,7 +93,7 @@ host experiments. No bindings or deployed capabilities change.
 
 ### Filtered references to a grouped producer
 
-[Grouped key projection](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/grouped_keys.rs)
+[Grouped key projection](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/grouped_keys.rs)
 is an offline input to the aggregation experiment. Use only a strict
 inner equality join of two or more filtered references to the same
 grouped result on the same key. The host proves consistent equality,
@@ -162,7 +165,7 @@ the native planner estimate for comparison.
 ### Joint evidence on a common subset
 
 The offline `covered_overlap` function in
-[grouped_keys](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/grouped_keys.rs)
+[grouped_keys](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/grouped_keys.rs)
 accepts exact key counts for two or more predicates on one frame.
 Require at most one qualifying row per reference per key, strict
 equality on the same non-null key and complete marginal counts. The
@@ -177,7 +180,7 @@ against these limits on the covered subset. Apply the same bounds to
 the remaining population with the covered counts subtracted. Add the
 known intersection once. Reject inconsistent totals even after finding
 a zero. The implementation uses constant scratch space and linear work
-in reference count. [Exhaustive tests](../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_joint.rs)
+in reference count. [Exhaustive tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/joint.rs)
 check both endpoints on all completions of a four-key, three-filter frame.
 The result bounds qualifying keys before residuals. It offers no authority
 to prune, rewrite or choose a serving plan.
@@ -496,6 +499,11 @@ Preserve per-pull validation, prompt cancellation, error identity and
 successful EOF evidence across any change of delivery interface.
 
 ## Superseded
+
+2026-12-27. The [roadmap](../12-roadmap.md#frozen-tracks) retained
+`grouped_keys.rs` provisionally in `anvai-io-plan` pending a second
+consumer at gate 1 exit. Only tests and the offline example use the
+arithmetic, so it moves beside the PostgreSQL adapter.
 
 2026-12-27. The 26 December restart no longer authorizes further
 grouped experiments. The consumer counts and overlap bounds are

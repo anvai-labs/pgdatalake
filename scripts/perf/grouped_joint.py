@@ -63,7 +63,7 @@ def summarize(history, target, covered):
 
 def bounds(stats):
     out = subprocess.run(
-        ["cargo", "run", "--offline", "--locked", "--quiet", "-p", "anvai-io-plan",
+        ["cargo", "run", "--offline", "--locked", "--quiet", "-p", "pgdatalake-core",
          "--example", "grouped_overlap", "--", "--covered", *map(str, stats)],
         cwd=ROOT / "src/backend/access/lakehouse/core", check=True, text=True, capture_output=True)
     low, high = map(int, out.stdout.split())

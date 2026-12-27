@@ -16,6 +16,16 @@ replay only. Do not extend either.
   The constructed selective case showed narrower bounds than counts
   alone. It established no advantage over dense bitmaps.
 
+**2026-12-27 · Replay placement.** With no second consumer,
+[the arithmetic](06f-portable-planning.md#grouped-aggregation-shadow-assessment)
+moved to PostgreSQL test support. Both frozen fixtures and the saved
+count vectors are unchanged. From the Rust workspace run
+`cargo test --locked -p pgdatalake-core --test grouped_scan` and
+`cargo test --locked -p pgdatalake-core --example grouped_overlap`.
+The example now builds with the PostgreSQL crate’s dependencies.
+This move leaves the [gate 1 comparison](08d-join-cardinality.md#gate-1-exit)
+to its own decision.
+
 This section of the [scan evidence ledger](06o-portable-advice.md)
 tracks grouped producers, their buffered consumers and the evidence
 available to the PostgreSQL planner. Record grouped observation

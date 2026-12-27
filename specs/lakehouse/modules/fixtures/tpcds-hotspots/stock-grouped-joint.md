@@ -104,4 +104,4 @@ Without a database, run
 `python3 -BS -m unittest discover -s scripts/perf -p test_grouped_joint.py`
 for the [receipt checks](../../../../../scripts/perf/test_grouped_joint.py).
 In the Rust workspace run
-`cargo test --locked -p anvai-io-plan --test grouped_joint`.
+`cargo test --locked -p pgdatalake-core --test grouped_scan grouped::joint::`.
