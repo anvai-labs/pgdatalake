@@ -492,17 +492,22 @@ setting is each session's own.
   the row count that `ANALYZE` takes, asked the session's setting and the
   option again.
 - *A reader with an older snapshot.* The mode is read as of now, the table's
-  rows as of the reader's snapshot. A `REPEATABLE READ` or `SERIALIZABLE`
-  transaction that took its snapshot before the change, and first reads the
-  table after it, therefore reads in the new mode what its old snapshot
-  shows. For a table made staged, that is the base and the waiting rows as
+  rows as of the reader's snapshot. A statement whose snapshot is older than
+  the change, and which first reads the table after it, therefore reads in
+  the new mode what its old snapshot shows: a `REPEATABLE READ` or
+  `SERIALIZABLE` transaction that began before the change, and in `READ
+  COMMITTED` a statement that was already running, such as a query in a
+  `STABLE` function that the statement calls late, or a cursor declared
+  before. For a table made staged, that is the base and the waiting rows as
   they were then: a table whose base was recorded after the snapshot shows
   such a reader none of the lake's rows, until the reader's transaction
   ends. `ALTER TABLE ... SET (write_mode)` does the same, and so did a
-  change of the option before 0.13. A `READ COMMITTED` reader is not
-  affected. Not tested with a base; on a table without one, a reader in a
-  `cow` session with a snapshot from before the change read the one row its
-  snapshot showed, in the staged mode (2026-12-27, by hand).
+  change of the option before 0.13. A `READ COMMITTED` statement that
+  starts after the change is not affected. No test; by hand (2026-12-27), on
+  a table without a base a `REPEATABLE READ` reader in a `cow` session with
+  a snapshot from before the change read the one row its snapshot showed, in
+  the staged mode, and the second review round saw a running `READ
+  COMMITTED` statement count none of 100 rows through a `STABLE` function.
 - *Plans.* No result depends on the mode a plan was made under. Estimates
   do: a staged table takes no statistics from its snapshot
   (`lakehouse_managed_stats_options`), so the function invalidates the
@@ -521,7 +526,11 @@ setting is each session's own.
   made, and rows written after a change went where the table's scans did not
   read. A change of the option or of the session's setting in such a
   transaction is not refused; by reading, the rows already written are then
-  read in the new mode and committed in the old.
+  read in the new mode and committed in the old. A reset of the option that
+  falls to `staged` in the row is refused where the transaction has changed
+  the table in the `cow` mode (`0A000`): under the option `cow` the row may
+  be set to `staged` in such a transaction, and the reset would then make
+  the table staged around those changes (`managed-staged-scan-check.py`).
 - *A change while rows wait.* Rows that wait in the ledger are read only in
   the staged mode. While a table has any, of committed transactions or of
   the caller's own, its row may be set to `staged` and to nothing else: `cow`
@@ -530,15 +539,33 @@ setting is each session's own.
   ([module 03](modules/03-managed-visibility.md)). The value the row has is
   no change and passes. Rows that the caller's transaction wrote in the
   `cow` mode do not wait: naming `cow` for the row is then allowed. Until
-  the review of this change it was refused, with the words for waiting rows. `ALTER TABLE ... RESET (write_mode)` is refused while
-  rows wait, unless the row says `staged`: the mode then stays. A table that
-  has the option is held to the same rule, although the option decides its
-  mode. That statement reads the row and then lets go of its lock, so a row
-  that could go from `staged` to `cow` after the check and before the reset
-  would leave the waiting rows unread; the first form of this change allowed
-  it (`managed-staged-scan-check.py` holds the statement between the two).
-  So a row that said `cow` before the table got the option and its rows
-  cannot be reset either while rows wait: set it to `staged`, or publish.
+  the review of this change it was refused, with the words for waiting rows.
+  `ALTER TABLE ... RESET (write_mode)` is refused while rows wait, unless
+  the row says `staged`: the mode then stays. A table that has the option is
+  held to the same rule, although the option decides its mode. So a row that
+  said `cow` before the table got the option and its rows cannot be reset
+  either while rows wait: set it to `staged`, or publish.
+- *The row under the option `staged`.* `ALTER TABLE ... RESET (write_mode)`
+  reads the row and then lets go of its lock, before it takes the lock it
+  resets under. A row that left `staged` between the two would leave rows
+  unread: those that waited at the check, which the first form of this
+  change allowed, and those that a writer stages under the option afterwards
+  and before the reset, at a moment when none waited, which the second form
+  still allowed. So while the table's option says `staged`, the row does not
+  leave `staged` at all, with rows waiting or without: `cow` and a reset of
+  the row are refused (`0A000`). The way to another value is to reset the
+  option first, which leaves the table staged by its row, and then to set
+  the row: that call holds `ACCESS EXCLUSIVE`, no writer is at work, and the
+  check for waiting rows sees all of them. The function reads the option
+  under its lock, so a reset that already has the table is finished or
+  undone before the function looks, and one that has not yet taken its lock
+  finds the row as it read it. Under the option `cow` no rows are staged in
+  the meantime, and the rule for waiting rows is enough.
+  `managed-staged-scan-check.py` holds the statement between its check and
+  its lock, with a row waiting, after a publish, and with none, and stages
+  rows before it goes on. Left as it was: a writer that stages rows between
+  the check and the reset of an option whose row does not say `staged`,
+  which is the next point's.
 - *The lock.* The function locks the table `ACCESS EXCLUSIVE` to the end of
   its transaction, before it locks the row. No other session has a scan open
   while the mode changes, and a transaction that has staged rows has
@@ -559,8 +586,10 @@ setting is each session's own.
   at its commit, a publish, `lakehouse.adopt_base` and a rewrite hold a lock
   on the table when they touch the row, and `lakehouse.attach_table` takes
   it in the trigger of its `INSERT`, ahead of the row. The lock is taken by
-  `LOCK TABLE`, so an owner who has revoked every privilege on the table
-  from itself is refused there. Tested for the order
+  `LOCK TABLE` as the caller, so an owner who has revoked every privilege on
+  the table from itself is refused there (`42501`) for the other settings;
+  until 0.13 the trigger took it as the extension's owner. A change of the
+  mode takes its lock in C and asks for ownership only. Tested for the order
   (`managed-staged-scan-check.py`: the other setting waits for the table);
   the mutual wait itself was not reproduced.
 - *A table made staged that already has rows in the lake.* A staged table
@@ -572,8 +601,9 @@ setting is each session's own.
   lock is held to its end: `BEGIN`, then
   `SELECT lakehouse.set_table_option('t', 'write_mode', 'staged')`, then
   `SELECT lakehouse.adopt_base('t')`, then `COMMIT`
-  (`managed-staged-scan-check.py`). The function gives no notice. What it can see without a request to the
-  catalog is that the row has no base, and that is true of every new table
+  (`managed-staged-scan-check.py`). The function gives no notice. What it
+  can see without a request to the catalog is that the row has no base, and
+  that is true of every new table
   as well: of one that will never have rows in the lake before its first
   publish, where the notice would be wrong, and of one that names a remote
   table full of rows, where it would be right. Only the catalog tells the
@@ -584,7 +614,8 @@ setting is each session's own.
   the table was enrolled is therefore not read by its scans, which go by the
   option and the session's setting as before 0.13
   (`lakehouse_bound_scan_write_mode`): a `cow` there could not be taken out
-  again and would refuse every scan. By reading; no test enrolls a table
+  again and would refuse every scan. Its writes and the test for a join
+  filter do not read the row either. By reading; no test enrolls a table
   with a value in its row.
 - *A text that is neither mode*, which only a write past the function
   leaves, fails each read and write of the table (`22023`) until it is set

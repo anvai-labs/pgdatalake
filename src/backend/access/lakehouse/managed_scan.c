@@ -855,8 +855,8 @@ managed_may_take_part(PlanState *node)
 		!rel->rd_rel->relrowsecurity &&
 		!state->uses_checked_role &&
 		state->join.build_hook == NULL &&
-		!lakehouse_rel_is_staged_write_mode(rel) &&
-		!lakehouse_table_needs_serial_read(RelationGetRelid(rel));
+		!lakehouse_table_needs_serial_read(RelationGetRelid(rel)) &&
+		!lakehouse_rel_is_staged_write_mode(rel);
 }
 
 static LakehouseJoinFilter *

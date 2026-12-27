@@ -485,6 +485,7 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 	ListCell   *lo;
 	const char *identity_key = NULL;
 	bool		refuse = false;
+	bool		own_cow = false;
 	char	   *relname;
 
 	rel = lakehouse_ddl_open(relid);
@@ -531,14 +532,26 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 					/*
 					 * a RESET that falls to "staged" in the row keeps the
 					 * mode.  The row is read under a lock that is let go
-					 * before the reset runs; the answer holds all the same,
-					 * since the row cannot leave "staged" while rows wait
-					 * (lakehouse.check_table_write_mode), with or without the
-					 * option.
+					 * before the reset runs.  The answer holds all the same
+					 * where it matters, under the option "staged": there the
+					 * row cannot leave "staged" at all, with rows waiting or
+					 * without (lakehouse.check_table_write_mode), so rows
+					 * staged under the option until the reset are still read
+					 * after it.  Under the option "cow" no row is staged
+					 * meanwhile, and a row that leaves "staged" may not leave
+					 * rows waiting.  What the transaction itself has changed
+					 * in the cow mode is committed in it, and the table does
+					 * not become staged around it.
 					 */
 					if (is_reset && !unset &&
 						lakehouse_table_row_write_mode(relid) == LAKEHOUSE_WRITE_MODE_STAGED)
+					{
+						int			changed = lakehouse_xact_change_mode(relid);
+
 						pin = true;
+						if (changed != 0 && changed != LAKEHOUSE_WRITE_MODE_STAGED)
+							own_cow = refuse = true;
+					}
 
 					if (!unset && !pin &&
 						lakehouse_has_unpublished_staged_rows(rel))
@@ -577,6 +590,13 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 					 errdetail("\"%s\" has an identity or staged rows: its rows were written for the remote table they name; re-pointing the identity would project another table's files by this table's column list.",
 							   relname),
 					 errhint("Create a new table attached to the wanted remote table and copy the rows (INSERT ... SELECT).")));
+		if (own_cow && identity_key == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("lakehouse: RESET (write_mode) is not supported on a managed table this transaction has changed in the \"cow\" mode"),
+					 errdetail("The row of \"%s\" says \"staged\": the reset would make the table staged, and its scans would not read what the transaction has changed.",
+							   relname),
+					 errhint("Commit the transaction first.")));
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: SET or RESET (write_mode) is not supported on a managed table with unpublished staged rows"),

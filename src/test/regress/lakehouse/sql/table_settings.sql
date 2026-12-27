@@ -265,6 +265,24 @@ BEGIN;
 INSERT INTO tw_own VALUES (1);
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
 ROLLBACK;
+-- rows the transaction staged do not stop a reset that falls to staged in
+-- the row
+BEGIN;
+INSERT INTO tw_own VALUES (1);
+ALTER TABLE tw_own RESET (write_mode);
+SELECT id FROM tw_own;
+ROLLBACK;
+-- under the option staged the row cannot leave staged, also when nothing
+-- waits: a reset of the option that has read the row relies on it. The way
+-- to another value is to reset the option first
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'staged');
+ALTER TABLE tw_own RESET (write_mode);
+-- under the option cow the row is free while nothing waits
+ALTER TABLE tw_own SET (write_mode = 'cow');
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'staged');
 ALTER TABLE tw_own RESET (write_mode);
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);

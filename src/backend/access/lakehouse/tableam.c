@@ -2086,6 +2086,20 @@ lakehouse_write_entry_has_changes(const LakehouseWriteEntry *entry)
 }
 
 /*
+ * The mode in which this transaction has changed the relation and will commit
+ * the change, or 0 where it has changed nothing in it.
+ */
+int
+lakehouse_xact_change_mode(Oid relid)
+{
+	LakehouseWriteEntry *entry = lakehouse_find_write_entry(relid);
+
+	if (entry == NULL || !lakehouse_write_entry_has_changes(entry))
+		return 0;
+	return entry->write_mode;
+}
+
+/*
  * The write mode a table's row holds (extension 0.13): 0 where the table has
  * no row, the row has no value or the extension is older, and
  * LAKEHOUSE_WRITE_MODE_INVALID for a text that is neither mode, which only a
@@ -2240,6 +2254,28 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 				 errmsg("lakehouse: write_mode cannot change on a managed table with unpublished staged rows"),
 				 errdetail("Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan."),
 				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
+						 quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+													RelationGetRelationName(rel)))));
+
+	/*
+	 * Under the option "staged" the row does not leave "staged" at all.  The
+	 * check above is not enough for the reset of the option: it has read the
+	 * row and let its lock go, nothing may wait at this moment, and a writer
+	 * can stage rows under the option before the reset is done.  With the
+	 * option gone the row decides, this function holds every writer out, and
+	 * the check above sees what they staged.  So the way to another value is
+	 * to reset the option first.  The option is read under this function's
+	 * lock: a reset that has the table waits for, or is waited for by, this
+	 * call, and one that has not got to it yet finds the row as it read it.
+	 */
+	if (opts.write_mode == LAKEHOUSE_WRITE_MODE_STAGED &&
+		new_mode != LAKEHOUSE_WRITE_MODE_STAGED &&
+		lakehouse_table_row_write_mode(relid) == LAKEHOUSE_WRITE_MODE_STAGED)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse: write_mode in the row of a managed table cannot leave \"staged\" while the table's option write_mode is \"staged\""),
+				 errdetail("A reset of the option relies on the row to keep the table staged; rows staged under the option would vanish from every scan."),
+				 errhint("Reset the option first, which leaves the table staged by its row: ALTER TABLE %s RESET (write_mode).",
 						 quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
 													RelationGetRelationName(rel)))));
 
@@ -2606,10 +2642,8 @@ get_write_entry(Relation rel)
 	 * (opts->table != NULL), which is the WRONG gate for it, and an option of
 	 * write_mode alone was once ignored that way.
 	 */
-	write_mode = lakehouse_rel_write_mode(rel);
-	if (bound)
-		write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
-	else if (ExtractManagedIdentity(relid, &opts, false))
+	write_mode = bound ? LAKEHOUSE_WRITE_MODE_STAGED : lakehouse_rel_write_mode(rel);
+	if (!bound && ExtractManagedIdentity(relid, &opts, false))
 		have_identity = true;
 	if (!bound && !have_identity)
 		ereport(ERROR,
