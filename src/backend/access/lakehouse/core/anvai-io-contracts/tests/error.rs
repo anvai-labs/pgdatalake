@@ -21,6 +21,10 @@ fn every_error_keeps_its_text() {
             "the table carries certified publications: what",
         ),
         (
+            StorageError::UnsupportedTable(m()),
+            "unsupported table: what",
+        ),
+        (
             StorageError::Precondition(m()),
             "storage precondition failed: what",
         ),

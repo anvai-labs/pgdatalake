@@ -17,6 +17,10 @@ pub enum StorageError {
     /// stop every certified read of the table at the last certified pin
     /// below it. A permanent refusal, never a transport failure.
     CertifiedTarget(String),
+    /// The writer does not support what the table is: its format version or its
+    /// partitioning. The table is sound and other engines may write it; a
+    /// permanent refusal, never a transport failure or a wrong definition.
+    UnsupportedTable(String),
     /// The provider refused a conditional read (HTTP 412): the object is not
     /// the one `If-Match` named. Distinct for the same reason as `Conflict`.
     Precondition(String),
@@ -43,6 +47,7 @@ impl std::fmt::Display for StorageError {
             StorageError::CertifiedTarget(m) => {
                 write!(f, "the table carries certified publications: {m}")
             }
+            StorageError::UnsupportedTable(m) => write!(f, "unsupported table: {m}"),
             StorageError::Precondition(m) => write!(f, "storage precondition failed: {m}"),
         }
     }

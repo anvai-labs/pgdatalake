@@ -279,6 +279,34 @@ lakehouse_write_notices(WriteSession *ws, bool committed)
 }
 
 /*
+ * Open a writer on the table that `opts` names, for either table face.  On
+ * failure the result is NULL, `errbuf` holds the writer's words and
+ * `sqlstate` their class: 0A000 for a table of format version 3 or a
+ * partitioned one, which this writer does not support, and 08000 for
+ * anything else (an unreachable or absent table, metadata that the core
+ * cannot decode, another schema).
+ */
+WriteSession *
+lakehouse_write_open(const LakehouseOptions *opts, const char *schema_json,
+					 int *sqlstate, char *errbuf, size_t errlen)
+{
+	int32		kind = 0;
+	WriteSession *ws;
+
+	errbuf[0] = '\0';
+	ws = pg_datalake_write_new(opts->endpoint,
+							   opts->warehouse ? opts->warehouse : "",
+							   opts->token ? opts->token : "",
+							   opts->namespace, opts->table,
+							   opts->s3_endpoint, opts->s3_access_key,
+							   opts->s3_secret_key, schema_json,
+							   errbuf, errlen, &kind);
+	*sqlstate = kind == PG_DATALAKE_WRITE_ERR_UNSUPPORTED ?
+		ERRCODE_FEATURE_NOT_SUPPORTED : ERRCODE_CONNECTION_EXCEPTION;
+	return ws;
+}
+
+/*
  * Caller holds the relation lock and has checked the access path. Read
  * table options, then for a managed table the settings of its row, and
  * apply a validated rewrite target (zero if omitted)

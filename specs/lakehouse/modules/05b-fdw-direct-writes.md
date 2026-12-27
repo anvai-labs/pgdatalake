@@ -72,6 +72,7 @@ same independent-oracle discipline as the managed COW profile.
 | `ON CONFLICT`, `RETURNING ctid` or any system column | `0A000` (no unique constraints or row identity exist in Iceberg) |
 | `PREPARE TRANSACTION` with a pending foreign insert | `0A000` — the catalog commits at `PRE_COMMIT`, which two-phase commit cannot span |
 | Table absent from the catalog, or schema different from the local definition | `08000`-class at first staging; no implicit `CREATE TABLE` |
+| Iceberg table of format version 3, or partitioned *(added 2026-12-27)* | `0A000` at first staging, with the writer's reason; the same on every path that opens a writer (§7 item 8). A table whose metadata this build cannot decode keeps `08000`, as reading it does: another format version, or a version 3 schema with a `geometry` or `geography` column |
 | `main` moved by another writer after the retries | `40001`; `40003` once another table of the transaction, managed or foreign, is committed |
 | Catalog commit attempted, outcome unknown | `40003`-class; exactly one snapshot after reconciliation, never two |
 
@@ -177,7 +178,16 @@ the amendment where it changes one.
    a Rust unit test and the fixture's F1 requirement check.)*
 8. **The schema check at the first staged row is by column name, format
    version and partitioning** (the writer's own refusals: `08000`-class
-   with the writer's message). Column *types* are not compared: a hand-written
+   with the writer's message). *(Superseded 2026-12-27 for the format
+   version and the partitioning: a table of format version 3 or a
+   partitioned one is refused with `0A000`, because the connection works, the definition is
+   right and a retry cannot succeed. The writer reports the class beside its
+   message, and one C function maps it for direct inserts, managed
+   copy-on-write, the publisher and `rewrite_data_files`; rows of a staged
+   table commit locally and are refused at their publish. An absent table, a
+   wrong column name or type and metadata that this build cannot decode
+   (another format version, a `geometry` or `geography` column) keep
+   `08000`.)* Column *types* are not compared: a hand-written
    definition whose types differ from the Iceberg table's writes a file
    Iceberg may refuse to read. `IMPORT FOREIGN SCHEMA` produces the matching
    definition. Comparing types needs the table's field types through the
@@ -267,6 +277,7 @@ amended text stays in place with its dated note.
 | §7 item 14: a hash-ordered commit "cannot pass by the luck of one OID draw" | 2026-12-09, #225 | Same-bucket pairs iterate in insertion order and catch nothing; about 7/8 per pair, (1/8)^6 for six pairs. |
 | §7 item 6: the commit bound pinned at 3, no GUC | 2026-12-09 | `lakehouse.commit_retries` (default 3) read at every append commit on both faces and by the publisher. |
 | §7 item 7: `AssertCurrentSchemaId` only on overwrites | 2026-12-09 | Every commit asserts the fresh base's current schema id and the default spec id (§7 item 7's landed note). |
+| §7 item 8: format version and partitioning refused in the `08000` class | 2026-12-27 | `0A000`, on every path that opens a writer (§7 item 8's note). |
 
 ## Superseded
 

@@ -870,32 +870,26 @@ lakehouse_fdw_find_entry(Relation rel)
  * Open the Rust write session at the first staged row: identity,
  * credentials, the table's existence and its schema (column names, format
  * version, unpartitioned) are the writer's own checks, and a failure here
- * is the 08000-class refusal of module 05b §3.
+ * is a refusal of module 05b §3: 0A000 for a table of format version 3 or
+ * a partitioned one, else the 08000 class.
  */
 static void
 lakehouse_fdw_open_write_session(LakehouseFdwWriteEntry *entry)
 {
 	char		errbuf[1024];
 	char	   *policy;
+	int			sqlstate;
 
 	if (entry->ws != NULL)
 		return;
 
 	policy = lakehouse_write_policy_json(entry->relid, true, false, 0);
-	errbuf[0] = '\0';
-	entry->ws = pg_datalake_write_new(entry->opts.endpoint,
-									  entry->opts.warehouse ? entry->opts.warehouse : "",
-									  entry->opts.token ? entry->opts.token : "",
-									  entry->opts.namespace,
-									  entry->opts.table,
-									  entry->opts.s3_endpoint,
-									  entry->opts.s3_access_key,
-									  entry->opts.s3_secret_key,
-									  lakehouse_build_schema_json(entry->tupdesc),
-									  errbuf, sizeof(errbuf));
+	entry->ws = lakehouse_write_open(&entry->opts,
+									 lakehouse_build_schema_json(entry->tupdesc),
+									 &sqlstate, errbuf, sizeof(errbuf));
 	if (entry->ws == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_CONNECTION_EXCEPTION),
+				(errcode(sqlstate),
 				 errmsg("lakehouse: could not open a write session for foreign table \"%s\": %s",
 						entry->relname, errbuf[0] != '\0' ? errbuf : "unknown error"),
 				 errdetail("The Iceberg table must exist, be unpartitioned and format version 2, and carry every column of the foreign table with the same type.")));

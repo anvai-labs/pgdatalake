@@ -179,7 +179,7 @@ impl CatalogClient {
         match md.format_version {
             crate::catalog::metadata::FormatVersion::V2 => {}
             crate::catalog::metadata::FormatVersion::V3 => {
-                return Err(crate::storage::StorageError::Config(format!(
+                return Err(crate::storage::StorageError::UnsupportedTable(format!(
                     "write path: table {table} is format-version V3; this writer emits v2"
                 )));
             }
@@ -189,7 +189,7 @@ impl CatalogClient {
             .and_then(|id| md.partition_spec(id))
         {
             if !spec.fields.is_empty() {
-                return Err(crate::storage::StorageError::Config(format!(
+                return Err(crate::storage::StorageError::UnsupportedTable(format!(
                     "write path: table {table} is partitioned; this writer emits unpartitioned tables only"
                 )));
             }
@@ -1639,6 +1639,76 @@ mod tests {
             msg.contains("column id of table t has type Long in its current schema; the definition writes Int"),
             "{msg}"
         );
+    }
+
+    /// A table of format version 3 and a partitioned one are not errors of the
+    /// definition or the transport: the refusal has its own variant, also when
+    /// a column is wrong too, and an unpartitioned v2 table opens.
+    #[test]
+    fn write_table_open_types_the_refusal_of_an_unsupported_table() {
+        use crate::catalog::metadata::IcebergType;
+        use crate::storage::StorageError;
+        let dir = tempfile::tempdir().unwrap();
+        let (location, _data_path) = overwrite_fixture(dir.path(), true);
+        let metadata = overwrite_metadata_file(dir.path(), &location);
+        let path = metadata.strip_prefix("file://").unwrap();
+        let plain: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut v3 = plain.clone();
+        v3["format-version"] = 3.into();
+        v3["next-row-id"] = 0.into();
+        let mut partitioned = plain.clone();
+        partitioned["default-spec-id"] = 1.into();
+        partitioned["partition-specs"] = serde_json::json!([
+            {"spec-id": 0, "fields": []},
+            {"spec-id": 1, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "id", "transform": "identity"}]}
+        ]);
+        // partitioned once, and no longer: the default spec decides
+        let mut reverted = partitioned.clone();
+        reverted["default-spec-id"] = 0.into();
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr());
+        let listener = server.clone();
+        let location = metadata.clone();
+        let worker = std::thread::spawn(move || {
+            for req in listener.incoming_requests() {
+                let response = if req.url().contains("/v1/config") {
+                    r#"{"defaults":{},"overrides":{}}"#.to_string()
+                } else {
+                    serde_json::json!({"metadata-location": location}).to_string()
+                };
+                req.respond(tiny_http::Response::from_string(response))
+                    .unwrap();
+            }
+        });
+        let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
+        let open = |document: &serde_json::Value, ty: IcebergType| {
+            std::fs::write(path, document.to_string()).unwrap();
+            client
+                .write_table_open(&["ns"], "t", &[("id".to_string(), ty)])
+                .map(|_| ())
+        };
+        let outcomes = [
+            (open(&v3, IcebergType::Long), "is format-version V3"),
+            (open(&v3, IcebergType::Int), "is format-version V3"),
+            (open(&partitioned, IcebergType::Long), "is partitioned"),
+        ];
+        let supported = [
+            open(&plain, IcebergType::Long),
+            open(&reverted, IcebergType::Long),
+        ];
+        server.unblock();
+        worker.join().unwrap();
+        for (outcome, words) in outcomes {
+            match outcome {
+                Err(StorageError::UnsupportedTable(m)) => assert!(m.contains(words), "{m}"),
+                other => panic!("expected an unsupported table ({words}), got {other:?}"),
+            }
+        }
+        for outcome in supported {
+            outcome.expect("an unpartitioned v2 table opens");
+        }
     }
 
     /// `IMPORT FOREIGN SCHEMA` maps a `fixed(n)` field to `bytea`, whose local

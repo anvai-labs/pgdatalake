@@ -4308,27 +4308,19 @@ static void
 open_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 {
 	char		errbuf[1024];
+	int			sqlstate;
 
 	if (entry->bound_capture)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("bound managed capture only supports staged inserts")));
 	Assert(entry->ws == NULL);
-	errbuf[0] = '\0';
-	entry->ws = pg_datalake_write_new(entry->opts.endpoint,
-									  entry->opts.warehouse
-									  ? entry->opts.warehouse : "",
-									  entry->opts.token ? entry->opts.token : "",
-									  entry->opts.namespace,
-									  entry->opts.table,
-									  entry->opts.s3_endpoint,
-									  entry->opts.s3_access_key,
-									  entry->opts.s3_secret_key,
-									  lakehouse_build_schema_json(tupdesc),
-									  errbuf, sizeof(errbuf));
+	entry->ws = lakehouse_write_open(&entry->opts,
+									 lakehouse_build_schema_json(tupdesc),
+									 &sqlstate, errbuf, sizeof(errbuf));
 	if (entry->ws == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_CONNECTION_EXCEPTION),
+				(errcode(sqlstate),
 				 errmsg("lakehouse: could not open write session: %s",
 						errbuf)));
 }

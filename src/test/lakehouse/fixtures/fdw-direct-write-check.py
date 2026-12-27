@@ -714,6 +714,67 @@ def f7_refusals(c):
     c.report(case="f7-refusals")
 
 
+def f7_unsupported_table(c, stock):
+    """A table that the writer does not support, on every path that opens a
+    write session: 0A000 with the writer's reason, and nothing written. The
+    table's repair by another engine is all that a retry needs."""
+    state = c.origin["state"]["events_part"]
+    original = dict(state)
+
+    def serve(document):
+        state["pointer"] = f"{c.locations['events_part']}/{uuid4().hex}.json"
+        state["metadata"] = json.dumps(document).encode()
+        c.origin["objects"]["/" + state["pointer"].split("://", 1)[1]] = state["metadata"]
+
+    plain = json.loads(original["metadata"])
+    v3 = dict(plain, **{"format-version": 3, "next-row-id": 0})
+    partitioned = dict(plain, **{
+        "partition-specs": plain["partition-specs"] + [{"spec-id": 1, "fields": [
+            {"source-id": 1, "field-id": 1000, "name": "score", "transform": "identity"}]}],
+        "default-spec-id": 1, "last-partition-id": 1000})
+    c.sql("CREATE FOREIGN TABLE ev_gate (score bigint, label text) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events_part', writable 'true')")
+    rewrite = "SELECT * FROM lakehouse.rewrite_data_files('{}', 1)"
+    foreign = "could not open a write session for foreign table \"ev_gate\""
+    paths = [("INSERT INTO ev_gate VALUES (1, 'x')", foreign),
+             ("COPY ev_gate FROM STDIN;\n1\tx\n\\.\n", foreign),
+             (rewrite.format("ev_gate"), "could not open the rewrite session")]
+    if not stock:
+        for mode in ("cow", "staged"):
+            c.sql(f"CREATE TABLE gate_{mode} (score bigint, label text) USING lakehouse "
+                  f"WITH (write_mode = '{mode}'); "
+                  f"SELECT lakehouse.attach_table('gate_{mode}', '{c.ns}.events_part', 'fdwcat')")
+        # rows that commit locally wait for their publish
+        c.sql("INSERT INTO gate_staged VALUES (2, 'waiting')")
+        paths += [("INSERT INTO gate_cow VALUES (1, 'x')", "could not open write session"),
+                  ("SELECT lakehouse.publish_staged('gate_staged')", "could not open write session"),
+                  (rewrite.format("gate_cow"), "could not open the rewrite session")]
+    for document, reason in ((v3, "is format-version V3; this writer emits v2"),
+                             (partitioned, "is partitioned; this writer emits unpartitioned tables only")):
+        serve(document)
+        c.resets()
+        for statement, opening in paths:
+            err = expect_error(c.db, statement, "0A000", opening, reason)
+            assert "config error" not in err, err
+        assert c.origin["posts"] == [] and c.origin["puts"] == [], (c.origin["posts"], c.origin["puts"])
+        assert c.origin["loads"].count("events_part") >= len(paths), c.origin["loads"]
+    # a wrong definition of a supported table keeps its class on the rewrite too
+    serve(plain)
+    c.sql("CREATE FOREIGN TABLE ev_gate_extra (score bigint, extra text) SERVER fdwcat "
+          "OPTIONS (table '" + c.ns + ".events_part', writable 'true')")
+    expect_error(c.db, rewrite.format("ev_gate_extra"), "08000", "could not open the rewrite session",
+                 "Check the mapping, table format and complete schema.")
+    if not stock:
+        assert c.sql("SELECT lakehouse.publish_staged('gate_staged')") == "1"
+        c.sql("INSERT INTO gate_cow VALUES (3, 'cow')")
+        c.sql("DROP TABLE gate_cow, gate_staged")
+    c.sql("INSERT INTO ev_gate VALUES (4, 'foreign')")
+    assert committed_rows(c.db, "ev_gate") == ([] if stock else ["2:waiting", "3:cow"]) + ["4:foreign"]
+    c.sql("DROP FOREIGN TABLE ev_gate, ev_gate_extra")
+    state.update(original)
+    c.report(case="f7-unsupported-table")
+
+
 def f8_lost_reply(c):
     """F8 the catalog commits and the reply is lost: 40003, one snapshot, no
     automatic retry."""
@@ -1962,6 +2023,7 @@ def exercise(db, directory, stock, latin=False, only=None):
         f5_cancel(c)
         f6_permissions(c)
         f7_refusals(c)
+        f7_unsupported_table(c, stock)
         f8_lost_reply(c)
         f9_dump(c)
         f10_two_tables(c)
