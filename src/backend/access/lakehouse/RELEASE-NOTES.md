@@ -46,11 +46,17 @@ the other two concern managed tables.
   another engine or the catalog. A table without them gets the files it
   got before. A table that has them already gets filters from the first
   write after the update; files that exist stay as they are until
-  `lakehouse.rewrite_data_files` rewrites them.
+  `lakehouse.rewrite_data_files` rewrites them, and by default it takes
+  only files up to a quarter of the target size (`max_input_file_bytes`).
+  Writes to foreign tables, to managed tables in both write modes and by
+  the rewrite follow these properties; the scoped publication send does
+  not yet.
   - Filters are written for columns of type `smallint`, `integer`,
     `bigint`, `text`, `varchar`, `char(n)` and `name`. Our reads ask a
-    filter for an equality or `IN` condition on the column, and never for
-    a `char(n)` column, so do not ask for one there. They also leave a
+    filter for an equality or `IN` condition on the column (for a
+    `smallint` column for an equality only), and never for a `char(n)`
+    column or a `varchar` column declared with a length, so do not ask
+    for one there. They also leave a
     text row group undecided when its smallest or largest value is longer
     than 64 bytes. And they do not read the filters of a file's only row
     group, or filters that need a request of their own, where the column
@@ -59,8 +65,9 @@ the other two concern managed tables.
   - Filters make files larger. A filter above a quarter of its column's
     compressed data in a row group is left out.
   - Nothing in these properties is an error. A notice comes once for a
-    transaction's direct writes to a table, for a publication and for a
-    rewrite, when: the column is not declared in the PostgreSQL table or
+    transaction's writes to a table (direct writes through a foreign
+    table, writes to a managed table in `cow` mode), for a publication
+    and for a rewrite, when: the column is not declared in the PostgreSQL table or
     has another type than those above, or the `enabled` value is neither
     `true` nor `false` (no filter is written); a number is not a number
     or is outside its range (the default or the nearest value in range is
@@ -69,8 +76,10 @@ the other two concern managed tables.
     whole file. The background publisher has no client, so its notices
     reach only the server log, and only with `log_min_messages` at
     `notice` or lower, which is not the default.
-  - A file with filters names `anvai-io-writer` as its writer in the
-    Parquet footer; other files name the library as before.
+  - Every file written for a table that asks for a filter on a column of
+    these types names `anvai-io-writer` as its writer in the Parquet
+    footer, also when no filter was kept in it; files of other tables
+    name the library as before.
 
 ## Extension 0.9 to 0.12 (December 2026)
 
