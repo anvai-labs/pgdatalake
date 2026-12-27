@@ -53,7 +53,7 @@ def project(history, target, *, separable=False):
     return dict(groups=groups, consumers=matched)
 
 
-def observe(cur, calls, responses, key, skew):
+def observe(cur, calls, responses, key, skew, *, on_plan=None):
     left, right = key.bindings
     cur.execute("SET LOCAL auto_explain.log_min_duration = 0")
     cur.connection.notices.clear()
@@ -64,6 +64,8 @@ def observe(cur, calls, responses, key, skew):
     messages = cur.connection.notices[:]
     cur.execute("SET LOCAL auto_explain.log_min_duration = -1")
     plan = captured_plan(messages, key.template, True)
+    if on_plan is not None:
+        on_plan(plan)
     io = io_counts(calls, responses)
     if not any(path.endswith(f"/{key.snapshot}/data/part.parquet") for _, path in calls):
         raise ValueError("missing pinned data read")
