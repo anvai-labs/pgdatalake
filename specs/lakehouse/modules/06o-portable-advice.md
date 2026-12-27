@@ -117,8 +117,22 @@ The [SF10 replay][sample] produced estimates at all 16 seeds on both
 catalog-sales date joins. The equal-budget prefix missed 26 of 32
 cases. The tests check scope rejection, duplicate keys, sample sizes,
 exact counts and the archived comparison. These are known pins.
-Keep gate 1 open for independent layouts, uncertainty and acquisition
-and refresh costs. No PostgreSQL hook or default changes.
+
+**2026-12-27 · Owner decision.** [Gate 1 exit][exit] now requires
+one bounded offline SF10 q28 composite comparison. Record the
+estimate with bounds or an abstention, then close. At exit name
+a second consumer for `grouped_keys.rs` or move it beside the
+PostgreSQL adapter. Tests and the offline example do not count.
+
+**2026-12-27 · Unreceipted observation.** The private catalog-sales
+date vector had 1835 distinct non-NULL keys. Packing two eight-byte
+values per key plus one NULL count used 29368 bytes, excluding
+metadata. This single-column histogram supports exact date joins
+when only the build side is filtered. Filtering the probe requires
+matching conditional counts. It cannot answer customer and item
+overlap. No acquisition savings or qualification follow.
+
+[exit]: 08d-join-cardinality.md#gate-1-exit
 
 [sample]: 08d-join-cardinality.md#catalog-sales-date-keys-at-sf10
 
@@ -190,6 +204,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Replace the open gate 1 checklist after #727. Date
+accuracy alone did not resolve scan exposure. The remaining offline
+decision concerns sparse overlap. Economic qualification stays frozen.
 
 2026-12-27. Separate the scan experiment from promotion. The owner
 closed the two-case check because changing the page term cannot

@@ -203,6 +203,50 @@ It does not start gate 2.
    cardinality correction. Compare bounded range concurrency on identical
    row-group coverage to isolate its latency benefit and verify request cost.
 
+### Gate 1 exit
+
+**2026-12-27 · Owner decision.** Run one final bounded offline
+comparison on the SF10 q28 customer and item overlap, then close
+gate 1. Keep two conclusions separate.
+
+- **Date edges.** [#727](#catalog-sales-date-keys-at-sf10) established
+  accuracy for two catalog-sales date joins on one SF10 layout.
+  The date-only controls in [08e][flip] still exposed store
+  sales under a repeatable inner branch. The sampled estimates alone
+  have no demonstrated benefit for that decision.
+- **Sparse overlap.** The [SF1 probe](#composite-overlap-on-pinned-sf1)
+  counted seven filtered q28 pairs. The [SF1 plan controls][controls]
+  supplied counts for multiple subsets. The SF10 controls in 08e
+  isolated sensitivity to overlap with the three date counts fixed.
+  At 3 or 12 pairs q28 exposed neither sales fact. At 48 it exposed
+  catalog sales. For q18 the corresponding change was from 4 to 17.
+  These are diagnostic inputs. Gate 1 has no SF10 composite estimate
+  yet. The shorter ordinary timeouts prove no latency advantage.
+
+Compare a bounded exact frequency summary of each date-filtered
+input against an independent pair count on the same verified pins.
+Join store returns to catalog sales on the complete customer and
+item key. Exclude NULL components and multiply duplicate counts.
+Fix input and summary limits before replay. Never feed observed
+pair counts into the estimator. The #727 vectors lack these keys.
+New data access requires separate authorization.
+
+Report uncertainty with every estimate. A complete exact result
+has equal bounds. If coverage or budget fails, abstain. If plausible
+counts span different observed exposure outcomes, leave the plan
+decision unresolved. The tested counts do not locate the switch
+point. Record the result or refusal and any unmet requirement,
+then close without adding fixtures to chase a positive result.
+
+Acquisition cost and refresh economics remain deferred under #726.
+Independent layouts and reuse across queries remain unqualified.
+PostgreSQL planner integration stays frozen. Exit does not start
+gate 2. At exit, [name a second consumer or move the module][place].
+
+[flip]: 08e-iceberg-join-tiles.md#what-the-sf1-and-sf10-events-establish
+[controls]: #ordinary-planner-with-diagnostic-cardinalities
+[place]: 06f-portable-planning.md#grouped-aggregation-shadow-assessment
+
 ### First offline comparison
 
 The [offline probe](../../../scripts/perf/join_strata.py) takes
@@ -227,9 +271,7 @@ files. Two sampled keys per file and a duplicated matching build
 key give 160 estimated and exact pairs. The first four rows miss all
 matches. This control tests weighting only. The helper validates
 all keys and reads them for truth. Sample counts imply no physical
-read savings. Gate 1 still needs real pinned coverage, refresh and
-sample bytes, uncertainty and cost amortization. No PostgreSQL
-planner consumes this result.
+read savings. No PostgreSQL planner consumes this result.
 
 ### Catalog-sales date keys at SF10
 
@@ -297,8 +339,7 @@ has 225280 value bytes before validity or indexing. This is a logical
 budget. The extraction read the full projected columns. There is no
 measured reduction in acquisition work or claim about timing or money.
 Launch intervals, resources, tariffs, complete HTTP attempts, network
-and storage charges are unavailable. Gate 1 stays open for independent
-layouts, uncertainty, refresh work and reuse across queries.
+and storage charges are unavailable.
 
 [catalog]: fixtures/sf10-catalog-sample.json
 [catalog-old]: fixtures/shadow-integer-join.json
@@ -311,6 +352,14 @@ layouts, uncertainty, refresh work and reuse across queries.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-27. Replace #727's open-ended exit covering independent
+layouts, uncertainty, refresh work and reuse with one bounded
+comparison. The sparse count changed exposure in the SF10 controls.
+The earlier constructed case also left pinned coverage, sample
+bytes and amortization open. The catalog-sales replay below that
+case covers two known edges only. Acquisition and refresh economics
+require a separate restart.
 
 2026-12-27. The separate grouped investigation stops at #724.
 Narrowing membership bounds did not change the aggregation decision.
