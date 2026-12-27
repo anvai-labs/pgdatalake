@@ -99,7 +99,7 @@ def run(cur, table, mode, calls, responses, observe, *, guard=False):
             # classes alone cannot identify a binding across executions.
             proof_scope = (owner, sha256(repr(key).encode()).hexdigest(), mode)
             sample = event(plan, target=proof_scope, observed=proof_scope, complete=True,
-                           unique_key=True, strict_equality=True)
+                           unique_key=True, strict_equality=True, key_only_join=True)
             if (sample is None or sample["equality"] != len(rows) or
                     any(p + r != sample["groups"] for _, p, r in sample["consumers"])):
                 raise ValueError("incomplete consumer counts")

@@ -43,7 +43,12 @@ Require exactly one matching notice when enabled and none when disabled.
 A numeric event separates input rows, planned and observed groups,
 per-consumer planned, passed and removed rows, and planned and observed
 join rows. Keep complete inner equality with no residual distinct from
-a final result after residuals. For a complete binary equality join on
+a final result after residuals. Require explicit host proof that the
+entire join condition is equality on the unique key alone. A second
+comparison can be part of the hash or merge condition without a
+separate join filter. Only the controlled template or the certified
+expression tree can establish that proof. Decline its absence.
+For a complete binary equality join on
 unique grouped keys, reject any observed count outside
 `[max(0, left_passed + right_passed - groups), min(left_passed, right_passed)]`.
 The grouped Python suites run together in the PR sentinel.

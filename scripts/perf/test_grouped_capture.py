@@ -20,7 +20,7 @@ class Capture(TestCase):
         producer["Plans"] = [{"Node Type": "Foreign Scan", "Actual Rows": 24.0, "Actual Loops": 1}]
         self.scope = ("current", "immutable", "same")
         self.options = dict(target=self.scope, observed=self.scope, complete=True,
-                            strict_equality=True, unique_key=True)
+                            strict_equality=True, unique_key=True, key_only_join=True)
 
     def test_capture_switch_and_statement_binding(self):
         msg = 'NOTICE:  duration: 1 ms  plan:\n' + json.dumps(
@@ -47,6 +47,20 @@ class Capture(TestCase):
         self.assertIsNone(event(dict(self.root, **{"Actual Rows": 6}), **self.options))
         self.root["Plans"][2]["Actual Loops"] = 2
         self.assertIsNone(event(self.root, **self.options))
+
+    def test_no_key_only_attestation_for_a_folded_comparison(self):
+        # A second equality can live inside the algorithm condition. The
+        # absence of Join Filter alone says nothing about its selectivity.
+        for method in ("Hash", "Merge"):
+            root = {k: v for k, v in self.root.items() if k != "Hash Cond"}
+            root["Node Type"] = method + " Join"
+            root[method + " Cond"] = "((l.k = r.k) AND (l.y = r.z))"
+            root["Actual Rows"] = 2
+            proofs = dict(self.options)
+            proofs.pop("key_only_join", None)
+            self.assertIsNone(event(root, **proofs))
+            for value in (False, 1, None):
+                self.assertIsNone(event(root, key_only_join=value, **proofs))
 
     def test_no_residual_intersection_must_fit_both_marginals(self):
         # With ten unique groups and seven matches per reference, at

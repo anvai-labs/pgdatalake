@@ -35,13 +35,22 @@ def captured_plan(messages, sql, enabled):
     raise ValueError("unexpected plan count, content or statement")
 
 
-def event(root, **proofs):
-    """One complete binary equijoin without residuals, in a certified scope."""
+def event(root, *, key_only_join=False, **proofs):
+    """Require a complete binary join on just the unique key.
+
+    The host must certify the entire join from a controlled query template
+    or expression tree. PostgreSQL can fold extra comparisons into a hash
+    or merge condition without a separate Join Filter. Never derive this
+    proof from a rendered condition or the absence of a filter.
+    """
+    if key_only_join is not True:
+        return None
     sample = history_inputs(root, **proofs)
     if sample is None:
         return None
     groups, counts = sample
-    if (len(counts) != 2 or root["Node Type"] not in ("Hash Join", "Merge Join")
+    condition = {"Hash Join": "Hash Cond", "Merge Join": "Merge Cond"}.get(root["Node Type"])
+    if (len(counts) != 2 or not condition or not root.get(condition)
             or "Join Filter" in root or "Filter" in root):
         return None
     producer, = [n for n in walk(root) if n.get("Parent Relationship") == "InitPlan"]
@@ -119,7 +128,8 @@ def trial(cur, calls, responses, domain, op, left, right):
     # The fixed template groups on a non-null key, joins strictly on that
     # same key and has no residual. Verify that the whole producer ran.
     scope = ("same owner", sql, "same pin and reader")
-    proofs = dict(target=scope, observed=scope, complete=True, unique_key=True, strict_equality=True)
+    proofs = dict(target=scope, observed=scope, complete=True, unique_key=True,
+                  strict_equality=True, key_only_join=True)
     prior = event(plan, **proofs)
     if (prior is None or prior["groups"] != domain or prior["equality"] != len(rows)
             or any(p + r != domain for _, p, r in prior["consumers"])):

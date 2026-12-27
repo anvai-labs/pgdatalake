@@ -155,7 +155,7 @@ def observe(cur, calls, responses, table, pin, bindings, previous):
     # The fixture has one group per key and both filters run to completion.
     proof = (owner, sql, key.profile)
     captured = event(plan, target=proof, observed=proof, complete=True,
-                     unique_key=True, strict_equality=True)
+                     unique_key=True, strict_equality=True, key_only_join=True)
     if (not captured or captured["groups"] != distinct or captured["equality"] != len(rows)
             or any(p + r != captured["groups"] for _, p, r in captured["consumers"])):
         raise ValueError("incomplete observation")

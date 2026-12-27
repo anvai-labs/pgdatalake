@@ -106,7 +106,7 @@ def run_case(cur, calls, responses, query, expected, bounds, control, groups):
         # There is no history lookup across statements or sessions.
         scope = ("fixture owner", sql, "pinned serial")
         prior = event(plan, target=scope, observed=scope, complete=True,
-                      unique_key=True, strict_equality=True)
+                      unique_key=True, strict_equality=True, key_only_join=True)
         aliases = [n["Alias"] for n in walk(plan) if n["Node Type"] == "CTE Scan"]
         if (prior is None or sorted(aliases) != ["l", "r"] or prior["equality"] != len(rows)
                 or prior["groups"] != groups or any(p + r != groups for _, p, r in prior["consumers"])):
