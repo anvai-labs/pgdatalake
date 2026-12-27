@@ -46,7 +46,7 @@ PostgreSQL estimated 2,800 groups on uniform input and 4,096 on hot
 input. Both produced 4,096. ANALYZE gave the same domain as the local
 distinct count. The unfiltered domain, grouped rows and per-reference
 counts were the only inputs to the
-[Rust example](../../../../../src/backend/access/lakehouse/core/anvai-io-plan/examples/grouped_overlap.rs).
+[Rust example](../../../../../src/backend/access/lakehouse/core/pgdatalake-core/examples/grouped_overlap.rs).
 Each case used one instrumented warmup. The prediction was computed
 before six later executions. It never received the observed join result.
 All 70 FDW results matched the complete sorted native key multiset.

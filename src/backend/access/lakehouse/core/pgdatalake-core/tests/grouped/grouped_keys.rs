@@ -26,7 +26,7 @@ pub struct Filtered {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Projection {
     /// Estimated producer groups before any consumer predicates. Use
-    /// only for a complete single-instance [hash state](crate::aggregate::HashState).
+    /// only for a complete single-instance [hash state](anvai_io_plan::aggregate::HashState).
     pub groups: Option<u64>,
     pub filtered: Vec<Filtered>,
     /// Distinct keys present in every filtered reference.

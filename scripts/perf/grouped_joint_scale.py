@@ -9,7 +9,7 @@ from grouped_capture import ROOT
 from grouped_joint import bounds
 
 
-VECTORS = ROOT / "src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_keys.txt"
+VECTORS = ROOT / "src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped/grouped_keys.txt"
 # Fixture metadata only. The overlap calculation never receives SQL ordinals.
 SHAPES = {4: (1999, "scw", "margin"), 11: (1998, "sw", "discount"), 78: (1999, "sw", "net")}
 CHANNELS = {"s": ("store_sales", "ss", "customer_sk"),

@@ -77,7 +77,7 @@ def predict_tokens(sample, tokens):
     for (expr, value_class), (_, passed, removed) in zip(tokens, sample["consumers"]):
         row.extend((expr, value_class, passed, removed))
     out = subprocess.run(
-        ["cargo", "run", "--offline", "--locked", "--quiet", "-p", "anvai-io-plan",
+        ["cargo", "run", "--offline", "--locked", "--quiet", "-p", "pgdatalake-core",
          "--example", "grouped_overlap", "--", "--equality", *map(str, row)],
         cwd=ROOT / "src/backend/access/lakehouse/core", check=True, text=True, capture_output=True)
     low, high = map(int, out.stdout.split())

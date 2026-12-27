@@ -83,7 +83,7 @@ def forecast(domain, prior):
     for _, passed, removed in prior["consumers"]:
         row.extend((passed, removed))
     out = subprocess.run(
-        ["cargo", "run", "--offline", "--locked", "--quiet", "-p", "anvai-io-plan",
+        ["cargo", "run", "--offline", "--locked", "--quiet", "-p", "pgdatalake-core",
          "--example", "grouped_overlap", "--", *map(str, row)],
         cwd=ROOT / "src/backend/access/lakehouse/core", check=True, text=True, capture_output=True)
     low, high, left, right = out.stdout.split()

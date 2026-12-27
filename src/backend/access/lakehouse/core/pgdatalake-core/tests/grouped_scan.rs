@@ -1,12 +1,14 @@
 //! Offline composition test for the PostgreSQL grouped-consumer controls.
 //! Synthetic physical-pass observations. No SQL, telemetry or serving hook.
 
+mod grouped;
+
 use anvai_io_contracts::run_input::RunInput;
 use anvai_io_contracts::scan_evidence::{
     Coverage, EvidenceScope, Measure, Origin, Pass, ScanEvidenceV1, ScanFacts,
 };
-use anvai_io_plan::grouped_keys::{overlap, FilterPass};
 use anvai_io_plan::work::{Amount, Work};
+use grouped::grouped_keys::{overlap, FilterPass};
 use pgdatalake_core::scan_work::physical_work;
 use serde_json::Value;
 use Amount::{Known, Unknown};

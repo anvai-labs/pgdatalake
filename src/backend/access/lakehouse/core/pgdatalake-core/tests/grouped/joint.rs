@@ -1,4 +1,4 @@
-use anvai_io_plan::grouped_keys::{covered_overlap, Membership};
+use super::grouped_keys::{covered_overlap, Membership};
 
 fn counts(total: u64, covered: u64) -> Membership {
     Membership { total, covered }
