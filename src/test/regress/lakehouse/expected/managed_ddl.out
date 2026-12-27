@@ -413,6 +413,15 @@ ALTER TABLE ddl_t SET (write_mode);
 ERROR:  lakehouse: SET or RESET (write_mode) is not supported on a managed table with unpublished staged rows
 DETAIL:  Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan.
 HINT:  Publish the staged rows first: SELECT lakehouse.publish_staged('public.ddl_t'::regclass).
+-- the hint is a statement that runs, whatever the table is called
+CREATE TABLE "ddl it's" (id int) USING lakehouse
+    WITH (write_mode = 'staged', table = 'ns.q', endpoint = 'http://127.0.0.1:1', warehouse = 'w', s3_endpoint = 'http://127.0.0.1:1');
+INSERT INTO "ddl it's" VALUES (1);
+ALTER TABLE "ddl it's" RESET (write_mode);
+ERROR:  lakehouse: SET or RESET (write_mode) is not supported on a managed table with unpublished staged rows
+DETAIL:  Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan.
+HINT:  Publish the staged rows first: SELECT lakehouse.publish_staged('public."ddl it''s"'::regclass).
+DROP TABLE "ddl it's";
 -- a namespaced option is core's, not an identity key of ours: not refused
 -- (core stores it under its namespace; the option decoder ignores it)
 ALTER TABLE ddl_t SET (toast.table = 'ns.other');

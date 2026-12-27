@@ -499,8 +499,8 @@ setting is each session's own.
   COMMITTED` a statement that was already running, such as a query in a
   `STABLE` function that the statement calls late, or a cursor declared
   before that reaches the table through such a function. (A cursor on the
-  table itself holds a lock that the function waits for; `ALTER TABLE ...
-  SET (write_mode)` does not wait for it.) For a table made staged, that is the base and the waiting rows as
+  table itself holds a lock that the change waits for.) For a table made
+  staged, that is the base and the waiting rows as
   they were then: a table whose base was recorded after the snapshot shows
   such a reader none of the lake's rows, until the reader's transaction
   ends. `ALTER TABLE ... SET (write_mode)` does the same, and so did a
@@ -526,13 +526,13 @@ setting is each session's own.
   another mode than the one the changes were made in (`0A000`, with the hint
   to commit first). Before this the state kept the mode of the moment it was
   made, and rows written after a change went where the table's scans did not
-  read. A change of the option or of the session's setting in such a
-  transaction is not refused; by reading, the rows already written are then
-  read in the new mode and committed in the old. A reset of the option that
-  falls to `staged` in the row is refused where the transaction has changed
-  the table in the `cow` mode (`0A000`): under the option `cow` the row may
-  be set to `staged` in such a transaction, and the reset would then make
-  the table staged around those changes (`managed-staged-scan-check.py`).
+  read. A `SET` or `RESET` of the option that would give the table another
+  mode than the changes were made in is refused in the same way
+  (`managed-staged-scan-check.py`). *(Superseded 2026-12-27: until the
+  statement took `ACCESS EXCLUSIVE`, below, only a reset that fell to
+  `staged` in the row was refused.)* A change of the session's setting in
+  such a transaction is not refused; by reading, the rows already written
+  are then read in the new mode and committed in the old.
 - *A change while rows wait.* Rows that wait in the ledger are read only in
   the staged mode. While a table has any, of committed transactions or of
   the caller's own, its row may be set to `staged` and to nothing else: `cow`
@@ -550,35 +550,48 @@ setting is each session's own.
   held to the same rule, although the option decides its mode. So a row that
   said `cow` before the table got the option and its rows cannot be reset
   either while rows wait: set it to `staged`, or publish.
-- *A reset between its check and its change.* `ALTER TABLE ... SET` or
-  `RESET (write_mode)` is checked ahead of the statement, in a hook. Until
-  the third review round of this change the hook let go of its lock before
-  the statement took its own. What the check had found could be undone in
-  between: the row could leave `staged` (the first form of this change
-  allowed it with rows waiting, the second with none waiting), and under
-  the second form's rule another session could take the option away, change
-  the row and set the option again, with a writer staging rows under it; the
-  reset, which had passed because the row said `staged`, then left committed
-  rows that no scan read. The hook now takes `SHARE UPDATE EXCLUSIVE`, the
-  lock the statement takes next, before it reads, and keeps it to the end of
-  the transaction, for a relation of this access method that the caller
-  owns. The function (`ACCESS EXCLUSIVE`) and every other `SET` or `RESET`
-  of the option wait for it, so the row and the option are, when the option
-  changes, what the check read. Two such statements queue: the hook holds no
-  other lock on the table when it asks for this one. A writer does not wait
-  for it. Where the reset passed because the row says `staged`, the table is
-  staged afterwards and reads what the writer staged; where the statement
-  passed because no rows waited, a writer's rows are the next point's race,
-  as before. `managed-staged-scan-check.py` holds the statement between its
-  check and its change, shows the lock, lets another session ask for the
-  option and for the row (both wait, and are refused afterwards), stages
-  rows, and reads every row after the reset.
+- *A change of the option between its check and its change.* Core calls an
+  object access hook when `ALTER TABLE` has changed a relation's `pg_class`
+  row, before anyone sees the change. For a managed table the hook compares
+  the options that core stored with those before. Where `write_mode` or an
+  option that names the remote table (`table`, `endpoint`, `warehouse`,
+  `s3_endpoint`) differs, it takes `ACCESS EXCLUSIVE`, the lock of the
+  function, keeps it to the end of the transaction, and then checks; a
+  refusal undoes the statement. So a writer that has staged rows has
+  committed them or gone when the check looks, and until the options are
+  committed no writer stages rows, no scan of another session is open, and
+  the function and every other `SET` or `RESET` wait. Which table the name
+  means, whether the caller owns it, how a value is spelled and whether the
+  transaction may write at all is core's, settled before the hook. The
+  utility hook takes the same lock ahead of the statement, so that core does
+  not first take `SHARE UPDATE EXCLUSIVE`, write the `pg_class` row and then
+  wait with both: a `TRUNCATE` or a `GRANT` of the transaction it waits for
+  would deadlock with it (`40P01`). That remains where the utility hook did not
+  run or the name came to mean another table after its last look. As with any
+  `ALTER TABLE` that takes this lock, a transaction that has itself used the
+  table deadlocks with another one that has used it and then asks for a lock
+  that conflicts with that use, such as a `TRUNCATE` or its own change.
+  Core's own work on a managed table loads the library, so a session's
+  first statement is checked as well. *(Superseded 2026-12-27: the check ran
+  in the utility hook ahead of the statement, under `SHARE UPDATE
+  EXCLUSIVE`, which admits a writer, and before that under no lock that
+  lasted. A row staged between the check and the change, a table renamed
+  into place, a value without quotes or a session that had not loaded the
+  library could leave committed rows that no scan read.)*
+  `managed-staged-scan-check.py` has the writer on both sides of the change,
+  two identical statements, the deadlock of two readers, a reader's `GRANT`
+  and its own change while another session's change waits for it, a managed table that
+  takes the place of a managed one, of a heap table and of none, a row that
+  an event trigger of the statement stages, a parent with a child, a table
+  that gets its identity meanwhile, a materialized view, a
+  server without preload, and the statements that core refuses without a
+  wait: another kind of statement or relation, a caller who is not the owner,
+  a read-only transaction.
 - *The row under the option `staged`.* While the table's option says
   `staged`, the row does not leave `staged`, with rows waiting or without:
   `cow` and a reset of the row are refused (`0A000`). With `staged` in the
-  row a reset of the option is safe from the next point's race, since the
-  table stays staged whatever a writer stages meanwhile; with another value
-  there it would have only its check that no rows wait. The way to another
+  row a reset of the option needs no check, since the table stays staged;
+  with another value there it relies on the check that no rows wait. The way to another
   value is to reset the option first, which leaves the table staged by its
   row, and then to set the row: that call holds `ACCESS EXCLUSIVE`, no
   writer is at work, and the check for waiting rows sees all of them. Under
@@ -591,11 +604,10 @@ setting is each session's own.
   (`managed-staged-scan-check.py`). The lock does not wait for the caller's
   own scans: with a cursor of its own open on the table, or from inside a
   query that reads the table, the call is refused (`55006`), as `ALTER TABLE`
-  refuses it. `ALTER TABLE ... SET (write_mode)` takes `SHARE UPDATE
-  EXCLUSIVE`, which admits a writer: by reading, a row staged between its
-  check and its change is not seen by the check. That is as it was, and not
-  changed here; holding that lock from before the check (above) does not
-  close it. The function checks that the caller owns the table before it
+  refuses it. `ALTER TABLE ... SET (write_mode)` takes the same lock
+  (above). *(Superseded 2026-12-27: it took `SHARE UPDATE EXCLUSIVE`, and a
+  row staged between its check and its change was not seen by the check.)*
+  The function checks that the caller owns the table before it
   waits for the lock and again once it holds it.
 - *Lock order.* Every setting of `lakehouse.set_table_option` locks the
   table before the row. The other settings take `ACCESS SHARE` on the table,

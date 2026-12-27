@@ -1166,16 +1166,15 @@ def exercise(db, directory):
                 and "Custom Scan (LakehouseManagedScan) on " + arm in seen, (arm, seen)
             assert ("GET", untaken_route) not in calls[n_before:], (arm, "an unread arm loaded its table")
         #      A capture policy change takes ACCESS EXCLUSIVE. It waits for the
-        #      statement while that has not yet evaluated the init plan. A
-        #      switch to staged mode does not wait: the scan that opens after it
-        #      reads the table in that mode, whose ledger is empty here. The
+        #      statement while that has not yet evaluated the init plan. So
+        #      does a switch to staged mode, whose ledger is empty here: the
+        #      scan opens in the mode that the statement was planned in. The
         #      statement waits on an advisory lock meanwhile.
         held = ("SELECT count(*), (SELECT max(h.score) FROM eventssmall2 h) FROM events a "
                 "JOIN eventssmall s ON a.label = s.label "
                 "CROSS JOIN (SELECT pg_advisory_lock_shared(584)) z WHERE s.label = 'g0'")
         assert "Gather" in sql(db, realistic + nested + "EXPLAIN (COSTS OFF) " + held)
-        for change, state in (("LOCK TABLE eventssmall2 IN ACCESS EXCLUSIVE MODE", "55P03"),
-                              ("ALTER TABLE eventssmall2 SET (write_mode = 'staged')", None)):
+        for change in ("LOCK TABLE eventssmall2 IN ACCESS EXCLUSIVE MODE", "ALTER TABLE eventssmall2 SET (write_mode = 'staged')"):
             holder = subprocess.Popen(PSQL + ["-d", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True, env=os.environ)
             running = None
@@ -1189,13 +1188,12 @@ def exercise(db, directory):
                 running.stdin.close()
                 running.stdin = None
                 wait_for(db, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 584 AND NOT granted")
-                sql(db, f"SET lock_timeout = '300ms'; BEGIN; {change}; COMMIT", error=state)
+                sql(db, f"SET lock_timeout = '300ms'; BEGIN; {change}; COMMIT", error="55P03")
             finally:
                 holder.communicate("SELECT pg_advisory_unlock(584);\n", timeout=60)
                 if running is not None:
                     out, err = running.communicate(timeout=60)
-            assert running.returncode == 0 and out.strip().endswith("|299" if state else "|"), (change, out, err)
-        sql(db, "ALTER TABLE eventssmall2 SET (write_mode = 'cow')")
+            assert running.returncode == 0 and out.strip().endswith("|299"), (change, out, err)
         #      A portal executed after its transaction changed an attachment
         #      reads the new one, with workers as without, where a serial scan
         #      reads the table: that scan opens inside the parallel section.

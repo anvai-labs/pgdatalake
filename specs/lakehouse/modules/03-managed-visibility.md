@@ -233,7 +233,9 @@ against that:
   is core's NOTICE. The hook descends to inheritance children and
   partitions only when the statement recurses, and only the relation's
   owner sees its refusals (core refuses everyone else first, as without the
-  hook). The hook holds no lock when it returns: a share lock held into
+  hook). The hook holds no lock when it returns, except the one it takes for
+  a change of the options below ([spec 15 §3.7](../15-staged-writes-and-caching.md#37-where-a-tables-write-mode-comes-from-2026-12-27)):
+  a share lock held into
   core's own lock request turned two concurrent identical `ALTER TABLE`s on
   one heap table into a lock-upgrade deadlock (12 of 30 rounds; 0 with the
   lock released).
@@ -278,6 +280,9 @@ open-gap rows), plus the crash they surfaced. Each is a refusal applied where
 the column-layout rule is applied (the named relation, its inheritance
 children and partitions when the statement recurses, the owner only; a
 capture-bound table is left to the certified publication path).
+*(Superseded 2026-12-27 for the identity keys and `write_mode`: they are
+checked on the relation whose options core changes and on no child or
+partition, since `SET` and `RESET` never recurse.)*
 
 - **The identity keys are fixed with the layout.** `SET (table | endpoint |
   warehouse | s3_endpoint = …)` is refused (`0A000`) once the table has an
@@ -287,29 +292,33 @@ capture-bound table is left to the certified publication path).
   'ns.other')` on an attached table went through unrefused). A `RESET` of a
   key that is set is the same re-pointing by omission, refused alike; a
   `RESET` of a key that is not set is core's no-op. A table without an
-  identity may still take one (`SET (table = …)` on a fresh table).
+  identity may still take one (`SET (table = …)` on a fresh table), with all
+  its keys in one list: each list of a statement is checked by itself.
+  *(2026-12-27: the option's own validation now comes first. On a table that
+  got its identity from `lakehouse.attach_table` and has no `table` option, a
+  `SET` of another key alone is refused with `22023`, `the "table" option is
+  required`.)*
 - **`write_mode` cannot flip under unpublished staged rows.** A staged
   table's scans read its unpublished rows from the ledger; under another
   mode they read the catalog base instead, and those rows vanish from every
   scan until the option is set back (probed: `SET (write_mode = 'cow')` on a
   table with two unpublished rows went through unrefused). `SET` to another
-  mode, or `RESET` of a set option (the session GUC then decides), is
+  mode, or `RESET` of a set option (the row, then the session GUC decides), is
   refused (`0A000`, hint: publish first) while unpublished staged rows exist.
-  `SET (write_mode = 'staged')` is no flip: it pins the read path against
+  `SET (write_mode = 'staged')` is no flip for such rows: it pins the read path against
   the GUC and is allowed — the way to protect a table from a session that
   changes `lakehouse.write_mode`. *(2026-12-27, extension 0.13: the table's
   row can hold the mode too, and is read where the option is not set. A
   `RESET` of a set option that falls to `staged` in the row is no flip and
   is allowed; one that falls to `cow` there, or to no value, stays refused.
-  `lakehouse.set_table_option` keeps the same rule for the row, under a lock
-  that keeps writers out;
+  Both the statement and `lakehouse.set_table_option`, which keeps the same
+  rule for the row, check under a lock that keeps writers out;
   [spec 15 §3.7](../15-staged-writes-and-caching.md#37-where-a-tables-write-mode-comes-from-2026-12-27).)*
-  A quoted value is the only kind that can
-  spell the pin: a bare number parses to another node kind, which the
-  guard never reads as a string (the review of this slice caught exactly
-  that — a crash from the guard itself), and neither is a value omitted
-  entirely; with staged rows either is the same refusal, without them the
-  option's own validation answers.
+  The check reads the value as core stored it, so `staged` without quotes
+  is the pin too. A bare number, or a value omitted entirely, is no mode:
+  with staged rows it is the same refusal, without them the table's next
+  scan refuses the value. *(Superseded 2026-12-27: the check read the
+  statement's own value and took only a quoted one for a mode.)*
   A namespaced option (`toast.…`) is core's and is never one of ours. `auto_publish` is free to change. The
   session GUC itself keeps resolving the mode of a table that has no option
   (the contract `count_elision` pins), so a table with staged rows and no

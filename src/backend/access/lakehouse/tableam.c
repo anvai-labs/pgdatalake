@@ -667,7 +667,6 @@ static dlist_head scan_origins = DLIST_STATIC_INIT(scan_origins);
 static void finish_scan_origins(void);
 
 /* lakehouse GUCs (defined + registered in _PG_init, spec 15 P2) */
-extern int	lakehouse_write_mode;	/* enum: 1 = cow, 2 = staged */
 extern int	lakehouse_publish_max_lag;
 
 /* P4c publisher worker knobs (defined + registered in _PG_init) */
@@ -900,8 +899,6 @@ static CommandId tomb_file_row_cid(const LakehouseTombFile *tf, uint64 rowidx);
 void		open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 static char *build_projection_json(TupleDesc tupdesc);
 static void ensure_in_funcs(LakehouseWriteEntry *entry);
-static bool lakehouse_rows_wait_staged(Relation rel,
-									   const LakehouseWriteEntry *entry);
 
 /*
  * Keep the publisher, adopt_base and rewrite_data_files away from the table
@@ -2155,16 +2152,13 @@ lakehouse_table_row_write_mode(Oid relid)
  * or gone, and the check below sees them.  The lock does not wait for the
  * caller's own scans, so a cursor of its own on the table is refused, as
  * ALTER TABLE refuses it: the cursor would go on in the mode it began in.
- * ALTER TABLE ... SET (write_mode) takes SHARE UPDATE EXCLUSIVE, which keeps
- * neither a scan nor a writer out.
+ * ALTER TABLE ... SET (write_mode) takes the same lock (managed_ddl.c).
  *
  * The rule is the one of that statement (managed_ddl.c): rows that wait in
  * the ledger are read only in the staged mode, so while there are any the
  * row may go to "staged" and nowhere else.  A table with the option is asked
- * too.  Its mode is the option's whatever the row says, but ALTER TABLE ...
- * RESET (write_mode) reads the row without a lock that lasts, and lets the
- * reset pass where the row says "staged": a row that could leave "staged"
- * between that check and the reset would leave the waiting rows unread.
+ * too.  Its mode is the option's whatever the row says, but a reset of the
+ * option passes with rows waiting where the row says "staged".
  */
 PG_FUNCTION_INFO_V1(pg_lakehouse_check_table_write_mode);
 
@@ -2248,7 +2242,7 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 	 */
 	if (new_mode != LAKEHOUSE_WRITE_MODE_STAGED &&
 		new_mode != lakehouse_table_row_write_mode(relid) &&
-		lakehouse_rows_wait_staged(rel, entry))
+		lakehouse_rows_wait_staged(rel))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: write_mode cannot change on a managed table with unpublished staged rows"),
@@ -2259,17 +2253,12 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 
 	/*
 	 * Under the option "staged" the row does not leave "staged" at all.  With
-	 * "staged" in the row a reset of the option leaves a staged table,
-	 * whatever a writer stages under the option before the reset is done.
-	 * With another value there the reset has only its check that no rows
-	 * wait, which a writer can get past (spec 15 section 3.7, "The lock");
-	 * the check above does not help, since nothing may wait at this moment.
-	 * So the way to another value is to reset the option first: with the
-	 * option gone the row decides, this function holds every writer out, and
-	 * the check above sees what they staged.  The option is read under this
-	 * function's lock, which a SET or RESET of the option waits for and is
-	 * waited for by (lakehouse_ddl_lock_write_mode in managed_ddl.c): no
-	 * reset is between its check and its change while this call runs.
+	 * "staged" in the row a reset of the option leaves a staged table and
+	 * needs no check.  With another value there it relies on the check that
+	 * no rows wait, which that statement makes under this same lock
+	 * (lakehouse_ddl_check_new_reloptions).  The rule is stricter than that
+	 * check needs; a table with the option gets another value by a reset of
+	 * the option first.
 	 */
 	if (opts.write_mode == LAKEHOUSE_WRITE_MODE_STAGED &&
 		new_mode != LAKEHOUSE_WRITE_MODE_STAGED &&
@@ -2277,7 +2266,7 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: write_mode in the row of a managed table cannot leave \"staged\" while the table's option write_mode is \"staged\""),
-				 errdetail("With \"staged\" in the row a reset of the option leaves the table staged; with another value there, rows staged just before the reset could vanish from every scan."),
+				 errdetail("With \"staged\" in the row a reset of the option leaves the table staged, so the row keeps it until then."),
 				 errhint("Reset the option first, which leaves the table staged by its row: ALTER TABLE %s RESET (write_mode).",
 						 quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
 													RelationGetRelationName(rel)))));
@@ -2530,9 +2519,11 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
  * transaction wrote in the cow mode are not such rows; the layout check above
  * counts them, since they are positional too.
  */
-static bool
-lakehouse_rows_wait_staged(Relation rel, const LakehouseWriteEntry *entry)
+bool
+lakehouse_rows_wait_staged(Relation rel)
 {
+	const LakehouseWriteEntry *entry = lakehouse_find_write_entry(RelationGetRelid(rel));
+
 	if (entry != NULL && entry->staged_rows > 0 &&
 		entry->write_mode == LAKEHOUSE_WRITE_MODE_STAGED)
 		return true;
