@@ -43,6 +43,7 @@
 #include "utils/fmgrprotos.h"
 #include "tcop/tcopprot.h"
 #include "executor/tuptable.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "access/parallel.h"
 #include "port/atomics.h"
@@ -247,6 +248,34 @@ lakehouse_write_option(const char *key, const char *value, StringInfo policy)
 	if (policy != NULL)
 		appendStringInfo(policy, ",\"%s\":" INT64_FORMAT, key, n);
 	return true;
+}
+
+/*
+ * Tell the user what the writer leaves out although the table asks for it.
+ * After a remote commit (`committed`) an error would hide its outcome, so a
+ * cancel or a termination waits, which ereport would act on. Before one it must
+ * not wait, since a client that does not read can hold up a notice. The names
+ * come from the catalog in UTF-8, so when a conversion could fail their other
+ * characters are replaced.
+ */
+void
+lakehouse_write_notices(WriteSession *ws, bool committed)
+{
+	char		notice[1024];
+	bool		plain = GetDatabaseEncoding() != PG_UTF8 || pg_get_client_encoding() != PG_UTF8;
+
+	while (pg_datalake_write_next_notice(ws, notice, sizeof(notice)))
+	{
+		if (plain)
+			for (char *c = notice; *c; c++)
+				if (IS_HIGHBIT_SET(*c))
+					*c = '?';
+		if (committed)
+			HOLD_INTERRUPTS();
+		ereport(NOTICE, (errmsg("lakehouse: %s", notice)));
+		if (committed)
+			RESUME_INTERRUPTS();
+	}
 }
 
 /*

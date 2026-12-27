@@ -34,6 +34,7 @@
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 
+#include "lakehouse_fdw.h"
 #include "lakehouse_tableam.h"
 #include "publish_policy.h"
 #include "remote_commits.h"
@@ -1658,6 +1659,7 @@ publish_staged_core(Oid relid, int *published_count_out, int64 *snapshot_id_out)
 	PG_TRY();
 	{
 		publish_locked(rel, entry, published_count_out, snapshot_id_out);
+		lakehouse_write_notices(entry->ws, true);
 	}
 	PG_FINALLY();
 	{

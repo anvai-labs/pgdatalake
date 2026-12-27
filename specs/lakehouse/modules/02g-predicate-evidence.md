@@ -405,7 +405,8 @@ when all of these hold, and otherwise its group is read:
 
 - The file names a writer whose filters of whole numbers and of texts were
   compared with the values of its files, in a release from the first one found
-  right: `parquet-cpp-arrow` 24.0.0, `DuckDB` 1.4.0 and Arrow for Go 18.8.0. A
+  right: `parquet-cpp-arrow` 24.0.0, `DuckDB` 1.4.0, Arrow for Go 18.8.0 and
+  `anvai-io-writer` 0.1.0, the name of our writer in files with filters. A
   file without a name, or with one that cannot be compared, is not trusted. A
   writer joins the list with such a comparison.
 - Or Iceberg Java wrote the file: it names parquet-java (`parquet-mr`) 1.14.4 or
@@ -417,15 +418,14 @@ when all of these hold, and otherwise its group is read:
 [`bloom_filters.py`](../../../scripts/qualification/bloom_filters/bloom_filters.py)
 makes the comparison. It found no value missing in five releases of PyArrow
 (24.0.0 to 27.0.0), five of DuckDB (1.4.0 to 2.0.1), Arrow for Go 18.8.0 and
-18.9.0, and Iceberg Java 1.7.1 to 1.11.0 with six releases of parquet-java
+18.9.0, our writer 0.1.0, and Iceberg Java 1.7.1 to 1.11.0 with six releases of parquet-java
 (1.14.4 to 1.18.2), and finds the missing ones of Arrow for Go 18.7.0.
 
 Three libraries write right filters and are not on the list, because their files
 can hold filters that they copied from another writer, without a trace of its
 name. `parquet-rs` does that in its tool `parquet-concat`, which puts each
-filter behind its group as its own writer does. It also writes our files, which
-have no filters yet; they need a name of their own before their filters can
-decide. parquet-go does it when it writes a row group of another file.
+filter behind its group as its own writer does. It also encodes our files, so
+those with filters have the name of our writer instead. parquet-go does it when it writes a row group of another file.
 parquet-java does it in its commands `trans-compression` and `masking`, which
 leave no key and keep those of their source, and lets any program do it that
 uses their classes `CompressionConverter` and `ColumnMasker`. Its rewriter leaves

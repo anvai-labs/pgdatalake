@@ -39,7 +39,7 @@ fn filtered_stream_keeps_groups_across_input_boundaries() {
     let mut output = vec![];
     let rows = emit_batches(
         batch.schema(),
-        policy,
+        policy.clone(),
         (0..18).step_by(3).map(|start| Ok(batch.slice(start, 3))),
         |f| {
             output.push(f);
@@ -86,28 +86,34 @@ fn empty_input_and_drift_cannot_produce_a_tail() {
     let policy = WritePolicy::resolve("{}", &BTreeMap::new()).unwrap();
     let empty = batch.slice(0, 0);
     assert_eq!(
-        emit_batches(batch.schema(), policy, [Ok(empty.clone())], |_| panic!()).unwrap(),
+        emit_batches(
+            batch.schema(),
+            policy.clone(),
+            [Ok(empty.clone())],
+            |_| panic!()
+        )
+        .unwrap(),
         0
     );
     let drift = empty.project(&[1, 0]).unwrap();
     assert!(emit_batches(
         batch.schema(),
-        policy,
+        policy.clone(),
         [Ok(batch.clone()), Ok(drift)],
         |_| panic!()
     )
     .is_err());
     assert!(emit_batches(
         batch.schema(),
-        policy,
+        policy.clone(),
         [Ok(batch.clone()), Err("cancelled".into())],
         |_| panic!()
     )
     .is_err());
     let invalid = batch.project(&[0, 0]).unwrap();
-    assert!(GroupWriter::new(invalid.schema(), policy).is_err());
+    assert!(GroupWriter::new(invalid.schema(), policy.clone()).is_err());
     let missing = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
-    assert!(GroupWriter::new(Arc::new(missing), policy).is_err());
+    assert!(GroupWriter::new(Arc::new(missing), policy.clone()).is_err());
 }
 
 #[test]
@@ -122,7 +128,7 @@ fn rollover_delivers_before_eof_and_receiver_failure_stops_input() {
         pulls += 1;
         Ok(batch.clone())
     });
-    let err = emit_batches(batch.schema(), policy, input, |_| {
+    let err = emit_batches(batch.schema(), policy.clone(), input, |_| {
         files += 1;
         if files == 2 {
             Err("upload failed".into())
@@ -140,7 +146,7 @@ fn presized_groups_must_still_obey_the_byte_limit() {
     let policy =
         WritePolicy::resolve(r#"{"parquet_row_group_size":1024}"#, &BTreeMap::new()).unwrap();
     let batch = source(100);
-    let mut writer = GroupWriter::new(batch.schema(), policy).unwrap();
+    let mut writer = GroupWriter::new(batch.schema(), policy.clone()).unwrap();
     writer.push_group(&batch.slice(0, 1)).unwrap();
     assert!(writer.push_group(&batch).is_err());
     assert!(writer.finish().is_err());
@@ -187,7 +193,7 @@ fn transport_batches_must_not_change_page_geometry() {
     )
     .unwrap();
     let policy = WritePolicy::resolve("{}", &BTreeMap::new()).unwrap();
-    let mut writer = GroupWriter::new(schema.clone(), policy).unwrap();
+    let mut writer = GroupWriter::new(schema.clone(), policy.clone()).unwrap();
     assert!(writer.push_group(&batch).unwrap().is_none());
     let expected = writer.finish().unwrap().unwrap();
     for step in [1517, 10_000, n] {
@@ -195,7 +201,7 @@ fn transport_batches_must_not_change_page_geometry() {
             .step_by(step)
             .map(|i| Ok(batch.slice(i, (n - i).min(step))));
         let mut sizes = Vec::new();
-        emit_batches(schema.clone(), policy, input, |file| {
+        emit_batches(schema.clone(), policy.clone(), input, |file| {
             sizes.push(file.bytes);
             Ok(())
         })
@@ -223,12 +229,12 @@ fn reject_decimal_overflow_before_parquet_can_narrow_it() {
         )
     };
     let batch = decimal(4_294_967_297_i128);
-    let mut writer = GroupWriter::new(batch.schema(), policy).unwrap();
+    let mut writer = GroupWriter::new(batch.schema(), policy.clone()).unwrap();
     assert!(writer.push_group(&batch).is_err());
-    assert!(emit_batches(batch.schema(), policy, [Ok(batch)], |_| panic!()).is_err());
+    assert!(emit_batches(batch.schema(), policy.clone(), [Ok(batch)], |_| panic!()).is_err());
     let valid = decimal(-999_999);
     assert_eq!(
-        emit_batches(valid.schema(), policy, [Ok(valid)], |_| Ok(())).unwrap(),
+        emit_batches(valid.schema(), policy.clone(), [Ok(valid)], |_| Ok(())).unwrap(),
         2
     );
 }
@@ -244,9 +250,9 @@ fn charge_bytes_hidden_by_null_validity_before_group_assembly() {
     let batch = single_column(array);
     let policy =
         WritePolicy::resolve(r#"{"parquet_row_group_size":1024}"#, &BTreeMap::new()).unwrap();
-    let mut writer = GroupWriter::new(batch.schema(), policy).unwrap();
+    let mut writer = GroupWriter::new(batch.schema(), policy.clone()).unwrap();
     assert!(writer.push_group(&batch).is_err());
-    emit_batches(batch.schema(), policy, [Ok(batch)], |file| {
+    emit_batches(batch.schema(), policy.clone(), [Ok(batch)], |file| {
         let reader = ParquetRecordBatchReaderBuilder::try_new(file.spool).unwrap();
         assert_eq!(reader.metadata().num_row_groups(), 2);
         Ok(())
@@ -264,17 +270,17 @@ fn direct_parquet_does_not_invent_or_relax_iceberg_ids() {
     let bare = Arc::new(Schema::new(fields.clone()));
     let batch = RecordBatch::try_new(bare.clone(), tagged.columns().to_vec()).unwrap();
     let policy = WritePolicy::resolve(r#"{"parquet_row_group_rows":5}"#, &BTreeMap::new()).unwrap();
-    assert!(emit_batches(bare.clone(), policy, [], |_| panic!()).is_err());
+    assert!(emit_batches(bare.clone(), policy.clone(), [], |_| panic!()).is_err());
     let mixed = Arc::new(Schema::new(vec![
         fields[0].clone(),
         tagged.schema().field(1).clone(),
     ]));
-    assert!(emit_parquet(mixed, policy, [], |_| panic!()).is_err());
+    assert!(emit_parquet(mixed, policy.clone(), [], |_| panic!()).is_err());
     for (input, ids) in [(batch, false), (tagged, true)] {
         let mut output = Vec::new();
         let rows = emit_parquet(
             input.schema(),
-            policy,
+            policy.clone(),
             [Ok(input.slice(0, 3)), Ok(input.slice(3, 8))],
             |file| {
                 output.push(file);
@@ -319,7 +325,7 @@ fn standalone_set_requires_complete_distinct_acknowledgements() {
     let mut stored = Vec::new();
     let inventory = emit_parquet_set(
         b.schema(),
-        policy,
+        policy.clone(),
         [Ok(b.clone())],
         limits,
         |i, len, src| {
@@ -343,7 +349,7 @@ fn standalone_set_requires_complete_distinct_acknowledgements() {
     // One part isolates a short read from duplicate identity rejection.
     let error = emit_parquet_set(
         b.schema(),
-        policy,
+        policy.clone(),
         [Ok(b.slice(0, 4))],
         limits,
         |_, _, src| {
@@ -359,10 +365,17 @@ fn standalone_set_requires_complete_distinct_acknowledgements() {
         std::io::copy(r, &mut std::io::sink()).unwrap();
         Ok("same".into())
     };
-    assert!(emit_parquet_set(b.schema(), policy, [Ok(b.clone())], limits, &mut sink).is_err());
     assert!(emit_parquet_set(
         b.schema(),
-        policy,
+        policy.clone(),
+        [Ok(b.clone())],
+        limits,
+        &mut sink
+    )
+    .is_err());
+    assert!(emit_parquet_set(
+        b.schema(),
+        policy.clone(),
         [Ok(b.slice(0, 4)), Err("late".into())],
         limits,
         &mut sink
@@ -370,7 +383,7 @@ fn standalone_set_requires_complete_distinct_acknowledgements() {
     .is_err());
     assert!(emit_parquet_set(
         b.schema(),
-        policy,
+        policy.clone(),
         [Ok(b.clone())],
         DirectLimits {
             max_files: 1,
@@ -381,7 +394,7 @@ fn standalone_set_requires_complete_distinct_acknowledgements() {
     .is_err());
     assert!(emit_parquet_set(
         b.schema(),
-        policy,
+        policy.clone(),
         [Ok(b.clone())],
         DirectLimits {
             max_file_bytes: 1,
@@ -390,9 +403,11 @@ fn standalone_set_requires_complete_distinct_acknowledgements() {
         &mut sink
     )
     .is_err());
-    assert!(emit_parquet_set(b.schema(), policy, [], limits, &mut sink)
-        .unwrap()
-        .parts()
-        .is_empty());
+    assert!(
+        emit_parquet_set(b.schema(), policy.clone(), [], limits, &mut sink)
+            .unwrap()
+            .parts()
+            .is_empty()
+    );
     assert_eq!(calls, 4);
 }

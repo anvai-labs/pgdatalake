@@ -72,7 +72,7 @@ impl Group {
         widths: &Widths<'_>,
         start: usize,
         end: usize,
-        policy: WritePolicy,
+        policy: &WritePolicy,
     ) -> Result<usize, String> {
         if widths.variable.is_empty() {
             let rows = (policy.group_bytes.saturating_sub(self.bytes) / widths.fixed)
@@ -138,7 +138,7 @@ fn emit(
     input: impl IntoIterator<Item = Result<RecordBatch, String>>,
     mut receive: impl FnMut(Encoded) -> Result<(), String>,
 ) -> Result<u64, String> {
-    let policy = writer.policy;
+    let policy = writer.policy.clone();
     let mut group = Group::default();
     let mut fragments = Fragments::default();
     let mut rows = 0u64;
@@ -152,7 +152,7 @@ fn emit(
         let mut start = 0;
         while start < batch.num_rows() {
             let continued = group.rows != 0;
-            let end = group.take(&widths, start, batch.num_rows(), policy)?;
+            let end = group.take(&widths, start, batch.num_rows(), &policy)?;
             let full = end < batch.num_rows()
                 || group.rows == policy.group_rows
                 || group.bytes >= policy.group_bytes;
@@ -189,7 +189,7 @@ fn emit(
     Ok(rows)
 }
 
-pub(super) fn validate_group(batch: &RecordBatch, policy: WritePolicy) -> Result<(), String> {
+pub(super) fn validate_group(batch: &RecordBatch, policy: &WritePolicy) -> Result<(), String> {
     let widths = Widths::new(batch)?;
     let count = Group::default().take(&widths, 0, batch.num_rows(), policy)?;
     if count == 0 || count != batch.num_rows() {

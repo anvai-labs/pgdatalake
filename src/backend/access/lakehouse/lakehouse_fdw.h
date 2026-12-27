@@ -25,6 +25,7 @@
 
 extern void lakehouse_writer_guc_init(void);
 extern bool lakehouse_write_option(const char *key, const char *value, StringInfo policy);
+extern void lakehouse_write_notices(WriteSession *ws, bool committed);
 extern char *lakehouse_write_policy_json(Oid relid, bool foreign_table, bool publishing, int64 target_override);
 
 /*

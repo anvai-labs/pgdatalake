@@ -59,6 +59,9 @@ staged capture and no credentials in options, dumps or diagnostics.
 | parquet_row_group_size | write.parquet.row-group-size-bytes | 32 MiB | 1 KiB through 128 MiB |
 | parquet_row_group_rows | local only | 262144 | 1 through 1048576 |
 
+The properties for Bloom filters are in [05e](05e-parquet-auxiliary-data.md#options).
+They never fail a write.
+
 Keep matching [Iceberg properties](https://iceberg.apache.org/docs/latest/configuration/#write-properties)
 in decimal bytes. Local overrides never rewrite a remote table's properties.
 The proposed group sizes require narrow and wide measurements before tuning.

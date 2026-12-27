@@ -4,22 +4,30 @@
 #![forbid(unsafe_code)]
 
 mod assemble;
+mod bloom;
 mod direct;
 pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, DirectPart};
+pub use bloom::FILTERING_WRITER;
 pub use direct::{emit_parquet_set, emit_parquet_spools};
 mod metrics;
 mod policy;
 mod stream;
+use anvai_io_plan::parquet::BLOOM_FILTER_MIN_PAYLOAD;
 use arrow::{
     datatypes::{DataType, SchemaRef, TimeUnit},
     record_batch::RecordBatch,
 };
 pub use metrics::ColumnStats;
+use parquet::arrow::arrow_writer::{compute_leaves, ArrowRowGroupWriterFactory};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
 pub use policy::{inventory_target, WritePolicy};
+use std::collections::BTreeMap;
 use std::fs::File;
 pub use stream::{emit_batches, emit_parquet};
+#[cfg(test)]
+mod bloom_tests;
 #[cfg(test)]
 mod tests;
 
@@ -48,9 +56,52 @@ impl std::io::Write for Spool {
 }
 
 struct OpenFile {
-    writer: ArrowWriter<Spool>,
+    writer: SerializedFileWriter<Spool>,
+    groups: ArrowRowGroupWriterFactory,
     rows: usize,
     stats: ColumnStats,
+    /// Bytes of the filters that are written when the file ends.
+    filters: usize,
+    /// By column that asks for a filter: its payload, and whether a group has one.
+    asked: BTreeMap<usize, (u64, bool)>,
+}
+
+impl OpenFile {
+    /// `ArrowWriter` would do the same, but a filter can only be left out
+    /// between the end of its column and the start of the group in the file.
+    fn encode(&mut self, batch: &RecordBatch) -> Result<(), String> {
+        let text = |e: parquet::errors::ParquetError| e.to_string();
+        let ordinal = self.writer.flushed_row_groups().len();
+        let mut columns = self.groups.create_column_writers(ordinal).map_err(text)?;
+        let mut writers = columns.iter_mut();
+        for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
+            for leaf in compute_leaves(field, array).map_err(text)? {
+                let writer = writers.next().ok_or("more leaves than columns")?;
+                writer.write(&leaf).map_err(text)?;
+            }
+        }
+        let mut group = self.writer.next_row_group().map_err(text)?;
+        for (index, column) in columns.into_iter().enumerate() {
+            let mut chunk = column.close().map_err(text)?;
+            let end = chunk.close_mut();
+            if let Some(filter) = &end.bloom_filter {
+                let payload =
+                    u64::try_from(end.metadata.compressed_size()).map_err(|e| e.to_string())?;
+                let column = self.asked.entry(index).or_default();
+                column.0 += payload;
+                match bloom::kept(filter, payload, self.filters)? {
+                    Some(length) => {
+                        self.filters += length;
+                        column.1 = true;
+                    }
+                    None => end.bloom_filter = None,
+                }
+            }
+            chunk.append_to_row_group(&mut group).map_err(text)?;
+        }
+        group.close().map_err(text)?;
+        Ok(())
+    }
 }
 
 /// Provisional standalone file, without a table commit or manifest claim.
@@ -72,6 +123,9 @@ pub struct Encoded {
     pub rows: usize,
     pub bytes: usize,
     pub stats: ColumnStats,
+    /// Columns that ask for a Bloom filter and have none in this file, although
+    /// they hold enough for a reader to ask for it.
+    pub unfiltered: Vec<String>,
 }
 
 fn field_id(field: &arrow::datatypes::Field) -> Option<i64> {
@@ -179,19 +233,20 @@ impl GroupWriter {
         }
         self.failed = true;
         self.check(batch)?;
-        stream::validate_group(batch, self.policy)?;
+        stream::validate_group(batch, &self.policy)?;
         self.write(batch)?;
         let result = self.flush(batch.num_rows())?;
         self.failed = false;
         Ok(result)
     }
 
+    /// Encode one complete group.
     fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
         if self.open.is_none() {
             let props = WriterProperties::builder()
                 .set_compression(self.policy.codec)
-                .set_max_row_group_row_count(Some(self.policy.group_rows))
-                .build();
+                .set_max_row_group_row_count(Some(self.policy.group_rows));
+            let props = self.policy.blooms.configure(&self.schema, props)?.build();
             let file = tempfile::tempfile().map_err(|e| format!("Parquet spool: {e}"))?;
             let writer = ArrowWriter::try_new(
                 Spool {
@@ -202,14 +257,18 @@ impl GroupWriter {
                 Some(props),
             )
             .map_err(|e| e.to_string())?;
+            let (writer, groups) = writer.into_serialized_writer().map_err(|e| e.to_string())?;
             self.open = Some(OpenFile {
                 writer,
+                groups,
                 rows: 0,
                 stats: ColumnStats::default(),
+                filters: 0,
+                asked: BTreeMap::new(),
             });
         }
         let f = self.open.as_mut().expect("opened above");
-        f.writer.write(batch).map_err(|e| e.to_string())?;
+        f.encode(batch)?;
         f.rows += batch.num_rows();
         if self.target == Target::Iceberg {
             f.stats.observe(batch);
@@ -219,10 +278,9 @@ impl GroupWriter {
 
     fn flush(&mut self, group_rows: usize) -> Result<Option<Encoded>, String> {
         let f = self.open.as_mut().expect("nonempty group");
-        f.writer.flush().map_err(|e| e.to_string())?;
         let groups = f.writer.flushed_row_groups().len();
         let chunks = groups * self.schema.fields().len();
-        let payload = f.writer.bytes_written() as u128;
+        let payload = (f.writer.bytes_written() + f.filters) as u128;
         // The first real group is the probe. Limit the previous file's
         // influence to one group as the current file accumulates evidence.
         let n = group_rows as u128;
@@ -242,7 +300,7 @@ impl GroupWriter {
 
     fn close(&mut self) -> Result<Encoded, String> {
         let mut f = self.open.take().expect("close a nonempty file");
-        let payload = f.writer.bytes_written();
+        let payload = f.writer.bytes_written() + f.filters;
         let footer = f.writer.finish().map_err(|e| e.to_string())?;
         if self.target == Target::Iceberg {
             for group in footer.row_groups() {
@@ -263,11 +321,18 @@ impl GroupWriter {
         let bytes = usize::try_from(spool.metadata().map_err(|e| e.to_string())?.len())
             .map_err(|e| e.to_string())?;
         self.previous = Some((payload, f.rows));
+        let unfiltered = f
+            .asked
+            .iter()
+            .filter(|(_, (payload, kept))| !kept && *payload >= BLOOM_FILTER_MIN_PAYLOAD)
+            .map(|(&index, _)| self.schema.field(index).name().clone())
+            .collect();
         Ok(Encoded {
             spool,
             bytes,
             rows: f.rows,
             stats: f.stats,
+            unfiltered,
         })
     }
 

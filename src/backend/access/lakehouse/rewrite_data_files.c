@@ -338,6 +338,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("invalid lakehouse rewrite writer policy")));
+		lakehouse_write_notices(ws, false);
 		rc = pg_datalake_rewrite_prepare(ws, source, base, PG_GETARG_INT32(3),
 										 PG_GETARG_INT64(4), max_input, dry_run, exact,
 										 result, sizeof(result), errbuf, sizeof(errbuf));
@@ -380,6 +381,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 						 errhint("Retry with the identical source snapshot and settings to reconcile the replacement.")));
 			RESUME_CANCEL_INTERRUPTS();
 		}
+		lakehouse_write_notices(ws, true);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 	PG_FINALLY();
