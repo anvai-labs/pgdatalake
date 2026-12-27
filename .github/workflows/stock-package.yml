@@ -8,9 +8,19 @@
 # compares the two notices files with the copies in the tarball and installs
 # the tarball on a plain PostgreSQL image of the same major. The majors are
 # the lines of stock/docker/pg-images, read once for both jobs; the leg for
-# 19 exports nothing and so runs the README's default quickstart. Nothing is
-# published: the files stay with the workflow run for a few days. See
+# 19 exports nothing and so runs the README's default quickstart. A pull
+# request's run publishes nothing: the files stay with the run for a few days. See
 # "Package artifacts" in src/backend/access/lakehouse/stock/README.md.
+#
+# A manual run with the input "attest" set also signs a build provenance
+# attestation for each major's three files and then verifies it (the last
+# two jobs). That writes to the repository's public attestation store and to
+# a public transparency log. The log entry, which names the repository, this
+# workflow, the ref and the commit, cannot be removed; the stored copy can be
+# deleted from the repository's list of attestations, and "gh attestation
+# verify --repo" then no longer finds it. It never happens on a pull request:
+# both jobs require the event to be workflow_dispatch, and the signing job
+# alone holds the permissions that sign.
 name: stock-package
 
 on:
@@ -21,11 +31,23 @@ on:
       - '.github/workflows/stock-package.yml'
       - 'scripts/stock_package.sh'
       - 'scripts/test_stock_package.py'
+      - 'scripts/test_stock_package_workflow.py'
       - 'scripts/reader_conformance.py'
   workflow_dispatch:
+    inputs:
+      attest:
+        description: >-
+          Sign a public build provenance attestation for the files of each
+          major, then verify it. The public transparency-log entry cannot
+          be removed.
+        type: boolean
+        default: false
 
+# A newer run for the same ref cancels an older one, except a manual run that
+# signs: it has a group of its own, so no other run cancels it between one
+# major's signature and the next, and it cancels none.
 concurrency:
-  group: stock-package-${{ github.ref }}
+  group: stock-package-${{ github.event_name == 'workflow_dispatch' && inputs.attest == true && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -51,6 +73,9 @@ jobs:
 
       - name: The script's reading of pg-images refuses what it should
         run: python3 -B scripts/test_stock_package.py -v
+
+      - name: Workflow tripwire test
+        run: python3 -B scripts/test_stock_package_workflow.py -v
 
       - name: Read the majors from pg-images
         id: read
@@ -188,3 +213,207 @@ jobs:
           [ "${{ needs.majors.result }}" = success ] && [ "${{ needs.quickstart-major.result }}" = success ] \
               && [ "${{ needs.verify-artifacts.result }}" = success ] \
               || { echo "FAIL: majors ${{ needs.majors.result }}, quickstart-major ${{ needs.quickstart-major.result }}, verify-artifacts ${{ needs.verify-artifacts.result }}" >&2; exit 1; }
+
+  # Build provenance, on a manual run that asks for it and never on a pull
+  # request. The subjects are the three files verify-artifacts has just
+  # checked: the tarball, the source archive and SHA256SUMS of one major. The
+  # attestation says that this workflow, at this commit and ref, on a GitHub
+  # runner, produced files with these digests. It is signed with a
+  # certificate issued for this run and stored with the repository; for a
+  # public repository the signature also goes to a public transparency log.
+  # This job builds nothing, checks out nothing and runs no file of the
+  # repository or of the artifact: it downloads the run's own artifact, checks
+  # it again and signs. Its actions are named by commit, because the job's
+  # permissions are theirs too, and no expression is written into its shell.
+  # scripts/test_stock_package_workflow.py holds copies of this job, the next
+  # and verify-artifacts: change a job and its copy together.
+  attest:
+    name: attest (pg${{ matrix.major }})
+    needs: [majors, verify-artifacts]
+    if: github.event_name == 'workflow_dispatch' && inputs.attest == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
+    env:
+      MAJOR: ${{ matrix.major }}
+    steps:
+      - name: Download the package files of this major
+        # actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: stock-package-pg${{ matrix.major }}
+          path: ${{ runner.temp }}/package
+
+      - name: The files are the three verify-artifacts checked
+        run: |
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          [ "$(ls -A | grep -c .)" = 3 ] || { echo "FAIL: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; }
+          ls anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS >/dev/null || exit 1
+          # SHA256SUMS names exactly the other two files, and both match
+          sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS | sort > "$RUNNER_TEMP/summed" || exit 1
+          ls -A | grep -vx SHA256SUMS | sort > "$RUNNER_TEMP/present" || exit 1
+          cmp "$RUNNER_TEMP/summed" "$RUNNER_TEMP/present" \
+              || { echo "FAIL: SHA256SUMS does not name exactly the tarball and the source archive" >&2; exit 1; }
+          sha256sum -c --strict SHA256SUMS || exit 1
+          sha256sum ./*
+
+      - name: Attest the tarball, the source archive and SHA256SUMS
+        # actions/attest v4.2.2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            ${{ runner.temp }}/package/dist/anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz
+            ${{ runner.temp }}/package/dist/anvai-lake-fdw-*-source.zip
+            ${{ runner.temp }}/package/dist/SHA256SUMS
+
+  # The check a user of a file would make, made here against this run: each
+  # of the three files of each major has a provenance attestation in this
+  # repository's store whose certificate names exactly this workflow file at
+  # this ref, this commit and a GitHub-hosted runner. "--repo" alone would
+  # accept an attestation signed by any workflow of the repository.
+  # The step after it keeps the tarball's attestation as a file, asking the
+  # store up to five times as the first step does, and verifies the tarball
+  # from that file with the same pins. The four last steps each
+  # change one thing against that passing call and read the same file, so
+  # the store and what it answers are out of them: another workflow file as
+  # the signer, another commit, another ref, and a copy of the tarball with
+  # one byte added. Each requires the error text gh gives for that kind of
+  # refusal, so that another failure is not taken for one. For the signer
+  # and for the changed copy that is one text, "verifying with issuer",
+  # which gh gives whenever a signed attestation does not meet the signer
+  # and digest it was asked for; the commit and the ref have texts of their
+  # own. The texts are in gh's source at 2.92.0, 2.106.0 and 2.108.0, the
+  # versions read for this job, and are all gh prints when its output is not
+  # a terminal; a gh that words them otherwise fails these steps.
+  verify-attestations:
+    name: verify-attestations (pg${{ matrix.major }})
+    needs: [majors, attest]
+    if: github.event_name == 'workflow_dispatch' && inputs.attest == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MAJOR: ${{ matrix.major }}
+      IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/stock-package.yml@${{ github.ref }}
+      OTHER_IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/datalake-ci.yml@${{ github.ref }}
+    steps:
+      - name: Download the package files of this major
+        # actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: stock-package-pg${{ matrix.major }}
+          path: ${{ runner.temp }}/package
+
+      - name: Each file has an attestation from this workflow, ref and commit
+        run: |
+          cd "$RUNNER_TEMP/package/dist" || exit 1
+          [ "$(ls -A | grep -c .)" = 3 ] || { echo "FAIL: expected three files" >&2; exit 1; }
+          for f in anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS; do
+              [ -f "$f" ] || { echo "FAIL: $f is missing" >&2; exit 1; }
+              ok=no
+              # the store may take a moment to serve what was just written
+              for try in 1 2 3 4 5; do
+                  if gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+                         --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
+                         --source-digest "$GITHUB_SHA" --deny-self-hosted-runners; then
+                      ok=yes; break
+                  fi
+                  sleep 15
+              done
+              [ "$ok" = yes ] || { echo "FAIL: no attestation verifies for $f" >&2; exit 1; }
+          done
+
+      - name: The tarball's attestation, kept as a file, verifies the tarball
+        run: |
+          mkdir "$RUNNER_TEMP/kept" || exit 1
+          cd "$RUNNER_TEMP/kept" || exit 1
+          set -- "$RUNNER_TEMP"/package/dist/anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz
+          { [ "$#" = 1 ] && [ -f "$1" ]; } || { echo "FAIL: expected one tarball of this major" >&2; exit 1; }
+          cp "$1" "$RUNNER_TEMP/tarball.tar.gz" || exit 1
+          # gh writes one file named after the digest into this directory, and
+          # reports success also when it found nothing to write; the store may
+          # take a moment to serve what was just written
+          got=no
+          for try in 1 2 3 4 5; do
+              rm -f -- *.jsonl || exit 1
+              if gh attestation download "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                     && [ "$(ls -A | grep -c .)" != 0 ]; then
+                  got=yes; break
+              fi
+              sleep 15
+          done
+          [ "$got" = yes ] || { echo "FAIL: the attestation could not be downloaded" >&2; exit 1; }
+          [ "$(ls -A | grep -c .)" = 1 ] || { echo "FAIL: expected one downloaded file" >&2; exit 1; }
+          set -- *.jsonl
+          { [ "$#" = 1 ] && [ -s "$1" ]; } || { echo "FAIL: no attestation was written" >&2; exit 1; }
+          mv "$1" "$RUNNER_TEMP/attestation.jsonl" || exit 1
+          gh attestation verify "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
+              --bundle "$RUNNER_TEMP/attestation.jsonl" \
+              --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+              || { echo "FAIL: the tarball does not verify from the kept attestation" >&2; exit 1; }
+
+      - name: Another workflow file as the signer is refused
+        run: |
+          out=$(gh attestation verify "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                    --bundle "$RUNNER_TEMP/attestation.jsonl" \
+                    --cert-identity "$OTHER_IDENTITY" --source-ref "$GITHUB_REF" \
+                    --source-digest "$GITHUB_SHA" --deny-self-hosted-runners 2>&1) \
+              && { echo "FAIL: the tarball verified with another workflow file as its signer" >&2; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'verifying with issuer' \
+              || { echo "FAIL: refused, but not with gh's text for an attestation that does not meet the signer and digest asked for" >&2; exit 1; }
+          echo "refused; gh's text is the one expected for an attestation that does not meet the signer and digest asked for"
+
+      - name: Another commit is refused
+        run: |
+          out=$(gh attestation verify "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                    --bundle "$RUNNER_TEMP/attestation.jsonl" \
+                    --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
+                    --source-digest 0000000000000000000000000000000000000000 \
+                    --deny-self-hosted-runners 2>&1) \
+              && { echo "FAIL: the tarball verified with another commit as its source" >&2; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'expected SourceRepositoryDigest to be' \
+              || { echo "FAIL: refused, but not with gh's text for another commit" >&2; exit 1; }
+          echo "refused; gh's text is the one expected for another commit"
+
+      - name: Another ref is refused
+        run: |
+          out=$(gh attestation verify "$RUNNER_TEMP/tarball.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                    --bundle "$RUNNER_TEMP/attestation.jsonl" \
+                    --cert-identity "$IDENTITY" --source-ref refs/heads/no-such-ref-as-this \
+                    --source-digest "$GITHUB_SHA" --deny-self-hosted-runners 2>&1) \
+              && { echo "FAIL: the tarball verified with another ref as its source" >&2; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'expected SourceRepositoryRef to be' \
+              || { echo "FAIL: refused, but not with gh's text for another ref" >&2; exit 1; }
+          echo "refused; gh's text is the one expected for another ref"
+
+      - name: A changed copy of the tarball is refused
+        run: |
+          cp "$RUNNER_TEMP/tarball.tar.gz" "$RUNNER_TEMP/changed.tar.gz" || exit 1
+          printf x >> "$RUNNER_TEMP/changed.tar.gz" || exit 1
+          out=$(gh attestation verify "$RUNNER_TEMP/changed.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                    --bundle "$RUNNER_TEMP/attestation.jsonl" \
+                    --cert-identity "$IDENTITY" --source-ref "$GITHUB_REF" \
+                    --source-digest "$GITHUB_SHA" --deny-self-hosted-runners 2>&1) \
+              && { echo "FAIL: a changed copy of the tarball verified" >&2; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'verifying with issuer' \
+              || { echo "FAIL: refused, but not with gh's text for an attestation that does not meet the signer and digest asked for" >&2; exit 1; }
+          echo "refused; gh's text is the one expected for an attestation that does not meet the signer and digest asked for"

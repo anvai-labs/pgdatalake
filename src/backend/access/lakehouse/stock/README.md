@@ -40,7 +40,41 @@ Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens o
 
 `scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres` container of the major the tarball's name carries, that way, and creates the extension.
 
-The workflow keeps each major's directory and the two notices files with its run for seven days (the run artifact `stock-package-pg<major>`), and a second job downloads them on a clean runner, checks the tarball and the source archive against `SHA256SUMS`, compares the two notices files with the copies in the tarball and runs `verify`. A run artifact is not a release: it is readable only by a signed-in GitHub account, it expires, and it carries no signature or build provenance.
+The workflow keeps each major's directory and the two notices files with its run for seven days (the run artifact `stock-package-pg<major>`), and a second job downloads them on a clean runner, checks the tarball and the source archive against `SHA256SUMS`, compares the two notices files with the copies in the tarball and runs `verify`. A run artifact is not a release: it is readable only by a signed-in GitHub account, it expires, and on a pull request it carries no signature or build provenance.
+
+### Build provenance
+
+A manual run of the workflow with its input `attest` set signs a build provenance attestation for the three files of each major (the `attest (pg<major>)` jobs) and then verifies it (the `verify-attestations (pg<major>)` jobs). No pull request does this: both sets of jobs run only when the event is `workflow_dispatch` and the input is set, and the `attest` jobs alone hold the permissions that sign (the `verify-attestations` jobs may only read attestations). The guard keeps a pull request's run from signing by accident; it is not a barrier against someone who can push a changed workflow to this repository, and an attestation therefore says which ref and commit it was built from. No such run has been made yet, so no file has an attestation today; no manual run of this workflow has been made at all.
+
+To start one, with the GitHub CLI and the right to run workflows in this repository:
+
+```sh
+# builds, runs the quickstart and verifies the packages from a branch; signs nothing
+gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <branch>
+# the same, and then signs and verifies an attestation for each major's files
+gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <branch> -f attest=true
+```
+
+Make the first of the two first: it shows that the workflow runs from that branch before anything is signed. The second writes a public record. Its entry in the transparency log, which names this repository, the workflow file, the ref and the commit, cannot be removed. The copy in the repository's attestation store can be deleted (the repository's Actions page, "Attestations", or the REST API), and a check with `--repo` then no longer finds it. Running all jobs of such a run again builds the files again and signs their new digests under the same names and commit.
+
+What the attestation says: this workflow file, at the named commit and ref of this repository, on a GitHub-hosted runner, produced files with these SHA-256 digests. It is signed with a short-lived certificate issued to that run and kept in the repository's attestation store; because the repository is public the signature is also written to a public transparency log. To check a file, with the GitHub CLI signed in:
+
+```sh
+gh attestation verify anvai-lake-fdw-<label>-pg<major>-debian13-amd64.tar.gz \
+    --repo anvai-labs/pgdatalake \
+    --cert-identity https://github.com/anvai-labs/pgdatalake/.github/workflows/stock-package.yml@refs/heads/<branch> \
+    --source-ref refs/heads/<branch> --source-digest <commit> \
+    --deny-self-hosted-runners
+```
+
+`--repo` alone accepts an attestation signed by any workflow of the repository. `--cert-identity` requires the certificate to name exactly this workflow file at that ref (`--signer-workflow` with its documented value, which carries no ref, leaves the ref open, and before gh 2.102.0 also anything after the file name), and the other flags name the ref, the commit and a GitHub-hosted runner; the `verify-attestations` jobs use all of them, against the repository's store, for each of the three files. They then keep the tarball's attestation as a file (`gh attestation download`), verify the tarball from that file with the same flags (`--bundle`), and change one thing at a time against that call: another workflow file as the signer, another commit, another ref, and a copy of the tarball with one byte added. Each must be refused with the error text gh gives for that kind of refusal. For the signer and for the changed copy that is one text, which gh gives whenever a signed attestation does not meet the signer and the digest it was asked for; the commit and the ref have texts of their own. These four calls read the kept file, so what the store answers for a digest it does not know plays no part in them.
+
+What it does not say:
+
+- Nothing about the container image: no image is pushed or attested.
+- Nothing about what is inside the files beyond their digests. There is no SBOM; the two notices files below are what the build collects.
+- Not that the build is reproducible, and not that the sources were reviewed: it names the commit, and the job that signs downloads the files a previous job of the same run built.
+- Not that a release exists. The files are still a run artifact that expires after seven days, so an attestation outlives the file it names until a release keeps the files.
 
 Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
 
