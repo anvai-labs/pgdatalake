@@ -102,6 +102,15 @@ hold. No selector, serving hook or default change.
 
 ## Offline join work
 
+**2026-12-27 · Changed snapshots complete.** In the
+[local fixture][delta], stable sales files retained their pair counts.
+An append, replacement and removal matched independent recounts.
+The refresh read two data files across the changes against eight
+for full rebuilds. Keep the candidate limited to immutable files
+with verified scope. Real workloads and gate 2 stay frozen.
+
+[delta]: 08d-join-cardinality.md#changed-sales-snapshots
+
 **2026-12-27 · Bounded acquisition replay complete.** The
 [date-first comparison][acq] kept the exact q28 count within
 8 MiB of logical state on the existing pins. The projected
@@ -222,6 +231,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Extend the same-pin evidence of #733 only to a
+bounded local fixture. A nonzero replacement and removal test
+whether the counts can track changed inputs.
 
 2026-12-27. The owner reopened acquisition and refresh only
 for a bounded investigation. Existing traces suffice for a model.
