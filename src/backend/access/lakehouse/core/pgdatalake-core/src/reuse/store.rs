@@ -495,6 +495,9 @@ pub struct Counters {
     /// Stored metadata served without a probe, an earlier one still counting
     /// (`lakehouse.validation_max_age`).
     pub validations_skipped: u64,
+    /// Data files whose cached ranges were served without a probe, one of
+    /// some process still counting (`lakehouse.data_validation_max_age`).
+    pub data_checks_skipped: u64,
 }
 
 impl Counters {
@@ -505,6 +508,8 @@ impl Counters {
             Event::Discard => self.invalidated_discards += 1,
             Event::Denial => self.auth_failures += 1,
             Event::Skip => self.validations_skipped += 1,
+            #[cfg(feature = "host-integration")]
+            Event::SkipData => self.data_checks_skipped += 1,
         }
     }
 
@@ -522,6 +527,9 @@ impl Counters {
             validations_skipped: self
                 .validations_skipped
                 .saturating_sub(reset_at.validations_skipped),
+            data_checks_skipped: self
+                .data_checks_skipped
+                .saturating_sub(reset_at.data_checks_skipped),
         }
     }
 }
@@ -534,6 +542,8 @@ pub(crate) enum Event {
     Discard,
     Denial,
     Skip,
+    #[cfg(feature = "host-integration")]
+    SkipData,
 }
 
 #[derive(Default)]

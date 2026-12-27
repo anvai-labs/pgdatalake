@@ -17,10 +17,10 @@ const MIB: u64 = 1024 * 1024;
 /// owner holds it at a time: the harness hands it to a server, which puts
 /// it back when it stops.
 #[derive(Clone)]
-struct Table(Arc<std::sync::Mutex<Option<&'static mut [u8]>>>);
+pub(crate) struct Table(Arc<std::sync::Mutex<Option<&'static mut [u8]>>>);
 
 impl Table {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let bytes: &'static mut [u8] =
             Box::leak(vec![0; table_bytes(SLOTS).unwrap()].into_boxed_slice());
         Self(Arc::new(std::sync::Mutex::new(Some(bytes))))
@@ -47,7 +47,7 @@ fn counting_store(word: &mut [u8; 8], value: u64) {
 
 /// The owner lives in a thread-local: `start` and every `tick` run on the
 /// thread that created it.
-struct Server {
+pub(crate) struct Server {
     path: String,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -55,7 +55,7 @@ struct Server {
 
 impl Server {
     /// Start an owner under `epoch`; `None` is an owner without a budget.
-    fn start(
+    pub(crate) fn start(
         epoch: u64,
         total: u64,
         reserve: u64,
@@ -115,7 +115,7 @@ impl Server {
         server
     }
 
-    fn client(&self) -> Client {
+    pub(crate) fn client(&self) -> Client {
         Client {
             path: Some(self.path.clone().into()),
             partition: [0; 32],

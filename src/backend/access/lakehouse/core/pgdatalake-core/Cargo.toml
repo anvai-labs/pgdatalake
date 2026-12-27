@@ -8,7 +8,7 @@ license.workspace = true
 
 [features]
 default = ["host-integration"]
-host-integration = ["rustix/net", "dep:libc", "dep:anvai-io-writer"]
+host-integration = ["rustix/net", "rustix/time", "dep:libc", "dep:anvai-io-writer"]
 
 [lints]
 workspace = true

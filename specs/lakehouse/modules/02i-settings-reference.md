@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-25)* The 73 settings the fork defines when it preloads the library
+*(2026-12-25)* The 74 settings the fork defines when it preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -12,7 +12,7 @@ what it costs, is in the owning spec; the ones most often changed are in
 superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
-**In the stock package** (`anvai_lake_fdw`, PostgreSQL 19) 58 of them exist,
+**In the stock package** (`anvai_lake_fdw`, PostgreSQL 19) 59 of them exist,
 with the same defaults but two: `cte_pivot` and `cte_predicate_pushdown` are off
 there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
 `publish_database`, `publish_max_delay`, `publish_max_lag`,
@@ -20,11 +20,12 @@ there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
 `scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
-**On PostgreSQL 18** the package has 53: `table_max_age`, `nestloop_guard`,
+**On PostgreSQL 18** the package has 54: `table_max_age`, `nestloop_guard`,
 `join_count_capture`, `join_count_estimates` and `join_count_session` are not
-defined there. **On 17** it has 49: `cte_pivot`, `cte_predicate_pushdown`,
+defined there. **On 17** it has 50: `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
-`validation_max_age` exists on both, and no check is skipped there
+`validation_max_age` and `data_validation_max_age` exist on both, and no
+check is skipped there
 ([06n](06n-pg-compat.md)).
 
 **Without preloading**, in a session that ran `LOAD`, `publish_database` and
@@ -51,6 +52,7 @@ metadata, which is ten minutes at most
 | `cte_pivot` | on | on, off | user | Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3). |
 | `cte_predicate_pushdown` | on | on, off | user | Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 02). |
 | `cte_stats_hook` | on | on, off | user | Synthesize planner statistics for multiply-referenced CTE discriminator and group-key columns (planning input only — changes cost estimates, never rows). |
+| `data_validation_max_age` | 0 | 0 to 600 s | superuser | How long a check of a cached Parquet data file, by any process of this server, stands for a new one, in seconds ([spec 23](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)). |
 | `decode_batch_rows` | 1024 | 1024 to 131072 | superuser | Target rows in a Parquet decode batch for new scans. |
 | `direct_stage_max_size` | 256 MB | 0 to 1048576 kB | user | Memory a direct append may stage in the transaction before streaming rows into the writer. |
 | `disk_cache_max_bytes` | 4096 MB | 0 to 4194304 kB | superuser | Maximum private Parquet spill per backend on Linux. |

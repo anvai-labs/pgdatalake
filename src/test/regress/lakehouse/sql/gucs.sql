@@ -49,6 +49,18 @@ SHOW lakehouse.table_max_age;
 SET lakehouse.table_max_age = '601s';
 RESET lakehouse.table_max_age;
 SHOW lakehouse.table_max_age;
+-- how long another process's check of a data file counts (spec 23 §6): off,
+-- and only a superuser's to turn on
+SHOW lakehouse.data_validation_max_age;
+SET lakehouse.data_validation_max_age = '5min';
+SHOW lakehouse.data_validation_max_age;
+SET lakehouse.data_validation_max_age = '601s';
+RESET lakehouse.data_validation_max_age;
+CREATE ROLE regress_gucs_reader;
+SET ROLE regress_gucs_reader;
+SET lakehouse.data_validation_max_age = 1;
+RESET ROLE;
+DROP ROLE regress_gucs_reader;
 -- table lookups one statement has in flight at once (spec 23 §4); 1 asks one
 -- after another
 SHOW lakehouse.catalog_concurrency;

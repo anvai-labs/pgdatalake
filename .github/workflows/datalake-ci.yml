@@ -502,6 +502,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py
           python3 src/test/lakehouse/fixtures/table-answers-check.py
           python3 src/test/lakehouse/fixtures/table-answers-other-engine-check.py
+          python3 src/test/lakehouse/fixtures/data-age-check.py
           python3 src/test/lakehouse/fixtures/fdw-file-open-admission-check.py --bindir "$pg_bin" \
             --module "$("$pg_bin/pg_config" --pkglibdir)/lakehouse.so" --server-limit 6
           python3 src/test/lakehouse/fixtures/fdw-distinct-check.py --bindir "$pg_bin" \
@@ -773,6 +774,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/writer-options-check.py
           python3 src/test/lakehouse/fixtures/file-inventory-check.py
           python3 src/test/lakehouse/fixtures/table-answers-other-engine-check.py --stock
+          python3 src/test/lakehouse/fixtures/data-age-check.py
           python3 src/test/lakehouse/fixtures/stock-fdw-check.py --receipt "$RUNNER_TEMP/stock-reader.json"
           python3 src/test/lakehouse/fixtures/stock-pivot-check.py
           PGOPTIONS='-c session_preload_libraries=anvai_lake_fdw' \
@@ -903,6 +905,8 @@ jobs:
           python3 $fixtures/file-inventory-check.py
           # on this major: only that no table answer is kept and the setting does not exist
           python3 $fixtures/table-answers-other-engine-check.py --stock
+          # on this major: only that the setting saves nothing
+          python3 $fixtures/data-age-check.py
           # no receipt: the stock reader receipt contract names PostgreSQL 19
           python3 $fixtures/stock-fdw-check.py
           python3 $fixtures/stock-pivot-check.py
@@ -997,6 +1001,8 @@ jobs:
           python3 $fixtures/file-inventory-check.py
           # on this major: only that no table answer is kept and the setting does not exist
           python3 $fixtures/table-answers-other-engine-check.py --stock
+          # on this major: only that the setting saves nothing
+          python3 $fixtures/data-age-check.py
           # no receipt: the stock reader receipt contract names PostgreSQL 19
           python3 $fixtures/stock-fdw-check.py
           python3 $fixtures/stock-pivot-check.py

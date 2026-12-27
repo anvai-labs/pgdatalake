@@ -250,6 +250,8 @@ timeline
   *(2026-12-24)* For stored, uniquely named `metadata.json` and manifests alone, a decision the provider
   made within `lakehouse.validation_max_age` stands for a new one, by the
   owner's decision of 2026-12-22 (the Superseded section). Manifest lists and data files keep I1.
+  *(2026-12-27)* Data files too depart from it where a superuser sets
+  `lakehouse.data_validation_max_age`, off by default ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 - **I2 (planner neutrality)**: cache/reuse changes are execution-level
   only — they never alter plans, rows, or results. Exact result digests
   must be identical across configs.
@@ -1713,6 +1715,8 @@ counts at SF10 depend on file layout, projection, repeated opens and executor
 demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
+
+2026-12-27 · I1 held for data files at any setting until this date. It holds by default; a superuser's `lakehouse.data_validation_max_age` lets a check by any process of the server stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)). Manifest lists keep it at any setting.
 
 2026-12-24 · I1 held for every object until this date. `lakehouse.validation_max_age` now lets a check of stored, uniquely named `metadata.json` and manifests stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)). With the setting at zero, and for manifest lists and data files at any setting, I1 is as it was.
 
