@@ -8,6 +8,60 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## Extension 0.15 (December 2026)
+
+- **A restored database had lost the settings in its tables' rows.** What
+  `lakehouse.set_table_option` sets was not in a dump until 0.15, and nothing
+  said so after the restore. A table that was staged by its row follows the
+  session's `lakehouse.write_mode` again, by default `cow`: an `INSERT` goes
+  straight to the lake. A table with `auto_publish` in its row is not
+  published by the worker. Table options (`WITH`, `ALTER TABLE ... SET`) were
+  always in the dump.
+  - *If you have restored a dump from 0.11 to 0.14*, the settings are not in
+    it. Read them in the database it was taken from (`SELECT relid::regclass,
+    * FROM lakehouse.managed_tables`) or in the scripts that set them, and set
+    them again with `lakehouse.set_table_option`, `write_mode` first and
+    before the next write. A table made staged that has rows in the lake
+    needs `lakehouse.adopt_base` as well (0.13 below). Rows that were written
+    in the meantime are in the lake and need nothing. Rows that wait in a
+    staged table are published by `lakehouse.publish_table('t')`, or by the
+    worker once `auto_publish` is set.
+  - *From 0.15* a dump with data carries them, and
+    `lakehouse.reattach_dumped_tables()` sets them again, as does
+    `lakehouse.attach_table` by hand with the same remote table name. Update
+    the extension before you take the dump: the update takes over what the
+    rows hold.
+  - *`pg_dump --schema-only` carries none of this*, neither the settings nor
+    the tables' identities: both are rows of the extension's tables. Nor does a
+    dump of chosen schemas or tables (`-n`, `-t`), unless it names the
+    extension too (`-n public -e lakehouse`). Such a dump has no servers
+    either: create them, with their user mappings, before the re-attachment.
+    To leave out only the rows of managed tables, name those tables with
+    `--exclude-table-data`.
+- **After the restore, adopt the base of each staged table.** A table that its
+  row makes staged comes back staged, and it reads none of the lake's rows
+  until `SELECT lakehouse.adopt_base('t')`. The call warns for each such
+  table. Before 0.15 such a table came back in the `cow` mode and read them.
+- **A setting that cannot be restored stops the call (0.15).** Where the
+  restoring version refuses a value or does not know the setting,
+  `reattach_dumped_tables()` fails and attaches no table. The error names the
+  table and the setting, and its hint has the statement that takes it out.
+  This happens to a `parquet_bloom_columns` that names a column
+  dropped since, or given a type that the filter does not take.
+- **Restore into 0.15 or later.** In a database whose extension is older the
+  records of the tables' identities are refused with an error (`column
+  "settings" ... does not exist`): run `ALTER EXTENSION lakehouse UPDATE`
+  before you restore.
+- **Privileges (0.15).** A role that calls `lakehouse.attach_table` without
+  owning the extension needs `SELECT` on the whole of
+  `lakehouse.managed_tables` and `lakehouse.managed_table_attachments`,
+  beside `INSERT` and `UPDATE`; grants on single columns no longer do. Where
+  the table's record has settings to restore, the role must own the table.
+- **An older library beside the 0.15 SQL** re-attaches tables without their
+  settings and says nothing. `lakehouse.attach_table` by hand then sets them.
+  Do that before any `lakehouse.set_table_option` on the table, which would
+  write the record anew from the row and lose the others.
+
 ## Extension 0.14 (December 2026)
 
 - **Bloom filters by table option (0.14).** `parquet_bloom_columns` names the
@@ -70,8 +124,7 @@ describe each behaviour in full.
   mode in either way (`0A000`, "this transaction has changed"): commit or
   roll back, then change the mode. An `ALTER TABLE` with several `SET` lists
   is checked list by list: give a new table its `table`, `endpoint` and
-  `warehouse` in one list. A
-  schema dump does not carry the value.
+  `warehouse` in one list. A dump carries the value since 0.15.
 - **Put `lakehouse` in `shared_preload_libraries`.** The checks of the options
   above hold in every session. Those of the other `ALTER TABLE` commands do
   not hold until a session has loaded the library, which it does when it
@@ -349,4 +402,4 @@ Install the new library on every server and standby, restart them, then run
   `publish_max_delay`, `publish_target_bytes`, `target_file_size`,
   `parquet_compression`, `parquet_row_group_size` and
   `parquet_row_group_rows` in the table's row. A table option of the same name
-  wins. A schema dump does not carry these values.
+  wins. A dump carries these values since 0.15.

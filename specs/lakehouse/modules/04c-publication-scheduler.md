@@ -112,10 +112,11 @@ fails on it in the trigger that guards its row.
 
 The row holds the six writer options too (extension 0.12, the two for Bloom
 filters 0.14,
-[doc 02](../02-sql-surface.md)). Not done: a
-logical dump does not carry the row's values (`lakehouse.managed_table_attachments`
-holds the identity only). *(2026-12-27: `write_mode` has its value in the row
-since extension 0.13, as the list above says.)* A library newer than the
+[doc 02](../02-sql-surface.md)), and `write_mode` since 0.13, as the list
+above says. A logical dump with data carries the row's values since extension 0.15
+([module 03](03-managed-visibility.md#logical-dump-and-restore-2026-12-09-probed)).
+*(Superseded 2026-12-27: it did not carry them, and after a restore a table
+with `auto_publish` in its row was not drained.)* A library newer than the
 extension finds no such columns and reads every table as "not set".
 
 The two options on a server are for the managed tables attached to it. A
@@ -154,6 +155,10 @@ wider range of the instance's settings. Before going back to one:
   alone then follows each session's `lakehouse.write_mode`, and a session in
   `cow` mode does not read the rows that wait unpublished. Before going back, publish such a table or
   give it the option (`ALTER TABLE ... SET (write_mode = 'staged')`).
+- **Settings in a dump (0.15).** A library older than 0.15 re-attaches
+  restored tables without their settings and without a message. Restore with
+  the newer library, or attach by hand with `lakehouse.attach_table`, which is
+  SQL and sets them.
 
 An option changes the next cycle. An instance value follows a configuration
 reload.
