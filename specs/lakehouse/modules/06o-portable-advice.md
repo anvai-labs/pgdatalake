@@ -73,7 +73,7 @@ separately. A skipped scan can still issue requests. The
 [offline checks](../../../scripts/perf/test_grouped_guard.py) cover host
 declines and reconcile the observations. The [composition test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)
 uses [v1](06l-scan-controls.md#rust-evidence-v1) for a synthetic physical
-scan and `work::estimate` for host-supplied physical passes. It verifies
+scan and the core conversion for host-supplied physical passes. It checks
 the units and the fallback to unknown. The PostgreSQL controls record
 statement totals and cannot by themselves supply that pass breakdown.
 The [held-out control](08f-shadow-estimates.md#held-out-grouped-consumer-counts)
@@ -89,11 +89,27 @@ remains open.
 
 Each field defaults to `Unknown`. A `Known` count represents a supplied
 value or computed estimate, with no implied confidence. An unknown pass
-count leaves all fields unknown. Zero passes give seven known zeroes.
+count leaves all fields unknown. Zero passes give six known zeroes.
 One pass ignores all repeat fields. For a used dimension, a known
 `Overflow` in either nonnegative term takes precedence over missing
 evidence in the other. Otherwise missing evidence propagates. Both
 multiplication and addition check the unsigned 64-bit limit.
+
+### Observations to cumulative work
+
+The core function `scan_work::physical_work` connects the contracts
+and planning crates. Keep the planning crate free of dependencies.
+The caller verifies authorization, freshness, pass attribution and a stable
+repeat pattern. Require the verified target and a complete v1 scope
+match. Missing clearance or a scope mismatch yields no estimate.
+
+Convert exact observed requests, fetched bytes and decoded rows in
+their own units. Keep bounds in the evidence. Manifest measures and
+bounds supply no point observation. Decoded rows establish neither
+decoded bytes nor rows inspected or emitted. Keep host spool reads
+and writes outside scan work. The composition tests above cover
+a buffered producer, cached repeats, absent fields and overflow.
+No executor calls this conversion.
 
 ## Historical control check
 
@@ -106,11 +122,8 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
 
 ## Technical debt
 
-- Test the host work mapping with its first caller. Only map exact
-  requests and fetched bytes with matching scope, coverage, units and
-  pass attribution. Keep directional bounds in v1 and mark the point
-  estimate unknown. Decoded rows supply neither bytes nor rows
-  inspected. Keep spool work and consumer loop counts in the host.
+- Validate pass attribution with the first host adapter. A scoped
+  observation alone cannot distinguish a repeat from a spool read.
 
 - TD1, step 2. Do not derive fetched bytes from file size or requests
   from file count. Test unknowns and explicit lower and upper bounds.
@@ -126,6 +139,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Replace the two temporary I/O fields in `Work` with a
+decoded row count. Scan observations can report decoded rows directly.
+Only the host can attribute spool I/O to buffered consumers.
 
 2026-12-27. Split step 2 because the typed contract alone did not
 produce evidence. Require an informative shadow case in addition
