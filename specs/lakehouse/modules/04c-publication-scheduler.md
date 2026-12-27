@@ -558,9 +558,11 @@ The two other sessions that share it reported that none of their builds,
 tests or server loads was running, one at 17:52:38 UTC and the other at
 17:53 UTC (its second is not recorded), and the owner reported having
 paused an agent that takes no reservations. The reserving session set its
-quiet marker at 17:53:17 UTC, after both reports had arrived; that is the
-reservation's start. The timed part ran from 17:53:22 to 18:13:36 UTC, the
-first run until 18:03:30 and the second from then, and the release was sent
+quiet marker at 17:53:17 UTC, by its own account after both reports had
+arrived, and counts the reservation from then; it is also the session that
+grants reservations, and no separate time of a grant is recorded. The timed
+part ran from 17:53:22 to 18:13:36 UTC, the first run until 18:03:30 and the
+second from then, and the release was sent
 at about 18:14 UTC (its second is not recorded). The receipt files hold
 `started_utc` only; the drill has no fields for a reservation or for what
 else ran, so both are recorded here.
@@ -576,7 +578,7 @@ the first run, and not again before the second:
   the second. It was 2.0 or more in one sample, the first (2.29, the tail
   of work before the run), and 1.0 or more in 9 of the 122: the first eight
   of the first run and one of the second.
-- The one-minute load rose by 0.3 to 0.7 from one sample to the next seven
+- The one-minute load rose by 0.31 to 0.67 from one sample to the next seven
   times, three in the first run and four in the second (the largest from
   0.29 to 0.96); the cause is not recorded.
 - The side log cannot show everything
