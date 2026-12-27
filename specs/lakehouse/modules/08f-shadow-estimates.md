@@ -114,6 +114,69 @@ and custom uses, client time and origin I/O. Keep sample order and the
 position of conflicts in this synthetic workload. Do not log real bindings
 or infer the plan chosen from the number of planner calls.
 
+### Held-out grouped consumer counts
+
+The [PG19 control](../../../scripts/perf/grouped_selectivity.py) asks
+whether a new pair of parameters can reuse two separate filter counts.
+Only this synthetic host certifies that neither parameter affects the
+materialized producer and that each complete unary filter depends on
+just its own slot. A change to the sibling slot then leaves that
+consumer's passing set unchanged. This is a separate experiment. The
+full-binding rule for whole observations above still applies.
+
+Use two executions in one prepared statement, transaction, role,
+foreign relation, pinned snapshot and reader profile. Keep template,
+alias, output and exact typed value fixed for the consumer being reused.
+The relation OID identifies only the transaction-local fixture. Require
+both scans to drain once, the same nonzero group count, a unique
+non-null key, a strict key-only inner join and consistent counts across
+aliases. Decline missing terms, partial passes, inconsistent evidence
+and uncertified dependencies. A binding in the producer, an extra
+predicate or a changed visibility scope invalidates this proof. This
+fixture does not recognize arbitrary SQL.
+
+For each pin, template and forced plan mode, train on the ordered pairs
+(0, 1) and (1, 0). Freeze both observations and forecast (0, 0) and
+(1, 1) before each EXECUTE. The arguments to the statement are reversed
+and the middle slot is unused. Send only counts and fresh output and
+equality ordinals to [06f](06f-portable-planning.md#strict-equality-filters-on-grouped-outputs).
+Never feed back join labels. Verify both consumer counts and the sorted
+result multiset against the native ungrouped source, one row per key.
+
+[Isolated PG19 FDW observations](fixtures/tpcds-hotspots/stock-grouped-selectivity.json)
+on 27 December 2026 used the build matching `e3035673f143`, dynamic
+statistics after setup ANALYZE on pin 501, statement reuse, serial hash
+joins, JIT off and 8 MiB work memory. Pin 502 replaced the data without
+a second ANALYZE. Both forced generic and forced custom modes produced
+the same counts. PostgreSQL planned 20 rows per consumer and one joined
+row on all 24 holdouts. Both consumer forecasts matched on all 24.
+
+| Outputs | Pin | Actual join rows in holdout order | Forecast in holdout order |
+|---|---:|---:|---|
+| Same, uniform | 501 | 2,048 / 2,048 | 2,048 / 2,048 |
+| Same, uniform | 502 | 1,024 / 1,024 | 1,024 / 1,024 |
+| Same, first 1,024 keys assigned to class 1 | 501 | 1,536 / 2,560 | 1,536 / 2,560 |
+| Same, first 1,024 keys assigned to class 1 | 502 | 768 / 1,792 | 768 / 1,792 |
+| Different | 501 | 32 / 32 | 0–64 each |
+| Different | 502 | 32 / 0 | 0–64 each |
+
+For the same output both training joins were empty. For different
+outputs on 502 both holdouts had 1,024 and 64 surviving keys out of
+4,096. Independence predicts 16 in both cases. Keep the interval until
+there is joint evidence.
+
+To reproduce, run `python3 -B scripts/perf/grouped_selectivity.py` in
+the [disposable fixture environment](fixtures/tpcds-hotspots/stock-grouped-guard.md)
+with auto_explain available. The TAP diagnostic records each EXECUTE.
+Across 48 executions the loopback origin served 48 catalog GETs, 486
+object GETs, zero HEAD or LIST requests and 1,524,764 object body bytes.
+Setup separately used three catalog GETs and 14 object GETs for 35,643
+object bytes. These counts describe unchanged queries. Even with
+per-node timing off, auto_explain includes a statement duration in
+each notice. The fixture discards it when extracting the plan. The
+receipt contains no timings, cloud resource shape or rates. No speedup,
+request savings or cost comparison follows.
+
 ### From scan evidence to repeated work
 
 The [offline test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)
