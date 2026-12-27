@@ -144,6 +144,24 @@ def current_of(c):
             for change in ("DELETE FROM st", "UPDATE st SET f = 77"):
                 writes.expect_error(c.db, f"BEGIN; DECLARE c CURSOR FOR SELECT {columns} FROM st; {move}; "
                                     f"{change} WHERE CURRENT OF c", "0A000", "cannot be looked up by its ctid")
+    # Also on a row that is not published yet. Its ctid is one that PostgreSQL takes for valid.
+    for columns in ("*", "score", "ctid, score"):
+        for change in ("DELETE FROM st", "UPDATE st SET f = 77"):
+            writes.expect_error(c.db, "BEGIN; INSERT INTO st (score) VALUES (-1); DECLARE c CURSOR FOR "
+                                f"SELECT {columns} FROM st WHERE score = -1; FETCH 1 FROM c; {change} WHERE CURRENT OF c",
+                                "0A000", "cannot be looked up by its ctid")
+    assert c.sql("BEGIN; INSERT INTO st (score) VALUES (-1); SELECT ctid FROM st WHERE score = -1; ROLLBACK") == "(4294967295,2)"
+    # Core also wants a valid ctid for a row trigger, here of a committed row
+    c.sql("CREATE TABLE unpublished(a int) USING lakehouse WITH (write_mode = 'staged'); "
+          f"SELECT lakehouse.attach_table('unpublished', '{c.db}.unpublished', 'fdwcat'); "
+          "INSERT INTO unpublished SELECT generate_series(1, 20000); "
+          "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN OLD; END'; "
+          "CREATE TRIGGER keep BEFORE DELETE ON unpublished FOR EACH ROW EXECUTE FUNCTION keep()")
+    writes.expect_error(c.db, "DELETE FROM unpublished WHERE a = 1", "0A000", "row locking")
+    # ANALYZE keeps the order of such rows, also in a sample
+    c.sql("SET default_statistics_target = 10; ANALYZE unpublished")
+    assert float(c.sql("SELECT correlation FROM pg_stats WHERE tablename = 'unpublished'")) > 0.99
+    c.sql("DROP TABLE unpublished; DROP FUNCTION keep()")
     # A new row has no ctid, and does not show that of the row it was read from.
     c.sql("CREATE TABLE parts(score bigint, label text) PARTITION BY RANGE (score); "
           "CREATE TABLE part PARTITION OF parts FOR VALUES FROM (0) TO (10000) USING lakehouse WITH (write_mode = 'staged'); "

@@ -24,8 +24,8 @@ lakehouse_encode_tid(ItemPointer tid, uint64 task_idx, uint64 rowidx)
 	{
 		/*
 		 * Carry the row through ordinary scans. The nonzero offset satisfies
-		 * executor ItemPointerIsValid checks and distinguishes this from the
-		 * invalid TID of a staged row. The reserved block cannot be decoded.
+		 * executor ItemPointerIsValid checks. The reserved block cannot be
+		 * decoded.
 		 */
 		ItemPointerSet(tid, InvalidBlockNumber, FirstOffsetNumber);
 		return;
@@ -47,6 +47,26 @@ lakehouse_decode_tid(const ItemPointerData *tid, uint64 *task_idx, uint64 *rowid
 	*rowidx = (uint64) (blk % MaxOffsetNumber) * LAKEHOUSE_TID_ROWS_PER_BLOCK +
 		(off - 1);
 	return true;
+}
+
+/*
+ * A row that no published file has yet carries this TID. It is in the
+ * reserved block too, and valid for the executor: WHERE CURRENT OF asserts
+ * that the row of its cursor has a valid one.
+ */
+#define LAKEHOUSE_UNPUBLISHED_OFFSET (FirstOffsetNumber + 1)
+
+static inline void
+lakehouse_set_unpublished_tid(ItemPointer tid)
+{
+	ItemPointerSet(tid, InvalidBlockNumber, LAKEHOUSE_UNPUBLISHED_OFFSET);
+}
+
+static inline bool
+lakehouse_tid_is_unpublished(const ItemPointerData *tid)
+{
+	return ItemPointerGetBlockNumberNoCheck(tid) == InvalidBlockNumber &&
+		ItemPointerGetOffsetNumberNoCheck(tid) == LAKEHOUSE_UNPUBLISHED_OFFSET;
 }
 
 #endif							/* LAKEHOUSE_TID_H */
