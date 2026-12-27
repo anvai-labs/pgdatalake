@@ -182,7 +182,62 @@ No monetary comparison. The pilot lacks complete launch intervals,
 allocated vCPU and memory, dated regional rates, GET, HEAD and LIST
 attempt coverage, and storage and network charges.
 
+## Planning inventory for offline join work
+
+**2026-12-27 · Local runtime evidence.** Which plans show direct
+joins like the six pilot edges? Does backend reuse change estimates?
+The owner confirmed a planning-only reservation on the LAN query
+and storage machines from 18:59 to 19:44 UTC. Released at 19:02:54
+UTC. Other processes observed on the query machine included PostgreSQL,
+Docker, Trino, a runner listener and agents. Garage and Lakekeeper
+served the fixture. No idle or cold cache assumption.
+
+Build the Linux fork as for the pilot. The first line below is the
+source Git commit ID. The next three are SHA-256 digests of the module,
+private reference inventory and sweep receipt, in that order.
+
+```text
+ca6a105917bf8b2afeb7ebc4c4457fcd50cbd5d0
+e2d486c22d4bbcaae1bfaf6b059d6234d0610211efc63eda483e57632ba1d993
+6514cff197108404eb335ecf9e45cd3cd341af9ec3ca1167c29733a547e1253d
+84b6867e4f5e6e132963cb126c427df62c639f25f2b2029e607cf16977cace34
+```
+
+Repeat the pilot inventory checks with all 24 bindings. The six
+archived pins matched. Pin the other 18 at their current snapshots.
+The reference inventory matched again after planning. In total,
+330 files and 191496668 physical rows. Use fresh attachments without
+ANALYZE. Run the [plan pass][plan] with capture, dynamic statistics,
+scale one, guard on, 64 MB work memory, no parallel workers per
+Gather, JIT off, reader cache off and join key pruning off. Retain
+statement reuse and catalog config caching. Each file used a fresh
+backend then the shared backend. Keep the ordering fixed.
+
+| Backends | Plans | Table loads | Logical origin reads | Body bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 103 fresh | 103 | 505 | 1874 | 12430426 |
+| One reused | 103 | 24 | 82 | 407957 |
+
+All 103 pairs had identical JSON Plan objects. Each pass covered
+88 shapes, 776 foreign scan nodes and 35 nested loops across 17
+statements. In each pass 87 statements contained 157 candidate
+joins in total, including all six pilot edges. Count serial inner
+hash joins without a join or output filter. Require an unfiltered
+foreign scan and a Hash over a filtered foreign scan, both leaves.
+Match only a single printed equality between simple alias-qualified
+columns in probe then build order. This structural count establishes
+neither field identity nor strict operator semantics.
+
+Keep these estimates separate from the analyzed pilot. No benchmark
+SQL execution, actual rows, timing comparison or price claim here.
+The counters exclude HTTP attempt coverage. Launch intervals,
+resource allocations, rates and storage and network charges are
+unpriced. Retain both plan indexes privately. No training labels.
+
 ## Transfer checks
+
+**Deferred.** The offline 08d gate 1 work authorizes no model fitting,
+timed sweep, spec 19 selector, external workload or serving change.
 
 Use all statements for coverage. Freeze whole template families
 before fitting. Keep 54 and 68 reserved under [08d][gates]. Avoid
