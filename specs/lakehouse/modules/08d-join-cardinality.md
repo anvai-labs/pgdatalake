@@ -171,7 +171,7 @@ grouped fixtures
 remain available for replay.
 
 Gate 2, planner integration, real key mapping, runtime evidence collection,
-acquisition cost, and CPU and memory qualification stay frozen until
+live acquisition, and CPU and memory qualification stay frozen until
 the owner names them. With no second consumer identified, the
 [placement decision][place] is PostgreSQL replay support (#729).
 The gates below describe dependencies. Closure qualifies only the
@@ -240,7 +240,8 @@ counts span different observed exposure outcomes, leave the plan
 decision unresolved. The tested counts do not locate the switch
 point. The comparison ends this work even on refusal.
 
-Acquisition cost and refresh economics remain deferred under #726.
+The later [bounded replay](#bounded-acquisition-and-refresh)
+covers modeled acquisition and one same-pin refresh only.
 Independent layouts and reuse across queries remain unqualified.
 PostgreSQL planner integration stays frozen. Exit does not start
 gate 2.
@@ -414,11 +415,96 @@ charges and rates are unavailable.
 [q28-code]: ../../../scripts/perf/q28_overlap.py
 [q28-tests]: ../../../scripts/perf/test_q28_overlap.py
 
+### Bounded acquisition and refresh
+
+**2026-12-27 · Owner-authorized offline replay, complete.** Can
+the [same edge](#sf10-q28-filtered-overlap) retain exact bounds
+within 8 MiB of logical state and reduce projected body bytes?
+Stop after one date-first replay and one missing contribution on
+the same verified pins. Keep the 18 million input row and one
+million pair limits. Abstain on incomplete coverage, incompatible
+traces, inconsistent refresh or budget failure.
+
+| Acquisition | Ranges | Body bytes | Logical payload |
+| --- | ---: | ---: | ---: |
+| Full projections (#730) | 248 | 81011251 | 42020240 |
+| Date first, modeled | 188 | 51911955 | 6159736 |
+| One file refresh, modeled | 4 | 1117501 | reuse date-first state |
+
+**Both replay counts were 12, with bounds [12, 12].** The
+[receipt][acq] links the two source records by digest. The
+date-first model removes 60 ranges and 35.9% of body bytes.
+The byte reduction depends on file layout. If every file has
+a qualifying date, the model removes no ranges.
+
+#### How to reproduce the comparison
+
+Use the private ordered vectors and range traces of #727 and
+#730. Before replay verify authorization, UUIDs, snapshot IDs,
+schema, field IDs, inventory hashes, vector hashes, file order,
+counts, signed 64-bit types and absence of deletes as above.
+Match every catalog date vector including NULLs and row order.
+Across all 55 single-row-group files the footer and date ranges
+from #727 matched the first two ranges from #730 exactly.
+Verification itself read the full local inputs. No new remote
+work or timed execution was performed.
+
+Call [acquire][acq-code] with the date and returns triples above
+and physical row counts including each catalog file's size in rows.
+Keep the 28 recorded ranges for dates and returns. Build exact
+return frequencies by complete customer and item key on the
+selected dates. For each catalog file supply both range sequences
+(offset, length), a date loader and an aligned customer and item
+loader. Only 25 files had any selected date. Charge their two
+extra key ranges once, assuming the footer and dates stay available.
+Each eligible sale contributes the return frequency for its key.
+Retain one pair count per file, including known zeros.
+
+Charge eight bytes per date key in both models and 24 per distinct
+composite key including its frequency. For 214 dates, #730 needs
+1750772 such entries under this accounting. The alternative keeps
+256566 entries and 55 eight-byte counts. The budget excludes
+scope, indexing, working memory and serialization overhead. Neither
+payload is a resident memory measurement.
+
+Invalidate the contribution with the most modeled body bytes
+(first in inventory order for ties). Reload only that file's
+projections, replace its count and require the total to agree.
+This tests recovery on unchanged inputs. Any scope change requires
+fresh evidence. There is no proof of reuse across snapshots.
+
+#### Decision
+
+Keep date-first acquisition as a candidate for selective layouts.
+Do not introduce a summary cache on this evidence. For repeated
+identical requests an authorized final count takes eight value
+bytes plus its scope. With one acquisition and N such uses,
+modeled body bytes per use are 51911955 / N. A complete already
+required pass could supply those inputs without a separate read
+only if coverage and authorization match. No scan or ANALYZE
+integration was exercised. A future restart would need to show
+whether a verified file delta justifies retaining the larger state.
+
+[Tests][acq-test] cover refusal, multiplicity, skipped key loads
+and the aggregate checks. The model excludes metadata discovery,
+retries and cache effects. No latency, resource or money claim
+follows. Launch intervals, resource shapes, full request attempts,
+rates, network and storage charges are unavailable.
+
+[acq]: fixtures/sf10-q28-acquisition.json
+[acq-code]: ../../../scripts/perf/q28_acquisition.py
+[acq-test]: ../../../scripts/perf/test_q28_acquisition.py
+
 [Previous hotspot findings](08c-tpcds-hotspots.md) ·
 [Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-27. Narrow the #726 acquisition freeze for the owner's
+bounded investigation. The existing traces permit an offline test
+of selective file reads. It ends after the same-pin refresh.
+Live collection, integration and changed pins remain outside it.
 
 2026-12-27. End the single active stream from #726. The final
 comparison required by #728 is recorded. No further cases or

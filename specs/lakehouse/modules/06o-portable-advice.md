@@ -102,6 +102,15 @@ hold. No selector, serving hook or default change.
 
 ## Offline join work
 
+**2026-12-27 · Bounded acquisition replay complete.** The
+[date-first comparison][acq] kept the exact q28 count within
+8 MiB of logical state on the existing pins. The projected
+traffic reduction depends on clustering. One missing file count
+was rebuilt offline. Reusing the final scoped count alone needs
+less state for identical requests. No cache or planner change.
+
+[acq]: 08d-join-cardinality.md#bounded-acquisition-and-refresh
+
 **2026-12-27 · Closed.** [08d gate 1][exit] ended with the
 [SF10 q28 overlap][final]. Exact summaries and a separate SQL
 join each yielded 12 pairs. Nearly every complete key was unique.
@@ -213,6 +222,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. The owner reopened acquisition and refresh only
+for a bounded investigation. Existing traces suffice for a model.
+The replay ends here with live economics still unqualified.
 
 2026-12-27. Close the one remaining comparison from #728. The
 verified overlap resolves the count on these pins only.

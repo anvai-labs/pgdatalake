@@ -241,6 +241,15 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-27 · Bounded acquisition and refresh.** The owner
+authorized a narrow follow-up to #730. The [offline replay][acq]
+recovered the same count with fewer modeled range reads and
+rebuilt one file contribution. This finishes the investigation.
+Keep gate 2, live acquisition, changed-snapshot reuse and
+cross-engine work frozen. Release criteria stay unchanged.
+
+[acq]: modules/08d-join-cardinality.md#bounded-acquisition-and-refresh
+
 **2026-12-27 · Owner decision.** Of the [06f projections](modules/06f-portable-planning.md#filtered-references-to-a-grouped-producer),
 only the producer group count feeds the hash-versus-sort assessment.
 The later membership and overlap diagnostics never affected that choice.
@@ -251,7 +260,7 @@ it serves.** The owner closed the grouped experiment at #724.
 counted 12 filtered pairs by both methods. The full summaries kept
 nearly one entry per complete row. No cardinality stream remains
 active under this restart. Gate 2, planner integration,
-real key mapping, runtime evidence collection, acquisition cost, and CPU
+real key mapping, runtime evidence collection, live acquisition and CPU
 and memory qualification stay frozen until the owner names them.
 Keep the [grouped fixtures](modules/06o-grouped-controls.md)
 for replay only. No second consumer was identified. Move
@@ -509,6 +518,10 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. Allow one offline acquisition and refresh replay
+after #730. The date and composite projections share a verified
+inventory. This exception ends with the replay.
 
 2026-12-27. The offline gate 1 restart ends at the bounded q28
 comparison required by #728. Exact coverage resolved that edge.

@@ -1,0 +1,28 @@
+{
+  "python": "3.12.16",
+  "arrow": "27.0.0",
+  "probe_sha256": "fb58cf76d7fbe2df6f77930737c24ffbb74eb142c8f8cdae7895dc6ff7db902b",
+  "sources": {
+    "sf10-catalog-sample.json": "6a479e2d7e676640cb742ed634fd12c9b957eff1d6b992e901588b1325833726",
+    "sf10-q28-overlap.json": "ec29605ae9ca8b8eb98c339c5d1055b993982365b3dece7b2ae192f82a3a42bb"
+  },
+  "logical_budget": 8388608,
+  "result": {
+    "bounds": [
+      12,
+      12
+    ],
+    "payload": 6159736,
+    "eligible": 25,
+    "catalog_ranges": 160,
+    "catalog_bytes": 28094022,
+    "extra_bytes": 24203330,
+    "avoided_bytes": 29099296,
+    "max_refresh_bytes": 1117501,
+    "refresh_ranges": 4,
+    "refresh_bounds": [
+      12,
+      12
+    ]
+  }
+}
