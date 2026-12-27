@@ -241,11 +241,19 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-27 · Changed-snapshot experiment complete.** The owner
+authorized the [local file changes][delta] after #733. Exact
+counts survived three sales inventory changes with fixed build
+inputs. This closes the exception. Production reuse, live tests,
+gate 2 and cross-engine work stay frozen.
+
+[delta]: modules/08d-join-cardinality.md#changed-sales-snapshots
+
 **2026-12-27 · Bounded acquisition and refresh.** The owner
 authorized a narrow follow-up to #730. The [offline replay][acq]
 recovered the same count with fewer modeled range reads and
 rebuilt one file contribution. This finishes the investigation.
-Keep gate 2, live acquisition, changed-snapshot reuse and
+Keep gate 2, live acquisition, production snapshot reuse and
 cross-engine work frozen. Release criteria stay unchanged.
 
 [acq]: modules/08d-join-cardinality.md#bounded-acquisition-and-refresh
@@ -518,6 +526,10 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. Allow a bounded local test of changed snapshots
+after #733. Recovering a missing count on unchanged inputs did
+not establish whether reuse survives file changes.
 
 2026-12-27. Allow one offline acquisition and refresh replay
 after #730. The date and composite projections share a verified

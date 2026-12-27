@@ -471,7 +471,8 @@ Invalidate the contribution with the most modeled body bytes
 (first in inventory order for ties). Reload only that file's
 projections, replace its count and require the total to agree.
 This tests recovery on unchanged inputs. Any scope change requires
-fresh evidence. There is no proof of reuse across snapshots.
+fresh evidence. That replay held snapshots fixed. A
+[separate fixture](#changed-sales-snapshots) changes sales files.
 
 #### Decision
 
@@ -495,11 +496,76 @@ rates, network and storage charges are unavailable.
 [acq-code]: ../../../scripts/perf/q28_acquisition.py
 [acq-test]: ../../../scripts/perf/test_q28_acquisition.py
 
+### Changed sales snapshots
+
+**2026-12-27 · Owner-authorized local fixture, complete.** Test
+whether a per-file count can avoid rereading stable sales files
+after an append, a replacement and a whole-file removal. Stop
+after these three changes. Keep the date domain and filtered
+returns fixed. This is the strict two-column equality shape
+from [the prior replay](#bounded-acquisition-and-refresh) on
+generated data. No SF10 snapshot changed.
+
+| Target | Exact bounds | Files read / full | Data bytes read / full |
+| --- | ---: | ---: | ---: |
+| Initial | [3, 3] | 2 / 2 | 3470 / 3470 |
+| Append | [7, 7] | 1 / 3 | 1731 / 5201 |
+| Replace | [5, 5] | 1 / 3 | 1731 / 5201 |
+| Remove | [4, 4] | 0 / 2 | 0 / 3462 |
+
+Each initial file contributes matches. The append adds four pairs.
+The replacement has the same size and row count as the file it
+replaces but contributes two pairs. Removing another file subtracts
+one. Across changes the [refresh][delta] read two Parquet files
+against eight for fresh builds. The [test][delta-test] compares
+per-file counts to a full rebuild and checks totals separately
+by matching each row from a pinned Iceberg scan against every
+return. Duplicate returns contribute separately. NULLs never match.
+
+For each target pin, plan the full Iceberg v2 inventory. Require
+the same table UUID, schema including field IDs, fixture reader,
+date set and return tuples. Reject residual filters, delete files,
+duplicate paths and inconsistent totals. Bound each target to
+three files, twelve rows and one MiB of data files. In this
+private warehouse one writer creates immutable Parquet files at
+fresh paths. Reuse counts by path under that guarantee, checking
+size and row count. File order carries no identity. Read missing
+files and publish the complete result in memory only for the
+target inventory. Retain nothing for removed files in that result.
+
+Reproduce with Python 3.12.16, PyIceberg 0.12.0 (sql-sqlite),
+SQLAlchemy 2.1.10 and PyArrow 27.0.0 from the repository root.
+
+```sh
+python3 -B -m unittest discover -s scripts/perf/snapshot_refresh -v
+```
+
+The data bytes count whole local file buffers in the two builds.
+They exclude metadata and the independent recount. The untimed
+fixture measures no remote requests, latency or charges. Runtime
+intervals, tariffs and infrastructure costs are unavailable.
+
+Keep per-file contributions as a candidate when only the probe
+inventory changes. A scalar alone cannot identify what to subtract
+for a removed file. This fixture trades one count per file and
+identity checks for fewer reads. It establishes no benefit under
+real churn or arbitrary storage. Mutable paths, row-level delete
+handling, actual access control, build-side changes and serving
+integration remain unqualified. No persistent cache follows.
+
+[delta]: ../../../scripts/perf/snapshot_refresh/q28_snapshot.py
+[delta-test]: ../../../scripts/perf/snapshot_refresh/test_q28_snapshot.py
+
 [Previous hotspot findings](08c-tpcds-hotspots.md) ·
 [Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-27. The owner allowed a separate changed-snapshot
+experiment after #733. The same-pin recovery could not test
+removing a nonzero contribution. The exception ends with three
+local changes. Live collection and planner changes stay frozen.
 
 2026-12-27. Narrow the #726 acquisition freeze for the owner's
 bounded investigation. The existing traces permit an offline test
