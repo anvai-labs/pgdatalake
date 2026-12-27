@@ -18,13 +18,13 @@ INSERT INTO events SELECT g, now() FROM generate_series(1, 1000) g;
 SELECT count(*), min(at) FROM events;
 ```
 
-For PostgreSQL 18 or 17 in place of 19, export the two values that select the major before the first command, and keep them exported for every later command on the stack:
+For PostgreSQL 18 or 17 in place of 19, export the values that select the major before the first command, and keep them exported for every later command on the stack:
 
 ```sh
-export $(sh scripts/stock_package.sh compose-env 17 | grep -v '^STOCK_PG_MAJOR=')
+major_env=$(sh scripts/stock_package.sh compose-env 17) && export $major_env
 ```
 
-`PG_IMAGE` is the official image of that major, pinned by digest in [`docker/pg-images`](docker/pg-images); `QUICKSTART_PGDATA_MOUNT` is where that image keeps its data. Each major omits what the first paragraph lists for it. A stack started on one major does not start on another over its kept volumes: remove it with `down --volumes` first.
+If the script fails, nothing is exported. `PG_IMAGE` is the official image of that major, pinned by digest in [`docker/pg-images`](docker/pg-images); `QUICKSTART_PGDATA_MOUNT` is where that image keeps its data; `STOCK_PG_MAJOR` tells the script's `smoke` and `collect` which major to expect. Each major omits what the first paragraph lists for it. A stack started on one major does not start on another over its kept volumes: remove it with `down --volumes` first.
 
 Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens on `127.0.0.1:55432`; set `QUICKSTART_PGPORT` to use another port. If the port is taken, `up` fails at the `postgres` service: choose a free port and run `up` again with `--force-recreate`. The stack's network is `10.213.83.0/24`; if that range is in use on your network, export `QUICKSTART_SUBNET` with another one, and keep it exported with the same value for every later command on the stack: a command that sees another value replaces the network under the running containers. Every credential in that stack is a demo value: use it for a trial on one machine, never against a real store or catalog. `docker compose -f … down --volumes` removes it.
 
@@ -40,7 +40,7 @@ Each transaction that inserts commits one Iceberg snapshot. PostgreSQL listens o
 
 `scripts/stock_package.sh verify <directory>` unpacks the tarball over a plain `postgres` container of the major the tarball's name carries, that way, and creates the extension.
 
-The workflow keeps each major's directory and the two notices files with its run for seven days (the run artifact `stock-package-pg<major>`), and a second job downloads them on a clean runner, checks them against `SHA256SUMS` and runs `verify`. A run artifact is not a release: it is readable only by a signed-in GitHub account, it expires, and it carries no signature or build provenance.
+The workflow keeps each major's directory and the two notices files with its run for seven days (the run artifact `stock-package-pg<major>`), and a second job downloads them on a clean runner, checks the tarball and the source archive against `SHA256SUMS`, compares the two notices files with the copies in the tarball and runs `verify`. A run artifact is not a release: it is readable only by a signed-in GitHub account, it expires, and it carries no signature or build provenance.
 
 Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
 
@@ -51,7 +51,7 @@ These files are what the build can collect; they are not a legal review, and no 
 
 ## Build from source
 
-From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH:
+From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH. A PostgreSQL 17 or 18 that was built with ICU also needs the ICU development headers (`libicu-dev` on Debian), which its server headers include and `postgresql-server-dev-<major>` does not install; the module does not link ICU:
 
 ```sh
 make -j4 PG_CONFIG=/path/to/postgresql-19/bin/pg_config

@@ -86,9 +86,13 @@ image's own toolchain, runs the container quickstart, restarts it on its
 kept volumes and collects the package files, for each of PostgreSQL 17,
 18 and 19 (the `quickstart (pg<major>)` jobs). It keeps the files with
 the run for seven days; the `verify-artifacts (pg<major>)` jobs download
-them on a clean runner, check them against `SHA256SUMS` and install the
-tarball on a plain PostgreSQL image of the same major. The `quickstart`
-check passes only when all six passed. It publishes nothing and its
+them on a clean runner, check the tarball and the source archive against
+`SHA256SUMS`, compare the two notices files with the copies in the
+tarball and install the tarball on a plain PostgreSQL image of the same
+major. Both sets of jobs take their majors from one list, read from
+`stock/docker/pg-images`, and the leg for 19 exports nothing, as the
+README's default quickstart does. The `quickstart` check passes only when
+that list was read and every job of both sets passed. It publishes nothing and its
 third-party images are pinned by digest: the PostgreSQL bases in
 `stock/docker/pg-images`, the others in the compose file.
 

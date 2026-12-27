@@ -4,8 +4,12 @@
 # PostgreSQL 17, 18 and 19: build the image with the image's own toolchain,
 # run the quickstart end to end, restart it on its kept volumes, collect the
 # artifacts and keep them with the run. A second job downloads them on a
-# clean runner, checks them against SHA256SUMS and installs the tarball on a
-# plain PostgreSQL image of the same major. Nothing is published: the files
+# clean runner, checks the tarball and the source archive against SHA256SUMS,
+# compares the two notices files with the copies in the tarball and installs
+# the tarball on a plain PostgreSQL image of the same major. The majors are
+# the lines of stock/docker/pg-images, read once for both jobs; the leg for
+# 19 exports nothing and so runs the README's default quickstart. Nothing is
+# published: the files
 # stay with the workflow run for a few days. See "Package artifacts" in
 # src/backend/access/lakehouse/stock/README.md.
 name: stock-package
@@ -31,14 +35,41 @@ env:
   COMPOSE_FILE: src/backend/access/lakehouse/stock/docker/compose.yml
 
 jobs:
+  # One list of majors for the build legs and the verify legs: a major in
+  # pg-images cannot be built and left unverified.
+  majors:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.read.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read the majors from pg-images
+        id: read
+        run: |
+          majors=$(sed -n 's/^\([0-9][0-9]*\) .*/\1/p' src/backend/access/lakehouse/stock/docker/pg-images)
+          [ -n "$majors" ] || { echo "FAIL: pg-images names no major" >&2; exit 1; }
+          for major in $majors; do
+              sh scripts/stock_package.sh compose-env "$major" >/dev/null
+          done
+          # the default major, which the leg without exports builds, is among them
+          printf '%s\n' "$majors" | grep -qx 19 || { echo "FAIL: pg-images does not name PostgreSQL 19" >&2; exit 1; }
+          list="[$(printf '%s\n' "$majors" | paste -sd, -)]"
+          echo "majors: $list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
   quickstart-major:
     name: quickstart (pg${{ matrix.major }})
+    needs: majors
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        major: [17, 18, 19]
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +79,15 @@ jobs:
         run: |
           sh scripts/stock_package.sh compose-env "${{ matrix.major }}" > "$RUNNER_TEMP/major.env"
           cat "$RUNNER_TEMP/major.env"
-          cat "$RUNNER_TEMP/major.env" >> "$GITHUB_ENV"
+          if [ "${{ matrix.major }}" = 19 ]; then
+              # The README's default quickstart: nothing exported. The image
+              # is then the Dockerfile's default, which compose-env has just
+              # checked against pg-images, and the data mount is the compose
+              # file's default, which the restart step below depends on.
+              echo "PostgreSQL 19 is the default: nothing is exported"
+          else
+              cat "$RUNNER_TEMP/major.env" >> "$GITHUB_ENV"
+          fi
 
       - name: Build the image and start the quickstart stack
         run: docker compose up --build --wait --wait-timeout 300
@@ -94,13 +133,13 @@ jobs:
 
   verify-artifacts:
     name: verify-artifacts (pg${{ matrix.major }})
-    needs: quickstart-major
+    needs: [majors, quickstart-major]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        major: [17, 18, 19]
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,19 +159,33 @@ jobs:
           ls dist/anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz dist/anvai-lake-fdw-*-source.zip dist/SHA256SUMS >/dev/null
           [ -s notices/lakehouse-third-party-notices.txt ] && [ -s notices/lakehouse-rust-library-notices.html ] \
               || { echo "FAIL: a notices file is missing or empty" >&2; exit 1; }
+          # SHA256SUMS names exactly the other two files, and both match
+          sed 's/^[0-9a-f]\{64\}  //' dist/SHA256SUMS | sort > "$RUNNER_TEMP/summed"
+          ls dist | grep -vx SHA256SUMS | sort > "$RUNNER_TEMP/present"
+          cmp "$RUNNER_TEMP/summed" "$RUNNER_TEMP/present" \
+              || { echo "FAIL: SHA256SUMS does not name exactly the tarball and the source archive" >&2; exit 1; }
           (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: The two notices files are the copies the tarball carries
+        run: |
+          sh scripts/stock_package.sh notices "$RUNNER_TEMP"/package/dist/anvai-lake-fdw-*.tar.gz "$RUNNER_TEMP/from-tarball"
+          for name in lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html; do
+              cmp "$RUNNER_TEMP/package/notices/$name" "$RUNNER_TEMP/from-tarball/$name" \
+                  || { echo "FAIL: $name differs from the copy in the tarball" >&2; exit 1; }
+          done
 
       - name: Install the tarball on a plain PostgreSQL image of the same major
         run: sh scripts/stock_package.sh verify "$RUNNER_TEMP/package/dist"
 
   # One check under the name the job had while it ran PostgreSQL 19 alone.
   quickstart:
-    needs: [quickstart-major, verify-artifacts]
+    needs: [majors, quickstart-major, verify-artifacts]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every major built, ran the quickstart and verified its package
         run: |
-          [ "${{ needs.quickstart-major.result }}" = success ] && [ "${{ needs.verify-artifacts.result }}" = success ] \
-              || { echo "FAIL: quickstart-major ${{ needs.quickstart-major.result }}, verify-artifacts ${{ needs.verify-artifacts.result }}" >&2; exit 1; }
+          [ "${{ needs.majors.result }}" = success ] && [ "${{ needs.quickstart-major.result }}" = success ] \
+              && [ "${{ needs.verify-artifacts.result }}" = success ] \
+              || { echo "FAIL: majors ${{ needs.majors.result }}, quickstart-major ${{ needs.quickstart-major.result }}, verify-artifacts ${{ needs.verify-artifacts.result }}" >&2; exit 1; }

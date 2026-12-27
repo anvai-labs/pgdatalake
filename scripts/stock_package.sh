@@ -11,7 +11,8 @@
 #   stock_package.sh verify <directory collect wrote>
 #       Unpack the tarball over a plain PostgreSQL image, as the README
 #       tells a user to, and create the extension there. It reads only that
-#       directory and the base image named in the Dockerfile.
+#       directory and the base image pg-images names for the major in the
+#       tarball's name (and, for 19, the Dockerfile's default, to compare).
 #   stock_package.sh notices <tarball> [<new directory>]
 #       The check collect makes: the tarball carries the notices of the
 #       third-party code the module is built from. With a directory, the two
