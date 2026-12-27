@@ -58,6 +58,10 @@
    requests from data GETs, HEADs and bytes for a known projection.
    Check skipped work and buffered consumers independently. File opens,
    general probe calibration and 08d qualification remain open.
+   The [SF10 shape index](fixtures/sf10-shapes.md) tracks coverage
+   across 103 statements and compares two archived families. Keep
+   execution labels separate from planning features. Reserve external
+   workloads for transfer checks after freezing the model.
 
 [demand]: fixtures/pg19-scan-shadow.md#repeat-demand
 
