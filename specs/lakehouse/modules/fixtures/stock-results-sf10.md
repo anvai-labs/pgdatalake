@@ -10,7 +10,9 @@ All 103 foreign statements returned results. **100 matched** the
 independent native results, including observed sequence digests.
 For files 1, 33 and 85 the native execution reached the cap. Each
 has a correlated aggregate over a grouped CTE. Their foreign results
-have no complete comparison here.
+have no complete comparison in these passes. The
+[repeat of 2026-12-27](#repeat-on-2026-12-27) on a later commit gives
+files 33 and 85 a complete native result.
 
 | Pass | Files | Outcome |
 |---|---|---|
@@ -28,7 +30,52 @@ correctness observations on the stock PostgreSQL 19 foreign reader.
 R1 stays open. This run used an opt-in planner setting and provides
 no timing evidence or result for managed tables.
 
+## Repeat on 2026-12-27
+
+The extension source is `9d6d8cb3fcc38588dbdc28d7cbf4bba51de0f136`,
+again on stock PostgreSQL 19.0 with the settings of the first pass.
+The record is `repeat.json` in the receipt.
+
+| Check | Files | Outcome |
+|---|---|---|
+| Foreign against the archived native results | All | 100 equal in rows, types, values and fetch order. Files 1, 33 and 85 had no native result, and equal the earlier foreign results |
+| Original statement on new native copies, single pass, two-hour cap | 33, 85 | Two matches, `full_key` |
+| Same | 1 | Native execution cancelled at the cap, no comparison |
+| Equivalent statement on the same copies | 1, 33, 85 | Three equal to the foreign results, including fetch order |
+
+So 102 files match a native run of the unchanged statement. **File 1
+does not have one.** Its evidence is the equivalent statement, which
+joins the average, computed once per group, in place of the correlated
+subquery. Both forms drop a row whose group key is NULL, and the join
+finds at most one average per row. The archive holds the three
+rewritten statements, and the offline test derives them again from the
+corpus. Whether this satisfies the R1 gate for file 1 is the owner's
+decision.
+
+Files 18, 25, 26, 58 and 70 return no rows on either side.
+
+**Inputs.** The 24 foreign tables were bound to the snapshots of the
+input list, and their options and column types were read again after
+the last statement. The seven tables that files 1, 33 and 85 read were
+loaded anew with the independent loader. Their PyIceberg identities
+before and after the load, column types and row counts equal the input
+list. The other 17 identities were not read again through PyIceberg.
+The archived native results come from the loads of the first passes.
+
+**Machine.** The storage and catalog are shared. The run held two
+[reservations](../../RULES.md#102-reserving-shared-machines-owner-2026-12-27),
+neither of them quiet: 2026-12-27 07:54:35 to about 08:07 UTC for the
+foreign statements, and 08:08:36 to about 10:10 UTC for the load and
+the native statements. Builds and test servers of other sessions and
+the usual services ran beside it. There is no timing claim.
+
+**Not covered.** Managed tables, files written by the extension's own
+writer, and PostgreSQL 17 and 18.
+
 ## Reproduction
+
+These steps describe the first passes of 2026-12-25.
+
 
 1. Use stock PostgreSQL 19.0, UTF8 and C locale. The extension
    source is `d3e56f857a78a133fc7910577aea4f2715e22bd6`. The
@@ -118,7 +165,7 @@ limit can only substitute another copy of the same typed row on
 these inputs. Avoid repeating the correlated aggregate just to
 expand that group. In the loop above pass `single_pass=True` to
 `compare` for these three files only. This option was added after
-the archived runs. It supplies no new SF10 results.
+the first passes. The repeat used it with a two-hour cap.
 
 Use the same verified bindings. The option requires the pinned SQL
 and key list, UTF8 with libc C or POSIX ordering, and no nondefault
@@ -140,7 +187,8 @@ tied qualifying rows and compares both methods at the 100-row limit.
 
 Run `python3 -B scripts/perf/test_stock_results.py -v`. The archive
 contains results.json for the first pass and extra.json for the
-foreign follow-up, plus indexed.json for the third pass.
+foreign follow-up, indexed.json for the third pass and repeat.json
+for the repeat of 2026-12-27.
 Tests check the input and SQL hashes, status,
 binding observations and result summaries. The archive omits raw
 rows. Rechecking peer membership requires a live replay. With

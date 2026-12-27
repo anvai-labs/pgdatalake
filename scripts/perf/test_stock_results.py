@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import unittest
 from zipfile import ZipFile
 
@@ -62,6 +63,59 @@ class Contract(unittest.TestCase):
                     rank = case["witness"]
                     self.assertEqual(rank["types"], [[20, -1], *a["types"]])
                     self.assertEqual(rank["rows"], {63: 147, 69: 101}.get(i, a["rows"]))
+
+    def test_repeat(self):
+        directory = Path(__file__).resolve().parents[2] / "specs/lakehouse/modules/fixtures"
+        inputs = (directory / "stock-native-inputs-sf10.json").read_bytes()
+        with ZipFile(directory / "stock-results-sf10.zip") as archive:
+            first, extra, indexed, run = (json.loads(archive.read(name + ".json"))
+                                          for name in ("results", "extra", "indexed", "repeat"))
+        pinned = json.loads(inputs)
+        self.assertEqual(run["source"], "9d6d8cb3fcc38588dbdc28d7cbf4bba51de0f136")
+        self.assertEqual(run["inputs_sha256"], sha256(inputs).hexdigest())
+        self.assertEqual(run["settings"], first["settings"])
+        self.assertEqual(run["bindings_after"],
+                         {k: v["snapshot_id"] for k, v in pinned["before"].items()})
+        cases, open_files = corpus(), {1, 33, 85}
+        self.assertEqual(set(run["cases"]), set(map(str, cases)))
+        for i, (query, _) in cases.items():
+            case, key = run["cases"][str(i)], str(i)
+            with self.subTest(i=i):
+                self.assertEqual(case["sql_sha256"], sha256(query.encode()).hexdigest())
+                if i in open_files:
+                    self.assertEqual(case["status"], "NO_REFERENCE")
+                    self.assertEqual(case["candidate"], extra["cases"][key])
+                else:
+                    native = indexed["cases"].get(key, first["cases"][key])["native"]
+                    self.assertEqual(case["status"], "MATCH")
+                    self.assertEqual(case["candidate"], native)
+        load = run["native_load"]
+        self.assertTrue(load["unchanged_after"])
+        for name, identity in load["tables"].items():
+            self.assertEqual(identity, pinned["before"][name])
+            self.assertEqual(load["rows"][name], pinned["rows"][name])
+        single = run["single_pass"]["cases"]
+        self.assertEqual(set(single), set(map(str, open_files)))
+        self.assertEqual((single["1"]["status"], single["1"]["phase"], single["1"]["state"]),
+                         ("INCOMPLETE", "native", "57014"))
+        for key in ("33", "85"):
+            self.assertEqual((single[key]["status"], single[key]["order_check"]),
+                             ("MATCH", "full_key"))
+            self.assertEqual(single[key]["native"], single[key]["candidate"])
+            self.assertEqual(single[key]["candidate"], run["cases"][key]["candidate"])
+        average = re.compile(r"\(\s*select avg\(ctr_total_return\)\*1\.2\s+from customer_total_return"
+                             r" ctr2\s+where ctr1\.(\w+)\s*=\s*ctr2\.\1\s*\)", re.I)
+        self.assertEqual(set(run["rewrite"]), set(map(str, open_files)))
+        for key, case in run["rewrite"].items():
+            query = cases[int(key)][0]
+            (group,) = average.findall(query)
+            outer = "from customer_total_return ctr1"
+            query = average.sub("g.a", query)
+            self.assertEqual(query.count(outer), 1)
+            self.assertEqual(case["sql"], query.replace(
+                outer, f"{outer} join (select {group} as k, avg(ctr_total_return)*1.2 as a"
+                f" from customer_total_return group by {group}) g on g.k = ctr1.{group}"))
+            self.assertEqual(case["native_rewrite"], run["cases"][key]["candidate"])
 
     def test_full_key(self):
         from stock_results import full_key

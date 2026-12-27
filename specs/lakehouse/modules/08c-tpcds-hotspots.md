@@ -27,8 +27,9 @@ Keep the result, order and tie checks above. A successful input load
 alone qualifies no query.
 
 The [independent comparison](fixtures/stock-results-sf10.md)
-matches 100 of 103 statements across two native index configurations.
-The three remaining foreign results need complete native references.
+matches 102 of 103 statements with native runs of the unchanged SQL.
+File 1 exceeds a two-hour native cap. Its foreign result equals that
+of an equivalent native statement.
 For ordered statements use PostgreSQL peer groups to check sequence
 and retain every boundary peer when judging a limited result.
 Only for pinned files 1, 33 and 85 may a comparison instead use
@@ -750,6 +751,9 @@ stays absent. The one-thread comparison has its own eligibility check.
   q99 and q22. q22 has 187 leader versus 672 instance requests.
 
 ## Superseded
+
+2026-12-27 · The independent comparison previously matched 100 of 103
+statements. Files 1, 33 and 85 had no complete native reference.
 
 2026-12-26 · Every limited ordered result previously required
 retaining all boundary peers. For files 1, 33 and 85 under the
