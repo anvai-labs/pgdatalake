@@ -369,6 +369,23 @@ EXPLAIN SELECT s.date_id FROM sales s JOIN calendar d
 ROLLBACK;
 ```
 
+For a shadow check skip the first EXPLAIN. After the two refreshes
+turn `lakehouse.join_count_estimates` off as above. Before the
+second EXPLAIN run the following in that transaction.
+
+```sql
+SET LOCAL client_min_messages = debug1;
+SET LOCAL lakehouse.join_count_shadow = on;
+```
+
+This session-only diagnostic defaults off. It reports the current
+join rows and equal lower and upper pair counts before PostgreSQL's
+one-row floor. A missing report means no observation. Use fresh
+plans. The setting alone cannot collect counts, and the existing
+sizing switch takes precedence if both are on. Keep diagnostics
+private because counts may reveal data distributions.
+[Eligibility and limits](modules/08d-join-cardinality.md#gate-2-shadow)
+
 Keep the same pruning setting in both arms. Runtime join-key pruning
 can stay on. Check the actual hash build and probe in each plan because
 a different path or build side can change the work pruned.

@@ -70,8 +70,16 @@ Each needs a planner interface that PostgreSQL 19 added: the first two
 | Feature | What it needs | On PostgreSQL 18 |
 |---|---|---|
 | Nested-loop guard (`lakehouse.nestloop_guard`) | Path generation strategies and `join_path_setup_hook`. | Not built. The setting is not defined. |
-| Join-count estimates (`lakehouse.join_count_estimates`, `join_count_capture`, `join_count_session`) | Planner extension state, `joinrel_setup_hook` and `planner_shutdown_hook`. | The planner half is not built. The capture half is compiled and can never run, because none of the three settings is defined. |
+| [Join counts][jc] | Join setup and planner state | Omitted |
 | Table answers kept across statements (`lakehouse.table_max_age`, [spec 23](../23-reader-reuse.md#table-answers-across-statements--2026-12-22)) | A place in a finished plan for the planner's verdict (`PlannedStmt.extension_state`), which the executor reads, perhaps much later. | Not built, and the setting is not defined. The core gets no write epoch, so it keeps no answer, and each statement asks the catalog for each of its tables. For the same reason no earlier check of stored metadata counts: `lakehouse.validation_max_age` is defined and saves no request ([spec 23](../23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)), and so is `lakehouse.data_validation_max_age` ([data files](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)). |
+
+[jc]: ../08-maintenance.md#43-join-counts
+
+Join counts need planner extension state, `joinrel_setup_hook`
+and `planner_shutdown_hook`. On 17 and 18 the planner half is absent.
+Capture is compiled but cannot run. None of `join_count_estimates`,
+`join_count_session`, `join_count_capture` or `join_count_shadow`
+is defined there.
 
 The package does not reserve the `lakehouse.` prefix. On 18, PostgreSQL
 therefore accepts an omitted name as a placeholder that nothing reads,

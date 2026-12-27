@@ -170,7 +170,7 @@ the [last offline comparison](#sf10-q28-filtered-overlap). The frozen
 grouped fixtures
 remain available for replay.
 
-Gate 2, planner integration, real key mapping, runtime evidence collection,
+Serving integration, grouped key mapping, runtime evidence collection,
 live acquisition, and CPU and memory qualification stay frozen until
 the owner names them. With no second consumer identified, the
 [placement decision][place] is PostgreSQL replay support (#729).
@@ -204,6 +204,53 @@ bounded offline checks.
    on the chosen plan. Calibrate the cost of probe work independently of any
    cardinality correction. Compare bounded range concurrency on identical
    row-group coverage to isolate its latency benefit and verify request cost.
+
+### Gate 2 shadow
+
+**2026-12-27 · Owner decision.** Observe the existing complete
+integer count estimator at PostgreSQL join setup. Use the normal
+build. Keep the [sizing experiment][counts] and its defaults.
+The new session switch `lakehouse.join_count_shadow` is off by
+default. Observation runs only with sizing off. It consumes
+counts collected earlier with sizing on.
+
+- One Rust calculation supplies strict equality pairs with
+  multiplicity. The PostgreSQL adapter recognizes eligible
+  relations, operators and filter constants. Both modes share
+  the binding, role, physical field and invalidation checks.
+  Only the pre-existing sizing path writes join rows or marks
+  the plan role-dependent for these counts.
+- On eligible plans DEBUG1 reports host rows and equal pair
+  bounds, including exact zero. Decline a rounded result at or
+  above 2^53 because the float8 boundary can lose integer precision.
+  Missing evidence, unsupported clauses and bound parameters
+  yield no observation. There is no lookup on a cache hit that
+  bypasses planning.
+- Reuse the planner capability in 06n. The fork and stock 19
+  have it. Stock 17 and 18 omit these settings. Today's collector
+  requires pinned foreign tables. Managed reads need an adapter
+  certifying their visible rows, including any private overlay.
+  A published pin alone does not establish managed visibility.
+- This first case covers two base inputs and one equality filter.
+  The composite overlap from gate 1, changed-file summaries,
+  parameterized paths and multiway joins remain outside it.
+  No change to join selection, telemetry capture or defaults.
+
+**Local runtime evidence.** On stock PostgreSQL 19.0 the
+[distinct fixture][probe] uses a recorded statistics policy and
+two pinned tables with position deletes. The direct and reversed
+joins each returned 388574 pairs. PostgreSQL estimated 166 on
+this run. The shadow reported 388574 for both and zero for the
+empty filter. Host estimates can vary. Plans matched with and
+without observation. The fixture compares the combined request
+count with refresh alone. A separate local check in a single
+connection observed 186 refresh requests and zero fixture calls
+during each EXPLAIN. These are untimed checks on synthetic data.
+No latency or cost claim follows. Launch and resource intervals,
+complete network accounting and tariffs are unavailable.
+
+[counts]: ../08-maintenance.md#43-join-counts
+[probe]: ../../../src/test/lakehouse/fixtures/fdw-distinct-check.py
 
 ### Gate 1 exit
 
@@ -243,8 +290,8 @@ point. The comparison ends this work even on refusal.
 The later [bounded replay](#bounded-acquisition-and-refresh)
 covers modeled acquisition and one same-pin refresh only.
 Independent layouts and reuse across queries remain unqualified.
-PostgreSQL planner integration stays frozen. Exit does not start
-gate 2.
+Gate 1 exit did not start gate 2. The later owner decision
+permits only the [shadow check](#gate-2-shadow).
 
 [flip]: 08e-iceberg-join-tiles.md#what-the-sf1-and-sf10-events-establish
 [controls]: #ordinary-planner-with-diagnostic-cardinalities
@@ -561,6 +608,10 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-27. Allow gate 2 observation on PostgreSQL after the
+offline checks. They cannot establish whether the same count
+reaches join setup without modifying planner state.
 
 2026-12-27. The owner allowed a separate changed-snapshot
 experiment after #733. The same-pin recovery could not test
