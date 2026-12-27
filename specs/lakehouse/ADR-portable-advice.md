@@ -14,19 +14,19 @@ Disabling all nested loops also loses cheap local index lookups.
 
 ## Decision
 
-Share storage evidence, physical work estimates, read preferences and
-bounded strategy advice in Anvai Lake I/O. Use typed Rust values inside
-the library. Translate at the host boundary. Allow a versioned JSON
-representation for diagnostics and replay. Keep Arrow for batch exchange.
+Export facts with provenance from the existing 06l evidence input.
+Spend the Reader's grant on physical work within the admitted scan.
+Only a host can relate a scan to outer-loop demand, local indexes and
+materialized consumers. Leave candidate ranking to that host.
 
-PostgreSQL retains its planner. ProximaDB can consume the same advice
+PostgreSQL retains its planner. ProximaDB can map scan facts
 through DataFusion. Python can use a custom planner or drain a prepared
 read directly. No caller must install another engine. One adapter can
 serve several SQL surfaces by describing their capabilities and evidence.
 
 Separate three decisions by lifetime.
 
-1. At planning, compare legal candidates without opening a reader.
+1. At planning, the host compares legal paths using available facts.
 2. At execution, bind an authorized view. Within the grant the Reader
    chooses physical work for each tile. The host schedules the tiles.
 3. At completion, compare observations to predictions for that scope.
@@ -44,7 +44,7 @@ coverage. Join partners and duplicate keys can cross tile boundaries.
   engine's semantics and could exclude applications that only read Arrow.
 - A mandatory JSON call on every batch helps inspection but adds parsing
   and allocation to the read path. Convert once outside the hot loop.
-- Shared advice requires compatible units and explicit unknowns. Engines
+- Shared evidence requires compatible units and explicit unknowns. Engines
   may still choose differently given identical physical evidence. Record
   the host decision separately so this is observable.
 
@@ -53,3 +53,10 @@ coverage. Join partners and duplicate keys can cross tile boundaries.
 Revisit the boundary if a host cannot express a legal candidate or a
 safe fallback. Require a new decision before an adapter changes a serving
 plan, enables telemetry or makes a new engine dependency mandatory.
+
+## Superseded
+
+2026-12-27. Retire the strategy advice and replay envelope proposed
+in #687. Supplying a pass count to a library cannot recover an unknown
+outer cardinality. A shared record of scan facts complements existing
+typed preferences without coupling their lifetimes.
