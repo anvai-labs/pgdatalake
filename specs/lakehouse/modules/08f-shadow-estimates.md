@@ -105,6 +105,26 @@ and custom uses, client time and origin I/O. Keep sample order and the
 position of conflicts in this synthetic workload. Do not log real bindings
 or infer the plan chosen from the number of planner calls.
 
+### From scan evidence to repeated work
+
+The [offline test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)
+combines the [v1 contract](06l-scan-controls.md#rust-evidence-v1)
+and [cumulative work arithmetic](06o-portable-advice.md#cumulative-work-arithmetic)
+without adding a dependency between those two crates. Accept only an
+independently authorized, current, complete match. Keep exact observations
+of physical request counts and fetched bytes in their own units. Preserve
+observed zero. Retain bounds in the record and leave the corresponding
+point estimates unknown. Decoded rows cannot establish decoded bytes or
+inspected rows. Visible input rows cannot establish grouped output.
+
+The host supplies the count of physical passes under stable repeat
+conditions. Changing the number of consumers of a buffered result need
+not change that count. Account separately for consumer work and spill.
+The fixture's transaction-local binding checks protect the grouped
+observations only. Neither these checks nor a matching query identifier
+resolve a scan's inventory and visibility. The archived PG19 statement
+totals include startup and remain outside the per-pass calculation.
+
 ## Shadow an integer equality join
 
 For an unfiltered fact input with a built-in smallint, integer or bigint key, supply the complete authorized build keys after filtering. Duplicates contribute duplicate pairs. NULL keys do not match. An operator studying pinned inputs can issue the following in its authorized benchmark session.

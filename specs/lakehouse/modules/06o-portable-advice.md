@@ -63,8 +63,13 @@ separate plan builds, cached uses and object requests. Count the shared
 producer once per execution that builds it and buffered consumer passes
 separately. A skipped scan can still issue requests. The
 [offline checks](../../../scripts/perf/test_grouped_guard.py) cover host
-declines and reconcile the observations. The scan interface and serving
-qualification remain separate.
+declines and reconcile the observations. The [composition test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)
+uses [v1](06l-scan-controls.md#rust-evidence-v1) for a synthetic physical
+scan and `work::estimate` for host-supplied physical passes. It verifies
+the units and the fallback to unknown. The PostgreSQL controls record
+statement totals and cannot by themselves supply that pass breakdown.
+[Serving qualification](08d-join-cardinality.md#implementation-gates)
+remains open.
 
 Each field defaults to `Unknown`. A `Known` count represents a supplied
 value or computed estimate, with no implied confidence. An unknown pass
