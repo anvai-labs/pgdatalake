@@ -14,6 +14,9 @@ Design rationale and acceptance specs live in `specs/lakehouse/modules/`
 `modules/03-managed-visibility.md`). This file covers how the code actually
 behaves, how to run the tests, and how to debug when it misbehaves.
 
+What changed for someone who runs the extension, by version:
+[notes for operators](RELEASE-NOTES.md).
+
 ## Enable capture for one diagnostic transaction
 
 **Both collectors default to off on the fork.** As a superuser or a role

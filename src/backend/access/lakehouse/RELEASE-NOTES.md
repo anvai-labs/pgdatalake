@@ -1,0 +1,172 @@
+# Notes for operators
+
+Changes that someone who runs the extension has to know about, newest first.
+These are not the release notes of a tagged release, which
+[RULES §9](../../../../specs/lakehouse/RULES.md) asks for at a tag; they are
+what such notes will draw on. The extension's version is the
+`default_version` of `lakehouse.control`; a change without a version step is
+named by its pull request. The specifications under `specs/lakehouse/`
+describe each behaviour in full.
+
+## Extension 0.9 to 0.12 (December 2026)
+
+From the change that made the version 0.9 (#648) to #679. The 0.9 step itself
+gives five SQL functions a fixed `search_path` and changes no behaviour.
+
+The stock package (`0.1-fdw`) has foreign tables only and has no version
+step here. Of the entries below, the Bloom filter fix, the token refusal and
+signed catalog requests apply to it; the rest concern managed tables.
+
+### Wrong results that are fixed
+
+Check your data if you used the feature named.
+
+- **`UPDATE`, `DELETE` and `MERGE` on a staged table (#679).** A table is
+  staged by its option `write_mode = 'staged'` or, without that option, in a
+  session with `lakehouse.write_mode = 'staged'`. On such a table with
+  published rows:
+  - an `UPDATE` kept the old row beside the new one, and the next publish put
+    both in the lake;
+  - a `DELETE` in a transaction that also inserted was reported and lost;
+  - a `DELETE` alone removed the row in the lake, and the table kept
+    returning it until a later publish that had rows pending; until then a
+    further change could fail with `40001`;
+  - an `INSERT` from a session in `cow` mode into a table without the option
+    was not shown to sessions that read it staged until such a publish.
+
+  Affected: every version that has staged tables. A table that is only ever
+  written and read in the default `cow` mode is not affected. Look for rows
+  that an `UPDATE` should have replaced and for rows that a `DELETE` should
+  have removed. A committed row that is not published yet is still refused
+  for `UPDATE`, `DELETE` and `MERGE` (`55000`), now with the hint to commit,
+  run `lakehouse.publish_staged` on the table and retry. A row that the same
+  transaction inserted is still refused too.
+- **A transaction that reads a managed table it has written (#641).** A
+  statement read the rows it was adding, so `INSERT INTO t SELECT ... FROM t`
+  after an insert of the same transaction did not end; an open cursor changed
+  with later writes of its transaction; and an `UPDATE ... FROM` or `MERGE`
+  that met a row twice added two new rows. Each now behaves as on a heap
+  table: `UPDATE` changes the row once, and `MERGE` raises `21000`. Affected:
+  builds without #641. Look for doubled rows after such an `UPDATE` or
+  `MERGE`.
+- **A write by `ctid` in the statement that loads the library (#677).** On a
+  server that does not preload the library, an `UPDATE`, `DELETE` or `MERGE`
+  that uses the `ctid` of its target, through a partitioned or inheritance
+  parent of a managed table, changed whichever row had that `ctid` by then
+  when it was the statement that loaded the library, usually a session's
+  first. Affected: builds that have #625 (2026-12-25) and not #677. #625
+  refuses every other such statement with `0A000`; this one is now refused as
+  well. A build older than #625 refuses none that way: there the statement changed
+  nothing when the planner chose a TID scan, and the row that had the `ctid`
+  by then under any other plan, in any statement. No record shows which row
+  was changed. Still let through: a `ctid` cast to text
+  (`ctid::text = '(0,1)'`), where nothing checks that the table has not
+  changed since the read.
+- **A cursor moved backwards over a managed table (#671).** `FETCH BACKWARD`,
+  `FETCH PRIOR` and the like over a plain scan of a managed table returned
+  the following rows in place of the previous ones, without an error.
+  Affected: every version. With `SCROLL` it now works. Without `SCROLL` it is
+  refused (`55000`) when the scan of the managed table itself would have to
+  go back; a plan that keeps its rows, such as one with a sort, moves
+  backwards as over a heap table. The wrong rows went to the client; nothing
+  is stored that could be checked, unless the client wrote them somewhere.
+- **Bloom filters of some writers lost rows (#660).** A filter written by
+  Arrow for Go 18.3 to 18.7 or parquet-go 0.31.0 to 0.32.1 could exclude a row
+  group that held a matching row, in a query that compares a column of whole
+  numbers with `=` or `IN`. Only filters of writers that were checked decide
+  now. On an installation without the fix,
+  `SET lakehouse.rowgroup_pruning = off` avoids it for a foreign table. It
+  does not for a managed table, which needs the fix. The rows were missing
+  from the answer only; check what was derived from such a query, as by
+  `INSERT ... SELECT` or an export.
+
+### Changes that can refuse what worked before
+
+- **A catalog token with a control character is refused (#659).** A stored
+  token that contains a tab worked before. Store it again without the
+  character.
+- **An `INSERT` in `cow` mode into a managed table with a published base
+  (#679)** does not try again when another writer commits to the lake in
+  between. It fails with `40001`, and `lakehouse.commit_retries` does not
+  apply to it. Run the transaction again.
+- **A change of published rows when the lake moves ahead before the commit
+  (#679).** A transaction on a staged table that changed rows read from the
+  published base is refused at its commit with `55000` if another writer
+  committed to the lake since the statement and the table's base did not
+  move. The hint names `lakehouse.publish_staged` or `lakehouse.adopt_base`.
+- **`lakehouse.publish_staged` and `lakehouse.adopt_base` (#679)** refuse a
+  table whose published rows the same transaction has changed (`55000`).
+  Commit first.
+- **`FETCH FIRST` on a cursor without `SCROLL` over a staged table (#639)**
+  is refused (`55000`) when the plan reads only some of the table's columns
+  or sends a condition to the files. Before, every scan of a staged table
+  read all columns of all files and could start again.
+- **Two parts of one statement that change the same managed table (#641)**,
+  as in `WITH d AS (DELETE ...) DELETE ...`, are refused with `55000` also
+  when the first part had deleted every row that the second meets. Before,
+  that case ended as on a heap table.
+- **`WHERE CURRENT OF` a `SCROLL` cursor (#671)** gets `24000` when the
+  statement's target is the managed table or a parent of it, also while the
+  cursor is on a row of a heap partition. Name that partition as the target,
+  or leave out `SCROLL`.
+- **A `SCROLL` cursor in the statement that loads the library (#671).**
+  Without preloading, a cursor over the parent of a managed table that is
+  declared in that statement is refused when it moves backwards, as without
+  `SCROLL`. The next one works, but a PL/pgSQL function keeps the plan of its
+  first call. Preload the library.
+- **An enrollment with an anchor (0.10)** refuses a table that has a
+  published base, also one whose published rows were removed with
+  `lakehouse.ledger_drop_legacy_segments`, which was accepted before. Enroll
+  it with `enroll_managed_capture` and then `reenrol_managed_capture` at the
+  lake's head.
+
+### Errors that changed
+
+- **`55000` in place of `40001` (#679).** A change of rows that a staged read
+  took from the published base while the lake is ahead of that base, and a
+  change of a table pinned to a snapshot that is not the newest, failed with
+  `40001` on every try. They now fail with `55000`; the hint names
+  `lakehouse.publish_staged` or `lakehouse.adopt_base`, or says how to clear
+  the pin. A client that tries again on `40001` no longer does so for these.
+
+### Changes in when rows reach the lake
+
+- **A transaction that changes published rows of a staged table (#679)**
+  commits to the lake itself, in one snapshot with the rows it inserts into
+  that table. Those rows do not wait for `publish_max_delay`. A staged
+  transaction that only inserts is published later, as before.
+
+### Updating
+
+Install the new library on every server and standby, restart them, then run
+`ALTER EXTENSION lakehouse UPDATE` in every database that has the extension.
+
+- **0.10.** A publish deletes the ledger rows it published. Update every
+  database before its first publish with the new library. Before going back
+  to an older library, publish every staged table and then call
+  `lakehouse.adopt_base` on it; for a table that is staged only by the
+  setting `lakehouse.write_mode`, make the call with that setting on, and for
+  a table with a time-travel pin, clear the pin first and set it again
+  afterwards. Without this the older library answers `count(*)` on such a
+  table with the unpublished rows alone, without an error.
+- **0.11 and 0.12.** A library older than the step does not read the settings
+  a table keeps in its row of `lakehouse.managed_tables` (below), and says
+  nothing. Before going back to an older library, give such a table its values
+  as table options.
+
+### New
+
+- **Signed catalog requests, for foreign tables (#659).** A server can name
+  `catalog_signing_region`, and `catalog_signing_service` (default `glue`),
+  with `catalog_access_key`, `catalog_secret_key` and, for a temporary
+  credential, `catalog_session_token` on the user mapping, for a catalog that
+  takes an AWS Signature Version 4 signature in place of a bearer token.
+  This has been run against a local origin that verifies each signature, not
+  against AWS. Managed tables refuse a server that signs (`0A000`). Nothing
+  refreshes a temporary credential: when it expires, alter the mapping.
+- **Table settings without table options (0.11, 0.12).**
+  `lakehouse.set_table_option(table, name, value)` keeps `auto_publish`,
+  `publish_max_delay`, `publish_target_bytes`, `target_file_size`,
+  `parquet_compression`, `parquet_row_group_size` and
+  `parquet_row_group_rows` in the table's row. A table option of the same name
+  wins. A schema dump does not carry these values.
