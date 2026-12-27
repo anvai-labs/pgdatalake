@@ -530,7 +530,11 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 
 					/*
 					 * a RESET that falls to "staged" in the row keeps the
-					 * mode
+					 * mode.  The row is read under a lock that is let go
+					 * before the reset runs; the answer holds all the same,
+					 * since the row cannot leave "staged" while rows wait
+					 * (lakehouse.check_table_write_mode), with or without the
+					 * option.
 					 */
 					if (is_reset && !unset &&
 						lakehouse_table_row_write_mode(relid) == LAKEHOUSE_WRITE_MODE_STAGED)

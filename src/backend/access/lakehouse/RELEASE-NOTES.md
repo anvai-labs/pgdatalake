@@ -14,16 +14,31 @@ describe each behaviour in full.
   `lakehouse.set_table_option(table, 'write_mode', 'staged')` keeps the mode
   in the table's row. The table's option of the same name wins over it, and
   it wins over the session's `lakehouse.write_mode`. The call locks the table
-  against readers and writers until its transaction ends. While the table has
-  rows that are not published yet it takes `staged` only. A transaction that
-  has already changed the table cannot give it another mode (`0A000`): commit
-  first. A schema dump does not carry the value.
+  against readers and writers until its transaction ends, and is refused
+  while the session itself has a cursor open on the table (`55006`). While
+  the table has rows that are not published yet it takes `staged` only,
+  also where the table has the option. A transaction that has already
+  changed the table cannot give it another mode (`0A000`): commit first. A
+  schema dump does not carry the value.
+- **A reader with an older snapshot (0.13).** A `REPEATABLE READ` or
+  `SERIALIZABLE` transaction that began before the change reads the table in
+  the new mode with its old snapshot. After a table is made staged and its
+  base is recorded, such a transaction sees none of the lake's rows until it
+  ends. Change the mode while no such transaction is open, or let them end
+  before relying on their answers. `ALTER TABLE ... SET (write_mode)` has
+  always behaved so.
 - **Making a table staged that already has rows in the lake (0.13).** A
   staged table reads the lake through a recorded base, and a table written
   in `cow` mode has none. After the change its scans return none of the
   lake's rows until `SELECT lakehouse.adopt_base('t')` or the next publish
-  records the base. Run `lakehouse.adopt_base` right after the change. The
-  table option `write_mode = 'staged'` has always behaved so.
+  records the base. Run both in one transaction, so that no other session
+  reads the table in between: `BEGIN; SELECT
+  lakehouse.set_table_option('t', 'write_mode', 'staged'); SELECT
+  lakehouse.adopt_base('t'); COMMIT;`. The call gives no notice. The table
+  option `write_mode = 'staged'` has always behaved so.
+- **The other settings of `lakehouse.set_table_option` (0.13)** now lock the
+  table (`ACCESS SHARE`) before its row. They took the same lock before,
+  after the row.
 - **Updating.** Install the new library on every server and standby, restart
   them, then run `ALTER EXTENSION lakehouse UPDATE` in every database that
   has the extension.

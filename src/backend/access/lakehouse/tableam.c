@@ -45,6 +45,7 @@
 #include "foreign/foreign.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
+#include "commands/tablecmds.h"
 #include "commands/trigger.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/storage_xlog.h"
@@ -899,6 +900,8 @@ static CommandId tomb_file_row_cid(const LakehouseTombFile *tf, uint64 rowidx);
 void		open_write_session(LakehouseWriteEntry *entry, TupleDesc tupdesc);
 static char *build_projection_json(TupleDesc tupdesc);
 static void ensure_in_funcs(LakehouseWriteEntry *entry);
+static bool lakehouse_rows_wait_staged(Relation rel,
+									   const LakehouseWriteEntry *entry);
 
 /*
  * Keep the publisher, adopt_base and rewrite_data_files away from the table
@@ -2133,16 +2136,21 @@ lakehouse_table_row_write_mode(Oid relid)
  * the table's owner.
  *
  * The table is locked ACCESS EXCLUSIVE to the end of the transaction, so
- * that no scan is open and no writer has rows on the way while the mode
- * changes: a transaction that staged rows has committed them or gone, and
- * the check below sees them.  ALTER TABLE ... SET (write_mode) takes SHARE
- * UPDATE EXCLUSIVE, which keeps neither out.
+ * that no other session has a scan open and no writer has rows on the way
+ * while the mode changes: a transaction that staged rows has committed them
+ * or gone, and the check below sees them.  The lock does not wait for the
+ * caller's own scans, so a cursor of its own on the table is refused, as
+ * ALTER TABLE refuses it: the cursor would go on in the mode it began in.
+ * ALTER TABLE ... SET (write_mode) takes SHARE UPDATE EXCLUSIVE, which keeps
+ * neither a scan nor a writer out.
  *
  * The rule is the one of that statement (managed_ddl.c): rows that wait in
  * the ledger are read only in the staged mode, so while there are any the
- * row may go to "staged" and nowhere else.  A table with the option is not
- * asked: the option wins, and the row's value changes nothing until the
- * option is reset, which that statement checks.
+ * row may go to "staged" and nowhere else.  A table with the option is asked
+ * too.  Its mode is the option's whatever the row says, but ALTER TABLE ...
+ * RESET (write_mode) reads the row without a lock that lasts, and lets the
+ * reset pass where the row says "staged": a row that could leave "staged"
+ * between that check and the reset would leave the waiting rows unread.
  */
 PG_FUNCTION_INFO_V1(pg_lakehouse_check_table_write_mode);
 
@@ -2192,6 +2200,8 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("\"%s\" is not a lakehouse managed table",
 						RelationGetRelationName(rel))));
+	/* The lock keeps other sessions' scans out, and this keeps out our own. */
+	CheckTableNotInUse(rel, "set the write mode of");
 	if (new_mode != 0 && lakehouse_rel_is_capture_bound(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2203,8 +2213,9 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 	/*
 	 * What this transaction has changed in the table commits in the mode it
 	 * was changed in (the entry's), and its scans read in the table's: the
-	 * two must stay one.  A table under capture stays staged whatever its row
-	 * says, and so does one with the option.
+	 * two must stay one.  They do without this check where the row does not
+	 * decide: under capture the table is written staged whatever is set, and
+	 * with the option its mode is the option's.
 	 */
 	entry = lakehouse_find_write_entry(relid);
 	if (opts.write_mode == 0 && entry != NULL && !entry->bound_capture &&
@@ -2216,10 +2227,14 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 				 errdetail("The changes were made in the \"%s\" mode and are committed in it; under another mode the table's scans would not read them.",
 						   entry->write_mode == LAKEHOUSE_WRITE_MODE_STAGED ? "staged" : "cow"),
 				 errhint("Commit the transaction first.")));
-	if (opts.write_mode == 0 &&
-		new_mode != LAKEHOUSE_WRITE_MODE_STAGED &&
+
+	/*
+	 * Asked of a table with the option too (see above): the option hides the
+	 * row only until it is reset.
+	 */
+	if (new_mode != LAKEHOUSE_WRITE_MODE_STAGED &&
 		new_mode != lakehouse_table_row_write_mode(relid) &&
-		lakehouse_has_unpublished_staged_rows(rel))
+		lakehouse_rows_wait_staged(rel, entry))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: write_mode cannot change on a managed table with unpublished staged rows"),
@@ -2442,6 +2457,16 @@ lakehouse_ddl_probe(Relation rel, const char *owner_table, const char *sql)
 	return found;
 }
 
+/* Does the relation have unpublished legacy segments in the ledger? */
+static bool
+lakehouse_has_unpublished_segments(Relation rel)
+{
+	return lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
+							   "SELECT 1 FROM lakehouse.lakehouse_delta_segments"
+							   " WHERE relid = %u AND NOT published"
+							   " AND authority_id IS NULL LIMIT 1");
+}
+
 /*
  * Does the relation have legacy staged rows that a scan still reads from the
  * ledger: unpublished segments, or rows staged in this transaction and not
@@ -2457,10 +2482,22 @@ lakehouse_has_unpublished_staged_rows(Relation rel)
 	entry = lakehouse_find_write_entry(RelationGetRelid(rel));
 	if (entry != NULL && entry->staged_rows > 0)
 		return true;
-	return lakehouse_ddl_probe(rel, "lakehouse_delta_segments",
-							   "SELECT 1 FROM lakehouse.lakehouse_delta_segments"
-							   " WHERE relid = %u AND NOT published"
-							   " AND authority_id IS NULL LIMIT 1");
+	return lakehouse_has_unpublished_segments(rel);
+}
+
+/*
+ * Does the relation have rows that only a scan in the staged mode reads:
+ * unpublished segments, or rows this transaction staged?  Rows that the
+ * transaction wrote in the cow mode are not such rows; the layout check above
+ * counts them, since they are positional too.
+ */
+static bool
+lakehouse_rows_wait_staged(Relation rel, const LakehouseWriteEntry *entry)
+{
+	if (entry != NULL && entry->staged_rows > 0 &&
+		entry->write_mode == LAKEHOUSE_WRITE_MODE_STAGED)
+		return true;
+	return lakehouse_has_unpublished_segments(rel);
 }
 
 /*
@@ -2973,9 +3010,11 @@ typedef struct LakehouseTableScanDescData
 	/*
 	 * The mode the table resolved to when the scan began is the staged one
 	 * (lakehouse_rel_write_mode): its option, its row, or the session's
-	 * setting.  It decides whether the scan goes on to the unpublished
-	 * segments, in the leader and in every worker alike.  Before extension
-	 * 0.13 that step asked the session's setting and the option again.
+	 * setting; for a table under capture its option or the session's setting
+	 * (lakehouse_bound_scan_write_mode).  It decides whether the leader's
+	 * scan goes on to the unpublished segments; a worker goes on to them
+	 * where the leader hands it segments.  Before extension 0.13 that step
+	 * asked the session's setting and the option again.
 	 */
 	bool		staged_mode;
 	bool		analyze_block_done;
@@ -3218,6 +3257,23 @@ lakehouse_scan_setup_columns(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	scan->opts.projection_json = scan->row.projection;
 }
 
+/*
+ * The mode a scan of a table under capture is checked against: the table's
+ * option, then the session's setting, as before extension 0.13.  The row is
+ * not read.  lakehouse.set_table_option refuses a value for the row of such
+ * a table, so a "cow" that the row got before the table was enrolled could
+ * not be taken out again, and would refuse every scan in every session.
+ */
+static int
+lakehouse_bound_scan_write_mode(Relation rel)
+{
+	LakehouseOptions opts;
+
+	memset(&opts, 0, sizeof(opts));
+	decode_lakehouse_reloptions(rel, &opts);
+	return (opts.write_mode != 0) ? opts.write_mode : lakehouse_write_mode;
+}
+
 static void
 lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 							const char *rte_selector, bool worker)
@@ -3232,12 +3288,17 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	if (!scan->capture_bound || scan->projection_bms == NULL)
 		lakehouse_scan_setup_columns(scan, tupdesc);
 
-	scan->staged_mode = lakehouse_rel_is_staged_write_mode(rel);
+	scan->staged_mode = scan->capture_bound
+		? lakehouse_bound_scan_write_mode(rel) == LAKEHOUSE_WRITE_MODE_STAGED
+		: lakehouse_rel_is_staged_write_mode(rel);
 
 	/*
 	 * A parallel worker owns no session here: the leader's exported plan is
 	 * imported by the caller (lakehouse_begin_managed_worker_scan).  The
-	 * column map above is all relation-derived, so it is safe to build.
+	 * column map above is all relation-derived, so it is safe to build.  The
+	 * mode a worker resolves above is the leader's, which holds the table
+	 * open and hands its settings over; what a worker reads is decided by
+	 * what the leader hands it: a plan, segments, or both.
 	 */
 	if (worker)
 	{
@@ -3246,13 +3307,13 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 	}
 
 	/*
-	 * Staged write mode (a table-level WITH (write_mode='staged') or the
-	 * session GUC): no remote session at scan_begin. The view is installed at
-	 * the first getnextslot, or when a parallel read sizes its shared memory,
-	 * by install_staged_read — the published base pinned to the ledger's
-	 * newest published snapshot plus the unpublished delta, both decided
-	 * under ONE statement snapshot (see there). Before #149 this was a
-	 * delta-only bypass: once publish_staged flipped the segments the table
+	 * Staged write mode (the table's option, since extension 0.13 its row, or
+	 * the session GUC): no remote session at scan_begin. The view is
+	 * installed at the first getnextslot, or when a parallel read sizes its
+	 * shared memory, by install_staged_read — the published base pinned to
+	 * the ledger's newest published snapshot plus the unpublished delta, both
+	 * decided under ONE statement snapshot (see there). Before #149 this was
+	 * a delta-only bypass: once publish_staged flipped the segments the table
 	 * read as EMPTY forever, with its rows sitting in the catalog (ds3 pilot,
 	 * usage_events_mirror).
 	 */
@@ -3272,7 +3333,6 @@ lakehouse_scan_common_setup(LakehouseTableScanDesc scan, Relation rel,
 			 * overlay serves through the staged delta loop (the identity
 			 * decode above was skipped for bound tables).
 			 */
-			scan->opts.write_mode = LAKEHOUSE_WRITE_MODE_STAGED;
 			scan->session = NULL;
 			return;
 		}
@@ -5943,7 +6003,7 @@ lakehouse_managed_cut_count(Oid relid)
 		lakehouse_admit_managed_cut(scan);
 
 		/* same refusal as the scan path (common_setup's bound bypass) */
-		if (lakehouse_rel_write_mode(rel) != LAKEHOUSE_WRITE_MODE_STAGED)
+		if (lakehouse_bound_scan_write_mode(rel) != LAKEHOUSE_WRITE_MODE_STAGED)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("bound managed capture scans require the staged write mode")));
@@ -7150,12 +7210,13 @@ lakehouse_same_transaction_truncate(Relation rel)
 	 * State-driven, exactly like the earlier-transaction path: the ledger
 	 * says whether a published base exists (a table created in this
 	 * transaction has a new per-relid ledger, so normally none — but the
-	 * resolved write MODE must never decide this, because it comes from the
-	 * session GUC whenever the table has no write_mode reloption, and a
-	 * same-transaction table can NAME AN EXISTING REMOTE TABLE whose rows
-	 * must be overwritten).  PRE_COMMIT then skips the overwrite only when
-	 * there is no published base AND the catalog says the table does not
-	 * exist; an unreachable catalog is loud, as everywhere else.
+	 * resolved write MODE must never decide this, because it can come from
+	 * the session GUC (the table has neither the write_mode reloption nor,
+	 * since extension 0.13, the mode in its row), and a same-transaction
+	 * table can NAME AN EXISTING REMOTE TABLE whose rows must be
+	 * overwritten).  PRE_COMMIT then skips the overwrite only when there is
+	 * no published base AND the catalog says the table does not exist; an
+	 * unreachable catalog is loud, as everywhere else.
 	 */
 	entry->truncate_base = lakehouse_published_base(RelationGetRelid(rel), true);
 	entry->truncate_pending = true;

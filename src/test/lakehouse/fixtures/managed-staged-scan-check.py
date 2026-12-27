@@ -80,6 +80,15 @@ def wait(c, query):
         time.sleep(0.05)
 
 
+# Waits until the table "released" exists, or for 30 s.
+UNTIL_RELEASED = """DO $$ BEGIN
+                        FOR i IN 1..600 LOOP
+                            EXIT WHEN EXISTS (SELECT FROM pg_class WHERE relname = 'released');
+                            PERFORM pg_sleep(0.05);
+                        END LOOP;
+                    END $$; """
+
+
 def hold(c):
     """Hold the lock that held() waits for, until the table "released" exists or for 30 s."""
     # to_regclass() may keep its first answer for the rest of the block; a query looks again
@@ -354,14 +363,7 @@ def mode_in_row(c):
     assert c.sql(query) == "22|8811"
     # An insert open in another session: the change waits for it, and then finds its row.
     c.sql(f"CREATE TABLE st3(score bigint) USING lakehouse; SELECT lakehouse.attach_table('st3', '{c.db}.events_wide', 'fdwcat')")
-    insert_open = ("""SET lakehouse.write_mode = 'staged'; BEGIN; INSERT INTO st3 VALUES (1);
-                      DO $$ BEGIN
-                          FOR i IN 1..600 LOOP
-                              EXIT WHEN EXISTS (SELECT FROM pg_class WHERE relname = 'released');
-                              PERFORM pg_sleep(0.05);
-                          END LOOP;
-                      END $$;
-                      COMMIT""")
+    insert_open = "SET lakehouse.write_mode = 'staged'; BEGIN; INSERT INTO st3 VALUES (1); " + UNTIL_RELEASED + "COMMIT"
     locks = "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' AND relation = 'st3'::regclass AND "
     with ThreadPoolExecutor(2) as pool:
         writer = pool.submit(c.sql, insert_open)
@@ -378,14 +380,7 @@ def mode_in_row(c):
     # The table gets another owner while the change waits for its lock: the change is refused.
     role = f"owner_{c.db}"
     c.sql(f"CREATE ROLE {role}; GRANT USAGE ON SCHEMA lakehouse TO {role}; ALTER TABLE st3 OWNER TO {role}")
-    give_away = ("""BEGIN; ALTER TABLE st3 OWNER TO CURRENT_USER;
-                    DO $$ BEGIN
-                        FOR i IN 1..600 LOOP
-                            EXIT WHEN EXISTS (SELECT FROM pg_class WHERE relname = 'released');
-                            PERFORM pg_sleep(0.05);
-                        END LOOP;
-                    END $$;
-                    COMMIT""")
+    give_away = "BEGIN; ALTER TABLE st3 OWNER TO CURRENT_USER; " + UNTIL_RELEASED + "COMMIT"
     try:
         with ThreadPoolExecutor(2) as pool:
             owner = pool.submit(c.sql, give_away)
@@ -399,6 +394,59 @@ def mode_in_row(c):
     finally:
         c.sql(f"DROP TABLE IF EXISTS released; ALTER TABLE st3 OWNER TO CURRENT_USER; "
               f"REVOKE USAGE ON SCHEMA lakehouse FROM {role}; DROP ROLE {role}")
+    # Another setting waits for the table before it locks the row, as the mode does:
+    # the two cannot wait for each other.
+    mode_held = ("BEGIN; " + mode.replace("st2", "st3").format("'staged'") + UNTIL_RELEASED + "ROLLBACK")
+    with ThreadPoolExecutor(2) as pool:
+        holder = pool.submit(c.sql, mode_held)
+        wait(c, locks + "mode = 'AccessExclusiveLock' AND granted")
+        other = pool.submit(c.sql, "SELECT lakehouse.set_table_option('st3', 'auto_publish', 'off')")
+        try:
+            wait(c, locks + "mode = 'AccessShareLock' AND NOT granted")
+        finally:
+            c.sql("CREATE TABLE released()")
+            holder.result()
+            other.result()
+            c.sql("DROP TABLE released")
+    c.sql("SELECT lakehouse.set_table_option('st3', 'auto_publish', NULL)")
+    assert c.sql("SELECT write_mode IS NULL FROM lakehouse.managed_tables WHERE relid = 'st3'::regclass") == "t"
+    option_reset_meets_row_change(c)
+
+
+def option_reset_meets_row_change(c):
+    """ALTER TABLE ... RESET (write_mode) has passed its check, since the row says staged, and has not
+    yet reset the option. The row cannot go to cow meanwhile: the table's row would wait unread."""
+    c.sql(f"CREATE TABLE st5(score bigint) USING lakehouse WITH (write_mode = 'staged'); "
+          f"SELECT lakehouse.attach_table('st5', '{c.db}.events_wide', 'fdwcat'); "
+          "SELECT lakehouse.set_table_option('st5', 'write_mode', 'staged'); INSERT INTO st5 VALUES (1); "
+          """CREATE FUNCTION pause_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+                 IF current_setting('fixture.pause_ddl', true) = 'on' THEN
+                     FOR i IN 1..600 LOOP
+                         EXIT WHEN EXISTS (SELECT FROM pg_class WHERE relname = 'released');
+                         PERFORM pg_sleep(0.05);
+                     END LOOP;
+                 END IF;
+             END $$;
+             CREATE EVENT TRIGGER pause_ddl ON ddl_command_start WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION pause_ddl()""")
+    paused = ("SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND wait_event = 'PgSleep' "
+              "AND query LIKE '%ALTER TABLE st5 RESET%'")
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            reset = pool.submit(c.sql, "SET fixture.pause_ddl = 'on'; ALTER TABLE st5 RESET (write_mode)")
+            try:
+                wait(c, paused)
+                for value in ("'cow'", "NULL"):
+                    writes.expect_error(c.db, f"SELECT lakehouse.set_table_option('st5', 'write_mode', {value})",
+                                        "0A000", "unpublished staged rows")
+            finally:
+                c.sql("CREATE TABLE released()")
+                reset.result()
+    finally:
+        c.sql("DROP TABLE IF EXISTS released; DROP EVENT TRIGGER pause_ddl; DROP FUNCTION pause_ddl()")
+    assert c.sql("SELECT reloptions IS NULL, (SELECT write_mode FROM lakehouse.managed_tables WHERE relid = c.oid) "
+                 "FROM pg_class c WHERE oid = 'st5'::regclass") == "t|staged"
+    for reader in ("cow", "staged"):
+        assert c.sql(f"SET lakehouse.write_mode = '{reader}'; SELECT count(score) FROM st5") == "1", reader
 
 
 def mode_in_transaction(c):
@@ -427,17 +475,30 @@ def mode_in_transaction(c):
     # Rows on their way in one mode: the mode stays, by a value and by a reset.
     written = "made_cow"
     c.sql(mode.format(written, "NULL"))
+    changed = "write_mode cannot change on a managed table this transaction has changed"
     for before, value in (("cow", "'staged'"), ("staged", "'cow'")):
         writes.expect_error(c.db, session.format(before) + "BEGIN; " + insert.format(written) + mode.format(written, value),
-                            "0A000", "write_mode cannot change")
-    writes.expect_error(c.db, session.format("cow") + "BEGIN; " + insert.format(written) + mode.format(written, "'staged'"),
-                        "0A000", "this transaction has changed")
-    c.sql(mode.format(written, "'cow'"))
+                            "0A000", changed)
+    # A TRUNCATE is such a change.
+    writes.expect_error(c.db, session.format("cow") + f"BEGIN; TRUNCATE {written}; " + mode.format(written, "'staged'"),
+                        "0A000", changed)
+    # Rows written in cow mode are not rows that wait: the mode they were written in may be named.
+    c.sql(session.format("cow") + "BEGIN; " + insert.format(written) + mode.format(written, "'cow'") + "COMMIT")
+    assert c.sql(f"SELECT write_mode FROM lakehouse.managed_tables WHERE relid = '{written}'::regclass") == "cow"
+    assert c.sql(waiting.format(written)) == "0"
     writes.expect_error(c.db, session.format("staged") + "BEGIN; " + insert.format(written) + mode.format(written, "NULL"),
-                        "0A000", "this transaction has changed")
+                        "0A000", changed)
+    # A change that a subtransaction made and undid is no change: the row, the lock and the mode are as before.
+    undone = c.sql(session.format("staged") + "BEGIN; SAVEPOINT s; " + mode.format(written, "'staged'") + "ROLLBACK TO s; " +
+                   f"SELECT 'locks=' || count(*) FROM pg_locks WHERE relation = '{written}'::regclass AND pid = pg_backend_pid(); " +
+                   insert.format(written) + "COMMIT")
+    assert "locks=0" in undone, undone
+    assert c.sql(f"SELECT write_mode FROM lakehouse.managed_tables WHERE relid = '{written}'::regclass") == "cow"
+    assert c.sql(waiting.format(written)) == "0"
+    assert c.sql(session.format("staged") + f"SELECT count(*) FROM {written}") == "6"
     # The mode it wrote in may be named again.
     c.sql(session.format("staged") + "BEGIN; " + insert.format(written) + mode.format(written, "'cow'") + "COMMIT")
-    assert c.sql(session.format("staged") + f"SELECT count(*) FROM {written}") == "4"
+    assert c.sql(session.format("staged") + f"SELECT count(*) FROM {written}") == "8"
     assert c.sql(waiting.format(written)) == "0"
 
 
@@ -456,6 +517,12 @@ def mode_and_estimate(c):
     assert int(lake) > 0, lake
     assert c.sql("SELECT lakehouse.set_table_option('st4', 'write_mode', 'staged'); SELECT count(*) FROM st4").splitlines()[-1] == "0"
     assert c.sql("SELECT lakehouse.adopt_base('st4') > 0; SELECT count(*) FROM st4").splitlines() == ["t", lake]
+    # Both in one transaction: no reader sees the table between the two.
+    c.sql("CREATE TABLE st6(score bigint, label text, f float8) USING lakehouse; "
+          f"SELECT lakehouse.attach_table('st6', '{c.db}.events_wide', 'fdwcat')")
+    c.sql("BEGIN; SELECT lakehouse.set_table_option('st6', 'write_mode', 'staged'); "
+          "SELECT lakehouse.adopt_base('st6'); COMMIT")
+    assert c.sql("SELECT count(*) FROM st6") == lake
 
 
 def check(c):

@@ -137,7 +137,7 @@ typedef struct LakehouseWriteEntry
 	 * in the message as the earlier name.
 	 */
 	char	   *relname;
-	int			write_mode;		/* resolved: reloption wins over GUC (R2) */
+	int			write_mode;		/* resolved: option, then row, then GUC */
 	WriteSession *ws;			/* FFI write session; NULL until 1st insert */
 	MemoryContext mcxt;			/* all entry allocations live here */
 	/* own-writes overlay: staged tuples, copied datum-wise into mcxt */

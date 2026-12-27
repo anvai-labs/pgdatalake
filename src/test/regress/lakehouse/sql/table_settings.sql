@@ -213,21 +213,44 @@ SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged');
 SELECT lakehouse.set_table_option('tw', 'target_file_size', '64MB');
 SELECT lakehouse.set_table_option('tw', 'target_file_size', NULL);
 SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
--- the table's option wins over the row. Under an option the row's value
--- changes nothing and is free
+-- a cursor of the session's own that is open on the table would go on in
+-- the mode it began in: refused, whatever the value
+BEGIN;
+DECLARE tw_cur CURSOR FOR SELECT id FROM tw;
+FETCH 1 FROM tw_cur;
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged');
+ROLLBACK;
+SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged') FROM tw LIMIT 1;
+-- the table's option wins over the row. The row still may not leave staged
+-- while rows wait: a reset of the option falls to it
 ALTER TABLE tw SET (write_mode = 'staged');
 SELECT lakehouse.set_table_option('tw', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw', 'write_mode', NULL);
+SELECT write_mode FROM lakehouse.managed_tables WHERE relid = 'tw'::regclass;
 SELECT id FROM tw ORDER BY id;
--- a reset of the option would now fall to the row's cow: refused
-ALTER TABLE tw RESET (write_mode);
-SELECT id FROM tw ORDER BY id;
--- with staged in the row, the reset changes nothing and is allowed
-SELECT lakehouse.set_table_option('tw', 'write_mode', 'staged');
+-- with staged in the row, a reset of the option changes nothing and is
+-- allowed
 ALTER TABLE tw RESET (write_mode);
 SELECT id FROM tw ORDER BY id;
 -- an option of cow hides the row's staged: refused while rows wait
 ALTER TABLE tw SET (write_mode = 'cow');
--- rows of the transaction itself count as waiting
+-- a row that said cow before the table got the option and its rows: a reset
+-- of the option would fall to the row's cow and is refused. The row keeps the
+-- value it has or goes to staged, and then the reset is allowed
+CREATE TABLE tw_opt (id bigint) USING lakehouse;
+SELECT lakehouse.attach_table('tw_opt', 'ns.tw_opt', 'ts_srv');
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', 'cow');
+ALTER TABLE tw_opt SET (write_mode = 'staged');
+INSERT INTO tw_opt VALUES (1), (2);
+ALTER TABLE tw_opt RESET (write_mode);
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', 'cow');
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', NULL);
+SELECT lakehouse.set_table_option('tw_opt', 'write_mode', 'staged');
+ALTER TABLE tw_opt RESET (write_mode);
+SELECT id FROM tw_opt ORDER BY id;
+DROP TABLE tw_opt;
+-- a transaction that has written rows in one mode cannot give the table
+-- another
 CREATE TABLE tw_own (id bigint) USING lakehouse;
 SELECT lakehouse.attach_table('tw_own', 'ns.tw_own', 'ts_srv');
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'staged');
@@ -235,6 +258,14 @@ BEGIN;
 INSERT INTO tw_own VALUES (1);
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
 ROLLBACK;
+-- under an option the mode would not change, and the transaction's own rows
+-- count as waiting
+ALTER TABLE tw_own SET (write_mode = 'staged');
+BEGIN;
+INSERT INTO tw_own VALUES (1);
+SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
+ROLLBACK;
+ALTER TABLE tw_own RESET (write_mode);
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', 'cow');
 SELECT lakehouse.set_table_option('tw_own', 'write_mode', NULL);
 

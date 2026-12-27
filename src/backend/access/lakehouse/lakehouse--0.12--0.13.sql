@@ -53,10 +53,18 @@ BEGIN
             USING ERRCODE = '22023',
                   HINT = 'A NULL value resets it.';
     END IF;
-    -- The mode is checked first, because the check locks the table, and a
-    -- writer locks the table before it locks the row at its commit.
+    -- Every setting locks the table before it locks the row, as a writer
+    -- does at its commit. The mode's check takes the lock it needs. Another
+    -- setting takes the lock that the trigger on the row takes when the row
+    -- is updated, guard_capture_legacy_attach, ahead of the row: until 0.13
+    -- it took the row first, and could wait for a change of the mode that
+    -- waited for it. Only the owner's call locks; any other is refused below.
     IF name = 'write_mode' THEN
         PERFORM lakehouse.check_table_write_mode(target, value);
+    ELSIF EXISTS (SELECT 1 FROM pg_class c
+                   WHERE c.oid = target AND c.relkind = 'r'
+                     AND pg_has_role(c.relowner, 'USAGE')) THEN
+        EXECUTE format('LOCK TABLE ONLY %s IN ACCESS SHARE MODE', target);
     END IF;
     SELECT m.auto_publish, m.publish_max_delay, m.publish_target_bytes
       INTO new_auto, new_delay, new_bytes
