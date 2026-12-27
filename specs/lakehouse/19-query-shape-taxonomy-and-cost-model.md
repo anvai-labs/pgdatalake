@@ -1138,11 +1138,14 @@ cannot retroactively inform a cached generic plan.
 The [common-subset control](modules/fixtures/tpcds-hotspots/stock-grouped-joint.md)
 resolved all eight synthetic cross-output cases at full coverage.
 Partial coverage left wide intervals on six SF1 and SF10 populations.
-Price the cost of obtaining aligned evidence independently. The next
-shadow gate is capture from an already required pass with a host
-budget, followed by sensitivity checks across the entire feasible
-interval. Abstain if the choice changes. No additional profile scans
-or planner overrides are enabled.
+Price the cost of obtaining aligned evidence independently. The
+[existing-pass control](modules/fixtures/tpcds-hotspots/stock-grouped-pass.md)
+matched statement I/O across four arms and recovered all eight
+intersections at full coverage. On a separate local lookup one
+partial interval preserved the same PostgreSQL join shape throughout,
+while another crossed a plan change. Abstain on a change, missing
+evidence or possible zero. A stable operator sequence by itself does
+not establish the fastest plan. Keep planner overrides disabled.
 
 Next, check a representative distribution of prepared statement lifetimes,
 early conflicts, plan origins and cache states in shadow. Compare total

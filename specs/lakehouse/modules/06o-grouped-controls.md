@@ -29,5 +29,11 @@ The [joint control](fixtures/tpcds-hotspots/stock-grouped-joint.md)
 accounts separately for extra profile reads. Do not acquire those
 profiles in a serving planner. Reuse the existing scan contract and
 keep key membership private to the authorized host.
+The [existing-pass control](fixtures/tpcds-hotspots/stock-grouped-pass.md)
+observed two PostgreSQL CTE scans without extra object requests on the
+synthetic pins. The host keeps the bitmaps and evaluates each feasible
+positive row count on a separate indexed lookup. A buffered consumer
+is still distinct from a physical scan. Probe costs, real key mapping
+and memory pressure remain open.
 [Serving qualification](08d-join-cardinality.md#implementation-gates)
 remains open.

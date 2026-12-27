@@ -1,0 +1,66 @@
+{
+  "setup": {"catalog": 3, "get": 14, "head": 0, "bytes": 35643},
+  "cases": [
+    {
+      "snapshot": 501,
+      "mode": "force_generic_plan",
+      "explain": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246},
+      "runs": [
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+      ]
+    },
+    {
+      "snapshot": 501,
+      "mode": "force_custom_plan",
+      "explain": {"catalog": 1, "get": 0, "head": 0, "bytes": 0},
+      "runs": [
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}},
+        {"groups": 4096, "planned": [20, 20], "actual": [2048, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31329}}
+      ]
+    },
+    {
+      "snapshot": 502,
+      "mode": "force_generic_plan",
+      "explain": {"catalog": 1, "get": 3, "head": 0, "bytes": 4246},
+      "runs": [
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+      ]
+    },
+    {
+      "snapshot": 502,
+      "mode": "force_custom_plan",
+      "explain": {"catalog": 1, "get": 0, "head": 0, "bytes": 0},
+      "runs": [
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 32, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}},
+        {"groups": 4096, "planned": [20, 20], "actual": [1024, 64], "join_plan": 1, "join_actual": 0, "io": {"catalog": 1, "get": 10, "head": 0, "bytes": 31849}}
+      ]
+    }
+  ],
+  "arms": [
+    {"coverage": null, "bounds": []},
+    {"coverage": 0, "bounds": [[0, 64], [0, 64], [0, 64], [0, 64], [0, 64], [0, 64], [0, 64], [0, 64]]},
+    {"coverage": 2048, "bounds": [[16, 48], [16, 48], [16, 48], [16, 48], [16, 48], [0, 32], [16, 48], [0, 32]]},
+    {"coverage": 4096, "bounds": [[32, 32], [32, 32], [32, 32], [32, 32], [32, 32], [0, 0], [32, 32], [0, 0]]}
+  ],
+  "lookup": {
+    "through": 64,
+    "changes": [{"first": 1, "path": ["Nested Loop", "Function Scan", "Index Scan"]}, {"first": 14, "path": ["Hash Join", "Seq Scan", "Hash", "Function Scan"]}],
+    "intervals": [
+      {"bounds": [0, 0], "stable": null},
+      {"bounds": [0, 32], "stable": null},
+      {"bounds": [0, 64], "stable": null},
+      {"bounds": [16, 48], "stable": ["Hash Join", "Seq Scan", "Hash", "Function Scan"]},
+      {"bounds": [32, 32], "stable": ["Hash Join", "Seq Scan", "Hash", "Function Scan"]}
+    ]
+  }
+}
