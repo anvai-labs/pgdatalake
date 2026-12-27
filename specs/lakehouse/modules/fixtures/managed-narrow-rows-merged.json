@@ -1,0 +1,508 @@
+{
+ "builds": {
+  "after": {
+   "package_sha256": "aaee2a2d6976af42e26ba9246ac8b4988f76054468ac8f1434a93da6ca79a62e",
+   "source_sha": "71a13a1a102e16603c9850ca2caf2a8ea37bde54"
+  },
+  "before": {
+   "package_sha256": "86d577e6a69c65eab34a146f213ea5ed36804e51fb150ee659e362ee9ff31f82",
+   "source_sha": "243fd05b098ce8311236f5f3783cd023907682ab"
+  }
+ },
+ "cost": {
+  "billed_seconds": 2135,
+  "compute_usd": {
+   "on_demand": 0.7891,
+   "spot": 0.2752
+  },
+  "logical_gets": 20675,
+  "requests_usd": 0.0083,
+  "root_volume_usd": 0.0021,
+  "subtotal_usd": {
+   "on_demand": 0.7995,
+   "spot": 0.2856
+  }
+ },
+ "date": "2026-12-27",
+ "document": "specs/lakehouse/modules/fixtures/managed-narrow-rows-merged.md",
+ "field_definitions": {
+  "after_over_before, managed_over_foreign": "Geometric means of the ratios per query.",
+  "cost": "US dollars, one start of the reference instance; logical_gets are priced as one GET each.",
+  "first_face, first_build": "The face and the build that ran first for the query.",
+  "later_mean_s": "Mean of the two samples after the warm-up.",
+  "median_s": "Median of samples_s.",
+  "other_cpus": "CPUs busy on the host outside the measured server, sampled every 15 s.",
+  "samples_s": "Wall-clock seconds of the timed executions, in order. One unrecorded warm-up runs after the first.",
+  "workers_launched": "Sum over every Gather of the captured EXPLAIN ANALYZE."
+ },
+ "other_cpus": {
+  "max": 2.7,
+  "mean": 1.06,
+  "samples": 128
+ },
+ "prices": {
+  "get_usd_per_1000": 0.0004,
+  "gp3_usd_gib_month": 0.08,
+  "instance": "r8id.4xlarge",
+  "on_demand_usd_hour": 1.33056,
+  "region": "us-east-1",
+  "root_gib": 32,
+  "spot_usd_hour": 0.464
+ },
+ "queries": [
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 3.4495,
+     "median_s": 3.482,
+     "samples_s": [
+      4.102,
+      3.417,
+      3.482
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 3.2545,
+     "median_s": 3.33,
+     "samples_s": [
+      3.691,
+      3.179,
+      3.33
+     ],
+     "workers_launched": 3
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 3.316,
+     "median_s": 3.357,
+     "samples_s": [
+      7.31,
+      3.357,
+      3.275
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 3.6885,
+     "median_s": 3.755,
+     "samples_s": [
+      3.767,
+      3.755,
+      3.622
+     ],
+     "workers_launched": 3
+    }
+   },
+   "digest": "decc36b35f32d56fda5b71bfb0a9c8e7dcad19fe6a3892f658742ec79bf861ec",
+   "first_build": "before",
+   "first_face": "fdw",
+   "query": 6,
+   "rows": 51
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 4.8425,
+     "median_s": 4.838,
+     "samples_s": [
+      4.78,
+      4.847,
+      4.838
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 5.046,
+     "median_s": 5.08,
+     "samples_s": [
+      8.173,
+      5.012,
+      5.08
+     ],
+     "workers_launched": 3
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 4.7705,
+     "median_s": 4.829,
+     "samples_s": [
+      4.829,
+      4.683,
+      4.858
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 5.3185,
+     "median_s": 5.517,
+     "samples_s": [
+      7.901,
+      5.517,
+      5.12
+     ],
+     "workers_launched": 3
+    }
+   },
+   "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "first_build": "after",
+   "first_face": "managed",
+   "query": 26,
+   "rows": 0
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 4.9,
+     "median_s": 4.951,
+     "samples_s": [
+      5.026,
+      4.951,
+      4.849
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 4.924,
+     "median_s": 4.958,
+     "samples_s": [
+      7.405,
+      4.89,
+      4.958
+     ],
+     "workers_launched": 3
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 4.7395,
+     "median_s": 4.767,
+     "samples_s": [
+      4.855,
+      4.767,
+      4.712
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 5.281,
+     "median_s": 5.388,
+     "samples_s": [
+      7.719,
+      5.174,
+      5.388
+     ],
+     "workers_launched": 3
+    }
+   },
+   "digest": "1c84413b28e45d0c9fe8bfc797528b64ff08b0a8058aeb31d794d1276565432a",
+   "first_build": "before",
+   "first_face": "managed",
+   "query": 27,
+   "rows": 7
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 6.416,
+     "median_s": 6.497,
+     "samples_s": [
+      9.205,
+      6.335,
+      6.497
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 6.6875,
+     "median_s": 6.735,
+     "samples_s": [
+      6.735,
+      6.743,
+      6.632
+     ],
+     "workers_launched": 3
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 6.46,
+     "median_s": 6.48,
+     "samples_s": [
+      9.065,
+      6.48,
+      6.44
+     ],
+     "workers_launched": 3
+    },
+    "managed": {
+     "later_mean_s": 7.0705,
+     "median_s": 7.126,
+     "samples_s": [
+      7.126,
+      6.877,
+      7.264
+     ],
+     "workers_launched": 3
+    }
+   },
+   "digest": "4fe608e7607fe93f405d2b21102b7e07da31c30019eca5874186487a43c350d2",
+   "first_build": "after",
+   "first_face": "fdw",
+   "query": 30,
+   "rows": 100
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 6.9985,
+     "median_s": 7.091,
+     "samples_s": [
+      10.112,
+      7.091,
+      6.906
+     ],
+     "workers_launched": 7
+    },
+    "managed": {
+     "later_mean_s": 7.0885,
+     "median_s": 7.123,
+     "samples_s": [
+      7.19,
+      7.123,
+      7.054
+     ],
+     "workers_launched": 7
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 7.151,
+     "median_s": 7.383,
+     "samples_s": [
+      11.701,
+      7.383,
+      6.919
+     ],
+     "workers_launched": 7
+    },
+    "managed": {
+     "later_mean_s": 7.682,
+     "median_s": 7.681,
+     "samples_s": [
+      7.179,
+      7.681,
+      7.683
+     ],
+     "workers_launched": 7
+    }
+   },
+   "digest": "431e563dade30975ea8727b0b499301c6fbae24450e85311a2a4b50c7e136ba4",
+   "first_build": "before",
+   "first_face": "fdw",
+   "query": 60,
+   "rows": 100
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 12.378,
+     "median_s": 12.227,
+     "samples_s": [
+      12.227,
+      12.049,
+      12.707
+     ],
+     "workers_launched": 5
+    },
+    "managed": {
+     "later_mean_s": 12.8515,
+     "median_s": 13.111,
+     "samples_s": [
+      20.075,
+      13.111,
+      12.592
+     ],
+     "workers_launched": 5
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 12.3005,
+     "median_s": 12.289,
+     "samples_s": [
+      12.289,
+      12.594,
+      12.007
+     ],
+     "workers_launched": 5
+    },
+    "managed": {
+     "later_mean_s": 12.8585,
+     "median_s": 13.123,
+     "samples_s": [
+      18.19,
+      12.594,
+      13.123
+     ],
+     "workers_launched": 5
+    }
+   },
+   "digest": "a90b45f4ba891b1d676b1b0181b1f38f6d9dc8a3092db6b5c58948a74439faba",
+   "first_build": "after",
+   "first_face": "managed",
+   "query": 62,
+   "rows": 7
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 22.67,
+     "median_s": 22.184,
+     "samples_s": [
+      21.247,
+      23.156,
+      22.184
+     ],
+     "workers_launched": 5
+    },
+    "managed": {
+     "later_mean_s": 20.882,
+     "median_s": 22.137,
+     "samples_s": [
+      31.072,
+      22.137,
+      19.627
+     ],
+     "workers_launched": 5
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 21.8935,
+     "median_s": 21.239,
+     "samples_s": [
+      21.19,
+      21.239,
+      22.548
+     ],
+     "workers_launched": 5
+    },
+    "managed": {
+     "later_mean_s": 21.848,
+     "median_s": 22.664,
+     "samples_s": [
+      33.323,
+      22.664,
+      21.032
+     ],
+     "workers_launched": 5
+    }
+   },
+   "digest": "1eaafc586ce9625f75ee9f60d4b03407a59c92ba4e1ce2b47783cd99f7e8029f",
+   "first_build": "before",
+   "first_face": "managed",
+   "query": 68,
+   "rows": 10
+  },
+  {
+   "after": {
+    "fdw": {
+     "later_mean_s": 35.486,
+     "median_s": 36.839,
+     "samples_s": [
+      44.819,
+      36.839,
+      34.133
+     ],
+     "workers_launched": 5
+    },
+    "managed": {
+     "later_mean_s": 37.0195,
+     "median_s": 36.951,
+     "samples_s": [
+      35.458,
+      37.088,
+      36.951
+     ],
+     "workers_launched": 5
+    }
+   },
+   "before": {
+    "fdw": {
+     "later_mean_s": 29.983,
+     "median_s": 30.106,
+     "samples_s": [
+      46.659,
+      30.106,
+      29.86
+     ],
+     "workers_launched": 5
+    },
+    "managed": {
+     "later_mean_s": 35.478,
+     "median_s": 35.463,
+     "samples_s": [
+      31.392,
+      35.463,
+      35.493
+     ],
+     "workers_launched": 5
+    }
+   },
+   "digest": "de9fdf92609afe3083dd7388d67515cfc8aacf94d88bb27c1e12415240c46420",
+   "first_build": "after",
+   "first_face": "fdw",
+   "query": 79,
+   "rows": 100
+  }
+ ],
+ "receipt": "managed-narrow-rows-merged",
+ "reservation": {
+  "builds_utc": [
+   "2026-12-27T06:42:35Z",
+   "2026-12-27T06:53:51Z"
+  ],
+  "timed_utc": [
+   "2026-12-27T06:54:17Z",
+   "2026-12-27T07:29:52Z"
+  ]
+ },
+ "result": {
+  "medians": {
+   "after_over_before": {
+    "fdw": 1.0355,
+    "managed": 0.9511
+   },
+   "managed_over_foreign": {
+    "after": 1.0147,
+    "before": 1.1047
+   }
+  },
+  "samples_after_the_warm_up": {
+   "after_over_before": {
+    "fdw": 1.0342,
+    "managed": 0.9528
+   },
+   "managed_over_foreign": {
+    "after": 1.005,
+    "before": 1.0909
+   }
+  },
+  "without_q68_and_q79_after_the_warm_up": {
+   "after_over_before": {
+    "fdw": 1.011,
+    "managed": 0.9379
+   },
+   "managed_over_foreign": {
+    "after": 1.0134,
+    "before": 1.0923
+   }
+  }
+ },
+ "runner": "scripts/perf/tpcds_sweep.py",
+ "runner_source_sha": "71a13a1a102e16603c9850ca2caf2a8ea37bde54",
+ "spec": "specs/lakehouse/22-managed-vs-fdw-shapes.md"
+}

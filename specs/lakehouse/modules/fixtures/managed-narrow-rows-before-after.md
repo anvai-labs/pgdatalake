@@ -21,7 +21,8 @@ equal on both faces and both builds.
 merged as `71a13a1a102e`, it got a repair for cursors, which adds a few assignments per
 row to the same path, and a clear of the row at the end of a plain scan, once per scan. The merged
 commit also sits on later changes that the measured build does not have. One of them, #655, changes
-which Bloom filters both faces read and trust. The merged code has not been measured.
+which Bloom filters both faces read and trust. *(Later: the merged code
+[was measured on 2026-12-27](managed-narrow-rows-merged.md), with a similar result.)*
 
 ## Times
 
