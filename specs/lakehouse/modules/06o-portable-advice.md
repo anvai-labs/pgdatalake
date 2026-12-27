@@ -63,6 +63,15 @@ One pass ignores all repeat fields. For a used dimension, a known
 evidence in the other. Otherwise missing evidence propagates. Both
 multiplication and addition check the unsigned 64-bit limit.
 
+## Historical control check
+
+The [08d comparison](08d-join-cardinality.md)
+uses different diagnostic arms. The [offline archive test][archive]
+checks q18, q28, q54 and q68 against recorded requests, outcomes and
+SQL identities. This guards the baseline for step 3. Gate 4 remains open.
+
+[archive]: ../../../scripts/perf/test_join_plan_archive.py
+
 ## Technical debt
 
 - Test the host work mapping with its first caller. Only map exact

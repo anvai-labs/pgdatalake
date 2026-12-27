@@ -106,12 +106,27 @@ that edge. This is an upper-bound experiment on cardinality information.
 The separate hash control discourages nested loops with ordinary estimates.
 [Plan and execution receipts](fixtures/tpcds-join-cardinality/plan-selection.json)
 
-| Query | Ordinary time and requests | Composite counts time and requests | Typed result |
+Run columns show median seconds and a common request count for
+completed arms. Timeouts show the cap and observed request range.
+Labels follow the archive and query filenames. q68 used
+the oracle arm, which supplies counts for every provided connected
+subset. No separate composite-only sample was recorded for q68.
+
+| File | Ordinary | Diagnostic arm | Diagnostic |
 |---|---|---|---|
-| q28 | Both runs hit 40 s after 36,863–37,803 requests | 4.37 s and 3,691 | Matches the archived completed PostgreSQL run |
-| q18 | 18.33 s and 19,329 | 3.63 s and 3,306 | Same empty result in this fixture |
-| q54 | Both runs hit 30 s after 24,916–25,451 requests | 2.18 s and 2,143 | Matches the completing hash control |
-| q68 | 17.92 s and 7,763 | 17.52 s and 14,897 | Same result |
+| q28 | 40 cap / 36,863–37,803 | `composite_truth` | 4.37 / 3,691 |
+| q18 | 18.33 / 19,329 | `composite_truth` | 3.63 / 3,306 |
+| q54 | 30 cap / 24,916–25,451 | `composite_truth` | 2.18 / 2,143 |
+| q68 | 17.92 / 7,763 | `oracle` | 17.52 / 14,897 |
+
+q28 matched the archived completed PostgreSQL run. q18 returned the
+same empty result. q54 matched the completing hash control.
+Run the offline check for SQL identity, pair coverage, completed
+result agreement within each file and the table arithmetic.
+
+```sh
+python3 -B -m unittest discover -s scripts/perf -p test_join_plan_archive.py
+```
 
 q28's date-only runs also timed out. Its composite-count arm still chose
 four nested loops and reached the same request count as the completing hash
