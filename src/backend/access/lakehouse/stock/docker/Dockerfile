@@ -20,9 +20,12 @@ FROM ${PG_IMAGE} AS build
 ARG RUSTUP_VERSION=1.28.2
 ARG RUSTUP_SHA256=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
 ARG CBINDGEN_VERSION=0.29.4
+# libicu-dev: the server headers of PostgreSQL 17 and 18 include ICU's
+# (utils/pg_locale.h), and the server-dev package does not pull them in.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl pkg-config python3 \
+        libicu-dev \
         "postgresql-server-dev-${PG_MAJOR}" \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
