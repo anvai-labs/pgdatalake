@@ -336,6 +336,139 @@ DROP TABLE public.pg_foreign_server;
 DROP TABLE reattach_l CASCADE;
 DROP SERVER lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll;
 
+-- The settings in a table's row (set_table_option) are in its record too,
+-- and come back with the identity.
+CREATE VIEW reattach_settings AS
+SELECT c.relname, lakehouse.table_row_settings(m) AS in_row, a.settings AS in_record
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN lakehouse.managed_tables m ON m.relid = c.oid
+  LEFT JOIN lakehouse.managed_table_attachments a ON a.schema_name = n.nspname AND a.table_name = c.relname
+ WHERE c.relname LIKE 'reattach\_set%' AND c.relkind = 'r';
+CREATE TABLE reattach_set (id int) USING lakehouse;
+SELECT lakehouse.attach_table('reattach_set', 'ns.set', 'reattach_srv');
+TABLE reattach_settings;
+SELECT lakehouse.set_table_option('reattach_set', name, value)
+  FROM (VALUES ('auto_publish', 'off'), ('publish_max_delay', '3h'), ('publish_target_bytes', 'off'),
+               ('target_file_size', '64MB'), ('parquet_compression', 'snappy'),
+               ('parquet_row_group_size', '16MB'), ('parquet_row_group_rows', '50000'),
+               ('parquet_bloom_columns', 'id'), ('parquet_bloom_fpp', '0.02'),
+               ('write_mode', 'staged')) AS v(name, value);
+SELECT in_row = in_record AS same, jsonb_pretty(in_record) FROM reattach_settings;
+-- Every column of the row is one of its facts or a setting in the list: a new
+-- setting that the list lacks shows here.
+SELECT attname FROM pg_attribute
+ WHERE attrelid = 'lakehouse.managed_tables'::regclass AND attnum > 0 AND NOT attisdropped
+   AND attname NOT IN ('relid', 'identity', 'serverid', 'snapshot_id', 'base_snapshot_id')
+EXCEPT SELECT jsonb_object_keys(in_record) FROM reattach_settings;
+-- An update that changes no setting, as a publish makes one, leaves the
+-- record's row version alone; a reset and a change past the function reach it.
+SELECT xmin AS before, ctid AS at FROM lakehouse.managed_table_attachments WHERE table_name = 'reattach_set' \gset
+UPDATE lakehouse.managed_tables SET base_snapshot_id = 7 WHERE relid = 'reattach_set'::regclass;
+SELECT xmin = :'before'::xid AND ctid = :'at'::tid AS untouched
+  FROM lakehouse.managed_table_attachments WHERE table_name = 'reattach_set';
+SELECT lakehouse.set_table_option('reattach_set', 'publish_max_delay', NULL);
+UPDATE lakehouse.managed_tables SET parquet_compression = 'zstd' WHERE relid = 'reattach_set'::regclass;
+SELECT in_row = in_record AS same, in_record ? 'publish_max_delay' AS delay, in_record->>'parquet_compression' AS codec
+  FROM reattach_settings;
+-- The record keeps them through a rename. The restore's effect by hand, then
+-- one call, by an owner who may write neither table.
+ALTER TABLE reattach_set RENAME TO reattach_set2;
+ALTER TABLE reattach_set2 OWNER TO reattach_owner;
+SELECT in_record AS dumped FROM reattach_settings \gset
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_set2'::regclass;
+GRANT USAGE ON SCHEMA lakehouse TO reattach_owner;
+SET ROLE reattach_owner;
+SELECT lakehouse.reattach_dumped_tables();
+RESET ROLE;
+SELECT in_row = :'dumped' AS row_back, in_record = :'dumped' AS record_kept FROM reattach_settings;
+-- An owner who may write the rows and not the records sets a setting, and the
+-- record follows.
+GRANT SELECT, UPDATE ON lakehouse.managed_tables TO reattach_owner;
+SET ROLE reattach_owner;
+SELECT lakehouse.set_table_option('reattach_set2', 'parquet_row_group_rows', '60000');
+SELECT count(*) FROM lakehouse.managed_table_attachments;
+RESET ROLE;
+REVOKE SELECT, UPDATE ON lakehouse.managed_tables FROM reattach_owner;
+REVOKE USAGE ON SCHEMA lakehouse FROM reattach_owner;
+SELECT in_row = in_record AS same, in_record->>'parquet_row_group_rows' AS row_group_rows FROM reattach_settings;
+SELECT in_record AS dumped FROM reattach_settings \gset
+-- An attach by hand does the same for the same identity.
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_set2'::regclass;
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set', 'reattach_srv2');
+SELECT in_row = :'dumped' AS row_back, in_record = :'dumped' AS record_kept FROM reattach_settings;
+-- Attached again to another table while its row holds them, it keeps them.
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set_other', 'reattach_srv');
+SELECT in_row = :'dumped' AS row_kept, in_record = :'dumped' AS record_kept FROM reattach_settings;
+-- A record of another identity gives nothing, and does not stay.
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_set2'::regclass;
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set', 'reattach_srv');
+TABLE reattach_settings;
+-- A setting that is refused, and one that this version does not know, fail
+-- the call by either route, with nothing attached; the hint's statement is
+-- the way on.  (The errors' context has an OID.)
+\set SHOW_CONTEXT never
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_set2'::regclass;
+UPDATE lakehouse.managed_table_attachments
+   SET settings = '{"write_mode": "staged", "a_later_setting": "on"}' WHERE table_name = 'reattach_set2';
+SELECT lakehouse.reattach_dumped_tables();
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set', 'reattach_srv');
+UPDATE lakehouse.managed_table_attachments
+   SET settings = '{"write_mode": "staged", "parquet_bloom_columns": "gone"}' WHERE table_name = 'reattach_set2';
+SELECT lakehouse.reattach_dumped_tables();
+UPDATE lakehouse.managed_table_attachments
+   SET settings = '{"write_mode": "staged", "target_file_size": "big"}' WHERE table_name = 'reattach_set2';
+SELECT lakehouse.reattach_dumped_tables();
+\echo :LAST_ERROR_SQLSTATE
+BEGIN;
+UPDATE lakehouse.managed_table_attachments SET settings = '{"publish_max_delay": "soon"}' WHERE table_name = 'reattach_set2';
+SELECT lakehouse.reattach_dumped_tables();
+ROLLBACK;
+BEGIN;
+UPDATE lakehouse.managed_table_attachments SET settings = '{"publish_target_bytes": "huge"}' WHERE table_name = 'reattach_set2';
+SELECT lakehouse.reattach_dumped_tables();
+ROLLBACK;
+-- Each setting with a value it does not take is named, with the way on; the
+-- column of the Bloom filter list has a type that no filter takes.
+CREATE FUNCTION pg_temp.refused(name text, value text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE hint text;
+BEGIN
+    UPDATE lakehouse.managed_table_attachments SET settings = jsonb_build_object(name, value)
+     WHERE table_name = 'reattach_set2';
+    PERFORM lakehouse.reattach_dumped_tables();
+    RETURN 'taken';
+EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT;
+    RETURN SQLSTATE || ' ' || split_part(SQLERRM, ': ', 1) || ' | ' || (hint LIKE '%settings - ' || quote_literal(name) || ' WHERE%');
+END $$;
+ALTER TABLE reattach_set2 ALTER COLUMN id TYPE oid;
+SELECT pg_temp.refused(attname, CASE attname WHEN 'parquet_bloom_columns' THEN 'id' ELSE 'bogus' END)
+  FROM pg_attribute
+ WHERE attrelid = 'lakehouse.managed_tables'::regclass AND attnum > 0 AND NOT attisdropped
+   AND attname NOT IN ('relid', 'identity', 'serverid', 'snapshot_id', 'base_snapshot_id')
+ ORDER BY attname;
+TABLE reattach_settings;
+UPDATE lakehouse.managed_table_attachments SET settings = settings - 'target_file_size' WHERE schema_name = 'public' AND table_name = 'reattach_set2';
+SELECT lakehouse.reattach_dumped_tables();
+TABLE reattach_settings;
+-- Staged by its row and cow by its option, a table is cow: no warning.
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_set2'::regclass;
+ALTER TABLE reattach_set2 SET (write_mode = 'cow');
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set', 'reattach_srv');
+-- An error that is not the setting's keeps its own words: no advice to give
+-- the setting up.
+DELETE FROM lakehouse.managed_tables WHERE relid = 'reattach_set2'::regclass;
+GRANT USAGE ON SCHEMA lakehouse TO reattach_stranger;
+GRANT SELECT, INSERT, UPDATE ON lakehouse.managed_tables, lakehouse.managed_table_attachments TO reattach_stranger;
+SET ROLE reattach_stranger;
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set', 'reattach_srv');
+UPDATE lakehouse.managed_table_attachments SET settings = '{"publish_max_delay": "3h"}' WHERE table_name = 'reattach_set2';
+SELECT lakehouse.attach_table('reattach_set2', 'ns.set', 'reattach_srv');
+RESET ROLE;
+REVOKE SELECT, INSERT, UPDATE ON lakehouse.managed_tables, lakehouse.managed_table_attachments FROM reattach_stranger;
+\set SHOW_CONTEXT errors
+DROP VIEW reattach_settings;
+DROP TABLE reattach_set2 CASCADE;
+
 DROP TABLE reattach_s3.reattach_v, reattach_heap CASCADE;
 DROP SCHEMA reattach_s3;
 DROP USER MAPPING FOR CURRENT_USER SERVER reattach_srv;

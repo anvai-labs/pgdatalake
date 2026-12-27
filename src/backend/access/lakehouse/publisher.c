@@ -2000,6 +2000,10 @@ pg_lakehouse_adopt_base(PG_FUNCTION_ARGS)
  * missing, is not a managed table or is not the caller's is skipped with a
  * WARNING. Returns the number re-attached.
  *
+ * The settings that the table's row held (set_table_option) are in the record
+ * too, since extension 0.15, and are set again through that function: one that
+ * it refuses fails the call.
+ *
  * The ledger identity (spec 15 §4.3.1) travels by dump too, and the ledger
  * does not: a restored database's segment ids start again under the source's
  * identity. Its first publish meets the source's carriers for those ids;
@@ -2034,9 +2038,14 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 	int			reattached = 0;
 	int			n_alloc;
 	int			n_records;
+	bool		has_settings;
 	int64		max_segment = 0;
 	int			ret;
 
+	/* an extension older than 0.15 keeps no settings in the record */
+	has_settings = get_attnum(get_relname_relid("managed_table_attachments",
+												get_namespace_oid("lakehouse", false)),
+							  "settings") != InvalidAttrNumber;
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
 	PG_TRY();
@@ -2199,8 +2208,25 @@ pg_lakehouse_reattach_dumped_tables(PG_FUNCTION_ARGS)
 			 * between the check above and this INSERT is not this call's
 			 * work, and is not reported as one
 			 */
-			if (SPI_processed == 1)
-				reattached++;
+			if (SPI_processed != 1)
+				continue;
+			reattached++;
+			if (!has_settings)
+				continue;
+			ret = internal_exec("managed_table_attachments",
+								psprintf("SELECT lakehouse.restore_table_settings(%u, settings)"
+										 " FROM lakehouse.managed_table_attachments"
+										 " WHERE schema_name = %s AND table_name = %s"
+										 " AND settings IS NOT NULL",
+										 (unsigned) relid,
+										 quote_literal_cstr(schema_name),
+										 quote_literal_cstr(table_name)),
+								false);
+			if (ret != SPI_OK_SELECT)
+				ereport(ERROR,
+						(errcode(ERRCODE_IO_ERROR),
+						 errmsg("lakehouse: could not restore the settings of %s.%s",
+								schema_name, table_name)));
 		}
 
 		if (reattached > 0)

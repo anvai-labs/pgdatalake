@@ -142,7 +142,8 @@ published base, since a publish now deletes the ledger rows it published
 of `lakehouse.managed_tables` (04c), and 0.12 (`lakehouse--0.11--0.12.sql`)
 its four writer options too (doc 02), and 0.13 (`lakehouse--0.12--0.13.sql`)
 its write mode (spec 15 §3.7), and 0.14 (`lakehouse--0.13--0.14.sql`) its two
-Bloom filter options (module 05e). A library older than 0.13 does not read that
+Bloom filter options (module 05e), and 0.15 (`lakehouse--0.14--0.15.sql`)
+carries these settings through a dump and restore (module 03). A library older than 0.13 does not read that
 mode: before going back, give each such table the option
 (`ALTER TABLE ... SET (write_mode = ...)`). A library older than the rule of 0.10 can
 count such a table wrongly:

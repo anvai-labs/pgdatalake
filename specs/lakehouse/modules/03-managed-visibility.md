@@ -431,6 +431,36 @@ pins what follows (CI):
   exist there: run `ALTER EXTENSION lakehouse UPDATE` before restoring.
   The server and its options come back with the dump; the mapping's
   credentials too, verbatim, so the dump text is as sensitive as they are.
+- **The settings in the row travel with the identity (extension 0.15).** What
+  `lakehouse.set_table_option` keeps in the attach row (`write_mode`, the
+  publish options, the writer options) is also in the by-name record, in one
+  `settings` column. A trigger on `lakehouse.managed_tables` copies them there
+  when an `UPDATE` changes them, whoever makes it, also while the table's
+  schema is being renamed. An `INSERT` is not copied: after a restore the new
+  row is empty and the record has what it is to get. A publish moves the base
+  in the same row, changes no setting and does not write the record.
+  `lakehouse.table_row_settings` has the one list of the names.
+  `reattach_dumped_tables()`, and `attach_table` by hand where the record
+  names the same identity and the row has no settings yet, set each of them
+  again through `set_table_option`, so with its checks and locks: `write_mode`
+  takes `ACCESS EXCLUSIVE` on the table. The two publish limits are checked
+  each alone: with a table option beside it a row can turn both rules off,
+  which `ALTER TABLE` admits, and the table comes back as it was. A table that
+  the row makes staged has no recorded base after a restore and reads none of
+  the lake's rows until `adopt_base`; the call warns for each. The identity is
+  compared by its text, whatever the server. A setting that is refused, or
+  whose name this version does not know, fails the call with nothing attached.
+  A notice would leave a table that looks like any other and writes or
+  publishes another way. `pg_dump --schema-only` has no rows of the record, so
+  neither settings nor identities, and `-n` or `-t` has them only with
+  `-e lakehouse`. A dump from before 0.15 has no settings,
+  and the update to 0.15 takes over those that the rows hold. *(Superseded
+  2026-12-27: they were not carried, and the restore said nothing. A table
+  staged by its row alone wrote to the lake, and one with `auto_publish` in
+  its row was not drained.)* Pinned: step 11 of the fixture (set under 0.13,
+  updated, dumped, restored by either route, written and published; the
+  restore into an older extension, which refuses the records) and regress
+  `managed_reattach`.
 - **The dump's rows are duplicated.** The dump carries the
   published base beside the unpublished delta in one COPY block, which the
   restore refuses. Loading that block only after re-attaching (a second

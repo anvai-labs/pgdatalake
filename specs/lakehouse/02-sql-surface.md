@@ -138,8 +138,9 @@ also write the row directly, past the function's checks. A value the writer
 refuses then fails each copy-on-write `INSERT`, `UPDATE` and `DELETE` of that
 table, its publication, `lakehouse.table_health` and a rewrite without an
 explicit target, until it is reset; an `INSERT` into a staged table still
-commits, and its rows wait unpublished. A schema dump does not carry the row's
-values.
+commits, and its rows wait unpublished. A dump with data carries the row's values since
+extension 0.15 ([module 03](modules/03-managed-visibility.md#logical-dump-and-restore-2026-12-09-probed)).
+*(Superseded 2026-12-27: it did not carry them.)*
 
 The row holds the table's `write_mode` too (extension 0.13):
 `SELECT lakehouse.set_table_option('public.sessions', 'write_mode', 'staged')`.

@@ -66,6 +66,18 @@ deliberate:
      (module 04c). A foreign table on the same server does not read it: a
      read, a write and an import through that server are not refused on use.
      (Until 2026-12-23 each of the three failed with HV00D there.)
+  11. The settings in a table's row (`lakehouse.set_table_option`) travel in
+     the by-name record (extension 0.15): `reattach_dumped_tables()` and an
+     `attach_table` by hand put every one of them back, and a write goes the
+     way the row says, not the session. (Before 0.15 they were gone without a
+     word, and the rows of a table staged by its row went to the lake.)
+     The source sets them under 0.13 and 0.14 and is then upgraded. A publish does not
+     write the record. Restored into an older extension the records are
+     refused with an error, as its table lacks the column. A table that comes
+     back staged reads nothing until its base is adopted, and the call warns.
+     A table of the same name in another schema keeps its own settings, one
+     whose row and option turn both publish rules off comes back so, and a
+     setting made while the schema is being renamed is in the record.
 
 Module 03 "Logical dump and restore" records the consequences and the
 procedure; the hazards it names are this fixture's assertions.
@@ -81,10 +93,21 @@ import os
 import pathlib
 import re
 import subprocess
+import time
 import uuid
 
 CATALOG = ("127.0.0.1", 8181)
 SRC, DST, DST2 = "mgr_dump_src", "mgr_dump_dst", "mgr_dump_dst2"
+SET_SRC, SET_DST, SET_HAND, SET_OLD = "mgr_dump_set_src", "mgr_dump_set_dst", "mgr_dump_set_hand", "mgr_dump_set_old"
+DATABASES = (SRC, DST, DST2, SET_SRC, SET_DST, SET_HAND, SET_OLD)
+
+# every setting a table's row holds, each with a value that is not the default
+ROW_SETTINGS = {"write_mode": "staged", "auto_publish": "on", "publish_max_delay": "3h",
+                "publish_target_bytes": "off", "target_file_size": "64MB",
+                "parquet_compression": "snappy", "parquet_row_group_size": "16MB",
+                "parquet_row_group_rows": "50000"}
+# and those that 0.14 added
+BLOOM_SETTINGS = {"parquet_bloom_columns": "val", "parquet_bloom_fpp": "0.02"}
 
 
 def rest(path, method="GET", body=None):
@@ -145,6 +168,146 @@ SELECT pg_temp.refusal();""")
     return tuple(text.split(chr(1), 2))
 
 
+def row_settings(db, table):
+    """The settings the row of a table holds, as set_table_option takes them."""
+    return json.loads(q(db, f"""
+SELECT jsonb_strip_nulls(to_jsonb(m) - ARRAY['relid', 'identity', 'serverid', 'snapshot_id', 'base_snapshot_id']
+                         || jsonb_build_object('auto_publish', CASE WHEN m.auto_publish THEN 'on'
+                                                                    WHEN NOT m.auto_publish THEN 'off' END))
+  FROM lakehouse.managed_tables m WHERE m.relid = '{table}'::regclass;"""))
+
+
+def check_setting_during_rename():
+    """A setting made while a rename of the table's schema is open is in the record."""
+    args = [os.getenv("PSQL", "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", SET_SRC]
+    rename = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=os.environ)
+    setter = None
+    try:
+        rename.stdin.write("BEGIN; ALTER SCHEMA other RENAME TO moved; SELECT 'renamed';\n")
+        rename.stdin.flush()
+        assert rename.stdout.readline().strip() == "renamed"
+        setter = subprocess.Popen(args + ["-c", "SELECT lakehouse.set_table_option('other.t_row', 'write_mode', 'staged')"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ)
+        for _ in range(300):
+            if q(SET_SRC, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                          " AND wait_event_type = 'Lock' AND query LIKE '%set_table_option%'"
+                          " AND pid <> pg_backend_pid();") == "1":
+                break
+            assert setter.poll() is None, setter.communicate()
+            time.sleep(0.1)
+        else:
+            raise AssertionError("the setting did not wait for the rename")
+        rename.communicate("COMMIT;\n", timeout=60)
+        out, err = setter.communicate(timeout=60)
+        assert setter.returncode == 0, err
+    finally:
+        for proc in (rename, setter):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    assert q(SET_SRC, "SELECT a.settings = lakehouse.table_row_settings(m) AND a.settings->>'write_mode' = 'staged'"
+                      "  FROM lakehouse.managed_table_attachments a, lakehouse.managed_tables m"
+                      " WHERE a.schema_name = 'moved' AND a.table_name = 't_row' AND m.relid = 'moved.t_row'::regclass;") == "t"
+
+
+def check_row_settings(ns):
+    """Step 11: the settings a table's row holds travel with its identity."""
+    remote, server = f"{ns}.row_events", f"{ns}_srv"
+    run(["createdb", "-T", "template0", SET_SRC])
+    # set under 0.13, whose record has no settings: the upgrade takes them over
+    psql(SET_SRC, f"""
+CREATE EXTENSION lakehouse VERSION '0.13';
+CREATE FOREIGN DATA WRAPPER {ns} HANDLER lakehouse.lakehouse_fdw_handler;
+CREATE SERVER {server} FOREIGN DATA WRAPPER {ns} OPTIONS
+    (endpoint 'http://127.0.0.1:{CATALOG[1]}/catalog', warehouse 'smoke',
+     s3_endpoint 'http://localhost:9000');
+CREATE USER MAPPING FOR CURRENT_USER SERVER {server} OPTIONS
+    (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+CREATE TABLE t_row (id bigint, val text) USING lakehouse;
+CREATE TABLE t_reset (id bigint, val text) USING lakehouse;
+CREATE TABLE t_off (id bigint, val text) USING lakehouse;
+-- the same name in another schema, for the same remote table
+CREATE SCHEMA other;
+CREATE TABLE other.t_row (id bigint, val text) USING lakehouse;
+SELECT lakehouse.attach_table('other.t_row'::regclass, '{remote}', '{server}'),
+       lakehouse.set_table_option('other.t_row', 'parquet_row_group_rows', '70000');
+SELECT lakehouse.attach_table('t_off'::regclass, '{remote}', '{server}');
+SELECT lakehouse.attach_table('t_row'::regclass, '{remote}', '{server}'),
+       lakehouse.attach_table('t_reset'::regclass, '{remote}', '{server}');
+""" + "".join(f"SELECT lakehouse.set_table_option('t_row', '{name}', '{value}');\n"
+              for name, value in ROW_SETTINGS.items()) + """
+SELECT lakehouse.set_table_option('t_reset', 'write_mode', 'staged');
+SELECT lakehouse.set_table_option('t_reset', 'write_mode', NULL);
+ALTER EXTENSION lakehouse UPDATE TO '0.14';
+""" + "".join(f"SELECT lakehouse.set_table_option('t_row', '{name}', '{value}');\n"
+              for name, value in BLOOM_SETTINGS.items()) + """
+ALTER EXTENSION lakehouse UPDATE;
+SELECT lakehouse.set_table_option('other.t_row', 'target_file_size', '96MB');
+-- the row and the option together turn both rules off, which ALTER TABLE admits
+SELECT lakehouse.set_table_option('t_off', 'publish_max_delay', 'off');
+ALTER TABLE t_off SET (publish_target_bytes = 'off');
+INSERT INTO t_row VALUES (1, 'published'), (2, 'published');
+SELECT lakehouse.publish_table('t_row'::regclass);
+""")
+    other = {"parquet_row_group_rows": "70000", "target_file_size": "96MB"}
+    policy = "SELECT p::text FROM lakehouse.publish_policy('t_off'::regclass) p;"
+    off = q(SET_SRC, policy)
+    rows = 2
+    held = {**ROW_SETTINGS, **BLOOM_SETTINGS}
+    assert row_settings(SET_SRC, "t_row") == held, row_settings(SET_SRC, "t_row")
+    assert q(SET_SRC, "SELECT count(*) FROM t_row;") == str(rows)
+    dump = run(["pg_dump", SET_SRC]).stdout
+    for db, attach in ((SET_DST, "SELECT lakehouse.reattach_dumped_tables();"),
+                       (SET_HAND, f"SELECT lakehouse.attach_table('t_row'::regclass, '{remote}', '{server}'),"
+                                  f" lakehouse.attach_table('t_off'::regclass, '{remote}', '{server}'),"
+                                  f" lakehouse.attach_table('other.t_row'::regclass, '{remote}', '{server}'),"
+                                  f" lakehouse.attach_table('t_reset'::regclass, '{remote}', '{server}');"
+                                  " SELECT lakehouse.ledger_identity_rotate();")):
+        run(["createdb", "-T", "template0", db])
+        restored = run([os.getenv("PSQL", "psql"), "-X", "-q", "-d", db], sql=dump, check=False)
+        errors = [line for line in restored.stderr.splitlines() if line.startswith("ERROR")]
+        assert all("has no lakehouse identity" in line for line in errors), restored.stderr[-600:]
+        said = psql(db, attach).stderr
+        assert row_settings(db, "t_row") == held, (db, row_settings(db, "t_row"))
+        assert row_settings(db, "t_reset") == {}, (db, "a setting that was reset came back")
+        assert row_settings(db, "other.t_row") == other, (db, row_settings(db, "other.t_row"))
+        assert row_settings(db, "t_off") == {"publish_max_delay": "off"}, (db, row_settings(db, "t_off"))
+        assert q(db, policy) == off, (db, q(db, policy), off)
+        # a table that comes back staged has no base: it reads nothing, and the call says so
+        assert said.count("is staged and reads none of the lake's rows until its base is recorded") == 1, said
+        assert "SELECT lakehouse.adopt_base('public.t_row');" in said, said
+        assert q(db, "SELECT count(*) FROM t_row;") == "0"
+        psql(db, "SELECT lakehouse.adopt_base('t_row');")
+        assert q(db, "SELECT count(*) FROM t_row;") == str(rows), db
+        # and they are in force: this session's own mode is cow
+        psql(db, "SET lakehouse.write_mode = 'cow'; INSERT INTO t_row VALUES (3, 'waits');")
+        assert q(db, "SELECT count(*) FROM lakehouse.lakehouse_delta_segments"
+                     " WHERE relid = 't_row'::regclass AND NOT published;") == "1", (db, "the row went to the lake")
+        # a publish moves the base in the table's row and leaves the record alone
+        version = "SELECT xmin, ctid FROM lakehouse.managed_table_attachments WHERE schema_name = 'public' AND table_name = 't_row';"
+        before = q(db, version)
+        psql(db, "SELECT lakehouse.publish_table('t_row'::regclass);")
+        assert q(db, "SELECT base_snapshot_id IS NOT NULL FROM lakehouse.managed_tables"
+                     " WHERE relid = 't_row'::regclass;") == "t", db
+        assert q(db, version) == before, (db, "a publish wrote the table's record")
+        rows += 1
+    check_setting_during_rename()
+    # Without the data of the extension's tables there is nothing to restore from
+    assert "COPY lakehouse.managed_table_attachments" not in run(["pg_dump", "--schema-only", SET_SRC]).stdout
+    assert "COPY lakehouse.managed_table_attachments" not in run(["pg_dump", "-n", "public", SET_SRC]).stdout
+    assert "COPY lakehouse.managed_table_attachments" in run(["pg_dump", "-n", "public", "-e", "lakehouse", SET_SRC]).stdout
+    assert "COPY lakehouse.managed_table_attachments" in run(["pg_dump", "--exclude-table-data=public.t_row", SET_SRC]).stdout
+    # Restored where the extension is older, the records are refused as a whole,
+    # with an error; and there the library still re-attaches a record.
+    run(["createdb", "-T", "template0", SET_OLD])
+    psql(SET_OLD, "CREATE EXTENSION lakehouse VERSION '0.13';")
+    restored = run([os.getenv("PSQL", "psql"), "-X", "-q", "-d", SET_OLD], sql=dump, check=False)
+    assert 'column "settings" of relation "managed_table_attachments" does not exist' in restored.stderr, restored.stderr[-600:]
+    assert q(SET_OLD, "SELECT count(*) FROM lakehouse.managed_table_attachments;") == "0"
+    psql(SET_OLD, f"INSERT INTO lakehouse.managed_table_attachments VALUES ('public', 't_row', '{remote}', '{server}');")
+    assert q(SET_OLD, "SELECT lakehouse.reattach_dumped_tables();") == "1"
+
+
 def main():
     prefix = rest("/catalog/v1/config?warehouse=smoke")[1]["defaults"]["prefix"]
     ns = "dump_" + uuid.uuid4().hex[:10]
@@ -162,7 +325,7 @@ def main():
         reply.read()
         assert 200 <= status < 300, status
         # events for the managed tables, fdw_events for the foreign face (step 10)
-        for name in ("events", "fdw_events"):
+        for name in ("events", "fdw_events", "row_events"):
             conn.request("POST", f"/catalog/v1/{prefix}/namespaces/{ns}/tables",
                          json.dumps({"name": name, "schema": schema,
                                      "properties": {"format-version": "2"},
@@ -174,7 +337,7 @@ def main():
             assert 200 <= status < 300, (name, status)
         conn.close()
         # 1. a staged managed table: two rows published, one staged
-        for db in (SRC, DST, DST2):
+        for db in DATABASES:
             run(["dropdb", "--if-exists", db])
         run(["createdb", "-T", "template0", SRC])
         psql(SRC, f"""
@@ -217,7 +380,7 @@ INSERT INTO t_att VALUES (3, 'three');
         # the dump carries the tables' identity records by name (a configuration
         # table), the renamed table's under its new name
         records = [line for line in dump.splitlines()
-                   if line in (f"public\tt_att\t{table}\t{ns}_srv", f"public\tt_ren\t{table}\t{ns}_srv")]
+                   if line in (f"public\tt_att\t{table}\t{ns}_srv\t\\N", f"public\tt_ren\t{table}\t{ns}_srv\t\\N")]
         assert len(records) == 2 and "COPY lakehouse.managed_table_attachments " in dump, records
         create = re.search(r"CREATE TABLE public\.t_att \(.*?;\n", dump, re.S)
         assert create, "the managed table's definition is not in the dump"
@@ -370,6 +533,9 @@ IMPORT FOREIGN SCHEMA {ns} LIMIT TO (fdw_events) FROM SERVER {ns}_srv INTO publi
         assert q(SRC, "SELECT count(*) FROM fdw_events;") == "1", "the imported foreign table does not read"
         print("managed-dump-restore: a foreign table on a server that carries the publish option reads, "
               "writes and imports")
+        check_row_settings(ns)
+        print("managed-dump-restore: the settings in a table's row travel with its identity, and are in force "
+              "after one call or an attach by hand; a setting that was reset does not come back")
         print("managed-dump-restore: the identity and the unpublished rows do not travel; the restored table "
               "reads nothing until a write of its own; data loaded after a restore duplicates the published "
               "rows, under the carried ledger identity as once it is rotated, and is never lost; adopt_base, after the rotation, makes the "
@@ -377,10 +543,11 @@ IMPORT FOREIGN SCHEMA {ns} LIMIT TO (fdw_events) FROM SERVER {ns}_srv INTO publi
               "and rotates")
         print("managed-dump-restore acceptance: ALL CHECKS PASSED")
     finally:
-        for db in (SRC, DST, DST2):
+        for db in DATABASES:
             run(["dropdb", "--if-exists", db], check=False)
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/events?purge=true", "DELETE")
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/fdw_events?purge=true", "DELETE")
+        rest(f"/catalog/v1/{prefix}/namespaces/{ns}/tables/row_events?purge=true", "DELETE")
         rest(f"/catalog/v1/{prefix}/namespaces/{ns}", "DELETE")
 
 

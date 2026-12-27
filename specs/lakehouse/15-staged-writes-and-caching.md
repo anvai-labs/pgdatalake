@@ -653,8 +653,12 @@ setting is each session's own.
 - *A text that is neither mode*, which only a write past the function
   leaves, fails each read and write of the table (`22023`) until it is set
   again.
-- *Not carried.* A schema dump does not carry the row's value, as it does
-  not carry the row's other settings.
+- *Carried by a dump.* Since extension 0.15 the value travels in the table's
+  by-name record, in a dump with data, with the row's other settings, and the
+  re-attachment after a restore sets it again
+  ([module 03](modules/03-managed-visibility.md#logical-dump-and-restore-2026-12-09-probed)).
+  *(Superseded 2026-12-27: it was not carried; a table staged by its row alone
+  wrote to the lake after a restore.)*
 - *An older library* does not read the row and says nothing. A table that
   is staged by its row alone then reads and writes in each session's mode,
   `cow` by default, and a session in `cow` mode does not read its rows that
