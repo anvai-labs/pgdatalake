@@ -241,29 +241,29 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
-**2026-12-27 · Gate 2 shadow only.** The owner reopened
-[PostgreSQL observation][g2] for existing complete counts.
-Use the same Rust calculation and PostgreSQL eligibility checks.
-Keep new serving decisions, production reuse and other engines
-frozen. The earlier gate 2 holds below now have this exception.
+**2026-12-27 · One bounded PostgreSQL observation.** Can the
+[gate 2 hook][g2] report complete two-column equality counts
+without changing the plan or adding reads during planning?
+The owner retained the default-off superuser diagnostic in R1 on
+stock 19 and in the fork. Stock 17 and 18 lack the hook.
+The scalar control in #735 tests delivery. The SF10 q28 plan
+controls in [08e][flip] motivate testing joint frequencies.
+
+Closed after the local comparison and refusal controls in 08d.
+The count reached the hook with the original plan intact.
+A documented refusal also
+ends the investigation. A wrong count or changed plan fails the
+check. Neither outcome starts a new case. Further planner work,
+grouped experiments and runtime qualification need fresh owner
+approval. Keep serving estimates, production reuse and other
+engines unchanged.
+
+The [range model][acq] in #733 and [snapshot test][delta] in #734
+are closed. Neither established a live saving.
 
 [g2]: modules/08d-join-cardinality.md#gate-2-shadow
-
-**2026-12-27 · Changed-snapshot experiment complete.** The owner
-authorized the [local file changes][delta] after #733. Exact
-counts survived three sales inventory changes with fixed build
-inputs. This closes the exception. Production reuse, live tests,
-gate 2 and cross-engine work stay frozen.
-
+[flip]: modules/08e-iceberg-join-tiles.md
 [delta]: modules/08d-join-cardinality.md#changed-sales-snapshots
-
-**2026-12-27 · Bounded acquisition and refresh.** The owner
-authorized a narrow follow-up to #730. The [offline replay][acq]
-recovered the same count with fewer modeled range reads and
-rebuilt one file contribution. This finishes the investigation.
-Keep gate 2, live acquisition, production snapshot reuse and
-cross-engine work frozen. Release criteria stay unchanged.
-
 [acq]: modules/08d-join-cardinality.md#bounded-acquisition-and-refresh
 
 **2026-12-27 · Owner decision.** Of the [06f projections](modules/06f-portable-planning.md#filtered-references-to-a-grouped-producer),
@@ -274,23 +274,16 @@ it serves.** The owner closed the grouped experiment at #724.
 
 **2026-12-27 · Offline gate 1 closed.** The final [q28 check][sparse]
 counted 12 filtered pairs by both methods. The full summaries kept
-nearly one entry per complete row. No cardinality stream remains
-active under this restart. Gate 2, planner integration,
-real key mapping, runtime evidence collection, live acquisition and CPU
-and memory qualification stay frozen until the owner names them.
-Keep the [grouped fixtures](modules/06o-grouped-controls.md)
-for replay only. No second consumer was identified. Move
-`grouped_keys.rs` to PostgreSQL replay support under #729.
+nearly one entry per complete row. Keep the
+[grouped fixtures](modules/06o-grouped-controls.md) for replay only.
+With no second consumer, #729 moved the grouped key arithmetic
+to PostgreSQL replay tests. The [scan experiment][scan] and
+[offline join work][offline] are closed. The timed sweep and
+spec 19 selector remain frozen. Release criteria are unchanged.
 
 [sparse]: modules/08d-join-cardinality.md#sf10-q28-filtered-overlap
-
-**2026-12-27 · Offline join estimates.** The owner closed the
-[bounded scan experiment](modules/06o-portable-advice.md)
-on two SF10 files and resumed only
-[08d gate 1](modules/08d-join-cardinality.md#implementation-gates).
-That comparison and the final overlap check are complete. Keep gate 2
-integration, the timed sweep, the spec 19 selector and other frozen
-work on hold. This does not change release criteria.
+[scan]: modules/06o-portable-advice.md
+[offline]: modules/08d-join-cardinality.md#implementation-gates
 
 **2026-12-27 · Scan evidence.** The revised scope follows
 [06o](modules/06o-portable-advice.md) in three steps. Archive the Q4
@@ -578,6 +571,10 @@ require the other stock checks and release artifacts.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. Replace the open-ended observation in #735 with one
+comparison. Scalar counts cannot establish joint overlap. Retain
+the release and grouped holds after the bounded check.
 
 2026-12-27. Refresh the four M0 and M1 entries on installation,
 provenance, REST and results. The December 18 reading predates

@@ -102,14 +102,56 @@ hold. No selector, serving hook or default change.
 
 ## PostgreSQL join observation
 
-**2026-12-27 · Gate 2 shadow only.** The [first case][g2] uses
-the existing pinned FDW summaries. Compare direct and reversed
-integer joins, empty results and fallback. Keep estimation shared
-and planner state local. A managed read still needs evidence
-covering its visible cut. The earlier gate 2 holds below have
-only this exception.
+**2026-12-27 · Owner decision.** Follow the [gate 2 exit][g2].
+The scalar check in #735 established delivery. The local
+composite comparison and abstention controls close this restart. Keep the
+calculation shared. PostgreSQL owns eligibility and plan state.
+Any further integration, grouped experiment or runtime
+qualification requires a new owner decision.
+
+**Managed visibility prerequisite.** Before reusing either count,
+the adapter must bind both sides to their authorized visible rows
+under the query snapshot. Cover the published base, applicable
+deletes, staged rows and private changes exactly once. Recheck
+the cut and field mapping at use. A changed overlay or an
+unproven component requires refusal. Both collectors here remain
+foreign-only.
+
+**Maintenance handoff.** The other session reported an intermittent
+failure of `range_prefetch_revocation_fails_closed_mid_wave`
+that passed on retry without changes. Cause unknown. On recurrence
+retain the first failure, request order and cancellation state.
+Check for a sticky denial and no later reads. Track this separately
+from estimates. Do not weaken the assertion or count a retry as a fix.
 
 [g2]: 08d-join-cardinality.md#gate-2-shadow
+
+### Future refresh and dispatch decision
+
+Design only. A query shape identifies the evidence needed for a
+decision, such as the joint distribution of two keys under a filter.
+The host identifies the decision and supplies scope. The
+[read controller](06l-scan-controls.md) keeps preferences, constraints,
+evidence, resources and observations separate.
+
+1. Check authority, identity, visible cut, deletes, key order,
+   predicates and coverage. Reject stale or incompatible evidence.
+2. Compare valid reuse, refresh of changed inputs, full rebuild and
+   abstention. Require proof of unchanged contributions for partial
+   refresh. Account for validation, requests, bytes, decode work,
+   memory and reuse horizon. Missing costs are unknown. Keep the
+   host baseline when the decision cannot benefit or the evidence
+   cannot distinguish the options.
+3. Under a fixed policy revision, use a stable tie rule and inventory
+   order. Equal inputs must reproduce the choice and tile boundaries.
+   Dispatch independent tiles within the shared request, worker and
+   byte budgets. Recheck grants before dispatch. Completion order
+   cannot change coverage or count a tile twice.
+4. Before enabling any policy, replay the same inputs with varying
+   worker counts and compare with a full recount. Measure acquisition
+   separately from plan effects. The offline q28 model cannot choose
+   a production threshold. No scheduler or automatic refresh starts
+   under the observation gate.
 
 ## Offline join work
 
@@ -118,7 +160,7 @@ only this exception.
 An append, replacement and removal matched independent recounts.
 The refresh read two data files across the changes against eight
 for full rebuilds. Keep the candidate limited to immutable files
-with verified scope. Real workloads and gate 2 stay frozen.
+with verified scope. Real workloads stay frozen.
 
 [delta]: 08d-join-cardinality.md#changed-sales-snapshots
 
@@ -134,9 +176,9 @@ less state for identical requests. No cache or planner change.
 **2026-12-27 · Closed.** [08d gate 1][exit] ended with the
 [SF10 q28 overlap][final]. Exact summaries and a separate SQL
 join each yielded 12 pairs. Nearly every complete key was unique.
-Acquisition, refresh and transfer remain unqualified. Gate 2 stays
-frozen. With no second consumer identified, move `grouped_keys.rs`
-to PostgreSQL replay support, tracked separately in #729.
+Acquisition, refresh and transfer remain unqualified. With no second
+consumer identified, #729 moved the grouped key arithmetic into
+PostgreSQL replay tests.
 
 [final]: 08d-join-cardinality.md#sf10-q28-filtered-overlap
 
@@ -242,6 +284,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Replace the scalar-only boundary with the one
+authorized composite check. Marginal frequencies do not identify
+the overlap. No shared-machine work follows.
 
 2026-12-27. Resume gate 2 only for PostgreSQL observation.
 The offline experiments could not test the live join hook.

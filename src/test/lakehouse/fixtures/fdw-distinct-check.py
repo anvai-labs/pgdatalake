@@ -234,6 +234,43 @@ def check_join_counts(sql, calls):
     assert normal == shadow and not hidden and work == requests == refresh
     assert reported == [(str(doc[0]["Plan"]["Plan Rows"]), str(n), str(n))
                         for doc, n in zip(normal, [actual, actual, 0])], reported
+    # Two bindings to the same position-deleted pin. Each live block
+    # contains four copies per parity on both sides.
+    left = "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['block_id','constant_per_key'],8);"
+    right = "SELECT * FROM lakehouse.refresh_distinct('calendar_keys', ARRAY['block_id','changing'],8);"
+    joint = ("SELECT f.block_id FROM edges f JOIN calendar_keys d "
+             "ON f.block_id=d.block_id AND d.changing=f.constant_per_key")
+    flipped = ("SELECT f.block_id FROM calendar_keys d JOIN edges f "
+               "ON f.constant_per_key=d.changing AND d.block_id=f.block_id")
+    truth = int(sql("SELECT count(*) FROM (" + joint + ") j"))
+    assert truth == 4096 * 2 * 4 * 4
+    trials = [joint, flipped, joint.replace("d.changing", "d.at_limit"),
+              joint.replace(" JOIN ", " LEFT JOIN "), joint.split(" AND ")[0],
+              joint + " WHERE d.block_id=0", joint + " WHERE f.block_id>0",
+              joint.replace("d.block_id AND d.changing", "d.changing AND d.block_id")]
+    base = plain + disabled
+    both = base + observe + left + right
+    original, silent, reads = observe_plans(base + left + right, trials)
+    observed, bounds, traffic = observe_plans(both, trials)
+    assert observed == original and not silent and traffic == reads > 0
+    assert bounds == [(str(doc[0]["Plan"]["Plan Rows"]), str(truth), str(truth))
+                      for doc in original[:2]], bounds
+    assert not observe_plans(base + observe + left, [joint])[1]
+    assert observe_plans(base + observe + right + left, [joint])[1] == bounds[:1]
+    for change in ["SET LOCAL lakehouse.join_count_estimates=on;", "SAVEPOINT nested;",
+                   "ALTER FOREIGN TABLE edges OPTIONS (SET snapshot_id '503');",
+                   "COMMIT;" + base + observe]:
+        assert not observe_plans(both + change, [joint])[1], change
+    # Each at_limit value identifies a distinct pair. With 16384 pairs
+    # the replacement exceeds the budget. Neither summary may be used.
+    overflow = both + left.replace("constant_per_key", "at_limit")
+    assert not observe_plans(overflow, [joint, joint.replace("constant_per_key", "at_limit")])[1]
+    nulls = observe_plans(both.replace("constant_per_key", "empty_key"),
+                          [joint.replace("constant_per_key", "empty_key")])[1]
+    assert len(nulls) == 1 and nulls[0][1:] == ("0", "0"), nulls
+    assert sql("SELECT count(*) FROM (" + joint.replace("constant_per_key", "empty_key")
+               + ") j") == "0"
+
     # Existing sizing takes precedence if both switches are on.
     sized, hidden, _ = observe_plans(setup + observe, [query])
     assert not hidden and sized[0][0]["Plan"]["Plan Rows"] == actual

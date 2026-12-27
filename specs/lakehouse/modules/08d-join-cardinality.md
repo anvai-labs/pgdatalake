@@ -207,7 +207,52 @@ bounded offline checks.
 
 ### Gate 2 shadow
 
-**2026-12-27 · Owner decision.** Observe the existing complete
+**2026-12-27 · Owner decision and stop rule.** #735 tested the
+scalar path. The [SF10 q28 control][flip] showed why the second
+case matters. Changing the filtered overlap from 12 to 48 exposed
+catalog sales again. A date estimate alone did not shield store
+sales. The local comparison below tests whether the host can
+observe joint counts. It cannot establish a plan improvement.
+
+Use the [distinct fixture][probe] with two bindings to snapshot
+502. Join `edges` and `calendar_keys` on equal `block_id` and
+equal `constant_per_key` to `changing`. Compare both orientations
+with actual SQL rows. Require the same EXPLAIN JSON and request
+total as the same refreshes with observation off. Check exact
+zero for a NULL component. Require silence on incomplete inputs,
+unsupported predicates, an exceeded budget or a changed pin.
+
+Close this observation after those controls or a recorded refusal
+with its reason. Wrong counts, changed plans or extra requests
+fail the check. No follow-on work starts automatically. The
+filtered multiway q28 query remains outside this test.
+
+**Exit recorded.** On the local stock 19 fixture the direct and
+reversed queries returned the same count of 131072 pairs in shadow
+as the SQL count. Each block supplies four copies per parity on
+each side after position deletes. The all-NULL component yielded
+zero. Plans matched with observation off and on. The fixture
+compares combined refresh and EXPLAIN request totals. The
+refusal controls passed. Close this restart here. No timing or
+benefit on a multiway plan follows.
+
+**Composite control.** With shadow on and sizing off, explicit
+two-column refreshes provide two independent transaction-local
+summaries. Use two different foreign relation IDs. A replacement
+drops that relation's summary before binding. A third distinct
+input drops both. No scan capture or session retention of these
+summaries. Respect the scalar input and role checks. Match two
+strict built-in integer equalities in either clause order, pairing
+fields by position in the two projections. Decline base filters.
+The [count diagnostic][format] validates each frequency table and
+uses the same multiplicity calculation as the scalar path.
+The hook declines rounded results at or above 2^53. A changed
+pin, missing side or excess group count produces no report.
+See [refresh instructions][counts] for both modes.
+
+[format]: 08f-shadow-estimates.md
+
+**Scalar control.** Observe the existing complete
 integer count estimator at PostgreSQL join setup. Use the normal
 build. Keep the [sizing experiment][counts] and its defaults.
 The new session switch `lakehouse.join_count_shadow` is off by
@@ -232,7 +277,7 @@ counts collected earlier with sizing on.
   certifying their visible rows, including any private overlay.
   A published pin alone does not establish managed visibility.
 - This first case covers two base inputs and one equality filter.
-  The composite overlap from gate 1, changed-file summaries,
+  The filtered overlap from gate 1, changed-file summaries,
   parameterized paths and multiway joins remain outside it.
   No change to join selection, telemetry capture or defaults.
 
@@ -608,6 +653,10 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-27. Bound #735 to the scalar control and one composite
+comparison. The scalar path alone cannot test the joint evidence
+that changed exposure in 08e.
 
 2026-12-27. Allow gate 2 observation on PostgreSQL after the
 offline checks. They cannot establish whether the same count

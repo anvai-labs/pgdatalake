@@ -266,6 +266,20 @@ or an exceeded bound yield no estimate. The diagnostic now rejects
 unknown JSON fields in either format to prevent mixing complete counts
 with sample evidence. The catalog wrapper still uses sample statistics.
 
+For the [composite check](08d-join-cardinality.md#gate-2-shadow)
+the same diagnostic also accepts two frequency tables.
+
+```json
+{"left":{"rows":4,"groups":[[[1,2],3],[null,1]]},
+ "right":{"rows":2,"groups":[[[1,2],2]]}}
+```
+
+The six pairs come from three copies times two. Each side has
+its own unsigned 64-bit row total and at most 10,001 groups.
+Use a pair of signed 64-bit integers or one pooled NULL key for
+any row with a NULL component. The same positivity, uniqueness
+and row accounting checks apply on each side. Do not mix formats.
+
 Collect both inputs outside planning. Match the authorized query scope,
 table UUIDs, pins, schema and field IDs, filters, deletes and visibility.
 The function reads only its arguments. Matching totals cannot detect
@@ -730,6 +744,9 @@ file and row-group coverage on an original repeated fact scan.
 [Ranked workload coverage](08c-tpcds-hotspots.md#ranked-workload-coverage-of-managed-projection) · [q31 runtime qualification](08c-tpcds-hotspots.md#original-q31-on-stable-v2-managed-cuts)
 
 ## Superseded
+
+2026-12-27. Add paired frequencies to the scalar diagnostic formats.
+Two marginal distributions can hide a disjoint joint domain.
 
 2026-12-16 · The integer diagnostic formerly required strictly increasing
 bounds. Real ANALYZE samples with repeated keys lost all estimates under
