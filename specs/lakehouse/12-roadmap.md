@@ -230,12 +230,13 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
-**2026-12-27 · Portable read policy and planning.** The owner resumed
-[06o](modules/06o-portable-advice.md) through adapter qualification.
-Follow its ledger for dependencies, technical debt and acceptance.
-This exception includes the relevant portions of 06e, 06f, 02d and
-spec 19. Keep R1 and R2 in order. No source move, serving selector,
-new default, distributed scheduler or unrelated freeze is changed.
+**2026-12-27 · Scan evidence.** The revised scope follows
+[06o](modules/06o-portable-advice.md) in three steps. Archive the Q4
+diagnostic, add one read-only evidence type under 06l and 08d, then
+test PostgreSQL consumption in shadow mode. Keep Python and ProximaDB
+adapter changes frozen until separately resumed and pinned. The
+existing aggregation experiment remains independent. No serving
+selector, distribution, release gate or default changes.
 
 **2026-12-26 · Scoped restart.** The owner resumed
 [06f](modules/06f-portable-planning.md#grouped-aggregation-shadow-assessment)
@@ -471,6 +472,10 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. Narrow the same-day restart in #687. Scan evidence can
+cross hosts. Join decisions depend on host plans, and new adapter
+work needs separate consumer pins and owner direction.
 
 2026-12-27. The aggregation-only restart of 2026-12-26 no longer
 defines the entire planning scope. The owner requested common read

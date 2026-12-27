@@ -2,7 +2,7 @@
 
 Let independent optimizers share physical read evidence without
 requiring a SQL engine for embedded Arrow reads.
-See [portable advice](modules/06o-portable-advice.md).
+See [scan evidence](modules/06o-portable-advice.md).
 
 ## Goals
 

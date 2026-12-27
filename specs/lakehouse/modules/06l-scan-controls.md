@@ -1,8 +1,8 @@
 # One read policy across disjoint scan tiles
 
-The [portable advice track](06o-portable-advice.md) records the
-2026-12-27 scope for shared estimates and adapter qualification.
-Keep serving decisions and release gates separate.
+See the [scan ledger](06o-portable-advice.md) for the 2026-12-27
+scope. Only evidence and PostgreSQL shadow checks resume here.
+Python and ProximaDB adapter changes remain deferred.
 
 **2026-12-21 · Design target.** Controllers describe intent and grant
 resources. Anvai Lake I/O chooses local physical work. The host schedules
@@ -102,6 +102,94 @@ common physical planner. A future log format must resolve removals and
 deletion vectors before supplying the same evidence. A managed overlay
 stays with PostgreSQL. Never reinterpret an inaccessible table as plain
 files or turn a cache hit into authority.
+
+## Scan evidence
+
+**2026-12-27 · Target for [08d](08d-join-cardinality.md) gate 3.**
+Add one read-only scan evidence record and advertise its revision
+separately from preferences. This extends the existing evidence input.
+Leave preferences, constraints, resources and observations separate.
+No second settings envelope or per-tile copy of the host configuration.
+
+Bind evidence to table, snapshot, schema, projected field IDs, predicate
+and delete scope. Identify coverage, units and source. A host verifies
+authorization, parameter bindings and visibility before reuse. A
+published snapshot cannot describe a whole cut with additional rows.
+An absent or mismatched capability supplies no new planning evidence.
+
+Each measure distinguishes exact values, directed bounds and absence.
+Preserve observed zero. Keep partial observations scoped to their input.
+Record requests and bytes separately from rows inspected. Distinguish
+initial reads from repeats under stated cache and validation conditions.
+A rewind capability cannot prove zero requests or zero decode work.
+Keep lookup support separate from the presence of a local index in
+another relation. Never convert file count directly to request count.
+
+Reuse existing core manifest statistics where valid. An observation
+cannot promise future work. Do not issue fresh remote calls to fill an
+unknown during planning. The host decides whether to apply a bound.
+The [delivery ledger](06o-portable-advice.md) records implementation.
+
+### Rust evidence v1
+
+The shared contracts crate exposes `scan_evidence::ScanEvidenceV1`.
+Its `capabilities()` reports revision 1 for in-memory Rust consumers.
+This describes a record type. It neither adds a settings field nor
+promises that a particular reader can report any given measurement.
+
+Supply an already resolved run input with its ordered projection and
+metadata witness. Bind the predicate including parameters, data and
+delete inventory, authorization and visibility context, and read
+conditions with host-supplied identities. Absence of a predicate means
+no restriction. Omit the record if scope is unknown. Revalidate access
+and freshness independently. This trusted interface cannot certify
+the supplied identities, coverage, counts or the future cache state.
+
+The `complete` accessor requires the supported revision, full coverage
+and identical scope. Diagnostic access through `observed` can include
+partial input. Never extrapolate that observation to a complete scan.
+Counts are unsigned 64-bit quantities. Each present measure carries
+manifest or observation origin and exact, inclusive lower or inclusive
+upper status. Unknown measures default to absent. Capability flags
+for point lookup and rewind distinguish absent from false.
+
+Report visible rows, data files, projected bytes and, separately for
+one initial pass and one repeat, requests, fetched bytes and decoded
+rows. For a verified inventory of published data files, the constructor
+`ScanFacts::from_inventory` records file count exactly and physical
+record count as an upper bound on visible rows. It supplies no network
+counts. Neither caller-owned overlays nor downstream join results fit
+that bound. This step provides no new SQL, ABI or serialized form.
+
+### Manifest producer
+
+On a statistics head miss the Rust core derives inventory facts from
+the same planned data tasks as the existing manifest metrics. Sum
+nonnegative record counts with checked unsigned 64-bit arithmetic.
+Do not reuse a saturated count. Include position and equality delete
+files in inventory identity. Do not subtract their record counts.
+Neither their applicability nor the number of distinct visible rows
+removed follows from these counts.
+
+Use SHA-256 over the ScanUnit `write_inventory` bytes in plan order,
+including delete descriptors. Withhold the new facts on a UUID
+mismatch, unrepresentable schema ID, rejected inventory encoding,
+negative data record count or overflow. Hashing adds local work on
+composition. A memo hit reuses the result. Recheck authorization and
+freshness separately. Demand, route, policy, validation and cache
+conditions still bind observed work. They do not enter this inventory
+digest. Retain the full scope check for a complete observation.
+
+The read-only C getter `pg_datalake_stats_head_scan_facts_v1` copies
+a row ceiling, exact data file count and 32-byte inventory digest to
+caller storage. Missing facts or a null argument return false without
+writing. The getter performs no I/O. Opening a head can contact the
+catalog and storage. Do not open one to collect shadow evidence.
+This is a projection of manifest facts, with no assertion of full
+scan scope, reader requests, cache state or managed overlay coverage.
+The existing dynamic statistics DEBUG1 message in PostgreSQL adds
+the published row ceiling and data file count as detail on success.
+Keep the digest private. No planner decision consumes the new facts.
 
 ## Expose intent through a single controller contract
 

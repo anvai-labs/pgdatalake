@@ -1,0 +1,405 @@
+{
+  "sql_sha256": "72fbc77649c129f301ed9f2587dfaf41f5e93a9edc73e0f75762d5732695917f",
+  "settings": {
+    "server_version": "19.0",
+    "work_mem": "4MB",
+    "enable_nestloop": "on",
+    "jit": "off",
+    "max_parallel_workers_per_gather": "2",
+    "default_statistics_target": "100"
+  },
+  "input_rows": {
+    "customer": 500000,
+    "date_dim": 73049,
+    "store_sales": 28800991,
+    "catalog_sales": 14401261,
+    "web_sales": 7197566
+  },
+  "producer_actual": 3264650,
+  "producer_plan": 4756747,
+  "filters": {
+    "s1999": [
+      4756747,
+      23784,
+      23784,
+      119,
+      40
+    ],
+    "s2000": [
+      4756747,
+      23784,
+      23784,
+      119,
+      40
+    ],
+    "c1999": [
+      4756747,
+      23784,
+      23784,
+      119,
+      40
+    ],
+    "c2000": [
+      4756747,
+      23784,
+      23784,
+      119,
+      40
+    ],
+    "w1999": [
+      4756747,
+      23784,
+      23784,
+      119,
+      40
+    ],
+    "w2000": [
+      4756747,
+      23784,
+      23784,
+      119,
+      40
+    ]
+  },
+  "groups": [
+    [
+      "c",
+      1998,
+      235042,
+      235042,
+      227495
+    ],
+    [
+      "c",
+      1999,
+      235447,
+      235447,
+      227875
+    ],
+    [
+      "c",
+      2000,
+      236574,
+      236574,
+      228861
+    ],
+    [
+      "c",
+      2001,
+      235551,
+      235551,
+      227803
+    ],
+    [
+      "c",
+      2002,
+      235796,
+      235796,
+      228060
+    ],
+    [
+      "c",
+      2003,
+      6378,
+      6378,
+      6124
+    ],
+    [
+      "s",
+      1998,
+      306915,
+      306915,
+      306915
+    ],
+    [
+      "s",
+      1999,
+      308319,
+      308319,
+      308319
+    ],
+    [
+      "s",
+      2000,
+      309098,
+      309098,
+      309098
+    ],
+    [
+      "s",
+      2001,
+      307975,
+      307975,
+      307975
+    ],
+    [
+      "s",
+      2002,
+      308213,
+      308213,
+      308213
+    ],
+    [
+      "s",
+      2003,
+      5242,
+      5242,
+      5242
+    ],
+    [
+      "w",
+      1998,
+      105633,
+      105633,
+      103876
+    ],
+    [
+      "w",
+      1999,
+      106807,
+      106807,
+      105004
+    ],
+    [
+      "w",
+      2000,
+      107512,
+      107512,
+      105710
+    ],
+    [
+      "w",
+      2001,
+      106184,
+      106184,
+      104387
+    ],
+    [
+      "w",
+      2002,
+      106624,
+      106624,
+      104911
+    ],
+    [
+      "w",
+      2003,
+      1340,
+      1340,
+      1302
+    ]
+  ],
+  "default": {
+    "t_s_firstyear": 40,
+    "t_c_firstyear": 40,
+    "t_w_firstyear": 40,
+    "t_s_secyear": 119,
+    "t_c_secyear": 119,
+    "t_w_secyear": 119
+  },
+  "analyzed_default": {
+    "t_s_firstyear": 302452,
+    "t_c_firstyear": 233898,
+    "t_s_secyear": 308895,
+    "t_c_secyear": 238881,
+    "t_w_firstyear": 101959,
+    "t_w_secyear": 104131
+  },
+  "diagnostic": {
+    "t_w_firstyear": [
+      105004,
+      1
+    ],
+    "t_s_firstyear": [
+      308319,
+      1
+    ],
+    "t_c_firstyear": [
+      227875,
+      1
+    ],
+    "t_s_secyear": [
+      309098,
+      1
+    ],
+    "t_c_secyear": [
+      236574,
+      1
+    ],
+    "t_w_secyear": [
+      107512,
+      1
+    ]
+  },
+  "analyzed_diagnostic": {
+    "t_s_firstyear": [
+      308319,
+      1
+    ],
+    "t_c_firstyear": [
+      227875,
+      1
+    ],
+    "t_s_secyear": [
+      309098,
+      1
+    ],
+    "t_c_secyear": [
+      236574,
+      1
+    ],
+    "t_w_firstyear": [
+      105004,
+      1
+    ],
+    "t_w_secyear": [
+      107512,
+      1
+    ]
+  },
+  "overlap": [
+    [
+      [
+        "c",
+        107997
+      ],
+      [
+        "s",
+        190623
+      ],
+      [
+        "w",
+        22730
+      ]
+    ],
+    [
+      1870,
+      908,
+      898,
+      637
+    ]
+  ],
+  "join_methods": {
+    "default": [
+      "Nested Loop",
+      "Nested Loop",
+      "Nested Loop",
+      "Nested Loop",
+      "Nested Loop"
+    ],
+    "analyzed_default": [
+      "Hash Join",
+      "Hash Join",
+      "Hash Join",
+      "Hash Join",
+      "Hash Join"
+    ],
+    "diagnostic": [
+      "Hash Join",
+      "Hash Join",
+      "Hash Join",
+      "Hash Join",
+      "Hash Join"
+    ],
+    "analyzed_diagnostic": [
+      "Hash Join",
+      "Hash Join",
+      "Hash Join",
+      "Hash Join",
+      "Hash Join"
+    ]
+  },
+  "final_rows": [
+    1,
+    749,
+    637,
+    637
+  ],
+  "synthetic": [
+    {
+      "replay": [
+        [
+          128,
+          36992,
+          28,
+          1297381
+        ],
+        [
+          1,
+          289,
+          28,
+          1297381
+        ],
+        [
+          128,
+          36992,
+          28,
+          1297381
+        ]
+      ],
+      "lookup": [
+        [
+          "Index Scan",
+          8,
+          25,
+          18,
+          464614
+        ],
+        [
+          "Seq Scan",
+          1,
+          4425,
+          18,
+          464614
+        ]
+      ]
+    },
+    {
+      "replay": [
+        [
+          112,
+          32480,
+          13,
+          1299119
+        ],
+        [
+          1,
+          290,
+          13,
+          1299119
+        ],
+        [
+          112,
+          32480,
+          13,
+          1299119
+        ]
+      ],
+      "lookup": [
+        [
+          "Index Scan",
+          8,
+          25,
+          17,
+          481095
+        ],
+        [
+          "Seq Scan",
+          1,
+          4425,
+          17,
+          481095
+        ]
+      ]
+    }
+  ],
+  "artifact_identities_after_run": {
+    "native_postgres_sha256": "8afa79291083d215d9ea33af1fd0bfce288dc3fb80090d65dca1c79a927c2aad",
+    "fixture_postgres_sha256": "97be0c5fd424d252875fc16016884727388c12aa57d3d4a00021d90ebec8c5a9",
+    "fixture_fdw_sha256": "0879f372d374a44646b755d3ddb726d5a9146353f16648e1e0373aa44e7eb3fd",
+    "fixture_generator_sha256": "d4a05614be9768b270b6bec91c7c51d7b3b1440d530e8803e643399004f15180",
+    "fixture_driver_sha256": "fe2016c1405781fb7b900725099762025ca91f576b082d3fe4c7338aaa94c235",
+    "lookup_driver_sha256": "b1d42eec4b535c5e2fc05230135d6a44a9a7c02a504f49315c16680f0111b0a9",
+    "replay_driver_sha256": "2b76e29ade8bc11278e7c5d2c40d43cf00085229c72fdc9b7c31ecba9adacddf"
+  }
+}

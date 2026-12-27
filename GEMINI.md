@@ -2,12 +2,12 @@
 
 ## Portable planning
 
-Follow the [shared plan](specs/lakehouse/modules/06o-portable-advice.md)
-and update its delivery ledger with each slice. Keep physical work
-estimates and read policies in Anvai Lake I/O. Map capabilities and
-settings at host boundaries. Leave legal plans, visibility and scheduling
-with the host. Start in shadow mode. Preserve serving defaults and
-test equivalent inputs, declines and host-specific fallbacks.
+Follow the [scan ledger](specs/lakehouse/modules/06o-portable-advice.md)
+and update it with each slice. Extend the existing 06l evidence input and
+08d gates. Export scoped scan facts with uncertainty. Keep join advice,
+visibility, costing and scheduling in the host. Preserve the existing
+preferences wire. Start with PostgreSQL shadow checks. Python and
+ProximaDB adapter work awaits separate restarts and consumer pins.
 
 ## Landing
 

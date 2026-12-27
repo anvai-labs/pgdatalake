@@ -630,7 +630,94 @@ coverage and result failures. Compare cost per correct result only with
 the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
+### 10.2 Reserving shared machines (owner, 2026-12-27)
+
+A shared machine is one that more than one session or agent, or the
+owner's own services, use. The coordinating session is the one session
+the owner has named to coordinate the others; it is not the coordinator
+of §5, which is whichever session launched a reviewer. Where the owner
+has named none, or it does not answer, ask the owner. No answer is no
+reservation, and no other session grants one.
+
+Reserve a shared machine with the coordinating session before a
+benchmark or any other run whose times go into a receipt or a claim, and
+before a large data load or a run meant to load the machine for more
+than an hour. On a machine other than the one the session runs on,
+reserve it also before a full build or a full test suite. Other builds
+and tests on the machine the session runs on, however long they run,
+need no reservation; they wait while a quiet reservation that the
+session knows of is active there. A session, or an agent that no
+session launched, that starts working on a shared machine asks once,
+before its first build, test, server load or reviewer there, whether a
+quiet reservation is active; it need not wait for the answer, and with
+none it knows of no reservation.
+
+- The request names the machine, what runs, what it reads or writes, the
+  expected disk use and duration, and whether it needs quiet. A run that
+  can pause between its steps, to give the machine to another
+  reservation, says where; none of those points lies inside a paired
+  comparison.
+- A reservation that needs quiet holds its machine alone; reservations
+  that need none may share one. Quiet means that no other session or
+  agent builds, tests, loads a server or starts a reviewer on that
+  machine. The coordinating session grants a reservation with a start
+  and an expected end, and tells every session it knows of. For a quiet
+  reservation each session it told confirms that it has paused, or says
+  that it does not work on that machine, before the timed part starts.
+  The coordinating session reports to the owner one that does not
+  answer, and the timed part waits for that session or for the owner's
+  word. The coordinating
+  session reserves its own runs by telling the others in the same way.
+- The holder says when the run ends, also when it fails or stops early.
+  A reservation that has not reported by its expected end is checked
+  with its holder by the coordinating session. If the holder does not
+  answer, the coordinating session or the owner releases it and tells
+  the others; nobody else takes it over.
+- A reservation covers time on a machine and nothing else. It gives no
+  access to credentials and no merge, which keep their own rules (§5,
+  §6). It does not let the holder stop, restart or start a service
+  that belongs to the owner or to another session or agent; those need
+  the owner's word. A service whose origin the holder cannot tell
+  counts as the owner's.
+- The receipt of a reserved run names the reservation's start and end in
+  UTC and what else the holder saw running on the machine. Receipts
+  recorded earlier keep their form.
+- A request, an answer or a receipt that is posted or committed here
+  follows §5's limits on private details: it names a machine only by a
+  name the repository already holds or by its role, and gives no local
+  paths, addresses, user names, credentials or private resource names.
+  Details that cannot be public go to the owner.
+- An agent that cannot reach the coordinating session itself asks
+  through the session that launched it. An agent working for the owner
+  that no session launched, and that cannot reach the coordinating
+  session either, asks in a comment on its own open pull request; one
+  with no pull request, or one that posts from an account other than
+  the one the sessions share, asks the owner. The coordinating
+  session or the owner answers a comment there, from the account the
+  sessions share, with a comment whose first line begins `Reservation:`
+  and that either grants, with a start and an expected end, or refuses.
+  A comment from any other account is neither a request nor an answer,
+  and without a grant there is no reservation.
+
+There is no list of reservations in the repository. Ask the coordinating
+session.
+
 ## Superseded
+
+2026-12-27 · §10.2 as first merged by #690 stood for part of that day
+and was corrected from that pull request's third review round. A holder
+needed the owner's word to stop or restart any service "that its run did
+not start", which by the letter covered a server its own session had
+started earlier; the limit now holds only for a service of the owner or
+of another session or agent. The trigger named "a run meant to last
+hours" and exempted "builds and tests on the session's own machine"; it
+now names a run meant to load the machine for more than an hour and
+exempts other builds and tests there, however long they run, so a
+benchmark is not exempt for being a test. Quiet bound sessions only, and
+every session the coordinating session knew of confirmed a pause; quiet
+now binds agents too, and a session may answer that it does not work on
+the machine. An agent that posts from another account was told to ask in
+a comment, which did not count as a request; it now asks the owner.
 
 2026-12-20 · §5 distinguished prose-only and recorded-receipt PRs that no
 code consumed (`high`) from all other changes (`xhigh`). All artifacts

@@ -1,129 +1,55 @@
-# 06o · Portable read estimates and execution policy
+# 06o · Scan evidence delivery ledger
 
+**2026-12-27 · Revised scope.** This page tracks the
+[06l evidence input](06l-scan-controls.md#scan-evidence) and
+[08d gates](08d-join-cardinality.md#implementation-gates).
 [Decision](../ADR-portable-advice.md) · [Roadmap](../12-roadmap.md)
 
-**2026-12-27.** Active implementation track. This is the target contract.
-The ledger below distinguishes existing code from pending work.
-
-## Boundaries
-
 ```text
- Postgres planner      DataFusion optimizer     Python or embedded
- FDW / AM / cut        ProximaDB adapter        planner optional
-       |                      |                        |
-       +---------- typed evidence and preferences -----+
-                              |
-                Anvai Lake I/O contracts
-                              |
-          +-------------------+-------------------+
-          |                                       |
-   assess alternatives                     prepare admitted read
-   work and reasons                        file tiles and grants
-          |                                       |
-   host ranks paths                        Reader chooses ranges
-   and owns joins                          and emits batches
-          |                                       |
-          +---------- compare actual work --------+
+        Shared kernel                  Host adapter
+   scoped scan evidence  -------->  validate scope and legality
+   read policy and tiles            estimate demand and recurrence
+   physical observations            rank paths in host cost units
+           |                                   |
+    authorized batches  --------->  join, filter, spool and schedule
 ```
 
-Keep the [portable planner](06f-portable-planning.md) free of storage
-clients and engine dependencies. Use existing contracts for field IDs,
-projections and typed predicates. Carry no credentials, SQL or engine
-pointers in a portable assessment. The host verifies authorization,
-pin, schema, delete set, overlay visibility and statistics scope before
-supplying evidence. Recheck at execution. An estimate confers no access.
+## Delivery order
 
-## Host seams
+1. [x] [Q4 fixture](fixtures/q4-consumers.md). Establish where the
+   estimate breaks. Distinguish a PostgreSQL tuplestore rescan from
+   another storage pass. The indexed lookup control protects useful
+   nested loops. These local records cannot qualify a release.
+2. Deliver the contract and its producer separately.
+   - [x] 2a. [Rust evidence v1](06l-scan-controls.md#rust-evidence-v1)
+     supplies the read-only type and capability. Tests cover scope,
+     coverage, bounds, absent fields and observed zero requests.
+   - [x] 2b. [Manifest producer](06l-scan-controls.md#manifest-producer)
+     and read-only C getter. Test data and delete tasks, checked
+     counts, the empty inventory, refusals, memo hits and the DEBUG1
+     detail. This is inventory evidence only. The host still owns
+     admission and complete scope matching.
+3. [ ] Consume eligible facts in a PostgreSQL shadow experiment.
+   Use the getter on an existing head. Include a case where planner
+   rows exceed the ceiling. Record abstention when the bound cannot
+   help. An upper bound alone cannot raise a low estimate. Keep Q4
+   consumer errors separate from foreign scan errors.
+   Compare host estimates and physical observations with the unmodified
+   plan, separating consumer work and probe costs. Prove no additional
+   planning I/O, no serving path changes and identical row semantics.
+   Record each [qualification case](08d-join-cardinality.md)
+   separately before any proposal to change defaults.
 
-- PostgreSQL supplies base and filtered rows, statistics provenance,
-  candidate properties and legal alternatives. Translate work to planner
-  units once. Account for costs PostgreSQL already charges on rescans.
-  Preserve GUC scope, hook chaining and version-specific fallbacks.
-  Test the stock FDW and fork separately. In the fork cover foreign,
-  managed published and capture-bound reads. Include staged rows and
-  deletes or decline estimates for the combined view. A cut is a
-  visibility boundary, not another optimizer.
-- ProximaDB maps DataFusion projections and supported filters at its
-  table provider. Return accurate pushdown status and retain residuals.
-  Pass estimates to the optimizer. The physical plan binds partitions
-  to admitted tiles and owns cancellation and stream lifetimes. Verify
-  the actual consumer dependency revision before claiming support.
-- Python maps optional arguments to the same values. A custom planner
-  can compare requests. Direct iteration needs no join context. Preserve
-  ownership of retained Arrow batches through cancellation and close.
-- Embedded Rust calls the typed interface directly. Fixtures for a
-  different host can exercise the same contract without linking that
-  engine. A replay alone does not qualify a live adapter.
-
-## Inputs, overrides and results
-
-Normalize caller settings at the edge. Reuse the seven physical
-preferences in [06l](06l-scan-controls.md) and their existing resolver.
-Apply library defaults, caller profile, server, session and request in
-increasing precedence. Derive dependent defaults after overlay. Preserve
-explicit false and zero. A host that resolved a scope already passes
-its effective value once. Freeze per invocation for workers.
-
-Intersect capabilities and ceilings separately. Recheck cancellation
-and remaining grants at open. An override cannot widen access, remove
-a residual, bypass a delete or increase an allocation ceiling. Reject
-invalid external inputs. Decline unsupported required semantics before
-opening anything. Drop only explicitly optional hints. On an advisory
-decline retain the host's legal baseline. Fail closed on lost authority.
-
-Use a versioned representation at replay boundaries. A proposed
-diagnostic example for one local replay component follows.
-
-```json
-{
-  "version": 1,
-  "access": "materialized_replay",
-  "passes": 3,
-  "first": {"rows_inspected": 80, "requests": 0},
-  "repeat": {"rows_inspected": 80, "requests": 0}
-}
-```
-
-This component accounts for 240 inspections and zero requests. Charge
-the producer separately once. Omitted measures are unknown. Preserve
-integer precision across bindings. Reject ambiguous duplicates, wrong
-types, unsupported versions and out-of-range counts. Keep decoding out
-of the per-batch loop. This example does not announce a wire API.
-
-Each estimate needs source, validity scope and uncertainty. Distinguish
-observations, predictions, hard bounds and missing evidence. Never
-promote a sampled estimate to a proof of uniqueness or a one-row limit.
-A partial file pass cannot prove full-key coverage. Keep predicted and
-observed work separate. Return work in native units, a recommendation
-or abstention and reason codes. Never sum bytes and rows into a score
-without an engine calibration.
-
-## Rescans and execution
-
-For N positive passes of a stable component, estimate first work plus
-N minus one times repeat work. Zero passes require no work. Unknown
-used inputs and overflow must not become zero. Count requests, fetched
-bytes, decoded bytes, inspected rows, emitted rows and temporary traffic
-independently. Peak memory needs concurrency and live intervals. Never
-multiply it by a pass count.
-
-A cache hit can avoid a fetch and still require decoding. A materialized
-consumer can rescan all stored rows to emit a few. Model changed
-parameters, index probes, memoization misses, early termination and
-spills separately or decline. A nested loop with a local indexed inner
-can be cheaper than a full hash build. Preserve legal parameterized
-paths, volatile evaluations and locks. Never infer that a loop touches
-remote storage from a table name or the presence of a lakehouse input.
-
-Use the existing file coverage contract. Manifest bytes differ from
-projected bytes and fetched ranges. Adapt fetch strategy only within
-the assigned coverage and grant. A retry must preserve visible row
-multiplicity. No independent join choice per tile.
+Record tests and status with each implementation change. These steps
+do not gate R1 or R2. Python and ProximaDB adapter changes wait for
+separate restarts and consumer pins. Neither a portable type nor a
+fixture constitutes qualification of an engine.
 
 ## Cumulative work arithmetic
 
-Step A lives in the Rust planning crate, module `work`. Its pure
-`estimate` function takes an optional pass count and two `Work` values.
+The independent arithmetic helper lives in the Rust planning crate,
+module `work`. Its pure estimate function takes an optional pass count
+and two `Work` values.
 The first describes one initial pass and the second one repeat. It
 returns a total for the same component. Keep a shared producer separate.
 The host must split a sequence whose repeat behavior changes or leave
@@ -137,57 +63,45 @@ One pass ignores all repeat fields. For a used dimension, a known
 evidence in the other. Otherwise missing evidence propagates. Both
 multiplication and addition check the unsigned 64-bit limit.
 
-## Delivery ledger
+## Historical control check
 
-Keep this list current in the implementation commit. Each entry needs
-its tests and evidence before promotion. The IDs describe dependencies,
-not release dates. None gates R1 or R2.
+The [08d comparison](08d-join-cardinality.md)
+uses different diagnostic arms. The [offline archive test][archive]
+checks q18, q28, q54 and q68 against recorded requests, outcomes and
+SQL identities. This guards the baseline for step 3. Gate 4 remains open.
 
-```text
- A contract and arithmetic
-   +-- B typed policy and replay --+
-   +-- C candidate assessment -----+-- D shared fixtures
-                                         +-- E PostgreSQL
-                                         +-- F embedded and Python
-                                         +-- G ProximaDB / DataFusion
-                                      E + F + G --> H --> I
-```
-
-- [x] A. Define checked work estimates for first and repeated passes.
-  Test missing counts, zero, overflow and independent work dimensions.
-- [ ] B. After A, bind provenance, capability and budget checks to a
-  typed request. Test precedence, explicit zero, cancellation, invalid
-  versions and diagnostic replay against the same Rust inputs.
-- [ ] C. After A, assess comparable alternatives in shadow mode. Require
-  legal choices and scope evidence. Test spill, skew, disjoint keys,
-  indexed lookups, incomplete samples and unknowns. No serving effects.
-- [ ] D. After B and C, publish synthetic conformance vectors and stable
-  reasons. Check equivalent work and declines across encodings.
-- [ ] E. After D, qualify PostgreSQL shadow adapters. Exercise supported
-  versions, ABI boundaries, prepared plans, all table surfaces and
-  concurrent readers. Keep residuals, ordered results and errors intact.
-- [ ] F. After D, qualify embedded and Python access with and without a
-  planner. Test close, retained batches, grants and concurrent requests.
-- [ ] G. After D, qualify the pinned ProximaDB consumer in its own tree.
-  Record revision and fixtures. Verify pushdown, partition coverage,
-  cancellation and result equality with the host baseline.
-- [ ] H. After E, F and G, compare equivalent inputs and explain host
-  differences. Include warm and cold ranges, spill and mixed joins.
-  Require held-out results and scope-matched work counters.
-- [ ] I. After H, decide per host whether to enable an opt-in strategy.
-  Record rollback, compatibility and evidence before any default change.
-  A decision to keep the baseline is a valid outcome.
+[archive]: ../../../scripts/perf/test_join_plan_archive.py
 
 ## Technical debt
 
-- TD1, A to C. The shared PostgreSQL scan price cannot distinguish
-  cached decode work from a materialized replay. Close with separate
-  work vectors and tests for each source of repeated work.
-- TD2, C to E. Filtered CTE consumers can lose channel and year
-  statistics. Compare group populations, eligible rows, overlap and
-  final predicates separately. Include Q4 and a disjoint control. A
-  better final estimate alone can hide compensating errors.
-- TD3, B to H. Host bindings can interpret absent options differently.
-  Close with identical replay outcomes and audited host exceptions.
-- TD4, D to H. A portable fixture cannot prove a deployed integration.
-  Require host receipts, precise revisions and independent fallbacks.
+- Test the host work mapping with its first caller. Only map exact
+  requests and fetched bytes with matching scope, coverage, units and
+  pass attribution. Keep directional bounds in v1 and mark the point
+  estimate unknown. Decoded rows supply neither bytes nor rows
+  inspected. Keep spool work and consumer loop counts in the host.
+
+- TD1, step 2. Do not derive fetched bytes from file size or requests
+  from file count. Test unknowns and explicit lower and upper bounds.
+- TD2, step 3. PostgreSQL loses statistics at some CTE boundaries.
+  Inspect group sizes, channel, year, sign, overlap and ratio filters
+  separately. Include skew, sparse and disjoint keys. Keep the guard,
+  CTE synthesis and index eligibility with the PostgreSQL adapter.
+- TD3, step 3. Avoid charging for the same repeat twice. Distinguish
+  unchanged parameters, cache misses, buffered consumers and spill.
+  Leave a measurement absent if it cannot be isolated.
+- TD4, deferred. Confirm field and unit parity on the exact Python and
+  DataFusion consumer revisions. Compare equal inputs including NULLs,
+  cancellation, unsupported capabilities and retained batches.
+
+## Superseded
+
+2026-12-27. Split step 2 because the typed contract alone did not
+produce evidence. Require an informative shadow case in addition
+to agreement controls before closing step 3.
+
+2026-12-27. The original A through I plan in #687 combined a shadow
+candidate recommendation, a new replay envelope and multiple host
+rollouts. A scan cannot infer outer join demand or local spool work.
+Use the existing 06l inputs and 08d gates instead. Keep pure arithmetic
+separate from host choice. This change leaves the existing 06f offline
+aggregation experiment intact.

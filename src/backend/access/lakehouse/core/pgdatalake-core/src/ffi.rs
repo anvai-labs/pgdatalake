@@ -1598,6 +1598,51 @@ pub unsafe extern "C" fn pg_datalake_stats_head_rows(head: *const PgDatalakeStat
     unsafe { head.as_ref() }.map_or(0, |h| h.stats().rows)
 }
 
+/// Published manifest facts only. The digest follows the scan unit
+/// inventory encoding. It is neither a visibility nor a freshness check.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PgDatalakeScanFactsV1 {
+    pub row_upper: u64,
+    pub data_files: u64,
+    pub inventory: [u8; 32],
+}
+
+/// Copy the physical row ceiling and exact data file count from an
+/// existing statistics head. No I/O. False leaves the output untouched.
+/// Excludes host overlays. The caller must independently check scope.
+///
+/// # Safety
+/// `head` must be NULL or a live statistics head. A non-NULL `out` must
+/// be writable, aligned and disjoint from the head.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_stats_head_scan_facts_v1(
+    head: *const PgDatalakeStatsHead,
+    out: *mut PgDatalakeScanFactsV1,
+) -> bool {
+    use anvai_io_contracts::scan_evidence::{Measure, Origin};
+
+    let Some((inventory, facts)) = unsafe { head.as_ref() }.and_then(|h| h.stats().scan) else {
+        return false;
+    };
+    let (Measure::Upper(row_upper, Origin::Manifest), Measure::Exact(data_files, Origin::Manifest)) =
+        (facts.rows, facts.files)
+    else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    unsafe {
+        out.write(PgDatalakeScanFactsV1 {
+            row_upper,
+            data_files,
+            inventory,
+        });
+    }
+    true
+}
+
 /// The snapshot the statistics describe; 0 for NULL.
 ///
 /// # Safety

@@ -66,9 +66,10 @@ describe each behaviour in full.
 
 ## After #679, without a version step (December 2026)
 
-Nothing to do on an update beyond the new library. The Bloom filter entry
-applies to the stock package (`0.1-fdw`) too; the other two concern managed
-tables.
+Nothing to do on an update beyond the new library. The two Bloom filter
+entries apply to the stock package (`0.1-fdw`) too, the second one for its
+direct writes through foreign tables and its `lakehouse.rewrite_data_files`;
+the other two concern managed tables.
 
 - **A server stop in builds with assertions is fixed (#684).** In such a
   build these stopped the server when they reached a managed row that is not
@@ -91,6 +92,50 @@ tables.
   that stops early has read the filters before it knows that it will, now
   in one request for each run of neighbouring groups and for up to two
   conditions, within the same 8 MiB for a file.
+- **The writer adds Bloom filters where a table's properties ask for them
+  (#685).** The properties are Iceberg's:
+  `write.parquet.bloom-filter-enabled.column.<name>`, with
+  `write.parquet.bloom-filter-fpp.column.<name>`,
+  `write.parquet.bloom-filter-ndv.column.<name>` and, for the whole table,
+  `write.parquet.bloom-filter-max-bytes`. The extension has no statement
+  that sets them and creates tables without them, so they come from
+  another engine or the catalog. A table without them gets the files it
+  got before. A table that has them already gets filters from the first
+  write after the update; files that exist stay as they are until
+  `lakehouse.rewrite_data_files` rewrites them, and by default it takes
+  only files up to a quarter of the target size (`max_input_file_bytes`).
+  Writes to foreign tables, to managed tables in both write modes and by
+  the rewrite follow these properties; the scoped publication send does
+  not yet.
+  - Filters are written for columns of type `smallint`, `integer`,
+    `bigint`, `text`, `varchar`, `char(n)` and `name`. Our reads ask a
+    filter for an equality or `IN` condition on the column (for a
+    `smallint` column for an equality only), and never for a `char(n)`
+    column or a `varchar` column declared with a length, so do not ask
+    for one there. They also leave a
+    text row group undecided when its smallest or largest value is longer
+    than 64 bytes. And they do not read the filters of a file's only row
+    group, or filters that need a request of their own, where the column
+    holds less than 1 MiB there; small files therefore carry filters that
+    are not read.
+  - Filters make files larger. A filter above a quarter of its column's
+    compressed data in a row group is left out.
+  - Nothing in these properties is an error. A notice comes once for a
+    transaction's writes to a table (direct writes through a foreign
+    table, writes to a managed table in `cow` mode), for a publication
+    and for a rewrite, when: the column is not declared in the PostgreSQL table or
+    has another type than those above, or the `enabled` value is neither
+    `true` nor `false` (no filter is written); a number is not a number
+    or is outside its range (the default or the nearest value in range is
+    used); `write.parquet.bloom-filter-adaptive-enabled` is `true` (it has
+    no effect); or a column that holds at least 1 MiB kept no filter in a
+    whole file. The background publisher has no client, so its notices
+    reach only the server log, and only with `log_min_messages` at
+    `notice` or lower, which is not the default.
+  - Every file written for a table that asks for a filter on a column of
+    these types names `anvai-io-writer` as its writer in the Parquet
+    footer, also when no filter was kept in it; files of other tables
+    name the library as before.
 
 ## Extension 0.9 to 0.12 (December 2026)
 

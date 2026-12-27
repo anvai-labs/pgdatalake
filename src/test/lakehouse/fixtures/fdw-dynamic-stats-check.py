@@ -395,6 +395,12 @@ def main():
                 assert scan_rows(name, RECORDED, "SELECT k FROM wide") == 1000
 
                 # Dynamic, never analyzed: the snapshot's own numbers.
+                facts = subprocess.run(
+                    PSQL + ["-d", name], capture_output=True, text=True, timeout=35,
+                    input=DYNAMIC + "SET client_min_messages = debug1; EXPLAIN SELECT k FROM wide")
+                assert facts.returncode == 0, facts.stderr
+                assert re.search(rf"published row ceiling {ROWS}, data files [1-9][0-9]*\b",
+                                 facts.stderr), facts.stderr
                 within(scan_rows(name, DYNAMIC, "SELECT k FROM wide"), ROWS, 0.02, "rows")
                 within(scan_rows(name, DYNAMIC, day), ROWS / FILES, 0.02, "day equality")
                 within(scan_rows(name, DYNAMIC,
