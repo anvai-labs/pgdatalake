@@ -8,9 +8,16 @@
 # compares the two notices files with the copies in the tarball and installs
 # the tarball on a plain PostgreSQL image of the same major. The majors are
 # the lines of stock/docker/pg-images, read once for both jobs; the leg for
-# 19 exports nothing and so runs the README's default quickstart. Nothing is
-# published: the files stay with the workflow run for a few days. See
+# 19 exports nothing and so runs the README's default quickstart. A pull
+# request's run publishes nothing: the files stay with the run for a few days. See
 # "Package artifacts" in src/backend/access/lakehouse/stock/README.md.
+#
+# A manual run with the input "attest" set also signs a build provenance
+# attestation for each major's three files and then verifies it (the last
+# two jobs). That writes to the repository's public attestation store and to
+# a public transparency log, and cannot be taken back. It never happens on a
+# pull request: both jobs require the event to be workflow_dispatch, and
+# they alone hold the permissions it needs.
 name: stock-package
 
 on:
@@ -21,8 +28,16 @@ on:
       - '.github/workflows/stock-package.yml'
       - 'scripts/stock_package.sh'
       - 'scripts/test_stock_package.py'
+      - 'scripts/test_stock_package_workflow.py'
       - 'scripts/reader_conformance.py'
   workflow_dispatch:
+    inputs:
+      attest:
+        description: >-
+          Sign a public build provenance attestation for the files of each
+          major, then verify it. Not reversible.
+        type: boolean
+        default: false
 
 concurrency:
   group: stock-package-${{ github.ref }}
@@ -51,6 +66,9 @@ jobs:
 
       - name: The script's reading of pg-images refuses what it should
         run: python3 -B scripts/test_stock_package.py -v
+
+      - name: Only a manual run can attest, and only its two jobs hold the permissions
+        run: python3 -B scripts/test_stock_package_workflow.py -v
 
       - name: Read the majors from pg-images
         id: read
@@ -188,3 +206,117 @@ jobs:
           [ "${{ needs.majors.result }}" = success ] && [ "${{ needs.quickstart-major.result }}" = success ] \
               && [ "${{ needs.verify-artifacts.result }}" = success ] \
               || { echo "FAIL: majors ${{ needs.majors.result }}, quickstart-major ${{ needs.quickstart-major.result }}, verify-artifacts ${{ needs.verify-artifacts.result }}" >&2; exit 1; }
+
+  # Build provenance, on a manual run that asks for it and never on a pull
+  # request. The subjects are the three files verify-artifacts has just
+  # checked: the tarball, the source archive and SHA256SUMS of one major. The
+  # attestation says that this workflow, at this commit and ref, on a GitHub
+  # runner, produced files with these digests. It is signed with a
+  # certificate issued for this run and stored with the repository; for a
+  # public repository the signature also goes to a public transparency log.
+  # This job builds nothing and runs nothing from the checkout: it downloads
+  # the run's own artifact, checks it again and signs.
+  attest:
+    name: attest (pg${{ matrix.major }})
+    needs: [majors, verify-artifacts]
+    if: github.event_name == 'workflow_dispatch' && inputs.attest == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
+    steps:
+      - name: Download the package files of this major
+        uses: actions/download-artifact@v4
+        with:
+          name: stock-package-pg${{ matrix.major }}
+          path: ${{ runner.temp }}/package
+
+      - name: The files are the three verify-artifacts checked
+        run: |
+          cd "$RUNNER_TEMP/package/dist"
+          [ "$(ls | grep -c .)" = 3 ] || { echo "FAIL: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; }
+          ls anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS >/dev/null || exit 1
+          sha256sum -c --strict SHA256SUMS || exit 1
+          sha256sum ./*
+
+      - name: Attest the tarball, the source archive and SHA256SUMS
+        # actions/attest v4.2.2; the one action here that signs, so by commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/package/dist/*
+
+  # The check a user of a file would make, made here against this run: each
+  # of the three files of each major has a provenance attestation in this
+  # repository's store that was signed by this workflow file, from this ref
+  # and this commit, on a GitHub-hosted runner. "--repo" alone would accept an
+  # attestation signed by any workflow of the repository; the three pins close
+  # that, and the last two steps show that the pins and the digest decide.
+  verify-attestations:
+    name: verify-attestations (pg${{ matrix.major }})
+    needs: [majors, attest]
+    if: github.event_name == 'workflow_dispatch' && inputs.attest == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SIGNER: ${{ github.repository }}/.github/workflows/stock-package.yml
+    steps:
+      - name: Download the package files of this major
+        uses: actions/download-artifact@v4
+        with:
+          name: stock-package-pg${{ matrix.major }}
+          path: ${{ runner.temp }}/package
+
+      - name: Each file has an attestation from this workflow, ref and commit
+        run: |
+          cd "$RUNNER_TEMP/package/dist"
+          [ "$(ls | grep -c .)" = 3 ] || { echo "FAIL: expected three files" >&2; exit 1; }
+          for f in anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz anvai-lake-fdw-*-source.zip SHA256SUMS; do
+              [ -f "$f" ] || { echo "FAIL: $f is missing" >&2; exit 1; }
+              ok=no
+              # the store may take a moment to serve what was just written
+              for try in 1 2 3 4 5; do
+                  if gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+                         --signer-workflow "$SIGNER" --source-ref "$GITHUB_REF" \
+                         --source-digest "$GITHUB_SHA" --deny-self-hosted-runners; then
+                      ok=yes; break
+                  fi
+                  sleep 15
+              done
+              [ "$ok" = yes ] || { echo "FAIL: no attestation verifies for $f" >&2; exit 1; }
+          done
+
+      - name: Another workflow's name as the signer is refused
+        run: |
+          cd "$RUNNER_TEMP/package/dist"
+          for f in anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz; do
+              if gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+                     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/datalake-ci.yml"; then
+                  echo "FAIL: $f verified with another workflow as its signer" >&2; exit 1
+              fi
+          done
+
+      - name: A changed file is refused
+        run: |
+          cd "$RUNNER_TEMP/package/dist"
+          for f in anvai-lake-fdw-*-pg${{ matrix.major }}-*.tar.gz; do
+              cp "$f" "$RUNNER_TEMP/changed.tar.gz"
+              printf x >> "$RUNNER_TEMP/changed.tar.gz"
+              if gh attestation verify "$RUNNER_TEMP/changed.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                     --signer-workflow "$SIGNER"; then
+                  echo "FAIL: a changed copy of $f verified" >&2; exit 1
+              fi
+          done

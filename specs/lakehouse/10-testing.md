@@ -95,8 +95,19 @@ cannot read, a major named twice or a missing one fails the run;
 `scripts/test_stock_package.py` holds the cases and runs them under `sh`,
 `dash` and `bash`, whichever are installed), and the leg for 19 exports
 nothing, as the README's default quickstart does. The `quickstart` check
-passes only when that list was read and every job of both sets passed. It
-publishes nothing and its third-party images are pinned by digest: the
+passes only when that list was read and every job of both sets passed. On
+a pull request it publishes nothing. A manual run with the input `attest`
+set also signs a build provenance attestation for each major's three files
+(`attest (pg<major>)`) and verifies it against this workflow file, the ref
+and the commit (`verify-attestations (pg<major>)`); that writes to the
+repository's public attestation store and to a public transparency log.
+Both sets of jobs require the event `workflow_dispatch`, hold the only
+permissions that can sign, and are not part of the `quickstart` check, so a
+skipped attest on a pull request means only that nothing was signed.
+`scripts/test_stock_package_workflow.py` holds that shape and the ways of
+breaking it; no pull request's checks run the attest path itself, and no
+manual run with the input set has been made yet. The workflow's
+third-party images are pinned by digest: the
 PostgreSQL bases in `stock/docker/pg-images`, the others in the compose
 file.
 
