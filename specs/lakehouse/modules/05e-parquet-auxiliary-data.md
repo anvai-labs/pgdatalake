@@ -236,10 +236,10 @@ option is corrected. `lakehouse.table_health` and
 The scoped publication send
 (`lakehouse.prepare_managed_publication_send`,
 `lakehouse.dispatch_managed_publication_send`) follows these options and
-properties and the others of 05d too. One that cannot be followed stops the send
-before a file is stored, and the error names it. It does not stop a claim that needs
-no file, because `main` already holds its rows (05d). A Bloom filter property that
-cannot be followed gives no notice there.
+properties and the others of 05d too. An option, or a property of 05d, that cannot
+be followed stops the send before a file is stored, and the error names it. It does
+not stop a claim that needs no file, because `main` already holds its rows (05d). A
+Bloom filter property that cannot be followed is passed over, without a notice there.
 
 The local options do not take `char(n)`. Its values are stored with their padding, while
 PostgreSQL ignores that padding when it compares. No comparison on it is pushed,

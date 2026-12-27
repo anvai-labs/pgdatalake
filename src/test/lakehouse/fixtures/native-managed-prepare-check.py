@@ -183,7 +183,7 @@ def exercise(db, role):
         set_codec(route, None)
         assert data_files(root) == before and not posts
 
-        # The defaults are the server's, not those of the sending role.
+        # The defaults are fixed (05d): a setting of the sending role has no effect.
         sql(db, f"ALTER ROLE {role} SET lakehouse.parquet_compression='uncompressed'")
         assert json.loads(sql(db, call))["status"] == "prepared_discarded"
         [written] = data_files(root) - before
