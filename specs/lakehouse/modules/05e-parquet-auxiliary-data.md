@@ -233,9 +233,13 @@ its first row, for staged rows at their publication, so those wait until the
 option is corrected. `lakehouse.table_health` and
 `lakehouse.rewrite_data_files` refuse such a list too.
 
-**Not covered.** The scoped publication send
-(`lakehouse.prepare_managed_publication_send`) uses no write policy at all, so
-neither these options nor any other of 05d reach its files.
+The scoped publication send
+(`lakehouse.prepare_managed_publication_send`,
+`lakehouse.dispatch_managed_publication_send`) follows these options and
+properties and the others of 05d too. An option, or a property of 05d, that cannot
+be followed stops the send before a file is stored, and the error names it. It does
+not stop a claim that needs no file, because `main` already holds its rows (05d). A
+Bloom filter property that cannot be followed is passed over, without a notice there.
 
 The local options do not take `char(n)`. Its values are stored with their padding, while
 PostgreSQL ignores that padding when it compares. No comparison on it is pushed,

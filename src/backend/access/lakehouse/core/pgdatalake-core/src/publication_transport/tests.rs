@@ -31,7 +31,8 @@ fn ready(preparation: SendPreparation) -> crate::catalog::commit::PreparedPublic
         SendPreparation::Ready(preparation) => preparation,
         SendPreparation::Carried(_)
         | SendPreparation::Refused { .. }
-        | SendPreparation::Adopted { .. } => {
+        | SendPreparation::Adopted { .. }
+        | SendPreparation::Unwritable { .. } => {
             panic!("the fixture's head is not a carrier of this claim")
         }
     }
@@ -569,6 +570,214 @@ fn preparation_refuses_stale_owner_wrong_scope_oversize_expiry_and_cancellation(
 }
 
 #[test]
+fn the_sent_file_follows_the_write_policy() {
+    use parquet::basic::{Compression, ZstdLevel};
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    // Options, table properties, codec, rows of each group, filter.
+    let cases = [
+        (
+            "{}",
+            json!({}),
+            Compression::ZSTD(ZstdLevel::default()),
+            vec![6000],
+            false,
+        ),
+        (
+            "{}",
+            json!({"write.parquet.compression-codec": "snappy",
+                   "write.parquet.bloom-filter-enabled.column.id": "true"}),
+            Compression::SNAPPY,
+            vec![6000],
+            true,
+        ),
+        (
+            r#"{"parquet_compression":"uncompressed","parquet_row_group_rows":3000,"parquet_bloom_columns":["id"]}"#,
+            json!({"write.parquet.compression-codec": "snappy"}),
+            Compression::UNCOMPRESSED,
+            vec![3000, 3000],
+            true,
+        ),
+    ];
+    for (options, properties, codec, groups, filter) in cases {
+        let remote = FakeProviders::start();
+        remote.state.lock().unwrap().catalog["metadata"]["properties"] = properties;
+        let mut publisher = publisher(target(&remote.endpoint()))
+            .unwrap()
+            .with_write_options(Some(options));
+        publisher.limits.captured_rows = 6000;
+        publisher.limits.captured_bytes = 1 << 20;
+        // Enough distinct, scattered values for a filter to be worth its size.
+        let rows: Vec<_> = (1..=6000_i64)
+            .map(|i| [i.wrapping_mul(0x5DEE_CE66_D1CE_4E5B)])
+            .collect();
+        let rows = CapturedMember {
+            segment_id: 11,
+            row_count: 6000,
+            payload: serde_json::to_vec(&rows).unwrap(),
+        };
+        ready(publisher.prepare(&claim(), &[rows]).unwrap());
+        let state = remote.state.lock().unwrap();
+        assert_eq!(state.object_writes.len(), 3);
+        let file = state
+            .object_writes
+            .iter()
+            .find(|path| path.ends_with(".parquet"))
+            .unwrap();
+        let file = SerializedFileReader::new(bytes::Bytes::from(state.objects[file].clone()));
+        let file = file.unwrap();
+        let meta = file.metadata();
+        // Our reader takes the filters of files that name our writer.
+        assert_eq!(
+            meta.file_metadata()
+                .created_by()
+                .is_some_and(|name| name.starts_with("anvai-io-writer")),
+            filter
+        );
+        // A required Iceberg field is required in the file.
+        let field = &meta
+            .file_metadata()
+            .schema_descr()
+            .root_schema()
+            .get_fields()[0];
+        assert!(!field.is_optional());
+        let rows: Vec<_> = meta
+            .row_groups()
+            .iter()
+            .map(RowGroupMetaData::num_rows)
+            .collect();
+        assert_eq!(rows, groups, "{options}");
+        for group in meta.row_groups() {
+            let column = group.column(0);
+            assert_eq!(
+                std::mem::discriminant(&column.compression()),
+                std::mem::discriminant(&codec),
+                "{options}"
+            );
+            assert_eq!(column.bloom_filter_offset().is_some(), filter, "{options}");
+        }
+    }
+}
+
+/// Rows in files that no manifest names, or in none, would be marked as
+/// published and lost.
+#[test]
+fn every_captured_row_reaches_a_file_the_snapshot_names() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::RowAccessor;
+
+    let remote = FakeProviders::start();
+    let columns: Vec<_> = (0..10).map(|i| format!("c{i}")).collect();
+    {
+        let mut state = remote.state.lock().unwrap();
+        let fields: Vec<_> = (0..10)
+            .map(|i| json!({"id": i + 1, "name": columns[i], "required": false, "type": "long"}))
+            .collect();
+        state.catalog["metadata"]["schemas"][0]["fields"] = json!(fields);
+    }
+    // One row in each group fills the footer, which closes a file early.
+    let mut publisher = publisher(target(&remote.endpoint()))
+        .unwrap()
+        .with_write_options(Some(r#"{"parquet_row_group_rows":1}"#));
+    publisher.columns = columns
+        .into_iter()
+        .map(|name| (name, IcebergType::Long))
+        .collect();
+    publisher.limits.captured_rows = 8000;
+    publisher.limits.captured_bytes = 1 << 20;
+    let members: Vec<_> = [0..4000_i64, 4000..8000]
+        .into_iter()
+        .zip(11..)
+        .map(|(ids, segment_id)| CapturedMember {
+            segment_id,
+            row_count: 4000,
+            payload: serde_json::to_vec(&ids.map(|id| vec![id; 10]).collect::<Vec<_>>()).unwrap(),
+        })
+        .collect();
+    ready(publisher.prepare(&claim(), &members).unwrap());
+
+    let state = remote.state.lock().unwrap();
+    let object = |path: &str| state.objects[&path.replacen("s3:/", "", 1)].clone();
+    let list = state
+        .object_writes
+        .iter()
+        .find_map(|path| crate::manifest::parse_manifest_list(&state.objects[path]).ok())
+        .unwrap();
+    let mut rows = Vec::new();
+    let mut named = 0;
+    for manifest in list {
+        for entry in crate::manifest::parse_manifest(&object(&manifest.manifest_path)).unwrap() {
+            named += 1;
+            let bytes = object(&entry.data_file.file_path);
+            assert_eq!(entry.data_file.file_size_in_bytes, bytes.len() as i64);
+            let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+            let before = rows.len();
+            for row in file.get_row_iter(None).unwrap() {
+                let row = row.unwrap();
+                assert_eq!(row.get_long(0).unwrap(), row.get_long(9).unwrap());
+                rows.push(row.get_long(0).unwrap());
+            }
+            assert_eq!(entry.data_file.record_count, (rows.len() - before) as i64);
+        }
+    }
+    assert!(named > 2, "only {named} files: this must split");
+    let stored = state
+        .object_writes
+        .iter()
+        .filter(|path| path.ends_with(".parquet"));
+    assert_eq!(stored.count(), named);
+    rows.sort_unstable();
+    assert_eq!(rows, (0..8000).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_write_policy_that_cannot_be_followed_stores_nothing() {
+    let codec = "write.parquet.compression-codec";
+    let cases = [
+        (None, json!({}), "writer options"),
+        (Some(r#"{"parquet_compression":"lzo"}"#), json!({}), codec),
+        (Some("{"), json!({}), "invalid writer options"),
+        (Some("{}"), json!({codec: "gzip"}), codec),
+        (
+            Some("{}"),
+            json!({"write.parquet.row-group-size-bytes": "many"}),
+            "write.parquet.row-group-size-bytes",
+        ),
+    ];
+    for (options, properties, named) in cases {
+        let remote = FakeProviders::start();
+        remote.state.lock().unwrap().catalog["metadata"]["properties"] = properties;
+        let publisher = publisher(target(&remote.endpoint()))
+            .unwrap()
+            .with_write_options(options);
+        let (hint, claim) = acquired_send();
+        let error = prepare_publication_send(
+            &publisher,
+            hint,
+            &claim,
+            &[member()],
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.stage, "write_policy", "{options:?}");
+        assert!(error.to_string().contains(named), "{error}");
+        let state = remote.state.lock().unwrap();
+        assert!(state.object_writes.is_empty() && state.posts.is_empty());
+    }
+
+    // SQL checks the list first; the writer refuses it too.
+    let remote = FakeProviders::start();
+    let publisher = publisher(target(&remote.endpoint()))
+        .unwrap()
+        .with_write_options(Some(r#"{"parquet_bloom_columns":["gone"]}"#));
+    assert!(publisher.prepare(&claim(), &[member()]).is_err());
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.object_writes, [] as [String; 0]);
+}
+
+#[test]
 fn dropping_owned_preparation_keeps_only_create_only_objects() {
     let remote = FakeProviders::start();
     let (hint, claim) = acquired_send();
@@ -661,6 +870,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     });
     let request_bytes = serde_json::to_vec(&request).unwrap();
     let schema = br#"[{"name":"id","type":"long"}]"#;
+    let write_options = br#"{"parquet_compression":"uncompressed"}"#;
     let member = member();
     let ffi_members = [PgDatalakeNativeSendMember {
         segment_id: member.segment_id,
@@ -693,6 +903,8 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         request_len: request_bytes.len(),
         schema: schema.as_ptr(),
         schema_len: schema.len(),
+        write_options: write_options.as_ptr(),
+        write_options_len: write_options.len(),
         members: ffi_members.as_ptr(),
         member_count: ffi_members.len(),
         credentials: std::ptr::null(),
@@ -727,6 +939,10 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert!(prepare(&input, &credentials).0.is_null());
     input.request = request_bytes.as_ptr();
     input.request_len = request_bytes.len();
+
+    input.write_options_len = 0;
+    assert!(prepare(&input, &credentials).0.is_null());
+    input.write_options_len = write_options.len();
 
     credentials.material.expires_unix_seconds = 0;
     assert!(prepare(&input, &credentials).0.is_null());
@@ -769,6 +985,20 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         assert!(state.object_writes.is_empty() && state.posts.is_empty());
     }
 
+    // Options the caller could not build stop a send that needs a file, by name.
+    input.write_options = std::ptr::null();
+    let (handle, view) = prepare(&input, &credentials);
+    input.write_options = write_options.as_ptr();
+    assert!(handle.is_null() && view.unwritable && !view.refused && !view.adopted);
+    let reason = unsafe { std::ffi::CStr::from_ptr(view.reason.as_ptr()) };
+    assert!(reason.to_str().unwrap().contains("writer options"));
+    {
+        let mut state = remote.state.lock().unwrap();
+        assert!(state.object_writes.is_empty() && state.posts.is_empty());
+        state.reads.clear();
+        state.object_reads.clear();
+    }
+
     let (mut handle, view) = prepare(&input, &credentials);
     assert!(!handle.is_null());
     assert!(!view.parent_is_null && view.parent == 100);
@@ -798,6 +1028,23 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         assert_eq!(state.reads, [ROUTE]);
         assert_eq!(state.object_reads, [PARENT_PATH]);
         assert_eq!(state.object_writes.len(), 3);
+        let file = state
+            .object_writes
+            .iter()
+            .find(|path| path.ends_with(".parquet"))
+            .unwrap();
+        let file = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(
+            state.objects[file].clone(),
+        ))
+        .unwrap();
+        // The options crossed the C interface: zstd is the default.
+        assert_eq!(
+            parquet::file::reader::FileReader::metadata(&file)
+                .row_group(0)
+                .column(0)
+                .compression(),
+            parquet::basic::Compression::UNCOMPRESSED
+        );
         assert_eq!(state.posts, [] as [Value; 0]);
         assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
     }
@@ -1139,7 +1386,10 @@ fn a_carrier_holding_the_members_is_recorded_and_confirmed_by_lookup() {
     let (hint, mut claim) = acquired_send();
     stamp_head_for_lookup(&remote, &hex_digest(claim.identity.input_digest));
     claim.chain = Some(PublicationChain::default());
-    let publisher = publisher(target(&remote.endpoint())).unwrap();
+    let publisher = publisher(target(&remote.endpoint()))
+        .unwrap()
+        // It writes no file, so it needs no writer options.
+        .with_write_options(None);
     let carried = prepare_publication_send(
         &publisher,
         hint,

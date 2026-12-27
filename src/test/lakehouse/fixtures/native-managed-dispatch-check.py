@@ -297,7 +297,10 @@ def lost_tail(db, role, lookup, op, first, late, binding, generation, snapshot, 
 
     # The attempt left with the tail; the claim survived.
     rewind(db, op, [first])
+    # It needs no file, so a writer option that cannot be used does not stop it.
+    sql(db, "ALTER TABLE events SET (parquet_bloom_columns='gone')")
     carried(op, generation)
+    sql(db, "ALTER TABLE events RESET (parquet_bloom_columns)")
     # The claim is complete. A stray lookup wake is refused like any complete
     # operation's, and makes no catalog request.
     settled = len(reads)
