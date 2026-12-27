@@ -405,6 +405,18 @@ Removal is the last step, and each step before it lands with its own tests.
 | 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
 | 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 3, 4 and 5, and a proof that the swept paths belong to the table. |
 
+*(2026-12-27: by the owner's decision steps 4 to 6 are no part of the
+roadmap's R2 gate. They are the train R2b of
+[the roadmap](../12-roadmap.md#release-trains), after R2. R2 keeps the
+read-only report of orphan candidates, which is steps 1 and 2 and today is in
+the fork only: step 2's state says "not in the stock package". Step 3's state
+says what of it has landed. Its inline expiry needs a removal and so comes
+with R2b; whether R2 waits for the rest of step 3 is not decided. Today
+nothing here removes a snapshot or a file: step 5 will remove snapshots from
+a table's metadata, and step 6 will delete objects.
+Whether snapshot expiry run from another engine is safe on a table this
+extension writes has not been checked.)*
+
 Step 1 fixes three rules that every later step inherits.
 
 - **Complete or refused.** The walk reads every snapshot's manifest list and
