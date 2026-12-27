@@ -20,13 +20,20 @@
    estimate breaks. Distinguish a PostgreSQL tuplestore rescan from
    another storage pass. The indexed lookup control protects useful
    nested loops. These local records cannot qualify a release.
-2. [x] Add the versioned, read-only scan evidence type and capability
-   entry to the shared kernel. Test complete and partial coverage,
-   missing fields, stale identity, deletes, bounds and observed zero.
-   Expose a host-neutral Rust interface usable by all adapters. Keep
-   the existing policy resolver and Python preferences wire unchanged.
-   See [Rust evidence v1](06l-scan-controls.md#rust-evidence-v1).
+2. Deliver the contract and its producer separately.
+   - [x] 2a. [Rust evidence v1](06l-scan-controls.md#rust-evidence-v1)
+     supplies the read-only type and capability. Tests cover scope,
+     coverage, bounds, absent fields and observed zero requests.
+   - [x] 2b. [Manifest producer](06l-scan-controls.md#manifest-producer)
+     and read-only C getter. Test data and delete tasks, checked
+     counts, the empty inventory, refusals, memo hits and the DEBUG1
+     detail. This is inventory evidence only. The host still owns
+     admission and complete scope matching.
 3. [ ] Consume eligible facts in a PostgreSQL shadow experiment.
+   Use the getter on an existing head. Include a case where planner
+   rows exceed the ceiling. Record abstention when the bound cannot
+   help. An upper bound alone cannot raise a low estimate. Keep Q4
+   consumer errors separate from foreign scan errors.
    Compare host estimates and physical observations with the unmodified
    plan, separating consumer work and probe costs. Prove no additional
    planning I/O, no serving path changes and identical row semantics.
@@ -58,6 +65,12 @@ multiplication and addition check the unsigned 64-bit limit.
 
 ## Technical debt
 
+- Test the host work mapping with its first caller. Only map exact
+  requests and fetched bytes with matching scope, coverage, units and
+  pass attribution. Keep directional bounds in v1 and mark the point
+  estimate unknown. Decoded rows supply neither bytes nor rows
+  inspected. Keep spool work and consumer loop counts in the host.
+
 - TD1, step 2. Do not derive fetched bytes from file size or requests
   from file count. Test unknowns and explicit lower and upper bounds.
 - TD2, step 3. PostgreSQL loses statistics at some CTE boundaries.
@@ -72,6 +85,10 @@ multiplication and addition check the unsigned 64-bit limit.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Split step 2 because the typed contract alone did not
+produce evidence. Require an informative shadow case in addition
+to agreement controls before closing step 3.
 
 2026-12-27. The original A through I plan in #687 combined a shadow
 candidate recommendation, a new replay envelope and multiple host

@@ -31,6 +31,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
+use anvai_io_contracts::scan_evidence::ScanFacts;
+use anvai_io_contracts::scan_unit::{write_inventory, InventoryDelete, InventoryFile};
 use uuid::Uuid;
 
 use crate::catalog::metadata::Schema;
@@ -57,6 +59,8 @@ pub struct TableStats {
     pub manifest_list: String,
     /// The data files' record count.
     pub rows: i64,
+    /// Published inventory digest and manifest facts, independent of read conditions.
+    pub scan: Option<([u8; 32], ScanFacts)>,
     /// Per schema field, in schema order: the field's name and its metrics.
     pub fields: Vec<(String, PgDatalakeColumnStats)>,
 }
@@ -85,8 +89,47 @@ pub(crate) fn compose(
         snapshot_id: plan.snapshot_id,
         manifest_list,
         rows,
+        scan: inventory_facts(plan, table_uuid),
         fields,
     }
+}
+
+/// A saturated legacy count cannot bound physical rows. Check each count
+/// before adding, and hash the same ordered inventory as a scan unit.
+fn inventory_facts(plan: &ScanPlan, table_uuid: Uuid) -> Option<([u8; 32], ScanFacts)> {
+    fn file(task: &crate::scan::ScanTask) -> InventoryFile<'_> {
+        InventoryFile {
+            path: &task.entry.data_file.file_path,
+            size: Some(task.entry.data_file.file_size_in_bytes),
+            sequence_number: task.sequence_number,
+        }
+    }
+
+    if plan.table_uuid != table_uuid {
+        return None;
+    }
+    let rows = plan.tasks.iter().try_fold(0_u64, |sum, task| {
+        sum.checked_add(u64::try_from(task.entry.data_file.record_count).ok()?)
+    })?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    write_inventory(
+        table_uuid,
+        plan.snapshot_id,
+        i32::try_from(plan.schema_id).ok()?,
+        plan.tasks.iter().map(file),
+        plan.delete_tasks.iter().map(|task| InventoryDelete {
+            file: file(task),
+            content_offset: task.entry.data_file.content_offset,
+            content_length: task.entry.data_file.content_size_in_bytes,
+        }),
+        |bytes| hash.update(bytes),
+    )
+    .ok()?;
+    let files = u64::try_from(plan.tasks.len()).ok()?;
+    Some((
+        hash.finish().as_ref().try_into().ok()?,
+        ScanFacts::from_inventory(rows, files),
+    ))
 }
 
 /// One field's metrics in the C representation, composed over `files`: what
@@ -285,6 +328,60 @@ mod tests {
 
     const UUID: Uuid = Uuid::from_u128(0x9c12_d441_03fe_11ed_8122_d358_e75d_12eb);
 
+    #[test]
+    fn manifest_facts_bound_rows_with_deletes() {
+        use crate::manifest::DataContent;
+        crate::read_task_tests::with_retained_locator_plan(|read| {
+            let mut plan = read.plan().clone();
+            assert_eq!(plan.delete_tasks.len(), 1);
+            assert_eq!(
+                plan.delete_tasks[0].entry.data_file.content,
+                DataContent::EqualityDeletes
+            );
+            check_scan_facts(&plan, read.schema());
+            let delete = &mut plan.delete_tasks[0].entry.data_file;
+            delete.content = DataContent::PositionDeletes;
+            delete.equality_ids = None;
+            check_scan_facts(&plan, read.schema());
+        });
+    }
+
+    fn check_scan_facts(plan: &ScanPlan, schema: &Schema) {
+        use anvai_io_contracts::scan_evidence::{Measure, Origin as Source, ScanFacts};
+
+        let read =
+            |p: &ScanPlan| compose(p, schema, String::new(), p.table_uuid, String::new()).scan;
+        let (digest, facts) = read(plan).unwrap();
+        assert_eq!(facts, ScanFacts::from_inventory(6, 2));
+        assert_eq!(facts.rows, Measure::Upper(6, Source::Manifest));
+        assert_eq!(facts.repeat.requests, Measure::Absent);
+        let mut changed = plan.clone();
+        assert!(inventory_facts(plan, Uuid::nil()).is_none());
+        changed.schema_id = i64::MAX;
+        assert!(read(&changed).is_none());
+        changed.schema_id = plan.schema_id;
+        changed.delete_tasks[0].entry.data_file.content_offset = Some(-1);
+        assert!(read(&changed).is_none());
+        changed.delete_tasks[0] = plan.delete_tasks[0].clone();
+        changed.delete_tasks[0].sequence_number += 1;
+        assert_ne!(read(&changed).unwrap().0, digest);
+        changed.delete_tasks.clear();
+        let (without, no_deletes) = read(&changed).unwrap();
+        assert_ne!(without, digest);
+        assert_eq!(facts, no_deletes);
+        changed.tasks[0].entry.data_file.record_count = -1;
+        assert!(read(&changed).is_none());
+        changed.tasks[0].entry.data_file.record_count = i64::MAX;
+        changed.tasks.truncate(1);
+        changed.tasks.resize(3, changed.tasks[0].clone());
+        assert!(read(&changed).is_none());
+        changed.tasks.clear();
+        let empty = read(&changed).unwrap().1;
+        assert_eq!(empty.files, Measure::Exact(0, Source::Manifest));
+        assert_eq!(empty.rows, Measure::Upper(0, Source::Manifest));
+        assert_eq!(empty.first.requests, Measure::Absent);
+    }
+
     fn stats(pointer: &str, snapshot_id: i64) -> TableStats {
         TableStats {
             metadata_location: pointer.into(),
@@ -292,6 +389,7 @@ mod tests {
             snapshot_id,
             manifest_list: String::new(),
             rows: snapshot_id,
+            scan: None,
             fields: Vec::new(),
         }
     }

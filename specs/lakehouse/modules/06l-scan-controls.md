@@ -161,6 +161,36 @@ record count as an upper bound on visible rows. It supplies no network
 counts. Neither caller-owned overlays nor downstream join results fit
 that bound. This step provides no new SQL, ABI or serialized form.
 
+### Manifest producer
+
+On a statistics head miss the Rust core derives inventory facts from
+the same planned data tasks as the existing manifest metrics. Sum
+nonnegative record counts with checked unsigned 64-bit arithmetic.
+Do not reuse a saturated count. Include position and equality delete
+files in inventory identity. Do not subtract their record counts.
+Neither their applicability nor the number of distinct visible rows
+removed follows from these counts.
+
+Use SHA-256 over the ScanUnit `write_inventory` bytes in plan order,
+including delete descriptors. Withhold the new facts on a UUID
+mismatch, unrepresentable schema ID, rejected inventory encoding,
+negative data record count or overflow. Hashing adds local work on
+composition. A memo hit reuses the result. Recheck authorization and
+freshness separately. Demand, route, policy, validation and cache
+conditions still bind observed work. They do not enter this inventory
+digest. Retain the full scope check for a complete observation.
+
+The read-only C getter `pg_datalake_stats_head_scan_facts_v1` copies
+a row ceiling, exact data file count and 32-byte inventory digest to
+caller storage. Missing facts or a null argument return false without
+writing. The getter performs no I/O. Opening a head can contact the
+catalog and storage. Do not open one to collect shadow evidence.
+This is a projection of manifest facts, with no assertion of full
+scan scope, reader requests, cache state or managed overlay coverage.
+The existing dynamic statistics DEBUG1 message in PostgreSQL adds
+the published row ceiling and data file count as detail on success.
+Keep the digest private. No planner decision consumes the new facts.
+
 ## Expose intent through a single controller contract
 
 Preserve the [06e ownership and override order](06e-lake-io-transition.md#control-ownership-across-hosts).
