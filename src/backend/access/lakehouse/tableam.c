@@ -2253,20 +2253,23 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: write_mode cannot change on a managed table with unpublished staged rows"),
 				 errdetail("Scans read a staged table's rows from the ledger; under another write mode they read the catalog base instead, and the unpublished rows would vanish from every scan."),
-				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged('%s'::regclass).",
-						 quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
-													RelationGetRelationName(rel)))));
+				 errhint("Publish the staged rows first: SELECT lakehouse.publish_staged(%s::regclass).",
+						 quote_literal_cstr(quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
+																	   RelationGetRelationName(rel))))));
 
 	/*
-	 * Under the option "staged" the row does not leave "staged" at all.  The
-	 * check above is not enough for the reset of the option: it has read the
-	 * row and let its lock go, nothing may wait at this moment, and a writer
-	 * can stage rows under the option before the reset is done.  With the
+	 * Under the option "staged" the row does not leave "staged" at all.  With
+	 * "staged" in the row a reset of the option leaves a staged table,
+	 * whatever a writer stages under the option before the reset is done.
+	 * With another value there the reset has only its check that no rows
+	 * wait, which a writer can get past (spec 15 section 3.7, "The lock");
+	 * the check above does not help, since nothing may wait at this moment.
+	 * So the way to another value is to reset the option first: with the
 	 * option gone the row decides, this function holds every writer out, and
-	 * the check above sees what they staged.  So the way to another value is
-	 * to reset the option first.  The option is read under this function's
-	 * lock: a reset that has the table waits for, or is waited for by, this
-	 * call, and one that has not got to it yet finds the row as it read it.
+	 * the check above sees what they staged.  The option is read under this
+	 * function's lock, which a SET or RESET of the option waits for and is
+	 * waited for by (lakehouse_ddl_lock_write_mode in managed_ddl.c): no
+	 * reset is between its check and its change while this call runs.
 	 */
 	if (opts.write_mode == LAKEHOUSE_WRITE_MODE_STAGED &&
 		new_mode != LAKEHOUSE_WRITE_MODE_STAGED &&
@@ -2274,7 +2277,7 @@ pg_lakehouse_check_table_write_mode(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("lakehouse: write_mode in the row of a managed table cannot leave \"staged\" while the table's option write_mode is \"staged\""),
-				 errdetail("A reset of the option relies on the row to keep the table staged; rows staged under the option would vanish from every scan."),
+				 errdetail("With \"staged\" in the row a reset of the option leaves the table staged; with another value there, rows staged just before the reset could vanish from every scan."),
 				 errhint("Reset the option first, which leaves the table staged by its row: ALTER TABLE %s RESET (write_mode).",
 						 quote_qualified_identifier(get_namespace_name_or_temp(rel->rd_rel->relnamespace),
 													RelationGetRelationName(rel)))));

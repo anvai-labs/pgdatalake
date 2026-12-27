@@ -91,6 +91,15 @@
  * relation is locked AccessShare for its read and released again
  * (lakehouse_ddl_open/close); a relation that changes after the pre-check
  * is re-resolved and locked by core itself.
+ *
+ * One exception: a SET or RESET of write_mode on a relation of this access
+ * method takes SHARE UPDATE EXCLUSIVE ahead of the pre-check and keeps it
+ * (lakehouse_ddl_lock_write_mode).  That is the lock the statement takes
+ * next, it conflicts with itself, and it is asked for while this backend
+ * holds no lock of the hook's on the relation, so two such statements queue
+ * and do not deadlock.  The pre-check of the mode reads the table's row of
+ * lakehouse.managed_tables and its option; what it found must still hold
+ * when the statement changes the option.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -451,6 +460,72 @@ lakehouse_ddl_reloption_is_set(Relation rel, const char *name)
 }
 
 /*
+ * Does the statement set or reset the option write_mode?
+ */
+static bool
+lakehouse_ddl_touches_write_mode(List *cmds)
+{
+	ListCell   *lc;
+	ListCell   *lo;
+
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype != AT_SetRelOptions &&
+			cmd->subtype != AT_ResetRelOptions)
+			continue;
+		foreach(lo, (List *) cmd->def)
+		{
+			DefElem    *def = lfirst_node(DefElem, lo);
+
+			if (def->defnamespace == NULL &&
+				strcmp(def->defname, "write_mode") == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Take the statement's lock ahead of the pre-check of write_mode, and keep
+ * it to the end of the transaction.
+ *
+ * The pre-check lets a RESET pass where the table's row says "staged", and a
+ * SET or RESET pass where no rows wait.  Read under a lock that is let go,
+ * either answer could be undone before the statement has its own lock:
+ * lakehouse.set_table_option could move the row, and another ALTER TABLE
+ * could take the option away and put it back, with a writer staging rows in
+ * between; the reset then left committed rows that no scan read.  SHARE
+ * UPDATE EXCLUSIVE keeps both out (the function takes ACCESS EXCLUSIVE, the
+ * other statement this lock), from before the reads until the statement's
+ * transaction ends.  It does not keep a writer out: a row staged between the
+ * check "no rows wait" and the change is as it was (spec 15 section 3.7).
+ *
+ * The relation is told by its pg_class row, read without a lock, so that the
+ * hook takes no lock on a relation that is not of this access method.  The
+ * caller has checked that the user owns it.  Both are looked at again once
+ * the lock is held, and the lock is given back if the relation is gone, is
+ * no longer ours or has changed hands: core then speaks for itself.  Only
+ * the relation the statement names is locked; SET and RESET of an option do
+ * not recurse.
+ */
+static void
+lakehouse_ddl_lock_write_mode(Oid relid, List *cmds)
+{
+	Oid			amoid = lakehouse_am_oid_if_exists();
+
+	if (!OidIsValid(amoid) || !lakehouse_ddl_touches_write_mode(cmds) ||
+		get_rel_relam(relid) != amoid)
+		return;
+	LockRelationOid(relid, ShareUpdateExclusiveLock);
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)) ||
+		get_rel_relam(relid) != amoid ||
+		!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		UnlockRelationOid(relid, ShareUpdateExclusiveLock);
+}
+
+/*
  * ALTER TABLE ... SET (...) / RESET (...) on a managed table.  Two groups
  * of reloptions are guarded (spec 22, the reviews of #199; extension 1.34):
  *
@@ -467,10 +542,14 @@ lakehouse_ddl_reloption_is_set(Relation rel, const char *name)
  *     the rows live under ("staged") is no flip: it pins the read path
  *     against the session GUC, and is allowed.  So is a RESET that falls to
  *     "staged" in the table's row of lakehouse.managed_tables (extension
- *     0.13), which is read where the option is not set: the mode stays.  A
- *     RESET that falls to "cow" in the row, or to no value there, is the
- *     flip.  lakehouse.set_table_option keeps the same rule for the row
- *     (pg_lakehouse_check_table_write_mode).
+ *     0.13), which is read where the option is not set: the rows that wait
+ *     are still read.  Under the option "staged" the mode stays; under the
+ *     option "cow" that reset makes the table staged, as the function does
+ *     for a table without the option.  A RESET that falls to "cow" in the
+ *     row, or to no value there, is the flip.  lakehouse.set_table_option
+ *     keeps the same rule for the row (pg_lakehouse_check_table_write_mode).
+ *     The statement's lock is held from before these reads
+ *     (lakehouse_ddl_lock_write_mode).
  *
  * auto_publish is free to change.  A capture-bound table is left to the
  * certified publication path, as the column-layout guards do.  The
@@ -530,18 +609,16 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 						strcmp(strVal(def->arg), "staged") == 0;
 
 					/*
-					 * a RESET that falls to "staged" in the row keeps the
-					 * mode.  The row is read under a lock that is let go
-					 * before the reset runs.  The answer holds all the same
-					 * where it matters, under the option "staged": there the
-					 * row cannot leave "staged" at all, with rows waiting or
-					 * without (lakehouse.check_table_write_mode), so rows
-					 * staged under the option until the reset are still read
-					 * after it.  Under the option "cow" no row is staged
-					 * meanwhile, and a row that leaves "staged" may not leave
-					 * rows waiting.  What the transaction itself has changed
-					 * in the cow mode is committed in it, and the table does
-					 * not become staged around it.
+					 * a RESET that falls to "staged" in the row leaves a
+					 * staged table: whatever waits, and whatever a writer
+					 * stages under the option until the reset is done, is
+					 * read after it.  The row and the option stay as read
+					 * here until then: the caller holds SHARE UPDATE
+					 * EXCLUSIVE, which lakehouse.set_table_option and any
+					 * other SET or RESET of the option wait for.  What the
+					 * transaction itself has changed in the cow mode is
+					 * committed in it, and the table does not become staged
+					 * around it.
 					 */
 					if (is_reset && !unset &&
 						lakehouse_table_row_write_mode(relid) == LAKEHOUSE_WRITE_MODE_STAGED)
@@ -590,7 +667,7 @@ lakehouse_ddl_guard_reloptions(Oid relid, List *cmds, bool recurse)
 					 errdetail("\"%s\" has an identity or staged rows: its rows were written for the remote table they name; re-pointing the identity would project another table's files by this table's column list.",
 							   relname),
 					 errhint("Create a new table attached to the wanted remote table and copy the rows (INSERT ... SELECT).")));
-		if (own_cow && identity_key == NULL)
+		if (own_cow)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("lakehouse: RESET (write_mode) is not supported on a managed table this transaction has changed in the \"cow\" mode"),
@@ -996,8 +1073,11 @@ lakehouse_ddl_guard_alter_table(AlterTableStmt *stmt)
 		if (any_attach)
 			lakehouse_ddl_guard_attach_partition(stmt->cmds);
 		if (any_relopts)
+		{
+			lakehouse_ddl_lock_write_mode(relid, stmt->cmds);
 			lakehouse_ddl_guard_reloptions(relid, stmt->cmds,
 										   stmt->relation->inh);
+		}
 	}
 }
 
