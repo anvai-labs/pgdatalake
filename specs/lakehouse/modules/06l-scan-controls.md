@@ -1,8 +1,8 @@
 # One read policy across disjoint scan tiles
 
-The [portable advice track](06o-portable-advice.md) records the
-2026-12-27 scope for shared estimates and adapter qualification.
-Keep serving decisions and release gates separate.
+See the [scan ledger](06o-portable-advice.md) for the 2026-12-27
+scope. Only evidence and PostgreSQL shadow checks resume here.
+Python and ProximaDB adapter changes remain deferred.
 
 **2026-12-21 · Design target.** Controllers describe intent and grant
 resources. Anvai Lake I/O chooses local physical work. The host schedules
@@ -102,6 +102,33 @@ common physical planner. A future log format must resolve removals and
 deletion vectors before supplying the same evidence. A managed overlay
 stays with PostgreSQL. Never reinterpret an inaccessible table as plain
 files or turn a cache hit into authority.
+
+## Scan evidence
+
+**2026-12-27 · Target for [08d](08d-join-cardinality.md) gate 3.**
+Add one read-only scan evidence record and advertise its revision
+separately from preferences. This extends the existing evidence input.
+Leave preferences, constraints, resources and observations separate.
+No second settings envelope or per-tile copy of the host configuration.
+
+Bind evidence to table, snapshot, schema, projected field IDs, predicate
+and delete scope. Identify coverage, units and source. A host verifies
+authorization, parameter bindings and visibility before reuse. A
+published snapshot cannot describe a whole cut with additional rows.
+An absent or mismatched capability supplies no new planning evidence.
+
+Each measure distinguishes exact values, directed bounds and absence.
+Preserve observed zero. Keep partial observations scoped to their input.
+Record requests and bytes separately from rows inspected. Distinguish
+initial reads from repeats under stated cache and validation conditions.
+A rewind capability cannot prove zero requests or zero decode work.
+Keep lookup support separate from the presence of a local index in
+another relation. Never convert file count directly to request count.
+
+Reuse existing core manifest statistics where valid. An observation
+cannot promise future work. Do not issue fresh remote calls to fill an
+unknown during planning. The host decides whether to apply a bound.
+The [delivery ledger](06o-portable-advice.md) records implementation.
 
 ## Expose intent through a single controller contract
 

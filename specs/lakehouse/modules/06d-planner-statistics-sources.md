@@ -1,8 +1,8 @@
 # Planner statistics sources
 
-The [portable advice track](06o-portable-advice.md) records the
-2026-12-27 scope for shared estimates and adapter qualification.
-Keep serving decisions and release gates separate.
+See the [scan ledger](06o-portable-advice.md) for the 2026-12-27
+scope. Only evidence and PostgreSQL shadow checks resume here.
+Python and ProximaDB adapter changes remain deferred.
 
 Where the planner's statistics for a lakehouse foreign or managed table come from, and what each source can be trusted for. `lakehouse.stats_source` (`USERSET`) selects the source per session. The default is `dynamic`: a plan reads the snapshot's manifest metrics. `recorded` is for planning that must make no request to the table's origin; it is set per session, role or database.
 

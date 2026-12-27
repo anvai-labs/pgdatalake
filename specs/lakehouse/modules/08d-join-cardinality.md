@@ -135,6 +135,16 @@ row counts from `joinrel_actual_counts` in the receipt. Leave the setting
 empty for the ordinary arm. The probe is for exact-fixture experiments in
 an isolated cluster.
 
+## Scan evidence and PostgreSQL consumers
+
+Use the [06l input](06l-scan-controls.md#scan-evidence) for gate 3.
+PostgreSQL retains join recognition, legality, CTE statistics and
+rescan costing. Keep a materialized consumer separate from its scan.
+The [Q4 control](fixtures/q4-consumers.md) is a case outside the
+gate 4 families. It cannot substitute for q28 and q18 against q54 and
+q68, combined latency and request evidence, shaped SF10 or managed
+cuts. Report missing arms. Keep defaults unchanged.
+
 ## Implementation gates
 
 1. For stats generation, compare compact key-frequency summaries with bounded

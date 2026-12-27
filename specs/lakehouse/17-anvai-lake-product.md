@@ -3,7 +3,7 @@
 The portable planning target keeps native PostgreSQL, DataFusion and
 optional Python planning independent. Qualify each integration before
 claiming it as a product capability.
-See [portable advice](modules/06o-portable-advice.md).
+See [scan evidence](modules/06o-portable-advice.md).
 
 The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The [in-process Rust reader](modules/02d-embedded-published-reader.md) exposes owned Arrow batches. Python and ProximaDB require their own host qualification. The [file-reader contract](modules/02f-file-reader-dispatch.md) defines the path from admitted physical formats to costed execution. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
 
