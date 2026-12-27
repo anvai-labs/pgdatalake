@@ -630,6 +630,35 @@ coverage and result failures. Compare cost per correct result only with
 the same workload, resource limits and verification criteria. Local timings
 at public prices remain a model under §10.
 
+### 10.2 Reserving shared machines (2026-12-27)
+
+Reserve a shared machine with the coordinating session before a run that
+is timed or that loads it heavily: benchmarks, large data loads, full
+builds on a remote host, soak and fault runs.
+
+- The request names the machine, what runs, what it reads or writes, the
+  expected disk use and duration, and whether it needs quiet.
+- One reservation at a time holds a machine that needs quiet. The
+  coordinator grants it with a start and an expected end. The others
+  confirm that they have paused before the timed part starts.
+- The holder says when the run ends, also when it fails or stops early.
+  A reservation with no sign of life past its expected end is checked
+  with its holder and is not taken over silently.
+- A long run can pause between its steps, and stops at a stated floor of
+  free disk space.
+- A reservation covers time on a machine and nothing else. It grants no
+  access to credentials, no start or restart of a service and no merge.
+  Those stay with the owner.
+- A receipt names the reservation's start and end, and what else ran on
+  the machine that the holder saw.
+- Ordinary local builds and tests at low priority need no reservation
+  unless a quiet reservation is active on that machine.
+- Work from another machine or agent asks through a comment on its open
+  pull request, and is answered there.
+
+There is no list of reservations in the repository. Ask the coordinating
+session.
+
 ## Superseded
 
 2026-12-20 · §5 distinguished prose-only and recorded-receipt PRs that no
