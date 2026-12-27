@@ -320,15 +320,15 @@ within the table's delay plus one worker sleep. *(Superseded 2026-12-24: the
 roadmap's gate now bounds a commit's age when its publication starts. This
 section and the drill keep the earlier measure, which adds the publication's
 duration and is the stricter one.)* *(Superseded 2026-12-27 for the drill's
-verdict: the second note of that date below.)* *(2026-12-27: since 2026-12-25 the drill
-records the start of each publishing transaction and reports each publish's
+verdict: the second note of that date below.)* *(2026-12-27: since
+2026-12-25 the drill records the start of each publishing transaction and reports each publish's
 duration (the note of that date below). Since this date it also reports, in
 `age_at_publish_start`, a summary of the published segments' ages at that
 start: count, median, percentiles and maximum. Its verdict still judges the
 two earlier measures. No receipt holds the new field yet.)*
 *(Superseded 2026-12-27 for the last sentence: two receipts hold it; see
-[the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)* *(2026-12-27, the
-owner's decision of that day: the drill's verdict judges that age, in
+[the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)*
+*(2026-12-27, the owner's decision of that day: the drill's verdict judges that age, in
 `age_at_publish_start_within_bound`, with at least one published segment.
 The sampled age and the ledger lag are reported, each with its own answer on
 the bound (`sampled_oldest_age_within_bound`, `ledger_lag_within_bound`), and
@@ -338,8 +338,8 @@ publishes nothing, or leaves a segment unpublished after the drain, still
 fails. The drain ends when nothing is unpublished, and at the latest the
 bound plus 30 s after the last insert: a last publication still running then
 fails the run for its unpublished segments. That limit is the drill's own,
-not a miss of the bound. What this section says below about the two measures, the four
-receipts and their verdicts describes the drill as it was until this date.
+not a miss of the bound. What this section says below about the two
+measures, the four receipts and their verdicts describes the drill as it was until this date.
 No receipt under the new verdict exists yet.)* *(Superseded 2026-12-27: two
 receipts under the new verdict exist; see
 [the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)*
@@ -368,8 +368,9 @@ were the only ones, the default delay was 60 s and the bound was
 `publish_max_delay + max(1, min(publish_max_lag, publish_max_delay))`, which
 is what the present rule gives for a table that follows an instance delay.
 "The defaults" in this section are a delay of 60 s and a sleep of 30 s. No
-run of the present drill is recorded.)* *(Superseded 2026-12-27 for the last
-sentence: two runs of the present drill are recorded; see
+run of the present drill is recorded.)* *(Superseded 2026-12-27 for "The
+receipts below are older" and for the last sentence: the four receipts of
+2026-12-23 are older, and two runs of the present drill are recorded; see
 [the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)*
 *(2026-12-25: a publish deletes the ledger rows it published
 ([spec 15 §4.3](../15-staged-writes-and-caching.md)), so the drill copies each
@@ -522,7 +523,8 @@ owner's decision and is not made here.)*
 gate until the bound path has a scheduler. The run on a quiet machine stays
 owed, at a delay of 60 s with a sleep of 30 s and at a delay of 5 s with a
 sleep of 5 s.)* *(Superseded 2026-12-27 for the run on a quiet
-machine: both runs were made that day on a quiet machine; see
+machine: both runs were made that day under a quiet reservation; what is
+known of the machine is in
 [the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)*
 
 ### Receipts under the verdict of 2026-12-27
@@ -531,8 +533,10 @@ Two runs were made on 2026-12-27 with the drill of that date, whose verdict
 judges a segment's age at the start of its publication. They are
 local-runtime evidence against the emulator fixture stack
 ([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)), on a `cassert` build
-of the fork at `07b40b7b4f6` with extension 0.13, at 5 rows a second for 600
-seconds (3,000 rows, one segment each), one run at each setting. The catalog
+of the fork at `07b40b7b4f6` with extension 0.13 (assertions on, the C code
+optimized with debug information, the Rust core in its release profile), at
+5 rows a second for 600 seconds (3,000 rows, one segment each), one run at
+each setting. The catalog
 and the object store ran as containers on the same workstation; each receipt
 names their images by digest. In the first run the drill set the delay of
 60 s on the table; the instance's delay was 3,600 s.
@@ -550,28 +554,36 @@ after the inserts was 6.9 s and 4.8 s.
 **What is known of the machine during the runs.** The runs were made under
 one reservation of the workstation
 ([RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)).
-The two other sessions that share it reported at 17:52:38 and 17:53 UTC
-that their builds, tests and servers had stopped, and the owner had paused
-an agent that takes no reservations. The timed part ran from 17:53:22 to
-18:13:36 UTC, the first run until 18:03:30 and the second from then, and
-the machine was released at 18:14 UTC. The receipt files hold `started_utc`
-only; the drill has no fields for a reservation or for what else ran, so
-both are recorded here.
+The two other sessions that share it reported that none of their builds,
+tests or server loads was running, one at 17:52:38 UTC and the other at
+17:53 UTC (its second is not recorded), and the owner reported having
+paused an agent that takes no reservations. The reserving session set its
+quiet marker at 17:53:17 UTC, after both reports had arrived; that is the
+reservation's start. The timed part ran from 17:53:22 to 18:13:36 UTC, the
+first run until 18:03:30 and the second from then, and the release was sent
+at about 18:14 UTC (its second is not recorded). The receipt files hold
+`started_utc` only; the drill has no fields for a reservation or for what
+else ran, so both are recorded here.
 
 A side log sampled the machine every 10 seconds, 61 samples a run. It
-records the load averages and the processes whose command line names a
-compiler, `cargo`, `ninja` or a CI runner, and the run refuses to start
-while one is active:
+records the load averages and the processes whose command line matches
+`cc1`, `cc1plus`, `rustc`, `cargo`, `ninja` or the CI runner's worker. The
+script refuses to start while one is active; it checks that once, before
+the first run, and not again before the second:
 
 - No such process is in any of the 122 samples.
 - The one-minute load was 0.23 to 2.29 in the first run and 0.24 to 1.02 in
   the second. It was 2.0 or more in one sample, the first (2.29, the tail
   of work before the run), and 1.0 or more in 9 of the 122: the first eight
   of the first run and one of the second.
+- The one-minute load rose by 0.3 to 0.7 from one sample to the next seven
+  times, three in the first run and four in the second (the largest from
+  0.29 to 0.96); the cause is not recorded.
 - The side log cannot show everything
   [RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)
   counts against quiet. A test binary run directly, a query load on another
-  server, a reviewer or a script would not appear in it, and a build
+  server, a reviewer or a script would not appear in it, nor would a
+  compiler of another name, a linker on its own or `make`, and a build
   shorter than ten seconds can fall between two samples.
 - Known to have stayed running, by the sessions' own reports: one idle
   PostgreSQL server of another session with no clients, scripts that ask
@@ -592,10 +604,15 @@ a row in the second, where the last of them also shows a second
 36 samples. It was set aside and repeated. No claim rests on any of these
 runs, and none is in the tree.
 
+Whether these receipts close the drill's part of the roadmap's R2 gate, or
+a run on another build or on the stock package is owed, is the owner's
+decision and is not made here
+([roadmap](../12-roadmap.md#release-trains)).
+
 Not shown by these receipts:
 
 - a release build, or the stock package: the build is the fork's, with
-  assertions on;
+  assertions on, and the drill has not been run on stock PostgreSQL 19;
 - a cloud catalog or store, or a store on another machine;
 - a second run at either setting;
 - more than one table, more than one writing session, more than one row a
@@ -651,11 +668,14 @@ field and were judged by the new verdict
 ([the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27)).
 No build process is in any sample of their side log; a first attempt of
 that day, in which such processes show, was set aside and is not in the
-tree. With them "The run on a quiet machine stays owed" and "No run of the
-present drill is recorded" stopped holding, and of the list
-that begins "Not recorded:" the item "a run on a quiet machine" is recorded
-since that date; a release build, a store on another machine and a sleep
-under 5 s are still not.
+tree. With them "The run on a quiet machine stays owed", "No run of the
+present drill is recorded" and, for the two receipts of that date, "The
+receipts below are older" stopped holding. Of the list that begins "Not
+recorded:" the item "a run on a quiet machine" has two runs under a quiet
+reservation since that date, with the limits that subsection states; a
+release build, a store on another machine and a sleep under 5 s are still
+not recorded. Whether these receipts close the drill's part of the R2 gate
+is the owner's decision ([roadmap](../12-roadmap.md#release-trains)).
 
 On 2026-12-27 "The drill's verdict and the four receipts keep the earlier
 measure" and "Its verdict still judges the two earlier measures" stopped
