@@ -1021,6 +1021,15 @@ and statistics access in the adapter.
 
 ### Shadow aggregation decision
 
+**2026-12-27 · Owner decision.** Only the projected producer group
+count from [06f](modules/06f-portable-planning.md#filtered-references-to-a-grouped-producer)
+feeds the hash-versus-sort assessment. The later overlap diagnostics
+never reached that decision. A change in a separate lookup plan does
+not show a change in grouping priority. **Extend a diagnostic only
+after showing that it changes the decision it serves.** The owner
+closed the grouped experiment at #724. The [fixtures](modules/06o-grouped-controls.md)
+remain frozen for replay. The selector stays frozen.
+
 The [serial memory comparison](modules/fixtures/tpcds-hotspots/stock-cte-memory.md)
 crosses aggregate and consumer methods on a synthetic pinned FDW table.
 Only the sorted producer with a merge join stopped emitting groups early
@@ -2184,6 +2193,13 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-27. The [shadow assessment](#shadow-aggregation-decision) proposed
+follow-up measurements of statement lifetimes, cache states and resource
+use. Those proposals are frozen because the diagnostic did not change
+the grouping decision. Only
+[08d gate 1](modules/08d-join-cardinality.md#implementation-gates)
+remains active for offline cardinality work.
 
 2026-12-22 · §6.5 said that under `dynamic` a plan makes one load-table
 request per table. A backend now keeps a table's answer within

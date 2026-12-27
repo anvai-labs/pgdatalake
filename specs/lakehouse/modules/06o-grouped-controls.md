@@ -1,5 +1,21 @@
 # 06o · Grouped PostgreSQL observations
 
+**2026-12-27 · Owner decision.** Only the projected producer group
+count entered the [06f aggregation assessment](06f-portable-planning.md#filtered-references-to-a-grouped-producer).
+The membership diagnostics never changed the hash-versus-sort decision.
+The owner closed this track at #724. Keep both frozen fixtures for
+replay only. Do not extend either.
+
+- #710 added the test-only executor hook in
+  [src/test/lakehouse/fixtures/grouped-pass.c](../../../src/test/lakehouse/fixtures/grouped-pass.c).
+  It fell outside the 26 December restart, which kept telemetry capture
+  unchanged. Serving capture did not change.
+- #724 added the offline [grouped_sparse.py](../../../scripts/perf/grouped_sparse.py)
+  replay. On both earlier shapes, dense bitmaps were more precise at
+  equal logical payload (2 KiB) when a dense mapping was already known.
+  The constructed selective case showed narrower bounds than counts
+  alone. It established no advantage over dense bitmaps.
+
 This section of the [scan evidence ledger](06o-portable-advice.md)
 tracks grouped producers, their buffered consumers and the evidence
 available to the PostgreSQL planner. Record grouped observation
@@ -91,3 +107,10 @@ case shows where low pass counts help. Budget by the authorized host's
 available memory and the uncertainty that remains. Do not use these
 fixture sizes as planner thresholds. Real distributions, acquisition
 cost, CPU, latency and peak process memory remain unmeasured.
+
+## Superseded
+
+2026-12-27. The open questions about real keys, acquisition cost
+and memory pressure are no longer next steps. The diagnostics did
+not affect the grouping choice. The [roadmap](../12-roadmap.md#frozen-tracks)
+requires an owner restart before further qualification.
