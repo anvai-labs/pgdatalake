@@ -1,0 +1,82 @@
+{
+  "python": "3.12.16",
+  "sqlite": "3.54.1",
+  "extract_arrow": "26.0.1",
+  "replay_arrow": "27.0.0",
+  "sql_sha256": "5b4ffc00bb4a92a29a79bfb1cb4b6d398a065e1b397789b3ac1cefe9b10674d5",
+  "probe_sha256": "7b9015ce6b66759092ab6d2955a86e5ce4690418f53f2efaafddfe5083a2f842",
+  "caps": {
+    "rows": 18000000,
+    "keys": 2000000,
+    "pairs": 1000000
+  },
+  "inputs": {
+    "date_dim": {
+      "pin": {
+        "uuid": "01a1f6c8-af13-74a9-bc5a-96fb7846dd60",
+        "snapshot_id": "4331476042592330844",
+        "file_count": 1,
+        "physical_rows": 73049
+      },
+      "field_ids": [
+        1,
+        7,
+        9
+      ],
+      "inventory_sha256": "0fbcbe888258a5dfcb7c9a94d4282179f07fac2b760801079db36a77051a5609",
+      "ranges": 4,
+      "range_body_bytes": 281865
+    },
+    "store_returns": {
+      "pin": {
+        "uuid": "01a1f6c8-b15f-7799-9d52-73f57c309323",
+        "snapshot_id": "6174734757306391082",
+        "file_count": 6,
+        "physical_rows": 2875432
+      },
+      "field_ids": [
+        1,
+        4,
+        3
+      ],
+      "inventory_sha256": "ad792f913666d73783b0abe9a23542f3c48c2603f25657a979905cded880811c",
+      "ranges": 24,
+      "range_body_bytes": 23536068
+    },
+    "catalog_sales": {
+      "pin": {
+        "uuid": "01a1f6c8-92f2-7275-9b16-36b22be8bb48",
+        "snapshot_id": "1016580327535227548",
+        "file_count": 55,
+        "physical_rows": 14401261
+      },
+      "field_ids": [
+        1,
+        4,
+        16
+      ],
+      "inventory_sha256": "d5f3e1af9ce4987d951c9aec0f4895f995863f649a8bf94b87e9c793e8bd3a86",
+      "ranges": 220,
+      "range_body_bytes": 57193318
+    }
+  },
+  "result": {
+    "dates": 214,
+    "store_returns": {
+      "filtered": 261255,
+      "complete": 256566,
+      "distinct": 256566
+    },
+    "catalog_sales": {
+      "filtered": 1498004,
+      "complete": 1494228,
+      "distinct": 1494206
+    },
+    "shared_keys": 12,
+    "bounds": [
+      12,
+      12
+    ],
+    "reference": 12
+  }
+}

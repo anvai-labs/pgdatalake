@@ -165,15 +165,17 @@ cuts. Report missing arms. Keep defaults unchanged.
 **2026-12-27 · Owner decision.** The [06f assessment](06f-portable-planning.md#filtered-references-to-a-grouped-producer)
 uses only the projected producer group count from that analysis. The
 later diagnostics did not change the hash-versus-sort choice. The
-[grouped track](06o-grouped-controls.md) closed at #724. Gate 1 is the
-single active offline cardinality stream. Compare summaries against
-bounded exact counts on filtered inputs. The frozen grouped fixtures
+[grouped track](06o-grouped-controls.md) closed at #724. Gate 1 closed after
+the [last offline comparison](#sf10-q28-filtered-overlap). The frozen
+grouped fixtures
 remain available for replay.
 
 Gate 2, planner integration, real key mapping, runtime evidence collection,
 acquisition cost, and CPU and memory qualification stay frozen until
-the owner names them. Gate 1 exit triggers the [module placement decision](06f-portable-planning.md#grouped-aggregation-shadow-assessment).
-It does not start gate 2.
+the owner names them. With no second consumer identified, the
+[placement decision][place] is PostgreSQL replay support (#729).
+The gates below describe dependencies. Closure qualifies only the
+bounded offline checks.
 
 1. For stats generation, compare compact key-frequency summaries with bounded
    exact summaries on filtered inputs. Measure sample bytes, refresh work,
@@ -205,9 +207,9 @@ It does not start gate 2.
 
 ### Gate 1 exit
 
-**2026-12-27 · Owner decision.** Run one final bounded offline
-comparison on the SF10 q28 customer and item overlap, then close
-gate 1. Keep two conclusions separate.
+**2026-12-27 · Owner decision fulfilled.** Close gate 1 after
+one bounded offline SF10 q28 customer and item comparison.
+Keep two conclusions separate.
 
 - **Date edges.** [#727](#catalog-sales-date-keys-at-sf10) established
   accuracy for two catalog-sales date joins on one SF10 layout.
@@ -220,8 +222,9 @@ gate 1. Keep two conclusions separate.
   isolated sensitivity to overlap with the three date counts fixed.
   At 3 or 12 pairs q28 exposed neither sales fact. At 48 it exposed
   catalog sales. For q18 the corresponding change was from 4 to 17.
-  These are diagnostic inputs. Gate 1 has no SF10 composite estimate
-  yet. The shorter ordinary timeouts prove no latency advantage.
+  These were diagnostic inputs. The offline check below recovered
+  the q28 count independently. The shorter ordinary timeouts prove
+  no latency advantage.
 
 Compare a bounded exact frequency summary of each date-filtered
 input against an independent pair count on the same verified pins.
@@ -235,13 +238,12 @@ Report uncertainty with every estimate. A complete exact result
 has equal bounds. If coverage or budget fails, abstain. If plausible
 counts span different observed exposure outcomes, leave the plan
 decision unresolved. The tested counts do not locate the switch
-point. Record the result or refusal and any unmet requirement,
-then close without adding fixtures to chase a positive result.
+point. The comparison ends this work even on refusal.
 
 Acquisition cost and refresh economics remain deferred under #726.
 Independent layouts and reuse across queries remain unqualified.
 PostgreSQL planner integration stays frozen. Exit does not start
-gate 2. At exit, [name a second consumer or move the module][place].
+gate 2.
 
 [flip]: 08e-iceberg-join-tiles.md#what-the-sf1-and-sf10-events-establish
 [controls]: #ordinary-planner-with-diagnostic-cardinalities
@@ -347,11 +349,80 @@ and storage charges are unavailable.
 [catalog-pilot]: fixtures/sf10-projection.json
 [catalog-code]: ../../../scripts/perf/join_strata.py
 
+### SF10 q28 filtered overlap
+
+**2026-12-27 · Untimed local runtime evidence.** The final
+[comparison][q28-code] gave **12 pairs, bounds [12, 12]**. A
+separate SQL join over the same raw projected rows counted 12.
+All 12 shared keys matched once. The [aggregate receipt][q28-data]
+covers one intermediate join on known pins. Store sales, tickets
+and final result cardinality are outside its scope.
+
+| Input | Date matches | Complete keys (rows) | Distinct keys |
+| --- | ---: | ---: | ---: |
+| Store returns | 261255 | 256566 | 256566 |
+| Catalog sales | 1498004 | 1494228 | 1494206 |
+
+The two exact summaries retained 1750772 entries for 1750794
+complete rows. They eliminated only 22 repeats. This demonstrates
+accuracy with full coverage. It leaves compact estimation, refresh
+and reuse unqualified. The result agrees with the earlier count in
+the [08e controls][flip]. Those controls changed scan exposure
+between 12 and 48 with date counts fixed. This replay neither
+locates a threshold nor measures any plan or latency change.
+
+#### Replay and limits
+
+Use the verified SF10 inventory and extraction checks described
+[above](#catalog-sales-date-keys-at-sf10). Require authorization,
+unchanged pins, complete files, matching field IDs, signed 64-bit
+keys and no deletes. Verify inventory before and after extraction.
+Keep projected vectors private. Reject incomplete coverage. Check
+vector checksums, row counts and field IDs again on local replay.
+
+Supply physical row counts and these streams to `compare` in order.
+
+- Date fields 1, 7 and 9 give key, year and month.
+- Returns fields 1, 4 and 3 give returned date, customer and item.
+- Catalog fields 1, 4 and 16 give sold date, bill customer and item.
+
+Apply months 4 through 10 inclusive in 1999 to both inputs.
+The selected domain has 214 unique non-NULL dates. Count complete
+customer and item keys per side, dropping any NULL component.
+Sum the products of matching frequencies. Independently, SQLite
+joins the raw triples on date and both key columns, preserving
+duplicates. Only the [tests][q28-tests] compare against the stored
+executor label at node 11 of the archived SF10 hash control.
+
+Fix limits before replay. Allow 18000000 input rows including dates,
+2000000 distinct entries summed across both summaries and 1000000
+reference pairs. Stop the SQL count at one above its limit to detect
+overflow. Abstain on any breach. These are logical limits. The local
+replay staged all 17349742 rows in memory.
+
+The owner reserved the query rig and storage server for non-quiet
+extraction on 2026-12-27 from 20:01 to 20:21 UTC. Early release was
+at 20:05:04 UTC. PostgreSQL, Docker, Trino, a runner listener and
+agents were present on the rig. Garage and Lakekeeper served the
+fixture. The full projections took 248 range responses including
+footers and 81011251 body bytes. This excludes catalog traffic and
+inventory discovery. No timing or cost claim follows. Launch times,
+resource shapes, complete request attempts, network and storage
+charges and rates are unavailable.
+
+[q28-data]: fixtures/sf10-q28-overlap.json
+[q28-code]: ../../../scripts/perf/q28_overlap.py
+[q28-tests]: ../../../scripts/perf/test_q28_overlap.py
+
 [Previous hotspot findings](08c-tpcds-hotspots.md) ·
 [Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-27. End the single active stream from #726. The final
+comparison required by #728 is recorded. No further cases or
+integration follow from this exit.
 
 2026-12-27. Replace #727's open-ended exit covering independent
 layouts, uncertainty, refresh work and reuse with one bounded
