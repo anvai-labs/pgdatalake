@@ -105,9 +105,12 @@ whose entry cannot be removed. Both sets of jobs require the event
 `workflow_dispatch` and are not part of the `quickstart` check, so a
 skipped attest on a pull request means only that nothing was signed; the
 `attest` jobs alone hold the permissions that sign.
-`scripts/test_stock_package_workflow.py` holds a copy of both jobs, requires
-the workflow's to equal them whole, and checks a few rules around them (the
-events, the input, the other jobs' permissions, actions named by commit); no
+`scripts/test_stock_package_workflow.py` holds a copy of three jobs (the
+job that verifies the artifacts, which a signature waits for, and both of
+these), requires the workflow's to equal them whole, and checks the
+workflow's top-level keys and a few rules around the jobs (the events, the
+input, the other jobs' permissions, actions named by commit); it reads a
+key written twice as an error. It does not compare the jobs that build. No
 pull request's checks run the attest path itself, and no manual run of the
 workflow has been made yet. The workflow's
 third-party images are pinned by digest: the

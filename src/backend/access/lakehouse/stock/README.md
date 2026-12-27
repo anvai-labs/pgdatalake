@@ -67,7 +67,7 @@ gh attestation verify anvai-lake-fdw-<label>-pg<major>-debian13-amd64.tar.gz \
     --deny-self-hosted-runners
 ```
 
-`--repo` alone accepts an attestation signed by any workflow of the repository. `--cert-identity` requires the certificate to name exactly this workflow file at that ref (`--signer-workflow` would take the path as a prefix), and the other flags name the ref, the commit and a GitHub-hosted runner; the `verify-attestations` jobs use all of them. They then change one thing at a time and require the tool's own reason for refusing: another workflow file as the signer, another commit, and a copy of the tarball with one byte added. A wrong ref has no such step.
+`--repo` alone accepts an attestation signed by any workflow of the repository. `--cert-identity` requires the certificate to name exactly this workflow file at that ref (`--signer-workflow` leaves the ref open, and before gh 2.102.0 also anything after the file name), and the other flags name the ref, the commit and a GitHub-hosted runner; the `verify-attestations` jobs use all of them, against the repository's store, for each of the three files. They then keep the tarball's attestation as a file (`gh attestation download`), verify the tarball from that file with the same flags (`--bundle`), and change one thing at a time against that call: another workflow file as the signer, another commit, another ref, and a copy of the tarball with one byte added. Each must be refused with the error text gh gives for that kind of refusal. For the signer and for the changed copy that is one text, which gh gives whenever a signed attestation does not meet the signer and the digest it was asked for; the commit and the ref have texts of their own. These four calls read the kept file, so what the store answers for a digest it does not know plays no part in them.
 
 What it does not say:
 
@@ -75,7 +75,6 @@ What it does not say:
 - Nothing about what is inside the files beyond their digests. There is no SBOM; the two notices files below are what the build collects.
 - Not that the build is reproducible, and not that the sources were reviewed: it names the commit, and the job that signs downloads the files a previous job of the same run built.
 - Not that a release exists. The files are still a run artifact that expires after seven days, so an attestation outlives the file it names until a release keeps the files.
-
 
 Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
 
