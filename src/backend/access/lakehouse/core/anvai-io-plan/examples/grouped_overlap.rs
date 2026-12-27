@@ -4,8 +4,12 @@
 //!
 //! With --equality, supply groups then expression, class, passed and
 //! removed per reference. Only feasible endpoints are returned.
+//! With --covered, supply keys, covered keys, common covered keys,
+//! then total and covered memberships per predicate.
 
-use anvai_io_plan::grouped_keys::{equality_overlap, overlap, EqualityFilter, FilterPass};
+use anvai_io_plan::grouped_keys::{
+    covered_overlap, equality_overlap, overlap, EqualityFilter, FilterPass, Membership,
+};
 use std::process::ExitCode;
 
 fn estimate(row: &[u64]) -> Option<String> {
@@ -52,10 +56,26 @@ fn equality(row: &[u64]) -> Option<String> {
     Some(format!("{} {}", bounds.start(), bounds.end()))
 }
 
+fn covered(row: &[u64]) -> Option<String> {
+    let (&[keys, subset, common], rest) = row.split_first_chunk::<3>()?;
+    let (pairs, remainder) = rest.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let filters: Vec<_> = pairs
+        .iter()
+        .map(|&[total, covered]| Membership { total, covered })
+        .collect();
+    let bounds = covered_overlap(keys, subset, common, &filters)?;
+    Some(format!("{} {}", bounds.start(), bounds.end()))
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     let model = if args.next_if(|a| a == "--equality").is_some() {
         equality
+    } else if args.next_if(|a| a == "--covered").is_some() {
+        covered
     } else {
         estimate
     };
@@ -69,7 +89,14 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{equality, estimate};
+    use super::{covered, equality, estimate};
+
+    #[test]
+    fn covered_inputs_require_complete_pairs_and_one_common_frame() {
+        assert_eq!(covered(&[10, 6, 1, 5, 2, 6, 3]).as_deref(), Some("3 4"));
+        assert_eq!(covered(&[10, 6, 1, 5, 2, 6]), None);
+        assert_eq!(covered(&[10, 6, 3, 5, 2, 6, 3]), None);
+    }
 
     #[test]
     fn equality_inputs_preserve_token_width_and_arity() {

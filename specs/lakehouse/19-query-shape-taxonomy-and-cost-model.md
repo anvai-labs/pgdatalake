@@ -1133,6 +1133,15 @@ and 32 matches. Keep the feasible interval and test joint evidence
 before proposing point estimates. These execution-time observations
 cannot retroactively inform a cached generic plan.
 
+The [common-subset control](modules/fixtures/tpcds-hotspots/stock-grouped-joint.md)
+resolved all eight synthetic cross-output cases at full coverage.
+Partial coverage left wide intervals on six SF1 and SF10 populations.
+Price the cost of obtaining aligned evidence independently. The next
+shadow gate is capture from an already required pass with a host
+budget, followed by sensitivity checks across the entire feasible
+interval. Abstain if the choice changes. No additional profile scans
+or planner overrides are enabled.
+
 Next, check a representative distribution of prepared statement lifetimes,
 early conflicts, plan origins and cache states in shadow. Compare total
 elapsed time and API attempts at matched results. Include verification

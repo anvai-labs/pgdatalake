@@ -177,6 +177,21 @@ each notice. The fixture discards it when extracting the plan. The
 receipt contains no timings, cloud resource shape or rates. No speedup,
 request savings or cost comparison follows.
 
+### Joint membership control
+
+The [paired scope control](fixtures/tpcds-hotspots/stock-grouped-joint.md)
+adds a common key frame to the two independent observations above.
+Only the fixture can certify the dense key positions and independent
+unary predicates. Equal lengths, equal counts or repeated scan order
+cannot establish key identity. A shorter mask cannot certify absence
+beyond its coverage. Keep membership local to authorized execution and
+discard it on scope change. Only numerical counts enter
+[06f](06f-portable-planning.md#joint-evidence-on-a-common-subset).
+The separate profile passes add object requests. Before any serving
+proposal, prove capture during already required work, bounded memory
+and lifetime, zero extra planning reads, and abstention when coverage
+cannot distinguish the candidate costs.
+
 ### From scan evidence to repeated work
 
 The [offline test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)

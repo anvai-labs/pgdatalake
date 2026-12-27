@@ -146,6 +146,29 @@ model. Maintain the last observed equality result as a separate benchmark
 under identical authorized scope. Exclude it from model inputs and keep
 the native planner estimate for comparison.
 
+### Joint evidence on a common subset
+
+The offline `covered_overlap` function in
+[grouped_keys](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/grouped_keys.rs)
+accepts exact key counts for two or more predicates on one frame.
+Require at most one qualifying row per reference per key, strict
+equality on the same non-null key and complete marginal counts. The
+[host](08f-shadow-estimates.md#joint-membership-control) certifies an
+identical subset across all filters. Each input gives total and subset
+membership. The host also supplies the common count on that subset.
+The kernel sees no masks, expressions, identifiers or raw keys.
+
+For a population of size N with counts m, the intersection lies between
+`max(0, N - sum(N - m))` and `min(m)`. Validate the supplied common count
+against these limits on the covered subset. Apply the same bounds to
+the remaining population with the covered counts subtracted. Add the
+known intersection once. Reject inconsistent totals even after finding
+a zero. The implementation uses constant scratch space and linear work
+in reference count. [Exhaustive tests](../../../src/backend/access/lakehouse/core/anvai-io-plan/tests/grouped_joint.rs)
+check both endpoints on all completions of a four-key, three-filter frame.
+The result bounds qualifying keys before residuals. It offers no authority
+to prune, rewrite or choose a serving plan.
+
 ### Strict equality filters on grouped outputs
 
 The offline `equality_overlap` calculation takes a complete producer
