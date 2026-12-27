@@ -83,9 +83,22 @@ The scheduled drift report never advances the baseline.
 
 The `stock-package` workflow builds the stock package image with the
 image's own toolchain, runs the container quickstart, restarts it on its
-kept volumes, and installs the collected tarball on a plain PostgreSQL
-image. It publishes nothing and its third-party images are pinned by
-digest in the compose file.
+kept volumes and collects the package files, for each of PostgreSQL 17,
+18 and 19 (the `quickstart (pg<major>)` jobs). It keeps the files with
+the run for seven days; the `verify-artifacts (pg<major>)` jobs download
+them on a clean runner, check the tarball and the source archive against
+`SHA256SUMS`, compare the two notices files with the copies in the
+tarball and install the tarball on a plain PostgreSQL image of the same
+major. Both sets of jobs take their majors from one list, which the
+script prints after its strict read of `stock/docker/pg-images` (a line it
+cannot read, a major named twice or a missing one fails the run;
+`scripts/test_stock_package.py` holds the cases and runs them under `sh`,
+`dash` and `bash`, whichever are installed), and the leg for 19 exports
+nothing, as the README's default quickstart does. The `quickstart` check
+passes only when that list was read and every job of both sets passed. It
+publishes nothing and its third-party images are pinned by digest: the
+PostgreSQL bases in `stock/docker/pg-images`, the others in the compose
+file.
 
 Include both sides of the C and Rust interface in the Rust inputs.
 Select C sources and headers under `src/backend/access/lakehouse` and

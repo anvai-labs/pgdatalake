@@ -190,6 +190,34 @@ cuts. Report missing arms. Keep defaults unchanged.
    cardinality correction. Compare bounded range concurrency on identical
    row-group coverage to isolate its latency benefit and verify request cost.
 
+### First offline comparison
+
+The [offline probe](../../../scripts/perf/join_strata.py) takes
+already filtered, replayable integer key vectors, one per probe file,
+and one complete build vector. The caller must verify both inputs
+including authorization, file coverage, predicates, types and NULL
+semantics. Match both table, snapshot, field and predicate identities.
+Keep ordering and seed with the fixture. Reject a combined row count
+over the caller's limit.
+
+For strict inner equality, count occurrences of each non-NULL build
+key. Sample probe positions uniformly without replacement within
+each file up to the per-file cap. Scale sampled matches, including
+build multiplicity, by that file's row count divided by its sample
+size. Sum across nonempty files. Observed matches give a lower bound.
+Add unseen rows times the largest build frequency for an upper
+bound. These are deterministic bounds. If the sample misses but the
+upper bound is positive, decline. Compute exact pairs separately.
+
+The clustered test puts twenty misses and eighty hits in separate
+files. Two sampled keys per file and a duplicated matching build
+key give 160 estimated and exact pairs. The first four rows miss all
+matches. This control tests weighting only. The helper validates
+all keys and reads them for truth. Sample counts imply no physical
+read savings. Gate 1 still needs real pinned coverage, refresh and
+sample bytes, uncertainty and cost amortization. No PostgreSQL
+planner consumes this result.
+
 [Previous hotspot findings](08c-tpcds-hotspots.md) ·
 [Planner evidence gates](../19-query-shape-taxonomy-and-cost-model.md#7-exit-criteria-per-layer) ·
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)

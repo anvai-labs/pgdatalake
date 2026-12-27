@@ -192,6 +192,18 @@ proposal, prove capture during already required work, bounded memory
 and lifetime, zero extra planning reads, and abstention when coverage
 cannot distinguish the candidate costs.
 
+The [PG19 pass observer](fixtures/tpcds-hotspots/stock-grouped-pass.md)
+collects membership during two already required executions. It is an
+isolated test module. The host consumes masks only after successful
+execution and validates them against the complete consumer counts
+before reuse. Disabled capture provides no masks. Four arms matched
+on result multisets, plan signatures and statement request totals.
+Capture added no origin requests in this fixture. Planner requests
+already present in the control still count. A serving implementation
+would need an independently verified key mapping, authorization and
+pin rechecks, bounded accounting across concurrent statements, and
+measured capture overhead.
+
 ### From scan evidence to repeated work
 
 The [offline test](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/grouped_scan.rs)

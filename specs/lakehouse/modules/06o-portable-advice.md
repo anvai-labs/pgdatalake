@@ -35,7 +35,7 @@
      compares two equally costed dynamic FDW projections with distinct
      physical sizes against Parquet metadata. Check filter columns,
      duplicate references, plans, results and origin requests.
-3. [ ] Consume eligible facts in a PostgreSQL shadow experiment.
+3. [x] Consume eligible facts in a PostgreSQL shadow experiment.
    Use the getter on an existing head. Include a case where planner
    rows exceed the ceiling. Record abstention when the bound cannot
    help. An upper bound alone cannot raise a low estimate. Keep Q4
@@ -64,13 +64,13 @@
    workloads for transfer checks after freezing the model.
    The [pinned pilot](fixtures/sf10-shapes.md#pinned-projection-pilot)
    separates projected bytes from observed origin traffic on files
-   18 and 28. Their date join errors remain. Keep step 3 open for
-   probe calibration and qualification against held-out cases.
+   18 and 28. Their date join errors remain. Keep probe calibration
+   and held-out qualification open outside the bounded experiment.
    Optional plan capture now retains the metered EXPLAIN for each
    connection mode. Sweep and index tests check nested scans, source
    validation, SQL identity and missing plans. The untimed stock PG19
    check indexed 103 statements per mode with simulated meters.
-   Fresh SF10 inventory and held-out qualification remain open.
+   The stock test alone supplies no SF10 or held-out qualification.
 
 [demand]: fixtures/pg19-scan-shadow.md#repeat-demand
 
@@ -82,6 +82,39 @@ Record tests and status with each implementation change. These steps
 do not gate R1 or R2. Python and ProximaDB adapter changes wait for
 separate restarts and consumer pins. Neither a portable type nor a
 fixture constitutes qualification of an engine.
+
+## Exit from the scan experiment
+
+**2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require
+matched inventories, unchanged plans and typed results across message
+levels, equal observed planning reads, and comparison of a score frozen
+before execution with measured work. The ceiling, width and repeat
+controls above cover abstention, both score directions and buffering.
+
+For each file the sum of projected column sizes was within 1% of
+execution body bytes, using body bytes as the denominator. They count
+different things. The host page term was identical across the files.
+The differing projections do not repair the date join estimates.
+Propose no page-term change. Zero and one result rows give little
+coverage. Probe calibration, held-out cases and all 08d promotion
+requirements stay open. The timed sweep and transfer studies are on
+hold. No selector, serving hook or default change.
+
+## Offline join work
+
+Start [08d gate 1](08d-join-cardinality.md#implementation-gates)
+only. The [planning inventory][plans] found candidate edges in 87
+statements. Reusing a backend changed planning reads but none of the
+103 plan trees. No execution results were collected.
+
+[plans]: fixtures/sf10-shapes.md#planning-inventory-for-offline-join-work
+
+The [first comparison](../../../scripts/perf/join_strata.py)
+tests whether sampling each file can catch matches a prefix misses.
+[Tests](../../../scripts/perf/test_join_strata.py) cover clusters,
+unequal weights, duplicates, NULL, sparse overlap and refusal.
+The historical catalog-sales declines remain unresolved. Require
+pinned per-file keys and complete build domains before judging them.
 
 ## Cumulative work arithmetic
 
@@ -151,6 +184,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-27. Separate the scan experiment from promotion. The owner
+closed the two-case check because changing the page term cannot
+correct join rows. Probe calibration and holdouts still gate promotion.
 
 2026-12-27. Replace the two temporary I/O fields in `Work` with a
 decoded row count. Scan observations can report decoded rows directly.

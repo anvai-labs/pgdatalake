@@ -241,6 +241,14 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-27 · Offline join estimates.** The owner closed the
+[bounded scan experiment](modules/06o-portable-advice.md)
+on two SF10 files and resumed only
+[08d gate 1](modules/08d-join-cardinality.md#implementation-gates).
+Compare file samples with bounded exact counts offline. Keep gate 2
+integration, the timed sweep, the spec 19 selector and other frozen
+work on hold. This does not change release criteria.
+
 **2026-12-27 · Scan evidence.** The revised scope follows
 [06o](modules/06o-portable-advice.md) in three steps. Archive the Q4
 diagnostic, add one read-only evidence type under 06l and 08d, then
@@ -483,6 +491,10 @@ is a statement about those sources.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-27. The two pinned scan cases close the bounded shadow check.
+Projection separated byte demand but left the date join errors.
+The owner chose offline gate 1 next. Qualification stays separate.
 
 2026-12-27. Narrow the same-day restart in #687. Scan evidence can
 cross hosts. Join decisions depend on host plans, and new adapter

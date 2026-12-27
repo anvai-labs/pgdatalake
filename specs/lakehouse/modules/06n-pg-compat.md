@@ -143,7 +143,10 @@ The 17 and 18 builds of that run have no ICU, and CI's lanes for 17 and
 18 are built without ICU and without assertions. The second review of
 the change built 17.12 with ICU and reported that
 `text-order-pushdown-check.py --require-icu` passed there; no lane
-repeats that run.
+repeats that run. The `stock-package` workflow builds the package against
+the official images of 17 and 18, which are built with ICU, and loads it
+there, and runs only the quickstart's append and read on them
+([testing](../10-testing.md)).
 
 The PostgreSQL 18 evidence follows.
 

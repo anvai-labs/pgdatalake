@@ -29,5 +29,65 @@ The [joint control](fixtures/tpcds-hotspots/stock-grouped-joint.md)
 accounts separately for extra profile reads. Do not acquire those
 profiles in a serving planner. Reuse the existing scan contract and
 keep key membership private to the authorized host.
+The [existing-pass control](fixtures/tpcds-hotspots/stock-grouped-pass.md)
+observed two PostgreSQL CTE scans without extra object requests on the
+synthetic pins. The host keeps the bitmaps and evaluates each feasible
+positive row count on a separate indexed lookup. A buffered consumer
+is still distinct from a physical scan. Probe costs, real key mapping
+and memory pressure remain open.
 [Serving qualification](08d-join-cardinality.md#implementation-gates)
 remains open.
+
+## Sparse keys under a fixed memory budget
+
+**2026-12-27 · Offline host control.** The [sparse replay](../../../scripts/perf/grouped_sparse.py)
+replaces the dense positions of the [existing-pass control](fixtures/tpcds-hotspots/stock-grouped-pass.md)
+with signed 64-bit keys. It simulates four filtered streams from two
+executions of one authorized, immutable producer. Require two different
+values for each of two distinct outputs, complete counts, strict
+equality on a unique non-null key and the same separability and scope
+checks as [06f](06f-portable-planning.md#joint-evidence-on-a-common-subset).
+The host certifies stream identity, uniqueness and completion. Count
+checks alone cannot detect a substituted stream or every duplicate
+among discarded keys. Without those proofs decline the observation.
+
+Each nine-byte slot retains the smallest signed key routed there and
+four membership bits in one byte. CRC32 routes keys. Compare the full
+key before combining bits. A final winner could never have lost an
+earlier comparison, so its history is complete regardless of stream
+order. Growing the fixed budget between replays splits one bucket per
+additional slot using linear hashing. Every prior winner survives.
+Freeze the budget within a replay. Count all other keys as unknown,
+including collision losers. Never extrapolate from the winners.
+
+The host clears its scratch on return or stream failure. Scratch
+excludes fixed counters, interpreter overhead and synthetic inputs.
+Work is linear in the passing rows plus the slot count. Only counts
+enter the existing Rust calculation. No new portable fields, raw key
+telemetry, PostgreSQL hooks or serving decisions.
+
+### Offline results
+
+Run `python3 -BS scripts/perf/grouped_sparse.py` with the offline
+Rust workspace available. The [receipt](fixtures/tpcds-hotspots/grouped-sparse.json)
+records both crossed holdouts per case. Each vector gives the group
+count, covered count, covered intersection, then total and covered
+passes for each side. The [tests](../../../scripts/perf/test_grouped_sparse.py)
+replay the arithmetic independently and check collisions, interruption,
+scope changes, budget growth and every two-output assignment on three keys.
+
+| Passing keys per filter out of 4,096 | Exact intersections | Bounds at 2 KiB | Bounds at 36 KiB |
+|---|---|---|---|
+| 2,048 and 64 | 32, 32 | 2–61, 2–62 | 16–40, 20–42 |
+| 1,024 and 64 | 32, 0 | 4–59, 0–58 | 24–35, 0–16 |
+| 64 and 64 | 32, 0 | 22–40, 0–18 | 32–32, 0–1 |
+
+All 30 intervals contained the exact answer. With no slots every
+interval was 0–64. The first two cases reproduce the prior synthetic
+distributions. Keep dense bitmaps when the host already proves a cheap
+dense mapping. Their 2 KiB logical payload covered every position.
+Even one slot per group can leave collisions for sparse keys. The third
+case shows where low pass counts help. Budget by the authorized host's
+available memory and the uncertainty that remains. Do not use these
+fixture sizes as planner thresholds. Real distributions, acquisition
+cost, CPU, latency and peak process memory remain unmeasured.
