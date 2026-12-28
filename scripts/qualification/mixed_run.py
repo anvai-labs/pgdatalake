@@ -103,11 +103,18 @@ The lake reader is this file run with --lake-keys by a Python that has
 PyIceberg and can reach the object store: --lake-python names the command
 (default: this interpreter). With the fixture stack the store's endpoint is
 the one inside the stack's network, so the command is usually a container
-run on that network with this file mounted at the same path. The same
-command runs the file with --lake-counts at every row check. A reader that
-gives no answer is ended after ten minutes (an hour for the last read) and
-made again, twice; what it started outside its own process, a container for
-one, is then not ended by the script.
+run on that network with this file mounted at the same path; a container's
+input must be open (`docker run -i`) for the reader to be asked. The same
+command runs the file with --lake-counts at every row check. The reader is
+asked on its input, so the store's key is on no command line, where other
+processes would read it, and the message of a read that did not answer
+repeats none of it. The key is the fixture stack's public pair, or the two
+named in the environment by MIXRUN_S3_ACCESS_KEY_ID and
+MIXRUN_S3_SECRET_ACCESS_KEY: it is the argument of no option, and it
+reaches the server through psql's input. A reader that gives no answer is
+ended after ten minutes (an hour for the last read) and made again, twice;
+what it started outside its own process, a container for one, is then not
+ended by the script.
 
 It creates remote tables mixrun.t0..tN (and the namespace if absent), local
 tables mix_run_t0..tN, the wrapper mixrun_wrapper with its server, and the
@@ -771,7 +778,33 @@ def side_of(pairs):
             "wrong_values": wrong, "rows": len(pairs), "checksum": checksum(pairs)}
 
 
+# ---- the store's key: on no command line ----
+
+KEY_VARIABLES = ("MIXRUN_S3_ACCESS_KEY_ID", "MIXRUN_S3_SECRET_ACCESS_KEY")
+FIXTURE_KEY = ("lakehouse-test", "lakehouse-test-password")   # public, in the fixture
+
+
+def store_key(environ):
+    """(access key id, secret key) of the store: the fixture stack's public
+    pair, or the two the environment names. One named alone, or named
+    without a value, refuses the run before it has made anything."""
+    named = [environ.get(name) for name in KEY_VARIABLES]
+    if named == [None, None]:
+        return FIXTURE_KEY
+    if not all(named):
+        raise SystemExit("refused: name the store's key with both"
+                         f" {KEY_VARIABLES[0]} and {KEY_VARIABLES[1]}, each with a"
+                         " value, or with neither")
+    return tuple(named)
+
+
 # ---- the lake reader: this file, run by a Python that has PyIceberg ----
+
+def lake_request():
+    """What the run asked of the lake reader, {"properties", "tables"}: JSON
+    on its input, so that the store's key is on no command line."""
+    return json.loads(sys.stdin.read())
+
 
 def store_properties(properties):
     """What the lake reader needs to open files with the store's own keys.
@@ -803,9 +836,9 @@ def manifest_lengths(table):
     return [m.manifest_length for m in current.manifests(table.io)]
 
 
-def lake_keys(argv):
+def lake_keys():
     """Prints, as JSON, a side for each named remote table."""
-    spec = json.loads(argv[0])
+    spec = lake_request()
     from pyiceberg.catalog import load_catalog      # only this mode needs it
     catalog = load_catalog("mixrun", **spec["properties"])
     out = {}
@@ -827,11 +860,11 @@ def lake_keys(argv):
     return 0
 
 
-def lake_counts_of(argv):
+def lake_counts_of():
     """Prints, as JSON, the current snapshot's count of manifests and their
     bytes for each named remote table. A table that cannot be counted is an
     error, where lake_keys leaves a blank: the run judges these counts."""
-    spec = json.loads(argv[0])
+    spec = lake_request()
     from pyiceberg.catalog import load_catalog      # only this mode needs it
     catalog = load_catalog("mixrun", **spec["properties"])
     out = {}
@@ -845,8 +878,8 @@ def lake_counts_of(argv):
 def read_lake(command, properties, names):
     """Runs the lake reader; a dict of sides, or raises RuntimeError."""
     spec = json.dumps({"properties": properties, "tables": names})
-    done = subprocess.run(command + [os.path.abspath(__file__), "--lake-keys", spec],
-                          capture_output=True, text=True, timeout=3600)
+    done = subprocess.run(command + [os.path.abspath(__file__), "--lake-keys"],
+                          input=spec, capture_output=True, text=True, timeout=3600)
     if done.returncode != 0:
         raise RuntimeError("the lake reader failed: " + done.stderr.strip()[-400:])
     out = json.loads(done.stdout)
@@ -859,9 +892,9 @@ def lake_counts(command, properties, names):
     """{table: {"manifests", "manifest_bytes"}} of the current snapshots, by
     the lake reader; raises RuntimeError."""
     spec = json.dumps({"properties": properties, "tables": names})
-    script = [os.path.abspath(__file__), "--lake-counts", spec]
-    done = subprocess.run(command + script, capture_output=True, text=True,
-                          timeout=LAKE_COUNT_TIMEOUT_S)
+    script = [os.path.abspath(__file__), "--lake-counts"]
+    done = subprocess.run(command + script, input=spec, capture_output=True,
+                          text=True, timeout=LAKE_COUNT_TIMEOUT_S)
     if done.returncode != 0:
         raise RuntimeError("the lake reader failed: " + done.stderr.strip()[-400:])
     return json.loads(done.stdout)
@@ -1087,9 +1120,9 @@ def drop_remote(uri, prefix, names, drop_namespace):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--lake-keys"]:
-        return lake_keys(argv[1:])
+        return lake_keys()
     if argv[:1] == ["--lake-counts"]:
-        return lake_counts_of(argv[1:])
+        return lake_counts_of()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--duration", type=int, default=24 * 3600,
                     help="seconds of inserting (default 86400; the trial passes 3600)")
@@ -1112,10 +1145,6 @@ def main(argv=None):
     ap.add_argument("--catalog", default="http://localhost:8181/catalog")
     ap.add_argument("--s3", default="http://localhost:9000")
     ap.add_argument("--warehouse", default="smoke")
-    ap.add_argument("--s3-access-key", default="lakehouse-test",
-                    help="the fixture stack's synthetic key")
-    ap.add_argument("--s3-secret-key", default="lakehouse-test-password",
-                    help="the fixture stack's synthetic secret")
     ap.add_argument("--lake-python", default=sys.executable,
                     help="the command that runs this file as the lake reader: a"
                          " Python with PyIceberg that can reach the store")
@@ -1136,6 +1165,7 @@ def main(argv=None):
                                       " .progress file beside it is rewritten at"
                                       " every row check")
     args = ap.parse_args(argv)
+    access_key, secret_key = store_key(os.environ)
     table_delay = delay_option(args.delay)
 
     db = Sql(args.psql, args.dbname)
@@ -1187,8 +1217,8 @@ def main(argv=None):
     ceilings = {name: ledger_ceiling(rate, bound_s, args.sample_interval)
                 for name, rate in per_table_rate.items()}
     properties = {"type": "rest", "uri": args.catalog, "warehouse": args.warehouse,
-                  "s3.endpoint": args.s3, "s3.access-key-id": args.s3_access_key,
-                  "s3.secret-access-key": args.s3_secret_key}
+                  "s3.endpoint": args.s3, "s3.access-key-id": access_key,
+                  "s3.secret-access-key": secret_key}
     for item in args.lake_property:
         name, _, value = item.partition("=")
         properties[name] = value
@@ -1210,8 +1240,7 @@ def main(argv=None):
                              f" tables (manifests): {err}")
         if sorted(empty) != sorted(names) or any(s["rows"] for s in empty.values()):
             raise SystemExit("the lake reader did not return the new tables empty")
-        ddl = [run_ddl(args.catalog, args.warehouse, args.s3,
-                        args.s3_access_key, args.s3_secret_key)]
+        ddl = [run_ddl(args.catalog, args.warehouse, args.s3, access_key, secret_key)]
         for name in names:
             ddl.append(table_ddl(local[name], f"{NAMESPACE}.{name}", SERVER, args.delay))
         db.run("".join(ddl))

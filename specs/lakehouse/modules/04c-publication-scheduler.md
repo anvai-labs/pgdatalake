@@ -704,9 +704,16 @@ preloads the library and names the database in
 `lakehouse.publish_database`; the script refuses a database that has the
 reader alone. `--lake-python` names a Python with PyIceberg that can reach
 the store: it runs the same file as the lake reader, which opens the files
-with the store's own keys and not through the catalog's signer. A last read
-or a count that gives no answer is made again, three times in all. One that
-never came fails the run, and the tries are counted in the receipt.
+with the store's own keys and not through the catalog's signer. The reader
+takes what it is asked, the store's key included, from its input and never
+from its command line: no other process reads the key there, and a read
+that did not answer repeats none of it in its message. A key that is not
+the fixture's public pair comes from the environment,
+`MIXRUN_S3_ACCESS_KEY_ID` and `MIXRUN_S3_SECRET_ACCESS_KEY`, both or
+neither; the script has no option for it, and the server is given it
+through psql's input. A last read or a count that gives no answer is made
+again, three times in all. One that never came fails the run, and the tries
+are counted in the receipt.
 
 ## Acceptance cases
 

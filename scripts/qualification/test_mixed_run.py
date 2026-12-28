@@ -1,5 +1,7 @@
 """Unit tests for the pure parts of the R2 mixed run. No server is needed."""
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 import mixed_run
 
@@ -20,9 +23,9 @@ from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
 from mixed_run import (LOCAL_PREFIX, RECORD, WRONG_SQL, Sql, judge_threads,
                        run_ddl, run_guarded, verdict_parts)
 from mixed_run import (extension_refusal, extensions_of, judge_manifests,
-                       lake_counts, manifest_bound, manifest_report,
-                       read_lake_patiently, rewrite_statement, store_properties,
-                       table_ddl)
+                       lake_counts, manifest_bound, manifest_report, read_lake,
+                       read_lake_patiently, rewrite_statement, store_key,
+                       store_properties, table_ddl)
 from mixed_run import (NOT_EXERCISED, NOT_READ, REWRITE_STEPS, ages_by_window,
                        commits_per_minute, median, metadata_facts,
                        publish_points, rewrite_step, segments_per_publish,
@@ -107,7 +110,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(report["t1"], {"samples": 0})
 
     def test_the_lake_counts_come_from_the_reader_command(self):
-        reader = ("import json, sys; spec = json.loads(sys.argv[-1]);"
+        reader = ("import json, sys; spec = json.loads(sys.stdin.read());"
                   " assert spec == {'properties': {'type': 'rest'}, 'tables': ['t0']}, spec;"
                   " print(json.dumps({'t0': {'manifests': 3, 'manifest_bytes': 300}}))")
         self.assertEqual(lake_counts([sys.executable, "-c", reader], {"type": "rest"}, ["t0"]),
@@ -148,6 +151,75 @@ class LakeReaderTests(unittest.TestCase):
     def test_a_region_that_was_given_stays(self):
         self.assertEqual(store_properties({"s3.region": "eu-west-1"})["s3.region"],
                          "eu-west-1")
+
+    def test_the_reader_is_asked_on_its_input_and_on_no_command_line(self):
+        # a reader that shows how it was asked: its arguments and its input
+        shown = ("import json, sys; argv, asked = sys.argv[1:], sys.stdin.read();"
+                 " out = {'argv': argv, 'input': asked, 'writers': {}};"
+                 " print(json.dumps({'t0': out} if argv[-1] == '--lake-keys' else out))")
+        properties = {"type": "rest", "s3.access-key-id": "GKshown",
+                      "s3.secret-access-key": "not-on-a-command-line"}
+        command = [sys.executable, "-c", shown]
+        for answer, mode in ((lake_counts(command, properties, ["t0"]), "--lake-counts"),
+                             (read_lake(command, properties, ["t0"])["t0"], "--lake-keys")):
+            self.assertEqual(answer["argv"], [os.path.abspath(mixed_run.__file__), mode])
+            self.assertEqual(json.loads(answer["input"]),
+                             {"properties": properties, "tables": ["t0"]})
+
+    def test_the_reader_s_two_modes_are_entered_with_a_request_on_the_input(self):
+        # the run enters the reader through main with one mode and its input;
+        # PyIceberg is not installed here, so a table with no snapshot stands in
+        rows = mock.Mock()
+        rows.column.return_value.to_pylist.return_value = []
+        table = mock.Mock(metadata=mock.Mock(location="s3://w/t0", snapshots=[]))
+        table.current_snapshot.return_value = None
+        table.scan.return_value.to_arrow.return_value = rows
+        catalog = mock.Mock()
+        catalog.load_table.return_value = table
+        stubs = {"pyiceberg": mock.Mock(__path__=[]),
+                 "pyiceberg.catalog": mock.Mock(load_catalog=mock.Mock(return_value=catalog)),
+                 "pyiceberg.io": mock.Mock(load_file_io=mock.Mock(return_value=None))}
+        request = json.dumps({"properties": {"type": "rest"}, "tables": ["t0"]})
+        for mode, more in (("--lake-counts", {}), ("--lake-keys", {"rows": 0})):
+            with self.subTest(mode=mode), mock.patch.dict(sys.modules, stubs), \
+                    mock.patch("sys.stdin", io.StringIO(request)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                code = mixed_run.main([mode])
+            side = json.loads(out.getvalue())["t0"]
+            expected = {"manifests": 0, "manifest_bytes": 0, **more}
+            self.assertEqual((code, {name: side[name] for name in expected}),
+                             (0, expected))
+
+    def test_a_read_that_did_not_answer_says_nothing_of_the_key(self):
+        # the message of such a read is written into the run's record
+        def never(command, **options):
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        properties = {"s3.access-key-id": "GKshown",
+                      "s3.secret-access-key": "not-on-a-command-line"}
+        said = []
+        for read in (lambda: lake_counts([sys.executable], properties, ["t0"]),
+                     lambda: read_lake([sys.executable], properties, ["t0"])):
+            with mock.patch.object(mixed_run.subprocess, "run", never):
+                found, failed = read_lake_patiently(
+                    read, said.append, lambda seconds: None, "a read")
+            self.assertEqual((found, failed), ({}, 3))
+        self.assertEqual(len(said), 6)
+        for text in said:
+            self.assertIn("a read failed: Command '[", text)
+            self.assertNotIn("GKshown", text)
+            self.assertNotIn("not-on-a-command-line", text)
+
+    def test_the_store_key_is_the_fixture_s_unless_the_environment_names_one(self):
+        self.assertEqual(store_key({}), ("lakehouse-test", "lakehouse-test-password"))
+        self.assertEqual(store_key({"MIXRUN_S3_ACCESS_KEY_ID": "GKenv",
+                                    "MIXRUN_S3_SECRET_ACCESS_KEY": "s3cret"}),
+                         ("GKenv", "s3cret"))
+        for half in ({"MIXRUN_S3_ACCESS_KEY_ID": "GKenv"},
+                     {"MIXRUN_S3_SECRET_ACCESS_KEY": "s3cret"},
+                     {"MIXRUN_S3_ACCESS_KEY_ID": "", "MIXRUN_S3_SECRET_ACCESS_KEY": "s"}):
+            with self.assertRaisesRegex(SystemExit, "both MIXRUN_S3_ACCESS_KEY_ID and"
+                                        " MIXRUN_S3_SECRET_ACCESS_KEY"):
+                store_key(half)
 
     def test_a_failed_read_is_made_again_and_said(self):
         answers, said, slept = [RuntimeError("one"), OSError("two"), {"t0": 1}], [], []
