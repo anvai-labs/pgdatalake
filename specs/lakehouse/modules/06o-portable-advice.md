@@ -14,6 +14,12 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+The proposed [PostgreSQL batch aggregates][batch] consume authorized
+batches in the host. Their design leaves the scan evidence and join
+gates below unchanged.
+
+[batch]: 06q-postgres-batch-aggregates.md
+
 ## Delivery order
 
 1. [x] [Q4 fixture](fixtures/q4-consumers.md). Establish where the

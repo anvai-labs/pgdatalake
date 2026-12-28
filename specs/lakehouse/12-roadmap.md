@@ -428,9 +428,10 @@ extension's warm elapsed time to DuckDB's on the same pinned data and
 hardware. The way to reach it is to aggregate decoded batches in the
 PostgreSQL adapter, starting with `count` and checked integer `sum` as
 [spec 16](16-release-reassessment-and-scale.md#execution-design-for-the-next-milestone)
-proposes, and not to add a rewrite per query. No number is set yet: the
-target ratio is set from the first pinned measurement after batch
-aggregation lands, and its design gets a module brief before any code.
+proposes. Keep this independent of query identity. The
+[module brief](modules/06q-postgres-batch-aggregates.md) sets out the
+design and the profiles required before code. Set the target ratio
+from the first pinned measurement after batch aggregation lands.
 
 ## Milestone status
 
