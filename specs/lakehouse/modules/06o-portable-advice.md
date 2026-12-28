@@ -89,6 +89,12 @@ do not gate R1 or R2. Python and ProximaDB adapter changes wait for
 separate restarts and consumer pins. Neither a portable type nor a
 fixture constitutes qualification of an engine.
 
+At each consumer pin, [verify both routes][routes] from that client
+before comparing scan evidence. Record catalog lookup and projected
+data access separately. Keep the existing restart requirements.
+
+[routes]: 06b-scoped-read-handoff.md#catalog-and-storage-routes
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

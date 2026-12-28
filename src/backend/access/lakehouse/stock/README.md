@@ -162,6 +162,14 @@ CREATE FOREIGN TABLE events_at_snapshot (id bigint) SERVER analytics
 SELECT id FROM events_at_snapshot ORDER BY id;
 ```
 
+If catalog lookup succeeds but a scan cannot open an object, check
+`s3_endpoint` from the PostgreSQL server. A name that resolves inside
+the catalog container can fail from the database or an embedded job.
+Verify the hostname, port and signing settings with a projected read
+at the same snapshot. See “Catalog and storage routes” in [06b][routes].
+
+[routes]: ../../../../../specs/lakehouse/modules/06b-scoped-read-handoff.md
+
 A catalog that takes an AWS Signature Version 4 signature in place of a bearer token is named by a signing region on the server, with the keys on the user mapping ([module 09](../../../../../specs/lakehouse/modules/09-cloud-profiles.md)). This has been run against a local origin that verifies each signature, not against AWS:
 
 ```sql
