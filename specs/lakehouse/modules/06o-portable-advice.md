@@ -102,6 +102,13 @@ needs its own consumer pin and qualification. Directory support
 requires a separate confinement proof. Keep the preferences wire,
 PostgreSQL checks and external consumer gates unchanged.
 
+The existing Rust Reader keeps the same bucket accessor on every
+target. An S3 root reports its bucket. Only Linux can also open
+a directory root, which reports none. On macOS the standalone
+Clippy command in the [Reader checks][lint06o] checks the build
+with just the S3 root variant. It qualifies no Python wheel.
+
+[lint06o]: reader-conformance.md#reader-dependency-check--2026-12-14
 [a06o]: 06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 [qt]: 06e-lake-io-transition.md#reader-delivery-tracker
 

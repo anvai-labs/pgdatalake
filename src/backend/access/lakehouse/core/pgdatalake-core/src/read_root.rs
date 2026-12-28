@@ -3,7 +3,9 @@
 //! This layer sits on storage alone. Planning, bindings, the reuse authority
 //! and publication checks all open objects through it, so it names none of
 //! them.
-use std::{fmt, sync::Arc, time::Duration};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+use std::{fmt, time::Duration};
 
 use crate::storage::{
     parse_location, Location, ReadInterrupt, S3Options, S3RequestMeter, StorageError, StorageIo,
@@ -163,6 +165,13 @@ impl ScopedReadRoot {
     }
 
     /// The bucket of an S3 root, or `None` for a directory.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Keep one signature across targets. Only Linux has directory roots."
+        )
+    )]
     pub(crate) fn bucket(&self) -> Option<&str> {
         match &self.backend {
             ReadBackend::S3 { bucket, .. } => Some(bucket),
@@ -486,8 +495,10 @@ mod tests {
 
     #[test]
     fn s3_roots_name_a_valid_bucket_and_a_canonical_prefix() {
-        for uri in ["s3://abc/t", "s3://a.b-9/ns/t"] {
-            assert_eq!(ScopedReadRoot::parse_s3(uri.into()).unwrap().uri(), uri);
+        for (uri, bucket) in [("s3://abc/t", "abc"), ("s3://a.b-9/ns/t", "a.b-9")] {
+            let root = ScopedReadRoot::parse_s3(uri.into()).unwrap();
+            assert_eq!(root.uri(), uri);
+            assert_eq!(root.bucket(), Some(bucket));
         }
         let long = format!("s3://{}/t", "a".repeat(64));
         for uri in [
@@ -793,7 +804,8 @@ mod local_attach_tests {
         fs::write(temp.path().join("part"), b"rows").unwrap();
         let open = |name: &str| fs::File::open(temp.path().join(name)).unwrap();
         let uri = "file:///warehouse/orders";
-        assert!(ScopedReadRoot::local(uri.into(), open("")).is_ok());
+        let root = ScopedReadRoot::local(uri.into(), open("")).unwrap();
+        assert_eq!(root.bucket(), None);
         for (uri, name) in [
             (uri, "part"),
             ("s3://warehouse/orders", ""),
