@@ -90,6 +90,7 @@ A table's values have two stores, and both are the table:
   by `lakehouse.set_table_option(table, name, value)` for `auto_publish`,
   `publish_max_delay` and `publish_target_bytes`. A NULL value resets one. It
   needs no core patch, so it is the store the stock managed package will use.
+  *(Superseded 2026-12-28: "will use"; it uses it since #745.)*
   The row also holds the writer settings (0.12 and 0.14, doc 02) and the table's
   `write_mode` (0.13,
   [spec 15 §3.7](../15-staged-writes-and-caching.md#37-where-a-tables-write-mode-comes-from-2026-12-27)).

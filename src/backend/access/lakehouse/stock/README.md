@@ -2,6 +2,8 @@
 
 This source-build preview targets Linux and an unmodified PostgreSQL 19, 18 (18.4 or later) or 17 (17.6 or later) installation with PGXS and server headers. PostgreSQL 18 omits the nested-loop guard, the join-count estimates and the table answers kept across statements, and checks stored table metadata in every statement (`lakehouse.validation_max_age` saves no request there); PostgreSQL 17 also omits the CTE pivot, the CTE predicate pushdown, grouped membership and the distinct refresh; [module 06n](../../../../../specs/lakehouse/modules/06n-pg-compat.md) lists the differences. The package artifacts and the container quickstart below exist for each of the three majors; PostgreSQL 19 is the default. It registers the `lakehouse` extension (version `0.1-fdw`), the `lakehouse_fdw` wrapper and `lakehouse.version()`. It uses the same Iceberg reader as the fork. Use a separate PostgreSQL installation prefix for the managed distribution, which has its own `lakehouse.control` and extension upgrade graph.
 
+**PostgreSQL 19 is the supported target.** PostgreSQL 17 (17.6 or later) and 18 (18.4 or later) are secondary: their packages are the reader alone, and they get fixes but no new features. "Reader" names the foreign data wrapper; on all three majors a foreign table that opts in with `writable 'true'` also takes `INSERT` and `COPY FROM`. Managed tables need PostgreSQL 19.
+
 ## Quickstart with containers
 
 With Docker and its compose plugin on an amd64 machine, from the repository root:
