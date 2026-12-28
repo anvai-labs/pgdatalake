@@ -114,11 +114,15 @@ class SampleCapTest(unittest.TestCase):
                             message="1..3 rounds (RULES §10)", stop=True)
 
     def test_reader_reuse_fixtures_refuse_four(self):
-        for script, args in (("reader-reuse-smoke.py", ("--receipt", "OUTPUT", "--arm", "paired", "--pairs", "4")),
-                             ("reader-reuse-smoke.py", ("--receipt", "OUTPUT", "--samples", "4")),
-                             ("reader-reuse-many-files.py", ("--receipt", "OUTPUT", "--pairs", "4"))):
-            with self.subTest(script=script, args=args):
-                self.refuse(f"src/test/lakehouse/fixtures/{script}", *args, message="invalid choice: 4")
+        for script, args, flag in (
+                ("reader-reuse-smoke.py", ("--arm", "paired"), "--pairs"),
+                ("reader-reuse-smoke.py", (), "--samples"),
+                ("reader-reuse-many-files.py", (), "--pairs")):
+            with self.subTest(script=script, flag=flag):
+                run = self.parse(f"src/test/lakehouse/fixtures/{script}", "--receipt", "OUTPUT", *args, flag, "4")
+                self.assertEqual(run.returncode, 2, run.stderr)
+                # argparse may quote the rejected integer.
+                self.assertRegex(run.stderr.splitlines()[-1], rf"argument {flag}: invalid choice: (?:4|'4')(?:\s|$)")
 
     def test_reader_reuse_fixtures_accept_three(self):
         # Three is accepted: parsing moves on and fails on the next, invalid

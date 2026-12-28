@@ -53,6 +53,12 @@ fixture* swapped. Revisit if Iceberg workloads hit SeaweedFS-specific gaps
 
 The `docs-sentinel` job runs `python3 src/test/lakehouse/test_contract_vectors.py -v` on pushes and PRs, including specification-only changes. It checks the internal consistency of the versioned examples. Provider, SQL and live-catalog tests exercise their implementation at the corresponding milestone.
 
+The [sample cap tests](../../scripts/perf/test_sample_caps.py) check
+the reader reuse fixtures at argument parsing. A request for four
+pairs or samples must fail with exit code 2 and leave no receipt.
+Check the option and rejected value in the error. Python versions
+can differ in whether they quote the value.
+
 **Pipeline map (2026-12-14)**
 
 ```text
