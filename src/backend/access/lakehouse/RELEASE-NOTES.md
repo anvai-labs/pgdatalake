@@ -14,7 +14,9 @@ describe each behaviour in full.
   the one `lakehouse.publish_database` names, and runs where the library is
   preloaded. `lakehouse.set_table_option(t, 'auto_publish', 'on')` in another
   database was accepted without a word, and the table's rows stayed in
-  PostgreSQL. It is still accepted, with a warning that names the setting. A
+  PostgreSQL. It is still accepted, with a warning that says why and what to
+  set. **A server has one publisher**: where it is for another database, naming
+  this one instead ends publication there, and the warning says so. A
   restore that sets the option again (`lakehouse.reattach_dumped_tables()`)
   warns too, once for each table. The table option
   (`WITH (auto_publish = on)`, `ALTER TABLE ... SET`) does not warn.

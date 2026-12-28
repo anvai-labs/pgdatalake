@@ -45,7 +45,7 @@ $$;
 -- lakehouse--0.10--0.11.sql, 2026-12-26; 0.12 with lakehouse--0.11--0.12.sql,
 -- 2026-12-26; 0.13 with lakehouse--0.12--0.13.sql, 2026-12-27; 0.14 with
 -- lakehouse--0.13--0.14.sql, 2026-12-27; 0.15 with lakehouse--0.14--0.15.sql,
--- 2026-12-27); bump it in
+-- 2026-12-27; 0.16 with lakehouse--0.15--0.16.sql, 2026-12-28); bump it in
 -- the same commit that adds
 -- lakehouse--<v>--<v+1>.sql. The "1.3x's newest objects" comments below name
 -- the experimental version that first carried them.

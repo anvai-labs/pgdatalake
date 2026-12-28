@@ -251,6 +251,15 @@ def crash_and_worker(pg):
     pg.is_("reader", WORKER, "none")
     turned = pg.psql("reader", off_on)
     assert turned.returncode == 0 and turned.stderr.count(NO_PUBLISHER) == 1, turned
+    assert "The server has no publisher." in turned.stderr and "start_publisher()" in turned.stderr, turned
+    pg.q("postgres", "ALTER SYSTEM SET lakehouse.publisher_enabled = off")
+    pg.stop()
+    pg.start()
+    turned = pg.psql("reader", off_on)
+    assert "HINT:  Set lakehouse.publisher_enabled = on" in turned.stderr, turned
+    pg.q("postgres", "ALTER SYSTEM RESET lakehouse.publisher_enabled")
+    pg.stop()
+    pg.start()
     pg.is_("reader", "SELECT lakehouse.start_publisher()", "t")
     pg.q("reader", "INSERT INTO staged VALUES (9002, 'started')")
     until("the started worker's publish", lambda: pg.q("reader", "SELECT max(id) FROM f_staged") == "9002")
@@ -262,7 +271,11 @@ def dump_and_restore(pg):
     dump = pg.run("pg_dump", "-d", "reader", "--exclude-table-data=public.cow", "--exclude-table-data=public.staged")
     pg.q("postgres", "CREATE DATABASE restored; CREATE DATABASE bare")
     pg.q("restored", dump)      # stops at the first error
-    pg.is_("restored", "SELECT lakehouse.reattach_dumped_tables()", "2")
+    until("the reader's worker", lambda: pg.q("reader", WORKER).startswith("reader "))
+    attached = pg.psql("restored", "SELECT lakehouse.reattach_dumped_tables()")
+    # the one publisher is another database's: say what moving it would end
+    assert attached.stdout.strip() == "2" and attached.stderr.count(NO_PUBLISHER) == 1 and \
+        'ends publication in "reader"' in attached.stderr, attached
     pg.is_("restored", "SELECT write_mode, publish_max_delay, auto_publish FROM lakehouse.managed_tables "
            "WHERE relid = 'staged'::regclass", "staged|5s|t")
     pg.q("restored", "SELECT lakehouse.adopt_base('staged')")
