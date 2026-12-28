@@ -460,7 +460,10 @@ and a parallel FDW pruning and cache matrix. q15 repeated an aggregate on
 a local heap fixture. q82 did not. The pinned SF10 rerun remains open.
 
 2026-12-13 UTC · [Comparison audit and local PG19 controls](modules/fixtures/sf10-gap/README.md)
-reproduce 99 timed pairs, 68 with equal counts and digests. The
+reproduce 99 historical PostgreSQL and DuckDB timing pairs, 68 with
+equal counts and digests. The December 27 [stock repeat][repeat] checks
+103 statements against native PostgreSQL, with substitute evidence for
+file 1. It does not update the archived timings. The
 [release sequence](modules/08c-tpcds-hotspots.md#sf10-release-sequence)
 requires native result checks and a fresh candidate run before claims.
 The local controls cover inner loops, catalog requests and temporary I/O.

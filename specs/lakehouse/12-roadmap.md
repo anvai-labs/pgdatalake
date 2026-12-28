@@ -249,6 +249,13 @@ scheduler, serving change or external adapter work follows.
 
 [arrival]: modules/06o-portable-advice.md#managed-refresh-replay
 
+**2026-12-28 UTC · Planning stop.** The owner closed experiments
+at #743. Retain the replay in test support. Before any restart,
+name the consumer and the specific decision it will change. Show
+why the proposed evidence can change that decision and define the
+exit before writing code. A prior experiment supplies no authority
+to extend the track. The owner must name the restart.
+
 **2026-12-28 UTC · Managed refresh shadow.** The owner authorized
 one local [managed comparison][refresh] after #737. Can a change in
 the staged overlay preserve the published contribution and change
@@ -516,7 +523,7 @@ require the other stock checks and release artifacts.
 |---|---|---|
 | `lakehouse` TableAM: `CREATE`, `ALTER`, `DROP` | Landed | `lakehouse.lakehouse_tableam_handler` is defined by the extension script. `DROP TABLE` takes its legacy ledger rows (#214). |
 | Write path: batch accumulator, Parquet writer, commit protocol with retry, own-writes overlay | Landed for staged append | Staged reads as published base plus unpublished delta under one snapshot (#164); `lakehouse.commit_retries` bounds every append commit (#229), except to a managed table with a published base, which is not retried (2026-12-26, [spec 15 §3.6](15-staged-writes-and-caching.md#36-update-delete-and-merge-on-a-staged-table-2026-12-26)); the writer's column-type check (#227); bounded staging for large appends (#239); the legacy publish's durable claim (#196; #150 is the issue that recorded the gap). |
-| `INSERT`, `UPDATE` (COW), `DELETE` (COW), `TRUNCATE`, `MERGE` | Partial | `INSERT`: staged append, and opt-in direct append on foreign tables (#223). `TRUNCATE`: transactional (#167). `UPDATE` and `DELETE` by COW: a separately qualified direct-COW profile (audit). One local v3 `DELETE` is captured in WAL behind a superuser setting (#140); the audit recorded its publication as open, and no later record of it was found. `MERGE`: no record found. |
+| Managed writes and `MERGE` | Partial | [Write evidence][m24] |
 | Managed type matrix, `NOT NULL`, defaults, schema evolution | Partial | A managed table's column layout is fixed once it has rows (#199). While a v3 tombstone is pending, the column changes that would change the capture source's schema are refused too (#219). Reads handle a file-absent optional column (#226) and an initial default (#273). The type matrix with partition transforms at the release revision has no receipt; the audit keeps write-mode qualifications specific to each path. |
 | **Gate** | Partial | The audit found the core join qualified on the fixture: WAL-backed capture, exact send admission, one-shot dispatch and lookup-only recovery survive the reply-loss drill, and the fixture covers held RR and RC cases. Of the evidence the gate names, no record was found of PyIceberg reading a managed table *(2026-12-22: a fixture has PyIceberg read a staged append after its publication, [staged-publish-check.sh](../../src/test/lakehouse/fixtures/staged-publish-check.sh); three merges of 2026-11-21, #15, #17 and #26, record live runs of it before the audit; no CI job ran it and no later receipt was found; 2026-12-23: the `fork-tests` CI job runs it, and its worker guard, which never fired, is corrected)*, of the write, read, update and read round trip, or of the [doc 10 §4](10-testing.md#4-property-based--adversarial) crash-point suite. Still open per the audit: portal retention, the production scheduler, the provider credential lifecycle, backlog and restart objectives, promoted-primary recovery and user-facing receipts. |
 
@@ -560,10 +567,40 @@ require the other stock checks and release artifacts.
 |---|---|---|
 | Compaction (binpack and sort), snapshot expiry, orphan-file removal, autovacuum integration, two-phase statistics | Partial | Pinned binpack replaces small files at a fenced snapshot (#308), as an explicit owner action, with receipts on the fork and the stock package. Shared emission, marker isolation and the owner file inventory have local qualification (#304). [Record](PROGRESS.md#writer-and-maintenance). Snapshot expiry, orphan-file removal and repair remain separate milestones ([retention status](modules/retention.md)). ANALYZE samples across the whole table (#235), and dynamic planner statistics are the default (#238, #275, #415). Autovacuum integration: no record found. |
 | `lakehouse.optimize` orchestrator with its analyze, plan and exec modes | Open | `lakehouse.rewrite_data_files` is defined by the extension script. `lakehouse.optimize` is designed in [08](08-maintenance.md) and is not. |
-| `pg_lakehouse` metadata views and `lakehouse.table_health` | Partial | `lakehouse.table_health` is defined by the extension script. The `pg_lakehouse` views are designed in [02](02-sql-surface.md); the script creates one view, `lakehouse.publication_binding_descriptors`. |
+| Metadata views and table health | Partial | [SQL evidence][m24] |
 | Glue catalog, native Nessie, REST profiles (Polaris, Unity, S3 Tables) | Open | Glue appears in local and emulated reader receipts (#343, #353), not as a qualified SQL catalog. The other profiles are proposals in the [provider matrix](modules/09b-catalog-integration-profiles.md). |
-| oss-fuzz metadata targets; performance gates measured and passing | Partial | The SF1 99-query qualification apparatus is banked (#115). At SF10, 68 of 99 timed pairs matched on counts and digests, and the pinned rerun is open. No record of an oss-fuzz target was found. |
+| oss-fuzz and performance gates | Partial | [SF10 evidence][m24] |
 | **Gate** | Open | The seven-day soak, the `small_files_pct` bound under load and the major-tier `optimize` proof have no record. The audit also lists cancellation and memory accounting (an admission ledger landed since: #369, #377, #381), retention-aware expiry and compaction, telemetry attribution and ingest pressure, and the complete pinned comparison. |
+
+### December 28 check on M2 and M4
+
+**M2 writes.** Staged `INSERT`, opt-in foreign append (#223) and
+transactional `TRUNCATE` (#167) have separate evidence. The direct
+copy-on-write profile covers `UPDATE` and `DELETE`. For staged tables,
+the [mutation fixture][mutations] in #679 compares a `MERGE` with
+matched delete and update and unmatched insert against a heap.
+[Spec 15](15-staged-writes-and-caching.md) §3.6 distinguishes
+published rows from committed unpublished rows. Changing the latter
+is refused with `55000`. The local v3 delete capture in #140 does
+not establish publication. Deletion-vector mutations stay in R4.
+
+**M4 views.** The fork's 0.1 script defines the `lakehouse.table_health`
+function and the `lakehouse.publication_binding_descriptors` view.
+The 0.5 to 0.6 update adds `lakehouse.publication_status` (#595).
+The 0.6 to 0.7 update replaces its definition (#605). These views
+do not complete the [metadata surface](02-sql-surface.md).
+
+**M4 performance.** Keep the SF1 apparatus (#115). In the December 13
+[SF10 archive][archive], 68 of 99 timed PostgreSQL and DuckDB pairs
+matched on row count and digest. Those are historical timings.
+The December 27 [stock PG19 check][repeat] compares results against
+native PostgreSQL. See the [M1 record][m01] for the file 1 exception.
+Neither closes the pinned performance gate. The oss-fuzz metadata
+target remains unconfirmed.
+
+[m24]: #december-28-check-on-m2-and-m4
+[archive]: modules/fixtures/sf10-gap/README.md
+[mutations]: ../../src/test/lakehouse/fixtures/staged-mutation-check.py
 
 ## M5 — The seamless layer (ongoing)
 - Deletion vectors as managed write mode (merge-on-read), bloom-filtered DV
@@ -594,6 +631,11 @@ require the other stock checks and release artifacts.
 
 2026-12-28. Extend the stop after #740 by one test. A single
 loaded segment cannot expose a delivery order error.
+
+2026-12-28. Close the managed exception at #743 because no serving
+consumer uses the comparison. Keep it with the tests. Update the
+M2 and M4 evidence for staged mutations, both publication views
+and the separate SF10 comparisons. No release gate changes.
 
 2026-12-28. Allow the managed comparison after the foreign-only
 observation closed. A foreign pin cannot test staged membership.
