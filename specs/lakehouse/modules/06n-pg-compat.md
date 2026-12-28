@@ -62,6 +62,46 @@ Version tests in shared sources, without a shim:
 - `fdw_plan.c`: the disabled-nodes argument of the three path constructor
   calls, from PostgreSQL 18 on (see the 17 table below).
 
+## Managed tables on PostgreSQL 19
+
+**2026-12-28.** On 19 the stock build compiles the managed files too, into
+the same library. 17 and 18 stay reader-only builds that get fixes and no
+new features. The files are listed in
+[`MANAGED_SOURCES`](../../../src/backend/access/lakehouse/stock/MANAGED_SOURCES),
+which the fork's build reads as well.
+
+| Macro | Defined for | Tested by |
+|---|---|---|
+| `LAKEHOUSE_STOCK_FDW` | The reader alone: 17 and 18. | Code that needs the managed files. |
+| `LAKEHOUSE_STOCK_SERVER` | The reader with managed tables: 19. | `pg_compat.h` only. |
+| `LAKEHOUSE_ON_STOCK_SERVER` | 1 for both, 0 for the fork. | Code that depends on the server: planner defaults, the extension and library names. |
+
+What an unmodified 19 lacks of the fork, and what the build does there:
+
+| Fork | On stock 19 |
+|---|---|
+| Table options of an access method (`amoptions`, a fork patch) | Core refuses `WITH (write_mode = ...)`. The settings are in the table's row of `lakehouse.managed_tables`, set by `lakehouse.set_table_option`. |
+| `RangeTblEntry.lakehouse_snapshot` (`FOR ... AS OF`) | `lakehouse_rte_snapshot()` is always NULL. |
+| `index_scan_begin` and `fetch_tid`, new in PostgreSQL 20's table access method | 19's callbacks of the same place. Managed tables refuse an index and a `ctid` fetch in both. |
+| The reserved settings prefix `lakehouse.` | Not reserved. The reader's package never did, and a setting it let pass must not start to fail. |
+
+SQL is in two extensions: `lakehouse`, the reader, on every major; and
+`lakehouse_managed`, which requires it, on 19. Their objects together are
+those of the fork's one extension.
+[`managed_sql.py`](../../../src/backend/access/lakehouse/stock/managed_sql.py)
+writes the scripts of the second from the fork's, without the statements
+about the reader's objects: the install script of the first released
+version, and one update script for each later one. So the fork's scripts are
+the only ones kept by hand, and a change to a reader function goes into both
+the fork's script and the reader's own. C code that asks which extension owns
+a managed object uses `LAKEHOUSE_MANAGED_EXTENSION`; the FDW handler belongs
+to `lakehouse` in both.
+
+`requires` names no version, so the generated scripts check the reader's.
+Nothing checks it at run time: after a new package is installed the SQL is
+older than the library until `ALTER EXTENSION ... UPDATE`, and the tables
+have to work in between.
+
 ## Features PostgreSQL 18 omits
 
 Each needs a planner interface that PostgreSQL 19 added: the first two
