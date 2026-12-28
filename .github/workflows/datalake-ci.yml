@@ -61,6 +61,7 @@ jobs:
               - 'src/backend/access/lakehouse/third_party_notices.py'
               - 'src/backend/access/lakehouse/stock/Makefile'
               - 'src/backend/access/lakehouse/stock/SHARED_SOURCES'
+              - 'src/backend/access/lakehouse/stock/MANAGED_SOURCES'
               - 'src/backend/access/lakehouse/core/**'
               - 'scripts/reader_conformance.py'
               - 'specs/lakehouse/modules/fixtures/run-*-v1*.json'
@@ -786,6 +787,8 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-nestloop-guard-check.py
           # the same direct-append band on the stock package (module 05b F9)
           python3 src/test/lakehouse/fixtures/fdw-direct-write-check.py --stock
+          # managed tables, the second extension of the PostgreSQL 19 package
+          python3 src/test/lakehouse/fixtures/stock-managed-check.py --bindir "$RUNNER_TEMP/stock-pg19/bin"
           python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py
           python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
           # fdw_plan.c is a shared source: the stock package decides by the same collation rules

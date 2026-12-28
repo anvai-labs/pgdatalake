@@ -70,7 +70,11 @@ static CteStatsFrame *cte_stats_top = NULL;
 static int	cte_stats_depth = 0;	/* re-entrancy guard around
 									 * examine_variable */
 
-bool		lakehouse_cte_stats_hook = true;
+/*
+ * On a stock server off unless asked for, as the CTE rewrites are
+ * (planner_rewrites.c): it changes plans that read none of our tables.
+ */
+bool		lakehouse_cte_stats_hook = !LAKEHOUSE_ON_STOCK_SERVER;
 
 static get_relation_stats_hook_type prev_stats_hook = NULL;
 static bool stats_hook_installed = false;
@@ -660,7 +664,7 @@ lakehouse_cte_stats_hook_init(void)
 							 "Synthesize planner statistics for multiply-referenced CTE discriminator and group-key columns (planning input only — changes cost estimates, never rows).",
 							 NULL,
 							 &lakehouse_cte_stats_hook,
-							 true,
+							 lakehouse_cte_stats_hook,
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 

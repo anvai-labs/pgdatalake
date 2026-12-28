@@ -21,6 +21,8 @@ Provider retention, checked-role admission and hosted qualification
 remain open. [Stock build and smoke](../../src/backend/access/lakehouse/stock/README.md) ·
 [Current evidence and release gates](20-foundation-audit.md)
 
+*(Superseded 2026-12-28: the managed TableAM is no longer in the fork alone. The stock PostgreSQL 19 package has it as a second extension, `lakehouse_managed`, and the packages for 17 and 18 stay the reader alone: [module 06n](modules/06n-pg-compat.md#managed-tables-on-postgresql-19).)*
+
 ## Two packages, one shared reader
 
 ![Stock and fork PostgreSQL both call the shared C and Rust reader. The fork also stores staged rows and its publication ledger in PostgreSQL. The catalog resolves table state and the object store supplies the files.](diagrams/core-surfaces.png)
@@ -72,7 +74,7 @@ The original PR #30/#36 footprint below describes an **extension-first, source-p
 | Surface | Current dependency | Packaging direction |
 |---|---|---|
 | FDW, validator, mappings, PostgreSQL slots and C/Rust boundary | PGXS builds the shared reader C files and Rust crate against upstream PG19.0; the fork also builds the FDW. | Keep the serial stock install, query, exact-pin, schema restore and cleanup smoke green. Qualify artifact provenance, scoped roles and future supported upgrades independently. |
-| Managed TableAM, delta ledger, worker and GUCs | TableAM, PostgreSQL heap/WAL, background workers and extension GUCs do most of the work. Custom relation options use the fork's table-AM options support across DDL, relcache and standard option consumers. | Ship the managed preview as a versioned PostgreSQL distribution. Prototype a stock-compatible variant with server mappings and explicit attachment. Adopt the upstream interface when it ships in a supported release. |
+| Managed TableAM, delta ledger, worker and GUCs | TableAM, PostgreSQL heap/WAL, background workers and extension GUCs do most of the work. Custom relation options use the fork's table-AM options support across DDL, relcache and standard option consumers. | *(Superseded 2026-12-28 by [the extension on stock PostgreSQL 19](modules/06n-pg-compat.md#managed-tables-on-postgresql-19), with server mappings, attachment and settings in the table's row.)* Ship the managed preview as a versioned PostgreSQL distribution. Prototype a stock-compatible variant with server mappings and explicit attachment. Adopt the upstream interface when it ships in a supported release. |
 | Native time-travel syntax | Parser, RTE serialization, deparser and catalog-version edits add a SQL surface that persists in stored trees. | Keep native syntax as a distribution capability. For the stock package, document portable alternatives and test their dump/restore semantics. |
 | Build and release | Fork Meson wiring builds the Rust static library and extension together. | Prove reproducible packaging and supported architectures. Publish separate upgrade/migration instructions for stock and fork binaries. Validate logical export before advertising a route between them. |
 

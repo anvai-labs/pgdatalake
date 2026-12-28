@@ -16,6 +16,7 @@
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "managed_credentials.h"
+#include "pg_compat.h"
 #include "port/atomics.h"
 #include "postmaster/bgworker.h"
 #include "storage/dsm.h"
@@ -424,7 +425,7 @@ run_managed_lookup(FunctionCallInfo fcinfo, bool reconcile)
 	pg_atomic_init_u32(&receipt->outcome, MANAGED_LOOKUP_PENDING);
 	strlcpy(worker.bgw_name, reconcile ? MANAGED_RECONCILE_NAME : MANAGED_LOOKUP_NAME, BGW_MAXLEN);
 	strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
-	strlcpy(worker.bgw_library_name, "lakehouse", BGW_MAXLEN);
+	strlcpy(worker.bgw_library_name, LAKEHOUSE_LIBRARY, BGW_MAXLEN);
 	strlcpy(worker.bgw_function_name, "lakehouse_managed_lookup_main", BGW_MAXLEN);
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;

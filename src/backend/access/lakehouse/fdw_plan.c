@@ -79,11 +79,7 @@
 static const char *
 query_snapshot_selector(PlannerInfo *root, RelOptInfo *baserel)
 {
-#ifdef LAKEHOUSE_STOCK_FDW
-	return NULL;
-#else
-	return root->simple_rte_array[baserel->relid]->lakehouse_snapshot;
-#endif
+	return lakehouse_rte_snapshot(root->simple_rte_array[baserel->relid]);
 }
 
 /*

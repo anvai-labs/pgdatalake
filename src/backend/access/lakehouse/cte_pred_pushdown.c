@@ -2543,7 +2543,7 @@ lakehouse_cte_pred_pushdown_apply(Query *parse)
 			 */
 			if (shape.has_exists && shape.has_grouping_or_setop)
 				continue;
-#ifdef LAKEHOUSE_STOCK_FDW
+#if LAKEHOUSE_ON_STOCK_SERVER
 			if (shape.foreign_rte == NULL)
 				continue;
 #endif

@@ -22,6 +22,10 @@
 #include "lakehouse_fdw.h"
 #include "cte_pivot.h"
 #include "cte_pred_pushdown.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
+#endif
 
 bool		lakehouse_group_estimates = false;
 
@@ -91,7 +95,7 @@ lakehouse_prefer_cte(const LakehouseCteWork *original, const LakehouseCteWork *c
 	return prefer;
 }
 
-#ifdef LAKEHOUSE_STOCK_FDW
+#if LAKEHOUSE_ON_STOCK_SERVER
 static bool lakehouse_cte_pivot_enabled = false;
 static bool lakehouse_cte_pred_pushdown_enabled = false;
 #else
@@ -131,11 +135,10 @@ lakehouse_cte_pivot_guc_init(void)
 #endif
 }
 
-#ifdef LAKEHOUSE_STOCK_FDW
-#if LAKEHOUSE_PG_HAS_GROUP_RTE
+#if LAKEHOUSE_ON_STOCK_SERVER && LAKEHOUSE_PG_HAS_GROUP_RTE
 /*
  * A loaded stock backend plans unrelated statements too. Require a direct
- * scan through our handler in the candidate CTE and decline other wrappers.
+ * scan of one of our tables in the candidate CTE and decline other wrappers.
  * Local dimensions may join an Iceberg fact table. Use only the SELECT
  * leaves collected by the matcher and never open a reader or user mapping.
  */
@@ -168,6 +171,10 @@ stock_pivot_scope(List *leaves)
 			if (rte->inh && (rte->relkind == RELKIND_PARTITIONED_TABLE ||
 							 has_subclass(rte->relid)))
 				return false;
+#ifndef LAKEHOUSE_STOCK_FDW
+			if (rte->relkind == RELKIND_RELATION && lakehouse_rel_is_managed(rte->relid))
+				found = true;
+#endif
 			if (rte->relkind != RELKIND_FOREIGN_TABLE)
 				continue;
 			if (!lakehouse_is_fdw_relation(rte->relid, extid))
@@ -179,6 +186,7 @@ stock_pivot_scope(List *leaves)
 }
 #endif
 
+#ifdef LAKEHOUSE_STOCK_FDW
 static planner_hook_type previous_planner_hook;
 
 static PlannedStmt *
@@ -268,7 +276,7 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 						  ParamListInfo params, ExplainState *es)
 {
 #if LAKEHOUSE_PG_HAS_GROUP_RTE
-#ifdef LAKEHOUSE_STOCK_FDW
+#if LAKEHOUSE_ON_STOCK_SERVER
 	LakehousePivotScope in_scope = stock_pivot_scope;
 #else
 	LakehousePivotScope in_scope = NULL;

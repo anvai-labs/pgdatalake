@@ -42,6 +42,55 @@
 #define LAKEHOUSE_PG_HAS_PATH_STRATEGY (PG_VERSION_NUM >= 190000)
 
 /*
+ * Two builds run on an unmodified server: the reader alone
+ * (LAKEHOUSE_STOCK_FDW), and the reader with managed tables
+ * (LAKEHOUSE_STOCK_SERVER).  What depends on the server tests this macro;
+ * what depends on the managed files tests LAKEHOUSE_STOCK_FDW.
+ */
+#if defined(LAKEHOUSE_STOCK_FDW) || defined(LAKEHOUSE_STOCK_SERVER)
+#define LAKEHOUSE_ON_STOCK_SERVER 1
+#define LAKEHOUSE_LIBRARY "anvai_lake_fdw"
+#else
+#define LAKEHOUSE_ON_STOCK_SERVER 0
+#define LAKEHOUSE_LIBRARY "lakehouse"
+#endif
+
+/*
+ * Options of a table access method's own (TableAmRoutine.amoptions), which
+ * core parses into rd_options.  A patch of the fork, in no PostgreSQL release:
+ * without it core has its own struct in rd_options, and a table's row has the
+ * settings.
+ */
+#define LAKEHOUSE_PG_HAS_AM_RELOPTIONS (!LAKEHOUSE_ON_STOCK_SERVER)
+
+/*
+ * The extension that owns the managed objects: the access method, the ledger,
+ * the statistics tables and their functions.  The fork has everything in one;
+ * on a stock server the reader is an extension without them.
+ */
+#if LAKEHOUSE_ON_STOCK_SERVER
+#define LAKEHOUSE_MANAGED_EXTENSION "lakehouse_managed"
+#else
+#define LAKEHOUSE_MANAGED_EXTENSION "lakehouse"
+#endif
+
+/*
+ * The snapshot that a query names with FOR ... AS OF, or NULL: a field of the
+ * fork's range table entry.  Elsewhere a table's own option names it.
+ */
+#if LAKEHOUSE_ON_STOCK_SERVER
+#define lakehouse_rte_snapshot(rte) ((void) (rte), (const char *) NULL)
+#else
+#define lakehouse_rte_snapshot(rte) ((const char *) (rte)->lakehouse_snapshot)
+#endif
+
+/*
+ * How an index scan reaches a table: from 20 on through the index scan
+ * itself, before that through a fetch state of the table's.
+ */
+#define LAKEHOUSE_PG_HAS_TABLE_INDEX_SCAN (PG_VERSION_NUM >= 200000)
+
+/*
  * A place in a finished plan for an extension's own mark
  * (PlannedStmt.extension_state): table answers kept across statements, and
  * checks of stored metadata that count for later ones, need it.

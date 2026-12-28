@@ -98,6 +98,43 @@ Nothing is published yet: no release, no image in a registry. The module links i
 
 These files are what the build can collect; they are not a legal review, and no one has yet judged them sufficient for redistribution. They do not cover PostgreSQL or the base image's own packages, whose notices are those the base image carries. Generating them reads the whole locked dependency set, so the build fetches a few crates it does not compile and needs the network for that.
 
+## Managed tables on PostgreSQL 19
+
+The PostgreSQL 19 package installs a second extension, `lakehouse_managed`, beside the reader. It adds tables that PostgreSQL writes itself (`USING lakehouse`): each transaction goes to Iceberg directly (`cow`, the default), or its rows wait in PostgreSQL and a background worker publishes them later (`staged`). The PostgreSQL 17 and 18 packages are the reader alone. A database without the second extension has none of its tables, functions and event triggers, and the reader needs none of them.
+
+Both extensions are in one library. Preload it, name the database that has the managed tables, and restart:
+
+```
+shared_preload_libraries = 'anvai_lake_fdw'
+lakehouse.publish_database = 'app'      # default: none, and no worker
+```
+
+```sql
+CREATE EXTENSION lakehouse_managed CASCADE;     -- and the reader
+CREATE TABLE events (id bigint, at timestamptz) USING lakehouse;
+SELECT lakehouse.attach_table('events'::regclass, 'demo.events', 'analytics');
+SELECT lakehouse.set_table_option('events', 'write_mode', 'staged');
+SELECT lakehouse.set_table_option('events', 'auto_publish', 'on');
+```
+
+**Nothing is published by itself until the server is preloaded, `lakehouse.publish_database` names the database, and the server has restarted.** `auto_publish` on a table is not enough, and there is no warning: the rows of staged tables stay in PostgreSQL. This is unlike the managed distribution, where the default is `postgres`. `SHOW lakehouse.publish_database` shows the name, and `pg_stat_activity` the worker, with `backend_type` `lakehouse publisher`.
+
+What to know before using it:
+
+- **One worker serves one database**, the one `lakehouse.publish_database` names. Without it staged rows stay in PostgreSQL until `lakehouse.publish_table`. A server with the reader alone names none and has none. A worker whose database lacks the extension logs that once and waits. `lakehouse.start_publisher()` starts one until the next restart, for the named database or, with none named, the current one; it returns false when the server has a publisher already, also one for another database. The worker holds a session in its database, which `DROP DATABASE` and `ALTER DATABASE ... RENAME` refuse as they do any other.
+- **Settings are set with `lakehouse.set_table_option`**. An unmodified server refuses them in `WITH (...)` and `ALTER TABLE ... SET`. The exception is a table under managed capture: its writes are staged, the function refuses it, and reading it needs `lakehouse.write_mode = 'staged'` for the session, the role or the database (`ALTER DATABASE app SET lakehouse.write_mode = 'staged'`, which every other managed table without a `write_mode` of its own then follows). Such a table has no writer options here.
+- **Updating.** Install the new package, restart, then `ALTER EXTENSION lakehouse UPDATE` and `ALTER EXTENSION lakehouse_managed UPDATE`, in that order. `lakehouse_managed` checks the version of `lakehouse` when it is created or updated.
+- **Dump and restore.** Publish the staged rows first: the dump below does not carry them.
+  1. `pg_dump` with `--exclude-table-data` for each managed table. The published rows are in the lake, and with them in the dump each table's `COPY` fails until the table is attached.
+  2. Restore with `ON_ERROR_STOP=1` (`pg_restore --exit-on-error`). **Without it, and with `lakehouse_managed` not installed on the target, a managed table comes back as an ordinary local table**: `pg_dump` sets the access method in a statement of its own, and `CREATE TABLE` goes on with the default one when that statement fails.
+  3. `SELECT lakehouse.reattach_dumped_tables();` and, for each staged table, `SELECT lakehouse.adopt_base('<table>');`.
+  4. **For `auto_publish` tables, set `shared_preload_libraries` and `lakehouse.publish_database` on the target and restart it.** A dump carries the tables' settings, not the server's.
+- **From the managed distribution.** Its dump names only the extension `lakehouse`: run `CREATE EXTENSION lakehouse_managed CASCADE` in the target first. A table that has options in `WITH (...)` is refused on the target: before the dump, move each to `lakehouse.set_table_option` and `RESET` it.
+- **`pg_upgrade` of a database with managed tables is not supported yet.** Each table keeps the OID of its foreign server, which the upgrade changes: reading it fails with `cache lookup failed for foreign server` until `lakehouse.attach_table` is run again with the same arguments. Publish the staged rows before the upgrade.
+- `FOR ... AS OF`, indexes, row locks, `ctid` in `UPDATE` and `DELETE`, foreign keys and `AFTER ... FOR EACH ROW` triggers are not available on these tables. The first is syntax of the managed distribution; a foreign table with `snapshot_id` reads an older snapshot here.
+
+[`stock-managed-check.py`](../../../../../src/test/lakehouse/fixtures/stock-managed-check.py) runs this on an unmodified 19.0: both modes, the worker, the refusals and the dump and restore from stock to stock with `psql`. It does not run an update between two versions, of which there are none yet, a dump of the managed distribution, or `pg_restore`.
+
 ## Build from source
 
 From this directory, with GNU Make 4.3+, a C compiler, Python 3, rustup and cbindgen on PATH. A PostgreSQL 17 or 18 that was built with ICU also needs the ICU development headers (`libicu-dev` on Debian), which its server headers include and `postgresql-server-dev-<major>` does not install; the module does not link ICU:

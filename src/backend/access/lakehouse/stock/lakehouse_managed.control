@@ -1,0 +1,7 @@
+comment = 'Anvai Lake managed tables: Iceberg tables that PostgreSQL writes and publishes'
+default_version = '0.15'
+module_pathname = '$libdir/anvai_lake_fdw'
+requires = 'lakehouse'
+schema = 'lakehouse'
+relocatable = false
+superuser = true

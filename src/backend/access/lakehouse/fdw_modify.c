@@ -677,7 +677,6 @@ lakehouse_fdw_write_begin(ModifyTableState *mtstate, ResultRelInfo *rinfo,
 					 errdetail("The foreign table's snapshot_id option pins its reads to one snapshot."),
 					 errhint("Insert through a foreign table of the same Iceberg table without the pin.")));
 	}
-#ifndef LAKEHOUSE_STOCK_FDW
 	if (mtstate->ps.state->es_range_table != NULL &&
 		rinfo->ri_RangeTableIndex > 0 &&
 		rinfo->ri_RangeTableIndex <= list_length(mtstate->ps.state->es_range_table))
@@ -685,7 +684,7 @@ lakehouse_fdw_write_begin(ModifyTableState *mtstate, ResultRelInfo *rinfo,
 		RangeTblEntry *rte = rt_fetch(rinfo->ri_RangeTableIndex,
 									  mtstate->ps.state->es_range_table);
 
-		if (rte->lakehouse_snapshot != NULL)
+		if (lakehouse_rte_snapshot(rte) != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot insert into time-travel-pinned foreign table \"%s\"",
@@ -693,7 +692,6 @@ lakehouse_fdw_write_begin(ModifyTableState *mtstate, ResultRelInfo *rinfo,
 					 errdetail("The foreign table is pinned by a FOR ... AS OF clause for this statement."),
 					 errhint("Insert through a foreign table of the same Iceberg table without the pin.")));
 	}
-#endif
 
 	/* EXPLAIN stops here: nothing is staged and nothing is resolved. */
 	if (mtstate->ps.state->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY)

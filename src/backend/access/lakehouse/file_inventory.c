@@ -70,7 +70,8 @@ lakehouse_inventory_options(Relation rel, LakehouseOptions *opts, bool target_ov
 #ifndef LAKEHOUSE_STOCK_FDW
 	else if (rel->rd_rel->relkind == RELKIND_RELATION &&
 			 rel->rd_rel->relam == lakehouse_am_oid_if_exists() &&
-			 getExtensionOfObject(AccessMethodRelationId, rel->rd_rel->relam) == extid)
+			 getExtensionOfObject(AccessMethodRelationId, rel->rd_rel->relam) ==
+			 get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true))
 	{
 		lakehouse_inventory_managed_options(rel, opts);
 	}
