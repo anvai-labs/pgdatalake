@@ -1,5 +1,5 @@
 //! Shadow cardinality for one strict integer equijoin. Hosts supply local
-//! fact statistics and every post-filter build key for the edge being studied.
+//! evidence for both inputs, including multiplicities and NULL mass.
 
 #![cfg(feature = "host-integration")]
 
@@ -23,41 +23,65 @@ pub struct IntegerJoinCounts {
     pub build_keys: Vec<Option<i64>>,
 }
 
+fn complete_groups<K: Copy + Ord>(
+    rows: u64,
+    groups: &[(Option<K>, u64)],
+) -> Option<BTreeMap<Option<K>, u64>> {
+    if groups.len() > MAX_STATS {
+        return None;
+    }
+    let mut frequencies = BTreeMap::new();
+    let mut total = 0_u64;
+    for &(key, count) in groups {
+        if count == 0 || frequencies.insert(key, count).is_some() {
+            return None;
+        }
+        total = total.checked_add(count)?;
+    }
+    (total == rows).then_some(frequencies)
+}
+
+// Each validated side has at most u64::MAX rows. The Cartesian product
+// fits u128, including when all rows on each side have the same key.
+fn strict_pairs<K: Ord>(
+    left: &BTreeMap<Option<K>, u64>,
+    right: impl Iterator<Item = (Option<K>, u64)>,
+) -> u128 {
+    right
+        .filter(|(key, _)| key.is_some())
+        .filter_map(|(key, n)| Some(u128::from(*left.get(&key)?) * u128::from(n)))
+        .sum()
+}
+
 impl IntegerJoinCounts {
     /// Count strict equality pairs before rounding to the host's float8.
     #[must_use]
     pub fn pairs(&self) -> Option<u128> {
-        if self.complete_counts.len() > MAX_STATS || self.build_keys.len() > MAX_BUILD_KEYS {
+        if self.build_keys.len() > MAX_BUILD_KEYS {
             return None;
         }
-        let mut frequencies = BTreeMap::new();
-        let mut total = 0_u64;
-        for &(key, count) in &self.complete_counts {
-            if count == 0 || frequencies.insert(key, count).is_some() {
-                return None;
-            }
-            total = total.checked_add(count)?;
-        }
-        if total != self.fact_rows {
-            return None;
-        }
-        // At most MAX_BUILD_KEYS copies of a u64 count fit in u128.
-        Some(
-            self.build_keys
-                .iter()
-                .flatten()
-                .filter_map(|key| frequencies.get(&Some(*key)))
-                .map(|&count| u128::from(count))
-                .sum(),
-        )
+        let left = complete_groups(self.fact_rows, &self.complete_counts)?;
+        Some(strict_pairs(
+            &left,
+            self.build_keys.iter().map(|&key| (key, 1)),
+        ))
     }
 }
 
+// A NULL in either component cannot match. Pool such rows in one bucket.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PairCounts {
+    rows: u64,
+    groups: Vec<(Option<[i64; 2]>, u64)>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum IntegerJoinEvidence {
     Counts(IntegerJoinCounts),
     Sample(IntegerJoinSample),
+    Composite { left: PairCounts, right: PairCounts },
 }
 
 impl IntegerJoinEvidence {
@@ -66,6 +90,11 @@ impl IntegerJoinEvidence {
         match self {
             Self::Counts(counts) => counts.pairs().map(|pairs| pairs as f64),
             Self::Sample(sample) => sample.estimated_pairs(),
+            Self::Composite { left, right } => {
+                let counts = complete_groups(left.rows, &left.groups)?;
+                let build = complete_groups(right.rows, &right.groups)?;
+                Some(strict_pairs(&counts, build.into_iter()) as f64)
+            }
         }
     }
 }
@@ -169,6 +198,33 @@ impl IntegerJoinSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composite_counts_require_complete_correlated_keys() {
+        let estimate = |text: &str| {
+            serde_json::from_str::<IntegerJoinEvidence>(text)
+                .ok()?
+                .estimated_pairs()
+        };
+        let input = r#"{"left":{"rows":9,"groups":[[[1,2],3],[[2,1],4],[null,2]]},
+            "right":{"rows":9,"groups":[[[2,1],5],[[1,2],2],[null,2]]}}"#;
+        assert_eq!(estimate(input), Some(26.0));
+        // Identical first and second domains cannot prove any overlap.
+        let crossed = input.replace("[[2,1],5],[[1,2],2]", "[[2,2],5],[[1,1],2]");
+        assert_eq!(estimate(&crossed), Some(0.0));
+        for bad in [
+            input.replace("[[1,2],3]", "[[2,1],3]"),
+            input.replace("[[2,1],5]", "[[1,2],5]"),
+            input.replace("[1,2]", "[1,null]"),
+            input.replace("[1,2]", "[1,2,3]"),
+            input.replace("null,2", "null,0"),
+            input.replace("],5", "],6"),
+            input.replace("],3", "],2"),
+            input.replace("\"left\"", "\"build_keys\":[],\"left\""),
+        ] {
+            assert_eq!(estimate(&bad), None);
+        }
+    }
 
     #[test]
     fn complete_counts_validate_mass_and_multiplicity() {

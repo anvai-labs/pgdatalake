@@ -381,12 +381,24 @@ SET LOCAL lakehouse.join_count_shadow = on;
 This session-only diagnostic defaults off. It reports the current
 join rows and equal lower and upper pair counts before PostgreSQL's
 one-row floor. A missing report means no observation. Use fresh
-plans. The setting alone cannot collect counts, and the existing
-sizing switch takes precedence if both are on. Keep diagnostics
+plans. The existing sizing switch takes precedence if both are on.
+The setting alone starts no scan. Keep diagnostics
 private because counts may reveal data distributions.
 [Eligibility and limits](modules/08d-join-cardinality.md#gate-2-shadow)
 
-Keep the same pruning setting in both arms. Runtime join-key pruning
+For a composite observation, leave sizing off and turn shadow on
+**before** two explicit two-column refreshes in the same transaction.
+Refresh both pinned foreign inputs in matching key order. Compare
+with the same refreshes and shadow off. Use a direct inner join
+on both integer columns without filters. Observation uses only
+live rows. Any NULL component excludes a row from matching.
+Each side has at most 10,001 groups including the pooled NULL
+bucket. The combined diagnostic input must fit 1 MiB. These
+summaries never size a join and expire at transaction end. The
+refresh still imports distinct statistics. Roll back both arms.
+
+For the scalar experiment below, keep the same pruning setting
+in both arms. Runtime join-key pruning
 can stay on. Check the actual hash build and probe in each plan because
 a different path or build side can change the work pruned.
 
@@ -509,6 +521,10 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-27. Allow explicit shadow refreshes of two key columns
+to retain joint counts within the transaction. The scalar
+experiment could not observe a composite equality.
 
 2026-12-22 · §4.3 required explicit refresh for both summaries.
 To avoid rereading the same columns, an opt-in now accepts a

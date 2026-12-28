@@ -2,8 +2,8 @@
  * fdw_join_counts.c
  *    Backend-local join sizing experiment (spec 19 section 6.5).
  *
- * One complete integer frequency table and one small dimension, from
- * explicit refreshes or complete scans. Never open a scan in the planner.
+ * Scalar counts and a small dimension, or two composite frequency tables
+ * for shadow use only. Never open a scan in the planner.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -43,7 +43,7 @@
 
 typedef struct CountEntry
 {
-	int64		key;
+	int64		key[2];
 	int64		frequency;
 } CountEntry;
 
@@ -61,6 +61,7 @@ struct LakehouseJoinCounts
 	Oid			relid;
 	uint32		relhash;
 	bool		reusable;
+	bool		composite;
 	char	   *uuid;
 	char	   *pin;
 	AttrNumber	key;
@@ -82,6 +83,9 @@ static LakehouseJoinCounts *pending;
 static bool retained;
 static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
+
+/* Only explicit shadow refreshes use these transaction-local slots. */
+static LakehouseJoinCounts *joint[2];
 static uint64 collecting_generation;
 static uint64 generation;
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
@@ -105,6 +109,9 @@ binding_changed(Datum arg, int cacheid, uint32 hashvalue)
 	 * or any other watched cache still invalidates the pair.
 	 */
 	collecting_generation++;
+	for (int i = 0; i < 2; i++)
+		if (joint[i] && cacheid == RELOID && joint[i]->relhash == hashvalue)
+			joint[i]->overflow = true;
 	if (cacheid == RELOID && hashvalue != 0 &&
 		(!fact || fact->relhash != hashvalue) &&
 		(!dimension || dimension->relhash != hashvalue))
@@ -115,6 +122,9 @@ binding_changed(Datum arg, int cacheid, uint32 hashvalue)
 static void
 forget_counts(void *ptr)
 {
+	for (int i = 0; i < 2; i++)
+		if (joint[i] == ptr)
+			joint[i] = NULL;
 	if (pending == ptr)
 		pending = NULL;
 	if (fact == ptr)
@@ -196,7 +206,7 @@ counts_allowed(void)
 }
 
 static LakehouseJoinCounts *
-counts_create(Relation rel, int ncols)
+counts_create(Relation rel, int ncols, bool composite)
 {
 	LakehouseJoinCounts *c;
 	MemoryContext context;
@@ -216,13 +226,14 @@ counts_create(Relation rel, int ncols)
 	c->reusable = session_counts && c->role == GetAuthenticatedUserId();
 	c->relid = RelationGetRelid(rel);
 	c->relhash = GetSysCacheHashValue1(RELOID, ObjectIdGetDatum(c->relid));
-	if (ncols == 2)
+	c->composite = composite;
+	if (ncols == 2 && !composite)
 	{
 		c->rows = palloc_array(DimensionRow, MAX_DIM_ROWS);
 	}
 	else
 	{
-		ctl.keysize = sizeof(int64);
+		ctl.keysize = composite ? 2 * sizeof(int64) : sizeof(int64);
 		ctl.entrysize = sizeof(CountEntry);
 		ctl.hcxt = context;
 		c->groups = hash_create("fact key counts", MAX_FACT_GROUPS, &ctl,
@@ -235,10 +246,28 @@ counts_create(Relation rel, int ncols)
 LakehouseJoinCounts *
 lakehouse_counts_start(Relation rel, int ncols)
 {
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+	if (ncols == 2 && shadow && !enabled && counts_context())
+	{
+		/*
+		 * Replace before binding. Failed or oversized refreshes must not
+		 * leave older counts for that relation in use.
+		 */
+		for (int i = 0; i < 2; i++)
+			if (joint[i] && joint[i]->relid == RelationGetRelid(rel))
+				MemoryContextDelete(joint[i]->context);
+		if (joint[0] && joint[1])
+		{
+			MemoryContextDelete(joint[0]->context);
+			MemoryContextDelete(joint[1]->context);
+		}
+		return counts_create(rel, ncols, true);
+	}
+#endif
 	if (ncols > 2 || !counts_allowed())
 		return NULL;
 	drop_retained();
-	return counts_create(rel, ncols);
+	return counts_create(rel, ncols, false);
 }
 
 /* Fence option lookup as well as execution against binding changes. */
@@ -292,7 +321,7 @@ lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint6
 	if (before != collecting_generation)
 		return;
 	old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
-	c = counts_create(rel, n);
+	c = counts_create(rel, n, false);
 	MemoryContextSwitchTo(old);
 	if (lakehouse_counts_bind(c, state->session, attrs[0], attrs[1]))
 		pending = state->capture = c;
@@ -402,7 +431,7 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 		uint32		r = batch->live_idx[j];
 		int64		key;
 
-		if (cols[0].nulls[r])
+		if (cols[0].nulls[r] || (c->composite && cols[1].nulls[r]))
 		{
 			c->nulls++;
 			continue;
@@ -411,7 +440,8 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 		if (c->groups)
 		{
 			bool		found;
-			CountEntry *entry = hash_search(c->groups, &key, HASH_ENTER, &found);
+			int64		pair[2] = {key, c->composite ? ((const int64 *) cols[1].values)[r] : 0};
+			CountEntry *entry = hash_search(c->groups, pair, HASH_ENTER, &found);
 
 			if (!found)
 				entry->frequency = 0;
@@ -431,7 +461,7 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 	}
 }
 
-/* Serialize once at refresh. Only filtered keys remain to append at plan time. */
+/* Serialize once. Scalar counts still need the filtered build keys. */
 static char *
 fact_prefix(LakehouseJoinCounts *c, int64 live)
 {
@@ -441,16 +471,23 @@ fact_prefix(LakehouseJoinCounts *c, int64 live)
 	const char *separator = "";
 
 	initStringInfo(&buf);
-	appendStringInfo(&buf, "{\"fact_rows\":" INT64_FORMAT ",\"complete_counts\":[", live);
+	if (c->composite)
+		appendStringInfo(&buf, "{\"rows\":" INT64_FORMAT ",\"groups\":[", live);
+	else
+		appendStringInfo(&buf, "{\"fact_rows\":" INT64_FORMAT ",\"complete_counts\":[", live);
 	hash_seq_init(&seq, c->groups);
 	while ((entry = hash_seq_search(&seq)) != NULL)
 	{
-		appendStringInfo(&buf, "%s[" INT64_FORMAT "," INT64_FORMAT "]", separator, entry->key, entry->frequency);
+		if (c->composite)
+			appendStringInfo(&buf, "%s[[" INT64_FORMAT "," INT64_FORMAT "]," INT64_FORMAT "]",
+							 separator, entry->key[0], entry->key[1], entry->frequency);
+		else
+			appendStringInfo(&buf, "%s[" INT64_FORMAT "," INT64_FORMAT "]", separator, entry->key[0], entry->frequency);
 		separator = ",";
 	}
 	if (c->nulls)
 		appendStringInfo(&buf, "%s[null," INT64_FORMAT "]", separator, c->nulls);
-	appendStringInfoString(&buf, "],\"build_keys\":[");
+	appendStringInfoString(&buf, c->composite ? "]}" : "],\"build_keys\":[");
 	return buf.data;
 }
 
@@ -460,6 +497,11 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, co
 	LakehouseJoinCounts **slot = c->groups ? &fact : &dimension;
 	MemoryContext old;
 
+	if (c->composite)
+	{
+		c->reusable = false;
+		slot = joint[0] ? &joint[1] : &joint[0];
+	}
 	if (*slot)
 		MemoryContextDelete((*slot)->context);
 	if (!counts_complete(c))
@@ -521,7 +563,7 @@ matches_input(PlannerInfo *root, RelOptInfo *rel, LakehouseJoinCounts *c)
 		return false;
 #endif
 	return GetUserId() == c->role && c->generation == generation &&
-		(!retained || matches_pin(c));
+		(c->composite || !retained || matches_pin(c));
 }
 
 static bool
@@ -537,16 +579,12 @@ matches_column(Node *node, Index relid, AttrNumber attnum)
 }
 
 static OpExpr *
-integer_equality(List *clauses)
+integer_equality(RestrictInfo *ri)
 {
-	RestrictInfo *ri;
 	OpExpr	   *op;
 	Oid			left,
 				right;
 
-	if (list_length(clauses) != 1)
-		return NULL;
-	ri = linitial_node(RestrictInfo, clauses);
 	if (ri->security_level || ri->pseudoconstant || !IsA(ri->clause, OpExpr))
 		return NULL;
 	op = (OpExpr *) ri->clause;
@@ -557,6 +595,41 @@ integer_equality(List *clauses)
 	if (op->opno != get_opfamily_member(INTEGER_BTREE_FAM_OID, left, right, BTEqualStrategyNumber))
 		return NULL;
 	return op;
+}
+
+static bool
+matches_equality(RestrictInfo *ri, Index f, AttrNumber fk, Index d, AttrNumber dk)
+{
+	OpExpr	   *eq = integer_equality(ri);
+	Node	   *a;
+	Node	   *b;
+
+	if (!eq)
+		return false;
+	a = linitial(eq->args);
+	b = lsecond(eq->args);
+	return (matches_column(a, f, fk) && matches_column(b, d, dk)) ||
+		(matches_column(b, f, fk) && matches_column(a, d, dk));
+}
+
+/*
+ * In the two shadow slots, filter names the second key. Both keys must
+ * match in refresh order, regardless of clause order.
+ */
+static bool
+matches_pair(List *clauses, Index f, Index d)
+{
+	bool		first = false;
+	bool		second = false;
+
+	foreach_node(RestrictInfo, ri, clauses)
+	{
+		if (matches_equality(ri, f, joint[0]->key, d, joint[1]->key))
+			first = true;
+		else if (matches_equality(ri, f, joint[0]->filter, d, joint[1]->filter))
+			second = true;
+	}
+	return first && second;
 }
 
 /*
@@ -588,7 +661,9 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 {
 	RelOptInfo *f = outer;
 	RelOptInfo *d = inner;
-	OpExpr	   *eq;
+	bool		composite;
+	LakehouseJoinCounts *lhs;
+	LakehouseJoinCounts *rhs;
 	OpExpr	   *filter;
 	Node	   *a;
 	Node	   *b;
@@ -602,12 +677,15 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	if (previous_hook)
 		previous_hook(root, join, outer, inner, sjinfo, clauses);
 
+	composite = shadow && !enabled && list_length(clauses) == 2;
+	lhs = composite ? joint[0] : fact;
+	rhs = composite ? joint[1] : dimension;
 	/* Decline if another plugin has taken over our finalization hook. */
 	if ((!enabled && !shadow) || planner_shutdown_hook != finish_counts ||
-		!fact || !dimension || !counts_context() ||
+		!lhs || !rhs || !counts_context() ||
 		join->reloptkind != RELOPT_JOINREL || sjinfo->jointype != JOIN_INNER ||
 		f->reloptkind != RELOPT_BASEREL || d->reloptkind != RELOPT_BASEREL ||
-		fact->relid == dimension->relid || root->query_level != 1 ||
+		lhs->relid == rhs->relid || root->query_level != 1 ||
 		q->commandType != CMD_SELECT || q->hasRowSecurity || q->hasSubLinks ||
 		q->cteList || q->rowMarks || root->glob->boundParams ||
 		!bms_equal(join->relids, root->all_baserels) ||
@@ -622,22 +700,29 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 			(rte->rtekind != RTE_JOIN || rte->jointype != JOIN_INNER))
 			return;
 	}
-	if (root->simple_rte_array[inner->relid]->relid == fact->relid)
+	if (root->simple_rte_array[inner->relid]->relid == lhs->relid)
 	{
 		f = inner;
 		d = outer;
 	}
-	if (!matches_input(root, f, fact) || !matches_input(root, d, dimension) ||
+	if (!matches_input(root, f, lhs) || !matches_input(root, d, rhs) ||
 		f->baserestrictinfo || contain_volatile_functions((Node *) q))
 		return;
-	eq = integer_equality(clauses);
-	filter = integer_equality(d->baserestrictinfo);
-	if (!eq || !filter)
+	if (composite)
+	{
+		if (d->baserestrictinfo || lhs->overflow || rhs->overflow ||
+			!matches_pair(clauses, f->relid, d->relid))
+			return;
+		initStringInfo(&input);
+		appendStringInfo(&input, "{\"left\":%s,\"right\":%s}", lhs->prefix, rhs->prefix);
+		goto estimate_pairs;
+	}
+	if (list_length(clauses) != 1 || list_length(d->baserestrictinfo) != 1 ||
+		!matches_equality(linitial_node(RestrictInfo, clauses), f->relid, fact->key,
+						  d->relid, dimension->key))
 		return;
-	a = linitial(eq->args);
-	b = lsecond(eq->args);
-	if (!((matches_column(a, f->relid, fact->key) && matches_column(b, d->relid, dimension->key)) ||
-		  (matches_column(b, f->relid, fact->key) && matches_column(a, d->relid, dimension->key))))
+	filter = integer_equality(linitial_node(RestrictInfo, d->baserestrictinfo));
+	if (!filter)
 		return;
 	a = linitial(filter->args);
 	b = lsecond(filter->args);
@@ -682,9 +767,10 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		appendStringInfo(&input, "%s" INT64_FORMAT, selected == 1 ? "" : ",", row->key);
 	}
 	appendStringInfoString(&input, "]}");
+estimate_pairs:
 	estimate = pg_datalake_shadow_integer_join(input.data);
 	pfree(input.data);
-	if (estimate >= 0 && fact->generation == generation && dimension->generation == generation)
+	if (estimate >= 0 && lhs->generation == generation && rhs->generation == generation)
 	{
 		Oid		   *role;
 
@@ -693,7 +779,7 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		 * estimate and the role-dependent plan state untouched. An integer
 		 * rounding to 2^53 or above need not have survived float8 exactly.
 		 */
-		if (!enabled)
+		if (composite || !enabled)
 		{
 			if (estimate < 9007199254740992.0)
 				elog(DEBUG1, "join shadow host=%.17g lower=%.0f upper=%.0f",
