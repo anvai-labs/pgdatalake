@@ -89,7 +89,13 @@ the run for seven days; the `verify-artifacts (pg<major>)` jobs download
 them on a clean runner, check the tarball and the source archive against
 `SHA256SUMS`, compare the two notices files with the copies in the
 tarball and install the tarball on a plain PostgreSQL image of the same
-major. Both sets of jobs take their majors from one list, which the
+major. There `verify` creates the reader's extension and, for 19,
+`lakehouse_managed` with `CASCADE` in a second database: its version is
+the one its control file in the tarball names, its table access method
+and an event trigger on `sql_drop` belong to it, and the database with
+the reader alone has neither. For 17 and 18 the tarball has no
+`lakehouse_managed` file and the server offers no such extension;
+`collect` checks the build stage's files the same way. Both sets of jobs take their majors from one list, which the
 script prints after its strict read of `stock/docker/pg-images` (a line it
 cannot read, a major named twice or a missing one fails the run;
 `scripts/test_stock_package.py` holds the cases and runs them under `sh`,
@@ -116,6 +122,10 @@ workflow; the loader is the test's own. Its docstring lists what is known
 not to be covered, the jobs that build among them.
 The same shell matrix in `scripts/test_stock_package.py` checks
 required arguments to `compose-env`, `notices`, `collect` and `verify`.
+Its cases about `lakehouse_managed` run `collect` and `verify` against a
+stand-in for the `docker` command that answers each `psql` call from a
+list: they show which answers the script refuses, not what a real
+package answers, which only the workflow shows.
 For an absent or empty argument require a nonzero status, a diagnostic
 on standard error and no standard output. With a cleanup trap the
 macOS system shell can report a missing value yet return success.

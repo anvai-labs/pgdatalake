@@ -7,10 +7,22 @@ check green, so every malformed file is refused. Every case runs under each
 of sh, dash and bash that is installed: the script must not depend on a
 shell that carries "set -e" into command substitutions (bash does not,
 outside POSIX mode). No Docker is needed.
+
+The cases about lakehouse_managed (the second extension of the PostgreSQL 19
+package) run collect and verify against a stand-in for the docker command
+that this file writes. It answers each psql call from a list, so the cases
+show which answers the script refuses and in which database it asks; they
+do not show that a real package gives the answers the script accepts. That
+is the package workflow's part.
 """
+import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -186,6 +198,267 @@ class PgImages(unittest.TestCase):
                             self.assertNotEqual(r.returncode, 0)
                             self.assertEqual(r.stdout, "")
                             self.assertIn("FAIL: cannot read", r.stderr)
+
+
+# The stand-in for docker. It reads the file FAKE_DOCKER names: the major the
+# build stage reports, the directory "docker cp" copies out of that stage, the
+# date the unpacked files carry, and the answers to psql as [database, text
+# the statement contains, output, status], of which the first that fits is
+# given. A statement without an answer fails. Every psql call is appended to
+# the log as "database<TAB>statement in one line".
+FAKE_DOCKER = r"""#!%s -B
+import json, os, shutil, sys
+with open(os.environ["FAKE_DOCKER"]) as f:
+    conf = json.load(f)
+args = sys.argv[1:]
+if args[0] == "run":
+    if "-d" in args:
+        print("fake")
+    elif "PG_MAJOR" in args[-1]:
+        print(conf["major"])
+    else:
+        print("debian13")
+elif args[0] == "create":
+    print("fake")
+elif args[0] == "inspect":
+    print("amd64")
+elif args[0] == "cp" and args[-2].startswith("fake:/out"):
+    shutil.copytree(conf["stage"], args[-1], dirs_exist_ok=True)
+elif args[0] == "exec":
+    rest = args[2:]
+    if rest[0] == "stat":
+        print("755")
+    elif rest[0] == "sort":
+        print(conf["mtime"])
+    elif rest[0] == "psql":
+        db = rest[rest.index("-d") + 1] if "-d" in rest else "postgres"
+        with open(conf["log"], "a") as log:
+            log.write(db + "\t" + " ".join(rest[-1].split()) + "\n")
+        for want_db, text, out, status in conf["sql"]:
+            if want_db == db and text in rest[-1]:
+                if out:
+                    print(out)
+                sys.exit(status)
+        sys.stderr.write("fake docker: no answer in %%s for: %%s\n" %% (db, rest[-1]))
+        sys.exit(1)
+""" % sys.executable
+
+MTIME = 1700000000
+CHECK_DB = "lakehouse_managed_check"
+# not the version of any release: the script must read it from the tarball
+MANAGED_VERSION = "0.99"
+READER_FILES = {
+    "lib/anvai_lake_fdw.so": "",
+    "extension/lakehouse.control": "default_version = '0.1-fdw'\n",
+    "extension/lakehouse--0.1-fdw.sql": "",
+}
+MANAGED_CONTROL = "extension/lakehouse_managed.control"
+MANAGED_SCRIPT = "extension/lakehouse_managed--%s.sql" % MANAGED_VERSION
+MANAGED_FILES = {
+    MANAGED_CONTROL: "comment = 'x'\ndefault_version = '%s'\nrequires = 'lakehouse'\n" % MANAGED_VERSION,
+    MANAGED_SCRIPT: "",
+}
+READER_SQL = [
+    ["postgres", "CREATE EXTENSION lakehouse;", "0.1-fdw", 0],
+    ["postgres", "lakehouse.version()", "x", 0],
+    ["postgres", "pg_available_extensions", "0", 0],
+]
+MANAGED_SQL = [
+    ["postgres", "FROM pg_am", "0", 0],
+    ["postgres", "FROM pg_event_trigger", "0", 0],
+    ["postgres", "CREATE DATABASE " + CHECK_DB, "", 0],
+    [CHECK_DB, "CREATE EXTENSION lakehouse_managed CASCADE", MANAGED_VERSION, 0],
+    [CHECK_DB, "extname = 'lakehouse'", "0.1-fdw", 0],
+    [CHECK_DB, "FROM pg_am", "1", 0],
+    [CHECK_DB, "FROM pg_event_trigger", "2", 0],
+]
+
+
+def files_of(major):
+    files = dict(READER_FILES)
+    if major == "19":
+        files.update(MANAGED_FILES)
+    return files
+
+
+class ManagedExtension(unittest.TestCase):
+    """collect and verify: lakehouse_managed is in the package for 19 and in no other."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        os.mkdir(os.path.join(self.dir, "bin"))
+        docker = os.path.join(self.dir, "bin", "docker")
+        with open(docker, "w") as f:
+            f.write(FAKE_DOCKER)
+        os.chmod(docker, 0o755)
+        self.count = 0
+
+    def script(self, shell, major, files, sql, *args, collect_major=None):
+        """Run the script with the stand-in; returns the result and the psql log."""
+        self.count += 1
+        stage = os.path.join(self.dir, "stage%d" % self.count)
+        for name, text in files.items():
+            path = os.path.join(stage, "usr", name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        log = os.path.join(self.dir, "log%d" % self.count)
+        open(log, "w").close()
+        conf = os.path.join(self.dir, "conf%d" % self.count)
+        with open(conf, "w") as f:
+            json.dump({"major": major, "stage": stage, "mtime": MTIME, "log": log,
+                       "sql": sql + [["postgres", "server_version_num", major + "0000", 0]]}, f)
+        env = dict(os.environ, FAKE_DOCKER=conf,
+                   PATH=os.path.join(self.dir, "bin") + os.pathsep + os.environ["PATH"])
+        env.pop("STOCK_PG_IMAGES", None)
+        env.pop("STOCK_PG_MAJOR", None)
+        if collect_major:
+            env["STOCK_PG_MAJOR"] = collect_major
+        r = subprocess.run([shell, "scripts/stock_package.sh", *args], cwd=ROOT, env=env,
+                           capture_output=True, text=True)
+        with open(log) as f:
+            return r, [tuple(l.rstrip("\n").split("\t", 1)) for l in f]
+
+    def verify(self, shell, major, files, sql):
+        self.count += 1
+        out = os.path.join(self.dir, "dist%d" % self.count)
+        os.mkdir(out)
+        name = "anvai-lake-fdw-t-pg%s-debian13-amd64.tar.gz" % major
+        with tarfile.open(os.path.join(out, name), "w:gz") as t:
+            for member, text in sorted(files.items()):
+                info = tarfile.TarInfo("usr/" + member)
+                info.size, info.mtime = len(text), MTIME
+                t.addfile(info, io.BytesIO(text.encode()))
+        with open(os.path.join(out, name), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        with open(os.path.join(out, "SHA256SUMS"), "w") as f:
+            f.write("%s  %s\n" % (digest, name))
+        return self.script(shell, major, files, sql, "verify", out)
+
+    def refused(self, r, *texts):
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout, "")
+        for text in ("FAIL: ",) + texts:
+            self.assertIn(text, r.stderr)
+
+    def test_verify_19_creates_both_extensions(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                r, log = self.verify(shell, "19", files_of("19"), READER_SQL + MANAGED_SQL)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("lakehouse_managed %s" % MANAGED_VERSION, r.stdout)
+                self.assertTrue(r.stdout.endswith(" OK\n"), r.stdout)
+                # the reader alone in the first database, and it is asked
+                # before the second database exists
+                first = [s for db, s in log if db == "postgres"]
+                self.assertFalse([s for s in first if "lakehouse_managed" in s and "CREATE EXTENSION" in s])
+                order = [i for i, s in enumerate(first)
+                         if "FROM pg_am" in s or "FROM pg_event_trigger" in s or "CREATE DATABASE" in s]
+                self.assertEqual(len(order), 3)
+                self.assertIn("CREATE DATABASE", first[order[2]])
+                second = [s for db, s in log if db == CHECK_DB]
+                self.assertIn("CREATE EXTENSION lakehouse_managed CASCADE", second[0])
+                self.assertFalse([s for s in second if "CREATE EXTENSION lakehouse;" in s])
+                self.assertEqual(len(second), 4)
+
+    def test_verify_19_refuses(self):
+        def answer(db, text, out, status=0):
+            return [[db, text, out, status]] + READER_SQL + MANAGED_SQL
+
+        def without(name):
+            return {k: v for k, v in files_of("19").items() if k != name}
+
+        good = READER_SQL + MANAGED_SQL
+        cases = {
+            "no control file": (without(MANAGED_CONTROL), good, "lakehouse_managed.control"),
+            "two control files": (dict(files_of("19"), **{"other/lakehouse_managed.control": ""}), good,
+                                  "lakehouse_managed.control"),
+            "no script": (without(MANAGED_SCRIPT), good, "lakehouse_managed--"),
+            "control file without a version": (
+                dict(files_of("19"), **{MANAGED_CONTROL: "requires = 'lakehouse'\n"}), good, "default_version"),
+            "access method with the reader alone": (
+                files_of("19"), answer("postgres", "FROM pg_am", "1"), "access method", "reader alone"),
+            "event trigger with the reader alone": (
+                files_of("19"), answer("postgres", "FROM pg_event_trigger", "1"), "event trigger", "reader alone"),
+            "the reader's question fails": (
+                files_of("19"), answer("postgres", "FROM pg_am", "", 1), "access method"),
+            "no second database": (
+                files_of("19"), answer("postgres", "CREATE DATABASE", "", 1), "database"),
+            "lakehouse_managed cannot be created": (
+                files_of("19"), answer(CHECK_DB, "CREATE EXTENSION lakehouse_managed", "", 1), "cannot be created"),
+            "another version": (
+                files_of("19"), answer(CHECK_DB, "CREATE EXTENSION lakehouse_managed", "0.15"),
+                "'0.15'", MANAGED_VERSION),
+            "no reader after the cascade": (
+                files_of("19"), answer(CHECK_DB, "extname = 'lakehouse'", ""), "CASCADE"),
+            "no access method": (
+                files_of("19"), answer(CHECK_DB, "FROM pg_am", "0"), "access method"),
+            "no event trigger": (
+                files_of("19"), answer(CHECK_DB, "FROM pg_event_trigger", "0"), "event trigger"),
+            "the event trigger question fails": (
+                files_of("19"), answer(CHECK_DB, "FROM pg_event_trigger", "", 1), "event trigger"),
+        }
+        for name, (files, sql, *texts) in cases.items():
+            for shell in SHELLS:
+                with self.subTest(case=name, shell=shell):
+                    r, _ = self.verify(shell, "19", files, sql)
+                    self.refused(r, *texts)
+
+    def test_verify_17_and_18_have_the_reader_alone(self):
+        for major in ("17", "18"):
+            for shell in SHELLS:
+                with self.subTest(major=major, shell=shell):
+                    r, log = self.verify(shell, major, files_of(major), READER_SQL)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("no lakehouse_managed", r.stdout)
+                    self.assertTrue([s for db, s in log if "pg_available_extensions" in s
+                                     and "lakehouse_managed" in s and db == "postgres"])
+                    self.assertFalse([s for db, s in log if db != "postgres" or "CREATE DATABASE" in s])
+
+    def test_verify_17_and_18_refuse(self):
+        for major in ("17", "18"):
+            cases = (
+                ("control file", dict(files_of(major), **{MANAGED_CONTROL: ""}), READER_SQL),
+                ("script", dict(files_of(major), **{MANAGED_SCRIPT: ""}), READER_SQL),
+                ("available", files_of(major), [["postgres", "pg_available_extensions", "1", 0]] + READER_SQL),
+                ("the question fails", files_of(major),
+                 [["postgres", "pg_available_extensions", "", 1]] + READER_SQL),
+            )
+            for name, files, sql in cases:
+                for shell in SHELLS:
+                    with self.subTest(major=major, case=name, shell=shell):
+                        r, _ = self.verify(shell, major, files, sql)
+                        self.refused(r, "lakehouse_managed", "PostgreSQL %s" % major)
+
+    def collect(self, shell, major, files):
+        self.count += 1
+        out = os.path.join(self.dir, "out%d" % self.count)
+        r, _ = self.script(shell, major, files, [], "collect", out, "t", collect_major=major)
+        return r
+
+    def test_collect_checks_the_build_stage(self):
+        # A stage that passes goes on to the tarball, which collect then
+        # refuses for the notices these stages do not have: that later
+        # refusal shows the stage was accepted.
+        for major in MAJORS:
+            for shell in SHELLS:
+                with self.subTest(major=major, shell=shell):
+                    r = self.collect(shell, major, files_of(major))
+                    self.refused(r, "notices")
+                    self.assertNotIn("lakehouse_managed", r.stderr)
+        for shell in SHELLS:
+            for name in (MANAGED_CONTROL, MANAGED_SCRIPT):
+                with self.subTest(shell=shell, missing=name):
+                    r = self.collect(shell, "19", {k: v for k, v in files_of("19").items() if k != name})
+                    self.refused(r, "build stage", "lakehouse_managed")
+                    self.assertNotIn("notices", r.stderr)
+                for major in ("17", "18"):
+                    with self.subTest(shell=shell, major=major, extra=name):
+                        r = self.collect(shell, major, dict(files_of(major), **{name: ""}))
+                        self.refused(r, "build stage", "lakehouse_managed", "PostgreSQL %s" % major)
+                        self.assertNotIn("notices", r.stderr)
 
 
 if __name__ == "__main__":
