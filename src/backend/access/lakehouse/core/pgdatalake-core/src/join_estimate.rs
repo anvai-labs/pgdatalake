@@ -195,8 +195,7 @@ impl IntegerJoinSample {
     }
 }
 
-#[cfg(test)]
-mod filtered;
+pub(crate) mod filtered;
 
 #[cfg(test)]
 mod tests {

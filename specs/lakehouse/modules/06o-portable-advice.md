@@ -227,14 +227,25 @@ evidence, resources and observations separate.
    a production threshold. No scheduler or automatic refresh starts
    under the observation gate.
 
+## Filtered PostgreSQL shadow
+
+**2026-12-28 UTC · Closed.** The [observer check][filtered-hook] links
+the bounded count to an opt-in consumer. PostgreSQL verifies
+column and predicate identity. Rust filters the projected keys
+and counts exact pairs. The observer matched five pairs and zero
+on a local fixture. Both refreshes together made 107 requests.
+Costing, multiway joins and external consumers remain on hold.
+
+[filtered-hook]: 08d-join-cardinality.md#filtered-postgresql-shadow
+
 ## Filtered key replay
 
 **2026-12-28 UTC · Closed.** The [file 28 check][compact] kept
 3237 distinct candidate keys and recovered 12 pairs. A second
-pass over the filtered returns verified full keys. Keep this in
-core test support. PostgreSQL owns recognition and costing.
-The observer accepts two unfiltered base inputs for composite
-counts. It cannot consume this filtered multiway case. No fresh
+pass over the filtered returns verified full keys. The later
+observer reuses the count on a smaller shape. PostgreSQL owns
+recognition and costing. The observer cannot consume this
+filtered multiway case. No fresh
 authorization for live acquisition or embedded adapters follows.
 
 [compact]: 08d-join-cardinality.md#filtered-key-replay
@@ -370,6 +381,9 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-28. Share the replay verifier with the PostgreSQL shadow
+observer now that two filtered base inputs have a consumer.
 
 2026-12-28. Allow one offline filtered comparison because a complete
 frequency table for each side would exceed the group limits.

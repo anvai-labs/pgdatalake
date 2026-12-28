@@ -90,6 +90,61 @@ pub unsafe extern "C" fn pg_datalake_shadow_integer_join(input: *const c_char) -
     .unwrap_or(-1.0)
 }
 
+/// Maximum live input rows per side, including rows discarded for NULLs.
+pub const PG_DATALAKE_FILTERED_LIMIT: u32 = 32_768;
+
+/// One complete non-NULL row in the host-certified projection.
+#[repr(C)]
+pub struct PgDatalakeFilteredKey {
+    pub first: i64,
+    pub second: i64,
+    pub selector: i64,
+}
+
+/// Counts strict equality pairs after applying both selector equalities.
+/// Returns a negative sentinel for unsupported evidence.
+///
+/// # Safety
+/// Each non-null, aligned, in-limit input must name a single initialized
+/// array of the given length, immutable for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_shadow_filtered_join(
+    left: *const PgDatalakeFilteredKey,
+    left_len: u32,
+    left_value: i64,
+    right: *const PgDatalakeFilteredKey,
+    right_len: u32,
+    right_value: i64,
+) -> f64 {
+    fn selected(
+        rows: &[PgDatalakeFilteredKey],
+        value: i64,
+    ) -> impl Iterator<Item = [i64; 2]> + Clone + '_ {
+        rows.iter()
+            .filter(move |row| row.selector == value)
+            .map(|row| [row.first, row.second])
+    }
+
+    std::panic::catch_unwind(|| {
+        for (rows, len) in [(left, left_len), (right, right_len)] {
+            if rows.is_null() || !rows.is_aligned() || len > PG_DATALAKE_FILTERED_LIMIT {
+                return None;
+            }
+        }
+        // SAFETY: the caller owns both arrays and the bound keeps byte
+        // lengths below isize::MAX even on 32-bit hosts.
+        let left = unsafe { std::slice::from_raw_parts(left, left_len as usize) };
+        let right = unsafe { std::slice::from_raw_parts(right, right_len as usize) };
+        crate::join_estimate::filtered::pairs(
+            selected(left, left_value),
+            selected(right, right_value),
+        )
+    })
+    .ok()
+    .flatten()
+    .map_or(-1.0, f64::from)
+}
+
 /// Returns zero matching samples when the caller lacks comparable observations.
 ///
 /// # Safety
@@ -6029,6 +6084,59 @@ pub unsafe extern "C" fn pg_datalake_write_free(ws: *mut WriteSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::float_cmp)] // All admitted pair counts fit exactly in float8.
+    fn filtered_join_checks_both_selectors_and_ordered_keys() {
+        let row = |first, second, selector| PgDatalakeFilteredKey {
+            first,
+            second,
+            selector,
+        };
+        let left = [row(-1, 2, -7), row(-1, 2, -7), row(-1, 2, 4)];
+        let right = [
+            row(-1, 2, 4),
+            row(-1, 2, 4),
+            row(-1, 2, 4),
+            row(-1, 2, -7),
+            row(2, -1, 4),
+        ];
+        // SAFETY: both arrays remain live and immutable throughout the calls.
+        let pairs = |l, r, value| unsafe {
+            pg_datalake_shadow_filtered_join(left.as_ptr(), l, -7, right.as_ptr(), r, value)
+        };
+        assert_eq!(pairs(3, 5, 4), 6.0);
+        assert_eq!(pairs(3, 5, 0), 0.0);
+        assert_eq!(pairs(0, 5, 4), 0.0);
+        assert_eq!(pairs(3, 0, 4), 0.0);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // The maximum pair count is 2^30.
+    fn filtered_join_refuses_invalid_inputs_and_excess_candidates() {
+        let limit = PG_DATALAKE_FILTERED_LIMIT;
+        let mut rows: Vec<_> = (0..=limit)
+            .map(|_| PgDatalakeFilteredKey {
+                first: 1,
+                second: 2,
+                selector: 3,
+            })
+            .collect();
+        let p = rows.as_ptr();
+        // SAFETY: invalid pointers must be refused, all admitted spans are live.
+        let pairs = |a, n, b, m| unsafe { pg_datalake_shadow_filtered_join(a, n, 3, b, m, 3) };
+        assert!(pairs(std::ptr::null(), 0, p, 1) < 0.0);
+        assert!(pairs(p, 1, std::ptr::null(), 0) < 0.0);
+        assert!(pairs(p.wrapping_byte_add(1), 1, p, 1) < 0.0);
+        assert!(pairs(p, limit + 1, p, 1) < 0.0);
+        assert!(pairs(p, 1, p, limit + 1) < 0.0);
+        assert_eq!(pairs(p, limit, p, limit), 1_073_741_824.0);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.first = i as i64;
+        }
+        let p = rows.as_ptr();
+        assert!(pairs(p, 10_001, p, 10_001) < 0.0);
+    }
 
     /// The 513th file of a snapshot is refused, by naming each setting that can
     /// help, and the 4,097th of a publication.
