@@ -249,6 +249,15 @@ scheduler, serving change or external adapter work follows.
 
 [arrival]: modules/06o-portable-advice.md#managed-refresh-replay
 
+**2026-12-28 UTC · File 28 closed at preflight.** The owner allowed
+one [PostgreSQL diagnostic][check28] to decide whether adding the
+three date estimates to the overlap avoids remote rereads. Stop if
+the three executions lack comparable evidence. The overlap-only plan
+has no matching execution and the other caps differ. Keep runtime
+qualification and serving changes frozen.
+
+[check28]: modules/08d-join-cardinality.md#sf10-file-28-preflight
+
 **2026-12-28 UTC · Filtered shadow closed.** The owner reopened
 one local [observer check][filtered-hook] after #752. Can PostgreSQL
 compare its row estimate with verified, filtered pairs before
@@ -654,6 +663,10 @@ target remains unconfirmed.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-28. Narrow the planning stop for one file 28 comparison.
+The two-input observer cannot test the multiway plan. The
+comparison ended at the local evidence check.
 
 2026-12-28. Allow one filtered observation because the two-column
 refresh has no evidence for a separate filter column.

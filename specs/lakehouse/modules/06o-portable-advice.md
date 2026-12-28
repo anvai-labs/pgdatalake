@@ -227,6 +227,15 @@ evidence, resources and observations separate.
    a production threshold. No scheduler or automatic refresh starts
    under the observation gate.
 
+## PostgreSQL file 28 preflight
+
+**2026-12-28 UTC · Closed.** The [local check][check28] recovered
+all four historical inputs. No matched execution shows whether the
+extra date estimates prevented remote rereads. Stop here. No new
+collection or planner work follows.
+
+[check28]: 08d-join-cardinality.md#sf10-file-28-preflight
+
 ## Filtered PostgreSQL shadow
 
 **2026-12-28 UTC · Closed.** The [observer check][filtered-hook] links
@@ -385,6 +394,10 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-28. Narrow the planning stop for one file 28 comparison.
+The two-input observer cannot test the multiway plan. The
+comparison ended at the local evidence check.
 
 2026-12-28. Share the replay verifier with the PostgreSQL shadow
 observer now that two filtered base inputs have a consumer.

@@ -35,6 +35,12 @@ File 1 has substitute evidence from a rewrite after the native run
 hit its cap. The receipt leaves acceptance to the owner. See the
 [roadmap check][m01] for the distinction from the earlier timings.
 
+The [file 28 preflight][check28] recovered four counts on historical
+pins. The overlap-only arm lacks an execution record in the comparison.
+The diagnostic stopped without establishing a reduction in reads.
+
+[check28]: modules/08d-join-cardinality.md#sf10-file-28-preflight
+
 The [filtered shadow check][filtered] matched SQL
 counts on two local foreign inputs with one equality filter each.
 Refresh work exceeded a single execution in requests. No default

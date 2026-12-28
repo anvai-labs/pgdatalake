@@ -160,6 +160,78 @@ gate 4 families. It cannot substitute for q28 and q18 against q54 and
 q68, combined latency and request evidence, shaped SF10 or managed
 cuts. Report missing arms. Keep defaults unchanged.
 
+## SF10 file 28 preflight
+
+**2026-12-28 UTC · Closed at preflight.** Does PostgreSQL need the three
+date estimates as well as the filtered overlap to avoid repeated
+remote reads? The owner authorized one diagnostic on file 28
+(TPC-DS template 25). Require native, overlap alone and all four
+under a common cap. Stop on missing evidence. No new shared run.
+
+**Inputs.** The six table UUIDs, snapshots, file counts and row
+counts in the [08e archive][plans28] matched the saved
+[planning inventory][inv28]. Check the inventory and receipt hashes
+there. Match the trimmed SQL hash for file 28 in that receipt, the
+[overlap receipt][q28-data] and the four-count smoke in the archive.
+The sensitivity plans rely on the archive and ordinal for identity.
+
+We reconstructed the four values on these historical pins without
+using the target join's execution counts as inputs.
+
+- Use the [saved projections](#sf10-q28-filtered-overlap). Verify the
+  inventory and each Arrow file's digest, field IDs and row count.
+  The private vector manifest has SHA-256
+  `305a115ec93f5deb561b71ac029b713097463269f4903020478774e311a9f908`.
+- For d1, take just April 1999 from the date projection. Match the
+  date and store sales pins, fields and zero deletes in
+  [date coverage][dates28]. In its `receipt.json` check that
+  `facts.store_sales.counts.rows` has unique keys and sums to
+  28800991 including NULL. Sum the frequencies of the 30 April
+  keys for 259750 store sales. The archive supplies frequencies.
+  The private projection supplies the April keys.
+- For d2 and d3, use all 214 dates in April through October 1999.
+  Count 261255 returns and 1498004 catalog sales before dropping
+  incomplete pairs. Sum matching return frequencies over complete
+  catalog customer and item keys for 12 pairs.
+
+These reproduce the four smoke inputs. The historical planner
+experiment itself used execution labels. The reconstruction needs
+private data and supplies no acquisition cost or current binding.
+
+**Plans and executions.** In `sf10/planner/28-*.json`, apply the
+[08e exposure definition][flip] to the two sales scans and d3.
+An exposed scan need not reopen a file.
+
+| Plan | Nested loops | Exposed among these three |
+| --- | ---: | --- |
+| `ordinary` | 4 | store sales |
+| `four_way_only` | 4 | d3 |
+| `observed_four_edges` | 3 | none |
+
+With overlap alone, Materialize has an estimate of 11 rows from
+returns, catalog sales and d2. The winning plan joins store sales
+and d1 before d3. It never builds the four-way subset by itself.
+With all four estimates the plan materializes the 12-row overlap.
+
+In `sf10/executions.jsonl` ordinary timed out at 75 seconds.
+The overlap-only arm has no execution in this archive. The
+four-count run in `sf10/smoke-q28.json` completed under a 240-second
+cap and opened the d3 file once. The completed hash control cannot
+replace the missing arms. No comparison of actual reopens follows.
+
+The later inventory used dynamic statistics with the guard on
+and no ANALYZE. Its cold and warm plans for file 28 match and
+have seven hash joins and no nested loop. They are planning records.
+The separate [pilot][pilot28] reports eight scan loops and 139 opens
+in total. Neither establishes a benefit from supplying these counts.
+The need for the three extra estimates remains unresolved. No change
+to costing, collection, defaults or release gates.
+
+[plans28]: fixtures/tpcds-join-cardinality/scale-plan-replay.zip
+[inv28]: fixtures/sf10-shapes.md#planning-inventory-for-offline-join-work
+[dates28]: fixtures/sf10-gap/date-coverage.zip
+[pilot28]: fixtures/sf10-projection.json
+
 ## Filtered PostgreSQL shadow
 
 **2026-12-28 UTC.** Test one filtered two-input shape using the
@@ -796,6 +868,10 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. Narrow the planning stop for one file 28 comparison.
+The two-input observer cannot test the multiway plan. The
+comparison ended at the local evidence check.
 
 2026-12-28. The filtered observer uses the verifier from #752
 because the two-column summaries omit the selector. Keep
