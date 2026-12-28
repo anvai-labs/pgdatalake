@@ -2,7 +2,7 @@
  * fdw_join_counts.c
  *    Backend-local join sizing experiment (spec 19 section 6.5).
  *
- * Scalar counts and a small dimension, or two composite frequency tables
+ * Scalar counts and a small dimension, or two composite projections
  * for shadow use only. Never open a scan in the planner.
  *-------------------------------------------------------------------------
  */
@@ -66,11 +66,13 @@ struct LakehouseJoinCounts
 	char	   *pin;
 	AttrNumber	key;
 	AttrNumber	filter;
+	AttrNumber	selector;
 	uint64		generation;
 	HTAB	   *groups;
 	int64		live;
 	int64		nulls;
 	DimensionRow *rows;
+	PgDatalakeFilteredKey *triples;
 	int			used;
 	bool		overflow;
 	char	   *prefix;
@@ -227,7 +229,9 @@ counts_create(Relation rel, int ncols, bool composite)
 	c->relid = RelationGetRelid(rel);
 	c->relhash = GetSysCacheHashValue1(RELOID, ObjectIdGetDatum(c->relid));
 	c->composite = composite;
-	if (ncols == 2 && !composite)
+	if (composite && ncols == 3)
+		c->triples = palloc_array(PgDatalakeFilteredKey, PG_DATALAKE_FILTERED_LIMIT);
+	else if (ncols == 2 && !composite)
 	{
 		c->rows = palloc_array(DimensionRow, MAX_DIM_ROWS);
 	}
@@ -247,7 +251,7 @@ LakehouseJoinCounts *
 lakehouse_counts_start(Relation rel, int ncols)
 {
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
-	if (ncols == 2 && shadow && !enabled && counts_context())
+	if ((ncols == 2 || ncols == 3) && shadow && !enabled && counts_context())
 	{
 		/*
 		 * Replace before binding. Failed or oversized refreshes must not
@@ -323,7 +327,7 @@ lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint6
 	old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
 	c = counts_create(rel, n, false);
 	MemoryContextSwitchTo(old);
-	if (lakehouse_counts_bind(c, state->session, attrs[0], attrs[1]))
+	if (lakehouse_counts_bind(c, state->session, attrs[0], attrs[1], NULL))
 		pending = state->capture = c;
 	else
 		MemoryContextDelete(c->context);
@@ -409,11 +413,19 @@ physical_field(ScanSession *session, Form_pg_attribute attr)
 
 bool
 lakehouse_counts_bind(LakehouseJoinCounts *c, ScanSession *session,
-					  Form_pg_attribute key, Form_pg_attribute filter)
+					  Form_pg_attribute key, Form_pg_attribute filter, Form_pg_attribute selector)
 {
 	int64		key_id = physical_field(session, key);
 	int64		filter_id = filter ? physical_field(session, filter) : 0;
 
+	if (c->triples)
+	{
+		int64		selector_id = physical_field(session, selector);
+
+		if (selector_id <= 0 || selector_id == key_id || selector_id == filter_id)
+			return false;
+		c->selector = selector->attnum;
+	}
 	c->key = key->attnum;
 	if (filter)
 		c->filter = filter->attnum;
@@ -431,13 +443,28 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 		uint32		r = batch->live_idx[j];
 		int64		key;
 
-		if (cols[0].nulls[r] || (c->composite && cols[1].nulls[r]))
+		/* Charge all live rows, even when strict equality rules out a NULL. */
+		if (c->triples && c->used + c->nulls >= PG_DATALAKE_FILTERED_LIMIT)
+		{
+			c->overflow = true;
+			break;
+		}
+		if (cols[0].nulls[r] || (c->composite && cols[1].nulls[r]) ||
+			(c->triples && cols[2].nulls[r]))
 		{
 			c->nulls++;
 			continue;
 		}
 		key = ((const int64 *) cols[0].values)[r];
-		if (c->groups)
+		if (c->triples)
+		{
+			PgDatalakeFilteredKey *row = &c->triples[c->used++];
+
+			row->first = key;
+			row->second = ((const int64 *) cols[1].values)[r];
+			row->selector = ((const int64 *) cols[2].values)[r];
+		}
+		else if (c->groups)
 		{
 			bool		found;
 			int64		pair[2] = {key, c->composite ? ((const int64 *) cols[1].values)[r] : 0};
@@ -504,7 +531,7 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, co
 	}
 	if (*slot)
 		MemoryContextDelete((*slot)->context);
-	if (!counts_complete(c))
+	if (!counts_complete(c) || (c->triples && c->used + c->nulls != live))
 		return;
 	c->generation = generation;
 	if (c->reusable)
@@ -610,6 +637,50 @@ matches_equality(RestrictInfo *ri, Index f, AttrNumber fk, Index d, AttrNumber d
 		(matches_column(b, f, fk) && matches_column(a, d, dk));
 }
 
+/* Accept one strict integer comparison with a literal, in either order. */
+static bool
+filter_value(RelOptInfo *rel, AttrNumber column, int64 *value)
+{
+	OpExpr	   *filter;
+	Node	   *a;
+	Node	   *b;
+	Const	   *constant;
+
+	if (list_length(rel->baserestrictinfo) != 1)
+		return false;
+	filter = integer_equality(linitial_node(RestrictInfo, rel->baserestrictinfo));
+	if (!filter)
+		return false;
+	a = linitial(filter->args);
+	b = lsecond(filter->args);
+	if (IsA(a, Const))
+	{
+		a = lsecond(filter->args);
+		b = linitial(filter->args);
+	}
+	if (!matches_column(a, rel->relid, column) || !IsA(b, Const))
+		return false;
+	constant = (Const *) b;
+	if (constant->constisnull)
+		return false;
+	switch (constant->consttype)
+	{
+		case INT2OID:
+			*value = DatumGetInt16(constant->constvalue);
+			break;
+		case INT4OID:
+			*value = DatumGetInt32(constant->constvalue);
+			break;
+		case INT8OID:
+			*value = DatumGetInt64(constant->constvalue);
+			break;
+		default:
+			return false;
+	}
+
+	return true;
+}
+
 /*
  * In the two shadow slots, filter names the second key. Both keys must
  * match in refresh order, regardless of clause order.
@@ -662,10 +733,6 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	bool		composite;
 	LakehouseJoinCounts *lhs;
 	LakehouseJoinCounts *rhs;
-	OpExpr	   *filter;
-	Node	   *a;
-	Node	   *b;
-	Const	   *constant;
 	int64		value;
 	int			selected = 0;
 	StringInfoData input;
@@ -704,50 +771,37 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		d = outer;
 	}
 	if (!matches_input(root, f, lhs) || !matches_input(root, d, rhs) ||
-		f->baserestrictinfo || contain_volatile_functions((Node *) q))
+		contain_volatile_functions((Node *) q))
 		return;
 	if (composite)
 	{
-		if (d->baserestrictinfo || lhs->overflow || rhs->overflow ||
+		if (lhs->overflow || rhs->overflow ||
 			!matches_pair(clauses, f->relid, d->relid))
+			return;
+		if (lhs->triples || rhs->triples)
+		{
+			int64		left_value;
+			int64		right_value;
+
+			if (!lhs->triples || !rhs->triples ||
+				!filter_value(f, lhs->selector, &left_value) ||
+				!filter_value(d, rhs->selector, &right_value))
+				return;
+			estimate = pg_datalake_shadow_filtered_join(lhs->triples, lhs->used, left_value,
+														rhs->triples, rhs->used, right_value);
+			goto report;
+		}
+		if (f->baserestrictinfo || d->baserestrictinfo)
 			return;
 		initStringInfo(&input);
 		appendStringInfo(&input, "{\"left\":%s,\"right\":%s}", lhs->prefix, rhs->prefix);
 		goto estimate_pairs;
 	}
-	if (list_length(clauses) != 1 || list_length(d->baserestrictinfo) != 1 ||
+	if (f->baserestrictinfo || list_length(clauses) != 1 ||
 		!matches_equality(linitial_node(RestrictInfo, clauses), f->relid, fact->key,
-						  d->relid, dimension->key))
+						  d->relid, dimension->key) ||
+		!filter_value(d, dimension->filter, &value))
 		return;
-	filter = integer_equality(linitial_node(RestrictInfo, d->baserestrictinfo));
-	if (!filter)
-		return;
-	a = linitial(filter->args);
-	b = lsecond(filter->args);
-	if (IsA(a, Const))
-	{
-		a = lsecond(filter->args);
-		b = linitial(filter->args);
-	}
-	if (!matches_column(a, d->relid, dimension->filter) || !IsA(b, Const))
-		return;
-	constant = (Const *) b;
-	if (constant->constisnull)
-		return;
-	switch (constant->consttype)
-	{
-		case INT2OID:
-			value = DatumGetInt16(constant->constvalue);
-			break;
-		case INT4OID:
-			value = DatumGetInt32(constant->constvalue);
-			break;
-		case INT8OID:
-			value = DatumGetInt64(constant->constvalue);
-			break;
-		default:
-			return;
-	}
 
 	initStringInfo(&input);
 	appendStringInfoString(&input, fact->prefix);
@@ -768,6 +822,7 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 estimate_pairs:
 	estimate = pg_datalake_shadow_integer_join(input.data);
 	pfree(input.data);
+report:
 	if (estimate >= 0 && lhs->generation == generation && rhs->generation == generation)
 	{
 		Oid		   *role;

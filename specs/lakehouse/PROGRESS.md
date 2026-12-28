@@ -29,11 +29,30 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-28 UTC · The [PostgreSQL batch aggregate brief][batch] proposes
+a serial foreign scan path. Input profiles, implementation and a
+pinned comparison remain open. This work gates no release.
+
+[batch]: modules/06q-postgres-batch-aggregates.md
+
 2026-12-28 UTC · The [stock SF10 repeat][repeat] in #700 covers
 103 files on PostgreSQL 19. On 102 the unchanged native SQL matched.
 File 1 has substitute evidence from a rewrite after the native run
 hit its cap. The receipt leaves acceptance to the owner. See the
 [roadmap check][m01] for the distinction from the earlier timings.
+
+The [file 28 preflight][check28] recovered four counts on historical
+pins. The overlap-only arm lacks an execution record in the comparison.
+The diagnostic stopped without establishing a reduction in reads.
+
+[check28]: modules/08d-join-cardinality.md#sf10-file-28-preflight
+
+The [filtered shadow check][filtered] matched SQL
+counts on two local foreign inputs with one equality filter each.
+Refresh work exceeded a single execution in requests. No default
+or release gate changed.
+
+[filtered]: modules/08d-join-cardinality.md#filtered-postgresql-shadow
 
 The [PostgreSQL shadow controls][hook] in #735 and #737 reached
 the join hook with complete scalar and paired counts on local

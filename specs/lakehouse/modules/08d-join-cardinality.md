@@ -160,6 +160,137 @@ gate 4 families. It cannot substitute for q28 and q18 against q54 and
 q68, combined latency and request evidence, shaped SF10 or managed
 cuts. Report missing arms. Keep defaults unchanged.
 
+## SF10 file 28 preflight
+
+**2026-12-28 UTC · Closed at preflight.** Does PostgreSQL need the three
+date estimates as well as the filtered overlap to avoid repeated
+remote reads? The owner authorized one diagnostic on file 28
+(TPC-DS template 25). Require native, overlap alone and all four
+under a common cap. Stop on missing evidence. No new shared run.
+
+**Inputs.** The six table UUIDs, snapshots, file counts and row
+counts in the [08e archive][plans28] matched the saved
+[planning inventory][inv28]. Check the inventory and receipt hashes
+there. Match the trimmed SQL hash for file 28 in that receipt, the
+[overlap receipt][q28-data] and the four-count smoke in the archive.
+The sensitivity plans rely on the archive and ordinal for identity.
+
+We reconstructed the four values on these historical pins without
+using the target join's execution counts as inputs.
+
+- Use the [saved projections](#sf10-q28-filtered-overlap). Verify the
+  inventory and each Arrow file's digest, field IDs and row count.
+  The private vector manifest has SHA-256
+  `305a115ec93f5deb561b71ac029b713097463269f4903020478774e311a9f908`.
+- For d1, take just April 1999 from the date projection. Match the
+  date and store sales pins, fields and zero deletes in
+  [date coverage][dates28]. In its `receipt.json` check that
+  `facts.store_sales.counts.rows` has unique keys and sums to
+  28800991 including NULL. Sum the frequencies of the 30 April
+  keys for 259750 store sales. The archive supplies frequencies.
+  The private projection supplies the April keys.
+- For d2 and d3, use all 214 dates in April through October 1999.
+  Count 261255 returns and 1498004 catalog sales before dropping
+  incomplete pairs. Sum matching return frequencies over complete
+  catalog customer and item keys for 12 pairs.
+
+These reproduce the four smoke inputs. The historical planner
+experiment itself used execution labels. The reconstruction needs
+private data and supplies no acquisition cost or current binding.
+
+**Plans and executions.** In `sf10/planner/28-*.json`, apply the
+[08e exposure definition][flip] to the two sales scans and d3.
+An exposed scan need not reopen a file.
+
+| Plan | Nested loops | Exposed among these three |
+| --- | ---: | --- |
+| `ordinary` | 4 | store sales |
+| `four_way_only` | 4 | d3 |
+| `observed_four_edges` | 3 | none |
+
+With overlap alone, Materialize has an estimate of 11 rows from
+returns, catalog sales and d2. The winning plan joins store sales
+and d1 before d3. It never builds the four-way subset by itself.
+With all four estimates the plan materializes the 12-row overlap.
+
+In `sf10/executions.jsonl` ordinary timed out at 75 seconds.
+The overlap-only arm has no execution in this archive. The
+four-count run in `sf10/smoke-q28.json` completed under a 240-second
+cap and opened the d3 file once. The completed hash control cannot
+replace the missing arms. No comparison of actual reopens follows.
+
+The later inventory used dynamic statistics with the guard on
+and no ANALYZE. Its cold and warm plans for file 28 match and
+have seven hash joins and no nested loop. They are planning records.
+The separate [pilot][pilot28] reports eight scan loops and 139 opens
+in total. Neither establishes a benefit from supplying these counts.
+The need for the three extra estimates remains unresolved. No change
+to costing, collection, defaults or release gates.
+
+[plans28]: fixtures/tpcds-join-cardinality/scale-plan-replay.zip
+[inv28]: fixtures/sf10-shapes.md#planning-inventory-for-offline-join-work
+[dates28]: fixtures/sf10-gap/date-coverage.zip
+[pilot28]: fixtures/sf10-projection.json
+
+## Filtered PostgreSQL shadow
+
+**2026-12-28 UTC.** Test one filtered two-input shape using the
+gate 2 observer. Require matching integer equality filters on the
+third projected columns and strict equalities on the first two.
+Bound each refresh at 32768 live rows. Admit no partial coverage.
+Require agreement with SQL or a documented refusal, unchanged plans
+and results, and no added origin requests during planning.
+
+**Scope.** Use the [gate 2](#gate-2-shadow) transaction, user,
+binding and query checks. The [refresh order][counts] supplies
+two integer keys followed by one integer selector on each side.
+Validate three distinct physical fields. Retain complete triples
+only, charging rows with NULLs against the live limit. A missing
+side, a changed binding or a mixture of projection widths cannot
+produce a filtered count. Discard the state at transaction end.
+
+The adapter matches each selector to one non-NULL integer
+constant in the planner restrictions. During join setup it lends
+the two arrays to Rust. The first slot supplies the Bloom filter.
+The same [verifier](#filtered-key-replay) checks the candidate
+keys against the first input again. Excess candidates cause
+refusal. Refresh order can affect admission. The two arrays
+reserve 1572864 bytes of row payload at 24 bytes per triple.
+Planning also needs the 512 KiB filter and up to 10000 candidate
+entries. These limits exclude allocator and map overhead. The
+count is at most 2^30 and fits exactly in the diagnostic float8.
+
+**Closed on local runtime evidence.** The [fixture][probe] uses
+two bindings of pin 502 after a position delete. Join on block
+ID and on `sparse` equal to `changing`. Require `rare = 0` and
+`at_limit = 0`. With `rare = 1` instead, the match disappears.
+The observer reported five pairs in either join order and zero
+for the empty case. SQL agreed on stock PostgreSQL 19 and the
+fork. The fixture compares EXPLAIN JSON and request counts.
+It checks both the live limit and excess candidate groups.
+
+In a separate untimed stock 19.0 check on that fixture, compare
+observation off and on in separate transactions. Use serial
+scans, recorded statistics, file HEAD requests enabled, join-key
+pruning off and JIT off. Count fixture HTTP requests and response
+body bytes around each statement, including catalog and metadata.
+Each refresh read two data files and one position-delete file.
+
+| Statement | Requests | Body bytes |
+| --- | ---: | ---: |
+| Refresh block ID, sparse, rare | 49 | 152381 |
+| Refresh block ID, changing, at_limit | 58 | 457747 |
+| Plain EXPLAIN per case | 0 | 0 |
+| Direct or reversed query, each | 57 | 198072 |
+| Empty query | 60 | 198357 |
+
+PostgreSQL estimated three rows in each case. Plans, results and
+request and byte totals matched across settings. A fresh pair of
+refreshes cost 107 requests against 57 for one direct execution.
+This counts full refresh work in both arms. It leaves CPU time,
+reuse economics and multiway SF10 qualification open. No planner
+row estimate changes.
+
 ## Filtered key replay
 
 **2026-12-28 UTC · Untimed local runtime evidence.** Can a
@@ -208,8 +339,8 @@ materialized both filtered inputs. The summary bound gives no
 bound on total memory or evidence of a latency or I/O saving.
 
 Only the synthetic controls run in CI. Replaying the SF10 count
-requires the private vectors. The current observer accepts neither
-these filtered subjoins nor their full group counts. No planner
+requires the private vectors. The observer cannot accept
+these filtered subjoins or their full group counts. No planner
 integration, plan execution or change to the qualification gates.
 
 [sparse-filter]: #sf10-q28-filtered-overlap
@@ -327,7 +458,7 @@ drops that relation's summary before binding. A third distinct
 input drops both. No scan capture or session retention of these
 summaries. Respect the scalar input and role checks. Match two
 strict built-in integer equalities in either clause order, pairing
-fields by position in the two projections. Decline base filters.
+fields by position. The two-column case declines base filters.
 The [count diagnostic][format] validates each frequency table and
 uses the same multiplicity calculation as the scalar path.
 The hook declines rounded results at or above 2^53. A changed
@@ -737,6 +868,14 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. Narrow the planning stop for one file 28 comparison.
+The two-input observer cannot test the multiway plan. The
+comparison ended at the local evidence check.
+
+2026-12-28. The filtered observer uses the verifier from #752
+because the two-column summaries omit the selector. Keep
+unfiltered summaries and the SQL diagnostic unchanged.
 
 2026-12-28. Test a bounded candidate set because both filtered
 inputs exceed the complete summary limit. Keep gate 1 closed.

@@ -667,7 +667,8 @@ pg_lakehouse_refresh_distinct(PG_FUNCTION_ARGS)
 			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 							errmsg("lakehouse distinct snapshot does not match the pin")));
 		if (counts && !lakehouse_counts_bind(counts, session, columns[0].attr,
-											 ncols == 2 ? columns[1].attr : NULL))
+											 ncols >= 2 ? columns[1].attr : NULL,
+											 ncols == 3 ? columns[2].attr : NULL))
 			counts = NULL;
 		files = pg_datalake_scan_task_count(session);
 		for (uint64 i = 0; i < files; i++)

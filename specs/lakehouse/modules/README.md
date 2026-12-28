@@ -48,6 +48,7 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [scan helpers: Rust decoder threads in one backend](06m-scan-helpers.md) (02/06/08/21),
 [stock package on more than one PostgreSQL major](06n-pg-compat.md) (06),
 [packaging review: one extension or two, and which majors](06p-packaging-review.md) (06),
+[PostgreSQL batch aggregates](06q-postgres-batch-aggregates.md) (02/06),
 [release contract](06a-release-contract.md) (06),
 [scoped read handoff](06b-scoped-read-handoff.md) (06),
 [governed published read](06c-governed-published-read.md) (06),
