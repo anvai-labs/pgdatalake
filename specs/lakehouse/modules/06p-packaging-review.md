@@ -68,8 +68,8 @@ Still open:
   designed, S4);
 - whether a fork dump with managed tables restores on a stock server
   (N3);
-- the wording of the label in the release notes *(2026-12-28: this item also
-  named the README; its wording is written)*;
+- the wording of the label in the release notes and the README;
+  *(Superseded 2026-12-28 for the README: its wording is written.)*
 - whether Q1 to Q7 are release requirements for R2. They are not
   decided as requirements.
 
@@ -362,11 +362,8 @@ Stated without mitigation.
 requirements for R2 is not decided.)*
 
 Each is testable. No test below exists yet. *(Superseded 2026-12-28: the
-fixture of #745 has part of Q2, the refusal of a reader at another version,
-and part of Q3, on PostgreSQL 19: with the reader alone no table in the
-schema, no event trigger and no table access method. The package check of
-#749 creates both extensions with `CASCADE`, as Q1 asks. No requirement has
-all of its test.)*
+fixture of #745 and the package check of #749 have parts of several. No
+requirement has all of its test.)*
 
 | | Requirement | Owed test |
 |---|---|---|
