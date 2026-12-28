@@ -693,7 +693,8 @@ what it does not show:
 Memory is sampled and reported. The run fails when it did less than 95% of
 the rate, samples or checks it declares, when a sample or a check failed, and
 when a thread of the run ended with an exception or was still running when
-the verdict was made.
+the verdict was made. An insert that has not answered in 300 seconds, or a
+rewrite in 1800, is an error.
 
 **Running it.** The script reserves nothing. It loads a machine for its
 whole duration, so the machine is reserved first (RULES section 10.2) and

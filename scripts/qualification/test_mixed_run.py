@@ -798,6 +798,8 @@ class WiringTests(unittest.TestCase):
                 ({"publish_failure_samples": 1}, "errors"),
                 ({"rewrite_errors": {"XX000": 1}}, "errors"),
                 ({"undrained": 1}, "rewrite"),
+                ({"per_table": {"t0": age_table(start_ages=[])}}, "publication_age"),
+                ({"bound_s": 1}, "publication_age"),
                 ({"lake_counts_missing": 1}, "manifests"),
                 ({"manifests": {}}, "manifests"),
                 ({"ended": ["checker: ValueError: unreadable answer"]}, "threads"),

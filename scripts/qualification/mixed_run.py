@@ -69,6 +69,8 @@ A run also fails when it did not do what it declares: under 95% of the
 declared rate, under 95% of the expected samples or checks, or a failed
 sample or check; when a thread of the run ended with an exception or was
 still running at the verdict; and when a count of the manifests never came.
+An insert or a rewrite that has not answered after INSERT_TIMEOUT_S or
+REWRITE_TIMEOUT_S is an error.
 
 The rewrite is one standalone SELECT with `dry_run => false` (the call's
 default is a dry run), pinned to `snapshot_id_resolved` of
@@ -152,7 +154,9 @@ REWRITE_TRIES = 5
 REWRITE_RETRY_S = 2
 LAKE_TRIES = 3
 LAKE_RETRY_S = 20
-INSERT_TIMEOUT_S = 300   # an insert or a rewrite not answered by then is an error
+LAKE_COUNT_TIMEOUT_S = 600      # a count of the manifests not answered by then
+INSERT_TIMEOUT_S = 300          # an insert not answered by then is an error
+REWRITE_TIMEOUT_S = 1800        # a rewrite not answered by then is an error
 # module 05d, "A bounded number of manifests": the defaults of Iceberg's writer
 MANIFEST_MERGE_COUNT = 100              # commit.manifest.min-count-to-merge
 MANIFEST_BIN_BYTES = 8 * 1024 * 1024    # commit.manifest.target-size-bytes
@@ -202,7 +206,9 @@ DOES_NOT_SHOW = {
                " bytes. No snapshot is expired and no file removed, so what a"
                " rewrite leaves behind is not looked at, and neither is a table"
                " under expiry. A rewrite's duration, the snapshot count and the"
-               " size of the catalog's reply are reported and not judged.",
+               " size of the catalog's reply are reported and not judged. A"
+               f" rewrite that has not answered after {REWRITE_TIMEOUT_S} seconds"
+               " is ended and fails the run.",
     "errors": "Errors the server logged without failing a statement, and publish"
               " failures that began and cleared between two samples of the status"
               " view.",
@@ -855,7 +861,7 @@ def lake_counts(command, properties, names):
     spec = json.dumps({"properties": properties, "tables": names})
     script = [os.path.abspath(__file__), "--lake-counts", spec]
     done = subprocess.run(command + script, capture_output=True, text=True,
-                          timeout=600)
+                          timeout=LAKE_COUNT_TIMEOUT_S)
     if done.returncode != 0:
         raise RuntimeError("the lake reader failed: " + done.stderr.strip()[-400:])
     return json.loads(done.stdout)
@@ -984,13 +990,14 @@ def sqlstate_of(stderr):
 class Sql(Psql):
     """The drill's psql runner, with the SQLSTATE of a failure."""
 
-    def attempt(self, sql):
+    def attempt(self, sql, timeout=None):
         """(output, None) or (None, sqlstate) of one statement. Raises
-        subprocess.TimeoutExpired when it is not answered in INSERT_TIMEOUT_S."""
+        subprocess.TimeoutExpired when it is not answered in `timeout` seconds,
+        INSERT_TIMEOUT_S unless given."""
         done = subprocess.run(
             self.base + ["-tAq", "-v", "VERBOSITY=sqlstate", "-f", "-"],
             input=sql, text=True, capture_output=True, env=self.env,
-            timeout=INSERT_TIMEOUT_S)
+            timeout=INSERT_TIMEOUT_S if timeout is None else timeout)
         if done.returncode == 0:
             return done.stdout.strip(), None
         return None, sqlstate_of(done.stderr)
@@ -1249,6 +1256,10 @@ def main(argv=None):
             while not stop.is_set():
                 if hold[name].is_set():
                     idle[w].set()
+                    # held past the end of the run, the writer ends: the rewrite
+                    # that holds it is then a thread still running at the verdict
+                    if time.monotonic() >= end_at:
+                        break
                     time.sleep(0.2)
                     continue
                 idle[w].clear()
@@ -1431,7 +1442,8 @@ def main(argv=None):
                     # a plain standalone SELECT, never in a transaction block;
                     # dry_run defaults to true
                     try:
-                        out, state = db.attempt(rewrite_statement(local[name], pin))
+                        out, state = db.attempt(rewrite_statement(local[name], pin),
+                                                timeout=REWRITE_TIMEOUT_S)
                     except subprocess.TimeoutExpired:
                         out, state = None, "timeout"
                     seconds = time.monotonic() - t
@@ -1493,8 +1505,10 @@ def main(argv=None):
             t.join()
         stop.set()
         insert_seconds = time.monotonic() - t0
-        others[1].join(timeout=600)
-        others[2].join(timeout=bound_s + 600)
+        # a check can still be in a count of the manifests: up to three tries
+        others[1].join(timeout=LAKE_TRIES * LAKE_COUNT_TIMEOUT_S
+                       + (LAKE_TRIES - 1) * LAKE_RETRY_S + 60)
+        others[2].join(timeout=REWRITE_TIMEOUT_S + bound_s + 600)
 
         drain_limit = time.monotonic() + bound_s + 30
         while time.monotonic() < drain_limit:
