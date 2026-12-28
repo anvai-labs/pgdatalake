@@ -47,6 +47,8 @@ without upgrading PostgreSQL. Dropping later stays cheap." Not chosen:
 Nothing of this is built or shipped. *(Superseded 2026-12-28: the second extension `lakehouse_managed`, its generated scripts and the amendment to module 06 are built, [module 06n](06n-pg-compat.md#managed-tables-on-postgresql-19). No release carries them.)* Owed, and not part of this change:
 
 - The stock README and the release notes do not carry the label yet.
+  *(Superseded 2026-12-28 for the README, which carries it now. The release
+  notes do not.)*
 - The label has to be reconciled with two standing texts: the roadmap's
   R1 row, "Install the extension on released PostgreSQL 17, 18 or 19",
   and the goals, "the stock package targets released PostgreSQL 17, 18
@@ -67,6 +69,7 @@ Still open:
 - whether a fork dump with managed tables restores on a stock server
   (N3);
 - the wording of the label in the release notes and the README;
+  *(Superseded 2026-12-28 for the README: its wording is written.)*
 - whether Q1 to Q7 are release requirements for R2. They are not
   decided as requirements.
 
@@ -165,7 +168,7 @@ triggers that a script created (P1, P2, T4).
 | T7 | In the fork, the publisher worker registers at startup only under preload. `lakehouse.publisher_enabled` and `lakehouse.publish_database` exist only under preload and change only at a restart. Without preload, `lakehouse.start_publisher()` starts the worker from a backend, and the worker then connects to the database `postgres`. | Read | [`tableam.c`](../../../src/backend/access/lakehouse/tableam.c) lines 8181 to 8240, [`publisher.c`](../../../src/backend/access/lakehouse/publisher.c) lines 210 to 290 and 388 to 392 |
 | T8 | The stock reader also appends: `INSERT` and `COPY FROM` on a foreign table that opts in with `writable 'true'`. "Reader" in this module means the foreign data wrapper package, not a read-only package. | Read | [stock README](../../../src/backend/access/lakehouse/stock/README.md), [module 05b](05b-fdw-direct-writes.md) |
 | T9 | The SF10 result receipt is on the stock PostgreSQL 19 foreign reader. It says R1 stays open and that it gives no result for managed tables. | Measured | [stock results at SF10](fixtures/stock-results-sf10.md) |
-| T10 | R1 (the reader) is ordered before R2 (managed append tables on stock 19). The R2 text says the stock managed package does not exist. | Read | [roadmap](../12-roadmap.md#release-trains) |
+| T10 | R1 (the reader) is ordered before R2 (managed append tables on stock 19). The R2 text says the stock managed package does not exist. *(Superseded 2026-12-28: the roadmap now says that the stock build has managed tables and that no release holds them.)* | Read | [roadmap](../12-roadmap.md#release-trains) |
 | T11 | The reason given for stock managed tables: a hosted PostgreSQL service will not run the fork and installs only the extensions it allows. | Read | [product spec](../17-anvai-lake-product.md), note of 2026-12-22 |
 | T12 | The proposed release contract names capabilities and says absence means disabled. Its red test installs the stock package "with only read capabilities" and expects a request for `managed_append` to fail. | Read | [release contract](06a-release-contract.md) |
 | T13 | The fork builds on PostgreSQL `20devel`. Its table access method fills five callbacks whose names do not occur in the 19.0 header: `index_scan_begin`, `index_scan_reset`, `index_scan_end`, `fetch_tid` and `amoptions`. So `tableam.c` at this commit does not fit stock 19.0 as written. | Read | [`tableam.c`](../../../src/backend/access/lakehouse/tableam.c) lines 7941 to 7945 and 7984, [`tableam.h` at 19.0](https://github.com/postgres/postgres/blob/REL_19_0/src/include/access/tableam.h) |
@@ -194,6 +197,10 @@ No row says anything about how well a project works.
 
 The work is on a local branch at commit `e6384174d85`. It is not pushed.
 A pull request with its fixtures would verify every row.
+*(Superseded 2026-12-28: merged as #745 with the fixture
+[`stock-managed-check.py`](../../../src/test/lakehouse/fixtures/stock-managed-check.py),
+which CI runs on PostgreSQL 19. The rows below keep the tag they had; not
+every one has been compared with the fixture.)*
 
 | Id | Claim | Tag |
 |---|---|---|
@@ -354,7 +361,9 @@ Stated without mitigation.
 *(2026-12-28: the owner chose two. Whether Q1 to Q7 are release
 requirements for R2 is not decided.)*
 
-Each is testable. No test below exists yet.
+Each is testable. No test below exists yet. *(Superseded 2026-12-28: the
+fixture of #745 and the package check of #749 have parts of several. No
+requirement has all of its test.)*
 
 | | Requirement | Owed test |
 |---|---|---|
@@ -409,7 +418,9 @@ May be said, once the thing named exists:
 May not be said:
 
 - Anything about managed tables on stock PostgreSQL as shipped or
-  tested. The proof is local and Reported (S1).
+  tested. The proof is local and Reported (S1). *(Superseded 2026-12-28 for
+  "tested": CI tests them on PostgreSQL 19, #745. No release holds them, so
+  "shipped" may still not be said.)*
 - "Seamless", "zero risk", "safe upgrade", or any claim that the two
   extensions cannot get out of step (P3, N4).
 - "The reader cannot write." It appends when a table opts in (T8).
