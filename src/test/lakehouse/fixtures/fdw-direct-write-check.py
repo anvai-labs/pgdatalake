@@ -1830,7 +1830,9 @@ def cow_restored_sibling(c):
           f"SELECT lakehouse.attach_table('restored','{c.db}.restored','fdwcat'); "
           "CREATE FOREIGN TABLE restored_append(score bigint,label text) SERVER fdwcat "
           f"OPTIONS (table '{c.db}.restored', writable 'true')")
-    c.sql("INSERT INTO restored VALUES (1,'a')")
+    c.sql("SET lakehouse.direct_stage_max_size=0; BEGIN; "
+          "INSERT INTO restored_append VALUES (1,'a'); SAVEPOINT b; "
+          "INSERT INTO restored_append VALUES (3,'c'); RELEASE b; COMMIT")
     c.sql("DELETE FROM restored WHERE score=1")
     c.sql("SET lakehouse.direct_stage_max_size=0; BEGIN; "
           "INSERT INTO restored_append VALUES (1,'a'); SAVEPOINT b; "
@@ -1843,7 +1845,7 @@ def cow_restored_sibling(c):
     listing = json.loads(c.origin["state"]["restored"]["metadata"])["snapshots"][-1]["manifest-list"]
     manifests = avro_records(objects[key(listing)])
     removed, added = manifests
-    [old] = avro_records(objects[key(removed["manifest_path"])])
+    [old] = [e for e in avro_records(objects[key(removed["manifest_path"])]) if e["status"] == 2]
     entries = avro_records(objects[key(added["manifest_path"])])
     entries[0]["data_file"]["file_path"] = old["data_file"]["file_path"]
     for ordinal, entry in enumerate(entries):
@@ -1864,9 +1866,9 @@ def cow_restored_sibling(c):
         objects[key(listing)] = path.read_bytes()
     scan = "SELECT array_agg(score ORDER BY score) FROM restored"
     count = "SELECT count(*) FROM lakehouse.data_files('restored')"
-    assert c.sql(scan) == "{1,2}" and c.sql(count) == "2"
+    assert c.sql(scan) == "{1,2,3}" and c.sql(count) == "3"
     c.sql("DELETE FROM restored WHERE score=2")
-    assert c.sql(scan) == "{1}" and c.sql(count) == "1"
+    assert c.sql(scan) == "{1,3}" and c.sql(count) == "2"
     c.report(case="cow-restored-sibling")
 
 

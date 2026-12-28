@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
+mod merge;
+use merge::MergePolicy;
+
 use crate::catalog::metadata::Snapshot;
 pub use crate::manifest::encode::{
     build_manifest_bytes, build_manifest_bytes_entries, build_manifest_list_bytes, DeletedDataFile,
@@ -67,6 +70,27 @@ fn manifest_counts(
     Ok(counts)
 }
 
+/// The value of an entry's field, with the union around it taken off.
+fn avro_field<'a>(
+    v: &'a apache_avro::types::Value,
+    name: &str,
+) -> Option<&'a apache_avro::types::Value> {
+    use apache_avro::types::Value as V;
+    fn plain(v: &V) -> &V {
+        match v {
+            V::Union(_, inner) => inner,
+            other => other,
+        }
+    }
+    match plain(v) {
+        V::Record(fields) => fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| plain(v)),
+        _ => None,
+    }
+}
+
 /// The six list counts of a manifest, from its bytes alone: files and rows
 /// by entry status (existing, added, deleted). It uses each entry's
 /// `status` and `data_file.record_count` only, and applies none of the scan
@@ -76,21 +100,6 @@ fn manifest_counts(
 /// `checked_entry` refuses.
 fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     use apache_avro::types::Value as V;
-    fn plain(v: &V) -> &V {
-        match v {
-            V::Union(_, inner) => inner,
-            other => other,
-        }
-    }
-    fn field<'a>(v: &'a V, name: &str) -> Option<&'a V> {
-        match plain(v) {
-            V::Record(fields) => fields
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| plain(v)),
-            _ => None,
-        }
-    }
     let invalid = |what: &str| StorageError::Decode(format!("manifest entry: {what}"));
     let reader = apache_avro::Reader::new(bytes)
         .map_err(|e| StorageError::Decode(format!("manifest avro: {e}")))?;
@@ -98,15 +107,16 @@ fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
     let mut counts = [(0_i64, 0_i64); 3];
     for value in reader {
         let value = crate::manifest::checked_entry(marker.as_deref(), value)?;
-        let status = match field(&value, "status") {
+        let status = match avro_field(&value, "status") {
             Some(V::Int(s @ 0..=2)) => usize::try_from(*s).map_err(|_| invalid("status"))?,
             _ => return Err(invalid("status")),
         };
-        let records = match field(&value, "data_file").and_then(|d| field(d, "record_count")) {
-            Some(V::Long(n)) if *n >= 0 => *n,
-            Some(V::Int(n)) if *n >= 0 => i64::from(*n),
-            _ => return Err(invalid("record_count")),
-        };
+        let records =
+            match avro_field(&value, "data_file").and_then(|d| avro_field(d, "record_count")) {
+                Some(V::Long(n)) if *n >= 0 => *n,
+                Some(V::Int(n)) if *n >= 0 => i64::from(*n),
+                _ => return Err(invalid("record_count")),
+            };
         let (files, rows) = &mut counts[status];
         *files += 1;
         *rows = rows
@@ -215,7 +225,15 @@ pub(crate) fn write_table_snapshot(
         schema,
         spec_id: params.partition_spec_id,
     };
-    write_snapshot_impl(io, location, new_files, params, limit, Some(header))
+    let policy = MergePolicy::of(&base.properties);
+    write_snapshot_impl(
+        io,
+        location,
+        new_files,
+        params,
+        limit,
+        Some((header, policy)),
+    )
 }
 
 fn write_snapshot_impl(
@@ -224,10 +242,11 @@ fn write_snapshot_impl(
     new_files: &[NewDataFile],
     params: SnapshotParams,
     manifest_list_max_bytes: Option<u64>,
-    header: Option<ManifestHeader<'_>>,
+    table: Option<(ManifestHeader<'_>, MergePolicy)>,
 ) -> Result<WrittenSnapshot, StorageError> {
     use crate::catalog::metadata::{FormatVersion, PartitionSpec};
     use crate::manifest::{ManifestEntryStatus as Status, ManifestReadProfile};
+    let header = table.map(|(header, _)| header);
 
     let SnapshotParams {
         snapshot_id,
@@ -418,10 +437,32 @@ fn write_snapshot_impl(
         }
     }
 
+    // Both branches above have settled the counts these two steps rest on.
+    // A merge needs the table's own schema and spec for the new manifest.
+    let mut merged = None;
+    if let Some((header, policy)) = table {
+        let target = merge::Target {
+            location: &loc,
+            key_prefix: &key_prefix,
+            snapshot_id,
+            sequence,
+            header,
+        };
+        let pending = usize::from(!new_files.is_empty());
+        merged = merge::shorten(
+            io,
+            &mut carried,
+            pending,
+            policy,
+            target,
+            merge::READ_BUDGET,
+        )?;
+    }
+    let replaced_manifests = merged.as_ref().map_or(0, |m| m.replaced);
+
     // manifest avro (the ADDED entries of this snapshot; deletions ride
     // in the rewritten carried manifests). A deletion-only commit (every
     // row of every touched file removed) writes no new manifest at all.
-    let mut data_manifest_keys: Vec<String> = Vec::new();
     let mut list_entries = carried;
     let carried_len = list_entries.len();
     let new_manifest = if new_files.is_empty() {
@@ -493,7 +534,12 @@ fn write_snapshot_impl(
             "prepared manifest list exceeds its byte limit".into(),
         ));
     }
-    if let Some((key, bytes)) = new_manifest {
+    let mut data_manifest_keys: Vec<String> = Vec::new();
+    for (key, bytes) in merged
+        .map(|m| (m.key, m.bytes))
+        .into_iter()
+        .chain(new_manifest)
+    {
         io.put_bytes_new(&key, bytes)?;
         data_manifest_keys.push(key);
     }
@@ -531,6 +577,12 @@ fn write_snapshot_impl(
         summary.insert(
             "rewritten-manifests".to_string(),
             rewritten_manifests.to_string(),
+        );
+    }
+    if replaced_manifests > 0 {
+        summary.insert(
+            "manifests-replaced".to_string(),
+            replaced_manifests.to_string(),
         );
     }
     let snapshot = Snapshot {

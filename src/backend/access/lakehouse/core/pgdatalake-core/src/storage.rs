@@ -1363,7 +1363,7 @@ impl StorageIo {
         Ok(bytes)
     }
 
-    fn stream_bounded(
+    async fn stream_bounded_async(
         &self,
         key: &str,
         max_bytes: u64,
@@ -1386,61 +1386,121 @@ impl StorageIo {
             ..Default::default()
         };
         origin_record(|o| o.stream_gets += 1);
-        self.read(async {
-            tokio::time::timeout(deadline, async {
-                let result = {
-                    let _profile = Timer::new(|p| &mut p.stream_headers_ns);
-                    self.store
-                        .get_opts(&path, options)
-                        .await
-                        .map_err(|error| match error {
-                            object_store::Error::NotFound { .. } => {
-                                StorageError::NotFound("scoped object is unavailable".into())
-                            }
-                            e @ (object_store::Error::PermissionDenied { .. }
-                            | object_store::Error::Unauthenticated { .. })
-                                if matches!(errors, BoundedReadErrors::Provider) =>
-                            {
-                                provider_read_error(e)
-                            }
-                            _ => StorageError::Http("could not read scoped object".into()),
-                        })?
-                };
-                let _profile = Timer::new(|p| &mut p.stream_body_ns);
-                let expected = result.meta.size;
-                if expected > max_bytes {
-                    return Err(StorageError::Config(
-                        "scoped object exceeds the byte limit".into(),
-                    ));
-                }
-                if result.range != (0..expected) {
-                    return Err(StorageError::Decode(
-                        "scoped object response is incomplete".into(),
-                    ));
-                }
-                let mut stream = result.into_stream();
-                let mut remaining = expected;
-                while let Some(chunk) =
-                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-                {
-                    let chunk = chunk
-                        .map_err(|_| StorageError::Http("could not stream scoped object".into()))?;
-                    remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
-                        StorageError::Decode("scoped object exceeds its reported size".into())
-                    })?;
-                    origin_record(|o| o.stream_bytes += chunk.len() as u64);
-                    consume(&chunk);
-                }
-                if remaining != 0 {
-                    return Err(StorageError::Decode(
-                        "scoped object response is truncated".into(),
-                    ));
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|_| StorageError::Http("scoped object read deadline exceeded".into()))?
+        tokio::time::timeout(deadline, async {
+            let result = {
+                let _profile = Timer::new(|p| &mut p.stream_headers_ns);
+                self.store
+                    .get_opts(&path, options)
+                    .await
+                    .map_err(|error| match error {
+                        object_store::Error::NotFound { .. } => {
+                            StorageError::NotFound("scoped object is unavailable".into())
+                        }
+                        e @ (object_store::Error::PermissionDenied { .. }
+                        | object_store::Error::Unauthenticated { .. })
+                            if matches!(errors, BoundedReadErrors::Provider) =>
+                        {
+                            provider_read_error(e)
+                        }
+                        _ => StorageError::Http("could not read scoped object".into()),
+                    })?
+            };
+            let _profile = Timer::new(|p| &mut p.stream_body_ns);
+            let expected = result.meta.size;
+            if expected > max_bytes {
+                return Err(StorageError::Config(
+                    "scoped object exceeds the byte limit".into(),
+                ));
+            }
+            if result.range != (0..expected) {
+                return Err(StorageError::Decode(
+                    "scoped object response is incomplete".into(),
+                ));
+            }
+            let mut stream = result.into_stream();
+            let mut remaining = expected;
+            while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let chunk = chunk
+                    .map_err(|_| StorageError::Http("could not stream scoped object".into()))?;
+                remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                    StorageError::Decode("scoped object exceeds its reported size".into())
+                })?;
+                origin_record(|o| o.stream_bytes += chunk.len() as u64);
+                consume(&chunk);
+            }
+            if remaining != 0 {
+                return Err(StorageError::Decode(
+                    "scoped object response is truncated".into(),
+                ));
+            }
+            Ok(())
         })
+        .await
+        .map_err(|_| StorageError::Http("scoped object read deadline exceeded".into()))?
+    }
+
+    fn stream_bounded(
+        &self,
+        key: &str,
+        max_bytes: u64,
+        deadline: std::time::Duration,
+        errors: BoundedReadErrors,
+        consume: impl FnMut(&[u8]),
+    ) -> Result<(), StorageError> {
+        self.read(self.stream_bounded_async(key, max_bytes, deadline, errors, consume))
+    }
+
+    /// Read several whole objects, each under its byte limit, at most `width`
+    /// at a time, and keep only what `take` makes of each body. The answers
+    /// are in the order of `objects`. One that `budget` did not suffice for,
+    /// or that is not whole or over its limit, is `None`. Any other error of
+    /// the store ends the read.
+    #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
+    pub(crate) fn read_many<T>(
+        &self,
+        objects: &[(String, u64)],
+        width: usize,
+        budget: std::time::Duration,
+        take: impl Fn(usize, &[u8]) -> T,
+    ) -> Result<Vec<Option<T>>, StorageError> {
+        use futures_util::StreamExt;
+        let mut answers: Vec<Option<T>> = objects.iter().map(|_| None).collect();
+        if budget.is_zero() {
+            return Ok(answers);
+        }
+        // `budget` ends the reads, without an error. The limit of one object
+        // is an error, so it must never come first, also where `take` held
+        // up the thread that looks at both.
+        let one = budget.saturating_add(std::time::Duration::from_secs(60));
+        let take = &take;
+        self.read(async {
+            let reads = futures_util::stream::iter(objects.iter().enumerate())
+                .map(|(i, (key, limit))| async move {
+                    let mut bytes = Vec::new();
+                    let read = self
+                        .stream_bounded_async(
+                            key,
+                            *limit,
+                            one,
+                            BoundedReadErrors::Provider,
+                            |chunk| bytes.extend_from_slice(chunk),
+                        )
+                        .await;
+                    (i, read.map(|()| take(i, &bytes)))
+                })
+                .buffer_unordered(width);
+            let mut reads = std::pin::pin!(reads);
+            let end = tokio::time::Instant::now() + budget;
+            while let Ok(Some((i, answer))) = tokio::time::timeout_at(end, reads.next()).await {
+                match answer {
+                    Ok(answer) => answers[i] = Some(answer),
+                    Err(StorageError::Decode(_) | StorageError::Config(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        })?;
+        Ok(answers)
     }
 
     /// Atomically create an object. A key collision never replaces existing
