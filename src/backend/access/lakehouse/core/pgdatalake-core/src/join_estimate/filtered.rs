@@ -1,4 +1,4 @@
-//! Offline shadow check for two certified, filtered key projections.
+//! Shadow check for two certified, filtered key projections.
 
 use std::collections::BTreeMap;
 
@@ -20,25 +20,48 @@ fn positions<const N: usize>([a, b]: Key) -> [(usize, u8); 4] {
     })
 }
 
-// The caller verifies both pins, date filters, ordered fields and coverage.
-// Supply one slot per qualifying row, None for any NULL component. Revisit
-// exactly the same immutable left input to eliminate false positives.
+// The host certifies both projections and excludes NULLs. Even a Cartesian
+// match of all 32,768 rows on each side fits in u32.
+pub(crate) fn pairs(
+    left: impl Iterator<Item = Key> + Clone,
+    right: impl Iterator<Item = Key>,
+) -> Option<u32> {
+    u32::try_from(verify::<BYTES>(left, right)?.0).ok()
+}
+
+// Offline replay supplies one slot per qualifying row, None for a NULL
+// component, and independent row counts for checking coverage.
+#[cfg(test)]
 fn count<const N: usize>(
     left: &[Option<Key>],
     right: &[Option<Key>],
     rows: [usize; 2],
 ) -> Option<(u128, usize)> {
-    if N == 0 || rows != [left.len(), right.len()] {
+    if rows != [left.len(), right.len()] {
+        return None;
+    }
+    verify::<N>(
+        left.iter().flatten().copied(),
+        right.iter().flatten().copied(),
+    )
+}
+
+// Revisit exactly the same immutable left input to eliminate false positives.
+fn verify<const N: usize>(
+    left: impl Iterator<Item = Key> + Clone,
+    right: impl Iterator<Item = Key>,
+) -> Option<(u128, usize)> {
+    if N == 0 {
         return None;
     }
     let mut bits = vec![0_u8; N];
-    for &key in left.iter().flatten() {
+    for key in left.clone() {
         for (byte, mask) in positions::<N>(key) {
             bits[byte] |= mask;
         }
     }
     let mut candidates = BTreeMap::new();
-    for &key in right.iter().flatten() {
+    for key in right {
         if positions::<N>(key)
             .iter()
             .all(|&(byte, mask)| bits[byte] & mask != 0)
@@ -49,7 +72,7 @@ fn count<const N: usize>(
             *candidates.entry(Some(key)).or_insert(0_u64) += 1;
         }
     }
-    let pairs = strict_pairs(&candidates, left.iter().map(|&key| (key, 1)));
+    let pairs = strict_pairs(&candidates, left.map(|key| (Some(key), 1)));
     Some((pairs, candidates.len()))
 }
 

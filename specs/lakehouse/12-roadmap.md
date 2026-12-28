@@ -249,6 +249,21 @@ scheduler, serving change or external adapter work follows.
 
 [arrival]: modules/06o-portable-advice.md#managed-refresh-replay
 
+**2026-12-28 UTC · Filtered shadow closed.** The owner reopened
+one local [observer check][filtered-hook] after #752. Can PostgreSQL
+compare its row estimate with verified, filtered pairs before
+ranking paths? At fixed date counts, the 08e controls changed
+which sales scan was exposed. Check two pinned foreign tables with
+a constant filter on each side. Measure acquisition separately.
+Stop after a verified comparison or refusal. Keep plans, defaults,
+multiway joins, shared runs and other hosts unchanged.
+
+The observer matched the SQL counts, including zero. Acquiring the
+inputs made more requests than one execution on this fixture.
+No sizing change follows. Further planning work needs a new decision.
+
+[filtered-hook]: modules/08d-join-cardinality.md#filtered-postgresql-shadow
+
 **2026-12-28 UTC · Filtered overlap closed.** The owner reopened
 one local [file 28 comparison][compact]. With the date inputs
 fixed, PostgreSQL exposed catalog sales at 48 pairs and neither
@@ -639,6 +654,9 @@ target remains unconfirmed.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-28. Allow one filtered observation because the two-column
+refresh has no evidence for a separate filter column.
 
 2026-12-28. Narrow the #743 stop for one offline check because the
 complete filtered groups exceed the observer limit on both sides.

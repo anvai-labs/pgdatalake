@@ -156,7 +156,7 @@ extern void lakehouse_capture_batch(LakehouseExecState *state);
 extern void lakehouse_capture_end(LakehouseExecState *state);
 extern void lakehouse_join_counts_init(void);
 extern LakehouseJoinCounts *lakehouse_counts_start(Relation rel, int ncols);
-extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter);
+extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter, Form_pg_attribute selector);
 extern void lakehouse_counts_add(LakehouseJoinCounts *counts, const PgDatalakeRowBatch *batch);
 extern void lakehouse_counts_finish(LakehouseJoinCounts *counts, int64 live, const char *uuid, const char *pin);
 

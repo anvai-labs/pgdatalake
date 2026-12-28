@@ -160,6 +160,65 @@ gate 4 families. It cannot substitute for q28 and q18 against q54 and
 q68, combined latency and request evidence, shaped SF10 or managed
 cuts. Report missing arms. Keep defaults unchanged.
 
+## Filtered PostgreSQL shadow
+
+**2026-12-28 UTC.** Test one filtered two-input shape using the
+gate 2 observer. Require matching integer equality filters on the
+third projected columns and strict equalities on the first two.
+Bound each refresh at 32768 live rows. Admit no partial coverage.
+Require agreement with SQL or a documented refusal, unchanged plans
+and results, and no added origin requests during planning.
+
+**Scope.** Use the [gate 2](#gate-2-shadow) transaction, user,
+binding and query checks. The [refresh order][counts] supplies
+two integer keys followed by one integer selector on each side.
+Validate three distinct physical fields. Retain complete triples
+only, charging rows with NULLs against the live limit. A missing
+side, a changed binding or a mixture of projection widths cannot
+produce a filtered count. Discard the state at transaction end.
+
+The adapter matches each selector to one non-NULL integer
+constant in the planner restrictions. During join setup it lends
+the two arrays to Rust. The first slot supplies the Bloom filter.
+The same [verifier](#filtered-key-replay) checks the candidate
+keys against the first input again. Excess candidates cause
+refusal. Refresh order can affect admission. The two arrays
+reserve 1572864 bytes of row payload at 24 bytes per triple.
+Planning also needs the 512 KiB filter and up to 10000 candidate
+entries. These limits exclude allocator and map overhead. The
+count is at most 2^30 and fits exactly in the diagnostic float8.
+
+**Closed on local runtime evidence.** The [fixture][probe] uses
+two bindings of pin 502 after a position delete. Join on block
+ID and on `sparse` equal to `changing`. Require `rare = 0` and
+`at_limit = 0`. With `rare = 1` instead, the match disappears.
+The observer reported five pairs in either join order and zero
+for the empty case. SQL agreed on stock PostgreSQL 19 and the
+fork. The fixture compares EXPLAIN JSON and request counts.
+It checks both the live limit and excess candidate groups.
+
+In a separate untimed stock 19.0 check on that fixture, compare
+observation off and on in separate transactions. Use serial
+scans, recorded statistics, file HEAD requests enabled, join-key
+pruning off and JIT off. Count fixture HTTP requests and response
+body bytes around each statement, including catalog and metadata.
+Each refresh read two data files and one position-delete file.
+
+| Statement | Requests | Body bytes |
+| --- | ---: | ---: |
+| Refresh block ID, sparse, rare | 49 | 152381 |
+| Refresh block ID, changing, at_limit | 58 | 457747 |
+| Plain EXPLAIN per case | 0 | 0 |
+| Direct or reversed query, each | 57 | 198072 |
+| Empty query | 60 | 198357 |
+
+PostgreSQL estimated three rows in each case. Plans, results and
+request and byte totals matched across settings. A fresh pair of
+refreshes cost 107 requests against 57 for one direct execution.
+This counts full refresh work in both arms. It leaves CPU time,
+reuse economics and multiway SF10 qualification open. No planner
+row estimate changes.
+
 ## Filtered key replay
 
 **2026-12-28 UTC · Untimed local runtime evidence.** Can a
@@ -208,8 +267,8 @@ materialized both filtered inputs. The summary bound gives no
 bound on total memory or evidence of a latency or I/O saving.
 
 Only the synthetic controls run in CI. Replaying the SF10 count
-requires the private vectors. The current observer accepts neither
-these filtered subjoins nor their full group counts. No planner
+requires the private vectors. The observer cannot accept
+these filtered subjoins or their full group counts. No planner
 integration, plan execution or change to the qualification gates.
 
 [sparse-filter]: #sf10-q28-filtered-overlap
@@ -327,7 +386,7 @@ drops that relation's summary before binding. A third distinct
 input drops both. No scan capture or session retention of these
 summaries. Respect the scalar input and role checks. Match two
 strict built-in integer equalities in either clause order, pairing
-fields by position in the two projections. Decline base filters.
+fields by position. The two-column case declines base filters.
 The [count diagnostic][format] validates each frequency table and
 uses the same multiplicity calculation as the scalar path.
 The hook declines rounded results at or above 2^53. A changed
@@ -737,6 +796,10 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. The filtered observer uses the verifier from #752
+because the two-column summaries omit the selector. Keep
+unfiltered summaries and the SQL diagnostic unchanged.
 
 2026-12-28. Test a bounded candidate set because both filtered
 inputs exceed the complete summary limit. Keep gate 1 closed.

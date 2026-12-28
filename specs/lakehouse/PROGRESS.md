@@ -35,6 +35,13 @@ File 1 has substitute evidence from a rewrite after the native run
 hit its cap. The receipt leaves acceptance to the owner. See the
 [roadmap check][m01] for the distinction from the earlier timings.
 
+The [filtered shadow check][filtered] matched SQL
+counts on two local foreign inputs with one equality filter each.
+Refresh work exceeded a single execution in requests. No default
+or release gate changed.
+
+[filtered]: modules/08d-join-cardinality.md#filtered-postgresql-shadow
+
 The [PostgreSQL shadow controls][hook] in #735 and #737 reached
 the join hook with complete scalar and paired counts on local
 foreign fixtures. They leave default plans unchanged. They do

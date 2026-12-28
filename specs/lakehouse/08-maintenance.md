@@ -386,7 +386,7 @@ The setting alone starts no scan. Keep diagnostics
 private because counts may reveal data distributions.
 [Eligibility and limits](modules/08d-join-cardinality.md#gate-2-shadow)
 
-For a composite observation, leave sizing off and turn shadow on
+For unfiltered pairs, leave sizing off and turn shadow on
 **before** two explicit two-column refreshes in the same transaction.
 Refresh both pinned foreign inputs in matching key order. Compare
 with the same refreshes and shadow off. Use a direct inner join
@@ -396,6 +396,33 @@ Each side has at most 10,001 groups including the pooled NULL
 bucket. The combined diagnostic input must fit 1 MiB. These
 summaries never size a join and expire at transaction end. The
 refresh still imports distinct statistics. Roll back both arms.
+
+For [filtered pairs][filtered], again turn shadow on before
+both refreshes and keep sizing off. Refresh three integer columns
+on each table. List the two join keys in matching order, then
+the column tested for equality to a constant. Use one such filter
+per table. For example, in the same explicit transaction run
+
+```sql
+SELECT * FROM lakehouse.refresh_distinct(
+    'a', ARRAY['customer', 'item', 'region'], 8);
+SELECT * FROM lakehouse.refresh_distinct(
+    'b', ARRAY['customer', 'item', 'channel'], 8);
+EXPLAIN SELECT a.customer FROM a JOIN b
+  ON a.customer = b.customer AND a.item = b.item
+  WHERE a.region = 2 AND b.channel = 4;
+ROLLBACK;
+```
+
+The filtered observer takes at most 32768 live rows per table
+before filtering. NULL rows count toward the limit. Excess rows
+or more than 10000 distinct candidate keys silence this report.
+The refresh still reads the inputs and imports distinct statistics.
+Keep the same limits and settings for the comparison with shadow
+off. The diagnostic uses transaction-local arrays and a bounded
+count in planning. It does not change join rows.
+
+[filtered]: modules/08d-join-cardinality.md#filtered-postgresql-shadow
 
 For the scalar experiment below, keep the same pruning setting
 in both arms. Runtime join-key pruning
@@ -521,6 +548,9 @@ SELECT target_bytes, file_count, small_files, small_file_ratio
 ```
 
 ## Superseded
+
+2026-12-28. Allow a third column in each explicit shadow refresh
+so a filter on a separate field can be matched to both keys.
 
 2026-12-27. Allow explicit shadow refreshes of two key columns
 to retain joint counts within the transaction. The scalar

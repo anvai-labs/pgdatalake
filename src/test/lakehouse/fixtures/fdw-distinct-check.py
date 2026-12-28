@@ -271,6 +271,55 @@ def check_join_counts(sql, calls):
     assert sql("SELECT count(*) FROM (" + joint.replace("constant_per_key", "empty_key")
                + ") j") == "0"
 
+    # Filter the third column on both bindings to snapshot 502.
+    # In block zero rare=0 leaves four sparse=0 and one sparse=1.
+    # The two live calendar rows for key zero have opposite parity.
+    sparse = left.replace("constant_per_key", "sparse")
+    selected = right.replace("'changing'", "'changing','at_limit'")
+    triples = sparse.replace("'sparse'", "'sparse','rare'") + selected
+    pair = joint.replace("constant_per_key", "sparse")
+    filtered = pair + " WHERE f.rare=0 AND d.at_limit=0"
+    reverse = flipped.replace("constant_per_key", "sparse") + " WHERE 0=d.at_limit AND 0=f.rare"
+    # In this block only a NULL sparse key survives rare=1.
+    selections = [filtered, reverse, filtered.replace("rare=0", "rare=1")]
+    counts = [int(sql("SELECT count(*) FROM (" + q + ") j")) for q in selections]
+    assert counts == [5, 5, 0], counts
+    ready = base + observe + triples
+    _, silent, refresh_only = observe_plans(ready, [])
+    original, hidden, reads = observe_plans(base + triples, selections)
+    observed, bounds, traffic = observe_plans(ready, selections)
+    assert observed == original and not hidden and not silent
+    assert traffic == reads == refresh_only > 0
+    assert bounds == [(str(doc[0]["Plan"]["Plan Rows"]), str(n), str(n))
+                      for doc, n in zip(original, counts)], (bounds, counts)
+    refused = [pair, pair + " WHERE f.rare=0", pair + " WHERE d.at_limit=0",
+               filtered.replace("rare=0", "rare>0"), filtered.replace("rare", "changing"),
+               filtered + " AND d.changing>0", filtered + " AND f.changing>d.changing"]
+    assert not observe_plans(ready, refused)[1]
+    for change in [sparse, right, "SAVEPOINT nested;",
+                   "ALTER FOREIGN TABLE calendar_keys OPTIONS (SET snapshot_id '503');",
+                   "ALTER SERVER edge_srv OPTIONS (SET expected_table_uuid '" + str(uuid4()) + "');"]:
+        assert not observe_plans(ready + change, [filtered, pair])[1], change
+    # Every at_limit appears once per side at changing=0. All 16384
+    # distinct matching pairs survive the filter, above the candidate cap.
+    wide = right.replace("'changing'", "'at_limit','changing'")
+    many = ("SELECT f.block_id FROM edges f JOIN calendar_keys d "
+            "ON f.block_id=d.block_id AND f.at_limit=d.at_limit WHERE f.changing=0 AND d.changing=0")
+    assert sql("SELECT count(*) FROM (" + many + ") j") == "16384"
+    ready = base + observe + wide.replace("calendar_keys", "edges") + wide
+    few = many.replace("d.changing=0", "d.changing=2")
+    assert not observe_plans(ready, [many])[1]
+    reports = observe_plans(ready, [few])[1]
+    assert len(reports) == 1 and reports[0][1:] == ("0", "0"), reports
+
+    # The selector reduces events to one row, but the limit applies
+    # before filtering. A truncated refresh must not report even zero.
+    large = ("ALTER FOREIGN TABLE events OPTIONS (ADD snapshot_id '501');"
+             "SELECT * FROM lakehouse.refresh_distinct('events', ARRAY['bucket','sensor','serial_id'], 64);")
+    narrow = ("SELECT f.bucket FROM events f JOIN calendar_keys d "
+              "ON f.bucket=d.block_id AND f.sensor=d.changing WHERE f.serial_id=20000 AND d.at_limit=0")
+    assert not observe_plans(base + observe + large + selected, [narrow])[1]
+
     # Existing sizing takes precedence if both switches are on.
     sized, hidden, _ = observe_plans(setup + observe, [query])
     assert not hidden and sized[0][0]["Plan"]["Plan Rows"] == actual
