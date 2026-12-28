@@ -4,6 +4,14 @@ Let independent optimizers share physical read evidence without
 requiring a SQL engine for embedded Arrow reads.
 See [scan evidence](modules/06o-portable-advice.md).
 
+**Reader goal.** On every supported route, read the same approved
+input with the same projection and visibility. Require equal typed
+rows, including duplicates and NULLs, and bounded ownership through
+release. Refuse an unsupported route before access. Record the
+evidence per consumer in the [delivery tracker][g06].
+
+[g06]: modules/06e-lake-io-transition.md#reader-delivery-tracker
+
 ## Goals
 
 0. **Format-generic lakehouse, iceberg-first.** The shared core

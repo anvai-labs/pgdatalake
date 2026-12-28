@@ -36,6 +36,14 @@ Keep global joins, aggregation, ordering, locks, visibility, retries
 and scheduling with the host. A read tile describes disjoint input
 coverage. Join partners and duplicate keys can cross tile boundaries.
 
+**2026-12-28 · Platform boundary.** Delegate physical reads to the
+[shared Reader][a06]. Its storage ports isolate OS requirements.
+Bindings adapt owned batches to their consumers. A directory backend
+can be unavailable while object reads remain possible. Qualify each
+supported combination independently before advertising it.
+
+[a06]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
+
 ## Alternatives and consequences
 
 - Per-engine estimators can use native types directly. They would also

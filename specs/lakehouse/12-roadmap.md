@@ -363,6 +363,17 @@ is a portable assessment plus host evidence from controlled experiments.
 Serving plans, telemetry capture, defaults and other frozen work stay
 unchanged.
 
+**2026-12-28 · Reader platform design.** Follow the
+[attachment decision][a12] and [delivery tracker][rt12] when
+embedded work resumes. First name the consumer and pin, then qualify
+the Reader build and binding for each supported route. Keep macOS
+object reads independent of directory support. This opens no
+implementation track and adds no R1, R2 or PostgreSQL batch
+aggregate prerequisite.
+
+[rt12]: modules/06e-lake-io-transition.md#reader-delivery-tracker
+[a12]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
+
 No new work starts on the items marked
 Frozen above, or on these tracks:
 

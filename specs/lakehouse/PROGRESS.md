@@ -29,6 +29,13 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-28 UTC · The [Reader delivery tracker][rd] separates storage
+proofs, build isolation, binding tests and release. The Python
+callback delivers batches. A public pull stream and additional
+platforms still need qualification. The design opens no new track.
+
+[rd]: modules/06e-lake-io-transition.md#reader-delivery-tracker
+
 2026-12-28 UTC · The [PostgreSQL batch aggregate brief][batch] proposes
 a serial foreign scan path. Input profiles, implementation and a
 pinned comparison remain open. This work gates no release.
