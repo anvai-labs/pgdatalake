@@ -81,7 +81,7 @@ What an unmodified 19 lacks of the fork, and what the build does there:
 
 | Fork | On stock 19 |
 |---|---|
-| Table options of an access method (`amoptions`, a fork patch) | Core refuses `WITH (write_mode = ...)`. The settings are in the table's row of `lakehouse.managed_tables`, set by `lakehouse.set_table_option`. A table under managed capture has no such row: it is read with `lakehouse.write_mode = 'staged'` set for the session, role or database, and has no writer options. |
+| Table options of an access method (`amoptions`, a fork patch) | Core refuses `WITH (write_mode = ...)`. The settings are in the table's row of `lakehouse.managed_tables`, set by `lakehouse.set_table_option`. The function refuses a table under managed capture: that is read with `lakehouse.write_mode = 'staged'` set for the session, role or database, and keeps the writer options its row had when the capture started. |
 | `RangeTblEntry.lakehouse_snapshot` (`FOR ... AS OF`) | `lakehouse_rte_snapshot()` is always NULL. |
 | `index_scan_begin` and `fetch_tid`, new in PostgreSQL 20's table access method | 19's callbacks of the same place. Managed tables refuse an index and a `ctid` fetch in both. |
 | A publisher for the database `postgres` by default | No worker until `lakehouse.publish_database` names a database: a preloaded reader must not hold a session it did not ask for. `lakehouse.start_publisher()` then uses the current database. |

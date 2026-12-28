@@ -102,7 +102,15 @@ what it writes: each value alone, the row's two values together, and both
 together with the table's options, so that neither the row nor the table as a
 whole turns both rules off. `auto_publish` takes `on` or `off`. It and a
 reset are checked without the two values, so a table can always be taken from
-the worker and a value can always be reset. `ALTER TABLE` checks
+the worker and a value can always be reset. Turning it `on` where no
+publisher runs in the database is accepted with a warning (extension 0.16):
+one worker serves one database, and before that nothing said that the rows
+would wait. It looks for the running worker, not at the settings, and does
+not refuse, because the worker may be set up later. Where a worker
+runs for another database it names that one, since moving the worker ends
+publication there. It also warns for a direct (`cow`) table, which has no rows
+that wait, and in the transaction that starts the worker. The table option of
+the same name does not warn. `ALTER TABLE` checks
 the options alone, so a `SET` can still turn off the rule that the row left
 on, and a `RESET` can uncover a rule that the row turned off; the
 table is then never due, as with rules turned off in two places, and the

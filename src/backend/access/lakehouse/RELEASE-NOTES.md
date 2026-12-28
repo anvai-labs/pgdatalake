@@ -8,6 +8,19 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## Extension 0.16 (December 2026)
+
+- **A warning where nothing will publish.** The publisher serves one database,
+  the one `lakehouse.publish_database` names, and runs where the library is
+  preloaded. `lakehouse.set_table_option(t, 'auto_publish', 'on')` in another
+  database was accepted without a word, and the table's rows stayed in
+  PostgreSQL. It is still accepted, with a warning that says why and what to
+  set. **A server has one publisher**: where it is for another database, naming
+  this one instead ends publication there, and the warning says so. A
+  restore that sets the option again (`lakehouse.reattach_dumped_tables()`)
+  warns too, once for each table. The table option
+  (`WITH (auto_publish = on)`, `ALTER TABLE ... SET`) does not warn.
+
 ## Extension 0.15 (December 2026)
 
 - **A restored database had lost the settings in its tables' rows.** What
