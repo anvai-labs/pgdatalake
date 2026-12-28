@@ -399,17 +399,26 @@ Removal is the last step, and each step before it lands with its own tests.
 | Step | What lands | State |
 |---|---|---|
 | 1 | The enumeration, the listing and the candidates, in the Rust core. Read-only. | Landed with this section (2026-12-22). |
-| 2 | A read-only SQL report of orphan candidates for a table its owner names. | Landed 2026-12-24 as extension 0.8, in the fork: [the report](#the-orphan-candidate-report). Not for a bound read server, and not in the stock package. |
+| 2 | Read-only candidate report | [SQL availability][report-sql] |
 | 3 | [The hold](#the-hold) and the two refusals on the capture-bound cut. | The hold landed 2026-12-25, with the first Acceptance case except the direct inspection of the acquisition owner, which is shown by behaviour only, and the inline expiry, which needs a removal. Of the two refusals on the task-open and row-read paths, `retention_lost` for an absent data file landed 2026-12-25 (see Status for the paths it leaves out); `retention_unproved` needs a profile that must prove versions, and none exists. |
 | 4 | The publication key on every writer, the durable reservations and the maintenance fence of [Publication and orphan removal](#publication-and-orphan-removal). | Not started. |
 | 5 | Snapshot expiry: the metadata removal of step 5 under [Maintenance](#maintenance), dry run by default. | Not started. Needs step 4. |
 | 6 | Deletion of the marked objects, and an orphan sweep that deletes. | Not started. Needs steps 3, 4 and 5, and a proof that the swept paths belong to the table. |
 
+**Step 2 · 2026-12-28.** The [report][report-sql] landed in the fork
+in extension 0.8 (#622). On stock PostgreSQL 19, #745 adds
+it in `lakehouse_managed`. The generated 0.15 install script includes
+the fork's 0.7 to 0.8 update. The managed source list includes
+`orphan_report.c`. The reader extension alone does not install the
+function. This is build evidence only. It does not qualify a stock
+report run, expiry or deletion.
+
+[report-sql]: #the-orphan-candidate-report
+
 *(2026-12-27: by the owner's decision steps 4 to 6 are no part of the
 roadmap's R2 gate. They are the train R2b of
 [the roadmap](../12-roadmap.md#release-trains), after R2. R2 keeps the
-read-only report of orphan candidates, which is steps 1 and 2 and today is in
-the fork only: step 2's state says "not in the stock package". Step 3's state
+read-only report of orphan candidates in steps 1 and 2. Step 3's state
 says what of it has landed. Its inline expiry needs a removal and so comes
 with R2b; whether R2 waits for the rest of step 3 is not decided. Today
 nothing here removes a snapshot or a file: step 5 will remove snapshots from
@@ -506,8 +515,18 @@ Step 2. `orphan_report.c` resolves the table as the file inventory does and
   deletes.
 - **Not yet.** A foreign table on a bound read server is refused with
   `0A000`: the bound observation keeps neither the metadata location nor a
-  storage handle for the walk. The stock package does not carry the
-  function. A cancel, a statement timeout or a termination ends the listing and the fetches. The catalog requests are not interrupted: a cancel, a termination or a fast shutdown waits for the one in flight, and for any that follow it before the next fetch, with the table's lock held. A call does not return to PostgreSQL between its steps, so until it ends its backend also takes no part in an operation that waits for every backend, such as `DROP DATABASE` of another database.
+  storage handle for the walk. The [stock managed build][stock19]
+  does not change that restriction.
+- **Cancellation.** A cancel, a statement timeout or a termination ends
+  the listing and the fetches. The catalog requests are not interrupted:
+  a cancel, a termination or a fast shutdown waits for the one in
+  flight, and for any that follow it before the next fetch, with the
+  table's lock held. A call does not return to PostgreSQL between its
+  steps, so until it ends its backend also takes no part in an operation
+  that waits for every backend, such as `DROP DATABASE` of another
+  database.
+
+[stock19]: 06n-pg-compat.md#managed-tables-on-postgresql-19
 
 ## Acceptance
 
@@ -609,6 +628,12 @@ open is exercised by a C fixture and a unit test, not through SQL. The
 outage and denied-read cases are red today; the removal, key-ordering,
 key-taking-path and profile cases are blocked, and `WITH HOLD` is
 unqualified: no test in the tree covers it.
+
+## Superseded · 2026-12-28
+
+The report was fork-only until #745 included its SQL and C source
+in the stock PostgreSQL 19 managed build. The bound read server
+restriction and the R2b removal gate are unchanged.
 
 ## Superseded · 2026-12-22
 
