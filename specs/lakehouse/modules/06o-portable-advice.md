@@ -227,6 +227,18 @@ evidence, resources and observations separate.
    a production threshold. No scheduler or automatic refresh starts
    under the observation gate.
 
+## Filtered key replay
+
+**2026-12-28 UTC · Closed.** The [file 28 check][compact] kept
+3237 distinct candidate keys and recovered 12 pairs. A second
+pass over the filtered returns verified full keys. Keep this in
+core test support. PostgreSQL owns recognition and costing.
+The observer accepts two unfiltered base inputs for composite
+counts. It cannot consume this filtered multiway case. No fresh
+authorization for live acquisition or embedded adapters follows.
+
+[compact]: 08d-join-cardinality.md#filtered-key-replay
+
 ## Offline join work
 
 **2026-12-27 · Changed snapshots complete.** In the
@@ -358,6 +370,9 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-28. Allow one offline filtered comparison because a complete
+frequency table for each side would exceed the group limits.
 
 2026-12-28. Retire the library placement in #740. Delivery
 order checks did not establish a serving consumer.
