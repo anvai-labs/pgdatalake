@@ -183,6 +183,13 @@ def owned_objects(pg):
          "SELECT count(val) FROM f_cow")
     for table in ("query_stats", "table_stats", "column_stats"):
         assert int(pg.q("reader", f"SELECT count(*) FROM lakehouse.{table}")) > 0, f"nothing in {table}"
+    # the bound count is told by its plan, a Result that calls the extension's
+    # function: WHERE false keeps the plan and spares the call, which needs a
+    # bound table
+    seen = pg.q("reader", "SELECT count(*) FROM lakehouse.query_stats")
+    pg.q("reader", "SET lakehouse.telemetry = on; SET lakehouse.telemetry_storage_attempts = on; "
+         "SELECT lakehouse.managed_count_cut('cow'::regclass) WHERE false")
+    pg.is_("reader", "SELECT count(*) FROM lakehouse.query_stats", str(int(seen) + 1))
 
 
 def crash_and_worker(pg):
