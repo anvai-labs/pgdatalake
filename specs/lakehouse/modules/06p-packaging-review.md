@@ -1,6 +1,8 @@
 # Packaging review: one extension or two, and which PostgreSQL majors · 2026-12-28
 
 **2026-12-28 · Review for an owner decision. Nothing in it is built or shipped.**
+*(2026-12-28, later the same day: the owner decided both questions. See
+[Decision](#decision). The review below is kept as written.)*
 
 This module reviews how managed tables are to be packaged for stock
 PostgreSQL. It records what was read, what was only reported, and what
@@ -11,6 +13,48 @@ nothing and changes no other spec. Related text:
 [the release contract](06a-release-contract.md),
 [the roadmap's release trains](../12-roadmap.md#release-trains) and
 [the product spec](../17-anvai-lake-product.md).
+
+## Decision
+
+2026-12-28 (UTC), owner, as relayed by the coordinating session, which
+put the two [questions](#questions-for-the-owner) of this review to the
+owner with its findings:
+
+- **(a) Two extensions on PostgreSQL 19.** `lakehouse` holds the reader.
+  A second extension, working name `lakehouse_managed`, holds the
+  managed objects. Both come in one download with one library. The
+  reason put with this option: a database that only reads is to be free
+  of the managed objects, mainly the two event triggers that run on
+  every drop in a database that has them (T5, P2). The review found
+  this a judgement, not a necessity
+  ([PostgreSQL 19 alone](#postgresql-19-alone)).
+- **(b) The reader on PostgreSQL 17 and 18 is kept, labelled as
+  secondary.** The builds and the CI stay as they are (T14). PostgreSQL
+  19 is the supported target. 17 and 18 are reader-only builds that get
+  fixes and no new features. The reasons put with this option: 17 and 18
+  do not affect the choice in (a)
+  ([step 10](#what-17-and-18-cost-under-each-layout)), and they are
+  built, packaged and tested in CI today (T14).
+
+Nothing of this is built or shipped. The stock README and the release
+notes do not say "secondary" yet; that wording is owed and is not part
+of this change. The requirements Q1 to Q7 below are owed tests.
+
+Options not chosen. For (a): one extension, which this review describes
+as layout One and as the simpler layout if a reader-only database on 19
+is not wanted. For (b), as this review lists them: keep 17 and 18
+without a label, keep them as a separately named reader, or drop them.
+The exact option texts put to the owner are with the coordinating
+session and are not reproduced here.
+
+Still open:
+
+- the second extension's final name;
+- how the managed half's update scripts are generated (S4);
+- whether a fork dump with managed tables restores on a stock server
+  (N3);
+- the wording of "secondary" in the release notes and the README;
+- whether Q1 to Q7 are release requirements for R2.
 
 ## Decisions this review starts from
 
@@ -122,7 +166,7 @@ No row says anything about how well a project works.
 | X1 | PostGIS ships several extensions: `postgis`, and raster and topology "packaged as a separate extension". It documents one function, `postgis_extensions_upgrade()`, that upgrades them together, and a second call for databases that still run 2.5. Raster was part of `postgis` before 3.0.0; an upgrade from before 3.0.0 yields a new extension `postgis_raster` that may be dropped. | Read | [PostGIS administration](https://postgis.net/docs/postgis_administration.html), [PostGIS_Extensions_Upgrade](https://postgis.net/docs/PostGIS_Extensions_Upgrade.html) |
 | X2 | pg_lake ships several extensions and documents one command, `CREATE EXTENSION pg_lake CASCADE`, that installs them. | Read | [pg_lake README](https://github.com/Snowflake-Labs/pg_lake/blob/main/README.md) |
 | X3 | pg_mooncake is one extension that requires another (`pg_duckdb`), is created with `CASCADE`, and works only when preloaded: without preload `CREATE EXTENSION` fails. | Read | [pg_mooncake README](https://github.com/Mooncake-Labs/pg_mooncake/blob/main/README.md) |
-| X4 | TimescaleDB has one control file and a setting `timescaledb.license`, described as "Determines which features are enabled". | Read | [`timescaledb.control.in`](https://github.com/timescale/timescaledb/blob/main/timescaledb.control.in), [`src/guc.c`](https://github.com/timescale/timescaledb/blob/main/src/guc.c) |
+| X4 | TimescaleDB has one control file and a setting `timescaledb.license`, described as "Determines which features are enabled". | Read | [`timescaledb.control.in`](https://github.com/timescale/timescaledb/blob/main/timescaledb.control.in), [its settings source](https://github.com/timescale/timescaledb/blob/main/src/guc.c) |
 
 ### Reported by the session that builds the stock managed package
 
@@ -268,6 +312,8 @@ Stated without mitigation.
 
 ## Requirements if the owner keeps two
 
+*(2026-12-28: the owner chose two. These requirements now apply.)*
+
 Each is testable. No test below exists yet.
 
 | | Requirement | Owed test |
@@ -334,6 +380,11 @@ May not be said:
   present code does not compile there (U2, N5).
 
 ## Questions for the owner
+
+*(2026-12-28: both questions are decided, (a) two extensions and (b)
+keep 17 and 18, labelled as secondary. See [Decision](#decision). The
+text below is the question as the review put it. Of the last paragraph,
+the final name and the status of Q1 to Q7 stay open.)*
 
 **(a) On PostgreSQL 19: one extension or two?**
 Recommendation: two. It rests on T5 with P2 (event triggers in every
