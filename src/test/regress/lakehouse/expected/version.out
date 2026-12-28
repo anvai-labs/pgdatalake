@@ -62,7 +62,7 @@ $$;
 SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';
  extversion 
 ------------
- 0.15
+ 0.16
 (1 row)
 
 SELECT count(DISTINCT routine_name) AS newest_sql_objects
@@ -670,5 +670,21 @@ SELECT a.attname, a.atttypid::regtype AS type, a.attnotnull
  parquet_bloom_columns | text | f
  parquet_bloom_fpp     | text | f
 (2 rows)
+
+-- 0.16 (module 04c): auto_publish warns where no publisher runs
+SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+ WHERE t.tgrelid = 'lakehouse.managed_tables'::regclass AND t.tgname = 'warn_without_publisher';
+                                                                                                      pg_get_triggerdef                                                                                                       
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ CREATE TRIGGER warn_without_publisher AFTER UPDATE OF auto_publish ON lakehouse.managed_tables FOR EACH ROW WHEN ((new.auto_publish AND (old.auto_publish IS NOT TRUE))) EXECUTE FUNCTION lakehouse.warn_without_publisher()
+(1 row)
+
+SELECT p.proname, p.prosecdef, p.proconfig, has_function_privilege('public', p.oid, 'EXECUTE') AS public_may
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname = 'warn_without_publisher';
+        proname         | prosecdef |              proconfig              | public_may 
+------------------------+-----------+-------------------------------------+------------
+ warn_without_publisher | t         | {"search_path=pg_catalog, pg_temp"} | f
+(1 row)
 
 DROP EXTENSION lakehouse;

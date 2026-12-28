@@ -10,7 +10,7 @@ and what the managed files do without the fork's server:
      survives a cancel, and does not hold up DROP DATABASE. A setting that
      the library does not know is let pass.
   2. `lakehouse_managed` refuses an older reader, and is added to a database
-     that reads already.
+     that reads already, here at its first version and then updated.
   3. A direct (cow) and a staged table: write, publish, change, count, join.
      The settings come from lakehouse.set_table_option; core refuses them in
      WITH. What managed tables refuse, they refuse here too.
@@ -20,6 +20,7 @@ and what the managed files do without the fork's server:
      may not do more; a worker that cannot be loaded leaves no receipt.
   5. A crash keeps the unpublished rows, and the worker publishes by itself.
      With no database named, start_publisher() serves the caller's.
+     Turning auto_publish on warns where no publisher runs, and only there.
   6. A dump without the managed tables' rows restores with no error into an
      empty database, and the tables come back with their settings. Without
      the managed extension core's pg_dump script leaves an ordinary table
@@ -117,6 +118,9 @@ WORKER = "SELECT coalesce(string_agg(datname || ' ' || pid, ','), 'none') FROM p
          "WHERE backend_type = 'lakehouse publisher'"
 
 
+NO_PUBLISHER = "WARNING:  01000: no publisher runs in database"
+
+
 def preload_alone(pg):
     pg.is_("postgres", WORKER, "none")
     pg.q("postgres", "CREATE DATABASE copied TEMPLATE postgres")    # no session is in the way
@@ -154,7 +158,8 @@ def add_managed(pg, ns):
     pg.q("reader", f"""
         UPDATE pg_extension SET extversion = (SELECT default_version FROM pg_available_extensions
                                               WHERE name = 'lakehouse') WHERE extname = 'lakehouse';
-        CREATE EXTENSION lakehouse_managed;
+        CREATE EXTENSION lakehouse_managed VERSION '0.15';
+        ALTER EXTENSION lakehouse_managed UPDATE;
         CREATE TABLE cow (id bigint, val text) USING lakehouse;
         CREATE TABLE staged (id bigint, val text) USING lakehouse;
         CREATE FOREIGN TABLE f_staged (id bigint, val text) SERVER lake OPTIONS (table '{ns}.staged');
@@ -234,10 +239,18 @@ def crash_and_worker(pg):
     pg.q("reader", "SELECT lakehouse.set_table_option('staged', 'publish_max_delay', '5s'); "
          "SELECT lakehouse.set_table_option('staged', 'auto_publish', 'on')")
     until("the worker's publish", lambda: pg.q("reader", "SELECT count(*) FROM f_staged") == "500")
+    # an owner who may not see the worker in pg_stat_activity is not warned either
+    pg.q("reader", "CREATE ROLE clerk; GRANT USAGE ON SCHEMA lakehouse TO clerk;"
+         "GRANT SELECT, UPDATE ON lakehouse.managed_tables TO clerk; ALTER TABLE staged OWNER TO clerk")
+    off_on = "SET ROLE clerk; SELECT lakehouse.set_table_option('staged', 'auto_publish', v) FROM unnest('{off,on}'::text[]) v"
+    turned = pg.psql("reader", off_on)
+    assert turned.returncode == 0 and NO_PUBLISHER not in turned.stderr, turned
     pg.q("postgres", "ALTER SYSTEM RESET lakehouse.publish_database")
     pg.stop()
     pg.start()
     pg.is_("reader", WORKER, "none")
+    turned = pg.psql("reader", off_on)
+    assert turned.returncode == 0 and turned.stderr.count(NO_PUBLISHER) == 1, turned
     pg.is_("reader", "SELECT lakehouse.start_publisher()", "t")
     pg.q("reader", "INSERT INTO staged VALUES (9002, 'started')")
     until("the started worker's publish", lambda: pg.q("reader", "SELECT max(id) FROM f_staged") == "9002")

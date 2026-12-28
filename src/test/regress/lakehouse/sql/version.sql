@@ -398,4 +398,11 @@ SELECT a.attname, a.atttypid::regtype AS type, a.attnotnull
    AND a.attname IN ('parquet_bloom_columns', 'parquet_bloom_fpp')
  ORDER BY a.attnum;
 
+-- 0.16 (module 04c): auto_publish warns where no publisher runs
+SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+ WHERE t.tgrelid = 'lakehouse.managed_tables'::regclass AND t.tgname = 'warn_without_publisher';
+SELECT p.proname, p.prosecdef, p.proconfig, has_function_privilege('public', p.oid, 'EXECUTE') AS public_may
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'lakehouse' AND p.proname = 'warn_without_publisher';
+
 DROP EXTENSION lakehouse;

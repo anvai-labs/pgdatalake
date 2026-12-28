@@ -117,7 +117,7 @@ SELECT lakehouse.set_table_option('events', 'write_mode', 'staged');
 SELECT lakehouse.set_table_option('events', 'auto_publish', 'on');
 ```
 
-**Nothing is published by itself until the server is preloaded, `lakehouse.publish_database` names the database, and the server has restarted.** `auto_publish` on a table is not enough, and there is no warning: the rows of staged tables stay in PostgreSQL. This is unlike the managed distribution, where the default is `postgres`. `SHOW lakehouse.publish_database` shows the name, and `pg_stat_activity` the worker, with `backend_type` `lakehouse publisher`.
+**Nothing is published by itself until the server is preloaded, `lakehouse.publish_database` names the database, and the server has restarted.** `auto_publish` on a table is not enough: the setting is accepted with a warning, and the rows of staged tables stay in PostgreSQL. This is unlike the managed distribution, where the default is `postgres`. `SHOW lakehouse.publish_database` shows the name, and `pg_stat_activity` the worker, with `backend_type` `lakehouse publisher`.
 
 What to know before using it:
 
@@ -133,7 +133,7 @@ What to know before using it:
 - **`pg_upgrade` of a database with managed tables is not supported yet.** Each table keeps the OID of its foreign server, which the upgrade changes: reading it fails with `cache lookup failed for foreign server` until `lakehouse.attach_table` is run again with the same arguments. Publish the staged rows before the upgrade.
 - `FOR ... AS OF`, indexes, row locks, `ctid` in `UPDATE` and `DELETE`, foreign keys and `AFTER ... FOR EACH ROW` triggers are not available on these tables. The first is syntax of the managed distribution; a foreign table with `snapshot_id` reads an older snapshot here.
 
-[`stock-managed-check.py`](../../../../../src/test/lakehouse/fixtures/stock-managed-check.py) runs this on an unmodified 19.0: both modes, the worker, the refusals and the dump and restore from stock to stock with `psql`. It does not run an update between two versions, of which there are none yet, a dump of the managed distribution, or `pg_restore`.
+[`stock-managed-check.py`](../../../../../src/test/lakehouse/fixtures/stock-managed-check.py) runs this on an unmodified 19.0: both modes, the worker, the refusals and the dump and restore from stock to stock with `psql`. It creates `lakehouse_managed` at its first version and updates it, before there are tables. It does not run an update with tables, a dump of the managed distribution, or `pg_restore`.
 
 ## Build from source
 
