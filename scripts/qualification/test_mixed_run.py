@@ -9,7 +9,8 @@ from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
                        judge_row_check, judge_rows, key, ledger_ceiling,
                        memory_report, parse_writers, process_report, quarters,
                        refusals, side_of, sqlstate_of, table_of, verdicts)
-from mixed_run import rewrite_statement, table_ddl
+from mixed_run import (extension_refusal, extensions_of, read_lake_patiently,
+                       rewrite_statement, store_properties, table_ddl)
 from mixed_run import (NOT_EXERCISED, NOT_READ, REWRITE_STEPS, ages_by_window,
                        commits_per_minute, median, metadata_facts,
                        publish_points, rewrite_step, segments_per_publish,
@@ -44,6 +45,59 @@ def good_final(**changes):
     base = {"table": "t0", "inserted": {0: 4, 2: 3}, "table_side": side,
             "lake_side": dict(side)}
     return {**base, **changes}
+
+
+class ExtensionTests(unittest.TestCase):
+    def test_the_answer_is_read_by_name(self):
+        self.assertEqual(extensions_of("lakehouse|0.1-fdw\nlakehouse_managed|0.16"),
+                         {"lakehouse": "0.1-fdw", "lakehouse_managed": "0.16"})
+        self.assertEqual(extensions_of(""), {})
+
+    def test_no_extension_is_refused(self):
+        self.assertIn("not installed", extension_refusal({}, False))
+
+    def test_the_reader_alone_is_refused_with_the_remedy(self):
+        self.assertIn("CREATE EXTENSION lakehouse_managed",
+                      extension_refusal({"lakehouse": "0.1-fdw"}, False))
+
+    def test_managed_tables_may_come_from_either_extension(self):
+        for found in ({"lakehouse": "0.16"},
+                      {"lakehouse": "0.1-fdw", "lakehouse_managed": "0.16"}):
+            self.assertIsNone(extension_refusal(found, True))
+
+
+class LakeReaderTests(unittest.TestCase):
+    def test_the_store_is_read_with_its_own_keys_and_no_signer(self):
+        self.assertEqual(
+            store_properties({"type": "rest", "uri": "http://c", "warehouse": "w",
+                              "s3.endpoint": "http://s", "s3.access-key-id": "k",
+                              "s3.secret-access-key": "s", "s3.signer": "S3V4RestSigner"}),
+            {"s3.endpoint": "http://s", "s3.access-key-id": "k",
+             "s3.secret-access-key": "s", "s3.region": "us-east-1",
+             "py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO"})
+
+    def test_a_region_that_was_given_stays(self):
+        self.assertEqual(store_properties({"s3.region": "eu-west-1"})["s3.region"],
+                         "eu-west-1")
+
+    def test_a_failed_read_is_made_again_and_said(self):
+        answers, said, slept = [RuntimeError("one"), OSError("two"), {"t0": 1}], [], []
+
+        def read():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        self.assertEqual(read_lake_patiently(read, said.append, slept.append),
+                         ({"t0": 1}, 2))
+        self.assertEqual((len(said), len(slept)), (2, 2))
+
+    def test_three_failures_leave_the_lake_unread(self):
+        def read():
+            raise RuntimeError("no")
+        said, slept = [], []
+        self.assertEqual(read_lake_patiently(read, said.append, slept.append), ({}, 3))
+        self.assertEqual((len(said), len(slept)), (3, 2))
 
 
 class KeyTests(unittest.TestCase):

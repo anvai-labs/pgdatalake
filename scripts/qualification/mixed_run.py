@@ -139,6 +139,8 @@ CATCH_UP = 2                    # a held writer catches up at most this fast
 PUBLISH_ALLOWANCE = 2           # the ledger ceiling's factor for a publication's time
 REWRITE_TRIES = 5
 REWRITE_RETRY_S = 2
+LAKE_TRIES = 3
+LAKE_RETRY_S = 20
 # what the specs name for the rewrite (module 08, "SQL and packaging")
 REWRITE_RETRYABLE = {
     "55P03": "a busy local writer or publisher",
@@ -258,6 +260,22 @@ def refusals(s):
         out.append(f"a writer would insert {STRIDE} keys or more: the key ranges of"
                    " two writers would meet (rows)")
     return out
+
+
+def extensions_of(answer):
+    """{name: version} from psql's name|version lines."""
+    return dict(line.split("|") for line in answer.splitlines())
+
+
+def extension_refusal(extensions, managed):
+    """Why the run cannot start with these extensions, or None. The fork has its
+    managed tables in `lakehouse`, the stock package in `lakehouse_managed`."""
+    if "lakehouse" not in extensions:
+        return "the lakehouse extension is not installed in this database"
+    if not managed:
+        return ("this database has no managed tables: on the stock package run"
+                " CREATE EXTENSION lakehouse_managed CASCADE")
+    return None
 
 
 def table_ddl(relation, remote, server, delay_s):
@@ -695,14 +713,30 @@ def side_of(pairs):
 
 # ---- the lake reader: this file, run by a Python that has PyIceberg ----
 
+def store_properties(properties):
+    """What the lake reader needs to open files with the store's own keys.
+
+    A catalog may tell PyIceberg to have it sign each request. The fixture's
+    does, and under load such a request is refused now and then with "Access
+    Denied", which would say nothing about the rows."""
+    out = {k: v for k, v in properties.items()
+           if k.startswith("s3.") and not k.startswith("s3.signer")}
+    out.setdefault("s3.region", "us-east-1")
+    out["py-io-impl"] = "pyiceberg.io.pyarrow.PyArrowFileIO"
+    return out
+
+
 def lake_keys(argv):
     """Prints, as JSON, a side for each named remote table."""
     spec = json.loads(argv[0])
     from pyiceberg.catalog import load_catalog      # only this mode needs it
+    from pyiceberg.io import load_file_io
     catalog = load_catalog("mixrun", **spec["properties"])
     out = {}
     for name in spec["tables"]:
         table = catalog.load_table(f"{NAMESPACE}.{name}")
+        table.io = load_file_io(store_properties(spec["properties"]),
+                                table.metadata.location)
         rows = table.scan(selected_fields=("id", "val")).to_arrow()
         side = side_of(list(zip(rows.column("id").to_pylist(),
                                 rows.column("val").to_pylist())))
@@ -729,6 +763,19 @@ def read_lake(command, properties, names):
     for side in out.values():
         side["writers"] = {int(w): tuple(v) for w, v in side["writers"].items()}
     return out
+
+
+def read_lake_patiently(read, say, sleep):
+    """(sides, failed reads): a read that failed is made again, three in all.
+    Only a read without an answer is repeated; the rows it returns are not."""
+    for failed in range(LAKE_TRIES):
+        try:
+            return read(), failed
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+            say(f"a last lake read failed: {err}")
+        if failed + 1 < LAKE_TRIES:
+            sleep(LAKE_RETRY_S)
+    return {}, LAKE_TRIES
 
 
 def sqlstate_of(stderr):
@@ -884,15 +931,19 @@ def main(argv=None):
     table_delay = delay_option(args.delay)
 
     db = Sql(args.psql, args.dbname)
+    extensions = extensions_of(db.value(
+        "SELECT extname, extversion FROM pg_extension"
+        " WHERE extname IN ('lakehouse', 'lakehouse_managed') ORDER BY extname"))
+    refused = extension_refusal(extensions, db.value(
+        "SELECT to_regclass('lakehouse.managed_tables') IS NOT NULL") == "t")
+    if refused:
+        raise SystemExit(refused)
     if db.value("SELECT count(*) FROM pg_stat_activity"
                 " WHERE backend_type = 'lakehouse publisher'"
                 " AND datname = current_database()") == "0":
         raise SystemExit("no lakehouse publisher worker serves this database")
     if db.value("SHOW track_commit_timestamp") != "on":
         raise SystemExit("the run needs track_commit_timestamp = on")
-    version = db.value("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
-    if not version:
-        raise SystemExit("the lakehouse extension is not installed in this database")
     if db.value("SELECT count(*) FROM pg_stat_activity"
                 " WHERE backend_type = 'lakehouse publisher'"
                 " AND datname = current_database() AND usesysid IS DISTINCT FROM"
@@ -1233,11 +1284,9 @@ def main(argv=None):
         done.set()
         others[0].join(timeout=60)
 
-        try:
-            lake = read_lake(lake_command, properties, names)
-        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            print(f"the last lake read failed: {err}", file=sys.stderr)
-            lake = {}
+        lake, lake_failures = read_lake_patiently(
+            lambda: read_lake(lake_command, properties, names),
+            lambda text: print(text, file=sys.stderr), time.sleep)
         finals, per_table, timing, ledgers = [], {}, {}, {}
         for name in names:
             inserted = {w: acked[w] for w in writers_of[name]}
@@ -1322,7 +1371,7 @@ def main(argv=None):
             "commit": args.commit, "build": args.build,
             "assertions": db.value("SHOW debug_assertions"),
             "server_version": db.value("SHOW server_version"),
-            "extension_version": version, "fixtures": args.fixture,
+            "extensions": extensions, "fixtures": args.fixture,
             "started_utc": utc(started), "ended_utc": utc(time.time()),
             "reservation": {"start_utc": args.reservation_start,
                             "end_utc": args.reservation_end,
@@ -1362,7 +1411,9 @@ def main(argv=None):
                                else "not available on this platform"),
             "processes": process_report(process_counts, counters["process_samples"]),
             "lake_read_method": "PyIceberg, a scan of each remote table at its"
-                                " current snapshot, run once after the drain",
+                                " current snapshot, after the drain, with the store's"
+                                " own keys and not through the catalog's signer",
+            "lake_reads_without_an_answer": lake_failures,
             "reported_not_judged": "commits per minute, segments per publish, publish"
                                    " and rewrite duration over time, snapshot count"
                                    " and load-table reply size at each rewrite,"
