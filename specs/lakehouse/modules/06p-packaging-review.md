@@ -70,6 +70,11 @@ Still open:
 - whether Q1 to Q7 are release requirements for R2. They are not
   decided as requirements.
 
+*(Superseded 2026-12-28: the first three. The name is `lakehouse_managed`,
+`managed_sql.py` generates its scripts from the fork's, and a fork dump
+restores by the recipe in the
+[stock README](../../../src/backend/access/lakehouse/stock/README.md#managed-tables-on-postgresql-19).)*
+
 ## Decisions this review starts from
 
 - 2026-12-22, owner: the stock package is the primary product, the
