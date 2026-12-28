@@ -1,5 +1,7 @@
 """Unit tests for the pure parts of the R2 mixed run. No server is needed."""
 
+import json
+import sys
 import unittest
 
 from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
@@ -9,8 +11,10 @@ from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
                        judge_row_check, judge_rows, key, ledger_ceiling,
                        memory_report, parse_writers, process_report, quarters,
                        refusals, side_of, sqlstate_of, table_of, verdicts)
-from mixed_run import (extension_refusal, extensions_of, read_lake_patiently,
-                       rewrite_statement, store_properties, table_ddl)
+from mixed_run import (extension_refusal, extensions_of, judge_manifests,
+                       lake_counts, manifest_bound, manifest_report,
+                       read_lake_patiently, rewrite_statement, store_properties,
+                       table_ddl)
 from mixed_run import (NOT_EXERCISED, NOT_READ, REWRITE_STEPS, ages_by_window,
                        commits_per_minute, median, metadata_facts,
                        publish_points, rewrite_step, segments_per_publish,
@@ -45,6 +49,63 @@ def good_final(**changes):
     base = {"table": "t0", "inserted": {0: 4, 2: 3}, "table_side": side,
             "lake_side": dict(side)}
     return {**base, **changes}
+
+
+class ManifestTests(unittest.TestCase):
+    BIN = 8 * 1024 * 1024     # commit.manifest.target-size-bytes
+
+    def test_the_bound_is_the_one_of_module_05d(self):
+        # one merge short of 100 in the newest bin, then two for each bin
+        # of 8 MB and one less
+        self.assertEqual([manifest_bound(n) for n in (0, 1, self.BIN, self.BIN + 1,
+                                                      2 * self.BIN, 2 * self.BIN + 1)],
+                         [98, 100, 100, 102, 102, 104])
+
+    def counts(self, t0, t1=((0, 98, 0),)):
+        def samples(rows):
+            return [{"at_s": at, "manifests": n, "manifest_bytes": b} for at, n, b in rows]
+        return {"t0": samples(t0), "t1": samples(t1)}
+
+    def test_counts_under_the_bound_pass(self):
+        self.assertEqual(judge_manifests(
+            self.counts(((300, 18, 4000), (600, 100, 4000))), ["t0", "t1"], 0), [])
+
+    def test_a_count_above_the_bound_fails_and_names_the_table(self):
+        reasons = judge_manifests(self.counts(((300, 101, 4000),)), ["t0", "t1"], 0)
+        self.assertEqual(reasons, ["t0: 101 manifests of 4000 bytes at 300 s,"
+                                   " above the bound of 100"])
+
+    def test_large_manifests_leave_room_for_more(self):
+        self.assertEqual(judge_manifests(
+            self.counts(((300, 102, 2 * self.BIN),)), ["t0", "t1"], 0), [])
+        self.assertEqual(len(judge_manifests(
+            self.counts(((300, 103, 2 * self.BIN),)), ["t0", "t1"], 0)), 1)
+
+    def test_a_table_without_a_count_fails(self):
+        self.assertEqual(judge_manifests({"t0": []}, ["t0", "t1"], 0),
+                         ["t0: the lake's manifests were not counted",
+                          "t1: the lake's manifests were not counted"])
+
+    def test_a_count_without_an_answer_fails(self):
+        reasons = judge_manifests(self.counts(((300, 5, 10),)), ["t0", "t1"], 2)
+        self.assertEqual(reasons, ["2 counts of the lake's manifests gave no answer"])
+
+    def test_the_report_gives_the_most_and_when(self):
+        counts = self.counts(((300, 5, 10), (600, 99, 4000)))
+        counts["t1"] = []
+        report = manifest_report(counts)
+        self.assertEqual(report["t0"], {"samples": 2, "max_manifests": 99, "at_s": 600,
+                                        "bound_at_max": 100, "max_manifest_bytes": 4000})
+        self.assertEqual(report["t1"], {"samples": 0})
+
+    def test_the_lake_counts_come_from_the_reader_command(self):
+        reader = ("import json, sys; spec = json.loads(sys.argv[-1]);"
+                  " assert spec == {'properties': {'type': 'rest'}, 'tables': ['t0']}, spec;"
+                  " print(json.dumps({'t0': {'manifests': 3, 'manifest_bytes': 300}}))")
+        self.assertEqual(lake_counts([sys.executable, "-c", reader], {"type": "rest"}, ["t0"]),
+                         {"t0": {"manifests": 3, "manifest_bytes": 300}})
+        with self.assertRaisesRegex(RuntimeError, "the lake reader failed: no"):
+            lake_counts([sys.executable, "-c", "raise SystemExit('no')"], {}, ["t0"])
 
 
 class ExtensionTests(unittest.TestCase):
@@ -489,8 +550,8 @@ class LoadAndReportTests(unittest.TestCase):
 
     def test_every_invariant_says_what_it_does_not_show(self):
         self.assertEqual(sorted(DOES_NOT_SHOW),
-                         ["errors", "ledger", "memory", "publication_age", "rewrite",
-                          "rows"])
+                         ["errors", "ledger", "manifests", "memory", "publication_age",
+                          "rewrite", "rows"])
         self.assertTrue(all(len(text) > 40 for text in DOES_NOT_SHOW.values()))
 
 

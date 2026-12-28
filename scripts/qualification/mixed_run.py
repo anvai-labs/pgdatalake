@@ -59,6 +59,11 @@ not show; the run passes when all pass.
 6. memory: the resident size of the publisher worker and of the server's
    backends is sampled and reported. The specs give no limit, so this
    invariant reports and decides nothing.
+7. manifests: the current snapshot of each table holds no more manifests
+   than `manifest_bound` says, the bound of module 05d for a table at the
+   default properties of Iceberg's writer, which the owner chose as this
+   gate item's limit. A reader of its own (PyIceberg) counts them at every
+   row check and at the end.
 
 A run also fails when it did not do what it declares: under 95% of the
 declared rate, under 95% of the expected samples or checks, or a failed
@@ -77,9 +82,10 @@ publication; the publish and the rewrite duration with the medians of the
 first and the last quarter of the run and their ratio; at each rewrite the
 snapshot count and the size of the catalog's load-table reply, which carries
 the table's metadata (the manifests of the current snapshot are counted
-once, by the lake reader at the end); and for each table the largest age at
-a publication's start while another table was being rewritten, since one
-worker publishes all tables in turn and waits behind a rewrite.
+by the lake reader at every row check and at the end); and for each table
+the largest age at a publication's start while another table was being
+rewritten, since one worker publishes all tables in turn and waits behind a
+rewrite.
 
 The script refuses to start when `lock_timeout` or `statement_timeout` is
 set for the run's role and database (an insert or a publish that waits
@@ -88,7 +94,7 @@ leave an invariant without
 a judgement (see refusals()), when the server does not meet what the load
 drill asks of it (the worker, `track_commit_timestamp`, server-wide
 settings, the worker's role), and when the lake reader cannot read the empty
-tables it has just created.
+tables it has just created or count their manifests.
 
 The lake reader is this file run with --lake-keys by a Python that has
 PyIceberg and can reach the object store: --lake-python names the command
@@ -141,6 +147,9 @@ REWRITE_TRIES = 5
 REWRITE_RETRY_S = 2
 LAKE_TRIES = 3
 LAKE_RETRY_S = 20
+# module 05d, "A bounded number of manifests": the defaults of Iceberg's writer
+MANIFEST_MERGE_COUNT = 100              # commit.manifest.min-count-to-merge
+MANIFEST_BIN_BYTES = 8 * 1024 * 1024    # commit.manifest.target-size-bytes
 # what the specs name for the rewrite (module 08, "SQL and packaging")
 REWRITE_RETRYABLE = {
     "55P03": "a busy local writer or publisher",
@@ -163,8 +172,8 @@ NOT_EXERCISED = [
     " while a segment is pending (55000) or a writer holds the table (55P03), so"
     " the script holds the table's writers and waits for an empty ledger first.",
     "Snapshot expiry and orphan-file removal: none runs, by the owner's decision"
-    " of 2026-12-27. Snapshots, manifests and replaced files accumulate for the"
-    " whole run, and the behaviour of a table under expiry is not shown.",
+    " of 2026-12-27. Snapshots and replaced files accumulate for the whole run,"
+    " and the behaviour of a table under expiry is not shown.",
 ]
 # process names the side log counts; a name absent here is not looked for
 WATCHED = ("cc1", "cc1plus", "rustc", "cargo", "ninja", "meson", "make", "ld",
@@ -198,6 +207,11 @@ DOES_NOT_SHOW = {
     "memory": "Whether the growth, if any, is a leak: resident size includes shared"
               " memory a process has touched, and the specs give no limit. Nothing"
               " is judged.",
+    "manifests": "Counted by a reader of its own at each row check and at the end,"
+                 " not at each commit: the most between two counts is not seen."
+                 " The bound is the one for a table at the default properties of"
+                 " Iceberg's writer whose store answers in time. Manifests that"
+                 " have to stay, a backlog and a slow store are not made here.",
 }
 
 
@@ -646,7 +660,8 @@ def metadata_facts(raw):
     body = json.loads(raw)
     return {"snapshots": len(body["metadata"].get("snapshots", [])),
             "load_table_reply_bytes": len(raw),
-            "manifests": NOT_READ + " (the lake reader counts them once, at the end)"}
+            "manifests": NOT_READ + " (the lake reader counts them at each row check"
+                                  " and at the end)"}
 
 
 def ages_by_window(points, windows, tail_s):
@@ -726,28 +741,58 @@ def store_properties(properties):
     return out
 
 
+def lake_table(catalog, properties, name):
+    """A remote table whose files the reader opens with the store's own keys."""
+    from pyiceberg.io import load_file_io           # only the lake reader needs it
+    table = catalog.load_table(f"{NAMESPACE}.{name}")
+    table.io = load_file_io(store_properties(properties), table.metadata.location)
+    return table
+
+
+def manifest_lengths(table):
+    """The lengths in the list of the manifests of the table's current
+    snapshot; none when the table has no snapshot."""
+    current = table.current_snapshot()
+    if not current:
+        return []
+    return [m.manifest_length for m in current.manifests(table.io)]
+
+
 def lake_keys(argv):
     """Prints, as JSON, a side for each named remote table."""
     spec = json.loads(argv[0])
     from pyiceberg.catalog import load_catalog      # only this mode needs it
-    from pyiceberg.io import load_file_io
     catalog = load_catalog("mixrun", **spec["properties"])
     out = {}
     for name in spec["tables"]:
-        table = catalog.load_table(f"{NAMESPACE}.{name}")
-        table.io = load_file_io(store_properties(spec["properties"]),
-                                table.metadata.location)
+        table = lake_table(catalog, spec["properties"], name)
         rows = table.scan(selected_fields=("id", "val")).to_arrow()
         side = side_of(list(zip(rows.column("id").to_pylist(),
                                 rows.column("val").to_pylist())))
         side["writers"] = {str(w): v for w, v in side["writers"].items()}
         try:
-            current = table.current_snapshot()
-            side["manifests"] = (len(current.manifests(table.io)) if current else 0)
+            lengths = manifest_lengths(table)
+            side["manifests"] = len(lengths)
+            side["manifest_bytes"] = sum(lengths)
             side["snapshots"] = len(table.metadata.snapshots)
         except Exception:                           # reported only, never judged
-            side["manifests"] = side["snapshots"] = None
+            side["manifests"] = side["manifest_bytes"] = side["snapshots"] = None
         out[name] = side
+    print(json.dumps(out))
+    return 0
+
+
+def lake_counts_of(argv):
+    """Prints, as JSON, the current snapshot's count of manifests and their
+    bytes for each named remote table. A table that cannot be counted is an
+    error, where lake_keys leaves a blank: the run judges these counts."""
+    spec = json.loads(argv[0])
+    from pyiceberg.catalog import load_catalog      # only this mode needs it
+    catalog = load_catalog("mixrun", **spec["properties"])
+    out = {}
+    for name in spec["tables"]:
+        lengths = manifest_lengths(lake_table(catalog, spec["properties"], name))
+        out[name] = {"manifests": len(lengths), "manifest_bytes": sum(lengths)}
     print(json.dumps(out))
     return 0
 
@@ -765,17 +810,79 @@ def read_lake(command, properties, names):
     return out
 
 
-def read_lake_patiently(read, say, sleep):
-    """(sides, failed reads): a read that failed is made again, three in all.
+def lake_counts(command, properties, names):
+    """{table: {"manifests", "manifest_bytes"}} of the current snapshots, by
+    the lake reader; raises RuntimeError."""
+    spec = json.dumps({"properties": properties, "tables": names})
+    script = [os.path.abspath(__file__), "--lake-counts", spec]
+    done = subprocess.run(command + script, capture_output=True, text=True,
+                          timeout=600)
+    if done.returncode != 0:
+        raise RuntimeError("the lake reader failed: " + done.stderr.strip()[-400:])
+    return json.loads(done.stdout)
+
+
+def read_lake_patiently(read, say, sleep, what="a last lake read"):
+    """(answer, failed reads): a read that failed is made again, three in all.
     Only a read without an answer is repeated; the rows it returns are not."""
     for failed in range(LAKE_TRIES):
         try:
             return read(), failed
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            say(f"a last lake read failed: {err}")
+            say(f"{what} failed: {err}")
         if failed + 1 < LAKE_TRIES:
             sleep(LAKE_RETRY_S)
     return {}, LAKE_TRIES
+
+
+# ---- manifests (module 05d, "A bounded number of manifests") ----
+
+def manifest_bound(manifest_bytes):
+    """The most manifests the current snapshot of a table at the default
+    properties of Iceberg's writer holds: one merge short of
+    MANIFEST_MERGE_COUNT in the newest bin, then two for each bin of
+    MANIFEST_BIN_BYTES behind it, and one less."""
+    bins = math.ceil(manifest_bytes / MANIFEST_BIN_BYTES)
+    return MANIFEST_MERGE_COUNT - 1 + 2 * bins - 1
+
+
+def judge_manifests(counts, tables, failures):
+    """Why the manifests are not shown to be bounded: every table needs a
+    count, no count may lie above manifest_bound of its own bytes, and no
+    count may have gone without an answer.
+
+    counts: {table: [{"at_s", "manifests", "manifest_bytes"}]}; failures: how
+    many counts gave no answer."""
+    out = []
+    for name in tables:
+        samples = counts.get(name) or []
+        if not samples:
+            out.append(f"{name}: the lake's manifests were not counted")
+        for sample in samples:
+            bound = manifest_bound(sample["manifest_bytes"])
+            if sample["manifests"] > bound:
+                out.append(f"{name}: {sample['manifests']} manifests of"
+                           f" {sample['manifest_bytes']} bytes at"
+                           f" {sample['at_s']} s, above the bound of {bound}")
+    if failures:
+        out.append(f"{failures} counts of the lake's manifests gave no answer")
+    return out
+
+
+def manifest_report(counts):
+    """Per table: its counts, the most manifests among them, when, and the
+    bound at that count."""
+    out = {}
+    for name, samples in counts.items():
+        if not samples:
+            out[name] = {"samples": 0}
+            continue
+        top = max(samples, key=lambda s: s["manifests"])
+        out[name] = {"samples": len(samples), "max_manifests": top["manifests"],
+                     "at_s": top["at_s"],
+                     "bound_at_max": manifest_bound(top["manifest_bytes"]),
+                     "max_manifest_bytes": max(s["manifest_bytes"] for s in samples)}
+    return out
 
 
 def sqlstate_of(stderr):
@@ -882,6 +989,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--lake-keys"]:
         return lake_keys(argv[1:])
+    if argv[:1] == ["--lake-counts"]:
+        return lake_counts_of(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--duration", type=int, default=24 * 3600,
                     help="seconds of inserting (default 86400; the trial passes 3600)")
@@ -995,6 +1104,11 @@ def main(argv=None):
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             raise SystemExit("the lake reader cannot read the new tables, so the last"
                              f" comparison could not be made (rows): {err}")
+        try:
+            lake_counts(lake_command, properties, names)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+            raise SystemExit("the lake reader cannot count the manifests of the new"
+                             f" tables (manifests): {err}")
         if sorted(empty) != sorted(names) or any(s["rows"] for s in empty.values()):
             raise SystemExit("the lake reader did not return the new tables empty")
         ddl = [f"""
@@ -1049,10 +1163,11 @@ def main(argv=None):
         no_base, windows = [], {name: [] for name in names}
         counters = {"rewrites_given_up": 0, "undrained": 0, "sample_errors": 0,
                     "check_errors": 0, "publish_failure_samples": 0,
-                    "process_samples": 0, "samples": 0}
+                    "process_samples": 0, "samples": 0, "lake_count_errors": 0}
         publish_sqlstates, process_counts = set(), {}
         pending = {name: [] for name in names}
         pending_bytes = {name: [] for name in names}
+        manifests = {name: [] for name in names}
         ledger_size, loads, memory, checks, rewrites = [], [], [], [], []
         period = 1.0 / args.rate
         t0 = time.monotonic()
@@ -1173,6 +1288,17 @@ def main(argv=None):
                                    "writers": parse_writers("\n".join(lines[:-1])),
                                    "bounds": {w: (lo[w], hi[w]) for w in lo},
                                    "wrong_values": int(lines[-1])})
+                # the lake reader counts the manifests of each table's current
+                # snapshot; a count that gave no answer counts against the run
+                found, failed = read_lake_patiently(
+                    lambda: lake_counts(lake_command, properties, names),
+                    lambda text: print(text, file=sys.stderr), time.sleep,
+                    "a count of the lake's manifests")
+                with lock:
+                    counters["lake_count_errors"] += failed
+                    for name, count in found.items():
+                        manifests[name].append(
+                            {"at_s": round(time.time() - started, 1), **count})
                 write_progress()
                 next_at += args.check_interval
 
@@ -1287,6 +1413,14 @@ def main(argv=None):
         lake, lake_failures = read_lake_patiently(
             lambda: read_lake(lake_command, properties, names),
             lambda text: print(text, file=sys.stderr), time.sleep)
+        # the last read counted the manifests too
+        for name, side in lake.items():
+            if (isinstance(side.get("manifests"), int)
+                    and isinstance(side.get("manifest_bytes"), int)):
+                manifests[name].append(
+                    {"at_s": round(time.time() - started, 1),
+                     "manifests": side["manifests"],
+                     "manifest_bytes": side["manifest_bytes"]})
         finals, per_table, timing, ledgers = [], {}, {}, {}
         for name in names:
             inserted = {w: acked[w] for w in writers_of[name]}
@@ -1360,6 +1494,9 @@ def main(argv=None):
                 "publish_sqlstates": publish_sqlstates,
                 "sample_errors": counters["sample_errors"]}),
             "ledger": judge_ledger(pending, ceiling, expected_samples),
+            "manifests": judge_manifests(manifests, names,
+                                         counters["lake_count_errors"]
+                                         + lake_failures),
             "memory": None,
             "declared_load": judge_load(sum(acked), planned, counters["samples"],
                                         expected_samples),
@@ -1414,6 +1551,12 @@ def main(argv=None):
                                 " current snapshot, after the drain, with the store's"
                                 " own keys and not through the catalog's signer",
             "lake_reads_without_an_answer": lake_failures,
+            "lake_manifests": manifest_report(manifests),
+            "manifest_bound": "the default properties of Iceberg's writer: one"
+                              " short of 100 in the newest bin, then two for each"
+                              " 8 MB of the manifests and one less (module 05d)",
+            "lake_counts_without_an_answer": (counters["lake_count_errors"]
+                                              + lake_failures),
             "reported_not_judged": "commits per minute, segments per publish, publish"
                                    " and rewrite duration over time, snapshot count"
                                    " and load-table reply size at each rewrite,"
