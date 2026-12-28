@@ -374,7 +374,16 @@ aggregate prerequisite.
 [rt12]: modules/06e-lake-io-transition.md#reader-delivery-tracker
 [a12]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 
-No new work starts on the items marked
+**2026-12-28 · Owner restart of Reader Groups 3–5.** Resume
+[Reader B][rt12] to prove that the same Reader can enforce scan
+identity and retention limits across hosts. Start with shared
+contract vectors. Require the ports and host checks in the
+[delivery order][groups12] before extraction. Preserve Group 2
+baselines before refactoring. This changes no release gate.
+
+[groups12]: modules/06h-lake-io-frame.md#revised-delivery-order
+
+Outside the named restarts, no new work starts on the items marked
 Frozen above, or on these tracks:
 
 - the Reader distribution ([06e](modules/06e-lake-io-transition.md)), with the
@@ -399,15 +408,15 @@ ScanUnit v1 record and its checks (#578), memory admission (the
 Reader that uses it), a tidying of the Parquet, publication and managed
 visibility modules that changes no behaviour, test evidence for finite work,
 and a closing documentation change that records where the plan restarts.
-Everything else of the plan in
+Until the Reader restart above, the rest of the plan in
 [06h](modules/06h-lake-io-frame.md#group-5-preparation-ports-and-module-order-2026-12-22)
-is frozen, and in particular the lease and credit ports among its
+was frozen, in particular the lease and credit ports among its
 [internal ports](modules/06h-lake-io-frame.md#internal-ports) (`RangeLease`,
 `CreditOwner`), and steps 3 and 4 of its
 [order of work](modules/06h-lake-io-frame.md#order-of-work): a Reader that
 executes ScanUnits, hosts that use the admission port, and the move of the
-files to `anvai-io-reader`. This holds for
-[06e](modules/06e-lake-io-transition.md) too, whose step B Groups 3 to 5 of
+files to `anvai-io-reader`. This also applied to
+[06e](modules/06e-lake-io-transition.md), whose step B Groups 3 to 5 of
 06h refine. The owner allowed four exceptions by 2026-12-25, none of them a
 restart of the track:
 [preparing changes](modules/06h-lake-io-frame.md#where-the-work-stopped-2026-12-22)
@@ -675,6 +684,10 @@ target remains unconfirmed.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-28. Lift the December 22 hold on Reader Groups 3–5
+to test the shared contracts and isolate the Reader. Keep the
+separate holds on consumer changes, distribution and Frame.
 
 2026-12-28. Narrow the planning stop for one file 28 comparison.
 The two-input observer cannot test the multiway plan. The

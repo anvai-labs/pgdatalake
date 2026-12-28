@@ -648,6 +648,60 @@ fn execution_credit_funds_the_entire_buffer_and_drains_before_the_next_open() {
 }
 
 #[test]
+fn retained_output_stays_outside_the_instance_ledger() {
+    use crate::memory::front::{flush_all, set_enabled, ExecutionPermit};
+    use crate::retained_batch::{ReaderAdmission, RetainedBatchBudget};
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::record_batch::RecordBatch;
+
+    let table = Table::new();
+    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    set_enabled(true);
+
+    // Exercise the owned reader's output budget on the very thread that
+    // can charge this owner. Start after decode, outside any input credit.
+    let check_output = || {
+        let before = server.memory();
+        let values = Arc::new(Int64Array::from(vec![11, 22])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("k", values)]).unwrap();
+        let bytes = batch.column(0).to_data().buffers()[0].capacity();
+        assert!(bytes > 0);
+        let owner = ReaderAdmission::new(1, 1, bytes);
+        let mut budget = RetainedBatchBudget::new(1, bytes);
+        budget.attach(&owner);
+        let output = budget.retain(batch).unwrap();
+        assert_eq!(owner.retained_bytes(), bytes);
+        assert_eq!(server.memory(), before);
+
+        let slice = output.record_batch().column(0).slice(1, 1);
+        drop((output, budget));
+        assert_eq!(owner.retained_batches(), 1);
+        assert_eq!(owner.retained_bytes(), bytes);
+        assert_eq!(server.memory(), before);
+        std::thread::spawn(move || drop(slice)).join().unwrap();
+        flush_all();
+        assert_eq!(owner.retained_batches(), 0);
+        assert_eq!(owner.retained_bytes(), 0);
+        assert_eq!(server.memory(), before);
+    };
+
+    // A full ledger exposes a refused charge even if the caller ignores
+    // the refusal. A free ledger exposes an opportunistic reservation.
+    let permit = ExecutionPermit::take(MIB).unwrap();
+    assert_eq!(server.memory()["execution_bytes"], MIB);
+    assert!(ExecutionPermit::take(1).is_err());
+    assert_eq!(server.memory()["refused"], 1);
+    check_output();
+    drop(permit);
+    flush_all();
+    assert_eq!(server.memory()["records"], 0);
+    check_output();
+    set_enabled(false);
+    super::set_owner(None);
+}
+
+#[test]
 fn borrowed_credit_follows_the_last_slice() {
     use crate::memory::front::{flush_all, set_enabled, MINIMUM_WINDOW};
     use crate::memory::read::ReadBudget;

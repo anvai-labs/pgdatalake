@@ -108,6 +108,11 @@ a directory root, which reports none. On macOS the standalone
 Clippy command in the [Reader checks][lint06o] checks the build
 with just the S3 root variant. It qualifies no Python wheel.
 
+**2026-12-28 · Reader B in progress.** The owner resumed Groups
+3–5. Track signed ScanUnit boundaries and retained output accounting
+in the [Reader vectors](06h-lake-io-frame.md#reader-vectors).
+These tests qualify no external consumer and change no scan estimate.
+
 [lint06o]: reader-conformance.md#reader-dependency-check--2026-12-14
 [a06o]: 06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 [qt]: 06e-lake-io-transition.md#reader-delivery-tracker

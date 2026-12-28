@@ -7459,8 +7459,8 @@ mod tests {
             batch_cols: Vec::new(),
             fallback_cell: CString::new("").unwrap_or_default(),
         }));
-        let mut err = [0i8; 1024];
-        let st = unsafe { pg_datalake_rows_next(h, err.as_mut_ptr().cast(), 1024) };
+        let mut err = [0 as c_char; 1024];
+        let st = unsafe { pg_datalake_rows_next(h, err.as_mut_ptr(), 1024) };
         assert_eq!(st, 2, "NUL value must be ERROR status, got {st}");
         let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
         assert!(
