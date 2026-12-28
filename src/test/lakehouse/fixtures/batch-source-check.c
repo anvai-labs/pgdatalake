@@ -38,6 +38,7 @@ static uint64 dropped;			/* bit set of tasks the join bounds drop */
 static int	retries;			/* unpruned retries the filter still grants */
 static uint64 groups_hidden;
 static uint64 page_rows_hidden;
+static uint64 decode_rows_hidden;
 static bool saw_pruned;
 static uint32 next_claim;
 
@@ -205,6 +206,13 @@ pg_datalake_rows_page_rows_skipped(const RowsHandle *rows)
 {
 	assert(rows->open && rows->pulls == 0);
 	return page_rows_hidden;
+}
+
+uint64_t
+pg_datalake_rows_decode_rows_skipped(const RowsHandle *rows)
+{
+	assert(rows == NULL || rows->open);
+	return rows == NULL ? 0 : decode_rows_hidden;
 }
 
 uint64_t
@@ -468,9 +476,13 @@ main(void)
 	source = start();
 	groups_hidden = 0;
 	page_rows_hidden = 5;
+	decode_rows_hidden = 3;
 	drain(&source);
 	assert(saw_pruned && source.opens.groups_pruned == 0 && source.opens.page_rows_skipped == 5 * TASKS);
+	/* These are counted as each file closes. */
+	assert(source.decode_rows_skipped == 3 * TASKS);
 	page_rows_hidden = 0;
+	decode_rows_hidden = 0;
 
 	/* An open failure names the task and file and leaves nothing open. */
 	source = start();

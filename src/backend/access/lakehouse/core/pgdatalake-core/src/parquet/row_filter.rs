@@ -18,7 +18,7 @@ use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
 use arrow::datatypes::{DataType, Int64Type, TimeUnit};
 use arrow::record_batch::RecordBatch;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
@@ -94,6 +94,24 @@ impl RowFilter {
 
     pub(super) fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// The columns the rules ask, by their position in the projection.
+    pub(super) fn columns(&self) -> BTreeSet<usize> {
+        let mut found = BTreeSet::new();
+        let mut left: Vec<&Rule> = self.rules.iter().collect();
+        while let Some(rule) = left.pop() {
+            match rule {
+                Rule::Compare(Condition { column, .. })
+                | Rule::Null { column, .. }
+                | Rule::Integers { column, .. }
+                | Rule::Texts { column, .. } => {
+                    found.insert(*column);
+                }
+                Rule::All(rules) | Rule::Any(rules) => left.extend(rules),
+            }
+        }
+        found
     }
 
     /// The rows no rule excludes, or `None` when none applies to this

@@ -15,7 +15,7 @@ use crate::row_file::RowFileReader;
 use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 #[cfg(feature = "host-integration")]
 use crate::storage::ReadInterruptProbe;
-use crate::storage::{ReadCancellation, S3Options, StorageError, StorageIo};
+use crate::storage::{ReadCancellation, RowDemand, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
 #[cfg(feature = "host-integration")]
 use std::sync::Arc;
@@ -133,6 +133,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) cancellation: Option<&'a ReadCancellation>,
     pub(crate) preferences: crate::read_policy::ReadPreferences,
     pub(crate) continued_file: bool,
+    pub(crate) rows_given: bool,
     pub(crate) join_predicate: Option<&'a ScanPredicate>,
 }
 
@@ -148,6 +149,7 @@ impl Default for ReadTaskOptions<'_> {
                 ..Default::default()
             },
             continued_file: false,
+            rows_given: false,
             join_predicate: None,
         }
     }
@@ -999,6 +1001,9 @@ fn configure_io(mut io: StorageIo, options: ReadTaskOptions<'_>) -> StorageIo {
     io = io.with_read_window_growth(policy.window_growth);
     io.read_coalescing = policy.coalescing;
     io.continued_file = interruptible && options.continued_file;
+    if options.rows_given {
+        io.row_demand = RowDemand::More;
+    }
     io.group_read_policy = policy.group;
     io.parallel_small_ranges = policy.parallel_small_ranges;
     io.range_prefetch_concurrency = policy.range_prefetch_concurrency;
@@ -1024,6 +1029,7 @@ fn read_policy_uses_the_file_interrupt_and_live_demand() {
             cancellation,
             preferences,
             continued_file,
+            rows_given: continued_file,
             ..Default::default()
         };
         let io = StorageIo::test_handle(
@@ -1033,6 +1039,7 @@ fn read_policy_uses_the_file_interrupt_and_live_demand() {
         let io = configure_io(interrupt_io(io, options), options);
         let expected = preferences.resolve(cancellation.is_some());
         assert_eq!(io.continued_file, cancellation.is_some() && continued_file);
+        assert_eq!(io.row_demand == RowDemand::More, continued_file);
         assert_eq!(io.read_window_growth, expected.window_growth);
         assert_eq!(io.decode_batch_rows, expected.decode_batch_rows);
         assert_eq!(io.read_coalescing, expected.coalescing);
