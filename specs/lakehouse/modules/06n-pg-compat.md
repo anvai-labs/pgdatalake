@@ -81,10 +81,10 @@ What an unmodified 19 lacks of the fork, and what the build does there:
 
 | Fork | On stock 19 |
 |---|---|
-| Table options of an access method (`amoptions`, a fork patch) | Core refuses `WITH (write_mode = ...)`. The settings are in the table's row of `lakehouse.managed_tables`, set by `lakehouse.set_table_option`. |
+| Table options of an access method (`amoptions`, a fork patch) | Core refuses `WITH (write_mode = ...)`. The settings are in the table's row of `lakehouse.managed_tables`, set by `lakehouse.set_table_option`. A table under managed capture has no such row: it is read with `lakehouse.write_mode = 'staged'` set for the session, role or database, and has no writer options. |
 | `RangeTblEntry.lakehouse_snapshot` (`FOR ... AS OF`) | `lakehouse_rte_snapshot()` is always NULL. |
 | `index_scan_begin` and `fetch_tid`, new in PostgreSQL 20's table access method | 19's callbacks of the same place. Managed tables refuse an index and a `ctid` fetch in both. |
-| A publisher for the database `postgres` by default | No worker until `lakehouse.publish_database` names a database: a preloaded reader must not hold a session it did not ask for. `lakehouse.start_publisher()` uses the current database. |
+| A publisher for the database `postgres` by default | No worker until `lakehouse.publish_database` names a database: a preloaded reader must not hold a session it did not ask for. `lakehouse.start_publisher()` then uses the current database. |
 | `lakehouse.cte_stats_hook`, `lakehouse.cte_pivot` and `lakehouse.cte_predicate_pushdown` on | Off: they are not needed to read, and the first changes plans of queries that read no lakehouse table. |
 | The reserved settings prefix `lakehouse.` | Not reserved. The reader's package never did, and a setting it let pass must not start to fail. |
 
@@ -104,6 +104,12 @@ to `lakehouse` in both.
 Nothing checks it at run time: after a new package is installed the SQL is
 older than the library until `ALTER EXTENSION ... UPDATE`, and the tables
 have to work in between.
+
+A managed table does not survive `pg_upgrade` *(2026-12-28)*: its row holds
+the OID of the foreign server, which the upgrade changes, and
+`reattach_dumped_tables()` does not see it. `attach_table` with the same
+arguments repairs it. The fork has the same gap. It has to close before
+there is a package for the next major version.
 
 ## Features PostgreSQL 18 omits
 

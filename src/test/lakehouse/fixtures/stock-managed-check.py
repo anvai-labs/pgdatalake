@@ -16,6 +16,8 @@ and what the managed files do without the fork's server:
      WITH. What managed tables refuse, they refuse here too.
   4. The functions that ask which extension owns an object: the inventory,
      a rewrite, the bound count, EXISTS over count(*), both statistics.
+     The two workers of a managed publication start and answer a role that
+     may not do more; a worker that cannot be loaded leaves no receipt.
   5. A crash keeps the unpublished rows, and the worker publishes by itself.
      With no database named, start_publisher() serves the caller's.
   6. A dump without the managed tables' rows restores with no error into an
@@ -214,6 +216,16 @@ def owned_objects(pg):
     pg.is_("reader", "SELECT count(*) FROM lakehouse.query_stats", str(int(seen) + 1))
 
 
+def publication_workers(pg):
+    pg.q("reader", "CREATE ROLE sender LOGIN; GRANT USAGE ON SCHEMA lakehouse TO sender;"
+         "GRANT EXECUTE ON FUNCTION lakehouse.preflight_managed_publication_lookup(uuid, bigint),"
+         " lakehouse.prepare_managed_publication_send(uuid, bigint) TO sender")
+    # the worker's own answers; one that the server cannot load leaves "without a receipt"
+    for call, text in (("preflight_managed_publication_lookup", "worker refused the retained proposal"),
+                       ("prepare_managed_publication_send", "function load_native_send_preparation")):
+        pg.refused("reader", f"SET ROLE sender;\nSELECT lakehouse.{call}('{uuid4()}', 1);", "42501", text)
+
+
 def crash_and_worker(pg):
     pg.q("reader", "INSERT INTO staged VALUES (9001, 'crash')")
     pg.stop("immediate")
@@ -280,6 +292,7 @@ def main():
                 add_managed(pg, ns)
                 use(pg)
                 owned_objects(pg)
+                publication_workers(pg)
                 crash_and_worker(pg)
                 dump_and_restore(pg)
             finally:

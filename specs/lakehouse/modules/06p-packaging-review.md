@@ -4,6 +4,9 @@
 *(2026-12-28, later the same day: the owner decided both questions. See
 [Decision](#decision). A review of this module then found rows that
 said more than their sources; they are corrected in place.)*
+*(Superseded 2026-12-28: "Nothing in it is built or shipped". The managed
+extension for PostgreSQL 19 is built, [module 06n](06n-pg-compat.md#managed-tables-on-postgresql-19);
+no release carries it.)*
 
 This module reviews how managed tables are to be packaged for stock
 PostgreSQL. It records what was read, what was only reported, and what
@@ -41,7 +44,7 @@ get fixes but no new features. No work now; someone can try the reader
 without upgrading PostgreSQL. Dropping later stays cheap." Not chosen:
 "Keep in CI, do not release them" and "Drop 17 and 18".
 
-Nothing of this is built or shipped. Owed, and not part of this change:
+Nothing of this is built or shipped. *(Superseded 2026-12-28: the second extension `lakehouse_managed`, its generated scripts and the amendment to module 06 are built, [module 06n](06n-pg-compat.md#managed-tables-on-postgresql-19). No release carries them.)* Owed, and not part of this change:
 
 - The stock README and the release notes do not carry the label yet.
 - The label has to be reconciled with two standing texts: the roadmap's
@@ -53,7 +56,7 @@ Nothing of this is built or shipped. Owed, and not part of this change:
   dependency on a publisher, its ledger or TableAM code." One library
   for both extensions contradicts that sentence for the binary: the
   reader's library would contain the publisher and the table access
-  method code (step 6, S7). The amendment to module 06 is owed. This
+  method code (step 6, S7). The amendment to module 06 is owed. *(Superseded 2026-12-28: made, [module 06](06-sql-and-packaging.md).)* This
   change does not edit module 06.
 
 Still open:
