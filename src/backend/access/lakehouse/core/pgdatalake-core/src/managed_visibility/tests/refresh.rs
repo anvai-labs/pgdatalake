@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 
+use super::refresh_work::{assess, Alternative, Assessment, Prior};
 use anvai_io_contracts::{
     run_input::SnapshotPin,
     scan_evidence::{EvidenceScope, ScanEvidenceV1},
 };
-use anvai_io_plan::refresh::{assess, Alternative, Assessment, Prior};
 
 use super::{
     IcebergType, ManagedAncestry, ManagedPinCandidate, ManagedReadScope, PinMembership,
@@ -98,11 +98,11 @@ impl ManagedAncestry<'_> {
     /// Profiles include the cost of proving that eligibility. None means
     /// insufficient or contradictory evidence, even for a rebuild comparison.
     #[must_use]
-    pub fn shadow_refresh(
+    pub(super) fn shadow_refresh(
         &self,
         input: Inputs<'_>,
         previous: Option<&Identity>,
-        costs: Assessment,
+        costs: &Assessment,
     ) -> Option<(Identity, Decision)> {
         let current = self.refresh_identity(input)?;
         let lineage = previous.filter(|old| old.lineage == current.lineage);

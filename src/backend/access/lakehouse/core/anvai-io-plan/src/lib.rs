@@ -5,7 +5,6 @@
 pub mod aggregate;
 pub mod direct;
 pub mod parquet;
-pub mod refresh;
 pub mod work;
 
 use std::{num::NonZeroUsize, ops::Range};

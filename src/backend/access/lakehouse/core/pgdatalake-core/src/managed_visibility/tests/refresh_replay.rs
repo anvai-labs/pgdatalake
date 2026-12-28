@@ -1,7 +1,7 @@
 //! Local replay of one partial refresh. Only the arrival order is simulated.
+use super::refresh::{Decision, Identity, Inputs};
+use super::refresh_work::Assessment;
 use super::*;
-use crate::managed_visibility::refresh::{Decision, Identity, Inputs};
-use anvai_io_plan::refresh::Assessment;
 
 type Pair = (i64, i32);
 type Counts = BTreeMap<Pair, usize>;
@@ -47,7 +47,7 @@ pub(super) fn check(
         .collect();
     for width in 1..=3 {
         let (_, decision) = ancestry
-            .shadow_refresh(current, Some(identity), *costs)
+            .shadow_refresh(current, Some(identity), costs)
             .unwrap();
         let Decision::Partial { remove, load } = decision else {
             panic!("expected partial refresh");

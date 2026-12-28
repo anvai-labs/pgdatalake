@@ -2,7 +2,7 @@
 //! A profile is supplied for one decision and one demand horizon. This
 //! module neither authorizes reuse nor dispatches work.
 
-use crate::work::{estimate, Amount, Work};
+use anvai_io_plan::work::{estimate, Amount, Work};
 
 /// The host certifies a prior summary and any reusable contributions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,7 +59,7 @@ fn no_worse(a: [u64; 3], b: [u64; 3]) -> bool {
 /// any other eligible option. Prefer retained work on an exact tie between
 /// candidates. Missing costs or unresolved tradeoffs mean abstention.
 #[must_use]
-pub fn assess(prior: Prior, input: Assessment) -> Alternative {
+pub fn assess(prior: Prior, input: &Assessment) -> Alternative {
     use Alternative::{Abstain, Partial, Rebuild, Reuse};
 
     let Some(uses @ 1..) = input.uses else {

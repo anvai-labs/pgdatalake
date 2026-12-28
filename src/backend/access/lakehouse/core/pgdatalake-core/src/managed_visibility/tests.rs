@@ -300,7 +300,10 @@ fn malformed_or_contradictory_ids_fail_closed() {
     );
 }
 
+mod refresh;
+mod refresh_cases;
 mod refresh_replay;
+mod refresh_work;
 
 mod provider_ancestry {
     use super::*;
@@ -376,15 +379,13 @@ mod provider_ancestry {
 
     #[test]
     fn refresh_checks_the_statement_cut_before_comparing_work() {
-        use super::super::refresh::{Decision, Inputs, OwnWrites};
+        use super::refresh::{Decision, Inputs, OwnWrites};
+        use super::refresh_work::{Assessment, Profile};
         use anvai_io_contracts::{
             run_input::{RunInput, SnapshotPin},
             scan_evidence::{Coverage, EvidenceScope, ScanEvidenceV1, ScanFacts},
         };
-        use anvai_io_plan::{
-            refresh::{Assessment, Profile},
-            work::{Amount, Work},
-        };
+        use anvai_io_plan::work::{Amount, Work};
         use serde_json::json;
 
         let scope = lineage();
@@ -446,7 +447,7 @@ mod provider_ancestry {
             repeat: Work::default(),
             peak_bytes: Some(1),
         };
-        let costs = Assessment {
+        let costs = &Assessment {
             uses: Some(1),
             memory_limit: 1,
             baseline: cost(8),
@@ -606,7 +607,7 @@ mod provider_ancestry {
             None
         );
         let (combined, _) = ancestry.shadow_refresh(expanded, None, costs).unwrap();
-        super::refresh_replay::check(&ancestry, expanded, &combined, &costs);
+        super::refresh_replay::check(&ancestry, expanded, &combined, costs);
         let reordered = Inputs {
             overlay: &[segment(FIRST), segment(other)],
             ..expanded

@@ -208,11 +208,16 @@ bounded offline checks.
 ### Managed append control
 
 **2026-12-28 UTC.** The [bounded shadow][managed-refresh] uses
-the managed ancestry fixture in the core. Run the Rust library
-test `refresh_checks_the_statement_cut_before_comparing_work`
-and the planning crate's `refresh` integration test. The first
-replays two integer fields over statement cuts. The second
-checks the horizon, peak memory, exact ties, uncertainty and
+the managed ancestry fixture in the core. Run from the Rust workspace
+with host integration enabled:
+
+```sh
+cargo test --locked --release -p pgdatalake-core --lib managed_visibility
+```
+
+The test `refresh_checks_the_statement_cut_before_comparing_work`
+replays two integer fields over statement cuts. The `refresh_cases`
+tests check the horizon, peak memory, exact ties, uncertainty and
 conflicting resource preferences. These controls qualify no
 planner change. Keep the deployment gates below.
 
@@ -677,6 +682,9 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. Run both controls in the core test module. The
+planning crate no longer contains the experimental comparison.
 
 2026-12-28. Check a multi-segment delta as well as the single
 replacement. Only the former exercises delivery order.
