@@ -977,3 +977,303 @@ fn a_manifest_that_cannot_be_merged_stays_and_a_missing_one_is_an_error() {
     std::fs::remove_file(file).unwrap();
     assert!(t.try_commit(&["e"], &[]).is_err());
 }
+
+/// The bytes of the manifest a commit adds, in `the_limit_holds_as_a_formula`.
+#[derive(Clone, Copy)]
+enum New {
+    /// A few hundred, and one in so many commits half the target or more.
+    Small(u64),
+    /// From a quarter of the target to just under it, and one in so many
+    /// commits half the target or more.
+    Spread(u64),
+    /// A third of the target, so that three never fit together.
+    Third,
+}
+
+fn bytes_of(new: New, target: u64, next: &mut impl FnMut() -> u64) -> u64 {
+    match new {
+        New::Small(large) => {
+            if large > 0 && next().is_multiple_of(large) {
+                target / 2 + next() % (target / 2)
+            } else {
+                300 + next() % 2_000
+            }
+        }
+        New::Spread(large) => {
+            if large > 0 && next().is_multiple_of(large) {
+                target / 2 + next() % (target / 2)
+            } else {
+                target / 4 + next() % (3 * target / 4)
+            }
+        }
+        New::Third => target / 3 + next() % (target / 30),
+    }
+}
+
+/// The most manifests of a snapshot with these bytes together, at the
+/// defaults.
+fn bound(bytes: u64) -> usize {
+    99 + 2 * usize::try_from(bytes.div_ceil(8 * 1024 * 1024)).unwrap() - 1
+}
+
+/// What one commit does to lengths, as `the_limit_holds_as_a_formula`
+/// documents it. `pending` is the bytes of the manifest the commit adds, if
+/// it adds one. `write_again` and `leave_without` are asked of each manifest
+/// by its place. Returns the count of manifests and their bytes together
+/// after the commit.
+fn commit(
+    policy: &MergePolicy,
+    next: &mut impl FnMut() -> u64,
+    list: &mut Vec<(u64, bool, bool)>,
+    pending: Option<u64>,
+    write_again: impl Fn(usize) -> bool,
+    leave_without: impl Fn(usize) -> bool,
+) -> (usize, u64) {
+    for manifest in list.iter_mut() {
+        manifest.1 = false;
+    }
+    for (at, manifest) in list.iter_mut().enumerate() {
+        manifest.1 = write_again(at);
+        manifest.2 |= leave_without(at);
+    }
+    let mut seen = 0;
+    list.retain(|m| {
+        !(m.2 && !m.1 && {
+            seen += 1;
+            seen <= BATCH_MAX
+        })
+    });
+    let pending_count = usize::from(pending.is_some());
+    let positions: Vec<usize> = (0..list.len()).filter(|&i| !list[i].1).collect();
+    let sizes: Vec<u64> = positions.iter().map(|&i| list[i].0).collect();
+    let own = list.len() - positions.len();
+    if let Some(batch) = policy.batch(&sizes, pending_count + own) {
+        let first = positions[batch.start];
+        let total: u64 = batch.clone().map(|i| sizes[i]).sum();
+        let live = batch.clone().any(|i| !list[positions[i]].2);
+        let merged: BTreeSet<usize> = batch.map(|i| positions[i]).skip(1).collect();
+        let mut out = Vec::with_capacity(list.len());
+        for (i, manifest) in list.drain(..).enumerate() {
+            if i == first {
+                out.push((total / (1 + next() % 8), true, !live));
+            } else if !merged.contains(&i) {
+                out.push(manifest);
+            }
+        }
+        *list = out;
+    }
+    if let Some(bytes) = pending {
+        list.push((bytes, true, false));
+    }
+    (list.len(), list.iter().map(|m| m.0).sum())
+}
+
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// The limit as a formula over what a reader sees in a snapshot: with N the
+/// manifests of its list and S their bytes together, at the defaults
+/// N is at most 99 + 2 * ceil(S / 8,388,608) - 1, and at most 99 while S
+/// is at most 8,388,608 and no manifest was written again. Checked on what
+/// a commit does to lengths alone, without files: the policy chooses one
+/// batch, which becomes one manifest of at most the bytes of its parts at
+/// the place of the oldest; what a commit wrote, or wrote again, is not
+/// merged before the next commit; and what it left without a live file
+/// goes with the next one, at most `BATCH_MAX` a commit. Not in it: the
+/// read limit and the two seconds, manifests that have to stay, and a run
+/// of commits that each write again every manifest, which the tests after
+/// this one show.
+#[test]
+fn the_limit_holds_as_a_formula() {
+    let policy = MergePolicy::of(&BTreeMap::new());
+    let target = 8 * 1024 * 1024u64;
+    // A name; in one commit in so many some manifests are written again, or
+    // left without a live file, up to so many at a time.
+    let shapes: [(&str, New, u64, u64, u64); 11] = [
+        ("appends", New::Small(0), 1, 0, 0),
+        ("large manifests", New::Small(20), 1, 0, 0),
+        ("written again", New::Small(0), 1, 3, 0),
+        ("without live files", New::Small(0), 3, 0, 3),
+        ("many of both", New::Small(20), 10, 40, 40),
+        ("spread", New::Spread(0), 1, 0, 0),
+        ("spread, rarely gone", New::Spread(0), 10, 0, 3),
+        ("spread, rarely written again", New::Spread(0), 10, 3, 0),
+        ("a third of the target", New::Third, 1, 0, 0),
+        ("spread, rarely many of both", New::Spread(0), 50, 40, 40),
+        (
+            "spread and large, rarely many of both",
+            New::Spread(3),
+            50,
+            40,
+            40,
+        ),
+    ];
+    let mut tightest = usize::MAX;
+    for (name, new, often, again, gone) in shapes {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || random(&mut state);
+        let (mut most, mut least_slack) = (0, usize::MAX);
+        for _ in 0..400 {
+            // Bytes, written by this commit, without a live file.
+            let mut list: Vec<(u64, bool, bool)> = Vec::new();
+            for _ in 0..500 {
+                let (mut written, mut left) = (BTreeSet::new(), BTreeSet::new());
+                for (set, count) in [(&mut written, again), (&mut left, gone)] {
+                    for _ in 0..if next().is_multiple_of(often) {
+                        next() % (count + 1)
+                    } else {
+                        0
+                    } {
+                        if list.is_empty() {
+                            break;
+                        }
+                        set.insert((next() as usize) % list.len());
+                    }
+                }
+                // A manifest written again is often smaller afterwards.
+                for &at in &written {
+                    if next().is_multiple_of(2) {
+                        list[at].0 = 100 + next() % 900;
+                    }
+                }
+                let pending = (!next().is_multiple_of(3)).then(|| bytes_of(new, target, &mut next));
+                let (count, bytes) = commit(
+                    &policy,
+                    &mut next,
+                    &mut list,
+                    pending,
+                    |at| written.contains(&at),
+                    |at| left.contains(&at),
+                );
+                assert!(
+                    count <= bound(bytes),
+                    "{name}: {count} manifests of {bytes} bytes"
+                );
+                // Nothing written again, and all within one target: a single
+                // bin, which waits for the count.
+                if again == 0 && bytes <= target {
+                    assert!(count <= 99, "{name}: {count} manifests of {bytes} bytes");
+                }
+                most = most.max(count);
+                least_slack = least_slack.min(bound(bytes) - count);
+            }
+        }
+        // Each shape must grow enough to be worth modelling.
+        assert!(most >= 15, "{name}: {most}");
+        tightest = tightest.min(least_slack);
+    }
+    // Somewhere the formula is close to what happens.
+    assert!(tightest <= 1, "{tightest}");
+}
+
+/// A commit does not merge what it wrote again itself. So commits that each
+/// write again every carried manifest, each keeping a live file, and add
+/// one put each new manifest on top of the last count: the one case in
+/// this model in which the formula does not hold (module 05d names four).
+/// Here one commit that leaves them alone merges them all.
+#[test]
+fn commits_that_write_again_every_manifest_are_the_exception() {
+    let policy = MergePolicy::of(&BTreeMap::new());
+    let mut next = || 1_u64;
+    let mut list = Vec::new();
+    for _ in 0..99 {
+        commit(
+            &policy,
+            &mut next,
+            &mut list,
+            Some(1_000),
+            |_| false,
+            |_| false,
+        );
+    }
+    assert_eq!(list.len(), 99);
+    for step in 1..=5 {
+        let (count, bytes) = commit(
+            &policy,
+            &mut next,
+            &mut list,
+            Some(1_000),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!((count, bytes), (99 + step, 1_000 * (99 + step) as u64));
+        if step == 1 {
+            assert_eq!(count, bound(bytes));
+        } else {
+            assert!(count > bound(bytes), "{count} manifests of {bytes} bytes");
+        }
+    }
+    let (count, bytes) = commit(
+        &policy,
+        &mut next,
+        &mut list,
+        Some(1_000),
+        |_| false,
+        |_| false,
+    );
+    assert_eq!((count, bytes), (2, 53_000));
+}
+
+/// Every other such commit: the count comes back to the formula's bound
+/// exactly, one under two for each target, and no further. This is what
+/// holds the "less one".
+#[test]
+fn every_other_such_commit_reaches_the_bound_and_no_further() {
+    let policy = MergePolicy::of(&BTreeMap::new());
+    let mut next = || 1_u64;
+    let mut list = Vec::new();
+    let (mut most, mut least_slack) = (0, usize::MAX);
+    for step in 0..2_000 {
+        let again = step % 2 == 1;
+        let (count, bytes) = commit(
+            &policy,
+            &mut next,
+            &mut list,
+            Some(1_000),
+            |_| again,
+            |_| false,
+        );
+        most = most.max(count);
+        least_slack = least_slack.min(bound(bytes) - count);
+    }
+    assert_eq!((most, least_slack), (100, 0));
+}
+
+/// The same through the real writer. Each of five commits deletes one file
+/// of every carried manifest and adds a manifest, and every manifest keeps
+/// a live file: nothing merges, and the count grows by one each time. A
+/// commit that deletes nothing merges them.
+#[test]
+fn the_writer_does_not_merge_what_it_wrote_again() {
+    let mut t = Table::new(&[]);
+    let list: Vec<ManifestListEntry> = (0..99)
+        .map(|n| {
+            let entries: Vec<_> = (0..6)
+                .map(|k| t.entry(&format!("m{n}_{k}"), Status::Added, 1, Some(1)))
+                .collect();
+            t.manifest(&entries, 1)
+        })
+        .collect();
+    t.install(&list, 1);
+    for step in 0..5 {
+        let added: Vec<String> = (0..6).map(|k| format!("s{step}_{k}")).collect();
+        let mut gone: Vec<String> = (0..99).map(|n| format!("m{n}_{step}")).collect();
+        for earlier in 0..step {
+            gone.push(format!("s{earlier}_{step}"));
+        }
+        let added: Vec<&str> = added.iter().map(String::as_str).collect();
+        let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+        let summary = t.commit(&added, &gone);
+        assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
+        assert_eq!(t.list().len(), 100 + step);
+    }
+    assert_eq!(t.scanned().len(), 119);
+    let summary = t.commit(&["last"], &[]);
+    assert_eq!(summary["manifests-replaced"], "104");
+    assert_eq!(t.list().len(), 2);
+    assert_eq!(t.scanned().len(), 120);
+}

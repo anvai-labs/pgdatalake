@@ -220,27 +220,44 @@ the number down. The rules are those of Iceberg's own writer
    off. These are the table's own Iceberg properties; there is no setting of
    ours. A number that cannot be read counts as the default.
 
-**The limit.** At the defaults an append leaves at most 99 manifests in the
-newest bin. Any two neighbours of the older bins hold more than 8 MB together,
-so beside those 99 there are at most two manifests for each 8 MB of the
-table's manifests, and one more. A rewrite replaces each manifest it touches
-by one, and those left without a live file go with the next commit. This holds
-with three exceptions: a backlog, or a store too slow for the time below,
-takes several commits to come down to it, or never does if it delivers no more
-than two manifests in that time; manifests that have to stay or are of another
-kind (below) come on top; and where 255 have to stay, or as many as the store
-delivers in that time (24 at 0.6 s for each read), they use up what one commit
-reads, so that nothing is merged any more. The `carried-manifests` of the
-snapshots' summaries then grows by one with each append, above 99, and no
+**The limit.** Count the manifests of a snapshot's list and add their lengths:
+with N manifests and S bytes together, at the defaults N ≤ 99 + 2 × ⌈S /
+8,388,608⌉ − 1, and N ≤ 99 for a table of appends whose manifests hold 8 MB or
+less in all. It comes about so: the newest bin waits for 100 manifests, and so
+holds at most 99 after an append; every other bin holds one manifest once a
+commit has merged it, and two neighbouring ones hold more than 8 MB together,
+so two manifests for each 8 MB, less one. A test of the policy on random
+histories of appends, rewrites and deletions holds the formula
+(`the_limit_holds_as_a_formula` in [the merge
+tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/snapshot_write/merge/tests.rs)).
+A rewrite replaces each manifest it touches by one, and those left without a
+live file go with the next commit.
+
+This holds with four exceptions. A backlog, or a store too slow for the time
+below, takes several commits to come down to it, or never does if it delivers
+no more than two manifests in that time. Manifests that have to stay or are of
+another kind (below) come on top. Where 255 have to stay, or as many as the
+store delivers in that time (24 at 0.6 s for each read), they use up what one
+commit reads, so that nothing is merged any more: the `carried-manifests` of
+the snapshots' summaries then grows by one with each append, above 99, and no
 `manifests-replaced` appears. Nothing clears that in the table itself; its
 rows can be copied into a new one. Owed: a start that moves from commit to
-commit, so that the others are reached all the same.
+commit, so that the others are reached all the same. The fourth is a run of
+commits that each write again every carried manifest, each keeping a live
+file, and add one. A commit does not merge what it wrote itself, so each of
+them puts its new manifest on top of the last count, one more each time, and
+nothing ends that while they last. The first commit that leaves some of them
+alone merges a bin of them, and a longer run comes down as a backlog does. In
+a test of the writer 99 became 104 after five such commits, and the next
+commit left 2. Whether a commit merges the manifests it wrote again, as
+Iceberg's writer does and keeping its own deletions, is the owner's decision
+and is not made here.
 
-In a merged manifest every file is EXISTING with its own snapshot ID and
-sequence numbers, and earlier deletions are gone. It is compressed, as those
-of other engines are, and so is one that a rewrite writes again. The manifests
-replaced stay in the store for the snapshots that list them. The summary says
-`manifests-replaced`.
+In a merged manifest every file is EXISTING with its own
+snapshot ID and sequence numbers, and earlier deletions are gone. It is
+compressed, as those of other engines are, and so is one that a rewrite writes
+again. The manifests replaced stay in the store for the snapshots that list
+them. The summary says `manifests-replaced`.
 
 **Where this differs from Iceberg's writer**
 
