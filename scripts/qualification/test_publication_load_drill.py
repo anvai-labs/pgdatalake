@@ -1,14 +1,19 @@
 """Unit tests for the pure parts of the publication load drill."""
 
+import argparse
 import unittest
 
-from publication_load_drill import (age_at_start_report, ages_at_publish_start,
-                                    around_stamp, bound_seconds, build_run,
-                                    delay_option, finish_receipt,
+from publication_load_drill import (EXTENSIONS_SQL, MANAGED_SQL, WRITE_MODE_SQL,
+                                    age_at_start_report, ages_at_publish_start,
+                                    around_stamp, bound_seconds, build_identity,
+                                    build_run, database_refusal, delay_option,
+                                    drill_ddl, extension_refusal,
+                                    extensions_of, finish_receipt,
+                                    preflight,
                                     expected_policy, judge, ledger_lags, literal,
                                     parse_ledger, percentile, publish_durations, server_wide, setting_seconds,
                                     settle_seconds, sleep_seconds, summarize,
-                                    timing_report, within)
+                                    table_ddl, timing_report, within)
 
 
 class FakeDb:
@@ -450,6 +455,202 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(len(self.verdict(start_ages=[5.0, 10.01])), 1)
         self.assertEqual(len(self.verdict(start_ages=[])), 1)
         self.assertEqual(len(self.verdict(wrong_values=1)), 1)
+
+
+class TableDdlTests(unittest.TestCase):
+    def test_every_setting_goes_through_the_tables_row(self):
+        # The stock package has no table options, so nothing goes through
+        # WITH (...). The table is attached first: a setting needs the
+        # table's row, and the table is empty when its write mode is set.
+        statements = table_ddl("pub_drill_load", "pubdrill.load", "pubdrill_srv", 5)
+        self.assertEqual(statements.splitlines(), [
+            "CREATE TABLE pub_drill_load (id bigint, val text) USING lakehouse;",
+            "SELECT lakehouse.attach_table('pub_drill_load'::regclass,"
+            " 'pubdrill.load', 'pubdrill_srv');",
+            "SELECT lakehouse.set_table_option('pub_drill_load'::regclass,"
+            " 'write_mode', 'staged');",
+            "SELECT lakehouse.set_table_option('pub_drill_load'::regclass,"
+            " 'auto_publish', 'on');",
+            "SELECT lakehouse.set_table_option('pub_drill_load'::regclass,"
+            " 'publish_max_delay', '5s');"])
+        self.assertTrue(statements.endswith("\n"))
+
+    def test_a_table_that_follows_the_instance_gets_no_delay(self):
+        statements = table_ddl("t", "n.t", "s", None).splitlines()
+        self.assertEqual(len(statements), 4)
+        self.assertEqual(statements[-1], "SELECT lakehouse.set_table_option('t'::regclass,"
+                                         " 'auto_publish', 'on');")
+        self.assertNotIn("publish_max_delay", "\n".join(statements))
+        # the long delay the server takes
+        self.assertIn("'publish_max_delay', '2592000s'",
+                      table_ddl("t", "n.t", "s", 2592000))
+
+
+class ExtensionTests(unittest.TestCase):
+    def test_both_extensions_are_read(self):
+        self.assertEqual(extensions_of("lakehouse|0.16\nlakehouse_managed|1.0\n"),
+                         {"lakehouse": "0.16", "lakehouse_managed": "1.0"})
+        self.assertEqual(extensions_of("lakehouse|0.16\n"), {"lakehouse": "0.16"})
+        self.assertEqual(extensions_of(""), {})
+
+    def test_a_database_without_managed_tables_is_refused(self):
+        # the fork has its managed tables in lakehouse, the stock package in
+        # lakehouse_managed
+        self.assertIsNone(extension_refusal({"lakehouse": "0.16"}, True))
+        self.assertIsNone(extension_refusal(
+            {"lakehouse": "0.1", "lakehouse_managed": "1.0"}, True))
+        reader_only = extension_refusal({"lakehouse": "0.1"}, False)
+        self.assertIn("no managed tables", reader_only)
+        # the hint names the major whose stock package has managed tables
+        self.assertIn("stock package for PostgreSQL 19 run"
+                      " CREATE EXTENSION lakehouse_managed CASCADE", reader_only)
+        missing = extension_refusal({}, True)
+        self.assertIn("lakehouse extension is not installed", missing)
+        # with neither, the reader is named first
+        self.assertEqual(extension_refusal({}, False), missing)
+
+
+class IdentityTests(unittest.TestCase):
+    def test_the_receipt_names_both_extensions(self):
+        args = argparse.Namespace(commit="c", build="stock package, CI artifact",
+                                  fixture=["Lakekeeper 1.0"])
+        identity = build_identity(args, {"lakehouse": "0.1", "lakehouse_managed": "1.0"}, 0)
+        self.assertEqual(identity, {
+            "drill": "publication load drill (module 04c, R2 gate)",
+            "evidence": "local runtime against the emulator fixture stack"
+                        " (RULES section 10)",
+            "commit": "c",
+            "build": "stock package, CI artifact",
+            "fixtures": ["Lakekeeper 1.0"],
+            # the reader's version, as the earlier receipts name it
+            "extension_version": "0.1",
+            "extensions": {"lakehouse": "0.1", "lakehouse_managed": "1.0"},
+            "started_utc": "1970-01-01T00:00:00Z"})
+        fork = build_identity(args, {"lakehouse": "0.16"}, 0)
+        self.assertEqual(fork["extension_version"], "0.16")
+        self.assertEqual(fork["extensions"], {"lakehouse": "0.16"})
+
+
+class WiringTests(unittest.TestCase):
+    def test_the_questions_the_drill_asks(self):
+        for name in ("lakehouse", "lakehouse_managed"):
+            self.assertIn(f"'{name}'", EXTENSIONS_SQL)
+        self.assertIn("lakehouse.managed_tables", MANAGED_SQL)
+        self.assertIn("lakehouse.set_table_option(regclass,text,text)", WRITE_MODE_SQL)
+        self.assertIn("write_mode", WRITE_MODE_SQL)
+
+    def test_the_database_from_what_psql_answers(self):
+        self.assertIsNone(database_refusal("lakehouse|0.16\n", "t"))
+        self.assertIsNone(database_refusal("lakehouse|0.1-fdw\nlakehouse_managed|0.16\n", "t"))
+        # the second answer is yes only when it is `t`
+        reader_only = database_refusal("lakehouse|0.1-fdw\n", "f")
+        self.assertIn("no managed tables", reader_only)
+        for answer in ("f", "", None):
+            self.assertTrue(database_refusal("lakehouse|0.1-fdw\n", answer), answer)
+        missing = database_refusal("", "f")
+        self.assertIn("lakehouse extension is not installed", missing)
+        self.assertTrue(database_refusal("", "t"))
+
+    def test_the_drill_sends_the_statements_with_its_delay(self):
+        sent = drill_ddl(5)
+        self.assertIn("'publish_max_delay', '5s'", sent)
+        self.assertEqual(sent.count("lakehouse.set_table_option('pub_drill_load'::regclass,"), 3)
+        self.assertNotIn("WITH", sent)
+        self.assertNotIn("publish_max_delay", drill_ddl(None))
+        self.assertEqual(drill_ddl(None).count("lakehouse.set_table_option("), 2)
+        for delay in (5, None):
+            self.assertTrue(all(line.startswith(" " * 12) for line in drill_ddl(delay).splitlines()))
+
+
+class Scripted:
+    """Answers questions in the order given, and remembers them."""
+
+    def __init__(self, answers):
+        self.answers, self.asked = list(answers), []
+
+    def value(self, sql):
+        self.asked.append(sql)
+        return self.answers[len(self.asked) - 1]
+
+
+class PreflightTests(unittest.TestCase):
+    # a worker; the time stamps; the reader with managed tables; the two
+    # functions; write_mode; no worker of another role; the instance's
+    # delay and the lag, each from the server
+    OK = ["1", "on", "lakehouse|0.16", "t", "f", "f", "t", "0",
+          "default", "0", "3600", "default", "0", "30"]
+
+    def preflight(self, answers, delay=10):
+        db = Scripted(answers)
+        try:
+            return preflight(db, delay), None, db.asked
+        except SystemExit as refusal:
+            return None, str(refusal), db.asked
+
+    def test_what_is_asked_before_anything_is_created(self):
+        state, refusal, asked = self.preflight(self.OK)
+        self.assertIsNone(refusal)
+        self.assertEqual(state, {
+            "extensions": {"lakehouse": "0.16"}, "delay": 10, "delay_s": 10,
+            "delay_source": "table", "instance_delay_s": 3600, "lag_s": 30, "bound_s": 20})
+        self.assertEqual(asked[1:4], ["SHOW track_commit_timestamp", EXTENSIONS_SQL, MANAGED_SQL])
+        self.assertIn("lakehouse publisher", asked[0])
+        self.assertIn("publish_policy(regclass)", asked[4])
+        self.assertIn("set_table_option(regclass,text,text)", asked[5])
+        self.assertEqual(asked[6], WRITE_MODE_SQL)
+        # no delay: the table follows the instance, and nothing is set on it
+        state, refusal, asked = self.preflight(self.OK, None)
+        self.assertEqual((state["delay"], state["delay_s"], state["delay_source"]),
+                         (None, 3600, "instance"))
+
+    def test_each_answer_is_read_as_it_comes_and_stops_the_drill_there(self):
+        # the place of the answer, the wrong answer, and what it makes the drill say
+        for at, answer, text in (
+                (0, "0", "no lakehouse publisher worker"),
+                (1, "off", "track_commit_timestamp"),
+                (3, "f", "no managed tables"),
+                (5, "t", "extension 0.11 or later"),
+                (6, "f", "extension 0.13 or later"),
+                (7, "1", "role the publisher worker runs as")):
+            answers = list(self.OK)
+            answers[at] = answer
+            with self.subTest(answer_at=at):
+                state, refusal, asked = self.preflight(answers)
+                self.assertIsNone(state)
+                self.assertIn(text, refusal)
+                self.assertEqual(len(asked), at + 1)
+        state, refusal, asked = self.preflight(["1", "on", "lakehouse|0.1-fdw", "f"], 10)
+        self.assertIsNone(state)
+        self.assertIn("no managed tables", refusal)
+        self.assertEqual(len(asked), 4)
+        self.assertIn("lakehouse extension is not installed", self.preflight(["1", "on", "", "t"])[1])
+        # the two functions, one at a time
+        answers = list(self.OK)
+        answers[4] = "t"
+        self.assertIn("lakehouse.publish_policy(regclass) (extension 0.7 or later)",
+                      self.preflight(answers)[1])
+        # a worker sleep of one second leaves no time for a publish
+        answers = list(self.OK)
+        answers[13] = "1"
+        self.assertIn("publish_max_lag to 2 or more", self.preflight(answers)[1])
+        # a delay out of range, before anything is asked
+        state, refusal, asked = self.preflight(self.OK, 4)
+        self.assertIsNone(state)
+        self.assertIn("--delay must be from 5", refusal)
+        self.assertEqual(asked, [])
+
+    def test_the_instance_delay_shortens_the_sleep(self):
+        # the server's delay of 5 s under a table delay of 10 s: the sleep
+        # is 5 s and the bound 15 s; without a table delay the table follows
+        # the server
+        answers = list(self.OK)
+        answers[10] = "5"
+        state, refusal, asked = self.preflight(answers)
+        self.assertIsNone(refusal)
+        self.assertEqual((state["delay_s"], state["instance_delay_s"], state["bound_s"]), (10, 5, 15))
+        state, refusal, asked = self.preflight(answers, None)
+        self.assertEqual((state["delay_s"], state["delay_source"], state["bound_s"]),
+                         (5, "instance", 10))
 
 
 if __name__ == "__main__":
