@@ -1,0 +1,265 @@
+"""Managed tables on an unmodified PostgreSQL 19: the installed stock package.
+
+Runs a disposable cluster of its own from --bindir, with the package's library
+preloaded, against the fixture catalog. Pins what the two extensions divide
+and what the managed files do without the fork's server:
+
+  1. A database with the reader alone has no managed object. The preloaded
+     publisher says once that there is nothing for it, and does not hold up
+     DROP DATABASE. A setting that the library does not know is let pass.
+  2. `lakehouse_managed` refuses an older reader, and is added to a database
+     that reads already.
+  3. A direct (cow) and a staged table: write, publish, change, count, join.
+     The settings come from lakehouse.set_table_option; core refuses them in
+     WITH. What managed tables refuse, they refuse here too.
+  4. The functions that ask which extension owns an object: the inventory,
+     a rewrite, the bound count, EXISTS over count(*), both statistics.
+  5. A crash keeps the unpublished rows, and the worker publishes by itself.
+  6. A dump without the managed tables' rows restores with no error into an
+     empty database, and the tables come back with their settings. Without
+     the managed extension core's pg_dump script leaves an ordinary table
+     behind, unless the restore stops at the first error.
+"""
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from uuid import uuid4
+
+CATALOG = ("127.0.0.1", 8181)
+SERVER = """
+CREATE SERVER lake FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+    (endpoint 'http://127.0.0.1:8181/catalog', warehouse 'smoke', s3_endpoint 'http://localhost:9000');
+CREATE USER MAPPING FOR CURRENT_USER SERVER lake OPTIONS
+    (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
+"""
+SCHEMA = {"type": "struct", "schema-id": 0, "fields": [
+    {"id": 1, "name": "id", "type": "long", "required": False},
+    {"id": 2, "name": "val", "type": "string", "required": False}]}
+
+
+def rest(method, path, body=None):
+    link = http.client.HTTPConnection(*CATALOG, timeout=30)
+    link.request(method, path, None if body is None else json.dumps(body),
+                 {"Content-Type": "application/json"})
+    reply = link.getresponse()
+    data = reply.read()
+    assert reply.status < 300, (method, path, reply.status, data[:300])
+    return json.loads(data) if data else None
+
+
+class Cluster:
+    def __init__(self, bindir, root, port):
+        self.bindir, self.data, self.log = bindir, root / "data", root / "server.log"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+        self.env.update(PGHOST=str(root), PGPORT=str(port), PGUSER="postgres", PGCONNECT_TIMEOUT="5")
+        self.run("initdb", "-D", self.data, "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8")
+        with open(self.data / "postgresql.conf", "a") as conf:
+            conf.write(f"port = {port}\nlisten_addresses = ''\nunix_socket_directories = '{root}'\n"
+                       "shared_preload_libraries = 'anvai_lake_fdw'\n"
+                       "lakehouse.publish_database = 'reader'\nlakehouse.publish_max_lag = 1\n"
+                       "lakehouse.no_such_setting = 'kept'\n")
+
+    def run(self, name, *args, **options):
+        result = subprocess.run([Path(self.bindir) / name, *args], text=True, capture_output=True,
+                                env=self.env, timeout=120, **options)
+        assert result.returncode == 0, (name, args, result.stderr[-2000:])
+        return result.stdout
+
+    def start(self):
+        # not captured: the server keeps the descriptors of pg_ctl's output
+        subprocess.run([Path(self.bindir) / "pg_ctl", "-D", self.data, "-l", self.log, "-w", "start"],
+                       check=True, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+
+    def stop(self, mode="fast"):
+        self.run("pg_ctl", "-D", self.data, "-m", mode, "-w", "stop")
+
+    def psql(self, db, sql, stop=True):
+        return subprocess.run([Path(self.bindir) / "psql", "-XqAt", "-v", f"ON_ERROR_STOP={int(stop)}",
+                               "-v", "VERBOSITY=verbose", "-d", db],
+                              input=sql, text=True, capture_output=True, env=self.env, timeout=60)
+
+    def q(self, db, sql):
+        result = self.psql(db, sql)
+        assert result.returncode == 0, (sql, result.stderr)
+        return result.stdout.strip()
+
+    def is_(self, db, sql, want):
+        got = self.q(db, sql)
+        assert got == want, (sql, got, want)
+
+    def refused(self, db, sql, state, text):
+        result = self.psql(db, sql)
+        assert result.returncode and f"ERROR:  {state}:" in result.stderr and text in result.stderr, (sql, result)
+
+    def logged(self, text):
+        return self.log.read_text(errors="replace").count(text)
+
+
+def until(what, condition, seconds=40):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, f"not within {seconds} s: {what}"
+        time.sleep(0.2)
+
+
+def reader_alone(pg, ns):
+    until("the publisher's notice", lambda: pg.logged("nothing is published"))
+    pg.q("postgres", "CREATE DATABASE idle")
+    pg.q("postgres", "SET statement_timeout = '20s'; DROP DATABASE idle")
+    pg.q("reader", f"""CREATE EXTENSION lakehouse; {SERVER}
+        CREATE FOREIGN TABLE f_cow (id bigint, val text) SERVER lake OPTIONS (table '{ns}.cow', writable 'true');
+        INSERT INTO f_cow VALUES (1, 'reader')""")
+    pg.is_("reader", "SELECT * FROM f_cow", "1|reader")
+    pg.is_("reader", "SELECT count(*) FROM pg_class WHERE relnamespace = 'lakehouse'::regnamespace", "0")
+    pg.is_("reader", "SELECT count(*) FROM pg_event_trigger", "0")
+    pg.is_("reader", "SHOW lakehouse.no_such_setting", "kept")
+    pg.refused("reader", "CREATE TABLE m (id bigint) USING lakehouse", "42704", 'access method "lakehouse"')
+    time.sleep(3)               # cycles of one second
+    assert pg.logged("nothing is published") == 1 and pg.logged("discovery failed") == 0
+
+
+def add_managed(pg, ns):
+    pg.refused("reader", "UPDATE pg_extension SET extversion = '0.0' WHERE extname = 'lakehouse'; "
+               "CREATE EXTENSION lakehouse_managed", "55000", "needs version")
+    pg.q("reader", f"""
+        UPDATE pg_extension SET extversion = (SELECT default_version FROM pg_available_extensions
+                                              WHERE name = 'lakehouse') WHERE extname = 'lakehouse';
+        CREATE EXTENSION lakehouse_managed;
+        CREATE TABLE cow (id bigint, val text) USING lakehouse;
+        CREATE TABLE staged (id bigint, val text) USING lakehouse;
+        CREATE FOREIGN TABLE f_staged (id bigint, val text) SERVER lake OPTIONS (table '{ns}.staged');
+        SELECT lakehouse.attach_table('cow'::regclass, '{ns}.cow', 'lake'),
+               lakehouse.attach_table('staged'::regclass, '{ns}.staged', 'lake');
+        SELECT lakehouse.set_table_option('staged', 'write_mode', 'staged')""")
+    pg.is_("reader", "SELECT * FROM cow", "1|reader")
+    pg.refused("reader", "DROP EXTENSION lakehouse", "2BP01", "lakehouse_managed depends on")
+
+
+def use(pg):
+    pg.is_("reader", "INSERT INTO cow SELECT g, 'v' FROM generate_series(2, 1000) g; "
+           "UPDATE cow SET val = 'x' WHERE id <= 10; DELETE FROM cow WHERE id > 990; "
+           "SELECT count(*), sum(id), count(*) FILTER (WHERE val = 'x') FROM cow", "990|490545|10")
+    pg.is_("reader", "INSERT INTO staged SELECT g, 'v' FROM generate_series(1, 500) g; "
+           "SELECT (SELECT count(*) FROM staged), (SELECT count(*) FROM f_staged)", "500|0")
+    pg.q("reader", "SELECT lakehouse.publish_table('staged')")
+    pg.is_("reader", "SELECT count(*) FROM f_staged", "500")
+    pg.is_("reader", "UPDATE staged SET val = 'y' WHERE id = 1; DELETE FROM staged WHERE id = 2; "
+           "SELECT count(*), min(val) FILTER (WHERE id = 1) FROM staged", "499|y")
+    pg.is_("reader", "SET debug_parallel_query = on; "
+           "SELECT count(*), sum(c.id) FROM cow c JOIN staged s USING (id)", "499|125248")
+    for sql, state, text in (
+            ("CREATE TABLE w (id bigint) USING lakehouse WITH (write_mode = 'staged')", "22023", "write_mode"),
+            ("SELECT * FROM cow FOR UPDATE", "0A000", "row locking"),
+            ("DELETE FROM cow WHERE ctid = '(0,1)'", "0A000", "cannot use its ctid"),
+            ("CREATE INDEX ON cow (id)", "0A000", "not supported on managed tables"),
+            ("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; "
+             "CREATE TRIGGER t AFTER INSERT ON cow FOR EACH ROW EXECUTE FUNCTION f()", "0A000", "triggers")):
+        pg.refused("reader", sql, state, text)
+
+
+def owned_objects(pg):
+    """Every caller that asks which extension owns a managed object."""
+    for row in (991, 992, 993):
+        pg.q("reader", f"INSERT INTO cow VALUES ({row}, 'v')")
+    snapshot, files = pg.q("reader", "SELECT snapshot_id_resolved, file_count "
+                           "FROM lakehouse.table_health('cow')").split("|")
+    assert int(files) > 1, files
+    pg.is_("reader", "SELECT count(*) FROM lakehouse.data_files('cow')", files)
+    pg.is_("reader", "SELECT files_in, files_out, status FROM lakehouse.rewrite_data_files("
+           f"'cow', {snapshot}, dry_run => false)", f"{files}|1|replaced")
+    pg.is_("reader", "SELECT count(*), sum(id) FROM cow", "993|493521")
+    # a correlated count(*) > 0 is planned as EXISTS (count_exists.c): a semi join
+    exists = "SELECT count(*) FROM cow o WHERE (SELECT count(*) FROM cow i WHERE i.id = o.id) > 0"
+    plan = pg.q("reader", "EXPLAIN (COSTS OFF) " + exists)
+    assert "SubPlan" not in plan and ("Semi" in plan or "HashAggregate" in plan), plan
+    pg.is_("reader", exists, "993")
+    pg.q("reader", "SET lakehouse.telemetry = on; SET lakehouse.scan_stats_sample_rate = 1; "
+         "SELECT count(val) FROM f_cow")
+    for table in ("query_stats", "table_stats", "column_stats"):
+        assert int(pg.q("reader", f"SELECT count(*) FROM lakehouse.{table}")) > 0, f"nothing in {table}"
+
+
+def crash_and_worker(pg):
+    pg.q("reader", "INSERT INTO staged VALUES (9001, 'crash')")
+    pg.stop("immediate")
+    pg.start()
+    pg.is_("reader", "SELECT count(*), max(id) FROM staged", "500|9001")
+    pg.q("reader", "SELECT lakehouse.set_table_option('staged', 'publish_max_delay', '5s'); "
+         "SELECT lakehouse.set_table_option('staged', 'auto_publish', 'on')")
+    until("the worker's publish", lambda: pg.q("reader", "SELECT count(*) FROM f_staged") == "500")
+
+
+def dump_and_restore(pg):
+    # the rows of a managed table are in the lake: with them in the dump, its
+    # COPY fails until the table is attached
+    dump = pg.run("pg_dump", "-d", "reader", "--exclude-table-data=public.cow", "--exclude-table-data=public.staged")
+    pg.q("postgres", "CREATE DATABASE restored; CREATE DATABASE bare")
+    pg.q("restored", dump)      # stops at the first error
+    pg.is_("restored", "SELECT lakehouse.reattach_dumped_tables()", "2")
+    pg.is_("restored", "SELECT write_mode, publish_max_delay, auto_publish FROM lakehouse.managed_tables "
+           "WHERE relid = 'staged'::regclass", "staged|5s|t")
+    pg.q("restored", "SELECT lakehouse.adopt_base('staged')")
+    pg.is_("restored", "SELECT (SELECT count(*) FROM cow), (SELECT count(*) FROM staged)", "993|500")
+    errors = [e for e in pg.psql("restored", pg.run("pg_dump", "-d", "reader", "-a", "-t", "cow"),
+                                 stop=False).stderr.splitlines() if "ERROR" in e]
+    assert errors == [], errors     # attached, the same COPY is an ordinary write
+    # Where the managed extension is missing, as in a dump of the managed
+    # distribution, pg_dump's script fails to set the access method in a
+    # statement of its own, and creates the table with the default one.
+    bare = "\n".join(line for line in dump.splitlines() if "EXTENSION lakehouse_managed" not in line
+                     and "EXTENSION IF NOT EXISTS lakehouse_managed" not in line)
+    assert pg.psql("bare", bare).returncode != 0
+    pg.is_("bare", "SELECT to_regclass('public.cow') IS NULL", "t")
+    left = pg.psql("bare", bare, stop=False).stderr
+    assert 'default_table_access_method": "lakehouse"' in left, left
+    pg.is_("bare", "SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'cow'", "heap")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--bindir", required=True, help="bin directory of a stock PostgreSQL 19 with the package")
+    parser.add_argument("--port", type=int, default=54319)
+    args = parser.parse_args()
+    ns = "stock_managed_" + uuid4().hex[:8]
+    base = f"/catalog/v1/{rest('GET', '/catalog/v1/config?warehouse=smoke')['defaults']['prefix']}/namespaces"
+    created = []
+    with tempfile.TemporaryDirectory(prefix="stock-managed-") as root:
+        pg = Cluster(args.bindir, Path(root), args.port)
+        rest("POST", base, {"namespace": [ns], "properties": {}})
+        try:
+            for table in ("cow", "staged"):
+                rest("POST", f"{base}/{ns}/tables",
+                     {"name": table, "schema": SCHEMA, "properties": {"format-version": "2"}})
+                created.append(table)
+            pg.start()
+            try:
+                # the worker's database has to exist when it starts
+                until("the first cycle", lambda: pg.logged('database "reader" does not exist'))
+                pg.q("postgres", "CREATE DATABASE reader")
+                pg.stop()
+                pg.start()
+                reader_alone(pg, ns)
+                add_managed(pg, ns)
+                use(pg)
+                owned_objects(pg)
+                crash_and_worker(pg)
+                dump_and_restore(pg)
+            finally:
+                pg.stop()
+            for bad in ("PANIC", "TRAP:", "terminated by signal", "discovery failed"):
+                assert pg.logged(bad) == 0, (bad, pg.log.read_text(errors="replace")[-3000:])
+        finally:
+            for table in created:
+                rest("DELETE", f"{base}/{ns}/tables/{table}?purgeRequested=true")
+            rest("DELETE", f"{base}/{ns}")
+    print(json.dumps({"case": "stock-managed", "all_checks_passed": True}))
+
+
+if __name__ == "__main__":
+    main()
