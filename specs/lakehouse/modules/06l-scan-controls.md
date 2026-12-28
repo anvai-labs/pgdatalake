@@ -225,8 +225,10 @@ cache effects. Leave fetched bytes, repeat work and host costs alone.
 
 ### Shadow refresh comparison
 
-The dependency-free `anvai-io-plan` refresh module compares physical
-work on a host-supplied horizon. It never chooses a SQL path.
+The managed visibility tests compare physical work on a supplied
+horizon using the shared `work` arithmetic. The refresh comparison
+and its adapter are private test support in `pgdatalake-core`.
+Neither library exports them. They never choose a SQL path.
 The host admits reuse for identical evidence, partial refresh with
 verified reusable parts, or neither. Always compare a full rebuild
 when it fits the peak byte limit. A known over-budget option drops
@@ -557,6 +559,9 @@ ceilings, create a persistent wire format for plans or alter a file
 tile's identity. These remain separate qualification gates.
 
 ## Superseded
+
+2026-12-28. Move the comparison out of the shared planner.
+Only the managed replay used the result.
 
 2026-12-28. Test one physical comparison in isolation because
 the earlier gate did not compare refresh alternatives.

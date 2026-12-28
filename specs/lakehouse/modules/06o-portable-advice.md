@@ -172,6 +172,19 @@ open. The dispatch and qualification steps below remain design work.
 [choice]: 06l-scan-controls.md#shadow-refresh-comparison
 [cut-test]: 08d-join-cardinality.md#managed-append-control
 
+### Placement and stop
+
+**2026-12-28 UTC · Owner decision.** Stop at #743. Keep the work
+comparison, managed adapter and checks under the core's
+`managed_visibility` tests. Only the replay consumes the decision.
+The shared work arithmetic stays in the planning crate. No live
+collector or SQL planner uses these refresh results.
+
+Before another planning restart, name the consumer and decision,
+show how the evidence could change that decision and define a
+stopping condition. Require an explicit owner restart. Keep the
+[roadmap](../12-roadmap.md#frozen-tracks) holds in force.
+
 ### Managed refresh replay
 
 **2026-12-28 UTC · One local replay.** Use the [append control][cut-test]
@@ -345,6 +358,9 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-28. Retire the library placement in #740. Delivery
+order checks did not establish a serving consumer.
 
 2026-12-28. Allow one untimed replay after the managed check to
 exercise completion order without starting scheduler work.
