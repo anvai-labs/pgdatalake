@@ -319,6 +319,7 @@ pub struct ScanSession {
     read: PreparedReadPlan,
     file_open: FileOpenQueue,
     completed_visible_file: Arc<AtomicBool>,
+    rows_given: Arc<AtomicBool>,
     /// What the last task open of this session said: `ReadOk` after an open
     /// that succeeded, and before the first one.
     open_status: PgDatalakeReadStatus,
@@ -355,6 +356,7 @@ impl ScanSession {
             cancellation: None,
             preferences: self.preferences,
             continued_file: self.completed_visible_file.load(Ordering::Relaxed),
+            rows_given: self.rows_given.load(Ordering::Relaxed),
             join_predicate,
         }
     }
@@ -393,6 +395,7 @@ impl ScanSession {
         Self {
             file_open: FileOpenQueue::new(1),
             completed_visible_file: Arc::default(),
+            rows_given: Arc::default(),
             open_status: PgDatalakeReadStatus::ReadOk,
             tile_end: 0,
             join_hint: None,
@@ -1178,6 +1181,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
             session.tile_end = 0;
             // A detached old row handle cannot mark a rewound scan.
             session.completed_visible_file = Arc::default();
+            session.rows_given = Arc::default();
             // Last: it ends the handles read ahead.
             session.file_open.reset();
         }
@@ -1831,6 +1835,7 @@ pub unsafe extern "C" fn pg_datalake_scan_task_rows(session: *mut ScanSession, i
 pub struct RowsHandle {
     rows: crate::parquet::ParquetRows,
     completed_visible_file: Option<Arc<AtomicBool>>,
+    rows_given: Option<Arc<AtomicBool>>,
     current_row: Vec<CString>,
     current_null: Vec<bool>,
     /// Terminal diagnostic returned by all subsequent advance calls.
@@ -1867,6 +1872,12 @@ impl RowsHandle {
             .as_ref()
             .filter(|_| self.rows.read_rows)
         {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn give_row(&self) {
+        if let Some(flag) = &self.rows_given {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -1909,6 +1920,7 @@ impl RowsHandle {
                 let (values, nulls) = render_row(&mut h.rows).map_err(RowsFailure::untyped)?;
                 h.current_row = values;
                 h.current_null = nulls;
+                h.give_row();
                 Ok(true)
             },
             |panic| {
@@ -1930,6 +1942,9 @@ impl RowsHandle {
                     h.complete_file();
                     return Ok(None);
                 };
+                if !view.live_idx.is_empty() {
+                    h.give_row();
+                }
                 let batch = batch_for_c(&view, &mut h.batch_cols);
                 h.current_batch = Some(view);
                 Ok(Some(batch))
@@ -2230,6 +2245,7 @@ unsafe fn rows_open_impl(
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: Some(s.completed_visible_file.clone()),
+                rows_given: Some(s.rows_given.clone()),
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
@@ -2586,6 +2602,16 @@ pub unsafe extern "C" fn pg_datalake_rows_row_groups_pruned(rows: *mut RowsHandl
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_page_rows_skipped(rows: *const RowsHandle) -> u64 {
     unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.page_rows_skipped)
+}
+
+/// Rows so far whose other columns were not decoded, since the filter columns
+/// rule them out. Grows while the file is read.
+///
+/// # Safety
+/// `rows` is NULL or a live row handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_decode_rows_skipped(rows: *const RowsHandle) -> u64 {
+    unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.decode_rows_skipped())
 }
 
 /// Number of row groups in this opened data file's footer.
@@ -5482,6 +5508,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: None,
+                rows_given: None,
                 current_row: Vec::new(),
                 current_null: Vec::new(),
                 last_err: None,
@@ -7423,6 +7450,7 @@ mod tests {
         let h = Box::into_raw(Box::new(RowsHandle {
             rows,
             completed_visible_file: None,
+            rows_given: None,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -7480,6 +7508,7 @@ mod tests {
         let h = Box::into_raw(Box::new(RowsHandle {
             rows,
             completed_visible_file: None,
+            rows_given: None,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -9571,6 +9600,7 @@ mod scan_advance_tests {
                         move || pulls.pop(),
                     )),
                     completed_visible_file: None,
+                    rows_given: None,
                     current_row: Vec::new(),
                     current_null: Vec::new(),
                     last_err: None,
@@ -9637,6 +9667,7 @@ mod scan_advance_tests {
         let mut h = RowsHandle {
             rows: crate::parquet::ParquetRows::from_test_batches(batches),
             completed_visible_file: None,
+            rows_given: None,
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -9709,6 +9740,7 @@ mod scan_advance_tests {
         use std::sync::Arc;
 
         let completed = Arc::new(AtomicBool::new(false));
+        let given = Arc::new(AtomicBool::new(false));
         let batch = RecordBatch::try_from_iter([(
             "s",
             Arc::new(StringArray::from(vec!["one"])) as arrow::array::ArrayRef,
@@ -9717,6 +9749,7 @@ mod scan_advance_tests {
         let make = |batch: Option<RecordBatch>| RowsHandle {
             rows: crate::parquet::ParquetRows::from_test_batches(batch.into_iter().map(Ok)),
             completed_visible_file: Some(completed.clone()),
+            rows_given: Some(given.clone()),
             current_row: Vec::new(),
             current_null: Vec::new(),
             last_err: None,
@@ -9729,9 +9762,24 @@ mod scan_advance_tests {
         assert!(empty.advance_batch().unwrap().is_none());
         assert!(!completed.load(Ordering::Relaxed));
 
+        // A batch without a live row gives none.
+        let mut filtered = make(Some(batch.clone()));
+        filtered.rows.delete_first_row();
+        assert!(filtered.advance_batch().unwrap().is_none());
+        assert!(!given.load(Ordering::Relaxed));
+        assert!(completed.swap(false, Ordering::Relaxed));
+        let mut unmatched = make(None);
+        unmatched.rows = crate::parquet::ParquetRows::from_unmatched_group(&batch);
+        assert_eq!(unmatched.advance_batch().unwrap().unwrap().live_count, 0);
+        assert!(!given.load(Ordering::Relaxed));
+        let mut taken = make(Some(batch.clone()));
+        assert!(taken.advance_batch().unwrap().is_some());
+        assert!(given.swap(false, Ordering::Relaxed));
+
         let mut stopped = make(Some(batch.clone()));
         assert!(stopped.advance_row().unwrap());
         drop(stopped);
+        assert!(given.load(Ordering::Relaxed));
         assert!(!completed.load(Ordering::Relaxed));
 
         let mut exhausted = make(Some(batch));
@@ -9739,6 +9787,21 @@ mod scan_advance_tests {
         assert!(!completed.load(Ordering::Relaxed));
         assert!(exhausted.advance_batch().unwrap().is_none());
         assert!(completed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_session_tells_its_next_file_that_a_row_was_given() {
+        let (read, _requests) = crate::read_task_tests::scan_helpers::ffi_fixture(false, None);
+        let mut session = ScanSession::from_read_plan(read);
+        assert!(!session.read_options(None, None).rows_given);
+        session.rows_given.store(true, Ordering::Relaxed);
+        assert!(session.read_options(None, None).rows_given);
+        // SAFETY: the session is live and not shared.
+        #[allow(unsafe_code)]
+        unsafe {
+            pg_datalake_scan_file_open_rewind(&raw mut session);
+        }
+        assert!(!session.read_options(None, None).rows_given);
     }
 
     #[test]

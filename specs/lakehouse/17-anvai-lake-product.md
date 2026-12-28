@@ -5,6 +5,16 @@ optional Python planning independent. Qualify each integration before
 claiming it as a product capability.
 See [scan evidence](modules/06o-portable-advice.md).
 
+**Product direction.** Let an application consume an approved
+dataset in process without adopting another query engine. Offer
+Arrow batches and, after qualification, a pull stream over the same
+read. A consumer may build a DataFrame or process one batch at a
+time. Publish support by tested binding, platform, storage route
+and delivery mode. Track those [commitments][prod06] separately
+from database releases.
+
+[prod06]: modules/06e-lake-io-transition.md#reader-delivery-tracker
+
 The tagged [published-reader prerelease](retro/v0.1.0-reader.1.md) covers PostgreSQL. The [in-process Rust reader](modules/02d-embedded-published-reader.md) exposes owned Arrow batches. Python and ProximaDB require their own host qualification. The [file-reader contract](modules/02f-file-reader-dispatch.md) defines the path from admitted physical formats to costed execution. Managed write visibility and receipts continue to follow the PostgreSQL product contract.
 
 Anvai Lake has two public database packages. *(Amended 2026-12-22: the

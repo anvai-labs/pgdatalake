@@ -90,6 +90,7 @@ helper_start(LakehouseBatchSource *source)
 	helpers->groups_considered = 0;
 	helpers->groups_pruned = 0;
 	helpers->page_rows_skipped = 0;
+	helpers->decode_rows_skipped = 0;
 	memset(&helpers->reported, 0, sizeof(helpers->reported));
 	helpers->running.handle = helpers->grant.handle;
 	helpers->running.session = source->session;
@@ -100,6 +101,7 @@ helper_start(LakehouseBatchSource *source)
 	helpers->running.groups_considered = &helpers->groups_considered;
 	helpers->running.groups_pruned = &helpers->groups_pruned;
 	helpers->running.page_rows_skipped = &helpers->page_rows_skipped;
+	helpers->running.decode_rows_skipped = &helpers->decode_rows_skipped;
 	helpers->running.permit_ns = &helpers->work.open_ns;
 	return true;
 }
@@ -137,6 +139,9 @@ report_opens(LakehouseBatchSource *source, const PgDatalakeScanHelperStats *now)
 		&((LakehouseHelperSource *) source->provider_state)->reported;
 	LakehouseBatchOpens added = {0};
 
+	/* These grow while a file is read, not when it opens. */
+	source->decode_rows_skipped += now->decode_rows_skipped - before->decode_rows_skipped;
+	before->decode_rows_skipped = now->decode_rows_skipped;
 	if (now->files_opened == before->files_opened)
 		return;
 	added.files = now->files_opened - before->files_opened;
@@ -254,6 +259,7 @@ helper_next(LakehouseBatchSource *source)
 	final.row_groups_total = helpers->groups_considered;
 	final.row_groups_pruned = helpers->groups_pruned;
 	final.page_rows_skipped = helpers->page_rows_skipped;
+	final.decode_rows_skipped = helpers->decode_rows_skipped;
 	report_opens(source, &final);
 	return again ? LAKEHOUSE_PULL_AGAIN : LAKEHOUSE_PULL_END;
 }

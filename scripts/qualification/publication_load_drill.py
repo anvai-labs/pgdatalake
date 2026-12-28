@@ -122,6 +122,17 @@ removed; restart the worker after such a change. It does not look for
 other tables with pending work in the database; one worker serves them all,
 so run it in a database where it is alone.
 
+It runs on the fork and on the stock managed package of PostgreSQL 19. The
+drill's table gets its `write_mode`, `auto_publish` and delay through
+`lakehouse.set_table_option`, into the table's row, and nothing through WITH
+(...): the stock package has no table options, so this one form runs on both
+builds. A database without managed tables is refused: on the stock package for
+PostgreSQL 19 run CREATE EXTENSION lakehouse_managed CASCADE first (those
+for 17 and 18 have the reader only). The drill also refuses a database whose
+lakehouse.set_table_option does not know `write_mode` (extension 0.13 or
+later). The receipt names the version of each of the two extensions,
+`lakehouse` and `lakehouse_managed`; `extension_version` is the reader's.
+
 It needs a PostgreSQL server with the lakehouse library preloaded, the
 publisher worker running for the target database, and the fixture stack's
 REST catalog and S3 store. It creates one remote table (and its namespace if
@@ -141,6 +152,7 @@ import math
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.error
@@ -155,6 +167,14 @@ SERVER = "pubdrill_srv"
 RECORD = "pub_drill_published"
 # the share of the declared rate and of the expected samples a run must reach
 MIN_SHARE = 0.95
+# What the drill asks of the database before it runs.
+EXTENSIONS_SQL = ("SELECT extname, extversion FROM pg_extension WHERE extname IN"
+                  " ('lakehouse', 'lakehouse_managed') ORDER BY extname")
+MANAGED_SQL = "SELECT to_regclass('lakehouse.managed_tables') IS NOT NULL"
+# lakehouse.set_table_option takes write_mode from extension 0.13, and its
+# definition names the setting from then on.
+WRITE_MODE_SQL = ("SELECT position('write_mode' IN pg_get_functiondef("
+                  "'lakehouse.set_table_option(regclass,text,text)'::regprocedure)) > 0")
 
 
 def percentile(values, pct):
@@ -209,8 +229,10 @@ def settle_seconds(delay_s, lag_s, instance_delay_s=None):
 
 
 def delay_option(delay_s):
-    """The table option for --delay, or nothing when the table follows the
-    instance."""
+    """The range of --delay is checked here, and the table option it would be
+    returned: nothing when the table follows the instance. The drill sets
+    the delay through the table's row (table_ddl), so it keeps only the
+    check."""
     if delay_s is None:
         return ""
     if not 5 <= delay_s <= MAX_DELAY_S:
@@ -570,6 +592,116 @@ def expected_policy(table_delay_s, instance_delay_s):
     return instance_delay_s, "instance"
 
 
+def extensions_of(answer):
+    """{name: version} from psql's name|version lines."""
+    return dict(line.split("|") for line in answer.splitlines())
+
+
+def extension_refusal(extensions, managed):
+    """Why the drill cannot run in this database, or None. The fork has its
+    managed tables in `lakehouse`, the stock package in `lakehouse_managed`."""
+    if "lakehouse" not in extensions:
+        return "the lakehouse extension is not installed in this database"
+    if not managed:
+        return ("this database has no managed tables: on the stock package for"
+                " PostgreSQL 19 run CREATE EXTENSION lakehouse_managed CASCADE")
+    return None
+
+
+def database_refusal(extensions_answer, managed_answer):
+    """extension_refusal for what psql answered to EXTENSIONS_SQL and
+    MANAGED_SQL. The second answer counts as yes only when it is `t`."""
+    return extension_refusal(extensions_of(extensions_answer), managed_answer == "t")
+
+
+def table_ddl(relation, remote, server, delay_s):
+    """The statements that make the drill's table.
+
+    Every setting goes through lakehouse.set_table_option, into the table's
+    row, and none through WITH (...): the stock package has no table options,
+    so this one form runs on both builds. The table is attached first, since
+    a setting needs the table's row, and it is empty when its write mode is
+    set. delay_s None leaves the delay to the instance.
+    """
+    settings = [("write_mode", "staged"), ("auto_publish", "on")]
+    if delay_s is not None:
+        settings.append(("publish_max_delay", f"{int(delay_s)}s"))
+    out = [f"CREATE TABLE {relation} (id bigint, val text) USING lakehouse;",
+           f"SELECT lakehouse.attach_table('{relation}'::regclass, '{remote}',"
+           f" '{server}');"]
+    out += [f"SELECT lakehouse.set_table_option('{relation}'::regclass, '{k}', '{v}');"
+            for k, v in settings]
+    return "\n".join(out) + "\n"
+
+
+def drill_ddl(delay_s):
+    """The statements that make the drill's table, as main sends them."""
+    return textwrap.indent(
+        table_ddl(LOCAL_TABLE, f"{NAMESPACE}.{REMOTE_TABLE}", SERVER, delay_s), " " * 12)
+
+
+def build_identity(args, extensions, started):
+    """The receipt's first fields: what ran, on which build, and when. It
+    names the version of each of the two extensions; `extension_version`, the
+    reader's, is what the earlier receipts carry."""
+    return {
+        "drill": "publication load drill (module 04c, R2 gate)",
+        "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
+        "commit": args.commit,
+        "build": args.build,
+        "fixtures": args.fixture,
+        "extension_version": extensions.get("lakehouse"),
+        "extensions": extensions,
+        "started_utc": utc(started),
+    }
+
+
+def preflight(db, delay):
+    """Everything the drill asks of the database before it creates anything:
+    the worker, the extensions, the functions and the settings. Where the
+    drill cannot run, SystemExit says why, and nothing more is asked.
+    Returns the extensions' versions, the table's delay as it was given
+    (its range checked here) and the values the bound is made of."""
+    delay_option(delay)     # its range; the table gets its delay through its row
+    if db.value("SELECT count(*) FROM pg_stat_activity"
+                " WHERE backend_type = 'lakehouse publisher'"
+                " AND datname = current_database()") == "0":
+        raise SystemExit("no lakehouse publisher worker serves this database")
+    if db.value("SHOW track_commit_timestamp") != "on":
+        raise SystemExit("the drill needs track_commit_timestamp = on (set at server start)")
+    extensions_answer = db.value(EXTENSIONS_SQL)
+    refused = database_refusal(extensions_answer, db.value(MANAGED_SQL))
+    if refused:
+        raise SystemExit(refused)
+    extensions = extensions_of(extensions_answer)
+    for needed, since in (
+            ("lakehouse.publish_policy(regclass)", "0.7"),
+            ("lakehouse.set_table_option(regclass,text,text)", "0.11")):
+        if db.value(f"SELECT to_regprocedure('{needed}') IS NULL") == "t":
+            raise SystemExit(f"the drill needs {needed} (extension {since} or later)")
+    if db.value(WRITE_MODE_SQL) != "t":
+        raise SystemExit("lakehouse.set_table_option does not know write_mode here"
+                         " (extension 0.13 or later)")
+    if db.value("SELECT count(*) FROM pg_stat_activity"
+                " WHERE backend_type = 'lakehouse publisher'"
+                " AND datname = current_database()"
+                " AND usesysid IS DISTINCT FROM"
+                " (SELECT oid FROM pg_roles WHERE rolname = current_user)") != "0":
+        raise SystemExit("run the drill as the role the publisher worker runs as"
+                         " (the bootstrap superuser)")
+    instance_delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
+    lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
+    delay_s, delay_source = expected_policy(delay, instance_delay_s)
+    bound_s = bound_seconds(delay_s, lag_s, instance_delay_s)
+    if sleep_seconds(delay_s, lag_s, instance_delay_s) < 2:
+        raise SystemExit(
+            "at a worker sleep of one second the gate's bound leaves no time for a"
+            " publish; set lakehouse.publish_max_lag to 2 or more")
+    return {"extensions": extensions, "delay": delay, "delay_s": delay_s,
+            "delay_source": delay_source, "instance_delay_s": instance_delay_s,
+            "lag_s": lag_s, "bound_s": bound_s}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--rate", type=float, default=5.0,
@@ -599,40 +731,17 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.rate <= 0 or args.duration <= 0:
         ap.error("--rate and --duration must be positive")
-    table_delay = delay_option(args.delay)
-
     db = Psql(args.psql, args.dbname)
-    if db.value("SELECT count(*) FROM pg_stat_activity"
-                " WHERE backend_type = 'lakehouse publisher'"
-                " AND datname = current_database()") == "0":
-        raise SystemExit("no lakehouse publisher worker serves this database")
-    if db.value("SHOW track_commit_timestamp") != "on":
-        raise SystemExit("the drill needs track_commit_timestamp = on (set at server start)")
-    version = db.value("SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")
-    if not version:
-        raise SystemExit("the lakehouse extension is not installed in this database")
-    if db.value("SELECT to_regprocedure('lakehouse.publish_policy(regclass)') IS NULL") == "t":
-        raise SystemExit("the drill needs lakehouse.publish_policy (extension 0.7 or later)")
-    if db.value("SELECT count(*) FROM pg_stat_activity"
-                " WHERE backend_type = 'lakehouse publisher'"
-                " AND datname = current_database()"
-                " AND usesysid IS DISTINCT FROM"
-                " (SELECT oid FROM pg_roles WHERE rolname = current_user)") != "0":
-        raise SystemExit("run the drill as the role the publisher worker runs as"
-                         " (the bootstrap superuser)")
-    instance_delay_s = setting_seconds(db, "lakehouse.publish_max_delay")
-    lag_s = setting_seconds(db, "lakehouse.publish_max_lag")
-    delay_s, delay_source = expected_policy(args.delay, instance_delay_s)
-    bound_s = bound_seconds(delay_s, lag_s, instance_delay_s)
-    if sleep_seconds(delay_s, lag_s, instance_delay_s) < 2:
-        raise SystemExit(
-            "at a worker sleep of one second the gate's bound leaves no time for a"
-            " publish; set lakehouse.publish_max_lag to 2 or more")
+    state = preflight(db, args.delay)
+    extensions = state["extensions"]
+    delay_s, delay_source = state["delay_s"], state["delay_source"]
+    instance_delay_s, lag_s, bound_s = state["instance_delay_s"], state["lag_s"], state["bound_s"]
 
     prefix = catalog_prefix(args.catalog, args.warehouse)
     created_namespace = create_remote(args.catalog, prefix)
     created_sql = False
     try:
+        table = drill_ddl(state["delay"])
         db.run(f"""
             CREATE FOREIGN DATA WRAPPER {WRAPPER}
                 HANDLER lakehouse.lakehouse_fdw_handler;
@@ -643,11 +752,7 @@ def main(argv=None):
             CREATE USER MAPPING FOR CURRENT_USER SERVER {SERVER}
                 OPTIONS (s3_access_key {literal(args.s3_access_key)},
                          s3_secret_key {literal(args.s3_secret_key)});
-            CREATE TABLE {LOCAL_TABLE} (id bigint, val text) USING lakehouse
-                WITH (write_mode = 'staged', auto_publish = 'on'{table_delay});
-            SELECT lakehouse.attach_table('{LOCAL_TABLE}'::regclass,
-                '{NAMESPACE}.{REMOTE_TABLE}', '{SERVER}');
-            CREATE TABLE public.{RECORD} (snapshot_id bigint, staged_at timestamptz,
+{table}            CREATE TABLE public.{RECORD} (snapshot_id bigint, staged_at timestamptz,
                 row_count bigint, publish_started timestamptz DEFAULT now());
             CREATE FUNCTION public.{RECORD}() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -780,13 +885,7 @@ def main(argv=None):
             "distinct_ids": distinct_ids, "wrong_values": wrong_values,
         })
         receipt = finish_receipt({
-            "drill": "publication load drill (module 04c, R2 gate)",
-            "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
-            "commit": args.commit,
-            "build": args.build,
-            "fixtures": args.fixture,
-            "extension_version": version,
-            "started_utc": utc(started),
+            **build_identity(args, extensions, started),
             "settings": {
                 "publish_max_delay_s": delay_s,
                 "publish_max_delay_source": delay_source,

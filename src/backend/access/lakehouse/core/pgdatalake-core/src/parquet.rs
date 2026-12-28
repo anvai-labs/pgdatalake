@@ -43,6 +43,7 @@ mod coalescing;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
 mod direct;
+mod filter_first;
 #[cfg(all(test, feature = "host-integration"))]
 mod helper_view_tests;
 pub mod publication;
@@ -164,6 +165,10 @@ struct RangedReader {
     len: u64,
     ahead: Arc<ReadAhead>,
     read_budget: Option<Arc<ReadBudget>>,
+    /// Chunk starts where only the page header is wanted for now.
+    late_bodies: Arc<[u64]>,
+    /// Starts of the chunks to read ahead, where not every projected one.
+    own_chunks: Option<Arc<[u64]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,6 +498,8 @@ impl RangedReader {
             len,
             ahead: Arc::default(),
             read_budget: None,
+            late_bodies: Arc::default(),
+            own_chunks: None,
         }
     }
 
@@ -771,6 +778,27 @@ impl RangedReader {
         budget_cap.min(PARQUET_TOTAL_WINDOW_BUDGET.saturating_sub(pairs_reserved))
     }
 
+    fn body_is_late(&self, start: u64) -> bool {
+        self.late_bodies.binary_search(&start).is_ok()
+    }
+
+    /// End of a window that begins at `start`.
+    fn window_end(&self, start: u64, chunk_end: u64, budget: WindowBudget) -> u64 {
+        let size = if self.body_is_late(start) {
+            PARQUET_READ_AHEAD
+        } else {
+            budget.bytes_per_slot
+        };
+        start.saturating_add(size).min(chunk_end)
+    }
+
+    /// The header at `next` does not fit into a window from `start` on.
+    fn outgrows_window(&self, start: u64, next: u64) -> bool {
+        self.ahead.growth.get().is_some_and(|budget| {
+            next.saturating_add(PARQUET_READ_AHEAD) > start.saturating_add(budget.bytes_per_slot)
+        })
+    }
+
     fn chunk_covered_by_pair(&self, chunk: ProjectedChunk) -> bool {
         self.ahead
             .touching_pairs
@@ -797,7 +825,13 @@ impl RangedReader {
             .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
         let max_retained = self.max_window_retained_bytes(budget);
         let mut planned_new_slots = usize::from(!windows.has_slot(demanded.end));
-        let mut chunk_tail_end: Vec<(ProjectedChunk, u64)> = vec![(demanded, demanded_covered_end)];
+        let mut chunk_tail_end: Vec<(ProjectedChunk, u64)> = Vec::new();
+        // No reading on behind a header whose body is not wanted yet.
+        if demanded_covered_end - demanded.start > PARQUET_READ_AHEAD
+            || !self.body_is_late(demanded.start)
+        {
+            chunk_tail_end.push((demanded, demanded_covered_end));
+        }
 
         // Priority 1: sibling projected chunks in the same row group that need a
         // window fill or whose current window is at least half consumed.
@@ -813,6 +847,10 @@ impl RangedReader {
             if chunk.group != demanded.group
                 || chunk.end == demanded.end
                 || self.chunk_covered_by_pair(chunk)
+                || self
+                    .own_chunks
+                    .as_ref()
+                    .is_some_and(|own| own.binary_search(&chunk.start).is_err())
             {
                 continue;
             }
@@ -822,7 +860,11 @@ impl RangedReader {
                 .copied()
                 .unwrap_or(chunk.start)
                 .max(chunk.start);
-            if cursor >= chunk.end {
+            // Skipped pages move the window on, not the cursor.
+            let cursor = windows
+                .find_slot(chunk.end)
+                .map_or(cursor, |window| window.start.max(cursor));
+            if cursor >= chunk.end || (self.body_is_late(cursor) && windows.has_slot(chunk.end)) {
                 continue;
             }
             let has_queued = windows
@@ -869,7 +911,7 @@ impl RangedReader {
                     if needs_new_slot && windows.chunks.len() + planned_new_slots >= budget.slots {
                         continue;
                     }
-                    let fetch_end = cursor.saturating_add(budget.bytes_per_slot).min(chunk.end);
+                    let fetch_end = self.window_end(cursor, chunk.end, budget);
                     let fetch_len = fetch_end - cursor;
                     let next_retained = projected_retained
                         .saturating_sub(old_len)
@@ -886,7 +928,9 @@ impl RangedReader {
                                 start: cursor,
                             },
                         });
-                        chunk_tail_end.push((chunk, fetch_end));
+                        if !self.body_is_late(cursor) {
+                            chunk_tail_end.push((chunk, fetch_end));
+                        }
                     }
                 }
             }
@@ -895,7 +939,14 @@ impl RangedReader {
         // Priority 2: when spare concurrency and spare per-file window budget
         // remain (e.g. narrow/single-column or skewed-column scans), pipeline
         // contiguous lookahead windows within active chunks of the same group.
-        while wave.len() < concurrency {
+        // Late bodies still need their share of the budget, and so do the chunks
+        // that another reader of this group will ask for.
+        let reserved = if self.own_chunks.is_some() {
+            self.unfilled_windows(windows, budget, demanded, wave)
+        } else {
+            0
+        };
+        while wave.len() < concurrency && self.late_bodies.is_empty() {
             let mut added = false;
             for (chunk, tail_end) in &mut chunk_tail_end {
                 if wave.len() >= concurrency {
@@ -908,7 +959,11 @@ impl RangedReader {
                     .saturating_add(budget.bytes_per_slot)
                     .min(chunk.end);
                 let fetch_len = next_end - *tail_end;
-                if projected_retained.saturating_add(fetch_len) > max_retained {
+                if projected_retained
+                    .saturating_add(fetch_len)
+                    .saturating_add(reserved)
+                    > max_retained
+                {
                     continue;
                 }
                 projected_retained += fetch_len;
@@ -926,6 +981,38 @@ impl RangedReader {
                 break;
             }
         }
+    }
+
+    /// What the windows of the group's other chunks can still grow by.
+    fn unfilled_windows(
+        &self,
+        windows: &ReadWindows,
+        budget: WindowBudget,
+        demanded: ProjectedChunk,
+        wave: &[PrefetchItem],
+    ) -> u64 {
+        let Some(chunks) = self.ahead.projected_chunks.get() else {
+            return 0;
+        };
+        let others = chunks
+            .iter()
+            .filter_map(|range| self.chunk_for(range.start));
+        others
+            .filter(|chunk| chunk.group == demanded.group && chunk.end != demanded.end)
+            .map(|chunk| {
+                let cursor = windows.cursors.get(&chunk.end).copied();
+                let left = chunk.end - cursor.unwrap_or(chunk.start).max(chunk.start);
+                let window = windows.find_slot(chunk.end);
+                let planned = wave
+                    .iter()
+                    .filter(|item| chunk.start <= item.range.start && item.range.start < chunk.end);
+                let held = window.map_or(0, |window| window.bytes.len() as u64)
+                    + planned
+                        .map(|item| item.range.end - item.range.start)
+                        .sum::<u64>();
+                left.min(budget.bytes_per_slot).saturating_sub(held)
+            })
+            .sum()
     }
 
     fn install_prefetch_items(
@@ -1042,7 +1129,7 @@ impl RangedReader {
                 }
                 *windows.slot(Some(chunk_end), budget.slots) = None;
                 windows.queued.remove(&chunk_end);
-                let fetch_end = start.saturating_add(budget.bytes_per_slot).min(chunk_end);
+                let fetch_end = self.window_end(start, chunk_end, budget);
                 let fetch_len = fetch_end - start;
                 let mut wave = vec![PrefetchItem {
                     range: start..fetch_end,
@@ -1094,7 +1181,7 @@ impl RangedReader {
         let fetch_end = budget
             .filter(|budget| budget.fill_on_continued_miss)
             .map_or(range.end, |budget| {
-                start.saturating_add(budget.bytes_per_slot).min(chunk_end)
+                self.window_end(start, chunk_end, budget)
             });
         // This slot does not overlap the demand. Release it before
         // charging another window to the same slot.
@@ -3179,6 +3266,7 @@ fn file_batches(
 enum BatchSource {
     Reading(BatchReader),
     Pruned(BatchReader, row_positions::SelectedRows),
+    Placed(filter_first::PlacedBatches),
     Exhausted,
     Failed(StorageError),
 }
@@ -3204,6 +3292,9 @@ pub struct ParquetRows {
     /// not among them.
     #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
     pub(crate) page_rows_skipped: u64,
+    /// Rows whose other columns were not decoded, since no filter column
+    /// admits them. Grows while the file is read.
+    decode_rows_skipped: Arc<std::sync::atomic::AtomicU64>,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
     /// The file gave a row, whether or not a condition or a delete drops it.
@@ -3291,6 +3382,20 @@ fn helper_projection_bytes(
 }
 
 impl ParquetRows {
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(crate) fn delete_first_row(&mut self) {
+        self.deletes.positions.insert(0);
+    }
+
+    /// A group read by its filter columns, in which no row matched.
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(crate) fn from_unmatched_group(batch: &RecordBatch) -> Self {
+        let empty = RecordBatch::new_empty(batch.schema());
+        let mut rows = Self::from_test_batches(std::iter::empty());
+        rows.batches = BatchSource::Placed(Box::new(std::iter::once(Ok((0, empty)))));
+        rows
+    }
+
     #[cfg(test)]
     pub(crate) fn from_test_batches(
         batches: impl Iterator<Item = Result<RecordBatch, StorageError>> + Send + 'static,
@@ -3307,6 +3412,7 @@ impl ParquetRows {
             row_groups_pruned: 0,
             row_groups_total: 0,
             page_rows_skipped: 0,
+            decode_rows_skipped: Arc::default(),
             row_filter: None,
             num_rows_in_current: 0,
             read_rows: false,
@@ -4025,7 +4131,7 @@ impl ParquetRows {
                     builder.with_row_groups(keep)
                 } else if row_groups_pruned > 0 {
                     selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
-                    if continued_projection.is_some() {
+                    if !budgeted {
                         kept_groups = Some(keep.clone());
                     }
                     builder.with_row_groups(keep)
@@ -4039,10 +4145,12 @@ impl ParquetRows {
             builder
         };
 
-        let continued = continued_projection.and_then(|mask| {
+        let all_or =
+            |kept: Option<Vec<usize>>| kept.unwrap_or_else(|| (0..row_groups_total).collect());
+        let mut continued = continued_projection.and_then(|mask| {
             let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
             let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
-            let kept = kept_groups.unwrap_or_else(|| (0..row_groups_total).collect());
+            let kept = all_or(kept_groups.clone());
             group_ranges::continued_groups(&ranged, metadata.ok()?, mask, kept)
         });
 
@@ -4061,14 +4169,53 @@ impl ParquetRows {
                         group_index,
                     )
                 });
+        let decode_rows_skipped = Arc::<std::sync::atomic::AtomicU64>::default();
+        let mut placed = None;
+        if let Some(pred) = predicate.filter(|_| {
+            !budgeted && page_choice.is_none() && coalesced.is_none() && row_groups_total > 0
+        }) {
+            // The columns of the file that the filter asks, by their place among
+            // those that are read. One the file lacks stays with the host.
+            let known = &read_names[..projected_fields];
+            let mut asked: Vec<(usize, &str)> = RowFilter::compile(pred, known)
+                .columns()
+                .into_iter()
+                .map(|place| (physical.rank(read_order[place]), known[place]))
+                .collect();
+            asked.sort_unstable();
+            asked.dedup_by_key(|(place, _)| *place);
+            let names: Vec<&str> = asked.iter().map(|(_, name)| *name).collect();
+            let filter = RowFilter::compile(pred, &names);
+            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
+            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
+            if let Some(metadata) = metadata.ok().filter(|_| !filter.is_empty()) {
+                let source = Box::new(filter_first::Source {
+                    ranged: ranged.clone(),
+                    metadata,
+                    roots: physical.roots.clone(),
+                    asked: asked.into_iter().map(|(place, _)| place).collect(),
+                    filter,
+                    kept: all_or(kept_groups),
+                    continued: continued.take(),
+                    growth: budget.filter(|_| !promote_at_open),
+                    skipped: decode_rows_skipped.clone(),
+                });
+                match filter_first::read(source) {
+                    Ok(batches) => placed = Some(batches),
+                    Err(source) => continued = source.continued,
+                }
+            }
+        }
         let page_rows_skipped = page_choice.as_ref().map_or(0, |choice| choice.skipped);
         let batches: BatchReader = if let Some((choice, mask)) = page_choice.zip(page_projection) {
             choice.read(&ranged, mask)
         } else if let Some(read) = coalesced {
             Box::new(std::iter::once_with(move || read.read(&ranged)))
+        } else if placed.is_some() {
+            Box::new(std::iter::empty())
         } else {
             let mut reader: BatchReader = if let Some(continued) = continued {
-                continued
+                continued.read()
             } else {
                 // ReaderRowGroups::column_chunks clones the kept list
                 // once per projected leaf while the original still lives.
@@ -4211,9 +4358,10 @@ impl ParquetRows {
         Ok(Self {
             num_rows_in_current: 0,
             read_rows: false,
-            batches: match selected_rows {
-                Some(rows) => BatchSource::Pruned(batches, rows),
-                None => BatchSource::Reading(batches),
+            batches: match (placed, selected_rows) {
+                (Some(placed), _) => BatchSource::Placed(placed),
+                (None, Some(rows)) => BatchSource::Pruned(batches, rows),
+                (None, None) => BatchSource::Reading(batches),
             },
             current: None,
             row: 0,
@@ -4228,6 +4376,7 @@ impl ParquetRows {
             row_groups_pruned,
             row_groups_total,
             page_rows_skipped,
+            decode_rows_skipped,
             row_filter,
             null_columns,
             null_schema,
@@ -4301,6 +4450,7 @@ impl ParquetRows {
             row_groups_pruned: 0,
             row_groups_total: 0,
             page_rows_skipped: 0,
+            decode_rows_skipped: Arc::default(),
             row_filter: None,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
@@ -4309,6 +4459,14 @@ impl ParquetRows {
             null_schema: None,
             absent_as: Vec::new(),
         })
+    }
+
+    /// Rows so far whose other columns were not decoded, since the filter
+    /// columns rule them out.
+    #[must_use]
+    pub fn decode_rows_skipped(&self) -> u64 {
+        self.decode_rows_skipped
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[must_use]
@@ -4346,6 +4504,7 @@ impl ParquetRows {
                 })
             }),
             BatchSource::Pruned(batches, rows) => rows.next_batch(batches),
+            BatchSource::Placed(batches) => batches.next().transpose(),
             BatchSource::Exhausted => return Ok(false),
             BatchSource::Failed(error) => return Err(error.clone()),
         };
@@ -4363,7 +4522,8 @@ impl ParquetRows {
         };
         self.batch_start_abs = start;
         self.num_rows_in_current = batch.num_rows();
-        self.read_rows |= batch.num_rows() != 0;
+        // A group without a match gives an empty batch in its place.
+        self.read_rows |= batch.num_rows() != 0 || matches!(self.batches, BatchSource::Placed(_));
         self.current = Some(batch);
         self.row = 0;
         Ok(true)
@@ -4566,7 +4726,8 @@ impl ParquetRows {
             if !self.advance_batch()? {
                 return Ok(None);
             }
-            if self.num_rows_in_current == 0 {
+            // The host polls after a group without a match, however many follow.
+            if self.num_rows_in_current == 0 && !matches!(self.batches, BatchSource::Placed(_)) {
                 continue;
             }
             // The vector reserves one slot per physical row before deletes.
@@ -4576,7 +4737,7 @@ impl ParquetRows {
             // Hand a batch over even without rows, so that the host can poll
             // between batches, unless deletes cover it all.
             let mut rows = 0..self.num_rows_in_current;
-            if live_idx.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
+            if live_idx.is_empty() && !rows.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
                 continue;
             }
             return Ok(Some(LiveIndices {
@@ -9326,6 +9487,18 @@ mod pos_delete_applicability_tests {
     }
 
     impl RangeFixture {
+        pub(super) fn fail_next(&self) {
+            self.fail_next
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Whether the request that was to fail came. Takes the order back.
+        pub(super) fn failed(&self) -> bool {
+            !self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        }
+
         pub(super) fn new(payload: Vec<u8>) -> Self {
             use std::io::Write;
             use std::sync::atomic::{AtomicBool, Ordering};

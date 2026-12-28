@@ -37,6 +37,7 @@ close_file(LakehouseBatchSource *source)
 
 	source->rows = NULL;
 	source->valid = false;
+	source->decode_rows_skipped += pg_datalake_rows_decode_rows_skipped(rows);
 	pg_datalake_rows_close(rows);
 }
 

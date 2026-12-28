@@ -362,6 +362,14 @@ measures, the four receipts and their verdicts describes the drill as it was unt
 No receipt under the new verdict exists yet.)* *(Superseded 2026-12-27: two
 receipts under the new verdict exist; see
 [the receipts of 2026-12-27](#receipts-under-the-verdict-of-2026-12-27).)*
+*(2026-12-28: the drill runs on the stock managed package of PostgreSQL 19
+as well. Its table gets `write_mode`, `auto_publish` and the delay through
+`lakehouse.set_table_option`, into the table's row, and nothing through
+`WITH (...)`: the stock package has no table options
+([where a table's values come from](#where-a-tables-values-come-from)). A
+database without managed tables is refused, and the receipt names the version
+of each extension beside `extension_version`, the reader's. No receipt is
+from a run on the stock package yet.)*
 The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
@@ -633,7 +641,9 @@ decision and is not made here
 Not shown by these receipts:
 
 - a release build, or the stock package: the build is the fork's, with
-  assertions on, and the drill has not been run on stock PostgreSQL 19;
+  assertions on, and the drill has not been run on stock PostgreSQL 19
+  *(2026-12-28: it has, for one minute, as a proof that its form runs there;
+  no receipt is from it)*;
 - a cloud catalog or store, or a store on another machine;
 - a second run at either setting;
 - more than one table, more than one writing session, more than one row a

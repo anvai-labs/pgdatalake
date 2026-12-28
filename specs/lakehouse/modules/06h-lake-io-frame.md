@@ -193,6 +193,91 @@ flowchart TB
    deferred under [01k](01k-execution-decision.md) until a measured gap
    survives its comparisons.
 
+### Reader attachments and Arrow delivery
+
+**2026-12-28 · Architecture decision.** Keep one Anvai Lake I/O Reader.
+Select the storage implementation behind its ports independently of
+the language that consumes the batches. A Python application using
+object storage should be able to run without a directory backend.
+This decision specifies the boundary for a future build. It leaves
+the implementation freeze and the delivery order below in force.
+
+```text
+Host    grants, enrolled routes, exact input, projection, budgets
+                             |
+Reader  validate binding and pin, plan tasks, decode, apply deletes
+          |                                           |
+          +-- ObjectIo                           visible batches
+               +-- OS files (local or mounted)        |
+               +-- object APIs             Rust / Python / SQL adapter
+```
+
+**Attachment.** The host supplies authority, credentials and the
+approved resolver. Bind the storage backend once for that open.
+Follow the [read backend contract][io06h] for local files, remote
+filesystems and object stores. Keep OS calls in the backend.
+Share field mapping, physical pruning, range selection, decoding
+and delete handling. Preserve table visibility on every route. A backend
+cannot pick another route on failure. Preserve the host's residuals,
+transaction visibility, path ranking and scheduling.
+
+For example, the Linux directory backend uses `openat2` beneath an
+enrolled directory, rejects symlinks and mount crossings and keeps
+the opened file identity. A port must prove equivalent confinement
+and identity across renames before offering directory reads. The
+S3 backend needs an enrolled origin and signing authority. Keep
+the scoped transport, validation and request accounting. Catalog
+lookup alone provides neither. Follow the [route checks][routes06h].
+
+**Delivery.** The [published reader][owned06h] exposes a Rust
+`RunStream` of retained visible batches. Today's [Python binding][py]
+drains it synchronously. Its `on_batch` callback receives one
+`pyarrow.RecordBatch` at a time on the caller thread. With
+`observe=True` the scan returns observations after clean EOF.
+Otherwise it returns `None`. A DataFrame is a consumer choice.
+
+**Pull delivery.** In F1 expose the same sequence through Arrow C Stream
+and Python's `__arrow_c_stream__`. Keep the callback available.
+Choose one delivery mode per open. Both drain the same Reader logic.
+Return a stable schema even for empty input. On demand, yield the next
+batch, EOF or an error. Never infer EOF from an empty physical batch.
+Early close stops new pulls and releases stream resources. A consumer
+must release each returned array independently. Keep authorization
+callbacks on the owning thread and refuse an incompatible execution
+context. Preserve F1's Arrow major rules. Neither delivery mode
+requires Frame.
+
+Preserve the ownership contract of each binding.
+Preserve row counts even with zero columns. Charge retained buffers
+until release, including slices. Stop delivery on cancellation,
+callback failure or read error. A delivered prefix cannot establish
+completion. Only the host may start a new attempt. PostgreSQL may
+still borrow a batch and apply its live selection before advancing.
+This decision requires no PyArrow dependency or materialization in
+PostgreSQL and no change to [06q](06q-postgres-batch-aggregates.md).
+
+**Capability check.** Use the [06a manifest][m06h] to identify
+supported combinations of target and architecture, binding, catalog
+resolver, storage and authorization mode, operation and delivery
+interface. Check the complete combination against the pinned artifact.
+Separate flags for S3 and Python cannot establish Python S3 support.
+Compilation, qualification and a live grant answer different questions.
+
+For a new profile, refuse a missing or unknown required combination
+as unsupported before dispatch, grant callbacks, resolution or data
+access. Never substitute ambient credentials, a different pin or a
+second reader. For a supported combination still check the current
+grant and binding before use. Preserve existing typed refusals.
+Keep these checks separate from [06l](06l-scan-controls.md) physical
+preferences and scan evidence. A tile can change how bytes are read
+within a grant. It cannot make an unsupported attachment legal.
+
+[io06h]: 01b-serverless-catalog-attach.md#read-backend-contract
+[routes06h]: 06b-scoped-read-handoff.md#catalog-and-storage-routes
+[owned06h]: 02d-embedded-published-reader.md
+[py]: ../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md
+[m06h]: 06a-release-contract.md#release-manifest-and-consumer-handshake
+
 ## Foundational items
 
 [06l](06l-scan-controls.md) applies F2 and F5 to reader controls. Keep

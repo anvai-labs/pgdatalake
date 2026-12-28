@@ -48,6 +48,7 @@ typedef struct LakehouseHelperSource
 	uint64		groups_considered;
 	uint64		groups_pruned;
 	uint64		page_rows_skipped;
+	uint64		decode_rows_skipped;
 	PgDatalakeScanHelperStats reported; /* of it, to the source's observer */
 
 	/* For EXPLAIN. */

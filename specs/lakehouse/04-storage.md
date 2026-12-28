@@ -8,6 +8,13 @@ Postgres-facing **IO context** so that every read/write runs under the right
 resource accounting (statement timeout, `maintenance_work_mem` for writers,
 cancel/die checks per batch for backend, per-task for bgworkers).
 
+For published reads follow the [read backend contract][b04].
+Local and mounted files share the OS interface where confinement
+and stable identity hold. A URI selects no grant. Keep object API
+details behind the storage port even for a service on localhost.
+
+[b04]: modules/01b-serverless-catalog-attach.md#read-backend-contract
+
 ## 1. URI schemes
 
 | Scheme | Store | Example |
@@ -16,7 +23,7 @@ cancel/die checks per batch for backend, per-task for bgworkers).
 | `abfss://` | ADLS Gen2 (HNS) | `abfss://container@account.dfs.core.windows.net/tbl/…` |
 | `abfs://` | Outside the initial secure Azure profile | use an explicitly qualified secure endpoint |
 | `gs://` | GCS | `gs://anvai-warehouse/tbl/…` |
-| `file://` | local FS | MinIO on localhost, tests |
+| `file://` | OS filesystem | Enrolled directory, scoped reads |
 
 S3 endpoint override (`lakehouse.s3.endpoint` per catalog option or GUC) is how MinIO
 and R2 are reached: `endpoint = 'http://minio.local:9000'`, `path_style_access =

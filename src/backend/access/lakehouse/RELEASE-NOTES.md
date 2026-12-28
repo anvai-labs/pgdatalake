@@ -26,6 +26,17 @@ describe each behaviour in full.
   - *A table written by a development build of 19 or 20 November 2026* may
     record deletions in separate manifests. Those are kept as they are, so
     its deleted rows stay deleted.
+- **Filter columns are read first.** In a large row group
+  the reader decodes the columns of a query's conditions first, and the others
+  only for the rows that are left, where those rows come in few runs. Results do
+  not change. `EXPLAIN (ANALYZE)` has a new line, `Iceberg rows skipped by
+  filter columns`, when there are any.
+  - Each open data file may hold up to 16 MiB more of decoded columns, and those
+    of one batch beyond it. Scan helpers read several files at once. Those with
+    a memory budget read as before.
+  - A `LIMIT` that its first batch of rows satisfies reads about what it read
+    before. One that needs more rows may read the filter columns of a row group
+    to its end, and in a later file up to one row group.
 
 ## Extension 0.16 (December 2026)
 

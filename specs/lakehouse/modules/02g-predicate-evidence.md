@@ -357,6 +357,127 @@ cache, a server on the same machine, the median of three runs:
 
 Where nothing can be left out, the read of the indexes is lost.
 
+This table is of the reader before it read filter columns first. The columns
+without indexes are lower now where the rows come in few runs.
+
+### Implemented filter columns first
+
+Where no page is left out, the reader decodes the columns of the condition of a
+row group first and holds them. When the rows that match come in few runs, it
+decodes the other columns for those rows alone, and pages without such a row are
+neither decoded nor, where a read is not already under way, fetched. Otherwise
+the held columns join the others batch by batch.
+
+The number of separate runs decides, not the share of rows that match, since
+each run costs a skip and a read in every other column. A group is read
+by selection when it has at most one run for each 500 of its rows and no
+more than half of its rows match. The reader counts while it decodes and stops
+looking ahead as soon as the group cannot qualify, or when more than 16 MiB of
+filter columns are held.
+
+A host may want a few rows only. So until the scan has given it a row, a file
+looks no further than its first batch with a match and hands that batch over at
+once. When the host asks for more, it looks for the last match of the group and
+goes on, batch by batch, with the columns it has open. What lies behind that match
+is not decoded, nor fetched unless a window already brought it. It stops looking,
+and reads the group to its end, when more than two runs have come and the rows
+seen are fewer than 5,000 for each run after the second. No column is opened or
+read twice.
+
+Before that first batch, the filter columns are read in small windows for 16,384
+rows, so that the others are not fetched far ahead for one batch. Smaller pages
+take a request each there: up to 16 of 1,000 rows. The other columns leave out what
+lies before the batch when that is 16,384 rows or more. Fewer are decoded and
+dropped, since in small windows a skip costs a request for each small page. A skip
+reads the header of each page it passes, so it saves requests and bytes where pages
+are larger than a window, and otherwise the decoding alone. Each other column can
+then take a request more for the header of a later page and one for its dictionary.
+With the four requests at a time that PostgreSQL sends by default, that is up to
+16 of pages of 1,000 rows. A group read by selection can take more requests for
+about the same bytes where pages are small and columns many.
+
+A `LIMIT` therefore costs this against a read of all columns. In the first file
+that gives a row, about the same: since the windows begin elsewhere, one more for
+each column can have been read ahead when it stops, 4 MiB together at most. In a
+later file the filter columns of a whole group are decoded before its first row is
+given, and where the group is read by selection, the other columns for all the
+rows that match in it. A `LIMIT` that is satisfied only there can therefore read
+up to that group. In one such file, with twelve text columns and pages of 1,000
+rows, one read 94 MB where the read of all columns took 13 MB.
+
+Each of the two reads fetches ahead for its own columns only, and both share the
+file's budget of window bytes. What the windows of the group's other columns can
+still take is kept free of a read further ahead. A column whose pages were
+skipped goes on from its last window, not from its start. Where rows are left
+out first, a dictionary is read after the header of the page behind it, so its own
+header takes a small window unless both headers fit into one.
+
+A column of the condition that ends before its group does is an error, as it was:
+its rows would be missing from the answer.
+
+The read stays as it was for a budgeted reader, which counts its memory; a file
+with a group of fewer than four batches that is not its last, which would end a
+batch early, or with no larger group; a projection without another column; a group
+whose reads are planned together; and a condition that the row filter cannot
+decide. A condition that is evidence for groups alone does not make its column a
+filter column.
+
+A row keeps its position in the file, by which deletes apply. A group without a
+match gives the host one empty batch, so that it can poll for interrupts.
+`EXPLAIN (ANALYZE)` shows the rows whose other columns were not decoded as
+`Iceberg rows skipped by filter columns`, when there are any. They do not count
+as pruned.
+
+One generated file of 42 MB from PyArrow 27, four groups of 262,144 rows, seven
+number columns and a text, no page indexes. An aggregate over the columns that
+the query reads, serial, no instance cache:
+
+| Condition | rows | GETs before | after | MB before | after | ms before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| no row, statistics do not tell | 0 | 77 | 4 | 21.1 | 0.01 | 81 | 4 |
+| one run of 5,000 | 5,000 | 137 | 23 | 42.2 | 6.71 | 144 | 30 |
+| three runs of 5,000 | 15,000 | 137 | 60 | 42.2 | 19.5 | 144 | 60 |
+| one row, late in its group | 1 | 44 | 24 | 10.6 | 6.81 | 46 | 24 |
+| runs of 5,000, 11% | 120,000 | 137 | 109 | 42.2 | 39.4 | 166 | 136 |
+| runs of 5,000, 48% | 498,576 | 137 | 136 | 42.2 | 42.1 | 241 | 241 |
+| one in 1,000, each alone | 1,076 | 131 | 131 | 42.2 | 42.4 | 141 | 140 |
+| one in 100, each alone | 10,505 | 131 | 131 | 42.2 | 42.2 | 148 | 148 |
+| one in 10, each alone | 105,186 | 131 | 131 | 42.2 | 42.2 | 166 | 169 |
+| 95% | 995,945 | 131 | 131 | 42.2 | 42.2 | 325 | 329 |
+| `LIMIT 1`, one in 1,000 | 1 | 26 | 26 | 3.71 | 3.71 | 23 | 23 |
+| `LIMIT 20`, one in 1,000 | 20 | 26 | 26 | 3.71 | 3.71 | 24 | 24 |
+| `LIMIT 1`, three runs | 1 | 35 | 20 | 6.86 | 6.46 | 33 | 25 |
+| `LIMIT 1`, first match late | 1 | 36 | 23 | 8.33 | 6.18 | 37 | 21 |
+| two files, one in 1,000 | 533 | 84 | 63 | 21.4 | 21.2 | 86 | 78 |
+| two files, `LIMIT 1` | 1 | 44 | 23 | 7.17 | 6.96 | 36 | 28 |
+
+"Two files" are one of 5,000 rows without a match and the first two groups of the
+other. Two more files hold two groups each: one with pages of 1,000 rows and no
+dictionaries, one with the pages PyArrow writes by default.
+
+| Condition | rows | GETs before | after | MB before | after | ms before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small pages, from row 14,000 on | 510,288 | 66 | 71 | 18.6 | 18.6 | 172 | 176 |
+| small pages, the same, `LIMIT 1` | 1 | 23 | 29 | 3.37 | 2.90 | 18 | 20 |
+| small pages, 1 run of 100 in a group | 200 | 66 | 24 | 18.6 | 3.43 | 80 | 20 |
+| small pages, 3 runs | 602 | 66 | 63 | 18.6 | 18.6 | 78 | 69 |
+| small pages, 20 runs | 4,008 | 66 | 67 | 18.7 | 18.7 | 81 | 70 |
+| large pages, from row 14,000 on | 510,288 | 71 | 69 | 20.0 | 20.0 | 172 | 174 |
+| large pages, the same, `LIMIT 1` | 1 | 24 | 24 | 3.67 | 3.67 | 23 | 24 |
+| large pages, 1 run of 100 in a group | 200 | 71 | 42 | 20.0 | 9.77 | 75 | 43 |
+| large pages, 3 runs | 602 | 71 | 70 | 20.0 | 19.7 | 75 | 70 |
+| large pages, 20 runs | 4,008 | 74 | 74 | 20.0 | 20.0 | 77 | 77 |
+
+In 939 random files read to their end (1 to 40 other columns, numbers and texts,
+pages of 500 to 100,000 rows) 8 took more than 1% more bytes than before, 2.8% at
+most. In 176 that stopped at their first row before any was given, none took more
+than 1.9 MB more than before. The reader kept its budget of window bytes in each
+file of the search, which is in the tests as `sweep0` to `sweep7`.
+
+Times are the median of three samples in one run. Where rows are scattered or
+nearly all match, the samples overlap. With small pages and a first match some
+thousand rows into the file, a `LIMIT 1` took 20 ms in place of 18.
+
 ### Implemented optional Bloom strategy
 
 For a flat column of signed integers or of text, take a conjunct that is an

@@ -2,7 +2,7 @@
 //! the next file the caller has authorized. All workers feed one bounded
 //! queue, so batches of different files interleave; each carries its file
 //! and position. Batches of one file keep their order.
-use super::{FileBatch, HelperPlan, OutputBatch, UnitError};
+use super::{Earlier, FileBatch, HelperPlan, OutputBatch, UnitError};
 use crate::memory::{
     front,
     read::{BufferPermit, ReadBudget},
@@ -114,6 +114,8 @@ pub(crate) struct PruningStats {
     pub(crate) groups: RowGroupStats,
     /// Rows in pages left unread, in groups that were read.
     pub(crate) page_rows_skipped: u64,
+    /// Rows whose other columns were not decoded.
+    pub(crate) decode_rows_skipped: u64,
 }
 
 impl PruningStats {
@@ -159,7 +161,7 @@ struct State {
     opening: usize,
     // Workers inside a file, from its claim to its last batch.
     running: usize,
-    continued: bool,
+    earlier: Earlier,
     queue: VecDeque<(OutputBatch, usize)>,
     bytes: usize,
     // Blocked workers, and since when. They send in the order they arrived.
@@ -276,7 +278,12 @@ impl Shared {
     fn work(
         &self,
         index: usize,
-        run: &impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64, u64), Sink<'_>) -> Result<bool, UnitError>,
+        run: &impl Fn(
+            u64,
+            Earlier,
+            &dyn Fn(RowGroupStats, u64, u64),
+            Sink<'_>,
+        ) -> Result<bool, UnitError>,
     ) -> Result<(), UnitError> {
         loop {
             let mut state = self.lock();
@@ -293,7 +300,7 @@ impl Shared {
                 state = self.wait(state);
             };
             state.running += 1;
-            let continued = state.continued;
+            let earlier = state.earlier;
             drop(state);
             let was_opened = std::cell::Cell::new(false);
             let opened = |groups, rows, bytes| {
@@ -305,7 +312,7 @@ impl Shared {
                 state.opening -= 1;
                 self.changed.notify_all();
             };
-            let result = run(file as u64, continued, &opened, &mut |batch| {
+            let result = run(file as u64, earlier, &opened, &mut |batch| {
                 self.send(index, batch)
             });
             let without_match = match result {
@@ -320,7 +327,7 @@ impl Shared {
                 }
             };
             let mut state = self.lock();
-            state.continued |= without_match;
+            state.earlier.file |= without_match;
             state.running -= 1;
             drop(state);
             self.changed.notify_all();
@@ -366,7 +373,7 @@ impl ScanPool {
             plan.token().clone(),
             limits,
             Some(plan.clone()),
-            move |file, continued, opened, emit| plan.run_admitted(file, continued, opened, emit),
+            move |file, earlier, opened, emit| plan.run_admitted(file, earlier, opened, emit),
             spawn,
         )
     }
@@ -395,7 +402,7 @@ impl ScanPool {
         token: ReadCancellation,
         limits: Limits,
         plan: Option<Arc<HelperPlan>>,
-        run: impl Fn(u64, bool, &dyn Fn(RowGroupStats, u64, u64), Sink<'_>) -> Result<bool, UnitError>
+        run: impl Fn(u64, Earlier, &dyn Fn(RowGroupStats, u64, u64), Sink<'_>) -> Result<bool, UnitError>
             + Send
             + Sync
             + 'static,
@@ -447,7 +454,7 @@ impl ScanPool {
                 last: plan.is_none(),
                 opening: 0,
                 running: 0,
-                continued: false,
+                earlier: Earlier::default(),
                 queue: VecDeque::new(),
                 bytes: 0,
                 turns: VecDeque::new(),
@@ -693,7 +700,8 @@ impl ScanPool {
         let files: Vec<_> = self.pending.drain(..grant as usize).collect();
         self.requested = 0;
         let mut state = self.shared.lock();
-        state.continued |= self.visible;
+        state.earlier.file |= self.visible;
+        state.earlier.rows |= self.visible;
         state.opening += files.len();
         state.open.extend(files);
         state.last = self.next_file == self.files && self.pending.is_empty();
@@ -803,7 +811,11 @@ impl ScanPool {
         if state.failure.is_some() || self.shared.token.is_cancelled() {
             return None;
         }
-        state.pruning
+        let mut stats = state.pruning?;
+        if let Some(plan) = &self.plan {
+            stats.decode_rows_skipped = plan.decode_rows_skipped();
+        }
+        Some(stats)
     }
 
     /// Waits still in progress count up to now: a scan that ends early
