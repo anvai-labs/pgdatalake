@@ -8,6 +8,25 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+## After 0.16, without a version step (December 2026)
+
+- **Commits merge a table's small manifests.** Every commit used to add one
+  and none ever went away. A commit now leaves out those whose files are all
+  deleted, and merges small ones once there are 100. To choose other values,
+  set Iceberg's own properties on the lake table
+  (`commit.manifest.min-count-to-merge`, `commit.manifest.target-size-bytes`,
+  `commit.manifest-merge.enabled`).
+  - *A table with many manifests* is caught up by its next commits, up to 256
+    manifests each, and such a commit takes longer: 117 ms instead of 57 for
+    300 manifests in one measurement. The replaced manifests stay in the
+    store, as other replaced files do.
+  - *On a slow store* a commit reads manifests for at most two seconds, merges
+    what it has by then and leaves the rest to the next. It cannot be
+    cancelled in that time.
+  - *A table written by a development build of 19 or 20 November 2026* may
+    record deletions in separate manifests. Those are kept as they are, so
+    its deleted rows stay deleted.
+
 ## Extension 0.16 (December 2026)
 
 - **A warning where nothing will publish.** The publisher serves one database,

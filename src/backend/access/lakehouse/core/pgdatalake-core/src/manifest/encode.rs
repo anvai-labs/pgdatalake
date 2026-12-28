@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use anvai_io_contracts::{metadata::Schema, StorageError};
-use apache_avro::{Schema as AvroSchema, Writer};
+use apache_avro::{Codec, Schema as AvroSchema, Writer};
 
 use super::DataContent;
 
@@ -188,8 +188,9 @@ pub(crate) struct ManifestHeader<'a> {
 fn manifest_writer<'a>(
     avro: &'a AvroSchema,
     header: Option<ManifestHeader<'_>>,
+    codec: Codec,
 ) -> Result<Writer<'a, Vec<u8>>, StorageError> {
-    let mut writer = Writer::new(avro, Vec::new());
+    let mut writer = Writer::with_codec(avro, Vec::new(), codec);
     if let Some(header) = header {
         let schema = serde_json::to_string(header.schema)
             .map_err(|e| StorageError::Config(e.to_string()))?;
@@ -234,7 +235,7 @@ pub(crate) fn build_manifest_bytes_with_header(
     let lower = field_schema(&schema, "lower_bounds")
         .ok_or_else(|| StorageError::Config("manifest write schema: no lower_bounds".into()))?;
 
-    let mut writer = manifest_writer(&schema, header)?;
+    let mut writer = manifest_writer(&schema, header, Codec::Null)?;
     for f in files {
         let data_file = V::Record(vec![
             ("content".into(), V::Int(DataContent::Data as i32)),
@@ -352,6 +353,9 @@ pub fn build_manifest_bytes_entries(
     build_manifest_bytes_entries_with_header(entries, None)
 }
 
+/// Compressed, unlike the manifest of a commit's few new files: this one can
+/// hold a table's many, and its size is measured against those of other
+/// writers, which compress.
 pub(crate) fn build_manifest_bytes_entries_with_header(
     entries: &[crate::manifest::ManifestEntry],
     header: Option<ManifestHeader<'_>>,
@@ -363,7 +367,7 @@ pub(crate) fn build_manifest_bytes_entries_with_header(
     let lower = field_schema(&schema, "lower_bounds")
         .ok_or_else(|| StorageError::Config("manifest write schema: no lower_bounds".into()))?;
 
-    let mut writer = manifest_writer(&schema, header)?;
+    let mut writer = manifest_writer(&schema, header, Codec::Deflate)?;
     for e in entries {
         let df = &e.data_file;
         if df.partition.as_ref().is_some_and(|p| match p {

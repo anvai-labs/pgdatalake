@@ -188,13 +188,115 @@ Follow the [Iceberg manifest rules](https://iceberg.apache.org/spec/#manifest-sc
 Stamp newly added files with the snapshot sequence. Resolve inherited
 snapshot IDs from the containing list, and materialize inherited file
 and data sequences before changing an ADDED entry to EXISTING or DELETED.
-Untouched manifests retain their identity. In a touched manifest, drop
+Untouched manifests retain their identity. *(Superseded 2026-12-28: they do
+until a commit leaves them out or merges them, see
+[below](#a-bounded-number-of-manifests--2026-12-28).)* In a touched manifest, drop
 historical deletions and record the new snapshot ID for each newly removed
 file. Count deleted rows per manifest and rewritten manifests per snapshot.
 The legacy mask guard in [08](08-file-inventory.md) runs before replacement.
 Two deletes against different files of one original manifest must leave
 only the surviving rows, including rows already carried by the first
 overwrite. Never edit the old snapshot in place.
+
+### A bounded number of manifests · 2026-12-28
+
+Every commit adds a manifest, and a scan that plans from the store reads them
+all. Two steps in the one function that writes a snapshot, and so in every
+commit (a direct write, a publication, a rewrite, the bound transport), keep
+the number down. The rules are those of Iceberg's own writer
+([MergingSnapshotProducer](https://github.com/apache/iceberg/blob/apache-iceberg-1.9.0/core/src/main/java/org/apache/iceberg/MergingSnapshotProducer.java),
+[ManifestMergeManager](https://github.com/apache/iceberg/blob/apache-iceberg-1.9.0/core/src/main/java/org/apache/iceberg/ManifestMergeManager.java)).
+
+1. *Leave out* a carried manifest without a live file. One that the snapshot
+   wrote itself stays, since it records what the snapshot deleted. The list's
+   counts only name the candidates; the manifest itself decides.
+2. *Merge* small carried manifests of data files of the table's spec. They
+   are packed from the newest back into bins of
+   `commit.manifest.target-size-bytes` (8 MB), by the lengths in the list:
+   "small" is what fits into a bin with others. The newest bin is merged once
+   it holds `commit.manifest.min-count-to-merge` manifests (100), those of
+   this commit counted; an older bin once it holds two.
+   `commit.manifest-merge.enabled` with any value but `true` turns this step
+   off. These are the table's own Iceberg properties; there is no setting of
+   ours. A number that cannot be read counts as the default.
+
+**The limit.** At the defaults an append leaves at most 99 manifests in the
+newest bin. Any two neighbours of the older bins hold more than 8 MB together,
+so beside those 99 there are at most two manifests for each 8 MB of the
+table's manifests, and one more. A rewrite replaces each manifest it touches
+by one, and those left without a live file go with the next commit. This holds
+with three exceptions: a backlog, or a store too slow for the time below,
+takes several commits to come down to it, or never does if it delivers no more
+than two manifests in that time; manifests that have to stay or are of another
+kind (below) come on top; and where 255 have to stay, or as many as the store
+delivers in that time (24 at 0.6 s for each read), they use up what one commit
+reads, so that nothing is merged any more. The `carried-manifests` of the
+snapshots' summaries then grows by one with each append, above 99, and no
+`manifests-replaced` appears. Nothing clears that in the table itself; its
+rows can be copied into a new one. Owed: a start that moves from commit to
+commit, so that the others are reached all the same.
+
+In a merged manifest every file is EXISTING with its own snapshot ID and
+sequence numbers, and earlier deletions are gone. It is compressed, as those
+of other engines are, and so is one that a rewrite writes again. The manifests
+replaced stay in the store for the snapshots that list them. The summary says
+`manifests-replaced`.
+
+**Where this differs from Iceberg's writer**
+
+- One attempt of a commit reads at most 256 manifests for each step, each up
+  to the length in its list, and for at most two seconds for both together.
+  It leaves out or merges what it has read by then, so a longer backlog is
+  caught up over several commits, the oldest manifests first.
+- *On a slow store* a commit can therefore take two seconds longer, and as
+  much again for each retry after a conflict. A statement cannot be cancelled
+  while it commits, so neither `statement_timeout` nor a cancel ends it
+  sooner, and concurrent writers of one table meet more conflicts. A
+  publication's send has the same two seconds within its own deadline, and
+  checks its credentials again after them.
+- This commit's own manifests are not merged. Manifests of delete files, of
+  another partition spec, or outside the table's location are not either.
+- A manifest that this writer cannot decode or write again stays, and the
+  commit goes on. One that the store does not have fails the commit.
+- A merged manifest is not used again by a retry, and not deleted when its
+  commit fails. It is then an orphan like the attempt's list.
+
+**Tables of this writer's first weeks.** Two things it stored then are kept
+from bringing deleted rows back:
+
+- The first version (2026-11-19) put a deletion into another manifest than
+  the file's, and the unbound planner still
+  [honours it](08-file-inventory.md#legacy-heads-and-restored-files--2026-12-13).
+  Such a tombstone has no file sequence number and the data sequence of its
+  own manifest. A manifest that holds one stays in the list for good, neither
+  left out nor merged. It is read again each time a merge would take it, and
+  by every commit if it holds nothing else.
+- Until #304 (2026-12-13) a file's ordinal was stored as its file sequence
+  number. The planner ignores one that is later than the manifest. A merge
+  writes such a number as unknown, since in the later manifest it would pass
+  for a file added again. Unknown numbers, which Iceberg before 1.1.0 left
+  too, stay unknown. A compaction refuses such a table before and after.
+
+**Measured** on 2026-12-28 ([receipt](fixtures/manifest-bound-before-after.json)):
+three tables an arm, median and range, builds with assertions, the emulator
+stack.
+
+| | before | after |
+| --- | --- | --- |
+| rewrite of 16 files at snapshot 16 | 248 ms (247–248) | 245 ms (245–250) |
+| rewrite of 17 files at snapshot 135 | 859 ms (856–887) | 267 ms (264–278) |
+| most manifests in 136 snapshots with 8 rewrites | 136 | 18 |
+| most manifests in 120 appends | 120 | 99 |
+| append 100, which merges | does not merge | 72 ms (71–74), others 48 to 50 ms |
+| first commit on a table of 300 manifests | not run | 117 ms (114–118), 46 manifests left |
+
+With each read of a manifest delayed by 0.6 s, one run each: a table of 102
+manifests was merged by a commit of 2.1 s, and one of 320 came under 100 with
+eleven commits of 2.1 to 2.2 s, each merging 24. Commits that do not merge
+took under 0.11 s there.
+
+No cost is claimed: the store requests were not counted and the machine has
+no priced shape.
 
 ### Restored files in a touched manifest · 2026-12-13
 

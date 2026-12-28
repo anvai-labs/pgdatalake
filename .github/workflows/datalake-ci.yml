@@ -480,6 +480,8 @@ jobs:
           # worker off here: two staged transactions, one manual publish,
           # then PyIceberg reads one append snapshot with the five rows
           sh src/test/lakehouse/fixtures/staged-publish-check.sh
+          # the number of manifests stays bounded, PyIceberg the judge
+          sh src/test/lakehouse/fixtures/manifest-bound-check.sh
           rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
           (
             cd src/backend/access/lakehouse/core
