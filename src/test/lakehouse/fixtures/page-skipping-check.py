@@ -15,6 +15,9 @@ Pins:
   4. One value of an ordered column costs fewer requests than without indexes.
   5. The bounds of a join reach the pages, and a scan they leave without a
      row is not taken for an empty table.
+  6. Without page indexes, the columns of a condition are read first in a large
+     row group, and the others only for the rows that are left, where those come
+     in few runs: same rows, fewer requests.
 """
 
 import inspect
@@ -53,6 +56,9 @@ COLUMNS = {"up": (pa.int64(), "long", "bigint"), "near": (pa.int32(), "int", "in
            "day": (pa.date32(), "date", "date"), "moment": (pa.timestamp("us"), "timestamp", "timestamp"),
            "step": (pa.int32(), "int", "integer"), "t": (pa.string(), "string", "text")}
 KEYS = {"up": COLUMNS["up"], "step": COLUMNS["step"], "one": COLUMNS["near"]}
+# Long runs of equal `run`, in no order; two larger row groups and a short one.
+LARGE = 40000
+RUNS = {"run": COLUMNS["near"], "alone": COLUMNS["near"], "gaps": COLUMNS["gaps"], "n": COLUMNS["up"], "t": COLUMNS["t"]}
 # Tables read as the build side of a join: (up, step, one).
 BUILDS = {"wanted": [(15000, 5, 1)], "nothing": [(-1, 50000, 1), (15000, 50000, 1)], "ends": [(None, 0, 1), (None, 150000, 1)]}
 
@@ -71,7 +77,12 @@ def rows():
     return found
 
 
-def delete_rows(directory, location, gone):
+def run_rows():
+    return [(n // 800 * 37 % 100, n * 7919 % 100, None if n // 9000 % 3 == 1 else n // 3000, n, f"{n:09d}{n * 7919 % 99991:040d}")
+            for n in range(2 * LARGE + 5000)]
+
+
+def delete_rows(directory, location, gone, count):
     """Add a position delete file for these rows of the one data file."""
     data = next(directory.glob("part-*"))
     positions = pa.schema([pa.field("file_path", pa.string(), False, {"PARQUET:field_id": "2147483546"}),
@@ -98,12 +109,12 @@ def delete_rows(directory, location, gone):
     (directory / "snap.avro").unlink()
     write_avro(directory / "snap.avro", MANIFEST_LIST_SCHEMA, {
         "snapshot-id": "1", "parent-snapshot-id": "null", "sequence-number": "2", "format-version": "2",
-    }, [entry(directory / "data.avro", 0, ROWS), entry(manifest, 1, len(gone))])
+    }, [entry(directory / "data.avro", 0, count), entry(manifest, 1, len(gone))])
     metadata["last-sequence-number"] = metadata["snapshots"][0]["sequence-number"] = 2
     (directory / "metadata.json").write_text(json.dumps(metadata))
 
 
-def write(root, namespace, objects, name, columns, data, indexes, gone=()):
+def write(root, namespace, objects, name, columns, data, indexes, gone=(), group=GROUP):
     directory = root / name
     directory.mkdir()
     location = f"s3://warehouse/{namespace}/{name}"
@@ -116,11 +127,11 @@ def write(root, namespace, objects, name, columns, data, indexes, gone=()):
         write_batch_size=1024, write_page_index=indexes)
     try:
         pruning.write_iceberg_table(directory, location, uuid4(), fields, ice,
-                                    [(f"part-{name}.parquet", arrays, None)], row_group_size=GROUP)
+                                    [(f"part-{name}.parquet", arrays, None)], row_group_size=group)
     finally:
         pq.write_table = plain
     if gone:
-        delete_rows(directory, location, gone)
+        delete_rows(directory, location, gone, len(data))
     for path in directory.iterdir():
         objects[f"/warehouse/{namespace}/{name}/{path.name}"] = path.read_bytes()
     objects[f"/v1/enrolled/namespaces/{namespace}/tables/{name}"] = json.dumps({
@@ -128,15 +139,58 @@ def write(root, namespace, objects, name, columns, data, indexes, gone=()):
         "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
 
 
-def skipped(db, table, condition, mode=SERIAL):
-    """Rows left unread by the bounds of their pages."""
+def skipped(db, table, condition, mode=SERIAL, by="page"):
+    """Rows left unread by the bounds of their pages, or by the filter columns."""
     text = sql(db, mode + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM {table} WHERE {condition}")
     for node in pruning.iter_plans(json.loads(text)[0]["Plan"]):
         if "Iceberg files examined" in node:
-            return int(node.get("Iceberg rows skipped by page", 0))
+            return int(node.get(f"Iceberg rows skipped by {by}", 0))
     # A plain scan of a managed table takes no condition and has no counters.
     assert table.startswith("managed_"), (table, condition, text)
     return 0
+
+
+def check_filter_columns(db, modes, faces, calls):
+    """Pin 6. The tables: "runs", and "deleted_runs" without every third row."""
+    checked = 0
+    total = "count(*), sum(run), sum(alone), count(gaps), sum(n), min(t)"
+    # Whether the rows that match come in few runs, with enough behind the last.
+    # None where the statistics of the groups leave nothing to read.
+    asked = [("run = 37", True), ("run = 1000", None), ("run < 20", True), ("run IN (3, 37) AND alone < 90", False),
+             ("run = 37 AND alone < 50", False), ("alone = 5", False), ("run < 95", False), ("gaps IS NULL", True),
+             ("gaps = 4", False), ("n BETWEEN 30000 AND 30100 OR run = 37", True), ("run = 37 AND t > '00005'", False)]
+    for face in faces:
+        for name, truth in (("runs", "true"), ("deleted_runs", "n % 3 <> 0")):
+            table = face + name
+            for condition, pays in asked:
+                want = sql(db, f"SELECT {total} FROM run_heap WHERE {truth} AND ({condition})")
+                for mode in modes.values():
+                    got = sql(db, mode + f"SELECT {total} FROM {table} WHERE {condition}")
+                    assert got == want, (table, mode, condition, got, want)
+                    checked += 1
+                found = skipped(db, table, condition, by="filter columns")
+                # A plain scan of a managed table has no counters.
+                if not face and pays:
+                    assert found > 0, (table, condition)
+                if condition in ("alone = 5", "run < 95"):
+                    assert found == 0, (table, condition, found)
+        # What is not needed for the condition is not held back from it.
+        assert sql(db, SERIAL + f"SELECT count(*) FROM (SELECT n FROM {face}runs WHERE run = 37 LIMIT 5) q") == "5"
+    if "helpers" in modes and len(os.sched_getaffinity(0)) > 3:
+        assert skipped(db, "runs", "run = 37", modes["helpers"], by="filter columns") == skipped(
+            db, "runs", "run = 37", by="filter columns")
+    # A scan that stops early reports what it left out before it stopped. The
+    # first group holds none that match, or its first rows do and it looks no further.
+    for condition, found in (("run = 20", True), ("run = 37", False)):
+        text = sql(db, SERIAL + f"EXPLAIN (ANALYZE) SELECT * FROM runs WHERE {condition} LIMIT 1")
+        assert ("Iceberg rows skipped by filter columns" in text) == found, text
+    sent = []
+    for condition in ("run = 37", "run < 95"):
+        calls.clear()
+        sql(db, SERIAL + f"SELECT * FROM runs WHERE {condition}")
+        sent.append(pruning.count_data_gets(calls, db, "runs"))
+    assert 0 < sent[0] < sent[1], sent
+    return checked, sent
 
 
 def main(db, directory):
@@ -148,9 +202,13 @@ def main(db, directory):
     # Every row of the first two pages of each row group is deleted.
     write(Path(directory), db, objects, "deleted_indexed", COLUMNS, data, True,
           [n for n in range(ROWS) if n % GROUP < 2048])
+    runs = run_rows()
+    write(Path(directory), db, objects, "runs", RUNS, runs, False, group=LARGE)
+    write(Path(directory), db, objects, "deleted_runs", RUNS, runs, False, list(range(0, len(runs), 3)), group=LARGE)
     for name, keys in BUILDS.items():
         write(Path(directory), db, objects, name, KEYS, keys, False)
     declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in COLUMNS)
+    run_columns = ", ".join(f"{c} {RUNS[c][2]}" for c in RUNS)
     key_columns = ", ".join(f"{c} {KEYS[c][2]}" for c in KEYS)
     with pruning.delayed_origins(objects, {}) as (endpoint, calls):
         sql(db, f"""
@@ -161,7 +219,10 @@ def main(db, directory):
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*files, "deleted_indexed"))}
             {"".join(f"CREATE FOREIGN TABLE {name} ({key_columns}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in BUILDS)}
-            CREATE TABLE heap AS SELECT * FROM plain;""")
+            {"".join(f"CREATE FOREIGN TABLE {name} ({run_columns}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in ("runs", "deleted_runs"))}
+            CREATE TABLE heap AS SELECT * FROM plain;
+            CREATE TABLE run_heap AS SELECT * FROM runs;""")
+        assert sql(db, "SELECT count(*), sum(run) FROM run_heap") == f"{len(runs)}|{sum(r[0] for r in runs)}"
         assert sql(db, "SELECT count(*), count(gaps) FROM heap") == f"{ROWS}|{sum(r[3] is not None for r in data)}"
         tables = list(files)
         if sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1":
@@ -170,12 +231,17 @@ def main(db, directory):
                         f"SELECT lakehouse.attach_table('managed_{table}', '{db}.{table}', 'catalog');")
                 if table in files:
                     tables.append(f"managed_{table}")
+            for table in ("runs", "deleted_runs"):
+                sql(db, f"CREATE TABLE managed_{table} ({run_columns}) USING lakehouse WITH (write_mode = 'cow'); "
+                        f"SELECT lakehouse.attach_table('managed_{table}', '{db}.{table}', 'catalog');")
             for build in BUILDS:
                 sql(db, f"CREATE TABLE managed_{build} ({key_columns}) USING lakehouse WITH (write_mode = 'cow'); "
                         f"SELECT lakehouse.attach_table('managed_{build}', '{db}.{build}', 'catalog');")
         modes = dict(MODES)
         if sql(db, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'") != "1":
             del modes["helpers"]
+        faces = ("", "managed_") if len(tables) > len(files) else ("",)
+        first, first_sent = check_filter_columns(db, modes, faces, calls)
         # Whether pages can be left out of the groups that are read.
         asked = [
             ("up = 15000", True), ("up BETWEEN 15000 AND 15300", True), ("up IN (15000, 15001, 29999)", True),
@@ -254,7 +320,7 @@ def main(db, directory):
             sql(db, SERIAL + f"SELECT * FROM {table} WHERE up = 15000")
             sent.append(pruning.count_data_gets(calls, db, table))
         assert 0 < sent[0] < sent[1], sent
-    return {"answers_checked": checked, "requests_with_and_without_indexes": sent}
+    return {"answers_checked": checked + first, "requests_with_few_and_many_rows": first_sent, "requests_with_and_without_indexes": sent}
 
 
 if __name__ == "__main__":

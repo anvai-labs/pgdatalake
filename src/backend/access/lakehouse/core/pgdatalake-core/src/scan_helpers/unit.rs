@@ -1,7 +1,7 @@
 //! One file per call, with a private cursor. The pool owns scheduling,
 //! backpressure and joining. No thread is started by this module.
 
-use super::ColumnViews;
+use super::{ColumnViews, Earlier};
 use crate::memory::front::{self, ExecutionPermit};
 use crate::parquet::{BatchParts, ParquetRows};
 use crate::published_reader::RowGroupStats;
@@ -10,6 +10,7 @@ use crate::scan::ScanPredicate;
 use crate::storage::{ReadCancellation, StorageError};
 use arrow::record_batch::RecordBatch;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Preserve physical row numbers. Only `live_idx` is eligible for delivery.
@@ -86,6 +87,7 @@ pub(crate) struct HelperPlan {
     // that bounds the rest. Files opened later read under the later bounds.
     join: Mutex<Option<Arc<ScanPredicate>>>,
     token: ReadCancellation,
+    decode_rows_skipped: AtomicU64,
 }
 
 fn reserve_projection(columns: usize) -> Result<ExecutionPermit, UnitError> {
@@ -126,6 +128,7 @@ impl HelperPlan {
                 ..options
             },
             token,
+            decode_rows_skipped: AtomicU64::new(0),
         })
     }
 
@@ -148,6 +151,11 @@ impl HelperPlan {
             .clone()
     }
 
+    /// Rows of all files so far whose other columns were not decoded.
+    pub(super) fn decode_rows_skipped(&self) -> u64 {
+        self.decode_rows_skipped.load(Ordering::Relaxed)
+    }
+
     /// Bound the files that are not open yet. One already open is read in
     /// full, as the serial reader does.
     pub(super) fn narrow(&self, join: Option<&ScanPredicate>) {
@@ -163,8 +171,22 @@ impl HelperPlan {
         file: u64,
         emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<(), UnitError> {
-        self.run_admitted(file, false, |_, _, _| {}, emit)
+        self.run_admitted(file, Earlier::default(), |_, _, _| {}, emit)
             .map(|_| ())
+    }
+
+    fn file_options<'a>(
+        &'a self,
+        earlier: Earlier,
+        join: Option<&'a ScanPredicate>,
+    ) -> ReadTaskOptions<'a> {
+        ReadTaskOptions {
+            cancellation: Some(&self.token),
+            continued_file: earlier.file || self.options.continued_file,
+            rows_given: earlier.rows || self.options.rows_given,
+            join_predicate: join,
+            ..self.options
+        }
     }
 
     /// Whether the file gave rows but none of them was left to emit: a caller
@@ -172,7 +194,7 @@ impl HelperPlan {
     pub(super) fn run_admitted(
         &self,
         file: u64,
-        continued: bool,
+        earlier: Earlier,
         opened: impl FnOnce(RowGroupStats, u64, u64),
         mut emit: impl FnMut(FileBatch) -> Result<(), UnitError>,
     ) -> Result<bool, UnitError> {
@@ -180,12 +202,7 @@ impl HelperPlan {
         catch_unwind(AssertUnwindSafe(|| {
             self.token.check()?;
             let join = self.join();
-            let options = ReadTaskOptions {
-                cancellation: Some(&self.token),
-                continued_file: continued || self.options.continued_file,
-                join_predicate: join.as_deref(),
-                ..self.options
-            };
+            let options = self.file_options(earlier, join.as_deref());
             let mut rows = {
                 // Only the references are new. Drop them before their debit
                 // on every exit from open, before reporting the open.
@@ -200,9 +217,14 @@ impl HelperPlan {
             };
             opened(groups, rows.page_rows_skipped, self.read.task_bytes(file));
             let mut emitted = false;
+            let mut skipped = 0;
             loop {
                 self.token.check()?;
                 let batch = FileBatch::next(&mut rows, file)?;
+                let now = rows.decode_rows_skipped();
+                self.decode_rows_skipped
+                    .fetch_add(now - skipped, Ordering::Relaxed);
+                skipped = now;
                 self.token.check()?;
                 let Some(batch) = batch else {
                     return Ok(rows.read_rows && !emitted);
@@ -222,6 +244,29 @@ mod tests {
     use super::*;
     use crate::memory::read::ReadBudget;
     use crate::read_task_tests::scan_helpers::ffi_fixture;
+
+    #[test]
+    fn a_file_is_told_what_the_scan_did_before_it() {
+        let (read, _requests) = ffi_fixture(false, None);
+        let plan = |rows_given| {
+            let options = ReadTaskOptions {
+                rows_given,
+                ..Default::default()
+            };
+            HelperPlan::new(&read, vec![], options, ReadCancellation::default()).unwrap()
+        };
+        for (before, file, rows) in [
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+        ] {
+            let plan = plan(before);
+            let options = plan.file_options(Earlier { file, rows }, None);
+            assert_eq!(options.continued_file, file);
+            assert_eq!(options.rows_given, before || rows);
+        }
+    }
 
     #[test]
     fn helper_projection_requires_credit_before_task_lookup() {
@@ -305,7 +350,7 @@ mod tests {
             let mut available = None;
             let failed = plan.run_admitted(
                 0,
-                false,
+                Earlier::default(),
                 |_, _, _| {
                     available = Some(credit.free());
                     panic!("abort after open");
@@ -320,7 +365,7 @@ mod tests {
             let mut run = || {
                 plan.run_admitted(
                     0,
-                    false,
+                    Earlier::default(),
                     |_, _, _| {
                         opened = Some(credit.free());
                         plan.token().cancel();

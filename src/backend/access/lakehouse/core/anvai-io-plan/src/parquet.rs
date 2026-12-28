@@ -1,4 +1,5 @@
 //! Pure byte-range planning for one admitted Parquet row group.
+pub mod filter_first;
 pub mod groups;
 pub mod projection;
 use std::ops::Range;

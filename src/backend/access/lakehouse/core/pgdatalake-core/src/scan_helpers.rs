@@ -9,6 +9,15 @@ pub(crate) use pool::{Limits, PoolWork, Pull, ScanPool};
 mod unit;
 pub(crate) use unit::{FileBatch, HelperPlan, UnitError};
 
+/// What the scan had done when a file was taken.
+#[derive(Clone, Copy, Default)]
+struct Earlier {
+    /// A file was read, or a batch taken.
+    file: bool,
+    /// The host was given a row.
+    rows: bool,
+}
+
 #[cfg(test)]
 use crate::storage::{Location, ReadCancellation, S3Options, StorageError, StorageIo};
 #[cfg(test)]

@@ -410,6 +410,15 @@ pub(crate) enum Validation {
     Changed(ObjectMetadata),
 }
 
+/// What the host is known to want of a scan when a file is opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RowDemand {
+    /// No row was given yet, and one may be enough.
+    #[default]
+    First,
+    More,
+}
+
 /// An open handle to one object-store location.
 ///
 /// Cheap to CLONE (the store is behind an Arc): P0b's `RangedReader` owns
@@ -426,6 +435,7 @@ pub struct StorageIo {
     read_interrupt: Option<ReadInterrupt>,
     pub(crate) read_coalescing: bool,
     pub(crate) continued_file: bool,
+    pub(crate) row_demand: RowDemand,
     pub(crate) group_read_policy: GroupReadPolicy,
     pub(crate) parallel_small_ranges: bool,
     pub(crate) range_prefetch_concurrency: usize,
@@ -782,6 +792,7 @@ impl StorageIo {
             group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
             continued_file: false,
+            row_demand: RowDemand::First,
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
             decode_batch_rows: DecodeBatchRows::default(),
@@ -1793,6 +1804,7 @@ mod tests {
             group_read_policy: GroupReadPolicy::default(),
             read_coalescing: false,
             continued_file: false,
+            row_demand: RowDemand::First,
             parallel_small_ranges: false,
             range_prefetch_concurrency: 1,
             decode_batch_rows: DecodeBatchRows::default(),

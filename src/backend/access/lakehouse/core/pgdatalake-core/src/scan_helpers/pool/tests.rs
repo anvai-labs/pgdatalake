@@ -915,10 +915,11 @@ fn permitted(
             ..limits(workers)
         },
         Some(plan),
-        move |file, continued, opened, emit| {
+        move |file, earlier, opened, emit| {
             // A file continues a scan once a row is out. Before that the
             // files run one at a time, so no other can emit in between.
-            assert_eq!(continued, row_out.load(Ordering::SeqCst));
+            let out = row_out.load(Ordering::SeqCst);
+            assert_eq!((earlier.file, earlier.rows), (out, out));
             opened(RowGroupStats::default(), 0, 0);
             run(file, &mut |batch| {
                 row_out.store(true, Ordering::SeqCst);
@@ -1609,8 +1610,9 @@ fn a_file_without_a_match_continues_the_scan() {
         plan.token().clone(),
         limits(1),
         Some(plan),
-        move |file, continued, opened, _| {
-            log.lock().unwrap().push(continued);
+        move |file, earlier, opened, _| {
+            assert!(!earlier.rows, "no row was given");
+            log.lock().unwrap().push(earlier.file);
             opened(RowGroupStats::default(), 0, 0);
             Ok(file == 1)
         },

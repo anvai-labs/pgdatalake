@@ -94,13 +94,22 @@ fn group_plan(
     plans.iter().any(Option::is_some).then_some(plans)
 }
 
+/// Groups after the first whose ranges are planned together.
+pub(super) struct ContinuedGroups {
+    plans: Vec<Option<GroupRead>>,
+    reader: RangedReader,
+    metadata: ArrowReaderMetadata,
+    projection: ProjectionMask,
+    kept: Vec<usize>,
+}
+
 /// `kept` lists the groups to read, in the order of the file.
 pub(super) fn continued_groups(
     reader: &RangedReader,
     metadata: ArrowReaderMetadata,
     projection: ProjectionMask,
     kept: Vec<usize>,
-) -> Option<BatchReader> {
+) -> Option<ContinuedGroups> {
     let policy = reader
         .io
         .group_read_policy
@@ -110,7 +119,7 @@ pub(super) fn continued_groups(
     if usize::try_from(first.num_rows()).ok()? < reader.io.decode_batch_rows.get() {
         return None;
     }
-    let mut plans = group_plan(
+    let plans = group_plan(
         metadata.metadata(),
         &projection,
         *reader.ahead.footer_start.get()?,
@@ -118,10 +127,30 @@ pub(super) fn continued_groups(
         reader.io.read_coalescing,
         &kept,
     )?;
-    let reader = reader.clone();
-    Some(Box::new(kept.into_iter().flat_map(move |index| {
-        if let Some(plan) = plans[index].take() {
-            match start_group(&reader, metadata.clone(), projection.clone(), index, plan) {
+    Some(ContinuedGroups {
+        plans,
+        reader: reader.clone(),
+        metadata,
+        projection,
+        kept,
+    })
+}
+
+impl ContinuedGroups {
+    pub(super) fn read(mut self) -> BatchReader {
+        let kept = std::mem::take(&mut self.kept);
+        Box::new(kept.into_iter().flat_map(move |index| self.group(index)))
+    }
+
+    pub(super) fn planned(&self, index: usize) -> bool {
+        self.plans.get(index).is_some_and(Option::is_some)
+    }
+
+    pub(super) fn group(&mut self, index: usize) -> BatchReader {
+        let (reader, metadata) = (&self.reader, &self.metadata);
+        let projection = &self.projection;
+        if let Some(plan) = self.plans[index].take() {
+            match start_group(reader, metadata.clone(), projection.clone(), index, plan) {
                 Ok(Some(batches)) => return batches,
                 Ok(None) => {}
                 Err(error) => return Box::new(std::iter::once(Err(error))) as BatchReader,
@@ -144,7 +173,7 @@ pub(super) fn continued_groups(
             }
             Err(error) => Box::new(std::iter::once(Err(error))),
         }
-    })))
+    }
 }
 
 fn start_group(

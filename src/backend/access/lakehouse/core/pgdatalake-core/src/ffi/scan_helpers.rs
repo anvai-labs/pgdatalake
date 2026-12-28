@@ -533,6 +533,8 @@ pub struct PgDatalakeScanHelperStats {
     pub row_groups_pruned: u64,
     /// Rows in pages left unread, in groups that were read.
     pub page_rows_skipped: u64,
+    /// Rows whose other columns were not decoded. Grows while files are read.
+    pub decode_rows_skipped: u64,
 }
 
 /// Snapshot a live handle on its creating thread without advancing the
@@ -571,6 +573,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_stats(
         row_groups_total: stats.groups.considered,
         row_groups_pruned: stats.groups.pruned,
         page_rows_skipped: stats.page_rows_skipped,
+        decode_rows_skipped: stats.decode_rows_skipped,
     });
     true
 }

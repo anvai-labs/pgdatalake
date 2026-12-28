@@ -730,6 +730,30 @@ struct Scan {
     file: Option<ParquetRows>,
 }
 
+fn file_options(
+    delivered: bool,
+    preferences: ReadPreferences,
+    token: &ReadCancellation,
+) -> ReadTaskOptions<'_> {
+    ReadTaskOptions {
+        cancellation: Some(token),
+        preferences,
+        continued_file: delivered,
+        rows_given: delivered,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_file_is_told_whether_a_batch_was_delivered() {
+    let token = ReadCancellation::default();
+    for delivered in [false, true] {
+        let options = file_options(delivered, ReadPreferences::default(), &token);
+        assert_eq!(options.continued_file, delivered);
+        assert_eq!(options.rows_given, delivered);
+    }
+}
+
 /// Footer coverage across files actually opened by this stream.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct RowGroupStats {
@@ -900,12 +924,7 @@ impl VisibleBatchStream {
                 .open_task_with_lookahead(
                     task as u64,
                     &names,
-                    ReadTaskOptions {
-                        cancellation: Some(token),
-                        preferences: scan.preferences,
-                        continued_file: scan.delivered_batch,
-                        ..Default::default()
-                    },
+                    file_options(scan.delivered_batch, scan.preferences, token),
                     scan.opened_task
                         .then_some((&mut *file_open, scan.tasks.end)),
                 )

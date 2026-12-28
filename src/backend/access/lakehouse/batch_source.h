@@ -98,6 +98,8 @@ struct LakehouseBatchSource
 
 	/* Totals over every pass. A rewind or a new session keeps them. */
 	LakehouseBatchOpens opens;
+	uint64		decode_rows_skipped;	/* of files read and closed, or a
+										 * provider's */
 	bool		retried;		/* a pass began again without the join bounds */
 };
 

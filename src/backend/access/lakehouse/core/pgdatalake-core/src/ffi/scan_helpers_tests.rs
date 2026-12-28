@@ -12,6 +12,7 @@ fn stats(id: u64) -> Option<(u64, u64, u64, u64)> {
         row_groups_total: 3,
         row_groups_pruned: 4,
         page_rows_skipped: 6,
+        decode_rows_skipped: 7,
     };
     // SAFETY: out is independent writable storage for the call.
     if unsafe { pg_datalake_scan_helpers_stats(id, &raw mut out) } {
