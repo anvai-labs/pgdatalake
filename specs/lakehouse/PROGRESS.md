@@ -29,6 +29,12 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-28 UTC · The [PostgreSQL batch aggregate brief][batch] proposes
+a serial foreign scan path. Input profiles, implementation and a
+pinned comparison remain open. This work gates no release.
+
+[batch]: modules/06q-postgres-batch-aggregates.md
+
 2026-12-28 UTC · The [stock SF10 repeat][repeat] in #700 covers
 103 files on PostgreSQL 19. On 102 the unchanged native SQL matched.
 File 1 has substitute evidence from a rewrite after the native run
