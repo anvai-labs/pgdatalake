@@ -113,12 +113,14 @@ looks. Its rules are its code; this text does not restate them. The
 boundary is the `attest` job's permissions and the event guard as GitHub
 enforces them, and no test here shows how GitHub reads or enforces a
 workflow; the loader is the test's own. Its docstring lists what is known
-not to be covered, the jobs that build among them. No
-pull request's checks run the attest path itself, and no manual run of the
-workflow has been made yet. The workflow's
-third-party images are pinned by digest: the
+not to be covered, the jobs that build among them.
+Pull requests skip signing. The [manual checks][pkg] cover a
+specific unsigned run and a separate signed build on each major.
+The workflow pins third-party images by digest, including the
 PostgreSQL bases in `stock/docker/pg-images`, the others in the compose
 file.
+
+[pkg]: PROGRESS.md#stock-package-provenance
 
 Include both sides of the C and Rust interface in the Rust inputs.
 Select C sources and headers under `src/backend/access/lakehouse` and
