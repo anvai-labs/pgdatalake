@@ -117,15 +117,18 @@ SELECT lakehouse.set_table_option('events', 'write_mode', 'staged');
 SELECT lakehouse.set_table_option('events', 'auto_publish', 'on');
 ```
 
+**Nothing is published by itself until the server is preloaded, `lakehouse.publish_database` names the database, and the server has restarted.** `auto_publish` on a table is not enough, and there is no warning: the rows of staged tables stay in PostgreSQL. This is unlike the managed distribution, where the default is `postgres`. `SHOW lakehouse.publish_database` shows the name, and `pg_stat_activity` the worker, with `backend_type` `lakehouse publisher`.
+
 What to know before using it:
 
-- **One worker serves one database**, the one `lakehouse.publish_database` names. Without the preload, or with no database named, there is no worker, and nothing says so: staged rows stay in PostgreSQL until `lakehouse.publish_table`. A server with the reader alone names none and has none. A worker whose database lacks the extension logs that once and waits. `lakehouse.start_publisher()` starts one for the current database until the next restart.
+- **One worker serves one database**, the one `lakehouse.publish_database` names. Without it staged rows stay in PostgreSQL until `lakehouse.publish_table`. A server with the reader alone names none and has none. A worker whose database lacks the extension logs that once and waits. `lakehouse.start_publisher()` starts one for the current database until the next restart.
 - **Settings are set with `lakehouse.set_table_option`**. An unmodified server refuses them in `WITH (...)` and `ALTER TABLE ... SET`.
 - **Updating.** Install the new package, restart, then `ALTER EXTENSION lakehouse UPDATE` and `ALTER EXTENSION lakehouse_managed UPDATE`, in that order. `lakehouse_managed` checks the version of `lakehouse` when it is created or updated.
 - **Dump and restore.** Publish the staged rows first: the dump below does not carry them.
   1. `pg_dump` with `--exclude-table-data` for each managed table. The published rows are in the lake, and with them in the dump each table's `COPY` fails until the table is attached.
   2. Restore with `ON_ERROR_STOP=1` (`pg_restore --exit-on-error`). **Without it, and with `lakehouse_managed` not installed on the target, a managed table comes back as an ordinary local table**: `pg_dump` sets the access method in a statement of its own, and `CREATE TABLE` goes on with the default one when that statement fails.
   3. `SELECT lakehouse.reattach_dumped_tables();` and, for each staged table, `SELECT lakehouse.adopt_base('<table>');`.
+  4. **For `auto_publish` tables, set `shared_preload_libraries` and `lakehouse.publish_database` on the target and restart it.** A dump carries the tables' settings, not the server's.
 - **From the managed distribution.** Its dump names only the extension `lakehouse`: run `CREATE EXTENSION lakehouse_managed CASCADE` in the target first. A table that has options in `WITH (...)` is refused on the target: before the dump, move each to `lakehouse.set_table_option` and `RESET` it.
 - `FOR ... AS OF`, indexes, row locks, `ctid` in `UPDATE` and `DELETE`, foreign keys and `AFTER ... FOR EACH ROW` triggers are not available on these tables. The first is syntax of the managed distribution; a foreign table with `snapshot_id` reads an older snapshot here.
 

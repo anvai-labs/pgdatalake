@@ -12,9 +12,14 @@ what it costs, is in the owning spec; the ones most often changed are in
 superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
-**In the stock package** (`anvai_lake_fdw`, PostgreSQL 19) 60 of them exist,
-with the same defaults but two: `cte_pivot` and `cte_predicate_pushdown` are off
-there. These 15 are the fork's alone: `cte_stats_hook`, `managed_v3_tombstone`,
+**In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19 all of them exist
+*(2026-12-28)*, with the same defaults but four. `cte_pivot`,
+`cte_predicate_pushdown` and `cte_stats_hook` are off there.
+`publish_database` is empty: no publisher starts until it names a database and
+the server restarts ([06n](06n-pg-compat.md#managed-tables-on-postgresql-19)).
+
+The packages for 17 and 18 are the reader alone. They lack these 15:
+`cte_stats_hook`, `managed_v3_tombstone`,
 `publish_database`, `publish_max_delay`, `publish_max_lag`,
 `publish_target_bytes`, `publisher_enabled`, `scan_helper_server_limit`,
 `scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
