@@ -4,9 +4,11 @@ Runs a disposable cluster of its own from --bindir, with the package's library
 preloaded, against the fixture catalog. Pins what the two extensions divide
 and what the managed files do without the fork's server:
 
-  1. A database with the reader alone has no managed object. The preloaded
-     publisher says once that there is nothing for it, and does not hold up
-     DROP DATABASE. A setting that the library does not know is let pass.
+  1. A preloaded library alone starts no worker and changes no plan setting.
+     A database with the reader alone has no managed object. A publisher
+     that is given such a database says once that there is nothing for it,
+     survives a cancel, and does not hold up DROP DATABASE. A setting that
+     the library does not know is let pass.
   2. `lakehouse_managed` refuses an older reader, and is added to a database
      that reads already.
   3. A direct (cow) and a staged table: write, publish, change, count, join.
@@ -15,6 +17,7 @@ and what the managed files do without the fork's server:
   4. The functions that ask which extension owns an object: the inventory,
      a rewrite, the bound count, EXISTS over count(*), both statistics.
   5. A crash keeps the unpublished rows, and the worker publishes by itself.
+     With no database named, start_publisher() serves the caller's.
   6. A dump without the managed tables' rows restores with no error into an
      empty database, and the tables come back with their settings. Without
      the managed extension core's pg_dump script leaves an ordinary table
@@ -62,7 +65,7 @@ class Cluster:
         with open(self.data / "postgresql.conf", "a") as conf:
             conf.write(f"port = {port}\nlisten_addresses = ''\nunix_socket_directories = '{root}'\n"
                        "shared_preload_libraries = 'anvai_lake_fdw'\n"
-                       "lakehouse.publish_database = 'reader'\nlakehouse.publish_max_lag = 1\n"
+                       "lakehouse.publish_max_lag = 1\n"
                        "lakehouse.no_such_setting = 'kept'\n")
 
     def run(self, name, *args, **options):
@@ -108,8 +111,26 @@ def until(what, condition, seconds=40):
         time.sleep(0.2)
 
 
+WORKER = "SELECT coalesce(string_agg(datname || ' ' || pid, ','), 'none') FROM pg_stat_activity " \
+         "WHERE backend_type = 'lakehouse publisher'"
+
+
+def preload_alone(pg):
+    pg.is_("postgres", WORKER, "none")
+    pg.q("postgres", "CREATE DATABASE copied TEMPLATE postgres")    # no session is in the way
+    for setting in ("cte_stats_hook", "cte_pivot", "cte_predicate_pushdown"):
+        pg.is_("postgres", f"SHOW lakehouse.{setting}", "off")
+    pg.q("postgres", "CREATE DATABASE reader")
+    pg.q("postgres", "ALTER SYSTEM SET lakehouse.publish_database = 'reader'")
+    pg.stop()
+    pg.start()
+
+
 def reader_alone(pg, ns):
     until("the publisher's notice", lambda: pg.logged("nothing is published"))
+    worker = pg.q("reader", WORKER)
+    assert worker.startswith("reader "), worker
+    pg.q("reader", f"SELECT pg_cancel_backend({worker.split()[1]})")
     pg.q("postgres", "CREATE DATABASE idle")
     pg.q("postgres", "SET statement_timeout = '20s'; DROP DATABASE idle")
     pg.q("reader", f"""CREATE EXTENSION lakehouse; {SERVER}
@@ -121,6 +142,7 @@ def reader_alone(pg, ns):
     pg.is_("reader", "SHOW lakehouse.no_such_setting", "kept")
     pg.refused("reader", "CREATE TABLE m (id bigint) USING lakehouse", "42704", 'access method "lakehouse"')
     time.sleep(3)               # cycles of one second
+    pg.is_("reader", WORKER, worker)
     assert pg.logged("nothing is published") == 1 and pg.logged("discovery failed") == 0
 
 
@@ -200,6 +222,13 @@ def crash_and_worker(pg):
     pg.q("reader", "SELECT lakehouse.set_table_option('staged', 'publish_max_delay', '5s'); "
          "SELECT lakehouse.set_table_option('staged', 'auto_publish', 'on')")
     until("the worker's publish", lambda: pg.q("reader", "SELECT count(*) FROM f_staged") == "500")
+    pg.q("postgres", "ALTER SYSTEM RESET lakehouse.publish_database")
+    pg.stop()
+    pg.start()
+    pg.is_("reader", WORKER, "none")
+    pg.is_("reader", "SELECT lakehouse.start_publisher()", "t")
+    pg.q("reader", "INSERT INTO staged VALUES (9002, 'started')")
+    until("the started worker's publish", lambda: pg.q("reader", "SELECT max(id) FROM f_staged") == "9002")
 
 
 def dump_and_restore(pg):
@@ -212,7 +241,7 @@ def dump_and_restore(pg):
     pg.is_("restored", "SELECT write_mode, publish_max_delay, auto_publish FROM lakehouse.managed_tables "
            "WHERE relid = 'staged'::regclass", "staged|5s|t")
     pg.q("restored", "SELECT lakehouse.adopt_base('staged')")
-    pg.is_("restored", "SELECT (SELECT count(*) FROM cow), (SELECT count(*) FROM staged)", "993|500")
+    pg.is_("restored", "SELECT (SELECT count(*) FROM cow), (SELECT count(*) FROM staged)", "993|501")
     errors = [e for e in pg.psql("restored", pg.run("pg_dump", "-d", "reader", "-a", "-t", "cow"),
                                  stop=False).stderr.splitlines() if "ERROR" in e]
     assert errors == [], errors     # attached, the same COPY is an ordinary write
@@ -246,11 +275,7 @@ def main():
                 created.append(table)
             pg.start()
             try:
-                # the worker's database has to exist when it starts
-                until("the first cycle", lambda: pg.logged('database "reader" does not exist'))
-                pg.q("postgres", "CREATE DATABASE reader")
-                pg.stop()
-                pg.start()
+                preload_alone(pg)
                 reader_alone(pg, ns)
                 add_managed(pg, ns)
                 use(pg)

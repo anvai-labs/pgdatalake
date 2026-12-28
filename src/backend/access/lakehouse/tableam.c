@@ -335,7 +335,7 @@ get_managed_tables_relid(void)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_OBJECT),
 					 errmsg("lakehouse.managed_tables is missing — "
-							"reinstall the lakehouse extension")));
+							"reinstall the extension " LAKEHOUSE_MANAGED_EXTENSION "")));
 		cached_relid = relid;
 		return relid;
 	}
@@ -8160,7 +8160,7 @@ int			lakehouse_write_mode = 1;	/* enum: 1 = cow, 2 = staged */
 int			lakehouse_publish_max_lag = 30; /* s */
 bool		lakehouse_publisher_enabled = true;
 int			lakehouse_debug_publish_batch_files = LAKEHOUSE_PUBLISH_BATCH_FILES;
-char	   *lakehouse_publish_database = NULL;	/* default: "postgres" */
+char	   *lakehouse_publish_database = NULL;	/* NULL without preload */
 
 static const struct config_enum_entry lakehouse_write_mode_options[] = {
 	{"cow", 1, false},
@@ -8238,9 +8238,9 @@ _PG_init(void)
 
 		DefineCustomStringVariable("lakehouse.publish_database",
 								   "Database the publisher worker connects to.",
-								   NULL,
+								   "Empty for no worker.",
 								   &lakehouse_publish_database,
-								   "postgres",
+								   LAKEHOUSE_ON_STOCK_SERVER ? "" : "postgres",
 								   PGC_POSTMASTER,
 								   0,
 								   NULL, NULL, NULL);
@@ -8282,7 +8282,7 @@ _PG_init(void)
 	 * postmaster-owned and survive the registering backend.
 	 */
 	if (process_shared_preload_libraries_in_progress &&
-		lakehouse_publisher_enabled)
+		lakehouse_publisher_enabled && lakehouse_publish_database[0] != '\0')
 		register_publisher_worker();
 
 	/*

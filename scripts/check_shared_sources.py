@@ -23,8 +23,8 @@ LINE_MARKER = re.compile(r'^# (\d+) "([^"]+)"')
 UNDEFINED_FEATURE = re.compile(r"""^(.*?:\d+):.*["'](LAKEHOUSE_\w+)["'] is not defined""", re.M)
 
 
-def shared_sources(lake):
-    names = (lake / "stock/SHARED_SOURCES").read_text().split()
+def shared_sources(lake, manifest="SHARED_SOURCES"):
+    names = (lake / "stock" / manifest).read_text().split()
     if not names:
         raise SystemExit("shared source manifest is empty")
     if len(names) != len(set(names)):
@@ -37,7 +37,7 @@ def shared_sources(lake):
     return names
 
 
-def check_compiled_source(source, compiler):
+def check_compiled_source(source, compiler, managed=False):
     # The same stock flags apply to nested conditionals and included headers.
     # Leave strings intact because they can contain SQL references to the ledger.
     result = subprocess.run([*compiler, "-Wundef", "-E", source],
@@ -49,6 +49,8 @@ def check_compiled_source(source, compiler):
     undefined = UNDEFINED_FEATURE.search(errors)
     if undefined:
         raise SystemExit(f"{undefined[1]}: #if tests {undefined[2]} before it is defined")
+    if managed:
+        return
     filename = str(source)
     number = 1
     for line in result.stdout.decode("utf-8", errors="replace").splitlines():
@@ -71,6 +73,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--check-list", action="store_true")
+    parser.add_argument("--managed", action="store_true",
+                        help="check the build with managed tables, for feature tests before their definition alone")
     mode.add_argument("--cc", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -85,9 +89,12 @@ def main():
     elif args.cc is not None:
         if not args.cc:
             parser.error("--cc requires the stock compiler")
+        if args.managed:
+            names += shared_sources(lake, "MANAGED_SOURCES")
         for name in names:
-            check_compiled_source(lake / name, args.cc)
-        print(f"{len(names)} shared C sources checked with the stock preprocessor")
+            check_compiled_source(lake / name, args.cc, args.managed)
+        kind = "shared and managed" if args.managed else "shared"
+        print(f"{len(names)} {kind} C sources checked with the stock preprocessor")
     else:
         raise SystemExit(subprocess.call(["make", "-C", lake / "stock", "check-shared-sources"]))
 

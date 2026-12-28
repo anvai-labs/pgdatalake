@@ -106,7 +106,7 @@ Both extensions are in one library. Preload it, name the database that has the m
 
 ```
 shared_preload_libraries = 'anvai_lake_fdw'
-lakehouse.publish_database = 'app'      # default: postgres
+lakehouse.publish_database = 'app'      # default: none, and no worker
 ```
 
 ```sql
@@ -119,7 +119,7 @@ SELECT lakehouse.set_table_option('events', 'auto_publish', 'on');
 
 What to know before using it:
 
-- **One worker serves one database**, the one `lakehouse.publish_database` names. Without the preload there is no worker, and nothing says so: staged rows stay in PostgreSQL until `lakehouse.publish_table`. A worker whose database lacks the extension logs that once and waits. On a server with the reader alone, `lakehouse.publisher_enabled = off` does without it.
+- **One worker serves one database**, the one `lakehouse.publish_database` names. Without the preload, or with no database named, there is no worker, and nothing says so: staged rows stay in PostgreSQL until `lakehouse.publish_table`. A server with the reader alone names none and has none. A worker whose database lacks the extension logs that once and waits. `lakehouse.start_publisher()` starts one for the current database until the next restart.
 - **Settings are set with `lakehouse.set_table_option`**. An unmodified server refuses them in `WITH (...)` and `ALTER TABLE ... SET`.
 - **Updating.** Install the new package, restart, then `ALTER EXTENSION lakehouse UPDATE` and `ALTER EXTENSION lakehouse_managed UPDATE`, in that order. `lakehouse_managed` checks the version of `lakehouse` when it is created or updated.
 - **Dump and restore.** Publish the staged rows first: the dump below does not carry them.
@@ -129,7 +129,7 @@ What to know before using it:
 - **From the managed distribution.** Its dump names only the extension `lakehouse`: run `CREATE EXTENSION lakehouse_managed CASCADE` in the target first. A table that has options in `WITH (...)` is refused on the target: before the dump, move each to `lakehouse.set_table_option` and `RESET` it.
 - `FOR ... AS OF`, indexes, row locks, `ctid` in `UPDATE` and `DELETE`, foreign keys and `AFTER ... FOR EACH ROW` triggers are not available on these tables. The first is syntax of the managed distribution; a foreign table with `snapshot_id` reads an older snapshot here.
 
-[`stock-managed-check.py`](../../../../../src/test/lakehouse/fixtures/stock-managed-check.py) runs the above on an unmodified 19.0, except an update between two versions, of which there are none yet, and a dump of the managed distribution.
+[`stock-managed-check.py`](../../../../../src/test/lakehouse/fixtures/stock-managed-check.py) runs this on an unmodified 19.0: both modes, the worker, the refusals and the dump and restore from stock to stock with `psql`. It does not run an update between two versions, of which there are none yet, a dump of the managed distribution, or `pg_restore`.
 
 ## Build from source
 

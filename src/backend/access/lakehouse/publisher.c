@@ -29,6 +29,7 @@
 #include "libpq/pqsignal.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/procsignal.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -284,6 +285,11 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 	snprintf(bgw.bgw_library_name, BGW_MAXLEN, LAKEHOUSE_LIBRARY);
 	snprintf(bgw.bgw_function_name, BGW_MAXLEN, "lakehouse_publisher_main");
 	bgw.bgw_main_arg = 0;
+#if LAKEHOUSE_ON_STOCK_SERVER
+	/* no setting names a database there by default: the caller's */
+	if (lakehouse_publish_database == NULL || lakehouse_publish_database[0] == '\0')
+		bgw.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
+#endif
 
 	if (!RegisterDynamicBackgroundWorker(&bgw, &handle))
 		ereport(ERROR,
@@ -388,19 +394,19 @@ publisher_sigterm(SIGNAL_ARGS)
  * waits for CREATE EXTENSION, and says so once.
  */
 static bool
-managed_extension_present(const char *dbname)
+managed_extension_present(void)
 {
 	static bool said = false;
 	bool		present;
 
 	StartTransactionCommand();
 	present = OidIsValid(get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true));
-	CommitTransactionCommand();
 	if (!present && !said)
 		ereport(LOG,
 				(errmsg("lakehouse publisher: database \"%s\" does not have the extension \"%s\", nothing is published",
-						dbname, LAKEHOUSE_MANAGED_EXTENSION),
+						get_database_name(MyDatabaseId), LAKEHOUSE_MANAGED_EXTENSION),
 				 errhint("Name the database that has the managed tables in \"lakehouse.publish_database\", or set \"lakehouse.publisher_enabled\" to off where there are none.")));
+	CommitTransactionCommand();
 	said = !present;
 	return present;
 }
@@ -419,7 +425,10 @@ lakehouse_publisher_main(Datum main_arg)
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, publisher_sigterm);
 	BackgroundWorkerUnblockSignals();
-	BackgroundWorkerInitializeConnection(dbname, NULL, 0);
+	if (OidIsValid(DatumGetObjectId(main_arg)))
+		BackgroundWorkerInitializeConnectionByOid(DatumGetObjectId(main_arg), InvalidOid, 0);
+	else
+		BackgroundWorkerInitializeConnection(dbname, NULL, 0);
 
 	/* as in autovacuum: the queries of the worker use a fixed search_path */
 	SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_SUSET, PGC_S_OVERRIDE);
@@ -473,7 +482,7 @@ lakehouse_publisher_main(Datum main_arg)
 		if (instance.max_delay.value != LAKEHOUSE_PUBLISH_OFF)
 			scan_ms = Min(scan_ms, (int64) instance.max_delay.value * 1000);
 
-		if (!managed_extension_present(dbname))
+		if (!managed_extension_present())
 			goto sleep_cycle;
 
 		/* one transaction per CYCLE: discover + publish + flip */
@@ -733,9 +742,13 @@ sleep_cycle:
 
 		/*
 		 * A cycle that runs no query, for want of the extension, answers the
-		 * server's barriers here: DROP DATABASE waits for every process.
+		 * server's barriers here: DROP DATABASE waits for every process.  A
+		 * cancel that arrived with no query to cancel is dropped: raised
+		 * outside a cycle's PG_TRY it would end the worker.
 		 */
-		CHECK_FOR_INTERRUPTS();
+		QueryCancelPending = false;
+		if (ProcSignalBarrierPending)
+			ProcessProcSignalBarrier();
 	}
 	proc_exit(0);
 }

@@ -95,6 +95,21 @@ class SharedSourceTest(unittest.TestCase):
         self.source.write_text("#define LAKEHOUSE_PG_HAS_NOTHING 0\n#if LAKEHOUSE_PG_HAS_NOTHING\nint x;\n#endif\n")
         self.check(0, "1 shared C sources checked")
 
+    def test_managed_build(self):
+        self.source.write_text("#ifndef LAKEHOUSE_STOCK_FDW\nint x = LEDGER(lakehouse_snapshot);\n#endif\n")
+        managed = self.lake / "tableam.c"
+        (self.manifest.parent / "MANAGED_SOURCES").write_text("tableam.c\n")
+        command = [sys.executable, GUARD, "--root", self.root, "--managed", "--cc",
+                   *shlex.split(os.environ.get("CC", "cc")), "-DLAKEHOUSE_STOCK_SERVER"]
+        managed.write_text("int y;\n")
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 shared and managed C sources checked", result.stdout)
+        managed.write_text("#if LAKEHOUSE_PG_HAS_NOTHING\nint y;\n#endif\n")
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("tests LAKEHOUSE_PG_HAS_NOTHING before it is defined", result.stderr)
+
     def test_managed_header(self):
         (self.lake / "lakehouse_tableam.h").write_text("/* empty */\n")
         self.source.write_text('#include "lakehouse_tableam.h"\n')

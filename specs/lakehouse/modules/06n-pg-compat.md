@@ -24,9 +24,10 @@ and 18 and the features each omits", decided in
    macro includes `pg_compat.h` first, and `check-shared-sources` fails
    when a shared source tests a `LAKEHOUSE_*` name that is not defined:
    an undefined macro would read as 0 and drop the feature without a
-   message. The check sees what the stock build compiles. It does not
-   see a fork-only source, a branch under `#ifndef LAKEHOUSE_STOCK_FDW`
-   or an `#ifdef` test; the fork build has its tests only.
+   message. The check sees what the stock build compiles: the
+   reader's sources on every major, and on 19 also those of managed tables.
+   It does not see a branch that only the fork compiles or an `#ifdef`
+   test; the fork build has its tests only.
 4. The stock [`Makefile`](../../../src/backend/access/lakehouse/stock/Makefile)
    accepts a `pg_config` whose version starts with `17.`, `18.` or `19.`
    and refuses any other, including pre-releases. It also refuses a
@@ -83,6 +84,8 @@ What an unmodified 19 lacks of the fork, and what the build does there:
 | Table options of an access method (`amoptions`, a fork patch) | Core refuses `WITH (write_mode = ...)`. The settings are in the table's row of `lakehouse.managed_tables`, set by `lakehouse.set_table_option`. |
 | `RangeTblEntry.lakehouse_snapshot` (`FOR ... AS OF`) | `lakehouse_rte_snapshot()` is always NULL. |
 | `index_scan_begin` and `fetch_tid`, new in PostgreSQL 20's table access method | 19's callbacks of the same place. Managed tables refuse an index and a `ctid` fetch in both. |
+| A publisher for the database `postgres` by default | No worker until `lakehouse.publish_database` names a database: a preloaded reader must not hold a session it did not ask for. `lakehouse.start_publisher()` uses the current database. |
+| `lakehouse.cte_stats_hook`, `lakehouse.cte_pivot` and `lakehouse.cte_predicate_pushdown` on | Off: they are not needed to read, and the first changes plans of queries that read no lakehouse table. |
 | The reserved settings prefix `lakehouse.` | Not reserved. The reader's package never did, and a setting it let pass must not start to fail. |
 
 SQL is in two extensions: `lakehouse`, the reader, on every major; and
