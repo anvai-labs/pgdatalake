@@ -44,7 +44,22 @@ The workflow keeps each major's directory and the two notices files with its run
 
 ### Build provenance
 
-A manual run of the workflow with its input `attest` set signs a build provenance attestation for the three files of each major (the `attest (pg<major>)` jobs) and then verifies it (the `verify-attestations (pg<major>)` jobs). No pull request does this: both sets of jobs run only when the event is `workflow_dispatch` and the input is set, and the `attest` jobs alone hold the permissions that sign (the `verify-attestations` jobs may only read attestations). The guard keeps a pull request's run from signing by accident; it is not a barrier against someone who can push a changed workflow to this repository, and an attestation therefore says which ref and commit it was built from. No such run has been made yet, so no file has an attestation today; no manual run of this workflow has been made at all.
+With `attest` set on a manual run, the workflow signs a provenance
+attestation for each major's three files and verifies it. Both sets
+of jobs require `workflow_dispatch` and the input. Only the
+`attest (pg<major>)` jobs hold signing permissions. The
+`verify-attestations (pg<major>)` jobs can read attestations.
+This guard prevents accidental signing on pull requests. Someone
+with push access could change the workflow, so check the ref and
+commit as well as the workflow identity.
+
+On 2026-12-28 UTC the [signed run][run] on `lakehouse-dev` at
+`b81ddad925bea7795b64a27240dfc3ff3ac35a82` passed signing and
+verification for PostgreSQL 17, 18 and 19. That evidence covers
+only the files from that build. The run published no release
+or container image.
+
+[run]: https://github.com/anvai-labs/pgdatalake/actions/runs/52191898656
 
 To start one, with the GitHub CLI and the right to run workflows in this repository:
 

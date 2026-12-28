@@ -1,5 +1,52 @@
 # Lakehouse progress and release gates
 
+## Stock package provenance
+
+The December 27 [unsigned run][plain] at `a6e73563086` passed
+the quickstarts and package checks on PostgreSQL 17, 18 and 19.
+On 2026-12-28 UTC the [signed run][signed] on `lakehouse-dev` at
+`b81ddad925bea7795b64a27240dfc3ff3ac35a82` passed those checks,
+signing and verification on all three majors. The workflow checked
+the tarball, source archive and checksums against its workflow,
+ref and commit. Each verifier also rejected a different workflow,
+commit or ref and a modified tarball.
+
+These are run artifacts. The [package guide][guide] distinguishes
+their retention from the permanent public signing record. This
+build establishes neither provenance for a later commit nor a
+published release or container image. Keep the [R1 gate][trains].
+
+[plain]: https://github.com/anvai-labs/pgdatalake/actions/runs/52183812573
+[signed]: https://github.com/anvai-labs/pgdatalake/actions/runs/52191898656
+[guide]: ../../src/backend/access/lakehouse/stock/README.md#build-provenance
+[trains]: 12-roadmap.md#release-trains
+
+## Reader and planner checkpoint
+
+During active planning work, reconcile this tracker, the roadmap,
+the planning ledger and affected specs hourly and at merges or scope
+changes. Check the current branch, landed changes and receipts.
+Distinguish pending work from merged evidence. Update only stale
+entries. A check with no drift needs no commit.
+
+2026-12-28 UTC · The [stock SF10 repeat][repeat] in #700 covers
+103 files on PostgreSQL 19. On 102 the unchanged native SQL matched.
+File 1 has substitute evidence from a rewrite after the native run
+hit its cap. The receipt leaves acceptance to the owner. See the
+[roadmap check][m01] for the distinction from the earlier timings.
+
+The [PostgreSQL shadow controls][hook] in #735 and #737 reached
+the join hook with complete scalar and paired counts on local
+foreign fixtures. They leave default plans unchanged. They do
+not qualify the filtered multiway SF10 plan. Follow the
+[planning ledger][scan] for managed visibility, refresh decisions,
+remaining checks and consumer pins.
+
+[repeat]: modules/fixtures/stock-results-sf10.md#repeat-on-2026-12-27
+[m01]: 12-roadmap.md#december-27-check-on-m0-and-m1
+[hook]: modules/08d-join-cardinality.md#gate-2-shadow
+[scan]: modules/06o-portable-advice.md
+
 ## Reader crate, accepted design
 
 2026-12-22 · The F1, F2 and F5 designs are accepted.
