@@ -10,9 +10,11 @@
 #       unpack at /, the source archive of the committed HEAD, and SHA256SUMS.
 #   stock_package.sh verify <directory collect wrote>
 #       Unpack the tarball over a plain PostgreSQL image, as the README
-#       tells a user to, and create the extension there. It reads only that
-#       directory and the base image pg-images names for the major in the
-#       tarball's name (and, for 19, the Dockerfile's default, to compare).
+#       tells a user to, and create the extension there. For 19 also create
+#       lakehouse_managed in a second database; for 17 and 18 check that the
+#       package has none. It reads only that directory and the base image
+#       pg-images names for the major in the tarball's name (and, for 19,
+#       the Dockerfile's default, to compare).
 #   stock_package.sh notices <tarball> [<new directory>]
 #       The check collect makes: the tarball carries the notices of the
 #       third-party code the module is built from. With a directory, the two
@@ -208,6 +210,30 @@ check_notices() {
         || { echo "FAIL: the standard library notices file is empty" >&2; exit 1; }
 }
 
+# lakehouse_managed, the extension with managed tables, is in the package
+# for PostgreSQL 19 and in no other (stock/Makefile). $1 is a file of paths,
+# one a line, $2 the major and $3 what the paths are of, for the message.
+# The scripts are not counted or named: each release adds one.
+check_managed_files() {
+    controls=$(grep -cE '(^|/)lakehouse_managed\.control$' "$1" || true)
+    scripts=$(grep -cE '(^|/)lakehouse_managed--[^/]*\.sql$' "$1" || true)
+    any=$(grep -cE '(^|/)lakehouse_managed' "$1" || true)
+    if [ "$2" = 19 ]; then
+        [ "$controls" = 1 ] \
+            || { echo "FAIL: $3 for PostgreSQL 19 does not have exactly one lakehouse_managed.control" >&2; exit 1; }
+        [ "$scripts" != 0 ] \
+            || { echo "FAIL: $3 for PostgreSQL 19 has no lakehouse_managed--*.sql" >&2; exit 1; }
+    else
+        [ "$any" = 0 ] \
+            || { echo "FAIL: $3 for PostgreSQL $2 has a file of lakehouse_managed, which is for 19 alone" >&2; exit 1; }
+    fi
+}
+
+# One statement list in a database of the container verify started.
+psql_in() {
+    docker exec "$container" psql -U postgres -d "$1" -v ON_ERROR_STOP=1 -Atqc "$2"
+}
+
 case "${1:-}" in
 notices)
     require_argument "${2:-}" "notices needs a tarball"
@@ -288,6 +314,8 @@ collect)
         || { echo "FAIL: the build stage's installed files cannot be copied out" >&2; exit 1; }
     [ -n "$(find "$work/stage" -name anvai_lake_fdw.so)" ] && [ -n "$(find "$work/stage" -name lakehouse.control)" ] \
         || { echo "FAIL: the build stage did not install the module and its control file" >&2; exit 1; }
+    find "$work/stage" ! -type d > "$work/staged" || exit 1
+    check_managed_files "$work/staged" "$major" "the build stage"
     arch=$(docker inspect --format '{{.Architecture}}' anvai-lake:build) || exit 1
     os=$(docker run --rm --entrypoint sh anvai-lake:build -c '. /etc/os-release; echo "$ID$VERSION_ID"') || exit 1
     [ -n "$arch" ] && [ -n "$os" ] \
@@ -334,12 +362,23 @@ verify)
     major=$(basename "$tarball" | sed -n 's/^anvai-lake-fdw-.*-pg\([0-9][0-9]*\)-[^-]*-[^-]*\.tar\.gz$/\1/p') || exit 1
     [ -n "$major" ] || { echo "FAIL: the tarball's name carries no PostgreSQL major: $tarball" >&2; exit 1; }
     base=$(pg_image "$major") || exit 1
+    work=$(mktemp -d) || exit 1
+    tar -tzf "$tarball" > "$work/members" \
+        || { echo "FAIL: the tarball cannot be listed" >&2; exit 1; }
+    check_managed_files "$work/members" "$major" "the tarball"
+    if [ "$major" = 19 ]; then
+        # the version CREATE EXTENSION must install is the one this control
+        # file names, whatever it is
+        managed=$(tar -xzOf "$tarball" "$(grep -E '(^|/)lakehouse_managed\.control$' "$work/members")" |
+                  sed -n "s/^default_version *= *'\([^']*\)'.*/\1/p") || exit 1
+        [ -n "$managed" ] \
+            || { echo "FAIL: the tarball's lakehouse_managed.control names no default_version" >&2; exit 1; }
+    fi
     container=$(docker run -d -e POSTGRES_PASSWORD=verify-password "$base") \
         || { echo "FAIL: the plain PostgreSQL image cannot be started" >&2; exit 1; }
     docker cp "$tarball" "$container:/tmp/package.tar.gz" \
         || { echo "FAIL: the tarball cannot be copied into the container" >&2; exit 1; }
     mode=$(docker exec "$container" stat -c %a /) || exit 1
-    work=$(mktemp -d) || exit 1
     dated=$(member_times "$tarball") \
         || { echo "FAIL: the tarball's member dates cannot be read" >&2; exit 1; }
     [ "$(printf '%s\n' "$dated" | grep -c .)" = 1 ] && [ "$dated" -gt 1500000000 ] \
@@ -354,8 +393,6 @@ verify)
     [ "$mode_after" = "$mode" ] \
         || { echo "FAIL: unpacking the tarball changed the mode of /" >&2; exit 1; }
     # every unpacked file carries the date its member has
-    tar -tzf "$tarball" > "$work/members" \
-        || { echo "FAIL: the tarball cannot be listed" >&2; exit 1; }
     grep -v '/$' "$work/members" | sed 's|^|/|' > "$work/files"
     [ -s "$work/files" ] || { echo "FAIL: the tarball lists no file" >&2; exit 1; }
     docker cp "$work/files" "$container:/tmp/package.files" || exit 1
@@ -381,7 +418,43 @@ verify)
     running=$(docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -Atqc "SELECT current_setting('server_version_num')") || exit 1
     [ "$((running / 10000))" = "$major" ] \
         || { echo "FAIL: the plain image runs PostgreSQL $((running / 10000)), the tarball is for $major" >&2; exit 1; }
-    echo "package verify: unpacked over $base as a user would, / unchanged, extension 0.1-fdw created on PostgreSQL $running OK"
+    if [ "$major" = 19 ]; then
+        # The managed script (stock/managed_sql.py writes it from the
+        # distribution's) creates the table access method "lakehouse" and
+        # event triggers on sql_drop. The database above has the reader
+        # alone: it must have neither. No server setting is changed: the
+        # library is not preloaded here.
+        [ "$(psql_in postgres "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'")" = 0 ] \
+            || { echo "FAIL: the database with the reader alone has the access method lakehouse, or cannot be asked" >&2; exit 1; }
+        [ "$(psql_in postgres "SELECT count(*) FROM pg_event_trigger")" = 0 ] \
+            || { echo "FAIL: the database with the reader alone has an event trigger, or cannot be asked" >&2; exit 1; }
+        psql_in postgres "CREATE DATABASE lakehouse_managed_check" \
+            || { echo "FAIL: the second database cannot be created" >&2; exit 1; }
+        found=$(psql_in lakehouse_managed_check "CREATE EXTENSION lakehouse_managed CASCADE;
+            SELECT extversion FROM pg_extension WHERE extname = 'lakehouse_managed'") \
+            || { echo "FAIL: lakehouse_managed cannot be created from the unpacked package" >&2; exit 1; }
+        [ "$found" = "$managed" ] \
+            || { echo "FAIL: lakehouse_managed was created at version '$found', its control file names $managed" >&2; exit 1; }
+        [ "$(psql_in lakehouse_managed_check "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'")" = "$version" ] \
+            || { echo "FAIL: CASCADE did not create the reader's extension at $version in the second database" >&2; exit 1; }
+        member="JOIN pg_depend d ON d.objid = o.oid AND d.deptype = 'e' AND d.refclassid = 'pg_extension'::regclass
+            JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'lakehouse_managed'"
+        [ "$(psql_in lakehouse_managed_check "SELECT count(*) FROM pg_am o $member
+            WHERE d.classid = 'pg_am'::regclass AND o.amname = 'lakehouse' AND o.amtype = 't'")" = 1 ] \
+            || { echo "FAIL: lakehouse_managed did not create the table access method lakehouse" >&2; exit 1; }
+        triggers=$(psql_in lakehouse_managed_check "SELECT count(*) FROM pg_event_trigger o $member
+            WHERE d.classid = 'pg_event_trigger'::regclass AND o.evtevent = 'sql_drop'") \
+            || { echo "FAIL: the event triggers of the second database cannot be read" >&2; exit 1; }
+        case "$triggers" in
+        ''|0|*[!0-9]*) echo "FAIL: lakehouse_managed created no event trigger on sql_drop" >&2; exit 1 ;;
+        esac
+        also="; lakehouse_managed $managed created with CASCADE in a second database, with the reader, the table access method lakehouse and $triggers event trigger(s) on sql_drop; the first database, with the reader alone, has no such access method and no event trigger"
+    else
+        [ "$(psql_in postgres "SELECT count(*) FROM pg_available_extensions WHERE name = 'lakehouse_managed'")" = 0 ] \
+            || { echo "FAIL: PostgreSQL $major offers lakehouse_managed after unpacking, or cannot be asked" >&2; exit 1; }
+        also="; the package has no lakehouse_managed file and the server offers no such extension"
+    fi
+    echo "package verify: unpacked over $base as a user would, / unchanged, extension 0.1-fdw created on PostgreSQL $running$also OK"
     ;;
 *)
     echo "usage: $0 smoke | collect <new directory> <version label> | verify <directory> | notices <tarball> [<new directory>] | compose-env <major> | majors" >&2
