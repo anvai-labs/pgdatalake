@@ -166,6 +166,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# With an EXIT trap, macOS sh can print a missing-argument diagnostic
+# for ${2:?message} and still return success. Fail explicitly instead.
+require_argument() {
+    [ -n "$1" ] || { echo "FAIL: $2" >&2; exit 1; }
+}
+
 # RULES §9: no artifact without the notices of the code it is built from.
 # Both files, once each in the extension's documentation directory; the
 # crate list has as many entries as its first line says.
@@ -204,10 +210,12 @@ check_notices() {
 
 case "${1:-}" in
 notices)
-    check_notices "${2:?notices needs a tarball}" "${3:-}"
+    require_argument "${2:-}" "notices needs a tarball"
+    check_notices "$2" "${3:-}"
     ;;
 compose-env)
-    major=${2:?compose-env needs a PostgreSQL major}
+    require_argument "${2:-}" "compose-env needs a PostgreSQL major"
+    major=$2
     image=$(pg_image "$major") || exit 1
     mount=$(pgdata_mount "$major") || exit 1
     echo "PG_IMAGE=$image"
@@ -260,8 +268,10 @@ smoke)
     echo "quickstart smoke: $after rows through PostgreSQL $major ($running); the catalog shows one new snapshot with 1000 added rows OK"
     ;;
 collect)
-    out=${2:?collect needs a new directory}
-    label=${3:?collect needs a version label}
+    require_argument "${2:-}" "collect needs a new directory"
+    out=$2
+    require_argument "${3:-}" "collect needs a version label"
+    label=$3
     major=${STOCK_PG_MAJOR:-19}
     base=$(pg_image "$major") || exit 1
     mkdir "$out" || exit 1
@@ -312,7 +322,8 @@ collect)
     ls -l "$out"
     ;;
 verify)
-    out=${2:?verify needs the directory collect wrote}
+    require_argument "${2:-}" "verify needs the directory collect wrote"
+    out=$2
     (cd "$out" && sha256sum -c --strict SHA256SUMS >/dev/null) \
         || { echo "FAIL: $out does not match its SHA256SUMS" >&2; exit 1; }
     tarball=$(ls "$out"/anvai-lake-fdw-*.tar.gz) \

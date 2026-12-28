@@ -114,6 +114,13 @@ boundary is the `attest` job's permissions and the event guard as GitHub
 enforces them, and no test here shows how GitHub reads or enforces a
 workflow; the loader is the test's own. Its docstring lists what is known
 not to be covered, the jobs that build among them.
+The same shell matrix in `scripts/test_stock_package.py` checks
+required arguments to `compose-env`, `notices`, `collect` and `verify`.
+For an absent or empty argument require a nonzero status, a diagnostic
+on standard error and no standard output. With a cleanup trap the
+macOS system shell can report a missing value yet return success.
+The helper checks these arguments explicitly.
+
 Pull requests skip signing. The [manual checks][pkg] cover a
 specific unsigned run and a separate signed build on each major.
 The workflow pins third-party images by digest, including the
