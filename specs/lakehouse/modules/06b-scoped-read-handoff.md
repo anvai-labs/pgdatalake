@@ -19,6 +19,54 @@ Whole objects and ranges cached from a network store are reusable within one ope
 
 The 2026-11-27 foundation audit restored handle scope in the shared storage layer. A loopback S3 provider test warms an object and a range, observes two hits from a clone, then returns HTTP 403 on both reads from a fresh handle using the same credentials. The test records four HTTP requests and seven fetched bytes. The bound server pilot below adds a SQL fixture that warms two roots in one backend and checks both a database-side refusal and a fresh storage authorization failure. [Cache provider test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs)
 
+## Catalog and storage routes
+
+A catalog can return the expected table and snapshot while a client
+cannot open the manifest list. For example, a warehouse can advertise
+a storage host known only inside the service network. Diagnose this
+from the environment that runs the scan, including worker containers.
+
+1. Check the catalog route, table UUID, schema and requested snapshot.
+   Distinguish catalog discovery from the configuration returned with
+   a table. Record the source of the effective storage endpoint.
+2. Check name resolution, port, TLS and signing region for the storage
+   route. A client using remote signing still needs to reach storage
+   for object reads. Use a warehouse endpoint reachable from the
+   intended clients, or configure an approved route before signing
+   where the client supports it. Preserve the approved table root.
+3. Read a known nonempty projection at that pin. Observe the object
+   requests for the manifests and data, accounting for caches. A
+   metadata count can skip data entirely. Check the typed rows against
+   an independent reference. Repeat in each client with its own grant.
+   Keep credentials, signed URLs and private routes out of receipts.
+
+### Where each client gets its route
+
+- The ordinary PostgreSQL REST reader merges catalog configuration
+  defaults, then overrides, then explicit client settings. The
+  server's `s3_endpoint` wins over the catalog configuration. The
+  ordinary load in `table_reader.rs` builds storage options from
+  that merged configuration without applying the table response's
+  `s3.endpoint`.
+- The [bound server](#bound-server-pilot) and the Rust
+  [published reader][rust] use enrolled catalog and storage routes.
+  Keep the configured endpoint even when the table response advertises
+  another. The [scoped fixture][scope] exercises conflicting routes.
+- The project's embedded Python `scan_s3` binding takes an endpoint,
+  region and credentials. The host supplies a metadata resolver. A
+  separate PyIceberg client using a REST signer can have different
+  routing and authorization. Check each client separately.
+
+For the bound PostgreSQL, Rust and embedded Python S3 readers, use
+an HTTPS storage origin without a path beyond
+`/`. The HTTP exception requires a literal loopback IP address.
+A shared result requires agreement on the admitted table, snapshot,
+projection and visible rows. Each deployment must still verify its
+own route and access.
+
+[rust]: 02d-embedded-published-reader.md#owned-visible-batches-in-rust
+[scope]: ../../../src/test/lakehouse/fixtures/scoped-read-check.py
+
 ## Bound server pilot
 
 The v2 REST and S3 pilot accepts four additional foreign **server** options. Use `expected_table_uuid` for the canonical lowercase table UUID, `storage_root` for the exact canonical `s3://bucket/table-directory`, `catalog_prefix` for the approved REST route prefix (an explicit empty string selects the unprefixed route), and `s3_region` for the signing region. If any of these options is set, the server requires all four plus its configured `endpoint`, `warehouse` and `s3_endpoint`. The effective PostgreSQL role supplies both static S3 credentials through its user mapping. An attachment supplies the exact snapshot ID through `snapshot_id` or a native exact selector. Existing servers without these options keep their previous behavior.
