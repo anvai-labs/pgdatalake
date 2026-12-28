@@ -12,6 +12,7 @@ use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, TableMetadata
 
 mod ancestry;
 pub(crate) mod pending;
+pub mod refresh;
 
 pub use ancestry::{ManagedAncestry, ManagedCatalogObservation};
 pub use pending::{PendingHeadAttempt, SealedPendingMember};

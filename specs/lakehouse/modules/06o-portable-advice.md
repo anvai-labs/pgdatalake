@@ -126,9 +126,55 @@ from estimates. Do not weaken the assertion or count a retry as a fix.
 
 [g2]: 08d-join-cardinality.md#gate-2-shadow
 
+### Managed refresh shadow
+
+**2026-12-28 UTC · Local check.** Use one summary of unfiltered
+integer key pairs on one managed append input. Recheck each input
+separately before considering any join. The Rust adapter calls
+the existing compatible-pin selector. The [controller][choice]
+compares eligible options. Neither calls a planner or opens a file.
+
+- Require a complete v1 observation of the published scope and
+  an independently verified current target. The caller certifies
+  authorization, field mapping, data and delete coverage, pin
+  holds and the statement ledger. Require two distinct integer
+  fields in a unique current schema and the same explicit snapshot
+  schema ID. Unknown or present private writes stop the comparison.
+- The base scope covers the published component only. Bind it to
+  the managed lineage and selected pin. Require exactly one seal
+  per selected overlay segment, with positive row count and the
+  payload digest supplied by the host. Limit visible segments to
+  16,384. Also bound the total IDs in complete membership claims
+  to 16,384, counting repetitions across pins. Refuse a changed
+  seal for a common overlay segment. Within one lineage, require
+  one certified history to extend or equal the other from the
+  same anchor. Compare the two observations in append order.
+  Complete claims must agree on common pins and grow or stay
+  equal across pins, even for skipped pins. An earlier claim
+  cannot select the current cut.
+- The caller supplies a prior identity only with a complete retained
+  summary decomposed by contribution. An identity alone cannot prove
+  cache availability. A changed base scope or lineage rules out both reuse
+  and partial refresh. For a matching base, unchanged overlays permit
+  reuse. Otherwise the partial candidate removes departed segments
+  and loads newly visible ones in ascending ID order. Retain the
+  common contributions exactly once.
+
+The [test][cut-test] changes one visible segment, compares the
+resulting frequencies with the complete expected counts and checks
+a head that absorbs both segments. It uses synthetic ledger
+inputs and work counts. There is no serving caller, measured
+saving or new ABI.
+This closes the local comparison. Runtime proof of private writes,
+live refresh economics and qualification on managed queries remain
+open. The dispatch and qualification steps below remain design work.
+
+[choice]: 06l-scan-controls.md#shadow-refresh-comparison
+[cut-test]: 08d-join-cardinality.md#managed-append-control
+
 ### Future refresh and dispatch decision
 
-Design only. A query shape identifies the evidence needed for a
+A query shape identifies the evidence needed for a
 decision, such as the joint distribution of two keys under a filter.
 The host identifies the decision and supplies scope. The
 [read controller](06l-scan-controls.md) keeps preferences, constraints,
@@ -284,6 +330,9 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-28. Allow a local managed cut comparison. The earlier
+foreign controls covered neither the ledger nor the overlay.
 
 2026-12-27. Replace the scalar-only boundary with the one
 authorized composite check. Marginal frequencies do not identify

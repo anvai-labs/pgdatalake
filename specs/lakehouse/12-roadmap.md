@@ -241,6 +241,18 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-28 UTC · Managed refresh shadow.** The owner authorized
+one local [managed comparison][refresh] after #737. Can a change in
+the staged overlay preserve the published contribution and change
+only the affected segments? Compare the resulting joint frequencies
+with a recount. Check refusals and a deterministic work comparison
+on the same inputs. End there, including on a documented refusal.
+No live collection, serving integration, scheduler, grouped work
+or external engine restart. R1 and R2 gates are unchanged.
+
+[refresh]: modules/06o-portable-advice.md#managed-refresh-shadow
+
+
 **2026-12-27 · One bounded PostgreSQL observation.** Can the
 [gate 2 hook][g2] report complete two-column equality counts
 without changing the plan or adding reads during planning?
@@ -571,6 +583,9 @@ require the other stock checks and release artifacts.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-28. Allow the managed comparison after the foreign-only
+observation closed. A foreign pin cannot test staged membership.
 
 2026-12-27. Replace the open-ended observation in #735 with one
 comparison. Scalar counts cannot establish joint overlap. Retain
