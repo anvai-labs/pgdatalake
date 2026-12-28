@@ -205,6 +205,19 @@ bounded offline checks.
    cardinality correction. Compare bounded range concurrency on identical
    row-group coverage to isolate its latency benefit and verify request cost.
 
+### Managed append control
+
+**2026-12-28 UTC.** The [bounded shadow][managed-refresh] uses
+the managed ancestry fixture in the core. Run the Rust library
+test `refresh_checks_the_statement_cut_before_comparing_work`
+and the planning crate's `refresh` integration test. The first
+replays two integer fields over statement cuts. The second
+checks the horizon, peak memory, exact ties, uncertainty and
+conflicting resource preferences. These controls qualify no
+planner change. Keep the deployment gates below.
+
+[managed-refresh]: 06o-portable-advice.md#managed-refresh-shadow
+
 ### Gate 2 shadow
 
 **2026-12-27 · Owner decision and stop rule.** #735 tested the
@@ -653,6 +666,9 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. Add a local managed control because a staged
+segment can change under the same published pin.
 
 2026-12-27. Bound #735 to the scalar control and one composite
 comparison. The scalar path alone cannot test the joint evidence

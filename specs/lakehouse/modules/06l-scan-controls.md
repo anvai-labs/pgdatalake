@@ -223,6 +223,32 @@ This measures published data columns before pruning. It excludes
 footer reads, extra fields required by deletes, range coalescing and
 cache effects. Leave fetched bytes, repeat work and host costs alone.
 
+### Shadow refresh comparison
+
+The dependency-free `anvai-io-plan` refresh module compares physical
+work on a host-supplied horizon. It never chooses a SQL path.
+The host admits reuse for identical evidence, partial refresh with
+verified reusable parts, or neither. Always compare a full rebuild
+when it fits the peak byte limit. A known over-budget option drops
+out. Unknown peaks on eligible options prevent a choice.
+
+Use the existing `work` totals for requests, fetched bytes and decoded
+rows. Include setup, validation and downstream work in the profiles.
+Peak memory is a separate constraint. The baseline is the host's
+existing behavior and needs no new grant. Ignore unused repeat costs
+for a single use. No positive horizon, unknown required work or
+overflow means abstain.
+
+Choose a candidate only if it costs no more in all three dimensions
+than every feasible alternative and beats the baseline in at least
+one without worsening another. Prefer reuse or partial refresh on
+an exact tie with rebuilding. A tie with the baseline or a tradeoff
+keeps host behavior. This shadow rule predicts neither time nor price.
+The [managed adapter][managed-shadow] supplies eligibility. No
+preference wire or tile assignment changes.
+
+[managed-shadow]: 06o-portable-advice.md#managed-refresh-shadow
+
 ## Expose intent through a single controller contract
 
 Preserve the [06e ownership and override order](06e-lake-io-transition.md#control-ownership-across-hosts).
@@ -531,6 +557,9 @@ ceilings, create a persistent wire format for plans or alter a file
 tile's identity. These remain separate qualification gates.
 
 ## Superseded
+
+2026-12-28. Test one physical comparison in isolation because
+the earlier gate did not compare refresh alternatives.
 
 2026-12-21 · The design-only statement “This document adds no runtime
 flag, wire type or service” preceded the v1 preference record. The
