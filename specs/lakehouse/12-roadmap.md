@@ -241,6 +241,14 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 
 ### Frozen tracks
 
+**2026-12-28 UTC · Managed replay.** The owner authorized one
+untimed local [replay][arrival] after #740. Check the selected
+partial refresh against a full recount at three worker counts and
+all six delivery orders. Close after this fixture. No live data,
+scheduler, serving change or external adapter work follows.
+
+[arrival]: modules/06o-portable-advice.md#managed-refresh-replay
+
 **2026-12-28 UTC · Managed refresh shadow.** The owner authorized
 one local [managed comparison][refresh] after #737. Can a change in
 the staged overlay preserve the published contribution and change
@@ -583,6 +591,9 @@ require the other stock checks and release artifacts.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-28. Extend the stop after #740 by one test. A single
+loaded segment cannot expose a delivery order error.
 
 2026-12-28. Allow the managed comparison after the foreign-only
 observation closed. A foreign pin cannot test staged membership.

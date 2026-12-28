@@ -172,6 +172,21 @@ open. The dispatch and qualification steps below remain design work.
 [choice]: 06l-scan-controls.md#shadow-refresh-comparison
 [cut-test]: 08d-join-cardinality.md#managed-append-control
 
+### Managed refresh replay
+
+**2026-12-28 UTC · One local replay.** Use the [append control][cut-test]
+with one retained segment, one departure and three arrivals under the
+same published base. Compare the whole key-pair frequency map with a
+fresh count of the base and current visible rows. Require the exact
+remove and load lists before applying the change. Reject missing,
+duplicate or unexpected contributions.
+
+Keep the work profiles fixed. The test varies the worker count
+after eligibility and scoring. It replays delivery orders explicitly
+after joining the workers. This checks accounting under reordered
+delivery. It does not exercise a live queue, cancellation, retention
+lifetime or budget enforcement. The dispatch design below stays open.
+
 ### Future refresh and dispatch decision
 
 A query shape identifies the evidence needed for a
@@ -330,6 +345,9 @@ SQL identities. This guards the baseline for step 3. Gate 4 remains open.
   cancellation, unsupported capabilities and retained batches.
 
 ## Superseded
+
+2026-12-28. Allow one untimed replay after the managed check to
+exercise completion order without starting scheduler work.
 
 2026-12-28. Allow a local managed cut comparison. The earlier
 foreign controls covered neither the ledger nor the overlay.
