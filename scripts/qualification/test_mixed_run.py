@@ -1,8 +1,14 @@
 """Unit tests for the pure parts of the R2 mixed run. No server is needed."""
 
 import json
+import os
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+
+import mixed_run
 
 from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
                        WATCHED, checksum, expected_checks, judge_errors,
@@ -11,6 +17,8 @@ from mixed_run import (CHECKSUM_SQL, DOES_NOT_SHOW, REWRITE_RETRYABLE, STRIDE,
                        judge_row_check, judge_rows, key, ledger_ceiling,
                        memory_report, parse_writers, process_report, quarters,
                        refusals, side_of, sqlstate_of, table_of, verdicts)
+from mixed_run import (LOCAL_PREFIX, RECORD, WRONG_SQL, Sql, judge_threads,
+                       run_ddl, run_guarded, verdict_parts)
 from mixed_run import (extension_refusal, extensions_of, judge_manifests,
                        lake_counts, manifest_bound, manifest_report,
                        read_lake_patiently, rewrite_statement, store_properties,
@@ -687,6 +695,137 @@ class Windows(unittest.TestCase):
     def test_a_fall_is_negative(self):
         out = ages_by_window([(1, 5.0), (50, 9.0)], [(0, 2)], 0)
         self.assertEqual(out["rise_s"], -4.0)
+
+
+class RunObjects(unittest.TestCase):
+    def test_the_record_trigger_copies_published_rows_of_the_run_s_tables_alone(self):
+        sql = run_ddl("http://c", "w", "http://s", "k", "p")
+        self.assertIn(f"CREATE TRIGGER {RECORD} AFTER DELETE ON\n"
+                      "                lakehouse.lakehouse_delta_segments\n"
+                      "                FOR EACH ROW WHEN (OLD.published) EXECUTE FUNCTION"
+                      f" public.{RECORD}();", sql)
+        self.assertIn("IF OLD.relid IN (SELECT c.oid FROM pg_catalog.pg_class c\n"
+                      "                                  WHERE c.relnamespace ="
+                      " 'public'::regnamespace\n"
+                      f"                                    AND c.relname LIKE '{LOCAL_PREFIX}%')"
+                      " THEN", sql)
+        self.assertIn(f"INSERT INTO public.{RECORD} VALUES (OLD.relid,\n"
+                      "                        OLD.published_snapshot_id, OLD.staged_at,"
+                      " OLD.row_count);", sql)
+        self.assertIn("CREATE USER MAPPING FOR CURRENT_USER SERVER mixrun_srv\n"
+                      "                OPTIONS (s3_access_key 'k',\n"
+                      "                         s3_secret_key 'p');", sql)
+        self.assertEqual(sql.count("CREATE "), 6)
+        self.assertNotIn("DROP", sql)
+        self.assertNotIn("ALTER", sql)
+
+    def test_the_wrong_value_count_names_the_run_s_value(self):
+        self.assertEqual(WRONG_SQL,
+                         "count(*) FILTER (WHERE val IS DISTINCT FROM 'mix-' || id)")
+
+
+class ThreadTests(unittest.TestCase):
+    def test_nothing_ended_early_and_nothing_alive_passes(self):
+        self.assertEqual(judge_threads([], []), [])
+
+    def test_a_thread_that_ended_early_or_stayed_alive_fails(self):
+        self.assertEqual(
+            judge_threads(["checker: ValueError: bad"], ["sampler"]),
+            ["a thread of the run ended early: checker: ValueError: bad",
+             "the sampler thread was still running at the verdict"])
+
+    def test_an_exception_is_recorded_under_the_thread_s_name(self):
+        ended, lock = [], threading.Lock()
+
+        def body():
+            raise RuntimeError("boom")
+        run_guarded(body, "writer 0", ended, lock)
+        run_guarded(lambda: None, "writer 1", ended, lock)
+        self.assertEqual(ended, ["writer 0: RuntimeError: boom"])
+
+
+class InsertTimeout(unittest.TestCase):
+    def test_a_statement_that_is_not_answered_in_time_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            slow = os.path.join(d, "slow-psql")
+            with open(slow, "w", encoding="ascii") as f:
+                f.write("#!/bin/sh\nexec sleep 20\n")
+            os.chmod(slow, 0o755)
+            old, mixed_run.INSERT_TIMEOUT_S = mixed_run.INSERT_TIMEOUT_S, 1
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    Sql(slow, "postgres").attempt("SELECT 1")
+            finally:
+                mixed_run.INSERT_TIMEOUT_S = old
+
+
+def good_state(**changes):
+    base = {
+        "names": ["t0"], "checks": [good_check()] * 20, "finals": [good_final()],
+        "expected_checks": 20, "check_errors": 0, "per_table": {"t0": age_table()},
+        "bound_s": 90, "rewrites": [good_rewrite()], "undrained": 0,
+        "insert_errors": {}, "rewrite_errors": {}, "rewrites_given_up": 0,
+        "publish_failure_samples": 0, "publish_sqlstates": set(),
+        "sample_errors": 0, "pending": {"t0": [0, 1] * 50},
+        "ceilings": {"t0": 950}, "expected_samples": 100,
+        "manifests": {"t0": [{"at_s": 300, "manifests": 3, "manifest_bytes": 300}]},
+        "lake_counts_missing": 0, "rows_inserted": 990, "rows_planned": 1000,
+        "samples": 100, "ended": [], "alive": [],
+    }
+    return {**base, **changes}
+
+
+class WiringTests(unittest.TestCase):
+    def judged(self, state):
+        out, verdict = verdicts(verdict_parts(state))
+        return verdict, {name: v["verdict"] for name, v in out.items()}
+
+    def test_a_run_that_did_everything_passes(self):
+        verdict, judged = self.judged(good_state())
+        self.assertEqual(verdict, "PASS")
+        self.assertEqual(sorted(judged), ["declared_load", "errors", "ledger",
+                                          "manifests", "memory", "publication_age",
+                                          "rewrite", "rows", "threads"])
+        self.assertEqual(judged["memory"], "REPORTED, NOT JUDGED")
+
+    def test_each_collected_fault_fails_its_invariant(self):
+        for change, invariant in (
+                ({"check_errors": 1}, "rows"),
+                ({"expected_checks": 22}, "rows"),
+                ({"sample_errors": 1}, "errors"),
+                ({"insert_errors": {"40001": 1}}, "errors"),
+                ({"rewrites_given_up": 1}, "errors"),
+                ({"publish_failure_samples": 1}, "errors"),
+                ({"rewrite_errors": {"XX000": 1}}, "errors"),
+                ({"undrained": 1}, "rewrite"),
+                ({"lake_counts_missing": 1}, "manifests"),
+                ({"manifests": {}}, "manifests"),
+                ({"ended": ["checker: ValueError: unreadable answer"]}, "threads"),
+                ({"alive": ["checker"]}, "threads"),
+                ({"rows_inserted": 949}, "declared_load"),
+                ({"samples": 94}, "declared_load"),
+                ({"expected_samples": 106}, "ledger")):
+            with self.subTest(change=change):
+                verdict, judged = self.judged(good_state(**change))
+                self.assertEqual((verdict, judged[invariant]), ("FAIL", "FAIL"))
+
+    def test_the_faults_are_not_hidden_by_the_others_passing(self):
+        state = good_state(check_errors=1, sample_errors=1, alive=["sampler"])
+        verdict, judged = self.judged(state)
+        self.assertEqual([k for k, v in judged.items() if v == "FAIL"],
+                         ["rows", "errors", "threads"])
+
+    def test_each_table_has_the_ceiling_of_its_own_rate(self):
+        count = [{"at_s": 300, "manifests": 3, "manifest_bytes": 300}]
+        state = good_state(names=["t0", "t1"], per_table={"t0": age_table(),
+                                                          "t1": age_table()},
+                           pending={"t0": [0, 1] * 50, "t1": [0, 940] * 50},
+                           ceilings={"t0": 950, "t1": 900},
+                           rewrites=[good_rewrite(), good_rewrite(table="t1")],
+                           manifests={"t0": count, "t1": count})
+        self.assertEqual(verdict_parts(state)["ledger"],
+                         ["t1: 940 segments were pending at a sample, over the"
+                          " ceiling of 900"])
 
 
 class NotExercised(unittest.TestCase):

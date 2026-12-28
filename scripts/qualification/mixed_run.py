@@ -67,7 +67,8 @@ not show; the run passes when all pass.
 
 A run also fails when it did not do what it declares: under 95% of the
 declared rate, under 95% of the expected samples or checks, or a failed
-sample or check.
+sample or check; when a thread of the run ended with an exception or was
+still running at the verdict; and when a count of the manifests never came.
 
 The rewrite is one standalone SELECT with `dry_run => false` (the call's
 default is a dry run), pinned to `snapshot_id_resolved` of
@@ -100,7 +101,11 @@ The lake reader is this file run with --lake-keys by a Python that has
 PyIceberg and can reach the object store: --lake-python names the command
 (default: this interpreter). With the fixture stack the store's endpoint is
 the one inside the stack's network, so the command is usually a container
-run on that network with this file mounted at the same path.
+run on that network with this file mounted at the same path. The same
+command runs the file with --lake-counts at every row check. A reader that
+gives no answer is ended after ten minutes (an hour for the last read) and
+made again, twice; what it started outside its own process, a container for
+one, is then not ended by the script.
 
 It creates remote tables mixrun.t0..tN (and the namespace if absent), local
 tables mix_run_t0..tN, the wrapper mixrun_wrapper with its server, and the
@@ -147,6 +152,7 @@ REWRITE_TRIES = 5
 REWRITE_RETRY_S = 2
 LAKE_TRIES = 3
 LAKE_RETRY_S = 20
+INSERT_TIMEOUT_S = 300   # an insert or a rewrite not answered by then is an error
 # module 05d, "A bounded number of manifests": the defaults of Iceberg's writer
 MANIFEST_MERGE_COUNT = 100              # commit.manifest.min-count-to-merge
 MANIFEST_BIN_BYTES = 8 * 1024 * 1024    # commit.manifest.target-size-bytes
@@ -290,6 +296,39 @@ def extension_refusal(extensions, managed):
         return ("this database has no managed tables: on the stock package run"
                 " CREATE EXTENSION lakehouse_managed CASCADE")
     return None
+
+
+def run_ddl(catalog, warehouse, s3_endpoint, access_key, secret_key):
+    """The statements for the run's own objects, before its tables: the
+    wrapper and its server, and a record table with a trigger that copies
+    into it each ledger row the publisher has published for one of the run's
+    tables. Every object named here is one the script made."""
+    return f"""            CREATE FOREIGN DATA WRAPPER {WRAPPER}
+                HANDLER lakehouse.lakehouse_fdw_handler;
+            CREATE SERVER {SERVER} FOREIGN DATA WRAPPER {WRAPPER}
+                OPTIONS (endpoint {literal(catalog)},
+                         warehouse {literal(warehouse)},
+                         s3_endpoint {literal(s3_endpoint)});
+            CREATE USER MAPPING FOR CURRENT_USER SERVER {SERVER}
+                OPTIONS (s3_access_key {literal(access_key)},
+                         s3_secret_key {literal(secret_key)});
+            CREATE TABLE public.{RECORD} (relid oid, snapshot_id bigint,
+                staged_at timestamptz, row_count bigint,
+                publish_started timestamptz DEFAULT now());
+            CREATE FUNCTION public.{RECORD}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF OLD.relid IN (SELECT c.oid FROM pg_catalog.pg_class c
+                                  WHERE c.relnamespace = 'public'::regnamespace
+                                    AND c.relname LIKE '{LOCAL_PREFIX}%') THEN
+                    INSERT INTO public.{RECORD} VALUES (OLD.relid,
+                        OLD.published_snapshot_id, OLD.staged_at, OLD.row_count);
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER {RECORD} AFTER DELETE ON
+                lakehouse.lakehouse_delta_segments
+                FOR EACH ROW WHEN (OLD.published) EXECUTE FUNCTION public.{RECORD}();
+"""
 
 
 def table_ddl(relation, remote, server, delay_s):
@@ -869,6 +908,57 @@ def judge_manifests(counts, tables, failures):
     return out
 
 
+def run_guarded(body, name, ended, lock):
+    """Runs a thread's body. An exception it lets out is written to `ended`
+    under its name, so that the run fails and says why."""
+    try:
+        body()
+    except Exception as err:                       # a thread must not end unmarked
+        with lock:
+            ended.append(f"{name}: {type(err).__name__}: {err}")
+
+
+def judge_threads(ended, alive):
+    """Why the other verdicts may stand on nothing: a thread of the run that
+    ended with an exception, or one still running when the verdict is made.
+
+    ended: what run_guarded wrote; alive: the names of those still running."""
+    return ([f"a thread of the run ended early: {text}" for text in ended]
+            + [f"the {name} thread was still running at the verdict"
+               for name in alive])
+
+
+def verdict_parts(state):
+    """{invariant: reasons or None} from what the run collected; None marks
+    one that only reports. The threads invariant and the declared load have
+    no entry in DOES_NOT_SHOW: they say whether the run was made at all."""
+    names = state["names"]
+    return {
+        "rows": judge_rows(state["checks"], state["finals"],
+                           state["expected_checks"], state["check_errors"]),
+        "publication_age": judge_publication_age(state["per_table"],
+                                                 state["bound_s"]),
+        "rewrite": judge_rewrites(state["rewrites"], names, state["undrained"]),
+        "errors": judge_errors({
+            "insert_errors": state["insert_errors"],
+            "rewrite_errors": state["rewrite_errors"],
+            "rewrites_given_up": state["rewrites_given_up"],
+            "publish_failure_samples": state["publish_failure_samples"],
+            "publish_sqlstates": state["publish_sqlstates"],
+            "sample_errors": state["sample_errors"]}),
+        "ledger": sum((judge_ledger({name: state["pending"][name]},
+                                    state["ceilings"][name],
+                                    state["expected_samples"])
+                       for name in names), []),
+        "manifests": judge_manifests(state["manifests"], names,
+                                     state["lake_counts_missing"]),
+        "threads": judge_threads(state["ended"], state["alive"]),
+        "memory": None,
+        "declared_load": judge_load(state["rows_inserted"], state["rows_planned"],
+                                    state["samples"], state["expected_samples"]),
+    }
+
+
 def manifest_report(counts):
     """Per table: its counts, the most manifests among them, when, and the
     bound at that count."""
@@ -895,10 +985,12 @@ class Sql(Psql):
     """The drill's psql runner, with the SQLSTATE of a failure."""
 
     def attempt(self, sql):
-        """(output, None) or (None, sqlstate) of one statement."""
+        """(output, None) or (None, sqlstate) of one statement. Raises
+        subprocess.TimeoutExpired when it is not answered in INSERT_TIMEOUT_S."""
         done = subprocess.run(
             self.base + ["-tAq", "-v", "VERBOSITY=sqlstate", "-f", "-"],
-            input=sql, text=True, capture_output=True, env=self.env)
+            input=sql, text=True, capture_output=True, env=self.env,
+            timeout=INSERT_TIMEOUT_S)
         if done.returncode == 0:
             return done.stdout.strip(), None
         return None, sqlstate_of(done.stderr)
@@ -1085,8 +1177,8 @@ def main(argv=None):
                          if table_of(w, args.tables) == i]
                   for i, name in enumerate(names)}
     per_table_rate = {name: args.rate * len(ws) for name, ws in writers_of.items()}
-    ceiling = ledger_ceiling(max(per_table_rate.values()), bound_s,
-                             args.sample_interval)
+    ceilings = {name: ledger_ceiling(rate, bound_s, args.sample_interval)
+                for name, rate in per_table_rate.items()}
     properties = {"type": "rest", "uri": args.catalog, "warehouse": args.warehouse,
                   "s3.endpoint": args.s3, "s3.access-key-id": args.s3_access_key,
                   "s3.secret-access-key": args.s3_secret_key}
@@ -1111,32 +1203,8 @@ def main(argv=None):
                              f" tables (manifests): {err}")
         if sorted(empty) != sorted(names) or any(s["rows"] for s in empty.values()):
             raise SystemExit("the lake reader did not return the new tables empty")
-        ddl = [f"""
-            CREATE FOREIGN DATA WRAPPER {WRAPPER}
-                HANDLER lakehouse.lakehouse_fdw_handler;
-            CREATE SERVER {SERVER} FOREIGN DATA WRAPPER {WRAPPER}
-                OPTIONS (endpoint {literal(args.catalog)},
-                         warehouse {literal(args.warehouse)},
-                         s3_endpoint {literal(args.s3)});
-            CREATE USER MAPPING FOR CURRENT_USER SERVER {SERVER}
-                OPTIONS (s3_access_key {literal(args.s3_access_key)},
-                         s3_secret_key {literal(args.s3_secret_key)});
-            CREATE TABLE public.{RECORD} (relid oid, snapshot_id bigint,
-                staged_at timestamptz, row_count bigint,
-                publish_started timestamptz DEFAULT now());
-            CREATE FUNCTION public.{RECORD}() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-                IF OLD.relid IN (SELECT c.oid FROM pg_catalog.pg_class c
-                                  WHERE c.relnamespace = 'public'::regnamespace
-                                    AND c.relname LIKE '{LOCAL_PREFIX}%') THEN
-                    INSERT INTO public.{RECORD} VALUES (OLD.relid,
-                        OLD.published_snapshot_id, OLD.staged_at, OLD.row_count);
-                END IF;
-                RETURN NULL;
-            END $$;
-            CREATE TRIGGER {RECORD} AFTER DELETE ON lakehouse.lakehouse_delta_segments
-                FOR EACH ROW WHEN (OLD.published) EXECUTE FUNCTION public.{RECORD}();
-        """]
+        ddl = [run_ddl(args.catalog, args.warehouse, args.s3,
+                        args.s3_access_key, args.s3_secret_key)]
         for name in names:
             ddl.append(table_ddl(local[name], f"{NAMESPACE}.{name}", SERVER, args.delay))
         db.run("".join(ddl))
@@ -1163,7 +1231,8 @@ def main(argv=None):
         no_base, windows = [], {name: [] for name in names}
         counters = {"rewrites_given_up": 0, "undrained": 0, "sample_errors": 0,
                     "check_errors": 0, "publish_failure_samples": 0,
-                    "process_samples": 0, "samples": 0, "lake_count_errors": 0}
+                    "process_samples": 0, "samples": 0, "lake_counts_missing": 0,
+                    "lake_counts_retried": 0, "lake_count_seconds_max": 0.0}
         publish_sqlstates, process_counts = set(), {}
         pending = {name: [] for name in names}
         pending_bytes = {name: [] for name in names}
@@ -1194,8 +1263,11 @@ def main(argv=None):
                 with lock:
                     begun[w] = n + 1
                 last = time.monotonic()
-                _, state = db.attempt(f"INSERT INTO {local[name]} VALUES"
-                                      f" ({key(w, n)}, 'mix-{key(w, n)}')")
+                try:
+                    _, state = db.attempt(f"INSERT INTO {local[name]} VALUES"
+                                          f" ({key(w, n)}, 'mix-{key(w, n)}')")
+                except subprocess.TimeoutExpired:
+                    state = "timeout"
                 with lock:
                     if state is None:
                         acked[w] = n + 1
@@ -1278,27 +1350,38 @@ def main(argv=None):
                         out = db.value(
                             WRITERS_SQL.format(table=local[name]) + ";"
                             f" SELECT {WRONG_SQL} FROM {local[name]}")
-                    except subprocess.CalledProcessError:
-                        counters["check_errors"] += 1
+                        with lock:
+                            hi = {w: begun[w] for w in writers_of[name]}
+                        lines = out.splitlines()
+                        check = {"table": name,
+                                 "writers": parse_writers("\n".join(lines[:-1])),
+                                 "bounds": {w: (lo[w], hi[w]) for w in lo},
+                                 "wrong_values": int(lines[-1])}
+                    except (subprocess.CalledProcessError, ValueError, IndexError):
+                        # an answer that cannot be read is a check that failed
+                        with lock:
+                            counters["check_errors"] += 1
                         continue
-                    with lock:
-                        hi = {w: begun[w] for w in writers_of[name]}
-                    lines = out.splitlines()
-                    checks.append({"table": name,
-                                   "writers": parse_writers("\n".join(lines[:-1])),
-                                   "bounds": {w: (lo[w], hi[w]) for w in lo},
-                                   "wrong_values": int(lines[-1])})
+                    checks.append(check)
                 # the lake reader counts the manifests of each table's current
-                # snapshot; a count that gave no answer counts against the run
+                # snapshot; a count that gives no answer is made again, and one
+                # that never came counts against the run
+                began = time.monotonic()
                 found, failed = read_lake_patiently(
                     lambda: lake_counts(lake_command, properties, names),
                     lambda text: print(text, file=sys.stderr), time.sleep,
                     "a count of the lake's manifests")
                 with lock:
-                    counters["lake_count_errors"] += failed
-                    for name, count in found.items():
-                        manifests[name].append(
-                            {"at_s": round(time.time() - started, 1), **count})
+                    counters["lake_count_seconds_max"] = max(
+                        counters["lake_count_seconds_max"],
+                        round(time.monotonic() - began, 1))
+                    if found:
+                        counters["lake_counts_retried"] += failed
+                        for name, count in found.items():
+                            manifests[name].append(
+                                {"at_s": round(time.time() - started, 1), **count})
+                    else:
+                        counters["lake_counts_missing"] += 1
                 write_progress()
                 next_at += args.check_interval
 
@@ -1347,7 +1430,10 @@ def main(argv=None):
                     began, t = time.time(), time.monotonic()
                     # a plain standalone SELECT, never in a transaction block;
                     # dry_run defaults to true
-                    out, state = db.attempt(rewrite_statement(local[name], pin))
+                    try:
+                        out, state = db.attempt(rewrite_statement(local[name], pin))
+                    except subprocess.TimeoutExpired:
+                        out, state = None, "timeout"
                     seconds = time.monotonic() - t
                     with lock:
                         windows[name].append((began, began + seconds))
@@ -1388,13 +1474,22 @@ def main(argv=None):
                 turn += 1
                 next_at += step
 
-        threads = [threading.Thread(target=writer, args=(w,), daemon=True)
-                   for w in range(args.writers)]
-        others = [threading.Thread(target=f, daemon=True)
-                  for f in (sampler, checker, maintainer)]
-        for t in threads + others:
+        # what a thread's body is, by name: a thread that ends with an
+        # exception, or is alive at the verdict, fails the run
+        jobs = [(f"writer {w}", (lambda w=w: writer(w)))
+                for w in range(args.writers)]
+        jobs += list(zip(("sampler", "checker", "maintainer"),
+                         (sampler, checker, maintainer)))
+        ended = []
+        spawned = [(name, threading.Thread(target=run_guarded,
+                                           args=(body, name, ended, lock),
+                                           daemon=True))
+                   for name, body in jobs]
+        writers = [t for name, t in spawned if name.startswith("writer ")]
+        others = [t for name, t in spawned if not name.startswith("writer ")]
+        for _, t in spawned:
             t.start()
-        for t in threads:
+        for t in writers:
             t.join()
         stop.set()
         insert_seconds = time.monotonic() - t0
@@ -1413,14 +1508,19 @@ def main(argv=None):
         lake, lake_failures = read_lake_patiently(
             lambda: read_lake(lake_command, properties, names),
             lambda text: print(text, file=sys.stderr), time.sleep)
-        # the last read counted the manifests too
-        for name, side in lake.items():
-            if (isinstance(side.get("manifests"), int)
-                    and isinstance(side.get("manifest_bytes"), int)):
-                manifests[name].append(
-                    {"at_s": round(time.time() - started, 1),
-                     "manifests": side["manifests"],
-                     "manifest_bytes": side["manifest_bytes"]})
+        # the last read counted the manifests too; a table whose count is blank
+        # there, or absent, counts as one whose count never came
+        with lock:
+            for name in names:
+                side = lake.get(name) or {}
+                if (isinstance(side.get("manifests"), int)
+                        and isinstance(side.get("manifest_bytes"), int)):
+                    manifests[name].append(
+                        {"at_s": round(time.time() - started, 1),
+                         "manifests": side["manifests"],
+                         "manifest_bytes": side["manifest_bytes"]})
+                else:
+                    counters["lake_counts_missing"] += 1
         finals, per_table, timing, ledgers = [], {}, {}, {}
         for name in names:
             inserted = {w: acked[w] for w in writers_of[name]}
@@ -1480,27 +1580,26 @@ def main(argv=None):
         total_seconds = insert_seconds + drain_seconds
         expected_samples = int(total_seconds / args.sample_interval)
         planned = int(args.rate * args.duration) * args.writers
-        invariants, verdict = verdicts({
-            "rows": judge_rows(checks, finals,
-                               expected_checks(args.duration, args.check_interval,
+        alive = [name for name, t in spawned if t.is_alive()]
+        state = {
+            "names": names, "checks": checks, "finals": finals,
+            "expected_checks": expected_checks(args.duration, args.check_interval,
                                                len(names)),
-                               counters["check_errors"]),
-            "publication_age": judge_publication_age(per_table, bound_s),
-            "rewrite": judge_rewrites(rewrites, names, counters["undrained"]),
-            "errors": judge_errors({
-                "insert_errors": insert_errors, "rewrite_errors": rewrite_errors,
-                "rewrites_given_up": counters["rewrites_given_up"],
-                "publish_failure_samples": counters["publish_failure_samples"],
-                "publish_sqlstates": publish_sqlstates,
-                "sample_errors": counters["sample_errors"]}),
-            "ledger": judge_ledger(pending, ceiling, expected_samples),
-            "manifests": judge_manifests(manifests, names,
-                                         counters["lake_count_errors"]
-                                         + lake_failures),
-            "memory": None,
-            "declared_load": judge_load(sum(acked), planned, counters["samples"],
-                                        expected_samples),
-        })
+            "check_errors": counters["check_errors"], "per_table": per_table,
+            "bound_s": bound_s, "rewrites": rewrites,
+            "undrained": counters["undrained"], "insert_errors": insert_errors,
+            "rewrite_errors": rewrite_errors,
+            "rewrites_given_up": counters["rewrites_given_up"],
+            "publish_failure_samples": counters["publish_failure_samples"],
+            "publish_sqlstates": publish_sqlstates,
+            "sample_errors": counters["sample_errors"], "pending": pending,
+            "ceilings": ceilings, "expected_samples": expected_samples,
+            "manifests": manifests,
+            "lake_counts_missing": counters["lake_counts_missing"],
+            "rows_inserted": sum(acked), "rows_planned": planned,
+            "samples": counters["samples"], "ended": ended, "alive": alive,
+        }
+        invariants, verdict = verdicts(verdict_parts(state))
         receipt = {
             "run": "mixed append, publish and rewrite run (R2 gate)",
             "evidence": "local runtime against the emulator fixture stack"
@@ -1522,11 +1621,12 @@ def main(argv=None):
                          "waited_before_first_insert_s": settle_s,
                          "lock_timeout_ms": timeouts.get("lock_timeout"),
                          "statement_timeout_ms": timeouts.get("statement_timeout"),
-                         "maintenance": "lakehouse.rewrite_data_files, binpack, the"
-                                        " call's defaults; no expiry, no orphan removal"},
+                         "maintenance": "lakehouse.rewrite_data_files, binpack, with"
+                                        " dry_run => false and otherwise the call's"
+                                        " defaults; no expiry, no orphan removal"},
             "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay"
                           " if on))",
-            "ledger_ceiling_segments": ceiling,
+            "ledger_ceiling_segments": ceilings,
             "ledger_ceiling_rule": f"{PUBLISH_ALLOWANCE} * ceil({CATCH_UP} * a table's"
                                    " rate * (bound + sample interval))",
             "load": {"rows_inserted": sum(acked), "rows_planned": planned,
@@ -1550,13 +1650,17 @@ def main(argv=None):
             "lake_read_method": "PyIceberg, a scan of each remote table at its"
                                 " current snapshot, after the drain, with the store's"
                                 " own keys and not through the catalog's signer",
-            "lake_reads_without_an_answer": lake_failures,
+            "lake_last_read_retried": lake_failures,
+            "lake_last_read_came": bool(lake),
             "lake_manifests": manifest_report(manifests),
             "manifest_bound": "the default properties of Iceberg's writer: one"
                               " short of 100 in the newest bin, then two for each"
                               " 8 MB of the manifests and one less (module 05d)",
-            "lake_counts_without_an_answer": (counters["lake_count_errors"]
-                                              + lake_failures),
+            "lake_counts_missing": counters["lake_counts_missing"],
+            "lake_counts_retried": counters["lake_counts_retried"],
+            "lake_count_seconds_max": counters["lake_count_seconds_max"],
+            "threads_ended_early": ended,
+            "threads_alive_at_verdict": alive,
             "reported_not_judged": "commits per minute, segments per publish, publish"
                                    " and rewrite duration over time, snapshot count"
                                    " and load-table reply size at each rewrite,"

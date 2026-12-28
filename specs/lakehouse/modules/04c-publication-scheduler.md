@@ -661,7 +661,8 @@ the manifests, which that version did not.
 **The workload.** Writers insert one row per transaction into staged tables
 with `auto_publish` on, each writer at a declared rate, and the worker
 publishes. Each table is rewritten once per `--rewrite-interval` by
-`lakehouse.rewrite_data_files` with the call's defaults. Before a rewrite
+`lakehouse.rewrite_data_files` with `dry_run => false` and otherwise the
+call's defaults. Before a rewrite
 the script holds that table's writers and waits until the worker has
 published what is pending, because the rewrite refuses a table with a
 pending segment and takes its locks without waiting. Every setting goes
@@ -689,9 +690,10 @@ what it does not show:
   chose as that gate item's limit. A reader of its own counts them at every
   row check and at the end.
 
-Memory is sampled and reported, and the run fails when it did less than 95%
-of the rate, samples or checks it declares, or when a sample or a check
-failed.
+Memory is sampled and reported. The run fails when it did less than 95% of
+the rate, samples or checks it declares, when a sample or a check failed, and
+when a thread of the run ended with an exception or was still running when
+the verdict was made.
 
 **Running it.** The script reserves nothing. It loads a machine for its
 whole duration, so the machine is reserved first (RULES section 10.2) and
@@ -702,8 +704,8 @@ preloads the library and names the database in
 reader alone. `--lake-python` names a Python with PyIceberg that can reach
 the store: it runs the same file as the lake reader, which opens the files
 with the store's own keys and not through the catalog's signer. A last read
-or a count without an answer is made again, three times in all, and a run
-whose count never came fails.
+or a count that gives no answer is made again, three times in all. One that
+never came fails the run, and the tries are counted in the receipt.
 
 ## Acceptance cases
 
