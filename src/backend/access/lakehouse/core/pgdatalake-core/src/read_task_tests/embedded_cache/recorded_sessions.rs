@@ -460,35 +460,88 @@ fn host_runtime_drives_recorded_objects_and_keeps_grants_on_the_worker() {
 #[test]
 fn host_runtime_cancel_during_fill_releases_capacity_before_origin_replies() {
     use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
-    use std::time::Duration;
+    use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HeldFill {
+        version: u8,
+        bindings: [String; 2],
+        table_uuid: String,
+        snapshot_id: String,
+        field_ids: [i64; 2],
+        retry_keys: [i64; 5],
+    }
+
+    let json = include_str!("../../../tests/fixtures/reader-f6-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let case: HeldFill = serde_json::from_str(json).unwrap();
+    assert_eq!(case.version, 1);
+    assert_eq!(case.bindings, ["direct", "rest"]);
+    assert_eq!(case.table_uuid, UUID);
+    assert_eq!(case.snapshot_id, PIN.to_string());
+
+    // Reuse the exact manifest witness and data generations on both routes.
     let mut f = verified_fixture(false, 1 << 20);
+    assert_eq!(case.field_ids, f.fields.as_slice());
     let ranges = RangeAdmission::new(2, 1 << 20).unwrap();
     let pool = f.admission.take().unwrap().with_range_admission(&ranges);
     f.admission = Some(pool.clone());
     let host = ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
     f.runtime = Some(host.clone());
-    let (tx, rx) = std::sync::mpsc::channel();
-    f.origin.script(FIRST_PATH, Answer::Hold(tx));
-    let token = f.token.clone();
-    let release = std::thread::scope(|scope| {
-        let held = scope.spawn(|| f.read());
-        let release = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(ranges.stats().active_bytes > 0);
-        assert_eq!(pool.active_streams(), 1);
-        token.cancel();
-        assert!(matches!(
-            held.join().unwrap(),
-            Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
-        ));
-        release
-    });
-    assert_eq!(pool.active_streams(), 0);
-    assert_eq!(pool.retained_bytes(), 0);
-    assert_eq!(ranges.stats().active_requests, 0);
-    assert_eq!(ranges.stats().active_bytes, 0);
-    release.send(()).unwrap();
-    f.token = ReadCancellation::default();
-    assert_eq!(f.read().unwrap().0, [11, 12, 20, 21, 22]);
+
+    // A one-byte validation probe does not exercise a cold fill.
+    let fill = |r: &Served| {
+        r.method == Method::Get
+            && r.status == 206
+            && r.if_match.is_some()
+            && matches!(r.byte_range, Some((start, Some(end))) if start < end)
+    };
+    for binding in case.bindings {
+        let rest = binding == "rest";
+        f.rest = rest;
+        let before = f.origin.mark();
+        let (tx, rx) = mpsc::channel();
+        f.origin.script(FIRST_PATH, Answer::Hold(tx));
+        let (done, result) = mpsc::channel();
+        let release = std::thread::scope(|scope| {
+            scope.spawn(|| done.send(f.read()).unwrap());
+            let held = rx.recv_timeout(Duration::from_secs(5));
+            let active = ranges.stats().active_bytes;
+            let streams = pool.active_streams();
+            // Even on timeout cancel before unwinding. Dropping the release
+            // sender unblocks the origin before the scope joins the worker.
+            f.token.cancel();
+            let release = held.unwrap();
+            assert!(active > 0);
+            assert_eq!(streams, 1);
+            assert!(matches!(
+                result.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+            ));
+            release
+        });
+        let calls = f.origin.since(before);
+        assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
+        let held = calls.iter().find(|r| r.path == FIRST_PATH).unwrap();
+        assert!(fill(held));
+        assert!(!calls.iter().any(|r| r.path == SECOND_PATH));
+        assert_eq!(pool.active_streams(), 0);
+        assert_eq!(pool.retained_batches(), 0);
+        assert_eq!(pool.retained_bytes(), 0);
+        assert_ranges_returned(&ranges, 2);
+        release.send(()).unwrap();
+        f.token = ReadCancellation::default();
+        let before = f.origin.mark();
+        let (rows, retry) = f.read().unwrap();
+        let calls = f.origin.since(before);
+        assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
+        assert_eq!(rows, case.retry_keys);
+        for path in [FIRST_PATH, SECOND_PATH] {
+            assert!(retry.iter().any(|r| r.path == path && fill(r)));
+        }
+        assert_ranges_returned(&ranges, 2);
+    }
 }
 
 #[test]

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "bindings": ["direct", "rest"],
+  "table_uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+  "snapshot_id": "9007199254740993",
+  "field_ids": [17, 11],
+  "retry_keys": [11, 12, 20, 21, 22]
+}
