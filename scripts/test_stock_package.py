@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/stock_package.sh reads pg-images strictly.
+"""scripts/stock_package.sh checks required arguments and reads pg-images strictly.
 
 The package workflow builds and verifies the majors the script prints. A
 line the script skipped would drop a major from both sets of jobs with every
@@ -146,6 +146,25 @@ class PgImages(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0)
                     self.assertEqual(r.stdout, "")
                     self.assertIn("Dockerfile", r.stderr)
+
+    def test_missing_or_empty_required_argument_fails(self):
+        # Use an existing directory so even a missed label check cannot
+        # get past collect's mkdir.
+        cases = [
+            (["compose-env"], "compose-env needs a PostgreSQL major"),
+            (["notices"], "notices needs a tarball"),
+            (["collect"], "collect needs a new directory"),
+            (["collect", "."], "collect needs a version label"),
+            (["verify"], "verify needs the directory collect wrote"),
+        ]
+        for shell in SHELLS:
+            for prefix, message in cases:
+                for args in (prefix, [*prefix, ""]):
+                    with self.subTest(shell=shell, args=args):
+                        r = run(shell, None, *args)
+                        self.assertNotEqual(r.returncode, 0, r.stderr)
+                        self.assertEqual(r.stdout, "")
+                        self.assertIn(message, r.stderr)
 
     def test_compose_env_refuses_other_majors(self):
         for shell in SHELLS:
