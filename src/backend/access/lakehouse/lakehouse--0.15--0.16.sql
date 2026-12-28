@@ -14,33 +14,30 @@
 -- the transaction, so a worker started in the same one is missed, and one that
 -- has just failed is missed until it restarts after 30 seconds.
 --
--- A server has one publisher. Where it is another database's, the advice says
--- what naming this one instead would end. The mode is not looked at: it can
--- change later, and a direct (cow) table has no rows that wait.
+-- A server has one publisher. Where one runs for another database, the advice
+-- says what moving it would end. Where none runs, it lists all that one needs,
+-- whatever is missing. The table's mode is not looked at: it can change later,
+-- and a direct (cow) table has no rows that wait.
 CREATE FUNCTION lakehouse.warn_without_publisher() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     serves name[] := ARRAY(SELECT a.datname FROM pg_stat_activity a
                             WHERE a.backend_type = 'lakehouse publisher');
-    other text := coalesce(serves[1]::text, nullif(current_setting('lakehouse.publish_database', true), ''));
-    what text;
+    named text := nullif(current_setting('lakehouse.publish_database', true), '');
+    what text := 'No publisher runs on this server.';
     todo text;
 BEGIN
     IF current_database() = ANY (serves) THEN
         RETURN NULL;
     END IF;
-    IF serves[1] IS NULL AND current_setting('lakehouse.publisher_enabled', true) = 'off' THEN
-        what := 'lakehouse.publisher_enabled is off.';
-        todo := format('Set lakehouse.publisher_enabled = on and lakehouse.publish_database = %L, and restart the server.',
-                       current_database());
-    ELSIF other <> current_database() THEN
-        what := format('The server has one publisher, and it is for database "%s".', other);
-        todo := format('To move it here, which ends publication in "%s", set lakehouse.publish_database = %L and restart the server.',
-                       other, current_database());
+    IF serves[1] IS NOT NULL THEN
+        what := format('The server has one publisher, and it serves database "%s".', serves[1]);
+        todo := format('To move it here, which ends publication in "%s", set lakehouse.publish_database = %L, with the library in shared_preload_libraries, and restart the server.',
+                       serves[1], current_database());
     ELSE
-        what := 'The server has no publisher.';
-        todo := format('Preload the library, set lakehouse.publish_database = %L and restart the server, or start one until the next restart: SELECT lakehouse.start_publisher().',
-                       current_database());
+        todo := format('A publisher needs the library in shared_preload_libraries, lakehouse.publisher_enabled = on, lakehouse.publish_database = %L%s and a restart of the server.',
+                       current_database(),
+                       CASE WHEN named <> current_database() THEN format(' (now %L)', named) END);
     END IF;
     RAISE WARNING 'no publisher runs in database "%": rows staged in table % are not published by themselves',
         current_database(), NEW.relid::regclass

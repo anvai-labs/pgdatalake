@@ -106,8 +106,8 @@ the worker and a value can always be reset. Turning it `on` where no
 publisher runs in the database is accepted with a warning (extension 0.16):
 one worker serves one database, and before that nothing said that the rows
 would wait. It looks for the running worker, not at the settings, and does
-not refuse, because the worker may be set up later. Where the server's worker
-is for another database it names that one, since moving the worker ends
+not refuse, because the worker may be set up later. Where a worker
+runs for another database it names that one, since moving the worker ends
 publication there. It also warns for a direct (`cow`) table, which has no rows
 that wait, and in the transaction that starts the worker. The table option of
 the same name does not warn. `ALTER TABLE` checks

@@ -245,21 +245,20 @@ def crash_and_worker(pg):
     off_on = "SET ROLE clerk; SELECT lakehouse.set_table_option('staged', 'auto_publish', v) FROM unnest('{off,on}'::text[]) v"
     turned = pg.psql("reader", off_on)
     assert turned.returncode == 0 and NO_PUBLISHER not in turned.stderr, turned
+    # a name without a worker: no publisher is said to run, and the name is shown
+    pg.q("postgres", "ALTER SYSTEM SET lakehouse.publish_database = 'missing'")
+    pg.stop()
+    pg.start()
+    turned = pg.psql("reader", off_on)
+    assert "No publisher runs on this server." in turned.stderr and "= 'reader' (now 'missing')" in turned.stderr, turned
     pg.q("postgres", "ALTER SYSTEM RESET lakehouse.publish_database")
     pg.stop()
     pg.start()
     pg.is_("reader", WORKER, "none")
     turned = pg.psql("reader", off_on)
     assert turned.returncode == 0 and turned.stderr.count(NO_PUBLISHER) == 1, turned
-    assert "The server has no publisher." in turned.stderr and "start_publisher()" in turned.stderr, turned
-    pg.q("postgres", "ALTER SYSTEM SET lakehouse.publisher_enabled = off")
-    pg.stop()
-    pg.start()
-    turned = pg.psql("reader", off_on)
-    assert "HINT:  Set lakehouse.publisher_enabled = on" in turned.stderr, turned
-    pg.q("postgres", "ALTER SYSTEM RESET lakehouse.publisher_enabled")
-    pg.stop()
-    pg.start()
+    assert "No publisher runs on this server." in turned.stderr and \
+        "lakehouse.publish_database = 'reader' and a restart" in turned.stderr, turned
     pg.is_("reader", "SELECT lakehouse.start_publisher()", "t")
     pg.q("reader", "INSERT INTO staged VALUES (9002, 'started')")
     until("the started worker's publish", lambda: pg.q("reader", "SELECT max(id) FROM f_staged") == "9002")
