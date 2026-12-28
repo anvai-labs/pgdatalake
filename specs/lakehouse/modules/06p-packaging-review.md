@@ -2,7 +2,8 @@
 
 **2026-12-28 · Review for an owner decision. Nothing in it is built or shipped.**
 *(2026-12-28, later the same day: the owner decided both questions. See
-[Decision](#decision). The review below is kept as written.)*
+[Decision](#decision). A review of this module then found rows that
+said more than their sources; they are corrected in place.)*
 
 This module reviews how managed tables are to be packaged for stock
 PostgreSQL. It records what was read, what was only reported, and what
@@ -18,34 +19,41 @@ nothing and changes no other spec. Related text:
 
 2026-12-28 (UTC), owner, as relayed by the coordinating session, which
 put the two [questions](#questions-for-the-owner) of this review to the
-owner with its findings:
+owner with its findings. The option texts below are quoted as that
+session relayed them.
 
-- **(a) Two extensions on PostgreSQL 19.** `lakehouse` holds the reader.
-  A second extension, working name `lakehouse_managed`, holds the
-  managed objects. Both come in one download with one library. The
-  reason put with this option: a database that only reads is to be free
-  of the managed objects, mainly the two event triggers that run on
-  every drop in a database that has them (T5, P2). The review found
-  this a judgement, not a necessity
-  ([PostgreSQL 19 alone](#postgresql-19-alone)).
-- **(b) The reader on PostgreSQL 17 and 18 is kept, labelled as
-  secondary.** The builds and the CI stay as they are (T14). PostgreSQL
-  19 is the supported target. 17 and 18 are reader-only builds that get
-  fixes and no new features. The reasons put with this option: 17 and 18
-  do not affect the choice in (a)
-  ([step 10](#what-17-and-18-cost-under-each-layout)), and they are
-  built, packaged and tested in CI today (T14).
+**(a) Chosen: "Two extensions (Recommended)".** Its text: "`lakehouse`
+stays the small reader (12 functions); a second extension adds managed
+tables and installs with one CASCADE command. A reader database carries
+no event triggers, access method or managed catalogs, and stays that way
+through dump and restore. Costs: a second chain of update scripts whose
+generation is not designed yet, a version check between the two, and a
+fork dump needs the second extension created before restore." Not
+chosen: "One extension" and "One extension, fix the triggers first".
+The review found the choice a judgement, not a necessity
+([PostgreSQL 19 alone](#postgresql-19-alone)).
 
-Nothing of this is built or shipped. The stock README and the release
-notes do not say "secondary" yet; that wording is owed and is not part
-of this change. The requirements Q1 to Q7 below are owed tests.
+**(b) Chosen: "Keep, labelled as secondary (Recommended)".** Its text:
+"Keep the builds and CI as they are. The release notes and README
+present 19 as the supported target and 17/18 as reader-only builds that
+get fixes but no new features. No work now; someone can try the reader
+without upgrading PostgreSQL. Dropping later stays cheap." Not chosen:
+"Keep in CI, do not release them" and "Drop 17 and 18".
 
-Options not chosen. For (a): one extension, which this review describes
-as layout One and as the simpler layout if a reader-only database on 19
-is not wanted. For (b), as this review lists them: keep 17 and 18
-without a label, keep them as a separately named reader, or drop them.
-The exact option texts put to the owner are with the coordinating
-session and are not reproduced here.
+Nothing of this is built or shipped. Owed, and not part of this change:
+
+- The stock README and the release notes do not carry the label yet.
+- The label has to be reconciled with two standing texts: the roadmap's
+  R1 row, "Install the extension on released PostgreSQL 17, 18 or 19",
+  and the goals, "the stock package targets released PostgreSQL 17, 18
+  and 19" ([roadmap](../12-roadmap.md#release-trains),
+  [goals](../00-goals.md)).
+- [Module 06](06-sql-and-packaging.md) says "A stock reader has no
+  dependency on a publisher, its ledger or TableAM code." One library
+  for both extensions contradicts that sentence for the binary: the
+  reader's library would contain the publisher and the table access
+  method code (step 6, S7). The amendment to module 06 is owed. This
+  change does not edit module 06.
 
 Still open:
 
@@ -53,8 +61,9 @@ Still open:
 - how the managed half's update scripts are generated (S4);
 - whether a fork dump with managed tables restores on a stock server
   (N3);
-- the wording of "secondary" in the release notes and the README;
-- whether Q1 to Q7 are release requirements for R2.
+- the wording of the label in the release notes and the README;
+- whether Q1 to Q7 are release requirements for R2. They are not
+  decided as requirements.
 
 ## Decisions this review starts from
 
@@ -83,7 +92,7 @@ one tag.
 
 | Tag | Meaning |
 |---|---|
-| **Read** | Read by the author of this review in a named file of this tree, or in PostgreSQL's source or documentation at a named version, or in another project's own documentation. The source is given. |
+| **Read** | Read by the author of this review in a named file of this tree, or in PostgreSQL's source or documentation at a named version, or in another project's own documentation or source. The source is given. |
 | **Read, reasoned** | A consequence drawn from Read rows. It was not run. |
 | **Measured** | A receipt in this tree. |
 | **Reported** | Stated by a session and not reproduced here. The row names what would verify it. |
@@ -105,8 +114,9 @@ what `CREATE EXTENSION` puts in a database.
 | | Layout | What it makes true | What it makes false |
 |---|---|---|---|
 | **One** | One extension, `lakehouse`. Its script creates the reader and the managed objects. | One name, one chain of update scripts, one command. | No database on 19 can hold the reader without the managed objects (P4, T3, T4). |
-| **One, two lines** | One extension with two version lines, a reader line and a full line, and an update script from the first to the second. | A reader-only database can exist. | That state does not survive a plain dump and restore: the dump names no version, so the restore installs the target's default (P5). |
-| **Two** | `lakehouse` holds the reader. `lakehouse_managed` holds the managed objects and requires `lakehouse`. | A reader-only database holds the reader's objects and nothing else. A dump records which extensions a database has (P5). | One name and one script chain. Two SQL sets can be at different versions (P3). |
+| **One, two lines** | One extension with two version lines, a reader line and a full line, and an update script from the first to the second. | A reader-only database can exist. | Only one of the two states survives a plain dump and restore without a manual step. The dump names no version, so the restore installs the target's default (P5). If the default is the full line, a reader database comes back full. If it is the reader line, a database with managed tables fails to restore them. An operator who creates the extension at the wanted version before the restore avoids both (P5). |
+| **One, loose objects** | One extension for the reader. A function creates the managed objects afterwards, so they are not members of the extension. | Both states survive a dump: objects that are not members are dumped as ordinary objects (P5). | Update scripts and `DROP EXTENSION` cover members only (P5, P7). Not reviewed further. |
+| **Two** | `lakehouse` holds the reader. `lakehouse_managed` holds the managed objects and requires `lakehouse`. | A reader-only database holds the reader's objects and no managed object. A dump records which extensions a database has (P5). | One name and one script chain. Two SQL sets can be at different versions (P3). |
 | **Two downloads** | Two libraries, two packages. | Each package is independent. | The owner's decision of 2026-12-27 for one download. Not reviewed further. |
 
 A setting cannot stand in for the second extension. A setting can stop
@@ -120,34 +130,36 @@ triggers that a script created (P1, P2, T4).
 | Id | Claim | Tag | Source |
 |---|---|---|---|
 | P1 | `CREATE EXTENSION` loads an extension into the current database. An extension is known within one database only. | Read | [CREATE EXTENSION](https://www.postgresql.org/docs/19/sql-createextension.html), [Packaging related objects into an extension](https://www.postgresql.org/docs/19/extend-extensions.html) |
-| P2 | An access method is an SQL object created with `CREATE ACCESS METHOD … HANDLER`; its name is unique within the database. An event trigger fires in the database where it is defined. `sql_drop` occurs for any operation that drops database objects. | Read | [CREATE ACCESS METHOD](https://www.postgresql.org/docs/19/sql-create-access-method.html), [event trigger behaviour](https://www.postgresql.org/docs/19/event-trigger-definition.html) |
+| P2 | An access method is an SQL object created with `CREATE ACCESS METHOD … HANDLER`; its name is unique within the database. An event trigger fires "in the database in which it is defined". `sql_drop` occurs "for any operation that drops database objects". | Read | [CREATE ACCESS METHOD](https://www.postgresql.org/docs/19/sql-create-access-method.html), [event trigger behaviour](https://www.postgresql.org/docs/19/event-trigger-definition.html) |
 | P3 | A control file's `requires` is a list of extension names. It carries no version. `CREATE EXTENSION … CASCADE` installs the required extensions at their default versions. | Read | [extend-extensions](https://www.postgresql.org/docs/19/extend-extensions.html), [CREATE EXTENSION](https://www.postgresql.org/docs/19/sql-createextension.html) |
 | P4 | Creating a C-language function checks that the library loads and contains the named symbol. The check also runs when `check_function_bodies` is off. | Read | [`fmgr_c_validator`, `pg_proc.c` lines 826 to 866](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/catalog/pg_proc.c#L826-L866) |
-| P5 | A plain `pg_dump` writes `CREATE EXTENSION IF NOT EXISTS <name> WITH SCHEMA <schema>` for each extension, without a version, "so that the destination installation's default version is used". It does not dump the member objects. | Read | [`pg_dump.c` lines 12166 to 12180](https://github.com/postgres/postgres/blob/REL_19_0/src/bin/pg_dump/pg_dump.c#L12166-L12180), [extend-extensions](https://www.postgresql.org/docs/19/extend-extensions.html) |
+| P5 | A plain `pg_dump` writes `CREATE EXTENSION IF NOT EXISTS <name> WITH SCHEMA <schema>` for each extension, without a version, "so that the destination installation's default version is used". It does not dump the member objects. The `IF NOT EXISTS` is there because "it's convenient to manually create the desired extension before restoring". | Read | [`pg_dump.c` lines 12166 to 12180](https://github.com/postgres/postgres/blob/REL_19_0/src/bin/pg_dump/pg_dump.c#L12166-L12180), [extend-extensions](https://www.postgresql.org/docs/19/extend-extensions.html) |
 | P6 | `pg_upgrade` does not run extension scripts. It recreates each extension empty at the old cluster's version and restores the old member objects one by one. The operator installs the libraries first and is told not to run `CREATE EXTENSION`. If the new cluster has update scripts, `pg_upgrade` reports that and writes a script to run later. | Read | [`pg_dump.c` lines 12181 to 12210](https://github.com/postgres/postgres/blob/REL_19_0/src/bin/pg_dump/pg_dump.c#L12181-L12210), [pg_upgrade](https://www.postgresql.org/docs/19/pgupgrade.html) |
 | P7 | Version names are strings without order. An update needs a script named `<name>--<old>--<target>.sql`. | Read | [extend-extensions, "Extension Updates"](https://www.postgresql.org/docs/19/extend-extensions.html) |
 | P8 | A worker registered with `RegisterBackgroundWorker` must be registered from `_PG_init` of a library in `shared_preload_libraries`. A worker can also be started later from a backend with `RegisterDynamicBackgroundWorker`. | Read | [Background worker processes](https://www.postgresql.org/docs/19/bgworker.html) |
 | P9 | In support on 2026-12-28: 19 (first release 2026-11-19, final release 2031-11-19), 18 (2025-09-25 to 2030-11-14), 17 (2024-09-26 to 2029-11-08), 16 and 15. 14 is out of support. | Read | [Versioning policy](https://www.postgresql.org/support/versioning/), fetched 2026-12-28 |
-| P10 | From P5 and P7: if one extension name has two object sets under one version name, a restore cannot tell them apart, and no update script can lead from a version to itself. From P6: after `pg_upgrade` the new cluster holds the old object set under the old version name. | Read, reasoned | P5, P6, P7 |
+| P10 | From P5 and P7: if one extension name has two object sets under one version name, a plain restore cannot tell them apart, and no update script can be named from a version to itself. From P6: after `pg_upgrade` the new cluster holds the old object set under the old version name. | Read, reasoned | P5, P6, P7 |
+| P11 | From P1, P6 and P7: installing a new package replaces the library and the script files. The SQL objects in each database stay as they were until `ALTER EXTENSION … UPDATE` runs there. Between the two, the SQL is older than the library. | Read, reasoned | P1, P6, P7 |
+| P12 | From P4, P6 and T1: `pg_upgrade` restores each C function with the library name it had. A reader database upgraded from 17 or 18 names `anvai_lake_fdw`. The library on 19 must keep that name and every symbol the reader's functions name, or the restore fails. | Read, reasoned | P4, P6, T1 |
 
 ### This tree
 
 | Id | Claim | Tag | Source |
 |---|---|---|---|
 | T1 | The stock package's extension is named `lakehouse`, at version `0.1-fdw`, with library `anvai_lake_fdw`. The fork's extension is also named `lakehouse`, at version `0.15`, with library `lakehouse`. The stock README says to use a separate installation prefix for the fork and that in-place upgrades between the two are unsupported. | Read | [stock control file](../../../src/backend/access/lakehouse/stock/lakehouse.control), [fork control file](../../../src/backend/access/lakehouse/lakehouse.control), [stock README](../../../src/backend/access/lakehouse/stock/README.md) |
-| T2 | Nothing is published: no release and no image. | Read | [stock README](../../../src/backend/access/lakehouse/stock/README.md), "Nothing is published yet" |
+| T2 | A source prerelease exists: the tag `v0.1.0-reader.1`, a GitHub pre-release of 2026-12-02. The stock control file at that tag has `default_version = '1.0-fdw'` and the comment "Read-only Anvai Lake Iceberg foreign-data wrapper". The stock README says "Nothing is published yet: no release, no image in a registry"; with the prerelease, that sentence holds for a binary package and an image only. The README gives the update path for the pre-release versions: an installation at `1.5-fdw` runs `ALTER EXTENSION lakehouse UPDATE`; an earlier one first updates to `1.5-fdw` with its own package, or drops and re-creates the extension. How many installations of the prerelease exist is Not known. | Read | [product spec](../17-anvai-lake-product.md), [prerelease record](../retro/v0.1.0-reader.1.md), the repository's release list on 2026-12-28, the control file at the tag, [stock README](../../../src/backend/access/lakehouse/stock/README.md) |
 | T3 | The stock script creates 12 functions and one foreign data wrapper. It creates no table, access method, trigger or event trigger. Ten of its functions are in C. | Read | [`lakehouse--0.1-fdw.sql`](../../../src/backend/access/lakehouse/stock/lakehouse--0.1-fdw.sql) |
-| T4 | The fork's scripts (`0.1` and its fourteen updates) hold these statements: 1 `CREATE ACCESS METHOD`, 20 `CREATE TABLE`, 2 `CREATE EVENT TRIGGER`, 18 `CREATE TRIGGER`, 2 `CREATE FOREIGN DATA WRAPPER`, 3 `CREATE VIEW`, 135 `CREATE FUNCTION` or `CREATE OR REPLACE FUNCTION` (47 lines name a C language function). These are statement counts, not the net object count. | Read | [`lakehouse--0.1.sql`](../../../src/backend/access/lakehouse/lakehouse--0.1.sql) and the update scripts beside it |
-| T5 | Both event triggers are `ON sql_drop` with no tag filter. Each runs a `SECURITY DEFINER` PL/pgSQL function that deletes rows for dropped tables from a managed catalog. With P2, they run for every drop in a database that has them, whether or not a lakehouse table is involved. | Read | [`lakehouse--0.1.sql`](../../../src/backend/access/lakehouse/lakehouse--0.1.sql) lines 116 to 128, [`lakehouse--0.5--0.6.sql`](../../../src/backend/access/lakehouse/lakehouse--0.5--0.6.sql) lines 58 to 70 |
-| T6 | The stock reader does not need preloading to work: its `_PG_init` defines settings and installs planner hooks at first load. The README asks for `session_preload_libraries` or `shared_preload_libraries` so that the first statement is planned with the hooks, and one server-wide limit needs preload and a restart. | Read | [`fdw.c`](../../../src/backend/access/lakehouse/fdw.c) lines 723 to 743, [stock README](../../../src/backend/access/lakehouse/stock/README.md), [module 02d](02d-embedded-published-reader.md) |
+| T4 | The fork's scripts (`0.1` and its fourteen updates) hold these statements: 1 `CREATE ACCESS METHOD`, 20 `CREATE TABLE`, 2 `CREATE EVENT TRIGGER`, 18 `CREATE TRIGGER`, 2 `CREATE FOREIGN DATA WRAPPER`, 3 `CREATE VIEW`, 135 top-level `CREATE FUNCTION` or `CREATE OR REPLACE FUNCTION` (47 lines name a C language function). These are statement counts, not the net object count, and the scripts hold other kinds of statement as well. | Read | [`lakehouse--0.1.sql`](../../../src/backend/access/lakehouse/lakehouse--0.1.sql) and the update scripts beside it |
+| T5 | Both event triggers are `ON sql_drop` with no tag filter. Each runs a `SECURITY DEFINER` PL/pgSQL function. The first, in its last definition, deletes rows for dropped tables from several managed catalogs and acts on a dropped schema; the second deletes from one. With P2, they run for any operation that drops database objects in a database that has them, whether or not a lakehouse table is involved. | Read | [`lakehouse--0.1.sql`](../../../src/backend/access/lakehouse/lakehouse--0.1.sql) lines 127 to 128 (trigger) and 3138 to 3164 (last definition of its function), [`lakehouse--0.5--0.6.sql`](../../../src/backend/access/lakehouse/lakehouse--0.5--0.6.sql) lines 58 to 70 |
+| T6 | The stock reader does not need preloading to work: its `_PG_init` defines settings and installs planner hooks at first load. The README asks for `session_preload_libraries` or `shared_preload_libraries` so that the first statement is planned with the hooks, and at least three settings can be set only under preload and at a restart (`lakehouse.file_open_server_limit`, `lakehouse.instance_cache_memory`, `lakehouse.memory_budget`). | Read | [`fdw.c`](../../../src/backend/access/lakehouse/fdw.c) lines 723 to 743, [stock README](../../../src/backend/access/lakehouse/stock/README.md), [`reader_admission.c`](../../../src/backend/access/lakehouse/reader_admission.c) lines 63 to 69, [`instance_cache.c`](../../../src/backend/access/lakehouse/instance_cache.c) lines 184 to 226 |
 | T7 | In the fork, the publisher worker registers at startup only under preload. `lakehouse.publisher_enabled` and `lakehouse.publish_database` exist only under preload and change only at a restart. Without preload, `lakehouse.start_publisher()` starts the worker from a backend, and the worker then connects to the database `postgres`. | Read | [`tableam.c`](../../../src/backend/access/lakehouse/tableam.c) lines 8181 to 8240, [`publisher.c`](../../../src/backend/access/lakehouse/publisher.c) lines 210 to 290 and 388 to 392 |
 | T8 | The stock reader also appends: `INSERT` and `COPY FROM` on a foreign table that opts in with `writable 'true'`. "Reader" in this module means the foreign data wrapper package, not a read-only package. | Read | [stock README](../../../src/backend/access/lakehouse/stock/README.md), [module 05b](05b-fdw-direct-writes.md) |
 | T9 | The SF10 result receipt is on the stock PostgreSQL 19 foreign reader. It says R1 stays open and that it gives no result for managed tables. | Measured | [stock results at SF10](fixtures/stock-results-sf10.md) |
 | T10 | R1 (the reader) is ordered before R2 (managed append tables on stock 19). The R2 text says the stock managed package does not exist. | Read | [roadmap](../12-roadmap.md#release-trains) |
 | T11 | The reason given for stock managed tables: a hosted PostgreSQL service will not run the fork and installs only the extensions it allows. | Read | [product spec](../17-anvai-lake-product.md), note of 2026-12-22 |
 | T12 | The proposed release contract names capabilities and says absence means disabled. Its red test installs the stock package "with only read capabilities" and expects a request for `managed_append` to fail. | Read | [release contract](06a-release-contract.md) |
-| T13 | The fork builds on PostgreSQL `20devel`. Its table access method fills three callbacks that the 19.0 header does not have: `index_scan_begin`, `fetch_tid` and `amoptions` (the last is a fork patch). So `tableam.c` at this commit does not fit stock 19.0 as written. | Read | [`tableam.c`](../../../src/backend/access/lakehouse/tableam.c) lines 7941, 7945 and 7984, [`tableam.h` at 19.0](https://github.com/postgres/postgres/blob/REL_19_0/src/include/access/tableam.h) |
-| T14 | What 17 and 18 cost in the tree today: two CI jobs of 96 lines each (`stock-pg18-tests`, `stock-pg17-tests`); two of the three legs of the package workflow's matrix, which reads its majors from a three-line list; a 186-line compatibility header; three feature macros used on 37 lines in 14 files of the source directory, the header included; six version tests in the shared sources; and the omitted features that [module 06n](06n-pg-compat.md) lists. No effort figure exists. | Read | [CI workflow](../../../.github/workflows/datalake-ci.yml), [package workflow](../../../.github/workflows/stock-package.yml), [`pg-images`](../../../src/backend/access/lakehouse/stock/docker/pg-images), [`pg_compat.h`](../../../src/backend/access/lakehouse/pg_compat.h) |
+| T13 | The fork builds on PostgreSQL `20devel`. Its table access method fills five callbacks whose names do not occur in the 19.0 header: `index_scan_begin`, `index_scan_reset`, `index_scan_end`, `fetch_tid` and `amoptions` (the header in this tree marks the last as a fork patch). So `tableam.c` at this commit does not fit stock 19.0 as written. | Read | [`tableam.c`](../../../src/backend/access/lakehouse/tableam.c) lines 7941 to 7945 and 7984, [`tableam.h` at 19.0](https://github.com/postgres/postgres/blob/REL_19_0/src/include/access/tableam.h) |
+| T14 | The stock Makefile refuses a `pg_config` below 17.6 on 17 and below 18.4 on 18. What 17 and 18 cost in the tree today: two CI jobs of 96 lines each (`stock-pg18-tests`, `stock-pg17-tests`); one leg for each of the two majors in every matrix job of the package workflow, which reads its majors from a three-line list; a 186-line compatibility header; three feature macros used on 37 lines in 14 files of the source directory, the header included; and the omitted features that [module 06n](06n-pg-compat.md) lists. No effort figure exists. | Read | [stock Makefile](../../../src/backend/access/lakehouse/stock/Makefile) lines 42 to 47, [CI workflow](../../../.github/workflows/datalake-ci.yml), [package workflow](../../../.github/workflows/stock-package.yml), [`pg-images`](../../../src/backend/access/lakehouse/stock/docker/pg-images), [`pg_compat.h`](../../../src/backend/access/lakehouse/pg_compat.h) |
 
 ### PostgreSQL 17 and 18
 
@@ -157,15 +169,15 @@ triggers that a script created (P1, P2, T4).
 | U2 | So the managed code as written does not compile on 17 or 18. Those two files carry `ctid` and cursor behaviour on managed tables. Whether that behaviour can be had on 17 or 18 by other means is Not known. | Read, reasoned | U1 |
 | U3 | A survey found 1 of 20 managed files refused on 19.0, 7 on 18.7 and 10 on 17.12. | Reported | The session that builds the stock managed package. A compile of the managed sources against each major's headers would verify it. |
 
-### Other projects, from their own documentation
+### Other projects, from their own documentation or source
 
 No row says anything about how well a project works.
 
 | Id | Claim | Tag | Source |
 |---|---|---|---|
-| X1 | PostGIS ships several extensions: `postgis`, and raster and topology "packaged as a separate extension". It documents one function, `postgis_extensions_upgrade()`, that upgrades them together, and a second call for databases that still run 2.5. Raster was part of `postgis` before 3.0.0; an upgrade from before 3.0.0 yields a new extension `postgis_raster` that may be dropped. | Read | [PostGIS administration](https://postgis.net/docs/postgis_administration.html), [PostGIS_Extensions_Upgrade](https://postgis.net/docs/PostGIS_Extensions_Upgrade.html) |
+| X1 | PostGIS ships several extensions: `postgis`, and raster and topology "packaged as a separate extension". It documents one function, `postgis_extensions_upgrade()`, described as "short-hand for doing multiple CREATE EXTENSION .. FROM unpackaged and ALTER EXTENSION .. UPDATE for each PostGIS extension". | Read | [PostGIS administration](https://postgis.net/docs/postgis_administration.html), [PostGIS_Extensions_Upgrade](https://postgis.net/docs/PostGIS_Extensions_Upgrade.html) |
 | X2 | pg_lake ships several extensions and documents one command, `CREATE EXTENSION pg_lake CASCADE`, that installs them. | Read | [pg_lake README](https://github.com/Snowflake-Labs/pg_lake/blob/main/README.md) |
-| X3 | pg_mooncake is one extension that requires another (`pg_duckdb`), is created with `CASCADE`, and works only when preloaded: without preload `CREATE EXTENSION` fails. | Read | [pg_mooncake README](https://github.com/Mooncake-Labs/pg_mooncake/blob/main/README.md) |
+| X3 | pg_mooncake is created with `CREATE EXTENSION pg_mooncake CASCADE` and "works only when preloaded: otherwise `CREATE EXTENSION` and `LOAD` fail". | Read | [pg_mooncake README](https://github.com/Mooncake-Labs/pg_mooncake/blob/main/README.md) |
 | X4 | TimescaleDB has one control file and a setting `timescaledb.license`, described as "Determines which features are enabled". | Read | [`timescaledb.control.in`](https://github.com/timescale/timescaledb/blob/main/timescaledb.control.in), [its settings source](https://github.com/timescale/timescaledb/blob/main/src/guc.c) |
 
 ### Reported by the session that builds the stock managed package
@@ -176,7 +188,7 @@ A pull request with its fixtures would verify every row.
 | Id | Claim | Tag |
 |---|---|---|
 | S1 | On unmodified PostgreSQL 19.0, one library builds and links, and both layouts were created: everything in `lakehouse`, and `lakehouse` plus `lakehouse_managed`. The catalogs hold the same objects; only extension membership differs. | Reported |
-| S2 | A reader-only database holds 12 functions, the wrapper and the schema. The managed half adds 20 tables, 2 sequences, 2 views, 99 functions, the access method, a second wrapper for credentials and 2 `sql_drop` event triggers. (T3, T4 and T5 agree on the kinds; T4 counts statements, not objects.) | Reported |
+| S2 | A reader-only database holds 12 functions, the wrapper and the schema. The managed half adds 20 tables, 2 sequences, 2 views, 99 functions, the access method, a second wrapper for credentials and 2 `sql_drop` event triggers. (T3, T4 and T5 are what this review read of the same two sets; T4 counts statements, not objects.) | Reported |
 | S3 | The managed half was added to a running reader database and its table read at once. | Reported |
 | S4 | Layout Two needs: a version check between the two extensions (generated, not run), a macro for which extension owns the managed objects (6 C sites), a second control file, and update scripts for the managed half whose generation is not designed. | Reported |
 | S5 | Layout One needs an update script from `0.1-fdw` to the managed contents for existing reader installs. It is not written. | Reported |
@@ -201,23 +213,29 @@ This section assumes 17 and 18 do not exist.
 1. **Forced.** Managed tables need objects in the database: an access
    method, catalogs, two event triggers (P1, P2, T4). They exist where a
    script created them and nowhere else.
-2. **Forced.** If a database on 19 is to hold the reader without those
-   objects, and that state is to survive dump and restore, the two sets
-   need two extension names. Under one name a plain dump records no
-   version and a restore installs the default (P5, P10). This rules out
-   "One, two lines".
-3. So on 19 the choice is between **One** (no reader-only database) and
-   **Two**. Nothing in PostgreSQL forces either. It is a judgement on
-   one question: *should a database that only reads Iceberg tables hold
-   the managed objects?*
+2. **Forced under three premises.** (i) Both states, reader only and
+   reader with managed tables, are to survive a plain dump and restore.
+   (ii) The restore needs no manual step. (iii) The managed objects are
+   members of an extension. Then the two sets need two extension names:
+   under one name a plain dump records no version and a restore installs
+   the default (P5, P10). Without a premise, one name can do: with (i)
+   dropped, "One, two lines" keeps the state its default names; with
+   (ii) dropped, the operator creates the extension at the wanted
+   version first; with (iii) dropped, "One, loose objects". Each premise
+   is a judgement.
+3. So on 19 the main choice is between **One** (no reader-only
+   database) and **Two**. Nothing in PostgreSQL forces either. It is a
+   judgement on one question: *should a database that only reads Iceberg
+   tables hold the managed objects?*
 4. What speaks for "no" (layout Two):
    - Every database with the managed set runs two `SECURITY DEFINER`
-     functions on every drop, lakehouse or not (T5, P2).
+     functions for any operation that drops database objects, lakehouse
+     or not (T5, P2).
    - The reader ships first, as R1; managed tables are R2 (T10). Under
      One, the R2 update adds the managed set to every R1 database that
      runs `ALTER EXTENSION UPDATE`, and that update script is still to
-     write (S5). Under Two, an R1 database changes only if someone
-     creates the second extension (S3).
+     write (S5). Under Two, an R1 database gains them only if someone
+     creates the second extension there (P1).
    - The proposed release contract already treats "read only" as a
      capability set whose absence is checkable (T12). Under Two the
      check is one catalog query. Under One there is nothing to check.
@@ -232,23 +250,31 @@ This section assumes 17 and 18 do not exist.
      server with Two, `lakehouse_managed` must exist before managed
      tables restore. Whether such a restore works at all is N3.
    - Two SQL sets can sit at different versions, and `requires` cannot
-     pin one (P3). PostGIS needed a documented procedure and a function
-     for this (X1).
-   - Nothing is published (T2), so no installed reader has to be
-     protected today.
+     pin one (P3). PostGIS documents a function that updates each of its
+     extensions (X1).
+   - No binary package and no image is published (T2). What exists is
+     the source prerelease `v0.1.0-reader.1`, with the reader at
+     `1.0-fdw`. An installation of it already has to follow the README's
+     path to `0.1-fdw` under either layout. Under One it would then also
+     need the unwritten update to the managed contents (S5); under Two
+     it needs nothing more. So the prerelease adds a little to step 4's
+     second point and takes away the argument that there is no installed
+     reader at all. How many such installations exist is Not known.
 6. What does **not** separate the layouts:
    - The library. There is one in both. The reader's C code is rebuilt
      with the managed code linked in under either layout, and hooks are
      installed when the library loads, not when an extension is created.
      Neither layout keeps managed code out of the process.
-   - Preload. The reader works without it (T6). Managed tables attach
-     without it; only the publisher is missing (S6, T7, P8).
+   - Preload. The reader works without it (T6). Managed tables are
+     reported to attach without it (S6). In the fork the publisher
+     starts at startup only under preload and can be started later from
+     a backend (T7, P8).
    - Writing. The reader package appends when a table opts in (T8).
      "Reader only" never meant "cannot write".
 
 **Finding for 19 alone.** The evidence favours Two, and the reason is
-step 4's first two points: the event triggers that run in every
-database, and the fact that the reader ships before managed tables and
+step 4's first two points: the event triggers in every database that
+has the managed set, and the fact that the reader ships before managed tables and
 its databases would otherwise gain the managed set by a routine update.
 This is a judgement, not a necessity. If the owner does not want a
 reader-only database on 19, One is the simpler layout and S8 says the
@@ -267,8 +293,11 @@ way back is short.
 9. **Under One**, `lakehouse` on 17 and 18 has to be smaller than on 19.
    - Same version name on all majors: after `pg_upgrade` from 18 to 19
      the database holds the reader set under the version name that
-     means the full set on 19, and no update script can lead from a
-     version to itself (P6, P7, P10). **Forced: this does not work.**
+     means the full set on 19, and no update script can be named from
+     a version to itself (P6, P7, P10). The database stays in that state
+     until a later version's update script adds what is missing, and
+     that script must then also run unharmed on a database that has the
+     full set. Without such a script this does not work.
    - A separate version line on 17 and 18 (as `0.1-fdw` is today, T1):
      works. `pg_upgrade` keeps the line and reports an available update
      (P6). A plain restore into 19 installs the full set (P5). The cost
@@ -300,28 +329,34 @@ Stated without mitigation.
 
 - Two `CREATE EXTENSION` commands, or one with `CASCADE` (P3).
 - Two SQL sets and one library. They can be at different versions, and
-  PostgreSQL offers no way to pin them (P3). PostGIS documents an
-  upgrade function, a second call for one old version, and an error
-  whose remedy is dump and restore (X1).
+  PostgreSQL offers no way to pin them (P3). PostGIS documents a
+  function that updates each of its extensions (X1).
 - Two update scripts per release, and the generation of the managed
   half's update scripts is not designed (S4).
 - A user can install half. A fork dump restores on stock only if the
   managed half is created first, if it restores at all (P5, N3).
 - A second extension name for any allow-list to carry (T11, N2).
 - `lakehouse` means the reader on stock and everything on the fork (T1).
+- The one library on 19 has to keep the name `anvai_lake_fdw` and every
+  symbol the reader's functions name, or a reader database upgraded from
+  17 or 18 fails to restore (P12).
+- The reader's library contains the publisher and the table access
+  method code, against the sentence of module 06 quoted under
+  [Decision](#decision).
 
 ## Requirements if the owner keeps two
 
-*(2026-12-28: the owner chose two. These requirements now apply.)*
+*(2026-12-28: the owner chose two. Whether Q1 to Q7 are release
+requirements for R2 is not decided.)*
 
 Each is testable. No test below exists yet.
 
 | | Requirement | Owed test |
 |---|---|---|
 | Q1 | `lakehouse_managed` requires `lakehouse`. `CREATE EXTENSION lakehouse_managed CASCADE` in an empty database creates both. | On stock 19: run it, then list `pg_extension`. Without `CASCADE` and without `lakehouse`, expect PostgreSQL's own error. |
-| Q2 | Both extensions carry one version name per package. Creating or updating `lakehouse_managed` is refused when the installed `lakehouse` has another version name. There is **no** check at run time: between a package upgrade and `ALTER EXTENSION UPDATE` the SQL is older than the library in every C extension, and tables must keep working then. | Create `lakehouse` at the previous version, then `lakehouse_managed` at the current one: expect the refusal. Upgrade the package without updating either extension: expect managed tables to read and write. |
+| Q2 | Both extensions carry one version name per package. Creating or updating `lakehouse_managed` is refused when the installed `lakehouse` has another version name. There is **no** check at run time: between a package upgrade and `ALTER EXTENSION UPDATE` the SQL is older than the library (P11), and tables must keep working then. | Create `lakehouse` at the previous version, then `lakehouse_managed` at the current one: expect the refusal. Upgrade the package without updating either extension: expect managed tables to read and write. |
 | Q3 | A database with only `lakehouse` on 19 has no access method named `lakehouse`, no event trigger, and no table in the schema; its object list equals the one on 17 and 18. | A CI assertion over `pg_am`, `pg_event_trigger`, `pg_class` and `pg_depend` on each major. |
-| Q4 | A server that preloads the library and has no database with `lakehouse_managed` starts no publisher and logs nothing about one (S7). | Preload, start, wait two worker sleeps, check `pg_stat_activity` and the log. |
+| Q4 | On a server that preloads the library and has no database with `lakehouse_managed`, no publisher stays running and none writes a repeated message to the log (S7). The worker is registered before any catalog can be read (P8, T7), so it may start; it must then end quietly. | Preload, start, wait two worker sleeps, check `pg_stat_activity` and the log. |
 | Q5 | Without preload, turning on automatic publication for a table gives a message that says the publisher is not running and what to set (S6). A refusal is not required. | Without preload: set the option, expect the message. |
 | Q6 | A database with both extensions survives `pg_dump` and restore into an empty database on the same package with no manual step, and `pg_upgrade` from 18 to 19 of a reader database followed by `CREATE EXTENSION lakehouse_managed`. | The two runs, each ending in a read of a managed table. |
 | Q7 | One documented way updates both extensions, and a release tests it from the previous version. | Install N, update to N+1 by that way, compare the object list with a fresh install of N+1. |
@@ -346,19 +381,24 @@ Each is testable. No test below exists yet.
 
 ## What may be said in public, and what may not
 
+*(2026-12-28: after decision (b), any sentence that names 17 and 18
+also says that 19 is the supported target, in the wording the release
+notes settle.)*
+
 May be said, once the thing named exists:
 
-- "The reader installs on PostgreSQL 17, 18 and 19. Each major's omitted
+- "The reader builds on PostgreSQL 19, on 18 from 18.4 and on 17 from
+  17.6. PostgreSQL 19 is the supported target. Each major's omitted
   features are listed." (T14, module 06n)
 - "Managed tables need PostgreSQL 19. They use planner hooks that 17 and
   18 do not have." (U1)
 - "A database with only the reader extension holds no managed catalog,
   access method or event trigger." Only after Q3 runs in CI.
-- "The managed objects include two event triggers that run on every
-  drop in the database." (T5)
+- "The managed objects include two event triggers that run for any
+  operation that drops database objects in that database." (T5, P2)
 - "PostGIS and pg_lake also ship more than one extension; TimescaleDB
-  uses one extension and a setting." (X1, X2, X4) With the links, and
-  nothing about their quality.
+  has one control file and a licence setting." (X1, X2, X4) With the
+  links, and nothing about their quality.
 - "The reader's SF10 results are on PostgreSQL 19 and say nothing about
   managed tables." (T9)
 
@@ -369,8 +409,9 @@ May not be said:
 - "Seamless", "zero risk", "safe upgrade", or any claim that the two
   extensions cannot get out of step (P3, N4).
 - "The reader cannot write." It appends when a table opts in (T8).
-- "The reader is unchanged by managed tables." The library is shared
-  (step 6).
+- "The reader is unchanged by managed tables" or "the reader has no
+  managed code." The library is shared (step 6).
+- "Nothing has been released." A source prerelease exists (T2).
 - "Supports all PostgreSQL versions." It is three majors for the reader
   and one for managed tables.
 - Any share of servers per major (N1), any statement about a hosted
@@ -383,14 +424,15 @@ May not be said:
 
 *(2026-12-28: both questions are decided, (a) two extensions and (b)
 keep 17 and 18, labelled as secondary. See [Decision](#decision). The
-text below is the question as the review put it. Of the last paragraph,
-the final name and the status of Q1 to Q7 stay open.)*
+text below is the question as the review put it; the options put to the
+owner are quoted there. Of the last paragraph, the final name and the
+status of Q1 to Q7 stay open.)*
 
 **(a) On PostgreSQL 19: one extension or two?**
 Recommendation: two. It rests on T5 with P2 (event triggers in every
-database), on T10 with S5 and S3 (the reader ships first and its
-databases would gain the managed set by update), and on P5 (only a
-second name survives a dump). It is a judgement (step 3). It does not
+database), on T10 with S5 and P1 (the reader ships first and its
+databases would gain the managed set by update), and on P5 under the
+three premises of step 2. It is a judgement (step 3). It does not
 rest on 17 or 18. The costs are the section above and the requirements
 Q1 to Q7 are owed. If a reader-only database on 19 is not wanted, the
 answer is one.
@@ -399,8 +441,8 @@ answer is one.
 reader, or drop?**
 Recommendation: keep as is, if the answer to (a) is two. They then cost
 the packaging nothing (step 8), their running cost is T14, and both
-majors are in support for three and four more years while 19 is weeks
-old (P9). A separately named reader has no use: it becomes layout Two
+majors are in support until 2029 and 2030, and 19 was first released
+on 2026-11-19 (P9). A separately named reader has no use: it becomes layout Two
 after an upgrade (step 9). If the answer to (a) is one, 17 and 18 need a
 version line and its update scripts (step 9), and that is the point at
 which dropping them saves design work. No adoption figure supports
