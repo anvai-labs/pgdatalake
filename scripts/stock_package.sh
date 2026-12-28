@@ -217,7 +217,7 @@ check_notices() {
 check_managed_files() {
     controls=$(grep -cE '(^|/)lakehouse_managed\.control$' "$1" || true)
     scripts=$(grep -cE '(^|/)lakehouse_managed--[^/]*\.sql$' "$1" || true)
-    any=$(grep -cE '(^|/)lakehouse_managed[^/]*$' "$1" || true)
+    any=$(grep -cE '(^|/)lakehouse_managed' "$1" || true)
     if [ "$2" = 19 ]; then
         [ "$controls" = 1 ] \
             || { echo "FAIL: $3 for PostgreSQL 19 does not have exactly one lakehouse_managed.control" >&2; exit 1; }

@@ -274,6 +274,11 @@ MANAGED_SQL = [
 ]
 
 
+# files of lakehouse_managed that are neither its control file nor a script
+OTHER_FILE = "lib/lakehouse_managed.so"
+IN_DIRECTORY = "extension/lakehouse_managed/notes.txt"
+
+
 def files_of(major):
     files = dict(READER_FILES)
     if major == "19":
@@ -362,6 +367,19 @@ class ManagedExtension(unittest.TestCase):
                 self.assertIn("CREATE EXTENSION lakehouse_managed CASCADE", second[0])
                 self.assertFalse([s for s in second if "CREATE EXTENSION lakehouse;" in s])
                 self.assertEqual(len(second), 4)
+                # what is asked, since the stand-in answers whatever the rest
+                # of a statement says
+                self.assertIn("amname = 'lakehouse'", first[order[0]])
+                self.assertTrue(first[order[1]].endswith("FROM pg_event_trigger"), first[order[1]])
+                for statement, texts in (
+                        (second[2], ("FROM pg_am o", "o.amname = 'lakehouse'", "o.amtype = 't'",
+                                     "d.classid = 'pg_am'::regclass")),
+                        (second[3], ("FROM pg_event_trigger o", "o.evtevent = 'sql_drop'",
+                                     "d.classid = 'pg_event_trigger'::regclass"))):
+                    for text in texts + ("d.objid = o.oid", "d.deptype = 'e'",
+                                         "d.refclassid = 'pg_extension'::regclass", "e.oid = d.refobjid",
+                                         "e.extname = 'lakehouse_managed'"):
+                        self.assertIn(text, statement)
 
     def test_verify_19_refuses(self):
         def answer(db, text, out, status=0):
@@ -422,6 +440,8 @@ class ManagedExtension(unittest.TestCase):
             cases = (
                 ("control file", dict(files_of(major), **{MANAGED_CONTROL: ""}), READER_SQL),
                 ("script", dict(files_of(major), **{MANAGED_SCRIPT: ""}), READER_SQL),
+                ("another file", dict(files_of(major), **{OTHER_FILE: ""}), READER_SQL),
+                ("a directory", dict(files_of(major), **{IN_DIRECTORY: ""}), READER_SQL),
                 ("available", files_of(major), [["postgres", "pg_available_extensions", "1", 0]] + READER_SQL),
                 ("the question fails", files_of(major),
                  [["postgres", "pg_available_extensions", "", 1]] + READER_SQL),
@@ -449,6 +469,16 @@ class ManagedExtension(unittest.TestCase):
                     self.refused(r, "notices")
                     self.assertNotIn("lakehouse_managed", r.stderr)
         for shell in SHELLS:
+            with self.subTest(shell=shell, case="two control files"):
+                r = self.collect(shell, "19", dict(files_of("19"), **{"other/lakehouse_managed.control": ""}))
+                self.refused(r, "build stage", "exactly one lakehouse_managed.control")
+                self.assertNotIn("notices", r.stderr)
+            for major in ("17", "18"):
+                for name in (OTHER_FILE, IN_DIRECTORY):
+                    with self.subTest(shell=shell, major=major, extra=name):
+                        r = self.collect(shell, major, dict(files_of(major), **{name: ""}))
+                        self.refused(r, "build stage", "lakehouse_managed", "PostgreSQL %s" % major)
+                        self.assertNotIn("notices", r.stderr)
             for name in (MANAGED_CONTROL, MANAGED_SCRIPT):
                 with self.subTest(shell=shell, missing=name):
                     r = self.collect(shell, "19", {k: v for k, v in files_of("19").items() if k != name})
