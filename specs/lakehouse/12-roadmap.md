@@ -249,6 +249,17 @@ scheduler, serving change or external adapter work follows.
 
 [arrival]: modules/06o-portable-advice.md#managed-refresh-replay
 
+**2026-12-28 UTC · Filtered overlap closed.** The owner reopened
+one local [file 28 comparison][compact]. With the date inputs
+fixed, PostgreSQL exposed catalog sales at 48 pairs and neither
+sales scan at 12. Can a bounded filter plus exact verification
+recover that count without retaining both frequency tables?
+Stop at a match or a documented refusal. The check matched at
+12 with a second pass over filtered returns. The planning stop
+remains in force. No hook change or runtime qualification.
+
+[compact]: modules/08d-join-cardinality.md#filtered-key-replay
+
 **2026-12-28 UTC · Planning stop.** The owner closed experiments
 at #743. Retain the replay in test support. Before any restart,
 name the consumer and the specific decision it will change. Show
@@ -628,6 +639,9 @@ target remains unconfirmed.
   storage (S3 + cache disk).
 
 ## Superseded
+
+2026-12-28. Narrow the #743 stop for one offline check because the
+complete filtered groups exceed the observer limit on both sides.
 
 2026-12-28. Extend the stop after #740 by one test. A single
 loaded segment cannot expose a delivery order error.

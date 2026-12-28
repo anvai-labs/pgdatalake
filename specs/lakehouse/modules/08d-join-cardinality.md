@@ -160,6 +160,61 @@ gate 4 families. It cannot substitute for q28 and q18 against q54 and
 q68, combined latency and request evidence, shaped SF10 or managed
 cuts. Report missing arms. Keep defaults unchanged.
 
+## Filtered key replay
+
+**2026-12-28 UTC · Untimed local runtime evidence.** Can a
+compact candidate set recover the [file 28 overlap][sparse-filter]
+that changed PostgreSQL scan exposure in [08e][flip]? Keep its
+three date counts fixed. Only the overlap is under test. Close
+on agreement with the earlier SQL count or on refusal. A wrong
+count fails. The Rust tests also distinguish 12 from 48 pairs
+with identical single-column frequencies. Run in the core workspace.
+
+```sh
+cargo test --locked --release -p pgdatalake-core --lib join_estimate
+```
+
+Use the saved, verified projections from the earlier comparison.
+Check the same pins, inventories, vector digests, fields and row
+totals. Select both inputs by membership in the same 214 dates.
+Pass one ordered customer and item key per selected row, using
+`None` for either NULL component. The caller certifies coverage
+and scope. The helper checks lengths against the filtered totals.
+
+1. Insert the complete returns keys into a 512 KiB Bloom filter.
+   Hash the two signed little-endian 64-bit fields in order with
+   SHA-256. Take the first four little-endian 32-bit words modulo
+   the bit count, numbering from the low bit within each byte.
+2. Scan the filtered sales once. Count full keys passing all four
+   bit checks. Decline above 10000 distinct keys.
+3. Revisit the same filtered returns. Sum the candidate frequencies
+   for exact matches using the existing strict equality calculation.
+   Every match passed the filter. False positives can force refusal
+   but cannot add pairs. Never count a NULL key.
+
+The local adapter verified the saved Arrow projections and supplied
+261255 returns and 1498004 catalog rows to the Rust helper. It kept
+3237 distinct catalog keys and gave exact bounds **[12, 12]**, in
+agreement with the earlier independent SQL count. The additional
+pass visits 261255 return slots, including 256566 complete keys.
+No new object reads were measured.
+
+The logical summary uses 524288 filter bytes plus 24 per candidate
+(two integers and a frequency), or **601976 bytes** here. The
+[date-first replay][prior-filter] kept 256566 return frequencies
+at 24 bytes each. These figures exclude the date domain, file
+accounting, map overhead, validity and input storage. This replay
+materialized both filtered inputs. The summary bound gives no
+bound on total memory or evidence of a latency or I/O saving.
+
+Only the synthetic controls run in CI. Replaying the SF10 count
+requires the private vectors. The current observer accepts neither
+these filtered subjoins nor their full group counts. No planner
+integration, plan execution or change to the qualification gates.
+
+[sparse-filter]: #sf10-q28-filtered-overlap
+[prior-filter]: #bounded-acquisition-and-refresh
+
 ## Implementation gates
 
 **2026-12-27 · Owner decision.** The [06f assessment](06f-portable-planning.md#filtered-references-to-a-grouped-producer)
@@ -682,6 +737,9 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. Test a bounded candidate set because both filtered
+inputs exceed the complete summary limit. Keep gate 1 closed.
 
 2026-12-28. Run both controls in the core test module. The
 planning crate no longer contains the experimental comparison.

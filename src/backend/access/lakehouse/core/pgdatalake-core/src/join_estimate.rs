@@ -196,6 +196,9 @@ impl IntegerJoinSample {
 }
 
 #[cfg(test)]
+mod filtered;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
