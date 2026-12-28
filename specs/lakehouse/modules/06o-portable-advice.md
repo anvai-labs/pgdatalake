@@ -236,6 +236,10 @@ and counts exact pairs. The observer matched five pairs and zero
 on a local fixture. Both refreshes together made 107 requests.
 Costing, multiway joins and external consumers remain on hold.
 
+The [sweep identity][arm-id] distinguishes a missing observer setting
+from one turned off. The local check above used a separate fixture.
+
+[arm-id]: 06d-planner-statistics-sources.md#planner-evidence-in-a-sweep
 [filtered-hook]: 08d-join-cardinality.md#filtered-postgresql-shadow
 
 ## Filtered key replay

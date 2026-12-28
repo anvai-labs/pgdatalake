@@ -84,7 +84,8 @@ SETTINGS_SQL = ("SELECT name, setting, source FROM pg_settings WHERE name = ANY(
 REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predicate_pushdown",
             "lakehouse.cte_stats_hook", "lakehouse.group_estimates", "lakehouse.grouped_membership",
             "lakehouse.nestloop_guard", "lakehouse.join_count_estimates",
-            "lakehouse.join_count_session", "lakehouse.join_count_capture")
+            "lakehouse.join_count_session", "lakehouse.join_count_capture",
+            "lakehouse.join_count_shadow")
 # Settings that change timings or plans; recorded once per arm.
 SETTINGS = (*REWRITES, "work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
             "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",

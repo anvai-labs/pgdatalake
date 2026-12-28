@@ -223,7 +223,8 @@ class ArmSpecTests(unittest.TestCase):
         policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
                   "lakehouse.manifest_validation_concurrency": ["4", "session"]}
         for name in ("cte_pivot", "cte_predicate_pushdown", "group_estimates", "agg_pullup",
-                     "join_count_estimates", "join_count_session", "join_count_capture", "nestloop_guard"):
+                     "join_count_estimates", "join_count_session", "join_count_capture",
+                     "join_count_shadow", "nestloop_guard"):
             policy["lakehouse." + name] = ["off", "default"]
         policy["lakehouse.plan_rows_mode"] = ["default", "default"]
         policy["lakehouse.plan_rows_scale"] = ["1.5", "session"]
@@ -246,6 +247,25 @@ class ArmSpecTests(unittest.TestCase):
         self.assertEqual(arm.identity()["unavailable_rewrites"], ["lakehouse.cte_stats_hook"])
         self.assertEqual(arm.identity()["settings"]["lakehouse.cte_pivot"], ["off", "default"])
         self.assertEqual(arm.identity()["before_planning"], "lakehouse.version()")
+
+    def test_join_count_shadow_is_distinct_from_an_unavailable_hook(self):
+        name = "lakehouse.join_count_shadow"
+        driver = mock.Mock()
+        cur = driver.connect.return_value.cursor.return_value
+        cur.fetchone.side_effect = [(101,), (True,), (102,), (True,), (103,), (True,)]
+        arm = Arm("probe")
+        available = {}
+        cur.fetchall.side_effect = lambda: [
+            (key, *available[key]) for key in cur.execute.call_args.args[1][0] if key in available]
+        for state in (["off", "default"], ["on", "session"], None):
+            with self.subTest(state=state), mock.patch.dict("sys.modules", psycopg2=driver):
+                available.clear()
+                if state:
+                    available[name] = state
+                arm.open("fixture")
+                identity = arm.identity()
+                self.assertEqual(identity["settings"], available)
+                self.assertEqual(name in identity["unavailable_rewrites"], state is None)
 
     def test_reconnect_cannot_mix_partial_settings_with_previous_identity(self):
         driver = mock.Mock()
