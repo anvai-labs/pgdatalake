@@ -15,6 +15,7 @@
 #include "catalog/namespace.h"
 #include "utils/acl.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -219,7 +220,7 @@ register_publisher_worker(void)
 	bgw.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 	bgw.bgw_start_time = BgWorkerStart_RecoveryFinished;
 	bgw.bgw_restart_time = 30;
-	snprintf(bgw.bgw_library_name, BGW_MAXLEN, "lakehouse");
+	snprintf(bgw.bgw_library_name, BGW_MAXLEN, LAKEHOUSE_LIBRARY);
 	snprintf(bgw.bgw_function_name, BGW_MAXLEN, "lakehouse_publisher_main");
 	bgw.bgw_main_arg = 0;
 	RegisterBackgroundWorker(&bgw);
@@ -280,7 +281,7 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 	bgw.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 	bgw.bgw_start_time = BgWorkerStart_RecoveryFinished;
 	bgw.bgw_restart_time = 30;
-	snprintf(bgw.bgw_library_name, BGW_MAXLEN, "lakehouse");
+	snprintf(bgw.bgw_library_name, BGW_MAXLEN, LAKEHOUSE_LIBRARY);
 	snprintf(bgw.bgw_function_name, BGW_MAXLEN, "lakehouse_publisher_main");
 	bgw.bgw_main_arg = 0;
 
@@ -381,6 +382,29 @@ publisher_sigterm(SIGNAL_ARGS)
 	SetLatch(MyLatch);
 }
 
+/*
+ * Whether this database has managed tables' extension.  A server can preload
+ * the library for the reader alone, or for another database: the worker then
+ * waits for CREATE EXTENSION, and says so once.
+ */
+static bool
+managed_extension_present(const char *dbname)
+{
+	static bool said = false;
+	bool		present;
+
+	StartTransactionCommand();
+	present = OidIsValid(get_extension_oid(LAKEHOUSE_MANAGED_EXTENSION, true));
+	CommitTransactionCommand();
+	if (!present && !said)
+		ereport(LOG,
+				(errmsg("lakehouse publisher: database \"%s\" does not have the extension \"%s\", nothing is published",
+						dbname, LAKEHOUSE_MANAGED_EXTENSION),
+				 errhint("Name the database that has the managed tables in \"lakehouse.publish_database\", or set \"lakehouse.publisher_enabled\" to off where there are none.")));
+	said = !present;
+	return present;
+}
+
 PGDLLEXPORT void
 			lakehouse_publisher_main(Datum main_arg);	/* bgw entry: must be
 														 * exported */
@@ -448,6 +472,9 @@ lakehouse_publisher_main(Datum main_arg)
 		lakehouse_publish_policy_instance(&instance);
 		if (instance.max_delay.value != LAKEHOUSE_PUBLISH_OFF)
 			scan_ms = Min(scan_ms, (int64) instance.max_delay.value * 1000);
+
+		if (!managed_extension_present(dbname))
+			goto sleep_cycle;
 
 		/* one transaction per CYCLE: discover + publish + flip */
 		SetCurrentStatementStartTimestamp();
@@ -703,6 +730,12 @@ sleep_cycle:
 		ResetLatch(MyLatch);
 		if (rc & WL_POSTMASTER_DEATH || got_sigterm)
 			break;
+
+		/*
+		 * A cycle that runs no query, for want of the extension, answers the
+		 * server's barriers here: DROP DATABASE waits for every process.
+		 */
+		CHECK_FOR_INTERRUPTS();
 	}
 	proc_exit(0);
 }

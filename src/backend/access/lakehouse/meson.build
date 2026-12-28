@@ -35,30 +35,10 @@ pg_datalake_core_dep = declare_dependency(
 
 # --- lakehouse extension module --------------------------------------------
 
-# The stock PGXS package compiles the same reader sources.
+# The stock PGXS package compiles the same sources: the reader's on every
+# major, the managed tables' on 19.
 lakehouse_sources = files(fs.read('stock/SHARED_SOURCES').split())
-lakehouse_sources += files(
-  'tableam.c',
-  'publisher.c',
-  'orphan_report.c',
-  'publish_policy.c',
-  'managed_credentials.c',
-  'managed_lookup.c',
-  'managed_send.c',
-  'managed_count.c',
-  'managed_ctid.c',
-  'managed_cursor.c',
-  'managed_trigger.c',
-  'managed_scan.c',
-  'helper_source.c',
-  'scan_helper_admission.c',
-  'managed_identity.c',
-  'managed_ddl.c',
-  'telemetry.c',
-  'scan_stats.c',
-  'cte_stats_hook.c',
-  'server_symbols.c',
-)
+lakehouse_sources += files(fs.read('stock/MANAGED_SOURCES').split())
 
 if host_system == 'windows'
   lakehouse_sources += rc_lib_gen.process(win32ver_rc, extra_args: [

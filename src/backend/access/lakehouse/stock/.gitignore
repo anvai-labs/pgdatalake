@@ -1,3 +1,4 @@
 .pgdatalake-build/
 lakehouse-third-party-notices.txt
 lakehouse-rust-library-notices.html
+lakehouse_managed--*.sql

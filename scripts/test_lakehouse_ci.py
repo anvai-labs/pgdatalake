@@ -50,7 +50,8 @@ class Qualification(unittest.TestCase):
         for tree in (lake, "src/test/lakehouse"):
             for suffix in ("c", "h"):
                 self.assertIn(f"{tree}/**/*.{suffix}", rust)
-        for path in ("meson.build", "rust_build.py", "stock/Makefile", "stock/SHARED_SOURCES"):
+        for path in ("meson.build", "rust_build.py", "stock/Makefile", "stock/SHARED_SOURCES",
+                     "stock/MANAGED_SOURCES"):
             self.assertIn(f"{lake}/{path}", rust)
         self.assertEqual(changes["outputs"]["rust"], "${{ steps.filter.outputs.rust }}")
         for name in ("rust-checks", "macos-core"):

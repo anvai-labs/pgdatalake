@@ -1,5 +1,7 @@
-# Build the extension against the installed stock PostgreSQL headers: reads on
-# every table, and direct appends on tables that opt in (module 05b).
+# Build the extensions against the installed stock PostgreSQL headers.
+# `lakehouse`: reads on every table, and direct appends on tables that opt in
+# (module 05b). On PostgreSQL 19 also `lakehouse_managed`: managed tables. One
+# library serves both.
 EXTENSION = lakehouse
 MODULE_big = anvai_lake_fdw
 DATA = lakehouse--0.1-fdw.sql lakehouse--1.5-fdw--0.1-fdw.sql
@@ -9,6 +11,7 @@ DATA = lakehouse--0.1-fdw.sql lakehouse--1.5-fdw--0.1-fdw.sql
 DOCS = lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html
 # The fork's Meson target consumes the same source manifest.
 shared_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))SHARED_SOURCES)
+managed_sources := $(shell cat $(dir $(lastword $(MAKEFILE_LIST)))MANAGED_SOURCES)
 OBJS = $(shared_sources:.c=.o)
 
 PG_CONFIG ?= pg_config
@@ -24,7 +27,19 @@ archive := $(rust_dir)/libpgdatalake_core.a
 notices := $(CURDIR)/lakehouse-third-party-notices.txt
 library_notices := $(CURDIR)/lakehouse-rust-library-notices.html
 
-PG_CPPFLAGS = -DLAKEHOUSE_STOCK_FDW -I$(lake_dir) -I$(rust_dir)
+ifneq ($(filter 19.%,$(word 2,$(shell $(PG_CONFIG) --version))),)
+managed_sql := $(shell python3 $(dir $(lastword $(MAKEFILE_LIST)))managed_sql.py --lake-dir $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifeq ($(managed_sql),)
+$(error managed_sql.py names no script of lakehouse_managed)
+endif
+EXTENSION += lakehouse_managed
+OBJS += $(managed_sources:.c=.o)
+DATA_built = $(managed_sql)
+flavor = -DLAKEHOUSE_STOCK_SERVER
+else
+flavor = -DLAKEHOUSE_STOCK_FDW
+endif
+PG_CPPFLAGS = $(flavor) -I$(lake_dir) -I$(rust_dir)
 SHLIB_LINK = $(archive) -lpthread -ldl -lm
 EXTRA_CLEAN = .pgdatalake-build lakehouse-third-party-notices.txt lakehouse-rust-library-notices.html
 
@@ -47,6 +62,9 @@ $(error The stock lakehouse package requires PostgreSQL 18.4 or later on 18; fou
 endif
 
 vpath %.c $(lake_dir)
+$(managed_sources:.c=.o) $(managed_sources:.c=.bc): $(wildcard $(lake_dir)/*.h)
+$(managed_sql): managed_sql.py lakehouse_managed.control lakehouse--0.1-fdw.sql $(lake_dir)/lakehouse.control $(wildcard $(lake_dir)/lakehouse--*.sql)
+	python3 managed_sql.py --lake-dir $(lake_dir) --out $@
 $(OBJS) $(OBJS:.o=.bc): $(header) $(addprefix $(lake_dir)/,lakehouse.h pg_compat.h lakehouse_fdw.h batch_fill.h batch_source.h cte_pivot.h cte_pred_pushdown.h read_planning.h type_matrix.h join_filter.h reader_quals.h)
 $(shlib): $(archive)
 # A dependency of its own: the list above is one line that every new shared module edits.

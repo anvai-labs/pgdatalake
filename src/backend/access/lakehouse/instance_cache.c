@@ -508,11 +508,7 @@ launch_cache(uint32 generation)
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 	worker.bgw_start_time = BgWorkerStart_ConsistentState;
 	worker.bgw_restart_time = BGW_NEVER_RESTART;
-#ifdef LAKEHOUSE_STOCK_FDW
-	strcpy(worker.bgw_library_name, "$libdir/anvai_lake_fdw");
-#else
-	strcpy(worker.bgw_library_name, "$libdir/lakehouse");
-#endif
+	strcpy(worker.bgw_library_name, "$libdir/" LAKEHOUSE_LIBRARY);
 	strcpy(worker.bgw_function_name, "lakehouse_instance_cache_main");
 	worker.bgw_main_arg = UInt32GetDatum(generation);
 	return RegisterDynamicBackgroundWorker(&worker, NULL);

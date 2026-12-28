@@ -1016,7 +1016,7 @@ launch_managed_send_worker(FunctionCallInfo fcinfo, ManagedSendMode mode)
 			(mode == SEND_PREPARE ? MANAGED_SEND_PREPARE_NAME : MANAGED_SEND_DISPATCH_NAME),
 			BGW_MAXLEN);
 	strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
-	strlcpy(worker.bgw_library_name, "lakehouse", BGW_MAXLEN);
+	strlcpy(worker.bgw_library_name, LAKEHOUSE_LIBRARY, BGW_MAXLEN);
 	strlcpy(worker.bgw_function_name, "lakehouse_managed_send_hold_main", BGW_MAXLEN);
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;

@@ -1603,6 +1603,7 @@ static const char *lakehouse_relopt_keys[] = {
 };
 #define LAKEHOUSE_NUM_RELOPTS lengthof(lakehouse_relopt_keys)
 
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
 /* The value the raw list gives `name`, one of our keys; NULL when unset. */
 static const char *
 raw_relopt(char *const *values, const char *name)
@@ -1774,6 +1775,7 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 	memcpy(out->blob, blob.data, blob.len);
 	return (bytea *) out;
 }
+#endif
 
 /* auto_publish as every reader takes it: on, true or 1, else off, false or 0. */
 static bool
@@ -8264,8 +8266,14 @@ _PG_init(void)
 	/* spec 19 §6.5 (B6): guard against unmaterialized remote NestLoop inner */
 	lakehouse_join_guard_init();
 
+#if !LAKEHOUSE_ON_STOCK_SERVER
 
+	/*
+	 * Not on a stock server: the reader's library never reserved the prefix
+	 * there, and a setting it let pass must not start to fail with this one.
+	 */
 	MarkGUCPrefixReserved("lakehouse");
+#endif
 
 	/*
 	 * P4c: the publisher worker registers STATICALLY under preload
