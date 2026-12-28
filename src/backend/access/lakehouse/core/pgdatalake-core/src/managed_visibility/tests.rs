@@ -300,6 +300,8 @@ fn malformed_or_contradictory_ids_fail_closed() {
     );
 }
 
+mod refresh_replay;
+
 mod provider_ancestry {
     use super::*;
     use crate::catalog::metadata::{Snapshot, TableMetadata};
@@ -604,6 +606,7 @@ mod provider_ancestry {
             None
         );
         let (combined, _) = ancestry.shadow_refresh(expanded, None, costs).unwrap();
+        super::refresh_replay::check(&ancestry, expanded, &combined, &costs);
         let reordered = Inputs {
             overlay: &[segment(FIRST), segment(other)],
             ..expanded

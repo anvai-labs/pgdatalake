@@ -216,6 +216,17 @@ checks the horizon, peak memory, exact ties, uncertainty and
 conflicting resource preferences. These controls qualify no
 planner change. Keep the deployment gates below.
 
+**2026-12-28 UTC · Delivery order.** The same library test calls
+the replay helper on a second transition. The visible
+input lists new segments out of order. The shadow decision must
+remove one and load three in increasing ID order. One, two and
+three scoped workers summarize the loads. For each width replay all
+six permutations of those three results. Each of the 18 maps must
+match the independent ten-row recount, including duplicate keys.
+Refuse an incomplete delivery, a repeated result in place of a
+missing one, a late duplicate and a result for the departed ID.
+This is an untimed fixture with synthetic seals and work profiles.
+
 [managed-refresh]: 06o-portable-advice.md#managed-refresh-shadow
 
 ### Gate 2 shadow
@@ -666,6 +677,9 @@ integration remain unqualified. No persistent cache follows.
 [Shared reader selection](02d-embedded-published-reader.md#physical-tile-selection)
 
 ## Superseded
+
+2026-12-28. Check a multi-segment delta as well as the single
+replacement. Only the former exercises delivery order.
 
 2026-12-28. Add a local managed control because a staged
 segment can change under the same published pin.
