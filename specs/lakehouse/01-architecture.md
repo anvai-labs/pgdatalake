@@ -4,6 +4,15 @@ Host adapters supply typed evidence. Anvai Lake I/O estimates physical
 work and plans authorized file coverage. Hosts own relational planning.
 See [scan evidence](modules/06o-portable-advice.md).
 
+The [Reader design][a06h] separates three choices. The host binds
+an approved input. The storage port opens it through an OS file
+handle or an object API. The binding delivers visible data in the
+host's representation. Keep the table protocol and file codec
+independent of all three. See the [delivery tracker][a06e].
+
+[a06h]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
+[a06e]: modules/06e-lake-io-transition.md#reader-delivery-tracker
+
 The [embedded published reader](modules/02d-embedded-published-reader.md) defines the in-process boundary for host adapters. The PostgreSQL FDW and the managed published arm share admitted Iceberg work. PostgreSQL owns execution permissions, SQL residuals, the managed cut and staged overlay.
 
 ## 1. Two kinds of Iceberg tables, one core

@@ -95,6 +95,16 @@ data access separately. Keep the existing restart requirements.
 
 [routes]: 06b-scoped-read-handoff.md#catalog-and-storage-routes
 
+**2026-12-28 · Pending host qualification.** Follow the
+[attachment decision][a06o] and [delivery tracker][qt].
+The Linux wheel remains the existing target. A macOS object reader
+needs its own consumer pin and qualification. Directory support
+requires a separate confinement proof. Keep the preferences wire,
+PostgreSQL checks and external consumer gates unchanged.
+
+[a06o]: 06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
+[qt]: 06e-lake-io-transition.md#reader-delivery-tracker
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

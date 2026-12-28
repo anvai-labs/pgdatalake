@@ -58,6 +58,69 @@ For an example, take a trusted job grant for `file:///data/orders/`, metadata `m
 
 A missing required pin returns `pin_unavailable`. A UUID or digest mismatch invalidates the attachment (`changed_binding`). Missing or unreadable referenced objects fail the scan with the relevant storage error, including after partial delivery. Retrying never advances to another file or snapshot. Use the authoritative runtime catalog for a current-source request. A newly published descriptor identifies the specific publication the producer observed.
 
+## Read backend contract
+
+**2026-12-28 · Design for the Reader.** Implement storage differences
+behind the [06h ports][port01b]. A catalog resolves a table. Only
+the host can enroll a storage route and authorize its use. A remote
+table cannot request local file access. Keep resolution, storage,
+table format and batch delivery independently replaceable.
+
+Use the same read operations for metadata, manifests, deletes and
+data. This is a semantic contract for `ObjectIo`, without a new ABI.
+
+1. Open a scoped reference under the approved root and grant. Return
+   an opaque handle, the verified length and the identity evidence
+   required by the profile. Refuse missing required evidence.
+2. Read a checked half-open byte range on that handle. Enforce bounds,
+   admission, cancellation and metering across all attempts. Complete
+   a short read against the same identity or report failure. Never
+   combine fragments from different versions. Cache hits require the
+   same authority and identity checks as the selected reuse policy.
+3. Close the handle and release its resources. Honor outstanding
+   Arrow leases. Keep unsupported operations, denied access, stale
+   identity, cancellation and I/O failures distinguishable. No read
+   grant implies permission to list, write, rename or publish.
+
+Choose adapters by access API. The OS filesystem interface covers
+both local and mounted paths. Do not dispatch by filesystem name
+such as ext4, XFS or NTFS. Isolate OS differences in secure open
+and range operations. Use a separate adapter only when a different
+API is needed, such as direct object storage. Qualify the guarantees
+of each deployment independently of adapter reuse.
+
+- **Local filesystem.** Start from the granted directory handle.
+  Require confined resolution and regular files. Read ranges through
+  the checked open file. A handle pins identity across path replacement
+  but cannot prevent in-place writes. Require immutable input for the
+  scan. Reject an unsupported confinement mechanism.
+- **Remote filesystem.** Reuse the file adapter for mounted NFS or
+  SMB. Start at the granted root on that mount and forbid crossing
+  into another. Qualify the mount with
+  its server, share or export, principal and consistency guarantees.
+  Require confinement plus a stable view for the open, such as a
+  retained snapshot. On reconnect or failover prove continuity of
+  that view and grant before continuing or stop the read. A local
+  pathname to a network mount supplies no such proof.
+- **Object store.** Use the native API for direct S3, Azure Blob or
+  ADLS Gen2, and GCS reads. A mounted view of the same bucket would
+  need filesystem qualification. Bind endpoint, namespace and key.
+  Use a retained version or the profile's verified immutable object
+  contract. Apply provider preconditions where required. Keep signing,
+  range validation and retries inside the scoped transport. Never
+  assume a provider validator is a content digest.
+
+Before qualifying a backend, replay the same visible rows and failure
+cases through each supported binding. Exercise root escape, replacement
+between ranges, concurrent offsets, truncation, cancellation, revoked
+access on reuse and resource release. Add rename and mount tests for
+filesystems, stale handles after reconnect for remote filesystems and
+a changed version during retry for object stores. Require a consistent
+authorized result or an explicit refusal or error. A partial result
+cannot count as success. No new filesystem or provider ships here.
+
+[port01b]: 06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
+
 ## Storage profiles
 
 | Store | Scoped reads and attachment identity | Optional named index |

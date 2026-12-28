@@ -321,6 +321,86 @@ including grants, cancellation, retained batches and snapshot identity.
 isolates file grouping inside the existing build. The combined host and
 Reader-only package profiles and their separate checks remain mandatory.
 
+### Reader delivery tracker
+
+**2026-12-28 · Design recorded.** Use this checklist for new profiles.
+It refines [the stages](#delivery-order) and [06h groups][groups06e].
+The [roadmap][hold06e] controls starts. Check off a deliverable only
+with the tested revision, consumer pin where applicable, artifact
+identity and linked evidence. Record a refusal or a missing prerequisite
+as open. Existing fixtures keep their original scope.
+
+```text
+A  identity and storage proofs ------------------+
+B  contracts -> ports -> isolated Reader --------+--> C hosts --> D
+                               |                                 ^
+Group 2 baselines -------------+--> Group 7 comparison ----------+
+PostgreSQL 06q profiles and eligibility run independently
+```
+
+- [ ] **A · Storage maintainers.** After a named restart, test OS
+  files and direct object APIs independently against the same
+  [backend contract][io06e]. Include the mount and provider failure
+  cases for the chosen routes. Require generation proof after owner
+  loss for new shared reuse.
+- [ ] **B · Reader maintainers, alongside A.** Complete Groups 3,
+  4 and 5 in order after the Group 1 decisions. Keep platform calls
+  out of the contracts. Test unsupported combinations, revoked
+  assignments, exhausted admission and cancellation. Prove the
+  locked Reader build independent of PostgreSQL. Capture Group 2
+  baselines before refactoring. Compare after Group 5 in Group 7.
+- [ ] **C · Binding maintainers, after A and B.** Use the
+  [02d stream gates][s2] and [platform tests](#platform-qualification).
+  Qualify each authorized host independently on its pinned graph.
+  Keep the Linux callback tests. Exercise F1 pull delivery on the
+  candidate with an empty scan, early close, retained slices,
+  zero-column rows and a failure after delivery. Require separate
+  Python and ProximaDB restarts and pins.
+- [ ] **D · Release and deployment owners.** Complete Group 8 after
+  Group 7 with F1 interoperability and the required consumer receipts.
+  Verify the signed candidate, canary and rollback under 06a before
+  switching. Leave the optional source move at E and Group 9.
+
+The optional Frame follows Group 5 with its own release gates.
+Writer work and PostgreSQL [06q](06q-postgres-batch-aggregates.md)
+retain their own dependencies. No platform test substitutes for a
+native SQL reference or authorizes a serving plan change.
+
+[groups06e]: 06h-lake-io-frame.md#revised-delivery-order
+[hold06e]: ../12-roadmap.md#frozen-tracks
+[s2]: 02d-embedded-published-reader.md#work-packages-and-integration-order
+
+### Platform qualification
+
+**2026-12-28 · Design only.** Apply the [Reader boundary][attach06e]
+within the existing build and host gates. The Python wheel currently
+targets Linux and includes both directory and Glue/S3 reads. Keep
+that coverage. Qualify each filesystem or object storage deployment
+under the [backend contract][io06e]. A first macOS candidate would
+expose Glue/S3 alone. The work requires a separate restart and a
+pinned consumer.
+
+1. Start with a failing import and scan test for the intended target.
+   Build the Reader without PostgreSQL integration. Check the locked
+   graph, native exports and installed wheel. Import must succeed
+   without the directory backend. An unsupported local scan must
+   report unsupported with zero grant, resolver, I/O and batch calls.
+2. Compare Rust and Python on both v2 pins with the same field IDs
+   and route. Run all four [02d row cases][rows06e] on each offered
+   route. Check schema, NULLs, deletes, visible values, multiplicity,
+   retained slices and release. Exercise revocation, cancellation,
+   a failed second batch and an explicit fresh attempt. Keep the
+   Linux two-route gate. A single route cannot satisfy that gate
+   or establish full host parity.
+3. Record the platform, build, Arrow versions and consumer digest
+   with the profile receipt. Require independent route checks for
+   each deployment. Neither an emulator pass nor a successful build
+   qualifies a new deployment or a different catalog or signer.
+
+[io06e]: 01b-serverless-catalog-attach.md#read-backend-contract
+[rows06e]: 02d-embedded-published-reader.md#portable-oracle-and-handoff
+[attach06e]: 06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
+
 ### Deployment experiments
 
 Keep PG's private Linux owner and direct Rust handles for embedded clients.
