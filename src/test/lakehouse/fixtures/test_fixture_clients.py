@@ -22,6 +22,14 @@ class FixtureClients(unittest.TestCase):
         with self.assertRaisesRegex(TrinoUserError, "DIVISION_BY_ZERO"):
             trino("SELECT 1; SELECT 1 / 0; SELECT 2")
 
+    def test_prepared_statements_are_local_to_one_batch(self):
+        self.assertEqual(trino("PREPARE local_plan FROM SELECT 42; EXECUTE local_plan"), "42")
+        with self.assertRaisesRegex(TrinoUserError, "NOT_FOUND"):
+            trino("EXECUTE local_plan")
+        with self.assertRaisesRegex(TrinoUserError, "NOT_FOUND"):
+            trino("PREPARE local_plan FROM SELECT 42; EXECUTE local_plan; "
+                  "DEALLOCATE PREPARE local_plan; EXECUTE local_plan")
+
     def test_independent_reads(self):
         with closing(psycopg2.connect(dbname="postgres")) as conn:
             conn.autocommit = True

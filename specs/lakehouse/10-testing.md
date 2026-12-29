@@ -203,7 +203,9 @@ Compare elapsed time and summed runner time separately on full runs.
 run serially. Keep real Trino commits, snapshot boundaries and external
 reads in the interoperability gates. Pool HTTP connections per thread.
 Each call starts with independent session properties and drains every
-statement in order. Never replay a write after an ambiguous result.
+statement in order. Rebuild request headers for each statement so that
+a prepared statement survives only in its batch and only until it is
+deallocated. Never replay a write after an ambiguous result.
 
 The publication lane shares one immutable 5,000-row table between sizing
 and ANALYZE. The reader lane shares a 2,000-row table between cache and

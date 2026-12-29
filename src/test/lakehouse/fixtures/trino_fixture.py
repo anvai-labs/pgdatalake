@@ -24,6 +24,7 @@ def cell(value):
 def trino(statement, *, session=None, timeout=90):
     # Import lazily. Other fixtures use the catalog helpers without Trino.
     from requests import Session
+    from requests.utils import default_headers
     from sqlparse import split
     from trino.dbapi import connect
 
@@ -31,6 +32,7 @@ def trino(statement, *, session=None, timeout=90):
         raise ValueError("set TRINO_URL to the published coordinator of your custom TRINO_CONTAINER")
     if not hasattr(_local, "http"):
         _local.http = Session()
+    _local.http.cookies.clear()
     # Pool sockets, but give each former CLI invocation its own logical
     # session. SET SESSION in a batch must not affect the next caller.
     connection = connect(
@@ -41,6 +43,10 @@ def trino(statement, *, session=None, timeout=90):
     )
     lines = []
     for query in split(statement, strip_semicolon=True):
+        # The driver copies optional Trino headers onto the HTTP session
+        # when it creates a cursor. Rebuild them from the logical session
+        # even when a header (e.g. a deallocated plan) is now absent.
+        _local.http.headers = default_headers()
         cursor = connection.cursor()
         try:
             cursor.execute(query)
