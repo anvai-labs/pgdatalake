@@ -201,6 +201,14 @@ A pull request with its fixtures would verify every row.
 [`stock-managed-check.py`](../../../src/test/lakehouse/fixtures/stock-managed-check.py),
 which CI runs on PostgreSQL 19. The rows below keep the tag they had; not
 every one has been compared with the fixture.)*
+*(2026-12-28: with the Python of PyIceberg that its CI step already
+has, the fixture also has
+[`stock-managed-lake.py`](../../../src/test/lakehouse/fixtures/stock-managed-lake.py)
+read both tables through the catalog, every snapshot of each. The rows and
+the live files and the current snapshot PyIceberg sees are what the
+extension reads, and each snapshot holds the rows its summary names. No
+check in CI had another engine read a table the stock managed package wrote
+before.)*
 
 | Id | Claim | Tag |
 |---|---|---|

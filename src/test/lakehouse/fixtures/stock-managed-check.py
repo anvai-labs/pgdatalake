@@ -25,6 +25,12 @@ and what the managed files do without the fork's server:
      empty database, and the tables come back with their settings. Without
      the managed extension core's pg_dump script leaves an ordinary table
      behind, unless the restore stops at the first error.
+  7. With --lake-python, a Python that has PyIceberg: it reads both tables
+     through the catalog (stock-managed-lake.py); the rows, the live files
+     and the current snapshot it sees are what the extension reads, through
+     the managed tables and the foreign one, and every snapshot holds the
+     rows its summary names. Without it nothing is read by another engine,
+     and the answer says so.
 """
 
 import argparse
@@ -32,6 +38,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import time
@@ -264,6 +271,41 @@ def crash_and_worker(pg):
     until("the started worker's publish", lambda: pg.q("reader", "SELECT max(id) FROM f_staged") == "9002")
 
 
+def lake_reads(pg, ns, python):
+    """PyIceberg reads the two tables: its rows and live files are the
+    extension's. Returns what it counted, without the rows."""
+    done = subprocess.run(
+        [*shlex.split(python), str(Path(__file__).with_name("stock-managed-lake.py")), ns, "cow", "staged"],
+        text=True, capture_output=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-2000:]
+    lake = json.loads(done.stdout)
+    for table, reads in (("cow", ("cow",)), ("staged", ("staged", "f_staged"))):
+        for through in reads:
+            lines = pg.q("reader", f"SELECT id, val FROM {through} ORDER BY id").splitlines()
+            ours = [[int(line.split("|")[0]), line.split("|")[1]] for line in lines]
+            assert lake[table]["rows"] == ours, (table, through, lake[table]["rows"][:6], ours[:6])
+        # the live files, by name and rows, and the snapshot both sides call current
+        files = pg.q("reader", f"SELECT file_path, record_count FROM lakehouse.data_files('{table}')").splitlines()
+        named = sorted("|".join((path.rsplit('/', 1)[-1], rows)) for path, rows in
+                        (line.rsplit("|", 1) for line in files))
+        assert (len(files), named) == (lake[table]["files"], lake[table]["named"]), (table, named, lake[table]["named"])
+        pg.is_("reader", f"SELECT snapshot_id_resolved FROM lakehouse.data_files('{table}') LIMIT 1",
+               str(lake[table]["current"]))
+        # Every snapshot was read, and each holds what its summary says it
+        # holds. That holds with no delete file, as here, where every UPDATE
+        # and DELETE overwrites: `total-records` counts before position and
+        # equality deletes, and the rows read come after them. The current
+        # snapshot holds the table's rows.
+        read, records = lake[table]["read"], lake[table]["records"]
+        assert lake[table]["snapshots"] > 1 and len(read) == lake[table]["snapshots"], (table, lake[table])
+        assert all(records[snapshot] is not None for snapshot in read), (table, records)
+        wrong = {snapshot: (rows, records[snapshot]) for snapshot, rows in read.items() if rows != records[snapshot]}
+        assert not wrong, (table, wrong)
+        assert read[str(lake[table]["current"])] == len(ours), (table, lake[table])
+    return {table: {key: value for key, value in lake[table].items() if key != "rows"}
+            for table in lake}
+
+
 def dump_and_restore(pg):
     # the rows of a managed table are in the lake: with them in the dump, its
     # COPY fails until the table is attached
@@ -298,6 +340,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bindir", required=True, help="bin directory of a stock PostgreSQL 19 with the package")
     parser.add_argument("--port", type=int, default=54319)
+    parser.add_argument("--lake-python", help="a Python that has PyIceberg, which then"
+                        " reads what the package wrote (item 7)")
     args = parser.parse_args()
     ns = "stock_managed_" + uuid4().hex[:8]
     base = f"/catalog/v1/{rest('GET', '/catalog/v1/config?warehouse=smoke')['defaults']['prefix']}/namespaces"
@@ -319,6 +363,7 @@ def main():
                 owned_objects(pg)
                 publication_workers(pg)
                 crash_and_worker(pg)
+                lake = lake_reads(pg, ns, args.lake_python) if args.lake_python else None
                 dump_and_restore(pg)
             finally:
                 pg.stop()
@@ -328,7 +373,7 @@ def main():
             for table in created:
                 rest("DELETE", f"{base}/{ns}/tables/{table}?purgeRequested=true")
             rest("DELETE", f"{base}/{ns}")
-    print(json.dumps({"case": "stock-managed", "all_checks_passed": True}))
+    print(json.dumps({"case": "stock-managed", "all_checks_passed": True, "lake": lake}))
 
 
 if __name__ == "__main__":
