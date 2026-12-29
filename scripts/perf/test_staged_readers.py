@@ -21,6 +21,21 @@ def rows(name):
 
 
 class SharedReaders(unittest.TestCase):
+    def test_all_measured_connections_must_share_the_spill_policy(self):
+        clients = [unittest.mock.Mock() for _ in bench.STREAMS]
+        expected = dict.fromkeys(bench.SETTINGS, "same")
+        self.assertIn("lakehouse.memory_execution_reserve", expected)
+        self.assertIn("temp_file_limit", expected)
+        for client in clients:
+            client.fetchall.return_value = list(expected.items())
+        self.assertEqual(bench.client_settings(clients), expected)
+        clients[1].fetchall.return_value = list(dict(expected, work_mem="128").items())
+        with self.assertRaisesRegex(ValueError, "work_mem"):
+            bench.client_settings(clients)
+        clients[1].fetchall.return_value = []
+        with self.assertRaisesRegex(ValueError, "missing"):
+            bench.client_settings(clients)
+
     def test_private_server_ignores_inherited_libpq_defaults(self):
         inherited = {"PGHOSTADDR": "invalid", "PGSERVICE": "other", "PGPORT": "1",
                      "PGOPTIONS": "-c work_mem=2MB", "PGSERVICEFILE": "other.conf"}

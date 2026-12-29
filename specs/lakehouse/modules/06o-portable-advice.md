@@ -26,6 +26,15 @@ Page-skipping checks reuse heap results for each predicate and deletion
 case. Query counts and elapsed times describe test execution only.
 The 06l evidence and 08d gates remain unchanged.
 
+## 2026-12-29 · Verify experiment settings
+
+The [sweep](../../../scripts/perf/README.md#re-baseline-sweep-with-both-ledgers)
+can require effective PostgreSQL settings and sources on every connection.
+The [staged reader](../../../scripts/perf/staged_readers.py) checks each
+login's memory and spill settings before comparing builds. These checks
+establish host configuration only. They supply no 06l scan evidence or
+08d cost input. The preferences wire and reader defaults stay unchanged.
+
 ## 2026-12-29 · First file after pruning
 
 The PostgreSQL [file-open coordinator](02d-embedded-published-reader.md#bounded-parquet-file-opens)
