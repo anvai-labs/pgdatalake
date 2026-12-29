@@ -31,6 +31,10 @@ mod bloom_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[path = "sections_tests.rs"]
+mod sections_tests;
+
 // The file target is soft. This quota is hard, including indexes and footer.
 // Allow a full 4 GiB target plus a final group and its closing metadata.
 struct Spool {

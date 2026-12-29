@@ -134,6 +134,34 @@ to.
 At that time the writer passed over the properties for Bloom filters without a
 word. Since W2 it takes them, as described below.
 
+### Held by a test since W1 (2026-12-29)
+
+A test in the writer's crate writes every type the writer takes, by each of its
+four ways of writing, and reads each file with the reader's library:
+
+- Every column chunk has its least and its greatest value, marked exact, and
+  the count of its NULLs. A text longer than 64 bytes is cut and not marked.
+- Of a float column the bounds are those of the values that are not NaN, with
+  the count of NaN beside them; of a column of NaN alone they are NaN.
+- The column index and the offset index are there, the counts of NULLs in the
+  pages add up to that of the chunk, and for whole numbers the bounds of the
+  pages are those of the chunk.
+- In the manifest the counts of every column, and the bounds of whole numbers,
+  floats, dates, times, timestamps and text, are those of the rows.
+
+`bloom-writer-check.py` makes the same check through SQL, with five column
+types, on every path that writes a file: an insert into a foreign table, a
+managed table that writes straight to the lake, one that publishes what was
+staged, each also with the table's own options, and a rewrite of the files. It
+reads with PyArrow 27, which shows the bounds of every column but the float one.
+
+**The bounds of a float column are in an order that not every reader knows.**
+Our library declares the IEEE 754 total order for a float column. The format
+tells a reader that does not know the order of a column to ignore its bounds.
+PyArrow 27.0.0 does so: it shows the count of NULLs and both page indexes of
+such a column of ours, and no bounds. On such a reader no row group and no page
+of ours is skipped by a float condition.
+
 ## What Bloom filters cost
 
 The same file with a filter on every column, sized for the 262,144 rows of a
@@ -345,7 +373,7 @@ counts as in order by its bytes alone.
 
 | Step | Content | Needs |
 |---|---|---|
-| W1 | A test that page indexes, null counts and exact bounds are in every file, from each write path | nothing |
+| W1 | Done 2026-12-29: a test that page indexes, null counts and exact bounds are in every file, from each way the writer has and from each path in SQL that writes one | nothing |
 | R1 | Done 2026-12-26: the reader fetches filters in several runs, and decides a part of the groups, when one read is too large or a group has no filter | text and larger filters in the reader |
 | R2 | Dropped 2026-12-25: text bounds that are not marked exact, as described above | |
 | W2 | Bloom filters with the rules above, under a writer name that [the reader's list](02g-predicate-evidence.md#implemented-optional-bloom-strategy) takes. By table property and by local option (extension 0.14): done 2026-12-27 | R1 |
