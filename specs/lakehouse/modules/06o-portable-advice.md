@@ -26,6 +26,15 @@ Page-skipping checks reuse heap results for each predicate and deletion
 case. Query counts and elapsed times describe test execution only.
 The 06l evidence and 08d gates remain unchanged.
 
+## 2026-12-29 · PostgreSQL staged scan checks
+
+[Projected batches](03-managed-visibility.md#projected-staged-batches-2026-12-29)
+use the existing host column map after checking visibility. The scan
+retains its validated last batch and rewinds earlier batches locally.
+A shared retention refusal changes the spill decision only. The decoded
+row count serves ANALYZE. None of these local observations crosses the
+06l input, alters 08d eligibility or changes the preferences wire.
+
 ## 2026-12-29 · Local read and overwrite evidence
 
 The [audit follow-up](../handoffs/data-structures-2026-12-29.md#implementation-status)
@@ -37,8 +46,8 @@ no table result with a planning cycle. The same audit covers cache
 eviction, partial and cold ranges, owner release acknowledgments, helper
 accounting, catalog expiry, selected Puffin ranges and publisher discovery.
 The [reuse rules](../23-reader-reuse.md#bounded-reuse-and-release-acknowledgments--2026-12-29)
-describe their lifetimes. PostgreSQL spools the decoded
-[staged overlay](03-managed-visibility.md#statement-and-transaction-storage-2026-12-29)
+describe their lifetimes. PostgreSQL budgets the decoded
+[staged overlay](03-managed-visibility.md#projected-staged-batches-2026-12-29)
 under work_mem. Its local count serves ANALYZE only. A spill does not
 supply a cost estimate or a planning fact. The
 [manifest length check](../07-transactions.md) applies again when the

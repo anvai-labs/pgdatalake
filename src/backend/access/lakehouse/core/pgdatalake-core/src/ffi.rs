@@ -3153,55 +3153,87 @@ fn cell_text(v: crate::parquet::CellValue) -> String {
 
 /// The table AM owns one schema across all pages of a scan.
 pub struct DeltaDecoder {
+    // The host releases the decoder after discarding the retained batches.
+    retention: Option<crate::memory::front::ReleaseOnDrop>,
     columns: Vec<crate::writer::WriteColumn>,
 }
 
 impl DeltaDecoder {
+    // Reserve once for the scan. Keep optional staged data out of the
+    // execution reserve required to read the published base.
+    fn admit(&mut self, requested_kb: u32) -> u32 {
+        use crate::memory::front::{acquire, Credit, ReleaseOnDrop};
+        match acquire(u64::from(requested_kb) * 1024) {
+            Credit::Refused => 0,
+            Credit::Unbudgeted => requested_kb,
+            Credit::Granted(id) => {
+                self.retention = Some(ReleaseOnDrop::new(id));
+                requested_kb
+            }
+        }
+    }
+
     fn parse(schema: &CStr) -> Result<Self, String> {
         serde_json::from_str(&schema.to_string_lossy())
-            .map(|columns| Self { columns })
+            .map(|columns| Self {
+                columns,
+                retention: None,
+            })
             .map_err(|e| format!("delta rows: schema json: {e}"))
     }
 }
 
-// Offset zero denotes NULL. A real empty string has its own terminator.
-// Take pointers only after rendering all cells, since the buffer may move.
-// The largest row of this segment determines the scratch space.
-fn decode_delta_text(
+/// One borrowed staged cell. Only long and boolean are native. Other
+/// non-NULL cells lend exactly len UTF-8 bytes (no terminator).
+#[repr(C)]
+pub struct PgDatalakeDeltaCell {
+    pub text: *const u8,
+    pub len: usize,
+    pub scalar: i64,
+    pub is_null: bool,
+}
+
+fn decode_delta_rows(
     payload: &[u8],
     cols: &[crate::writer::WriteColumn],
-    mut emit: impl FnMut(&[*const c_char]) -> bool,
+    mut emit: impl FnMut(&[PgDatalakeDeltaCell]) -> bool,
 ) -> Result<(), String> {
-    let mut text = vec![0u8];
-    let mut offsets = Vec::with_capacity(cols.len());
-    let mut pointers = Vec::with_capacity(cols.len());
+    use crate::catalog::metadata::IcebergType;
+    use crate::parquet::CellValue;
+
+    // Move string ownership into this row rather than copying the bytes
+    // into a second rendering buffer. No pointer survives the callback.
+    let mut text = Vec::with_capacity(cols.len());
+    let mut output = Vec::with_capacity(cols.len());
     let mut push = |ri: usize, row: &serde_json::Value| {
-        text.truncate(1);
-        offsets.clear();
-        pointers.clear();
+        text.clear();
+        output.clear();
         let cells = crate::writer::parse_row_json_padded(cols, row)
             .map_err(|e| format!("row {ri}: {e}"))?;
-        for cell in cells {
-            if matches!(cell, crate::parquet::CellValue::Null) {
-                offsets.push(0);
-            } else {
-                let value = cell_text(cell);
-                if value.as_bytes().contains(&0) {
-                    return Err(format!("row {ri}: interior NUL in cell"));
+        for (cell, col) in cells.into_iter().zip(cols) {
+            let mut out = PgDatalakeDeltaCell {
+                text: std::ptr::null(),
+                len: 0,
+                scalar: 0,
+                is_null: false,
+            };
+            match (cell, &col.ty) {
+                (CellValue::Null, _) => out.is_null = true,
+                (CellValue::Bool(b), IcebergType::Boolean) => out.scalar = i64::from(b),
+                (CellValue::Int64(n), IcebergType::Long) => out.scalar = n,
+                (other, _) => {
+                    let value = cell_text(other);
+                    if value.as_bytes().contains(&0) {
+                        return Err(format!("row {ri}: interior NUL in cell"));
+                    }
+                    out.len = value.len();
+                    out.text = value.as_ptr();
+                    text.push(value);
                 }
-                offsets.push(text.len());
-                text.extend_from_slice(value.as_bytes());
-                text.push(0);
             }
+            output.push(out);
         }
-        pointers.extend(offsets.iter().map(|&offset| {
-            if offset == 0 {
-                std::ptr::null()
-            } else {
-                text[offset..].as_ptr().cast()
-            }
-        }));
-        if !emit(&pointers) {
+        if !emit(&output) {
             return Err("row sink refused input".into());
         }
         Ok(())
@@ -3221,22 +3253,27 @@ fn decode_delta_text(
 /// # Safety
 /// The caller owns a writable, initially NULL decoder pointer, reuses it
 /// only for the same NUL-terminated schema and closes it once. Payload is
-/// readable for len bytes. The callback must consume the nullable C strings
+/// readable for len bytes. `memory_kb` is a separate writable word holding
+/// the requested retention limit. On first use the host must honor the
+/// returned limit (zero means spill) before storing any rows and discard
+/// the store before closing the decoder. The callback must consume the cells
 /// synchronously, never unwind or longjmp, and return false to stop.
 /// The error buffer is NULL or writable for `err_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_delta_rows_stream(
     decoder: *mut *mut DeltaDecoder,
+    memory_kb: *mut u32,
     schema_json: *const c_char,
     payload: *const u8,
     len: usize,
-    emit: Option<extern "C" fn(*mut std::ffi::c_void, *const *const c_char, usize) -> bool>,
+    emit: Option<extern "C" fn(*mut std::ffi::c_void, *const PgDatalakeDeltaCell, usize) -> bool>,
     context: *mut std::ffi::c_void,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
     guarded("delta rows", false, err_buf, err_len, || {
-        let (Some(handle), Some(emit)) = (decoder.as_mut(), emit) else {
+        let (Some(handle), Some(emit), Some(limit)) = (decoder.as_mut(), emit, memory_kb.as_mut())
+        else {
             set_err(err_buf, err_len, "delta rows: missing decoder or sink");
             return false;
         };
@@ -3246,7 +3283,10 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_stream(
         }
         if handle.is_null() {
             match DeltaDecoder::parse(CStr::from_ptr(schema_json)) {
-                Ok(schema) => *handle = Box::into_raw(Box::new(schema)),
+                Ok(mut schema) => {
+                    *limit = schema.admit(*limit);
+                    *handle = Box::into_raw(Box::new(schema));
+                }
                 Err(e) => {
                     set_err(err_buf, err_len, &e);
                     return false;
@@ -3255,7 +3295,7 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_stream(
         }
         let cols = &(**handle).columns;
         let bytes = std::slice::from_raw_parts(payload, len);
-        let result = decode_delta_text(bytes, cols, |cells| {
+        let result = decode_delta_rows(bytes, cols, |cells| {
             emit(context, cells.as_ptr(), cells.len())
         });
         if let Err(e) = result {
@@ -9397,6 +9437,49 @@ mod tests {
         assert!(stats.validate_gets < before, "{stats:?} after the reset");
     }
 
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn staged_store_declines_retention_without_a_live_owner() {
+        use crate::memory::front;
+        let mut decoder = DeltaDecoder::parse(cr#"[{"name":"id","type":"long"}]"#).unwrap();
+        assert_eq!(decoder.admit(64), 64);
+        front::set_enabled(true);
+        let allowed = decoder.admit(64);
+        front::set_enabled(false);
+        assert_eq!(allowed, 0);
+    }
+
+    #[test]
+    fn staged_native_cells_keep_bigint_and_bool_out_of_the_text_pool() {
+        let schema = DeltaDecoder::parse(
+            cr#"[{"name":"id","type":"long"},{"name":"flag","type":"boolean"},{"name":"n","type":"int"}]"#,
+        ).unwrap();
+        let mut count = 0;
+        decode_delta_rows(
+            b"[[-9223372036854775808,false,17],[null,true]]",
+            &schema.columns,
+            |row| {
+                assert!(row[0].text.is_null() && row[1].text.is_null());
+                assert_eq!(row[0].is_null, count == 1);
+                assert!(!row[1].is_null);
+                assert_eq!(row[1].scalar, count);
+                if count == 0 {
+                    assert_eq!(row[0].scalar, i64::MIN);
+                    assert_eq!(
+                        unsafe { std::slice::from_raw_parts(row[2].text, row[2].len) },
+                        b"17"
+                    );
+                } else {
+                    assert!(row[2].is_null);
+                }
+                count += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+    }
+
     #[test]
     fn staged_rows_validate_all_cells_and_reuse_one_row() {
         let schema = DeltaDecoder::parse(
@@ -9409,7 +9492,7 @@ mod tests {
             "[[1],[false]]",
         ] {
             assert!(
-                decode_delta_text(bad.as_bytes(), &schema.columns, |_| true).is_err(),
+                decode_delta_rows(bad.as_bytes(), &schema.columns, |_| true).is_err(),
                 "{bad}"
             );
         }
@@ -9421,12 +9504,13 @@ mod tests {
         );
         let mut first = None;
         let mut rows = 0;
-        decode_delta_text(payload.as_bytes(), &schema.columns, |cells| {
+        decode_delta_rows(payload.as_bytes(), &schema.columns, |cells| {
             assert_eq!(cells.len(), 2);
-            assert_eq!(*first.get_or_insert(cells[0]), cells[0]);
-            assert_eq!(cells[1].is_null(), rows % 3 != 0);
-            if !cells[1].is_null() {
-                assert!(unsafe { CStr::from_ptr(cells[1]) }.is_empty());
+            assert_eq!(*first.get_or_insert(cells.as_ptr()), cells.as_ptr());
+            assert_eq!(cells[1].is_null, rows % 3 != 0);
+            if !cells[1].is_null {
+                assert!(!cells[1].text.is_null());
+                assert_eq!(cells[1].len, 0);
             }
             rows += 1;
             true
@@ -9439,7 +9523,7 @@ mod tests {
     fn delta_rows_stream_stops_on_refusal_and_validates_the_tail() {
         extern "C" fn accept(
             ctx: *mut std::ffi::c_void,
-            cells: *const *const c_char,
+            cells: *const PgDatalakeDeltaCell,
             count: usize,
         ) -> bool {
             let rows = unsafe { &mut *ctx.cast::<Vec<Vec<Option<Vec<u8>>>>>() };
@@ -9447,8 +9531,14 @@ mod tests {
             rows.push(
                 cells
                     .iter()
-                    .map(|&p| {
-                        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_bytes().to_vec())
+                    .map(|p| {
+                        (!p.is_null).then(|| {
+                            if p.text.is_null() {
+                                p.scalar.to_string().into_bytes()
+                            } else {
+                                unsafe { std::slice::from_raw_parts(p.text, p.len) }.to_vec()
+                            }
+                        })
                     })
                     .collect(),
             );
@@ -9458,9 +9548,11 @@ mod tests {
         let mut decoder = std::ptr::null_mut();
         let mut err = [0 as c_char; 256];
         let mut rows = Vec::<Vec<Option<Vec<u8>>>>::new();
+        let mut memory_kb = 64u32;
         let mut stream = |bytes: &[u8], rows: &mut Vec<Vec<Option<Vec<u8>>>>| unsafe {
             pg_datalake_delta_rows_stream(
                 &raw mut decoder,
+                &raw mut memory_kb,
                 schema.as_ptr(),
                 bytes.as_ptr(),
                 bytes.len(),
@@ -9489,16 +9581,13 @@ mod tests {
             cr#"[{"name":"id","type":"long"},{"name":"name","type":"string"}]"#,
         )
         .unwrap();
-        let mut expected = [("1", Some("a")), ("2", None), ("3", Some("c"))].into_iter();
-        decode_delta_text(br#"[[1,"a"],[2,null],[3,"c"]]"#, &schema.columns, |cells| {
+        let mut expected = [(1, Some("a")), (2, None), (3, Some("c"))].into_iter();
+        decode_delta_rows(br#"[[1,"a"],[2,null],[3,"c"]]"#, &schema.columns, |cells| {
             let (id, name) = expected.next().unwrap();
-            assert_eq!(
-                unsafe { CStr::from_ptr(cells[0]) }.to_bytes(),
-                id.as_bytes()
-            );
-            let got = (!cells[1].is_null())
-                .then(|| unsafe { CStr::from_ptr(cells[1]) }.to_str().unwrap());
-            assert_eq!(got, name);
+            assert_eq!(cells[0].scalar, id);
+            let got = (!cells[1].is_null)
+                .then(|| unsafe { std::slice::from_raw_parts(cells[1].text, cells[1].len) });
+            assert_eq!(got, name.map(str::as_bytes));
             true
         })
         .unwrap();

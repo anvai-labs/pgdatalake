@@ -55,16 +55,35 @@ row, including under LIMIT. A parallel reader validates its whole claim.
 The host catches errors inside the row callback, stops decoding and
 rethrows the original error after the Rust frame returns.
 
-A rewindable tuplestore copies the live columns as C strings with a
-separate NULL bitmap. Type conversion stays at row delivery. The store
-uses work_mem per scan process and spills to PostgreSQL temporary files
-subject to temp_file_limit. A serial rescan rewinds the same store.
-Parallel readers clear their previous claim before refilling. ANALYZE
-uses the store's tuple count without another decoding or counting pass.
-These limits cover the decoded backlog. SPI results, a detoasted payload,
-the largest rendered row and the transaction's own writes use separate
-memory. The C callback copies all fields before the decoder reuses the
-row buffer. A rescan retains no pointers into Rust row storage.
+### Projected staged batches (2026-12-29)
+
+The [staged store](../../../src/backend/access/lakehouse/staged_store.c)
+retains only the scan projection, including columns required for residual
+quals. Whole-row, unprojected and bound overlay reads retain all live
+columns. A bound scan can still change its projection when it installs
+the pin. Every input cell, including an omitted field, goes through the
+same schema decoder and interior NUL checks before delivery. The decoder
+lends native long and boolean scalars and length-delimited UTF-8 for the
+other fields for one callback. Bigint and boolean vectors preserve NULL
+independently of zero and false. Other columns use offsets into batch-owned
+strings. Offset zero means NULL. Empty strings have their own terminator.
+Input functions, typmods and narrow integer checks stay at delivery.
+
+The host buffers up to 128 rows and the smaller of 64 KiB or a quarter
+of work_mem, reducing the row count for wide schemas. A scan serves its
+validated last batch directly. Earlier batches and exceptional single rows
+go into a rewindable PostgreSQL tuplestore using the rest of the budget.
+No row can escape validation early. A serial rescan rewinds the stored
+prefix and resets the batch position. Parallel readers discard the entire
+previous claim before refilling. ANALYZE uses the decoded row count,
+independent of the number of batches. No rescan borrows Rust pointers.
+
+Each scan process uses the [tracked retention budget](21a-instance-ranges.md#memory-budget--2026-12-15)
+when enabled. Refusal sends rows directly to a zero-budget tuplestore.
+Spills remain subject to temp_file_limit. The budget covers the decoded
+backlog. SPI pages, a detoasted payload, the largest row, PostgreSQL I/O
+and tuple scratch space, allocator overhead and transaction-owned writes
+can require additional memory.
 
 ## Independent test package
 
@@ -1334,6 +1353,11 @@ selection of Parquet ranges.
 
 
 ## Superseded
+
+2026-12-29 · The first staged store copied every live field as a C string
+into one minimal tuple per row and counted tuples for ANALYZE. Even an ID
+projection spilled unused text. Projected batches keep validation intact,
+reserve retention across scans and count rows before batching.
 
 2026-12-20. The multi-relation projection gate admitted only inner joins.
 The semi-join qualification above admits independent scans after pull-up

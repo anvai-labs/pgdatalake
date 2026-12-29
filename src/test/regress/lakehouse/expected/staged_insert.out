@@ -228,6 +228,28 @@ SET LOCAL enable_memoize = off;
 SET LOCAL enable_material = off;
 SET LOCAL enable_seqscan = off;
 SET LOCAL temp_file_limit = 0;
+-- A narrow projection fits in memory even when discarded text would spill.
+-- The final omitted cell must still be validated before LIMIT returns.
+DO $projection$
+DECLARE
+    n bigint;
+BEGIN
+    SELECT sum(id) INTO n FROM stg WHERE id > 100;
+    IF n IS DISTINCT FROM 2302976 THEN
+        RAISE EXCEPTION 'unexpected staged projection sum %', n;
+    END IF;
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    VALUES ('stg'::regclass, convert_to('[[2149,false]]', 'UTF8'), 1);
+    BEGIN
+        PERFORM id FROM stg LIMIT 1;
+        RAISE EXCEPTION 'staged projection skipped malformed cell';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
+        NULL;
+    END;
+    DELETE FROM lakehouse.lakehouse_delta_segments
+    WHERE relid = 'stg'::regclass AND payload = convert_to('[[2149,false]]', 'UTF8');
+END
+$projection$;
 DO $limit$
 BEGIN
     PERFORM name FROM stg LIMIT 1;
@@ -251,6 +273,44 @@ BEGIN
     END IF;
 END
 $spill$;
+ROLLBACK;
+-- Cross vector boundaries with a partially consumed rescan, NULLs, empty
+-- strings, signed extremes and a string larger than the batch target.
+BEGIN;
+CREATE TABLE stg_mix (id bigint, flag boolean, note text) USING lakehouse;
+DO $mixed$
+DECLARE
+    mismatch boolean;
+    first_values text[];
+BEGIN
+    PERFORM lakehouse.attach_table('stg_mix'::regclass, 'analytics.mix', 'unreachable_srv');
+    CREATE TEMP TABLE expected_mix ON COMMIT DROP AS
+    SELECT CASE WHEN i = 1 THEN '-9223372036854775808'::bigint
+                WHEN i = 2 THEN '9223372036854775807'::bigint
+                WHEN i % 13 = 0 THEN NULL ELSE i END AS id,
+           CASE WHEN i % 7 <> 0 THEN i % 2 = 0 END AS flag,
+           CASE WHEN i = 131 THEN repeat('a', 100000)
+                WHEN i % 11 = 0 THEN NULL
+                WHEN i % 3 = 0 THEN '' ELSE i::text END AS note
+    FROM generate_series(1, 301) i;
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    SELECT 'stg_mix'::regclass,
+           convert_to(json_agg(json_build_array(id, flag, note) ORDER BY id)::text, 'UTF8'),
+           301 FROM expected_mix;
+    SELECT EXISTS ((TABLE expected_mix EXCEPT ALL TABLE stg_mix)
+                   UNION ALL (TABLE stg_mix EXCEPT ALL TABLE expected_mix)) INTO mismatch;
+    IF mismatch THEN
+        RAISE EXCEPTION 'staged batch changed a value';
+    END IF;
+    SELECT array_agg(note ORDER BY n) INTO first_values
+    FROM (VALUES (4), (8), (4)) AS outer_rows(n)
+    CROSS JOIN LATERAL
+        (SELECT note FROM stg_mix WHERE id = n LIMIT 1) AS inner_row;
+    IF first_values IS DISTINCT FROM ARRAY['4','4','8'] THEN
+        RAISE EXCEPTION 'staged rewind lost the first batch';
+    END IF;
+END
+$mixed$;
 ROLLBACK;
 -- #154: infinite date/timestamp values must be refused at the row emitter
 -- (the pre-commit capture), not epoch-shifted into a wrong FINITE value: the
