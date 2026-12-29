@@ -193,6 +193,7 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
     let table = fixture.published_table();
     let binding = recorded_binding(&table);
     let allowed = std::cell::Cell::new(false);
+    let revoke_after_walk = std::cell::Cell::new(None);
     let open = |limit, expected: Option<arrow::datatypes::SchemaRef>| {
         binding.open(
             RecordedRun {
@@ -216,6 +217,11 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
             },
             |_| {
                 if allowed.get() {
+                    if let Some(start) = revoke_after_walk.get() {
+                        if !object_requests(&fixture, start, "deletes.avro").is_empty() {
+                            allowed.set(false);
+                        }
+                    }
                     Ok(RunAccess::Direct { generation: 1 })
                 } else {
                     Err(VisibleReadError::PermissionDenied("revoked".into()))
@@ -229,14 +235,38 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
     ));
     assert_eq!(fixture.requests(), []);
     allowed.set(true);
-    let stale = std::sync::Arc::new(arrow::datatypes::Schema::empty());
+    let projection = |id: &str| {
+        let field = Field::new("prefix", DataType::Int64, true).with_metadata(
+            std::collections::HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                id.to_owned(),
+            )]),
+        );
+        Arc::new(ArrowSchema::new(vec![field]))
+    };
+    // Even with no possible matches, the field ID in Arrow metadata
+    // must agree before fetching the equality delete.
+    for stale in [Arc::new(ArrowSchema::empty()), projection("7")] {
+        assert!(matches!(
+            open(i64::MAX, Some(stale)),
+            Err(VisibleReadError::BindingChanged(_))
+        ));
+    }
+    // Grant the post-manifest check, then revoke. The next check
+    // must still take precedence over the stale projection.
+    revoke_after_walk.set(Some(fixture.requests().len()));
     assert!(matches!(
-        open(i64::MAX, Some(stale)),
-        Err(VisibleReadError::BindingChanged(_))
+        open(i64::MAX, Some(projection("7"))),
+        Err(VisibleReadError::PermissionDenied(_))
     ));
-    assert_eq!(object_requests(&fixture, 0, FIRST), []);
-    assert_eq!(object_requests(&fixture, 0, LATER), []);
-    let mut stream = open(20, None).unwrap();
+    revoke_after_walk.set(None);
+    allowed.set(true);
+    assert_ne!(object_requests(&fixture, 0, "deletes.avro"), []);
+    for name in [DELETE, FIRST, LATER] {
+        assert_eq!(object_requests(&fixture, 0, name), []);
+    }
+    let mut stream = open(20, Some(projection("17"))).unwrap();
+    assert_ne!(object_requests(&fixture, 0, DELETE), []);
     assert_eq!(stream.completed_observation(), None);
     let batch = stream.next_batch().unwrap().unwrap();
     assert_eq!(stream.completed_observation(), None);

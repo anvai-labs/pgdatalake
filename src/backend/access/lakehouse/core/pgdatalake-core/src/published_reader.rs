@@ -351,7 +351,7 @@ impl PublishedTable {
         let domain = build.reduce(&token)?;
         token.check()?;
         plan.prepare_visible(
-            request.field_ids,
+            (request.field_ids, None),
             request.max_outstanding_batches,
             request.max_retained_bytes,
             &token,
@@ -398,7 +398,7 @@ impl PublishedTable {
         observed
             .plan_for_host(request.snapshot_id, &token)?
             .prepare_visible(
-                request.field_ids,
+                (request.field_ids, None),
                 request.max_outstanding_batches,
                 request.max_retained_bytes,
                 &token,

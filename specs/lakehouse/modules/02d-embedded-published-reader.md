@@ -1029,9 +1029,10 @@ empty result is possible only after the usual binding and grant checks.
    Recorded workers can supply the enrolled Arrow projection through
    `RunReadOptions::with_expected_schema`. Compare the entire schema,
    including order, names, nullability, types and metadata, against the
-   admitted transport schema before opening any data tasks. A mismatch
-   fails the binding even if every group is excluded. The host must still
-   establish the enrollment and the SQL meaning of its restriction.
+   admitted transport schema before loading delete files or opening any
+   data task. A mismatch fails the binding even if every group is
+   excluded. The host must still establish the enrollment and the SQL
+   meaning of its restriction.
 2. Resolve each ID against the selected schema and transport fields. Admit
    only signed Iceberg int and long columns and in-range integer constants.
    The shared terms cover equality, the four ordered comparisons, inclusive
