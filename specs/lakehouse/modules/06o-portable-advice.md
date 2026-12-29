@@ -30,7 +30,8 @@ The 06l evidence and 08d gates remain unchanged.
 
 The [source checkpoint](../retro/v0.1.0-reader.2.md) records local
 checks of the PostgreSQL reader and the installation path for the test
-suites. It changes no 06l scan fact, 08d gate, authorization policy,
+suites. Its historical comparisons separate DuckDB proxy counts from
+PostgreSQL logical reads. It changes no 06l scan fact, 08d gate, authorization policy,
 consumer pin or preferences field. The planning work remains in shadow.
 
 ## 2026-12-29 · PostgreSQL staged scan checks

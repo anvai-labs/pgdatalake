@@ -186,3 +186,31 @@ class SharedReaders(unittest.TestCase):
             self.assertAlmostEqual(sum(float(r[market + "_usd"]) for r in run)
                                    + cost[market]["unallocated_usd"],
                                    cost[market]["subtotal_usd"])
+
+    def test_archived_duckdb_comparison(self):
+        pg = rows("published.csv")
+        duck = rows("duckdb-20261214.csv")
+        self.assertEqual([d["q"] for d in duck], [str(i) for i in range(1, 104)])
+        same = []
+        exact = []
+        for a, d in zip(pg, duck, strict=True):
+            self.assertEqual(a["q"], d["q"])
+            self.assertEqual(a["sql_sha256"], d["sql_sha256"])
+            self.assertEqual((d["status"], d["counted_status"]), ("ok", "ok"))
+            self.assertEqual(d["list"], "0")
+            if (a["rows"], a["digest"]) == (d["rows"], d["digest"]):
+                same.append(d["q"])
+                if a["sql_sha256"] == d["executed_sql_sha256"]:
+                    exact.append(d["q"])
+        self.assertEqual([a["q"] for a, d in zip(pg, duck) if a["rows"] != d["rows"]],
+                         ["37", "77"])
+        self.assertEqual([d["q"] for d in duck if d["sql_sha256"] != d["executed_sql_sha256"]],
+                         ["22", "76", "81", "94"])
+        self.assertEqual((len(same), len(exact)), (69, 66))
+        self.assertEqual(sum(int(d["wall_ms"]) for d in duck), 357969)
+        self.assertEqual(sum(int(d["whole_get"]) + int(d["range_get"]) for d in duck), 52175)
+        self.assertEqual(sum(int(d["head"]) for d in duck), 509)
+        self.assertEqual(sum(int(d["whole_bytes"]) + int(d["range_bytes"]) for d in duck),
+                         21275343454)
+        self.assertEqual(sum(int(d["wall_ms"]) for d in duck if d["q"] in exact), 229122)
+        self.assertEqual(sum(int(a["wall_ns"]) for a in pg if a["q"] in exact), 370535579868)

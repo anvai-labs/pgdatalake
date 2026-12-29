@@ -193,3 +193,30 @@ dump and its Iceberg objects are not distributed. Freshly generated SF10
 data can have different pins, statistics, answers at ties and physical
 layout. The checked-in records support auditing the published comparison.
 Independent timing reproduction depends on those inputs and host load.
+
+## DuckDB archive
+
+The [DuckDB extract](duckdb-20261214.csv) comes from the 14 December
+2026 Iceberg run of [the driver](https://github.com/anvai-labs/pgdatalake/blob/83163b8c7038ae4bb9dae611d17da531d34ff61f/scripts/perf/duckdb_tpcds.py).
+The private JSON receipt has SHA-256
+`9ad59aab74687327bdd1b3129a9471f0eae5699bfd05ab5e17cacfefbcef1bcd`.
+Its 24 snapshot IDs matched published.json before and after the run,
+including five additional bindings to the same snapshots. The receipt
+contains local configuration and plans and is not distributed here.
+
+Each row retains one timed sample from the 16-thread arm in milliseconds,
+the original and executed SQL hashes, the row count and sorted row JSON
+digest. The driver rewrote IDs 22 (integer division), 76 (qualification),
+81 and 94 (quoting). IDs are file numbers. Join on q and sql_sha256,
+then require identical rows and digest for the matching subset. Also
+require executed_sql_sha256 to equal sql_sha256 for the stricter subset.
+The [release table](../../../specs/lakehouse/retro/v0.1.0-reader.2.md#archived-duckdb-comparison)
+includes every mismatch in its full totals. The offline test verifies
+both subset sizes and the SQL totals of the stricter subset.
+
+The request counters come from a separate counted execution through
+the HTTP proxy. Add whole_get and range_get for GETs, whole_bytes
+and range_bytes for response bodies. Counted status describes that
+execution. No catalog cost or end-to-end launch cost can be recovered
+from this extract. The older [December 13 comparison](../../../specs/lakehouse/modules/fixtures/sf10-gap/README.md)
+used different arms, samples and exclusions and stays separate.
