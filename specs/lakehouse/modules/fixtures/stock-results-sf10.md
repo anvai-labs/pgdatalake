@@ -50,7 +50,9 @@ subquery. Both forms drop a row whose group key is NULL, and the join
 finds at most one average per row. The archive holds the three
 rewritten statements, and the offline test derives them again from the
 corpus. Whether this satisfies the R1 gate for file 1 is the owner's
-decision.
+decision. *(Superseded 2026-12-29 for the decision being open: on 28
+December the owner decided that the equivalent query counts, so file 1
+satisfies R1 by it.)*
 
 Files 18, 25, 26, 58 and 70 return no rows on either side.
 

@@ -48,7 +48,10 @@ Nothing of this is built or shipped. *(Superseded 2026-12-28: the second extensi
 
 - The stock README and the release notes do not carry the label yet.
   *(Superseded 2026-12-28 for the README, which carries it now. The release
-  notes do not.)*
+  notes do not.)* *(Superseded 2026-12-29 for the release notes too:
+  "Supported targets" in [the release
+  notes](../../../src/backend/access/lakehouse/RELEASE-NOTES.md) carries the
+  label.)*
 - The label has to be reconciled with two standing texts: the roadmap's
   R1 row, "Install the extension on released PostgreSQL 17, 18 or 19",
   and the goals, "the stock package targets released PostgreSQL 17, 18
@@ -70,6 +73,8 @@ Still open:
   (N3);
 - the wording of the label in the release notes and the README;
   *(Superseded 2026-12-28 for the README: its wording is written.)*
+  *(Superseded 2026-12-29 for the release notes: their label is the
+  README's, sentence for sentence.)*
 - whether Q1 to Q7 are release requirements for R2. They are not
   decided as requirements.
 
