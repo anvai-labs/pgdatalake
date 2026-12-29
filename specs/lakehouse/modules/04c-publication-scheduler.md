@@ -369,7 +369,9 @@ as well. Its table gets `write_mode`, `auto_publish` and the delay through
 ([where a table's values come from](#where-a-tables-values-come-from)). A
 database without managed tables is refused, and the receipt names the version
 of each extension beside `extension_version`, the reader's. No receipt is
-from a run on the stock package yet.)*
+from a run on the stock package yet.)* *(Superseded 2026-12-29 for the last
+sentence: six receipts are; see
+[the receipts on the stock package](#receipts-on-the-stock-package-2026-12-28).)*
 The table's delay is its own
 when the drill's `--delay` sets one, and the instance's otherwise; the drill's
 server sets none. While the drill's table is opted in, a cycle starts no later
@@ -643,7 +645,10 @@ Not shown by these receipts:
 - a release build, or the stock package: the build is the fork's, with
   assertions on, and the drill has not been run on stock PostgreSQL 19
   *(2026-12-28: it has, for one minute, as a proof that its form runs there;
-  no receipt is from it)*;
+  no receipt is from it)* *(Superseded 2026-12-29: it has been run for six
+  receipts on the stock package; see
+  [below](#receipts-on-the-stock-package-2026-12-28). A release build of the
+  fork is still not shown.)*;
 - a cloud catalog or store, or a store on another machine;
 - a second run at either setting;
 - more than one table, more than one writing session, more than one row a
@@ -655,6 +660,89 @@ Not shown by these receipts:
 - a sleep under 5 s;
 - an independent read of the remote table (the read-back is through the
   extension's reader).
+
+### Receipts on the stock package (2026-12-28)
+
+Six runs were made on 28 and 29 December with the drill as #759 merged it, on
+the installed stock package for PostgreSQL 19, under the verdict of
+2026-12-27. They are local-runtime evidence against the emulator fixture stack
+([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). The package is the
+PostgreSQL 19 tarball in the `stock-package-pg19` artifact of CI's
+stock-package run 52360210603, built from `3ba41c06280`: it includes #747 and
+#753, and none of #742, #758 or #759. It is a release build without
+assertions, with `lakehouse` 0.1-fdw and `lakehouse_managed` 0.16, run in a
+fresh container for each setting, from PostgreSQL 19.0 at the digest named in
+`stock/docker/pg-images`, on the workstation's own network. The catalog and
+the object store ran as containers on the same workstation; each receipt names
+their images by digest. The drill set the delay on the table through
+`lakehouse.set_table_option`; the instance's delay was 3,600 s. The load was 5
+rows a second for 600 seconds (3,000 rows, one segment each), three runs at
+each setting. Each figure for the age is the median of the three runs with
+their range.
+
+| Run | Bound | Age at publication start, median / p95 / max | Publications | Longest publication | Verdict |
+|---|---|---|---|---|---|
+| Delay 60 s, sleep 30 s ([1](fixtures/publication-load-drill-stock19-defaults-2026-12-28-receipt-1.json), [2](fixtures/publication-load-drill-stock19-defaults-2026-12-28-receipt-2.json), [3](fixtures/publication-load-drill-stock19-defaults-2026-12-28-receipt-3.json)) | 90 s | 30.59 s (30.39 to 30.63) / 57.60 s (57.42 to 57.64) / 60.98 s (60.97 to 60.98) | 10 | 0.08 s (0.08 to 0.11) | Pass, 3 of 3 |
+| Delay 5 s, sleep 5 s ([1](fixtures/publication-load-drill-stock19-tight-2026-12-28-receipt-1.json), [2](fixtures/publication-load-drill-stock19-tight-2026-12-28-receipt-2.json), [3](fixtures/publication-load-drill-stock19-tight-2026-12-28-receipt-3.json)) | 10 s | 2.98 s (2.97 to 2.98) / 5.69 s (5.68 to 5.69) / 6.00 s (6.00 to 6.00) | 102 (101 to 102) | 0.12 s (0.11 to 0.12) | Pass, 3 of 3 |
+
+In every run every one of the 3,000 segments was published and has an age at
+its publication's start, nothing was unpublished at the end, no insert, no
+sample and no publish failed, and the table returned the 3,000 rows with their
+values. The wait for the last rows after the inserts was 3.8 to 6.9 s and 0.8
+to 6.9 s. The first three runs began at 23:30:02, 23:40:07 and 23:50:13 UTC on
+28 December, the others at 00:00:23, 00:10:25 and 00:20:32 UTC on 29 December.
+The fork's receipts of the day before hold one run at each setting; these
+medians are within 0.06 s of them (30.63 / 57.66 / 60.06 / 60.98 s and 2.97 /
+5.68 / 5.94 / 6.00 s).
+
+**What is known of the machine during the runs.** One reservation of the
+workstation
+([RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)):
+the coordinating session granted 70 minutes at about 19:33 UTC on 28 December,
+to begin once #759 had merged. #759 merged at 23:23:15 UTC, so the
+reservation ran from 23:23 UTC to 00:33 UTC on 29 December, and the other
+session that shares the machine acknowledged before the first run. The timed
+part ran from 23:30:00 to 00:30:38 UTC, and the end was sent to both at about
+00:32 UTC. A side log sampled the machine every 10 seconds, 364 samples: the
+load averages, and a count of the processes named `cc1`, `cc1plus`, `rustc`,
+`cargo`, `ninja`, `meson`, `make`, `ld`, `clang` and `Runner.Worker`. None
+of them is in any sample; the one-minute load was 0.09 to 3.37, and 2.0 or
+more in 6 samples, between 23:47:52 and 23:48:42 UTC. The cause of those six
+is not recorded. They coincide with the start of another session's 24-hour
+run on another machine, which cannot have loaded this one. The second run of
+the first setting was then in progress; its figures, 30.59 s / 57.60 s /
+60.00 s / 60.97 s, are within 0.2 s of the other two (30.39 to 30.63 s /
+57.42 to 57.64 s / 59.82 to 60.04 s / 60.97 to 60.98 s), and it is not the
+worst of the three: its largest age is the lowest. The reservation was not
+quiet to the letter: a reviewer of that session read files and ran unit
+tests here, about a second of one core each, and
+[RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)
+counts a reviewer and tests against quiet. As with the receipts of 27
+December, the side log cannot show everything that rule counts against
+quiet.
+
+No cost is claimed
+([RULES §10.1](../RULES.md#101-benchmark-cost-reporting-2026-12-15)): the
+store requests were not counted, and the machine has no priced shape.
+
+Not shown by the receipts on the stock package:
+
+- a release build of the fork, or a debug build with assertions on stock
+  PostgreSQL;
+- stock PostgreSQL 17 and 18, whose packages have the reader only;
+- a cloud catalog or store, or a store on another machine;
+- more than one table, more than one writing session, more than one row a
+  transaction, rows larger than a few bytes, or a rate other than 5 rows a
+  second; the size target was never reached, so only the age rule published;
+- the bound across a failed publication and its backoff: no publication
+  failed in any run;
+- a sleep under 5 s;
+- an independent read of the remote table (the read-back is through the
+  extension's reader).
+
+Whether they close the drill's part of the roadmap's R2 gate is the owner's
+decision and is not made here
+([roadmap](../12-roadmap.md#release-trains)).
 
 ## The mixed run
 
