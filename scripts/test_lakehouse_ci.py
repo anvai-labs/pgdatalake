@@ -3,6 +3,7 @@
 from itertools import product
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -167,6 +168,88 @@ class Qualification(unittest.TestCase):
                     self.assertNotEqual(invalid.returncode, 0)
                     self.assertEqual(environment.read_text(), "")
 
+    def test_fork_lanes(self):
+        job = JOBS["fork-tests"]
+        self.assertEqual(job.get("strategy"), {
+            "fail-fast": False, "max-parallel": 2,
+            "matrix": {"lane": ["publication", "reader"]},
+        })
+        self.assertFalse(job.get("continue-on-error"))
+        steps = job["steps"]
+        fixtures, = (s for s in steps if "cow-smoke" in s.get("run", ""))
+        self.assertEqual(fixtures["env"]["FORK_LANE"], "${{ matrix.lane }}")
+        self.assertNotIn("if", fixtures)
+        self.assertEqual(fixtures["id"], "fixtures")
+        gate, = JOBS["build-and-test"]["steps"]
+        for lane in ("publication", "reader"):
+            self.assertEqual(job["outputs"][lane], "${{ steps.fixtures.outputs." + lane + " }}")
+            self.assertEqual(gate["env"][lane.upper()], "${{ needs.fork-tests.outputs." + lane + " }}")
+        self.assertFalse(fixtures.get("continue-on-error"))
+        upload, = (s for s in steps if "upload-artifact" in s.get("uses", ""))
+        self.assertIn("${{ matrix.lane }}", upload["with"]["name"])
+        setup, = (s for s in steps if "meson test -C build --suite setup" in s.get("run", ""))
+        self.assertNotIn("if", setup)
+        self.assertLess(steps.index(setup), steps.index(fixtures))
+
+        # Exercise the actual shell dispatch with disposable stand-ins.
+        # Keep the expected negative staged-publish control distinct.
+        def exercise(lane, fail=""):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "src/backend/access/lakehouse/core").mkdir(parents=True)
+                for name in ("build/tmp_install/usr/local/pgsql/bin/pg_config",
+                             "pdi-venv/bin/pip"):
+                    stub = root / name
+                    stub.parent.mkdir(parents=True)
+                    stub.write_text("#!/bin/sh\nexit 0\n")
+                    stub.chmod(0o700)
+                prelude = r"""
+docker() { :; }
+cargo() { :; }
+initdb() { mkdir "$2"; }
+pg_ctl() { :; }
+python3() {
+    echo "$*"
+    if [[ "$1" == "$FAIL" ]]; then return 23; fi
+}
+sh() {
+    if [[ "$1" == */staged-publish-check.sh && "$PGHOST" == */deadline-smoke ]]; then
+        echo 'lakehouse publisher worker(s) running'
+        return 1
+    fi
+    echo "$*"
+}
+"""
+                return subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", prelude + fixtures["run"]],
+                    cwd=root, capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": tmp,
+                         "GITHUB_OUTPUT": "/dev/stdout", "FORK_LANE": lane, "FAIL": fail},
+                )
+
+        self.assertNotEqual(exercise("unexpected").returncode, 0)
+        observed = []
+        for lane, first, last in (
+            ("publication", "test_publication_inventory.py", "grouped-membership-check.py"),
+            ("reader", "embedded-reader-fdw-check.py", "extension-script-hygiene-check.sh"),
+        ):
+            result = exercise(lane)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], lane + "=success")
+            self.assertIn(first, result.stdout)
+            self.assertIn(last, result.stdout)
+            observed.extend(result.stdout.splitlines())
+            failed = exercise(lane, "src/test/lakehouse/fixtures/" + first)
+            self.assertEqual(failed.returncode, 23, failed.stderr)
+            self.assertNotIn(last, failed.stdout)
+            self.assertNotIn("=success", failed.stdout)
+        # Each listed fixture invocation runs once across both runners.
+        # The expected worker-on refusal above has redirected output.
+        pattern = r"src/test/lakehouse/fixtures/[\w-]+\.(?:py|sh)\b"
+        expected = re.findall(pattern, fixtures["run"])
+        expected.remove("src/test/lakehouse/fixtures/staged-publish-check.sh")
+        self.assertEqual(re.findall(pattern, "\n".join(observed)), expected)
+
     def test_independent_lanes_and_required_check(self):
         integration = ("aws-storage-contract", "fork-tests", "stock-tests", "stock-pg18-tests",
                        "stock-pg17-tests")
@@ -182,8 +265,12 @@ class Qualification(unittest.TestCase):
         for var, job in results.items():
             self.assertEqual(check["env"][var], "${{ needs." + job + ".result }}")
         states = ("success", "skipped", "cancelled", "failure")
+        passed = dict.fromkeys(results, "success")
+        for lanes in product((*states, ""), repeat=2):
+            result = run(check, **passed, PUBLICATION=lanes[0], READER=lanes[1])
+            self.assertEqual(result.returncode == 0, lanes == ("success", "success"), lanes)
         for statuses in product(states, repeat=len(results)):
-            result = run(check, **dict(zip(results, statuses)))
+            result = run(check, PUBLICATION="success", READER="success", **dict(zip(results, statuses)))
             self.assertEqual(result.returncode == 0, all(status == "success" for status in statuses),
                              statuses)
 
