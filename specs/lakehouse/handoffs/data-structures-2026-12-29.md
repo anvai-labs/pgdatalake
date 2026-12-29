@@ -45,6 +45,7 @@ follows from them.
 | Manifest rereads | A shorter valid Avro object produced `accepted a shorter rewrite input` and `accepted a short recount input`. Optional merge returned `[Some(true)]` instead of `[None]`. | All 47 snapshot writer tests pass. A required length mismatch fails before decoding. Optional merge skips it on both hits and misses. Same-length changes still rely on object immutability. |
 | Equality | `left: 101, right: 1` hidden-field bindings. | One layout binding. Differential tests cover NULL, signed zero, NaN, duplicate keys, strings, bytes and distinct numeric types. |
 | Managed selection | 8,256 ID visits for prefixes of 128 IDs. | At most 256 visits. A reordered independent head remains valid and a non-monotone ancestor is refused after selection. |
+| Pending v2 insertion | Passing NULL with zero parent members caused the standalone FFI test to abort at slice construction. | The pending and cut readers borrow empty arrays consistently. An unproved child of an empty certified parent leaves the output untouched. |
 | Staging | The savepoint check returned `reclaimed = f`. A payload with bytes after an embedded NUL produced `staged scan accepted a truncated last payload`. | The parent row survives nested release and repeated abort. An invalid last segment fails before a LIMIT can return a row. The original DDL diagnostic is preserved. |
 | Staged spill | With work_mem at 64 kB and temporary files disabled, a 2,048-row payload raised `large staged scan bypassed the temporary file limit`. | The limit interrupts the scan before its first row. With temporary files allowed, a correlated scan returns 1,048,576 and 524,288 bytes on successive passes. Rust tests cover callback refusal and trailing bytes. |
 | Decoder lifetime | The standalone reader needed 18,432 descriptor bytes for 384 two-column rows before string allocations. The export guard reported eight unused entry points after the switch. | The 384-row fixture reuses one row buffer, preserving empty strings and padded NULL. The old delta reader and serial import wrapper are removed. Every Rust export has a shipped caller. |
@@ -67,7 +68,7 @@ records the unchanged planning boundary.
 ### Local verification
 
 The Rust suite counts below precede the three additional manifest reread
-tests and two range assembly tests.
+tests, two range assembly tests and one pending publication test.
 
 | Test configuration | Result |
 | --- | --- |

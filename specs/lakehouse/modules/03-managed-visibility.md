@@ -20,7 +20,10 @@ ledger before the enrollment provider is wired.
 
 The host checks certified additions with one seen-ID set and keeps one
 immutable array of members. Each known pin borrows its prefix until
-selection returns. A proved pending head owns independent storage. The
+selection returns. A known empty prefix at enrollment uses a NULL
+pointer and a zero count, including for the parent of a pending v2
+publication. The membership state distinguishes it from an unknown pin.
+A proved pending head owns independent storage. The
 selector walks newest first, removing suffixes only for shared prefixes.
 It checks arbitrary complete claims in full, including those after the
 chosen pin. A cut requires zero invisible members and zero uncovered
