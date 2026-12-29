@@ -29,6 +29,12 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-29 UTC · The [Reader vectors][rv] now check ScanUnit
+boundaries against the portable file planner. On both recorded Rust
+routes, canceling a second file leaves the first Arrow slice charged.
+Matched workload baselines, ScanUnit execution, host integration and
+extraction remain open.
+
 2026-12-28 UTC · The [Reader delivery tracker][rd] separates storage
 proofs, build isolation, binding tests and release. The Python
 callback delivers batches. A public pull stream and additional

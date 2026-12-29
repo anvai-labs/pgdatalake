@@ -17,5 +17,37 @@
   "predicate_sha256": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
   "inventory_hex": "616e7661692d6c616b652d696f2f7363616e2d696e76656e746f72792f763100ea230505d8564ebe9f7009f007f68e4c7fffffffffffffff00000000000000020000000000000003000000000000001273333a2f2f772f742f612e7061727175657400000000000004000000000000000001000000000000001373333a2f2f772f742fc3bc2e70617271756574ffffffffffffffff7fffffffffffffff0000000000000000000000000000000000000000000000000000000000000002000000000000001173333a2f2f772f742f642e70756666696e000000000000004d000000000000000300000000000000040000000000000028000000000000001273333a2f2f772f742f652e70617271756574ffffffffffffffff0000000000000003ffffffffffffffffffffffffffffffff",
   "inventory_sha256": "4cfa81035474f30bf4ce86a2904b8558c90103c2fa26234be86b816dbffba6d4"
+ },
+ "tiles": {
+  "unit": "{\"version\":1,\"audience\":\"reader-a\",\"statement\":\"nightly-17\",\"epoch\":\"18446744073709551615\",\"partition\":\"0\",\"input\":{\"resolved_by\":\"catalog\",\"authority\":\"warehouse-a\",\"profile\":\"s3-v1\",\"binding_id\":\"orders-a\",\"generation\":7,\"table_uuid\":\"ea230505-d856-4ebe-9f70-09f007f68e4c\",\"ref\":\"main\",\"field_ids\":[7,3],\"snapshot_id\":\"9007199254740993\",\"schema_id\":2,\"metadata_identity\":{\"kind\":\"sha256\",\"value\":\"d2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ea\"}},\"predicate\":null,\"inventory\":\"4f3bed43bd8da05ea84b088b38546df5615e1917b899ceb67f4083f33e1b3c37\",\"tasks\":\"14\",\"max_files\":\"2\",\"target_file_bytes\":\"10\",\"start\":\"0\",\"end\":\"14\",\"expires_at_ms\":\"1798000000000\"}",
+  "sizes": [
+   4,
+   6,
+   1,
+   1,
+   1,
+   10,
+   2,
+   null,
+   3,
+   0,
+   4,
+   11,
+   2,
+   8
+  ],
+  "ends": [
+   2,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   14
+  ]
  }
 }
