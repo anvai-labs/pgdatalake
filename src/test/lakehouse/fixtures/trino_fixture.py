@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 _local = threading.local()
 
@@ -21,6 +22,21 @@ def cell(value):
     return str(value).lower() if isinstance(value, bool) else str(value)
 
 
+def coordinator():
+    # Passing a full URL to the driver can put a trailing slash before
+    # the port. Supply the host, port and scheme separately.
+    address = os.getenv("TRINO_URL")
+    if address is None and os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1") != "pgdatalake-trino-1":
+        raise ValueError("set TRINO_URL to the published coordinator of your custom TRINO_CONTAINER")
+    url = urlsplit("http://127.0.0.1:18081" if address is None else address)
+    if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+            or url.port == 0 or url.netloc.endswith(":") or url.path not in ("", "/")
+            or url.query or url.fragment):
+        raise ValueError("TRINO_URL must be an HTTP(S) origin")
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    return host, url.port or (443 if url.scheme == "https" else 80), url.scheme
+
+
 def trino(statement, *, session=None, timeout=90):
     # Import lazily. Other fixtures use the catalog helpers without Trino.
     from requests import Session
@@ -28,15 +44,14 @@ def trino(statement, *, session=None, timeout=90):
     from sqlparse import split
     from trino.dbapi import connect
 
-    if os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1") != "pgdatalake-trino-1" and not os.getenv("TRINO_URL"):
-        raise ValueError("set TRINO_URL to the published coordinator of your custom TRINO_CONTAINER")
+    host, port, scheme = coordinator()
     if not hasattr(_local, "http"):
         _local.http = Session()
     _local.http.cookies.clear()
     # Pool sockets, but give each former CLI invocation its own logical
     # session. SET SESSION in a batch must not affect the next caller.
     connection = connect(
-        host=os.getenv("TRINO_URL", "http://127.0.0.1:18081"),
+        host=host, port=port, http_scheme=scheme,
         user="trino", timezone="UTC", http_session=_local.http,
         session_properties={"query_max_run_time": f"{timeout}s", **(session or {})},
         max_attempts=1, request_timeout=timeout, legacy_primitive_types=True,

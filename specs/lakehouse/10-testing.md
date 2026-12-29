@@ -201,7 +201,8 @@ Compare elapsed time and summed runner time separately on full runs.
 
 **Fixture clients (2026-12-29).** The [grouped fixtures](../../src/test/lakehouse/README.md#running-the-grouped-fixtures)
 run serially. Keep real Trino commits, snapshot boundaries and external
-reads in the interoperability gates. Pool HTTP connections per thread.
+reads in the interoperability gates. Use the published coordinator
+origin, preserving its scheme and port. Pool HTTP connections per thread.
 Each call starts with independent session properties and drains every
 statement in order. Rebuild request headers for each statement so that
 a prepared statement survives only in its batch and only until it is

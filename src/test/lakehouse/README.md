@@ -52,7 +52,9 @@ With the same disposable PostgreSQL cluster and environment as the CI job,
 install the client packages from the shared setup action. The Trino checks
 also need the Compose Trino profile running. They use the published
 coordinator at `http://127.0.0.1:18081`. For a custom `TRINO_CONTAINER`,
-set `TRINO_URL` to its published HTTP URL. The driver runs on the host.
+set `TRINO_URL` to its published HTTP or HTTPS origin. A root slash is
+optional. Include the published port unless it is 80 for HTTP or 443
+for HTTPS. The driver runs on the host.
 
 ```sh
 python3 -m pip install trino==0.336.0 sqlparse==0.5.5 psycopg2-binary==2.9.9

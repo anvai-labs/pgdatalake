@@ -1,7 +1,9 @@
 """Live client boundaries on the disposable fork and Compose coordinator."""
 
+import os
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 
 import psycopg2
 from pushdown_fixture import ReadSession
@@ -10,6 +12,34 @@ from trino_fixture import trino
 
 
 class FixtureClients(unittest.TestCase):
+    def test_coordinator_url(self):
+        for origin, expected in (
+            ("http://example.invalid:18088/", "http://example.invalid:18088"),
+            ("http://example.invalid", "http://example.invalid:80"),
+            ("https://example.invalid/", "https://example.invalid:443"),
+            ("http://[::1]:9012", "http://[::1]:9012"),
+        ):
+            with (
+                self.subTest(origin=origin),
+                patch.dict(os.environ, TRINO_URL=origin),
+                patch("requests.Session.send", side_effect=RuntimeError("intercepted")) as send,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    trino("SELECT 1")
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0].url, expected + "/v1/statement")
+
+        for origin in ("", "host:8080", "http://host:0", "http://host/path", "http://host?query",
+                       "http://host#fragment", "http://user@host", "ftp://host"):
+            with (
+                self.subTest(origin=origin),
+                patch.dict(os.environ, TRINO_URL=origin),
+                patch("requests.Session.send") as send,
+            ):
+                with self.assertRaises(ValueError):
+                    trino("SELECT 1")
+                send.assert_not_called()
+
     def test_trino_batch(self):
         self.assertEqual(trino("SELECT 'a;b', 9007199254740993, NULL, true; SELECT 2"),
                          "a;b\t9007199254740993\tNULL\ttrue\n2")
