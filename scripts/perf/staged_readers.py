@@ -18,7 +18,7 @@ from threading import Barrier
 
 import aws_cost
 from pinned_receipt import result_digest
-from tpcds_sweep import ORIGIN_KEYS, ORIGIN_SQL
+from tpcds_sweep import MEMORY_SETTINGS, ORIGIN_KEYS, ORIGIN_SQL
 
 SQL = {
     "ids": "SELECT sum(id) FROM stg WHERE id > 0",
@@ -36,7 +36,7 @@ STREAMS = (
 )
 GRANTS = ("SELECT", "SELECT", "SELECT (id,name)", "SELECT (id)")
 ARMS = ("before", "after")
-SETTINGS = ("server_version", "work_mem", "shared_buffers", "jit",
+SETTINGS = ("server_version", *MEMORY_SETTINGS, "jit",
             "max_parallel_workers_per_gather", "lakehouse.instance_cache",
             "lakehouse.cache_enabled", "lakehouse.data_validation_max_age",
             "lakehouse.reuse_metadata", "lakehouse.write_mode")
@@ -223,10 +223,21 @@ def setup(admin, connect, items):
     admin.execute("GRANT SELECT(id) ON stg TO reader3")
     cur.execute(SQL["ids"])
     require(list(result_digest(cur.fetchall())) == refs["ids"], "regrant mismatch")
-    cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)", (list(SETTINGS),))
-    settings = dict(cur.fetchall())
-    require(set(settings) == set(SETTINGS), "missing settings")
-    return clients, dict(segments=segments, refs=refs, settings=settings, plans=plans)
+    return clients, dict(segments=segments, refs=refs, settings=client_settings(clients), plans=plans)
+
+
+def client_settings(clients):
+    """Check each measured login before comparing the two installations."""
+    require(len(clients) == len(STREAMS), "missing client")
+    common = {}
+    for i, cur in enumerate(clients):
+        cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)", (list(SETTINGS),))
+        settings = dict(cur.fetchall())
+        for name in SETTINGS:
+            require(settings.get(name) is not None, f"client {i}: missing {name}")
+            require(common.setdefault(name, settings[name]) == settings[name],
+                    f"client {i}: inconsistent {name}")
+    return common
 
 
 def denied(cur, sql):

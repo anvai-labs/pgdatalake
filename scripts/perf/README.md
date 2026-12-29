@@ -493,6 +493,33 @@ query, in one or two arms. An arm is one backend with its own settings,
 `NAME|source=dynamic|setting=value`: the `source` is what the arm must be
 seen to do, the settings are `SET` when it opens.
 
+Use `expect.name=value` to verify an inherited or assigned value without
+changing it. The optional `@source` suffix distinguishes an implicit
+default from a session override with the same value. Checks use the
+exact text in `pg_settings.setting` and `pg_settings.source`. For example,
+4 GiB is 4194304 in a kB setting. Inspect `pg_settings.unit` first.
+
+```text
+--arm 'cache|expect.lakehouse.instance_cache_memory=4194304|expect.lakehouse.memory_budget=off'
+--arm 'wide|lakehouse.scan_parallelism=0|expect.max_worker_processes=20|expect.max_parallel_workers=16|expect.max_parallel_workers_per_gather=15'
+--arm 'implicit|expect.max_parallel_workers_per_gather=2@default'
+```
+
+These are individual examples. Use separate servers for incompatible
+startup settings. Each connection, including a replacement, reads the
+recorded settings once after the arm's assignments. An absent or different
+required value prevents the connection from running the workload. A failed
+reconnect in a pair records a driver error. Successful identities include
+`expected_settings`. A plain arm label asserts nothing. Checks cover the
+recorded names except the private mount list and the changing statement
+timeout. They do not detect subsequent reloads on a live connection or
+prove a particular file used an eligible optimization.
+
+The [staged reader](staged_readers.py) checks the shared memory and spill
+settings on each measured login during setup and compares the common
+record across builds. The [settings guide](../../specs/lakehouse/modules/02i-settings-reference.md)
+explains which limits apply.
+
 ```bash
 python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out receipts/sf10-smoke10 \
     --arm 'dynamic|source=dynamic' --arm 'recorded|source=recorded|lakehouse.stats_source=recorded' \
@@ -531,7 +558,7 @@ python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out rec
   bytes and not priced. CSV request columns are per-execution means.
 - The two arms' digests must agree for every query that completed in both.
 
-`--pass plan` explains each query in a fresh backend and in a warm one (cold
+`--pass plan` requires one arm. It explains each query in a fresh backend and in a warm one (cold
 and warm planning). `--pass list` runs once with both
 `lakehouse.telemetry` and `lakehouse.telemetry_storage_attempts` on and reads the object-store LIST
 attempts from `lakehouse.query_stats`, the leader's only. `--pass diagnostic`

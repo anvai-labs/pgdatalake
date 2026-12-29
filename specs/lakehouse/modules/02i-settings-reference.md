@@ -127,6 +127,22 @@ reports eligible counts without applying them to planner rows.
 
 [js]: ../08-maintenance.md#43-join-counts
 
+## Start with the observed symptom
+
+For the preloaded fork, choose one row before adjusting individual limits.
+Use [the sweep checks](../../../scripts/perf/README.md#re-baseline-sweep-with-both-ledgers)
+to verify the effective values when a connection opens.
+
+| Observation | Start here | Check before changing anything else |
+|---|---|---|
+| Many small GETs on repeat reads | `data_validation_max_age` | Zero asks again on each eligible file open and can still reuse the bytes. A positive age up to 600 seconds can delay noticing a deletion or revoked access. A server value is a default. A role with a parameter SET grant can raise it to the maximum. |
+| Repeated metadata traffic | `reuse_metadata`, then `validation_max_age` | Off bypasses retained metadata. A zero age keeps validation fresh. Catalog pointer freshness is separate. [Spec 23](../23-reader-reuse.md) lists the eligibility rules. |
+| Too few active readers | `scan_parallelism` | Four includes the leader. Zero leaves one CPU free and allows planner sizing. Check the worker pool, per-Gather source, relation size and workers actually launched. Helpers serve eligible serial plans. |
+| Temp files | PostgreSQL `work_mem` and `temp_file_limit` | Check sort and hash nodes. The staged reader also requests a work_mem envelope and spools overflow. More instance cache does not fund a sort. |
+| Evicted Parquet ranges | `instance_cache_memory` and `instance_cache_dirs` | Inspect owner charges and disk hits. `cross_execution_cache` and `disk_cache_max_bytes` size the private tier. Zero for either also bypasses the shared range cache. |
+| Admission failures | `memory_budget`, `memory_total`, `memory_execution_reserve` | With admission enabled, retention cannot take the execution reserve. Execution may borrow unused capacity. Verify the live limits and debt in [the owner's ledger](21a-instance-ranges.md#memory-budget--2026-12-15). A container limit alone does not enable this policy. |
+| Excess speculative I/O | `read_window_growth` | Budgeted is the ordinary read mode. It does not enable memory admission. Compare full consumption and early stop before switching to bulk. |
+
 ## PostgreSQL settings a lakehouse query depends on
 
 Defaults and limits are PostgreSQL's own.
@@ -135,7 +151,8 @@ Defaults and limits are PostgreSQL's own.
 |---|---|---|---|---|
 | `work_mem` | 4 MB | 64 kB to 2147483647 kB | user | Memory of each sort, and with `hash_mem_multiplier` of each hash, in every process that runs one. A join or aggregate over a large scan spills to disk below what it needs |
 | `hash_mem_multiplier` | 2 | 1 to 1000 | user | Multiplies `work_mem` for hash joins and hash aggregates |
-| `max_parallel_workers_per_gather` | 2 | 0 to 1024 | user | Workers one parallel scan may ask for. `lakehouse.scan_parallelism` bounds the scan's decoders besides, the leader included |
+| `max_parallel_workers_per_gather` | 2 | 0 to 1024 | user | The lakehouse partial scan applies an explicit limit even when it equals the built-in default. With an implicit default it uses the scan participant and parallel worker limits. |
+| `min_parallel_table_scan_size` | 8 MB | 0 to 715827882 blocks | user | PostgreSQL uses a minimum of one page for sizing, then adds a worker at each tripling. Zero can raise requested width. Costs and available workers still matter. |
 | `max_parallel_workers` | 8 | 0 to 1024 | user | Parallel workers of the whole server at once |
 | `max_worker_processes` | 8 | 0 to 262143 | postmaster | Background processes of the server, parallel workers included |
 | `plan_cache_mode` | auto | auto, force_generic_plan, force_custom_plan | user | A generic plan is made once: its later runs take no answer from a planning cycle |

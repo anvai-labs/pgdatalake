@@ -218,6 +218,54 @@ class PlanShapeTests(unittest.TestCase):
 
 
 class ArmSpecTests(unittest.TestCase):
+    def test_capture_complete_reader_controls_once(self):
+        self.assertEqual(len(SETTINGS), len(set(SETTINGS)))
+        for key in ("memory_budget", "memory_total", "memory_execution_reserve",
+                    "cache_max_bytes", "reuse_max_bytes", "scan_helpers", "scan_helper_server_limit",
+                    "file_open_concurrency", "file_open_server_limit", "transport_pool",
+                    "read_window_growth", "read_coalescing", "decode_batch_rows", "parallel_small_ranges",
+                    "range_prefetch_concurrency", "parquet_range_gap_bytes", "parquet_whole_group_threshold_bps",
+                    "validation_age_shadow", "catalog_config_ttl"):
+            self.assertIn("lakehouse." + key, SETTINGS)
+        for name in ("max_worker_processes", "min_parallel_table_scan_size", "parallel_leader_participation",
+                     "shared_buffers", "temp_file_limit"):
+            self.assertIn(name, SETTINGS)
+
+    def test_inherited_values_must_match_before_use_and_after_reconnect(self):
+        driver = mock.Mock()
+        conn = driver.connect.return_value
+        cur = conn.cursor.return_value
+        cache = "lakehouse.instance_cache_memory"
+        workers = "max_worker_processes"
+        gather = "max_parallel_workers_per_gather"
+        spec = (f"cache|expect.{cache}=4194304|expect.{workers}=20"
+                f"|expect.{gather}=2@default")
+        arm = Arm(spec)
+        self.assertEqual(arm.set_statements, [])
+        defaults = {cache: ["4194304", "command line"], workers: ["20", "configuration file"],
+                    gather: ["2", "default"]}
+        cur.fetchone.side_effect = [(100,), (False,)]
+        cur.fetchall.return_value = [(key, *v) for key, v in defaults.items()]
+        with mock.patch.dict("sys.modules", psycopg2=driver):
+            arm.open("fixture")
+            old = arm.identity()
+            self.assertEqual(old["expected_settings"][cache], "4194304")
+            for k, v in ((cache, ["524288", "default"]), (workers, ["8", "default"]),
+                         (gather, ["2", "session"]), (workers, None)):
+                current = dict(defaults, **{k: v})
+                cur.fetchall.return_value = [(key, *v) for key, v in current.items() if v]
+                with self.subTest(k=k, v=v), self.assertRaisesRegex(ValueError, k):
+                    arm.open("fixture")
+                self.assertIsNone(arm.conn)
+                self.assertEqual(arm.identity(), old)
+
+    def test_reject_ambiguous_or_unrecorded_expectations(self):
+        for spec in ("bad|expect.unknown=4", "bad|expect.work_mem=", "bad|expect.work_mem=4@",
+                     "bad|expect.work_mem=4|expect.work_mem=8", "bad|expect.statement_timeout=10",
+                     "bad|expect.lakehouse.instance_cache_dirs=/private/location"):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                Arm(spec)
+
     def test_open_records_inherited_manifest_policy_and_session_override(self):
         # Simulate pg_settings returning only the names the arm requested.
         policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
@@ -378,6 +426,11 @@ class SweepRowTests(unittest.TestCase):
 
 
 class PassRowTests(unittest.TestCase):
+    def test_cold_warm_plan_cannot_ignore_a_second_configuration(self):
+        opts = types.SimpleNamespace(arms=["default", "other|expect.work_mem=128"])
+        with mock.patch.object(Arm, "open"), self.assertRaisesRegex(ValueError, "one arm"):
+            plan_only("fixture", {}, opts, {})
+
     def test_plan_without_overrides_emits_both_priced_intervals_without_empty_set(self):
         settings = []
         opts = types.SimpleNamespace(arms=['default'], retry_cap=90, out=Path('.'))

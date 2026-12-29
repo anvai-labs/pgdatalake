@@ -86,18 +86,33 @@ REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predic
             "lakehouse.nestloop_guard", "lakehouse.join_count_estimates",
             "lakehouse.join_count_session", "lakehouse.join_count_capture",
             "lakehouse.join_count_shadow")
-# Settings that change timings or plans; recorded once per arm.
-SETTINGS = (*REWRITES, "work_mem", "hash_mem_multiplier", "max_parallel_workers_per_gather",
-            "max_parallel_workers", "jit", "enable_nestloop", "statement_timeout",
+# A container limit, a tracked reader grant and PostgreSQL spill are distinct.
+# Keep paths out of this tuple. Staged clients compare these values directly.
+MEMORY_SETTINGS = ("shared_buffers", "work_mem", "hash_mem_multiplier", "temp_file_limit",
+                   "lakehouse.memory_budget", "lakehouse.memory_total",
+                   "lakehouse.memory_execution_reserve", "lakehouse.cache_max_bytes",
+                   "lakehouse.instance_cache_memory", "lakehouse.disk_cache_max_bytes",
+                   "lakehouse.cross_execution_cache", "lakehouse.reuse_max_bytes")
+WORKER_SETTINGS = ("max_worker_processes", "max_parallel_workers", "max_parallel_workers_per_gather",
+                   "min_parallel_table_scan_size", "parallel_leader_participation",
+                   "parallel_setup_cost", "parallel_tuple_cost", "lakehouse.scan_parallelism",
+                   "lakehouse.scan_helpers", "lakehouse.scan_helper_server_limit",
+                   "lakehouse.file_open_concurrency", "lakehouse.file_open_server_limit")
+READ_PREFERENCES = ("lakehouse.read_window_growth", "lakehouse.read_coalescing",
+                    "lakehouse.decode_batch_rows", "lakehouse.parallel_small_ranges",
+                    "lakehouse.range_prefetch_concurrency", "lakehouse.parquet_range_gap_bytes",
+                    "lakehouse.parquet_whole_group_threshold_bps")
+# One pg_settings read per connection. A missing setting is not an off value.
+SETTINGS = (*REWRITES, *MEMORY_SETTINGS, *WORKER_SETTINGS, *READ_PREFERENCES,
+            "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale", "lakehouse.plan_rows_max",
-            "lakehouse.scan_parallelism", "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
-            "lakehouse.instance_cache", "lakehouse.instance_cache_memory", "lakehouse.instance_cache_dirs",
-            "lakehouse.disk_cache_max_bytes", "lakehouse.cross_execution_cache", "lakehouse.reuse_metadata",
+            "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
+            "lakehouse.instance_cache", "lakehouse.instance_cache_dirs", "lakehouse.reuse_metadata",
             "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
-            "lakehouse.cache_enabled", "lakehouse.read_window_growth",
+            "lakehouse.cache_enabled", "lakehouse.transport_pool", "lakehouse.read_profile",
             "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.table_max_age",
-            "lakehouse.catalog_concurrency", "lakehouse.validation_max_age",
-            "lakehouse.data_validation_max_age",
+            "lakehouse.catalog_config_ttl", "lakehouse.catalog_concurrency", "lakehouse.validation_max_age",
+            "lakehouse.data_validation_max_age", "lakehouse.validation_age_shadow",
             "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",
             "lakehouse.telemetry", "lakehouse.telemetry_storage_attempts",
@@ -288,10 +303,18 @@ class Arm:
     def __init__(self, spec):
         parts = spec.split("|")
         self.name, self.source, self.set_statements = parts[0], None, []
+        self.expected_settings = {}
         for part in parts[1:]:
             key, _, value = part.partition("=")
             if key == "source":
                 self.source = value
+            elif key.startswith("expect."):
+                name = key.removeprefix("expect.")
+                # Paths are private. Timeouts change between attempts.
+                if (name not in SETTINGS or name in ("lakehouse.instance_cache_dirs", "statement_timeout")
+                        or name in self.expected_settings or not re.fullmatch(r"[^@]+(@[^@]+)?", value)):
+                    raise ValueError(f"arm {self.name}: invalid or duplicate setting check for {name}")
+                self.expected_settings[name] = value
             else:
                 self.set_statements.append(f"SET {key} = '{value}'")
         if self.source not in (None, "dynamic", "recorded"):
@@ -305,8 +328,15 @@ class Arm:
         if self.conn is not None:
             self.close()
         self.conn = psycopg2.connect(dsn)
-        self.conn.autocommit = True
-        self.cur = self.conn.cursor()
+        try:
+            self.conn.autocommit = True
+            self.cur = self.conn.cursor()
+            self._configure()
+        except Exception:
+            self.close()
+            raise
+
+    def _configure(self):
         # The planner hooks exist in a backend only once the library is loaded.
         self.cur.execute("SELECT left(lakehouse.version(), 1)")
         for statement in self.set_statements:
@@ -316,6 +346,11 @@ class Arm:
         mounts = settings.get("lakehouse.instance_cache_dirs")
         if mounts:
             mounts[0] = disk_policy(mounts[0])
+        for name, expected in self.expected_settings.items():
+            value, _, source = expected.partition("@")
+            actual = settings.get(name)
+            if actual is None or actual[0] != value or (source and actual[1] != source):
+                raise ValueError(f"arm {self.name}: {name} expected {expected}, observed {actual}")
         self.cur.execute("SELECT pg_backend_pid()")
         pid = self.cur.fetchone()[0]
         self.cur.execute("SELECT has_function_privilege("
@@ -332,7 +367,8 @@ class Arm:
     def identity(self):
         statements = [s if not s.lower().startswith("set lakehouse.instance_cache_dirs ")
                       else "SET lakehouse.instance_cache_dirs (see settings)" for s in self.set_statements]
-        return {"settings": self.settings, "statements": statements, "source": self.source,
+        return {"settings": self.settings, "expected_settings": self.expected_settings,
+                "statements": statements, "source": self.source,
                 "before_planning": self.before_planning,
                 "unavailable_rewrites": [name for name in REWRITES if name not in self.settings],
                 "pid": getattr(self, "pid", None)}
@@ -615,6 +651,8 @@ def query_texts(directory, only=None, skip=()):
 def plan_only(dsn, queries, args, records, *, cost=None):
     """Cold planning (a fresh backend per query) against warm planning (one
     backend): what a plan costs in each usage pattern. Returns invalid count."""
+    if len(args.arms) != 1:
+        raise ValueError("plan pass requires one arm for both cold and warm planning")
     _, separator, settings = args.arms[0].partition("|")
     warm = Arm("warm" + separator + settings)
     warm.open(dsn)
@@ -841,7 +879,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cohort", required=True, help="a name for the sweep rows, e.g. sf10-smoke10")
     parser.add_argument("--arm", action="append", required=True, dest="arms",
-                        help="NAME|source=dynamic|setting=value ... ; one or two arms")
+                        help="NAME|source=dynamic|setting=value|expect.setting=raw_value[@source] "
+                             "(checks pg_settings at connect, without SET)")
     parser.add_argument("--pass", dest="pass_kind", choices=("pair", "plan", "list", "diagnostic"), default="pair")
     parser.add_argument("--capture-plan", action="store_true",
                         help="retain plain EXPLAIN plans for plan passes or separate ANALYZE "
