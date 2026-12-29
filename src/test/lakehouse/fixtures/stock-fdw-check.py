@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 import shlex
@@ -12,15 +11,7 @@ import time
 import uuid
 
 from publication_fixture import sql
-
-
-def trino_command(statement):
-    return ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
-           "trino", "--output-format", "TSV", "--execute", statement]
-
-
-def trino(statement):
-    return subprocess.check_output(trino_command(statement), text=True, timeout=90).strip()
+from trino_fixture import trino, trino_command
 
 
 def check_view_mappings(db):

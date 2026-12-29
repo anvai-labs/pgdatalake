@@ -20,24 +20,17 @@ Pins:
   3. Every answer equals the heap table's, with days before 1970 and before
      2000, year 1 and year 9999 among them, serial and in a parallel plan.
 """
-import importlib.util
 import json
 import os
 import sys
 from datetime import date, datetime, timedelta
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location(
-    "fdw_join_pruning", Path(__file__).with_name("fdw-join-pruning-check.py"))
-pruning = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(pruning)
+from pushdown_fixture import fixture, pruning  # noqa: E402
 
 EPOCH = date(1970, 1, 1)
 # Days since 1970: around both epochs, a leap day, and the ends PostgreSQL and
@@ -104,25 +97,20 @@ def literal(day):
 
 
 def rows(db, table, predicate, plan=SERIAL):
-    return sql(db, plan + f"SELECT coalesce(string_agg(i::text, ',' ORDER BY i), '') FROM {table} WHERE {predicate}")
+    return db.scalar(plan, f"SELECT coalesce(string_agg(i::text, ',' ORDER BY i), '') FROM {table} WHERE {predicate}")
 
 
 def scan(db, table, predicate):
     """Files pruned, and rows PostgreSQL's own condition removed."""
-    plan = json.loads(sql(db, SERIAL + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM {table} WHERE {predicate}"))
+    plan = db.scalar(SERIAL, f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM {table} WHERE {predicate}")
     node = next(n for n in pruning.iter_plans(plan[0]["Plan"]) if "Iceberg files examined" in n)
     return int(node.get("Iceberg files pruned", 0)), int(node.get("Rows Removed by Filter", 0))
 
 
-def exercise(db, endpoint, namespace, days, middle, stamps):
+def exercise(db, namespace, days, middle, stamps):
     values = ", ".join(f"({literal(day)}, {i})" for i, day in enumerate(days))
     others = ", ".join(f"('{stamp}', {literal(day)}, {i})" for i, (stamp, day) in enumerate(zip(stamps, middle)))
-    sql(db, f"""
-        CREATE EXTENSION lakehouse;
-        CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-            (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
-        CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-            (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+    sql(db.name, f"""
         CREATE FOREIGN TABLE spread (d date, i int) SERVER catalog OPTIONS (table '{namespace}.spread');
         CREATE FOREIGN TABLE one (d date, i int) SERVER catalog OPTIONS (table '{namespace}.one');
         CREATE FOREIGN TABLE stamped (ts timestamp, i int) SERVER catalog OPTIONS (table '{namespace}.other');
@@ -189,14 +177,11 @@ def exercise(db, endpoint, namespace, days, middle, stamps):
     return dict(answers_checked=checked, comparisons_that_pruned_files=pushed, constants=len(constants))
 
 
-if __name__ == "__main__":
-    name = f"dates_{os.getpid()}"
-    sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-    try:
-        with TemporaryDirectory() as directory:
-            objects, days, middle, stamps = build(Path(directory), name)
-            with pruning.delayed_origins(objects, {}) as (endpoint, _calls):
-                receipt = exercise(name, endpoint, name, days, middle, stamps)
-    finally:
-        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+def main():
+    with fixture("dates", build) as (db, data):
+        receipt = exercise(db, db.name, *data)
     print(json.dumps({"case": "date-pushdown", **receipt, "all_checks_passed": True}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

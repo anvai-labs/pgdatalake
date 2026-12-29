@@ -8,13 +8,7 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-
-def trino(sql):
-    container = os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1")
-    return subprocess.check_output(
-        ["docker", "exec", container, "trino", "--output-format", "TSV", "--execute", sql],
-        text=True,
-    ).strip()
+from trino_fixture import trino
 
 
 def main():

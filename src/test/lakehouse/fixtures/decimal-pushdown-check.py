@@ -33,13 +33,10 @@ Pins:
      PostgreSQL round every value before it compares. NaN and the infinities
      stay local too.
 """
-import importlib.util
 import json
 import os
 import sys
 from decimal import Decimal
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
@@ -47,11 +44,7 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location(
-    "fdw_join_pruning", Path(__file__).with_name("fdw-join-pruning-check.py"))
-pruning = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(pruning)
+from pushdown_fixture import fixture, pruning  # noqa: E402
 
 SERIAL = "SET parallel_setup_cost = 1e12; "
 PARALLEL = ("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
@@ -174,17 +167,17 @@ def build(root, namespace):
             stored_as = pq.ParquetFile(root / f"{shape}_{name}" / "one.parquet").schema.column(0).physical_type
             assert stored_as == ("FIXED_LEN_BYTE_ARRAY" if shape != "ints" else
                                  "INT32" if precision <= 9 else "INT64"), (name, shape, stored_as)
-    return objects
+    return objects,
 
 
 def rows(db, table, predicate, plan=SERIAL):
     statement = f"SELECT coalesce(string_agg(i::text, ',' ORDER BY i), '') FROM {table} WHERE {predicate}"
-    return sql(db, plan + statement)
+    return db.scalar(plan, statement)
 
 
 def scan(db, table, predicate):
     """Files pruned, row groups pruned, and rows PostgreSQL's own condition removed."""
-    plan = json.loads(sql(db, SERIAL + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM {table} WHERE {predicate}"))
+    plan = db.scalar(SERIAL, f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM {table} WHERE {predicate}")
     for node in pruning.iter_plans(plan[0]["Plan"]):
         if "Iceberg files examined" in node:
             return (int(node.get("Iceberg files pruned", 0)), int(node.get("Iceberg row groups pruned", 0)),
@@ -265,27 +258,17 @@ def exercise(db, name, tag, declared, helpers):
     return checked
 
 
-if __name__ == "__main__":
-    name = f"decimals_{os.getpid()}"
-    sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-    try:
-        with TemporaryDirectory() as directory:
-            objects = build(Path(directory), name)
-            with pruning.delayed_origins(objects, {}) as (endpoint, _calls):
-                sql(name, f"""
-                    CREATE EXTENSION lakehouse;
-                    CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                        (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
-                    CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-                        (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-                """)
-                helpers = sql(name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'").strip() == "1"
-                checked = 0
-                for column, (precision, scale, _, _) in COLUMNS.items():
-                    # Without a scale, with the stored one, and with others.
-                    for declaration in [None, (precision, scale)] + ([(9, 1), (12, 4)] if column == "cents" else []):
-                        tag = create(name, name, column, declaration)
-                        checked += exercise(name, column, tag, None if declaration is None else declaration[1], helpers)
-    finally:
-        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+def main():
+    with fixture("decimals", build) as (db, _):
+        helpers = sql(db.name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'") == "1"
+        checked = 0
+        for column, (precision, scale, _, _) in COLUMNS.items():
+            # Without a scale, with the stored one, and with others.
+            for declaration in [None, (precision, scale)] + ([(9, 1), (12, 4)] if column == "cents" else []):
+                tag = create(db.name, db.name, column, declaration)
+                checked += exercise(db, column, tag, None if declaration is None else declaration[1], helpers)
     print(json.dumps({"case": "decimal-pushdown", "answers_checked": checked, "all_checks_passed": True}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

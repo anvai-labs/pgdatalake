@@ -1360,6 +1360,7 @@ def main():
     # a run that breaks one rule may name the cases that pin it (CASES=a,b)
     picked = [case for case in cases if case.__name__ in os.getenv("CASES", "").split(",")]
     cases = picked or cases
+    start = time.monotonic()
     failed = {}
     trino(f"CREATE SCHEMA iceberg.{ns}")
     try:
@@ -1391,6 +1392,7 @@ def main():
             trino(f"DROP TABLE IF EXISTS iceberg.{ns}.t{n}")
         trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
     print(json.dumps({"case": "table-answers-other-engine", "stock": stock,
+                      "elapsed_seconds": round(time.monotonic() - start, 3),
                       "ran": [case.__name__ for case in cases], "failed": failed}), flush=True)
     assert not failed, failed
 

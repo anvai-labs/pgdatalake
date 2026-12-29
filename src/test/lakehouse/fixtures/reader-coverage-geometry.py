@@ -32,9 +32,10 @@ def write_disjoint(table, source):
     middle = (lo + hi) // 2
     for op in ("<=", ">"):
         statement = f"INSERT INTO {table} SELECT * FROM {projected} WHERE grp {op} {middle}"
-        subprocess.run(scale.fdw.trino_command(
-            statement, "--session", f"iceberg.parquet_writer_row_group_max_row_count={ROW_GROUP_ROWS}",
-            "--session", "iceberg.parquet_writer_batch_size=2048"), check=True, timeout=900)
+        scale.trino(statement, session={
+            "iceberg.parquet_writer_row_group_max_row_count": str(ROW_GROUP_ROWS),
+            "iceberg.parquet_writer_batch_size": "2048",
+        })
 
 
 def manifest_traversal(f, s3, paths, bounds, field, band):

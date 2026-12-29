@@ -28,24 +28,17 @@ Pins:
   4. A column declared `timestamp(0)` over the microseconds stays local too:
      PostgreSQL rounds each value to the second before it compares.
 """
-import importlib.util
 import json
 import os
 import sys
 from datetime import datetime, timedelta
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location(
-    "fdw_join_pruning", Path(__file__).with_name("fdw-join-pruning-check.py"))
-pruning = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(pruning)
+from pushdown_fixture import fixture, pruning  # noqa: E402
 
 EPOCH = datetime(1970, 1, 1)
 MIN_I64 = -(2 ** 63)
@@ -171,12 +164,12 @@ NEAR_TOP = near_top()
 
 def rows(db, table, predicate, plan=SERIAL, settings=SETTINGS[0]):
     statement = f"SELECT coalesce(string_agg(i::text, ',' ORDER BY i), '') FROM {table} WHERE {predicate}"
-    return sql(db, settings + plan + statement)
+    return db.scalar(settings + plan, statement)
 
 
 def scan(db, table, predicate, settings):
     """Files pruned, row groups pruned, and rows PostgreSQL's own condition removed."""
-    plan = json.loads(sql(db, settings + SERIAL + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM {table} WHERE {predicate}"))
+    plan = db.scalar(settings + SERIAL, f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM {table} WHERE {predicate}")
     node = next(n for n in pruning.iter_plans(plan[0]["Plan"]) if "Iceberg files examined" in n)
     return (int(node.get("Iceberg files pruned", 0)), int(node.get("Iceberg row groups pruned", 0)),
             int(node.get("Rows Removed by Filter", 0)))
@@ -262,7 +255,7 @@ def rounded(db, namespace, table):
     stored, host = table["stored"], table["host"]
     values = ", ".join(f"('{text(host(v))}', {n})" if v is not None else f"(NULL, {n})"
                        for n, v in enumerate(stored))
-    sql(db, f"""
+    sql(db.name, f"""
         CREATE FOREIGN TABLE rounded_us (ts timestamp(0), i int) SERVER catalog OPTIONS (table '{namespace}.one_us');
         CREATE TABLE heap_rounded_us (ts timestamp(0), i int);
         INSERT INTO heap_rounded_us VALUES {values};
@@ -282,28 +275,18 @@ def rounded(db, namespace, table):
     return checked
 
 
-if __name__ == "__main__":
-    name = f"moments_{os.getpid()}"
-    sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
-    try:
-        with TemporaryDirectory() as directory:
-            objects, tables = build(Path(directory), name)
-            with pruning.delayed_origins(objects, {}) as (endpoint, _calls):
-                sql(name, f"""
-                    CREATE EXTENSION lakehouse;
-                    CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                        (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
-                    CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-                        (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-                """)
-                helpers = sql(name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'").strip() == "1"
-                for unit, table in tables.items():
-                    create(name, name, unit, table)
-                checked = sum(exercise(name, unit, table, settings, helpers, every)
-                              for settings, every in ((SETTINGS[0], True), (SETTINGS[1], False))
-                              for unit, table in tables.items())
-                checked += rounded(name, name, tables["us"])
-    finally:
-        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+def main():
+    with fixture("moments", build) as (db, (tables,)):
+        helpers = sql(db.name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'") == "1"
+        for unit, table in tables.items():
+            create(db.name, db.name, unit, table)
+        checked = sum(exercise(db, unit, table, settings, helpers, every)
+                      for settings, every in ((SETTINGS[0], True), (SETTINGS[1], False))
+                      for unit, table in tables.items())
+        checked += rounded(db, db.name, tables["us"])
     print(json.dumps({"case": "timestamp-pushdown", "answers_checked": checked,
                       "near_top": NEAR_TOP, "all_checks_passed": True}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

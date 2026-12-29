@@ -14,13 +14,7 @@ from pathlib import Path
 
 from publication_inventory import catalog_request, enrolled_metadata, observe, snapshot_ids
 from publication_fixture import HDR, MEM, SEG, claim, sql
-
-
-def trino(statement):
-    return subprocess.check_output(
-        ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
-         "trino", "--output-format", "TSV", "--execute", statement],
-        text=True, timeout=90).strip()
+from trino_fixture import trino
 
 
 def approved_target(namespace, endpoint, prefix, authority, table, root, binding, incarnation):

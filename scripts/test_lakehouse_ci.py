@@ -168,6 +168,89 @@ class Qualification(unittest.TestCase):
                     self.assertNotEqual(invalid.returncode, 0)
                     self.assertEqual(environment.read_text(), "")
 
+    def test_fixture_pair(self):
+        # Each child checks that the other has started. A failed command
+        # must stop its own suite, allow its peer to finish and fail the job.
+        script = r"""
+source src/test/lakehouse/fixtures/ci-suites.sh
+probe() {
+    touch "$RUNNER_TEMP/$1"
+    for i in {1..100}; do
+        if [[ -e "$RUNNER_TEMP/$2" ]]; then break; fi
+        sleep .01
+    done
+    test -e "$RUNNER_TEMP/$2"
+    if [[ "$FAIL" == *"$1"* ]]; then (exit 23); fi
+    echo "$1 completed"
+}
+left() { probe left right; }
+right() { probe right left; }
+run_fixture_pair left right
+echo success
+"""
+        for fail in ("", "left", "right", "left right"):
+            with self.subTest(fail=fail), TemporaryDirectory() as tmp:
+                result = run({"run": script}, RUNNER_TEMP=tmp, FAIL=fail)
+                self.assertEqual(result.returncode, 23 if fail else 0, result.stderr)
+                self.assertEqual("success" in result.stdout, not fail)
+                for side in ("left", "right"):
+                    self.assertEqual(side + " completed" in result.stdout, side not in fail)
+
+    def test_grouped_fixtures(self):
+        # Exercise the same predicate split as the workflow, counting
+        # the checks left in the shorter stock suites as well.
+        for job, version in (("fork-tests", "fork"), ("stock-tests", "pg19"),
+                             ("stock-pg18-tests", "pg18"), ("stock-pg17-tests", "pg17")):
+            commands, = (step["run"] for step in JOBS[job]["steps"]
+                         if "source src/test/lakehouse/fixtures/ci-suites.sh" in step.get("run", ""))
+            pair, = re.findall(r"run_fixture_pair (\w+) predicate_checks (\w+)", commands)
+            self.assertEqual(pair, ("reader_checks" if version == "fork" else "stock_checks", version))
+            main = commands.split("reader_checks() {" if version == "fork" else "stock_checks() {")[1]
+            main = main.split("run_fixture_pair")[0]
+            # Run only the moved commands, with stand-ins for initdb and PostgreSQL.
+            script = """
+source src/test/lakehouse/fixtures/ci-suites.sh
+initdb() { :; }
+pg_ctl() { echo "$*"; }
+python3() { echo "$PGHOST $*"; }
+run_fixture_pair true predicate_checks "$VERSION"
+"""
+            with TemporaryDirectory() as tmp:
+                result = run({"run": script}, RUNNER_TEMP=tmp, VERSION=version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"{tmp}/predicate-smoke src/test/lakehouse/fixtures/fixture_suite.py pushdown", result.stdout)
+            self.assertIn(f"{tmp}/predicate-smoke/data -m fast -w stop", result.stdout)
+            self.assertEqual("shared_preload_libraries=lakehouse" in result.stdout, version == "fork")
+            self.assertEqual(result.stdout.count("--require-icu"), 2 if version == "fork" else 0)
+            checks = ["text-order-pushdown", "condition-pushdown", "start-value-pushdown",
+                      "bloom-pushdown", "page-skipping"]
+            if version in ("fork", "pg19"):
+                checks.append("bloom-writer")
+            pattern = r"/([\w-]+)-check\.py"
+            observed = re.findall(pattern, result.stdout + main)
+            self.assertCountEqual([name for name in observed if name in checks or name == "bloom-writer"], checks)
+            self.assertEqual((main + result.stdout).count("fixture_suite.py pushdown"), 1)
+            if version == "fork":
+                self.assertEqual(re.findall(r"fixture_suite\.py (\w+)", commands), ["planner", "counters"])
+
+        # Exercise suite dispatch without the live services or client packages.
+        script = """
+from contextlib import nullcontext
+import fixture_suite
+fixture_suite.events = lambda name: nullcontext(name)
+fixture_suite.run = lambda name, *args: print(name, *args)
+fixture_suite.main()
+"""
+        for suite, cases in (
+            ("pushdown", ["date-pushdown-check", "timestamp-pushdown-check", "decimal-pushdown-check"]),
+            ("planner", ["relsize-check planner", "analyze-check planner"]),
+            ("counters", ["cache-counters-check counters", "origin-stats-check counters"]),
+        ):
+            result = subprocess.run(["python3", "-B", "-c", script, suite],
+                                    cwd=ROOT / "src/test/lakehouse/fixtures",
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), cases)
+
     def test_fork_lanes(self):
         job = JOBS["fork-tests"]
         self.assertEqual(job.get("strategy"), {
@@ -197,6 +280,8 @@ class Qualification(unittest.TestCase):
             with TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "src/backend/access/lakehouse/core").mkdir(parents=True)
+                (root / "src/test").mkdir()
+                (root / "src/test/lakehouse").symlink_to(ROOT / "src/test/lakehouse")
                 for name in ("build/tmp_install/usr/local/pgsql/bin/pg_config",
                              "pdi-venv/bin/pip"):
                     stub = root / name
@@ -209,10 +294,14 @@ cargo() { :; }
 initdb() { mkdir "$2"; }
 pg_ctl() { :; }
 python3() {
+    if [[ "$1" == */bound-publication-restart.py ]]; then
+        test "$PGHOST" = "$RUNNER_TEMP/cow-smoke"
+    fi
     echo "$*"
     if [[ "$1" == "$FAIL" ]]; then return 23; fi
 }
 sh() {
+    if [[ "$1" == "$FAIL" ]]; then return 23; fi
     if [[ "$1" == */staged-publish-check.sh && "$PGHOST" == */deadline-smoke ]]; then
         echo 'lakehouse publisher worker(s) running'
         return 1
@@ -243,12 +332,24 @@ sh() {
             self.assertEqual(failed.returncode, 23, failed.stderr)
             self.assertNotIn(last, failed.stdout)
             self.assertNotIn("=success", failed.stdout)
-        # Each listed fixture invocation runs once across both runners.
-        # The expected worker-on refusal above has redirected output.
+            companion = "publisher-reload-check.sh" if lane == "publication" else "fixture_suite.py"
+            failed = exercise(lane, "src/test/lakehouse/fixtures/" + companion)
+            self.assertEqual(failed.returncode, 23, failed.stderr)
+            self.assertNotIn("=success", failed.stdout)
+            if lane == "publication":
+                self.assertNotIn("manifest-bound-check.sh", failed.stdout)
+                self.assertIn("lakehouse publisher worker(s) running", result.stdout)
+        # Each invocation runs once. The worker-on refusal has redirected output.
         pattern = r"src/test/lakehouse/fixtures/[\w-]+\.(?:py|sh)\b"
         expected = re.findall(pattern, fixtures["run"])
-        expected.remove("src/test/lakehouse/fixtures/staged-publish-check.sh")
-        self.assertEqual(re.findall(pattern, "\n".join(observed)), expected)
+        expected.remove("src/test/lakehouse/fixtures/ci-suites.sh")
+        expected.extend("src/test/lakehouse/fixtures/" + name for name in (
+            "publisher-scope-check.sh", "publisher-reload-check.sh", "publisher-deadline-check.sh",
+            "publisher-standby-check.sh", "text-order-pushdown-check.py", "fixture_suite.py",
+            "condition-pushdown-check.py", "start-value-pushdown-check.py",
+            "bloom-pushdown-check.py", "bloom-writer-check.py", "page-skipping-check.py",
+        ))
+        self.assertCountEqual(re.findall(pattern, "\n".join(observed)), expected)
 
     def test_independent_lanes_and_required_check(self):
         integration = ("aws-storage-contract", "fork-tests", "stock-tests", "stock-pg18-tests",

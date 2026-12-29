@@ -20,6 +20,11 @@ gates below unchanged.
 
 [batch]: 06q-postgres-batch-aggregates.md
 
+The [CI fixture clients](../10-testing.md) share immutable inputs
+for PostgreSQL checks. Concurrent suites use separate postmasters.
+Their query counts and elapsed times describe
+test execution only. The 06l evidence and 08d gates remain unchanged.
+
 ## Delivery order
 
 1. [x] [Q4 fixture](fixtures/q4-consumers.md). Establish where the

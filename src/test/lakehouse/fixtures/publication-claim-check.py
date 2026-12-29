@@ -10,6 +10,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from trino_fixture import trino
 from publication_inventory import enrolled_metadata, observe, snapshot_ids
 from publication_fixture import AUTH, HDR, MEM, OP, OTHER, PSQL, SEG, TABLE, bound, claim, sql
 
@@ -119,12 +120,6 @@ def check_capacity(db):
 def live_legacy(db):
     ns = "claim_" + uuid.uuid4().hex[:12]
     table = f"iceberg.{ns}.events"
-
-    def trino(query):
-        return subprocess.check_output(
-            ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
-             "trino", "--output-format", "TSV", "--execute", query],
-            text=True, timeout=90).strip()
 
     trino(f"CREATE SCHEMA iceberg.{ns}")
     try:
