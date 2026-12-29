@@ -69,7 +69,48 @@ def install_reader_grant(db, binding, reader, prefix, *, purpose="read", server=
     return mapping
 
 
-def exercise(db, namespace, writer, reader, owner, worker, nouser):
+def protected_reads(db, reader, worker, operation, approval, posts, reads, windows):
+    # The heap shares both writer transactions and each reader's snapshot.
+    # Each new row has the same value, so losing multiplicity fails parity.
+    def compare(run, size, pin, overlay, *, pending):
+        expected = {"pin": int(pin), "proved": pending, "overlay": [int(i) for i in overlay]}
+        for query, want in (("id", ["20"] * size), ("count(*)", [str(size)])):
+            assert run(f"SELECT {query} FROM reference_rows") == want
+            assert run(f"SELECT {query} FROM events") == want
+            state = json.loads(run("SELECT lakehouse.managed_read_cut_evidence()")[0])
+            assert state == expected, (state, expected)
+
+    for window in windows:
+        compare(*window, pending=True)
+    lookup = json.loads(sql(db, "SELECT row_to_json(c) FROM "
+                                "lakehouse.discover_managed_publication_claims(NULL, 16) c"))
+    assert (lookup["operation_id"], lookup["mode"]) == (operation, "lookup")
+    fresh, size, child, overlay = windows[-1]
+    assert cut.run_worker(worker, db, operation, approval, lookup) == f"verified {child} 2"
+    for window in windows:
+        compare(*window, pending=False)
+
+    # Reuse the backend after advancing to a snapshot that sees verification.
+    fresh("COMMIT")
+    compare(fresh, size, child, overlay, pending=False)
+    fresh("SET plan_cache_mode = force_generic_plan")
+    for table in ("events", "reference_rows"):
+        fresh(f"PREPARE read_{table} AS SELECT id FROM {table}")
+        assert fresh(f"EXECUTE read_{table}") == ["20", "20"]
+    sql(db, f"REVOKE SELECT ON events, reference_rows FROM {reader}")
+    start = len(reads)
+    for table in ("events", "reference_rows"):
+        fresh(f"EXECUTE read_{table}", "42501")
+    assert len(reads) == start
+    sql(db, f"GRANT SELECT ON events, reference_rows TO {reader}")
+    for table in ("events", "reference_rows"):
+        assert fresh(f"EXECUTE read_{table}") == ["20", "20"]
+    assert len(posts) == 1
+    print(json.dumps({"case": "protected-publication", "visible_counts": [0, 1, 2],
+                      "catalog_posts": len(posts), "revoked": "42501"}), flush=True)
+
+
+def exercise(db, namespace, writer, reader, owner, worker, nouser, protected):
     relation = f"iceberg.{namespace}.events"
     trino(f"CREATE TABLE {relation} (id bigint) WITH (format_version=2)")
     trino(f"INSERT INTO {relation} VALUES (10)")
@@ -139,6 +180,24 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
         sql(db, f"SELECT lakehouse.grant_managed_read('{binding}', '{reader}', {public_mapping})",
             error="42501")
 
+        mirror = ""
+        if protected:
+            sql(db, f"""
+                CREATE TABLE reference_rows(id bigint);
+                INSERT INTO reference_rows VALUES (10);
+                GRANT SELECT ON reference_rows TO {reader};
+                GRANT INSERT ON reference_rows TO {writer};
+                ALTER TABLE events SET (managed_rls=on);
+            """)
+            for table_name in ("events", "reference_rows"):
+                sql(db, f"""
+                    ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;
+                    ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY;
+                    CREATE POLICY visible ON {table_name} FOR SELECT USING (id=20);
+                    CREATE POLICY append ON {table_name} FOR INSERT TO {writer} WITH CHECK (true);
+                """)
+            mirror = "INSERT INTO reference_rows VALUES (20);"
+
         # Two writer commits behind three held reader snapshots; ledger
         # instrumentation uses admin sessions inside the same visibility
         # windows (the reader itself never touches the ledger).
@@ -149,7 +208,7 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                 view_before("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 before_view = cut.ledger_snapshot(view_before, binding)
             assert before_view[1] == {}, before_view
-            sql(db, f"SET ROLE {writer}; INSERT INTO events VALUES (20);")
+            sql(db, f"BEGIN; SET LOCAL ROLE {writer}; INSERT INTO events VALUES (20); {mirror} COMMIT;")
             with login(db, reader) as between_r:
                 between_r("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 between_r("SELECT 1 AS held")
@@ -160,7 +219,7 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                     assert middle_view[1] == {first_id: ([20], False)}, middle_view
                     sql(db, f"""
                         BEGIN; SET LOCAL ROLE {writer};
-                        INSERT INTO events VALUES (20);
+                        INSERT INTO events VALUES (20); {mirror}
                         SAVEPOINT thrown_away; INSERT INTO events VALUES (99);
                         ROLLBACK TO thrown_away; COMMIT;
                     """)
@@ -195,6 +254,14 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
                                 JOIN {HDR} c USING (operation_id)
                                 WHERE a.operation_id='{operation}'
                             """) == "t"
+
+                            if protected:
+                                protected_reads(db, reader, worker, operation, approval, posts, reads, (
+                                    (before_r, 0, parent, []),
+                                    (between_r, 1, parent, [first_id]),
+                                    (fresh_r, 2, child, []),
+                                ))
+                                return  # drill() owns cleanup even on early exit
 
                             # The drill: three held snapshots, one cut each.
                             scan_reads = len(reads)
@@ -641,9 +708,21 @@ def exercise(db, namespace, writer, reader, owner, worker, nouser):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", required=True, type=Path)
+    parser.add_argument("--protected", action="store_true",
+                        help="run the forced RLS variant in its own disposable postmaster")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("the SQL drill requires Python assertions")
+    if args.protected:
+        with importlib.import_module("managed-rls-check").cluster() as reload_gate:
+            with login("postgres", "postgres") as admin:
+                reload_gate(admin, "on")
+            drill(args.worker.resolve(), True)
+    else:
+        drill(args.worker.resolve(), False)
+
+
+def drill(worker, protected):
     namespace = "managed_sql_" + uuid4().hex[:12]
     writer, reader = namespace + "_writer", namespace + "_reader"
     nouser = namespace + "_nouser"
@@ -653,7 +732,7 @@ def main():
         sql("postgres", f"CREATE DATABASE {namespace} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
         sql(namespace, f"CREATE ROLE {writer}; CREATE ROLE {reader} LOGIN; CREATE ROLE {nouser} LOGIN")
         try:
-            exercise(namespace, namespace, writer, reader, owner, args.worker.resolve(), nouser)
+            exercise(namespace, namespace, writer, reader, owner, worker, nouser, protected)
         finally:
             sql("postgres", f"DROP DATABASE {namespace} WITH (FORCE)")
             sql("postgres", f"DROP ROLE IF EXISTS {writer}, {reader}, {nouser}")

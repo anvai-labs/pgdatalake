@@ -123,3 +123,29 @@ fixture. No shared server is needed. The two controls are
 reload and `ALTER TABLE events SET (managed_rls=on)` on a protected
 capture-bound relation. Table values are `on` and `off`. RESET restores
 the off default. Activating them does not enable RLS or create a policy.
+
+## Publication drill
+
+Run `managed-cut-sql-check.py --protected --worker <fixture-binary>`
+inside the disposable fork integration suite with its Trino catalog and
+object emulator. Keep the unprotected invocation as a separate control.
+The protected invocation starts its own socket-only postmaster. Force
+the same SELECT policy (`id=20`) on the heap and the managed table.
+Both start with a hidden 10. Mirror two committed inserts of 20 in
+the heap within the corresponding writer transactions.
+
+| Held snapshot | Managed pin | Local overlay | Expected rows and count |
+| --- | --- | --- | --- |
+| Before either commit | Parent | Empty | No rows, 0 |
+| Between commits | Parent | First segment | 20, count 1 |
+| After both commits | Child | Empty | 20 twice, count 2 |
+
+Drop the reply to one accepted catalog append. Compare each snapshot
+twice, first with a pending proof and then with verified membership
+after lookup. The SQL snapshot controls visible segments while the
+reader checks current publication evidence. Require one append total.
+Advance the last connection to a new snapshot, check both tables again,
+then revoke SELECT and require SQLSTATE `42501` on both prepared reads
+with no new catalog request. Regrant and recover both copies of 20.
+This drill covers SQL privileges. Object access and deployment recovery
+require their own evidence.

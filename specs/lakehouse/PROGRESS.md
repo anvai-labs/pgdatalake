@@ -23,9 +23,10 @@ The [post-merge contract smoke](https://github.com/anvai-labs/pgdatalake/actions
 passed. P1 covers only the opt-in, direct serial invoker scan and plain
 ungrouped aggregate. Both controls still default to off.
 
-Next for P2, track a held reader across publication and a lost
-acknowledgement. Compare rows and counts with the heap at each snapshot,
-then recheck after grant withdrawal on a reused connection.
+P2 adds a [publication drill](modules/03c-managed-rls.md#publication-drill)
+to the fork integration job. Keep P2 open pending reviewed evidence of
+heap parity across the lost reply, lookup and reused connection. Track
+restore and resource costs separately in P3.
 
 The 2026-12-29 [fixture](../../src/test/lakehouse/fixtures/managed-rls-check.py)
 on the assertion-enabled fork based on `356a22b610c` matched a heap for
