@@ -1448,3 +1448,33 @@ fn verified_cached_reads_need_a_live_grant_and_use_the_fixed_max_age() {
     assert_eq!(active.get_range(KEY, 0, 16).unwrap(), vec![9; 16]);
     assert_eq!(origin.since(mark).len(), 4);
 }
+
+#[cfg(feature = "host-integration")]
+#[test]
+fn a_confirmed_body_still_saves_its_probe_after_pressure() {
+    use std::time::{Duration, Instant};
+    let origin = source();
+    origin.replace(DATA, vec![9; 4096]);
+    let grant = ValidationGrant::new(Instant::now() + Duration::from_secs(300));
+    let allowed = ReaderCache::new(65536, 0).with_validation_grant(&grant);
+    let read = || {
+        let io = verified_handle(&origin, &allowed, [1; 32]);
+        assert_eq!(io.get_range(KEY, 0, 16).unwrap(), vec![9; 16]);
+    };
+    // Keep one older confirmation ahead of the real read, then admit
+    // enough distinct files to displace just that older confirmation.
+    let tag = Arc::from("other");
+    grant.confirm([0; 32], 10, &tag, Instant::now());
+    read();
+    let mark = origin.mark();
+    for n in 1_u32..4096 {
+        let mut key = [0; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        grant.confirm(key, 10, &tag, Instant::now());
+    }
+    read();
+    assert_eq!(origin.since(mark).len(), 0);
+    grant.revoke();
+    read();
+    assert_eq!(origin.since(mark).len(), 1);
+}

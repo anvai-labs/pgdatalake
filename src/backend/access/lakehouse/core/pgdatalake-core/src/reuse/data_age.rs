@@ -13,8 +13,8 @@
 //! same one: neither knows the statement's kind or the write epoch.
 
 use super::ranges::Id;
+use crate::cache::recency::RecencyMap;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Nanoseconds since the machine started, the same clock in every process,
@@ -122,13 +122,13 @@ impl DataAge {
     }
 }
 
-/// The most checks the owner keeps; it forgets all of them past it.
+/// At capacity the next new file displaces one check in recording order.
 const CHECKS_MAX: usize = 16_384;
 
 /// The owner's record of the instance's checks, in memory only.
 #[derive(Default)]
 pub(crate) struct Checks {
-    files: BTreeMap<Id, (u64, Box<str>, Check)>,
+    files: RecencyMap<Id, (u64, Box<str>, Check)>,
     doubted: u64,
 }
 
@@ -139,20 +139,17 @@ impl Checks {
         if check.at <= self.doubted
             || self
                 .files
-                .get(&id)
+                .peek(&id)
                 .is_some_and(|(_, _, kept)| kept.at >= check.at)
         {
             return;
         }
-        if self.files.len() >= CHECKS_MAX && !self.files.contains_key(&id) {
-            self.files.clear();
-        }
-        self.files.insert(id, (len, tag.into(), check));
+        self.files.record(id, (len, tag.into(), check), CHECKS_MAX);
     }
 
     /// The last check of exactly this file.
     pub(crate) fn of(&self, id: &Id, len: u64, tag: &str) -> Option<Check> {
-        let (seen_len, seen_tag, check) = self.files.get(id)?;
+        let (seen_len, seen_tag, check) = self.files.peek(id)?;
         (*seen_len == len && **seen_tag == *tag).then_some(*check)
     }
 

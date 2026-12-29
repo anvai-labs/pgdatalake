@@ -67,11 +67,12 @@ fn a_doubt_forgets_every_check_and_those_sent_before_it() {
 }
 
 #[test]
-fn a_full_record_starts_anew() {
+fn pressure_evicts_one_check_without_renewing_hits() {
     let mut checks = Checks::default();
     let id = |n: usize| {
         let mut id = [0; 32];
-        id[..8].copy_from_slice(&n.to_be_bytes());
+        let bytes = n.to_be_bytes();
+        id[..bytes.len()].copy_from_slice(&bytes);
         id
     };
     for n in 0..CHECKS_MAX {
@@ -79,8 +80,16 @@ fn a_full_record_starts_anew() {
     }
     checks.note(id(0), 64, TAG, check(2));
     assert_eq!(checks.files.len(), CHECKS_MAX, "a known file adds none");
-    checks.note(id(CHECKS_MAX), 64, TAG, check(1));
-    assert_eq!(checks.files.len(), 1);
+    assert_eq!(checks.of(&id(1), 64, TAG), Some(check(1)));
+    checks.note(id(1), 64, TAG, check(1)); // duplicate report
+    checks.note(id(CHECKS_MAX), 64, TAG, check(3));
+    assert_eq!(checks.files.len(), CHECKS_MAX);
+    assert_eq!(checks.of(&id(0), 64, TAG), Some(check(2)));
+    assert_eq!(checks.of(&id(1), 64, TAG), None);
+    assert_eq!(checks.of(&id(2), 64, TAG), Some(check(1)));
+    assert_eq!(checks.of(&id(CHECKS_MAX), 64, TAG), Some(check(3)));
+    checks.doubt();
+    assert_eq!(checks.files.len(), 0);
 }
 
 /// The instance: one origin and one cache owner. A backend's settings are
