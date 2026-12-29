@@ -26,6 +26,16 @@ Page-skipping checks reuse heap results for each predicate and deletion
 case. Query counts and elapsed times describe test execution only.
 The 06l evidence and 08d gates remain unchanged.
 
+## 2026-12-29 · First file after pruning
+
+The PostgreSQL [file-open coordinator](02d-embedded-published-reader.md#bounded-parquet-file-opens)
+uses the last successful tiled open in the current cursor to distinguish
+continued demand from a skipped prefix. A test skips four tasks, requests
+one permit for the first surviving file and checks that the next request
+can use two within the tile. Rewind clears that history. PostgreSQL still
+grants the permits. The default width stays at one. This correction leaves
+the 06l input, 08d gates and preferences wire unchanged.
+
 ## 2026-12-29 · Staged reader source checkpoint
 
 The [source checkpoint](../retro/v0.1.0-reader.2.md) records local

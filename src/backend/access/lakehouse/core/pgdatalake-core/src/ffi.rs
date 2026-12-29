@@ -328,6 +328,8 @@ pub struct ScanSession {
     /// that succeeded, and before the first one.
     open_status: PgDatalakeReadStatus,
     tile_end: usize,
+    // Pruning can skip task zero. A permit request is not a successful open.
+    last_tiled_task: Option<u64>,
     join_hint: Option<crate::scan::ScanPredicate>,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
@@ -340,6 +342,10 @@ pub struct ScanSession {
 }
 
 impl ScanSession {
+    fn continues_tiled_scan(&self, task: u64) -> bool {
+        self.last_tiled_task.is_some_and(|last| last < task)
+    }
+
     /// Record where the scan had its table's catalog answer, as of now.
     fn answered_by(mut self, source: Option<crate::reuse::scope::PointerSource>) -> Self {
         use crate::reuse::scope::PointerSource::{Asked, Kept, Planned};
@@ -402,6 +408,7 @@ impl ScanSession {
             rows_given: Arc::default(),
             open_status: PgDatalakeReadStatus::ReadOk,
             tile_end: 0,
+            last_tiled_task: None,
             join_hint: None,
             preferences,
             file_paths: plan
@@ -1137,6 +1144,8 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
     contained("scan file open configure", (), || {
         if let Some(session) = unsafe { session.as_mut() } {
             session.file_open = FileOpenQueue::new(width as usize);
+            session.tile_end = 0;
+            session.last_tiled_task = None;
         }
     });
 }
@@ -1163,7 +1172,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
             s.tile_end = tile_from(&s.read.plan().tasks, index, ReadTileLimits::default())
                 .map_or(index, |tile| tile.tasks.end);
         }
-        if index == 0 || index >= s.tile_end || !s.join_keeps_task(index) {
+        if !s.continues_tiled_scan(task) || index >= s.tile_end || !s.join_keeps_task(index) {
             1
         } else {
             s.file_open.requested(index, s.tile_end, |next| {
@@ -1183,6 +1192,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
         if let Some(session) = unsafe { session.as_mut() } {
             session.join_hint = None;
             session.tile_end = 0;
+            session.last_tiled_task = None;
             // A detached old row handle cannot mark a rewound scan.
             session.completed_visible_file = Arc::default();
             session.rows_given = Arc::default();
@@ -2177,7 +2187,8 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
 }
 
 /// Open a file on demand and permit bounded lookahead up to the exclusive
-/// tile end. Pass the current task as `lookahead_end` for a scan's first file.
+/// tile end. The first successful open takes only the demanded file, even
+/// if join pruning or a skipped prefix made its task index nonzero.
 ///
 /// # Safety
 /// Same as `pg_datalake_rows_open_interruptible`. The session is exclusively
@@ -2235,7 +2246,10 @@ unsafe fn rows_open_impl(
                 .map(std::string::String::as_str)
                 .collect();
             let options = s.read_options(read_interrupt, s.join_hint.as_ref());
-            let rows = if let Some(end) = lookahead_end.and_then(|end| usize::try_from(end).ok()) {
+            let rows = if let Some(end) = lookahead_end
+                .filter(|_| s.continues_tiled_scan(task_idx))
+                .and_then(|end| usize::try_from(end).ok())
+            {
                 s.read.open_task_with_lookahead(
                     task_idx,
                     &projection,
@@ -2246,6 +2260,9 @@ unsafe fn rows_open_impl(
                 s.read.open_task(task_idx, &projection, options)
             }
             .map_err(|e| RowsFailure(e.status(), e.to_string()))?;
+            if lookahead_end.is_some() {
+                s.last_tiled_task = Some(task_idx);
+            }
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: Some(s.completed_visible_file.clone()),
@@ -9610,6 +9627,74 @@ mod scan_advance_tests {
         assert!(!completed.load(Ordering::Relaxed));
         assert!(exhausted.advance_batch().unwrap().is_none());
         assert!(completed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn first_demand_after_pruning_is_not_a_lookahead_wave() {
+        let (read, requests) = crate::read_task_tests::scan_helpers::leading_gap_fixture();
+        let mut session = ScanSession::from_read_plan(read);
+        let mut error = [0; 256];
+        // SAFETY: the live session is exclusively owned and each open handle
+        // is closed once. All strings are static and error is writable.
+        unsafe {
+            pg_datalake_scan_file_open_configure(&raw mut session, 4);
+            for _ in 0..2 {
+                assert!(pg_datalake_join_add_range(
+                    &raw mut session,
+                    c"prefix".as_ptr(),
+                    10,
+                    12,
+                    false
+                ));
+                let first = pg_datalake_join_next_task_before(&raw const session, 0, 10);
+                assert_eq!(first, 4);
+                let before = requests();
+                for _ in 0..2 {
+                    assert_eq!(
+                        pg_datalake_scan_file_open_request(&raw mut session, first),
+                        1
+                    );
+                }
+                assert_eq!(requests(), before);
+                let failed =
+                    super::tests::open_as_scan(&raw mut session, first, c"invalid", &mut error);
+                assert!(failed.is_null());
+                assert_eq!(
+                    pg_datalake_scan_file_open_request(&raw mut session, first),
+                    1
+                );
+                assert_eq!(requests(), before);
+                // A wider caller bound must not open later files either.
+                let rows = pg_datalake_rows_open_tiled(
+                    &raw mut session,
+                    first,
+                    c"[\"prefix\"]".as_ptr(),
+                    Some(super::tests::keep_reading),
+                    first + 3,
+                    error.as_mut_ptr(),
+                    error.len(),
+                );
+                assert!(!rows.is_null());
+                pg_datalake_rows_close(rows);
+                assert_eq!(
+                    pg_datalake_scan_file_open_request(&raw mut session, first),
+                    1
+                );
+                assert_eq!(
+                    pg_datalake_scan_file_open_request(&raw mut session, first + 1),
+                    2
+                );
+                assert!(!requests()
+                    .iter()
+                    .any(|k| matches!(*k, "keep5.parquet" | "keep6.parquet")));
+                pg_datalake_scan_file_open_rewind(&raw mut session);
+                // A new cursor can start farther into the inventory.
+                assert_eq!(
+                    pg_datalake_scan_file_open_request(&raw mut session, first + 1),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
