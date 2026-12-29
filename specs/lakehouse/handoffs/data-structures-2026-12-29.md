@@ -65,14 +65,21 @@ The [write protocol](../07-transactions.md), [reader](../modules/02-iceberg-read
 describe the ownership and failure rules. The [scan ledger](../modules/06o-portable-advice.md)
 records the unchanged planning boundary.
 
+### Test dependency
+
+The CI dependency audit rejected the loopback server `tiny_http` 0.12.0.
+The same local audit passed after locking only that development
+dependency to 0.12.2. No exemption or audit setting changed.
+
 ### Local verification
 
-The Rust suite counts below precede the three additional manifest reread
-tests, two range assembly tests and one pending publication test.
+These counts include the manifest reread, range assembly and pending
+publication regressions. Both Rust configurations passed again with the
+updated test server.
 
 | Test configuration | Result |
 | --- | --- |
-| Rust workspace, locked dependencies, including documentation tests | 1,687 passed, 9 ignored |
+| Rust workspace, locked dependencies, including documentation tests | 1,693 passed, 9 ignored |
 | Core without default features, including documentation tests | 519 passed, 8 ignored |
 | PostgreSQL assertion build | 26 lakehouse and 243 upstream SQL regressions passed, as did the symbol binding parser |
 | PostgreSQL integration fixtures | Signed catalog import, publisher discovery, managed own writes, staged mutation, staged scan, origin access and parallel scan all passed. |

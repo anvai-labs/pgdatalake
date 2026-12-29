@@ -38,8 +38,9 @@ supply a cost estimate or a planning fact. The
 [manifest length check](../07-transactions.md) applies again when the
 writer rereads a body. Local range assembly borrows spare execution
 credit from the file open. The first managed pending publication can
-use a certified empty parent prefix. These checks add no read-planning
-evidence.
+use a certified empty parent prefix. The loopback tests use the locked
+`tiny_http` 0.12.2 development dependency. These checks add no
+read-planning evidence.
 These are execution checks scoped to their existing owner. The
 [06l evidence input](06l-scan-controls.md#scan-evidence) and
 [08d gates](08d-join-cardinality.md#implementation-gates) still require
