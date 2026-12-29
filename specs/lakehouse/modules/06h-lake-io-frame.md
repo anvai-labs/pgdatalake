@@ -847,6 +847,21 @@ the December baseline. They leave host qualification open.
   with the UUID fixed and expects refusal before the manifest list.
   Check that published streams report metadata versions 2 and 3.
 
+**2026-12-29 · F2 tile boundaries.** The Rust test
+`scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
+The generator uses 14 files in ordinal order, each at sequence 1,
+and the first delete in the encoding vector. Recompute the inventory
+digest in Rust. Replacing one path or changing the delete offset
+must invalidate it even when the task count stays fixed.
+
+At two files and ten bytes per tile, the portable planner must match
+the eleven recorded tile ends. A missing size, a zero size and an
+oversized file each get a tile of their own. Try each interior cut
+in two units listed in reverse order. All thirteen pairs cover every
+task once. At cuts 1, 3 and 13 both units must refuse for misalignment.
+This tests records against a synthetic inventory. It supplies no
+authority, manifest proof or evidence of refusal before object I/O.
+
 F1 C Stream delivery, remaining fixture files, capability negotiation,
 F2 execution, port coverage and the isolated build remain open. Follow
 the [group exits](#revised-delivery-order) before extraction.
@@ -997,6 +1012,16 @@ Both are version 1 test inputs. They advertise no runtime capability.
   interrupted and release capacity before the reply. A fresh attempt
   must read both files and return the expected keys. Check catalog
   traffic separately on each route.
+
+**2026-12-29 · F5 and F6 together.** With host integration enabled,
+`reader-f5-f6-v1.json` extends the F6 case to two batch slots.
+Hold a one-row slice of the first batch while canceling a conditional
+range on the second file. On both bindings, repeat the pull and
+require the same interruption with no new requests or completion
+observation. Before the origin replies, check that the stream and
+range credits have returned. The slice must still read as 12 and
+keep the whole batch charged until its release on the other thread.
+A fresh attempt checks both generations and returns all five keys.
 
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.

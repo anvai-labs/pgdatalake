@@ -29,12 +29,12 @@ data = [("s3://w/t/a.parquet", 1024, 1), ("s3://w/t/ü.parquet", None, 2**63 - 1
 deletes = [("s3://w/t/d.puffin", 77, 3, 4, 40), ("s3://w/t/e.parquet", None, 3, None, None)]
 
 
-def vector(snapshot):
+def vector(snapshot, files=data, removals=deletes):
     inventory = b"anvai-lake-io/scan-inventory/v1\0" + uuid.UUID(TABLE).bytes
     inventory += number(snapshot) + number(SCHEMA)
-    inventory += number(len(data)) + b"".join(file(*f) for f in data)
-    inventory += number(len(deletes))
-    for path, size, sequence, offset, length in deletes:
+    inventory += number(len(files)) + b"".join(file(*f) for f in files)
+    inventory += number(len(removals))
+    for path, size, sequence, offset, length in removals:
         inventory += file(path, size, sequence) + absent(offset) + absent(length)
 
     unit = json.dumps({
@@ -51,7 +51,7 @@ def vector(snapshot):
         },
         "predicate": hashlib.sha256(b"evidence").hexdigest(),
         "inventory": hashlib.sha256(inventory).hexdigest(),
-        "tasks": "3",
+        "tasks": str(len(files)),
         "max_files": "2",
         "target_file_bytes": "67108864",
         "start": "0",
@@ -68,8 +68,23 @@ def vector(snapshot):
     }
 
 
+def tile_case():
+    # Hand-cut the inventory at two files or ten bytes. Unknown sizes
+    # (including zero) and oversized files each stand alone.
+    sizes = [4, 6, 1, 1, 1, 10, 2, None, 3, 0, 4, 11, 2, 8]
+    files = [(f"s3://w/t/{i}.parquet", size, 1) for i, size in enumerate(sizes)]
+    whole = json.loads(vector(SNAPSHOT, files, deletes[:1])["unit"])
+    whole.update(target_file_bytes="10", end=str(len(files)), predicate=None)
+    return {
+        "unit": json.dumps(whole, separators=(",", ":")),
+        "sizes": sizes,
+        "ends": [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14],
+    }
+
+
 # Preserve the original top-level vector for scan evidence and other consumers.
 vectors = vector(SNAPSHOT)
 vectors["snapshot_min"] = vector(-(2**63))
 vectors["snapshot_max"] = vector(2**63 - 1)
+vectors["tiles"] = tile_case()
 print(json.dumps(vectors, indent=1))

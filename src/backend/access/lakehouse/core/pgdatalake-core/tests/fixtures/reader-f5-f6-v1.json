@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "max_outstanding_batches": 2,
+  "first_keys": [11, 12],
+  "slice_index": 1
+}

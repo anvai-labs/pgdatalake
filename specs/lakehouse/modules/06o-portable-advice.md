@@ -122,6 +122,15 @@ These tests qualify no external consumer and change no scan estimate.
 These cover host credit and cancellation. The separate consumer
 and planner gates remain open.
 
+**2026-12-29 · Reader B.** The [F2 tile case][tiles06o] checks
+coverage separately from alignment. In the [F5 and F6 replay][hold06o],
+a canceled range releases its permit while delivered output stays
+charged. An interrupted read supplies no completion observation.
+The checks change no preference, planning evidence or host gate.
+
+[tiles06o]: 06h-lake-io-frame.md#reader-vectors
+[hold06o]: 06h-lake-io-frame.md#port-fixtures-in-the-workspace
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

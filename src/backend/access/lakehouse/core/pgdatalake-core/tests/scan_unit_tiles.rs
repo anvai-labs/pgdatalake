@@ -1,0 +1,149 @@
+//! 06h F2 record checks over the portable planner's actual tile boundaries.
+//! No executor, live authority or object access is involved.
+#![forbid(unsafe_code)]
+
+use anvai_io_contracts::run_input::MetadataIdentity;
+use anvai_io_contracts::scan_unit::{
+    check_coverage, write_inventory, InventoryDelete, InventoryFile, ScanUnit, ScanUnitClaims,
+    ScanUnitRefusal, SealedScanUnit, TrustedInventory,
+};
+use anvai_io_plan::{tile_from, ReadTileLimits};
+use ring::digest::{Context, SHA256};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TileCase {
+    unit: String,
+    sizes: Vec<Option<i64>>,
+    ends: Vec<u64>,
+}
+
+const SNAPSHOT: i64 = 9_007_199_254_740_993;
+
+#[test]
+fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../anvai-io-contracts/tests/fixtures/scan-unit-v1.json"
+    ))
+    .unwrap();
+    let case: TileCase = serde_json::from_value(
+        vectors
+            .get("tiles")
+            .expect("missing F2 tile vector")
+            .clone(),
+    )
+    .unwrap();
+    // The fixture is trusted locally. Tag validation has its own byte vectors.
+    let whole = SealedScanUnit::new(case.unit.into_bytes(), vec![1])
+        .unwrap()
+        .open("reader-a", |_, _| Ok(()))
+        .unwrap();
+    let claims = whole.claims();
+    let limits = ReadTileLimits {
+        max_files: usize::try_from(claims.max_files)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        target_file_bytes: claims.target_file_bytes,
+    };
+    assert_eq!((limits.max_files.get(), limits.target_file_bytes), (2, 10));
+    let paths: Vec<_> = (0..case.sizes.len())
+        .map(|i| format!("s3://w/t/{i}.parquet"))
+        .collect();
+    let files: Vec<_> = paths
+        .iter()
+        .zip(case.sizes)
+        .map(|(path, size)| InventoryFile {
+            path,
+            size,
+            sequence_number: 1,
+        })
+        .collect();
+    let table = "ea230505-d856-4ebe-9f70-09f007f68e4c".parse().unwrap();
+    let digest = |files: &[InventoryFile<'_>], offset| {
+        let delete = InventoryDelete {
+            file: InventoryFile {
+                path: "s3://w/t/d.puffin",
+                size: Some(77),
+                sequence_number: 3,
+            },
+            content_offset: Some(offset),
+            content_length: Some(40),
+        };
+        let mut hash = Context::new(&SHA256);
+        write_inventory(
+            table,
+            SNAPSHOT,
+            2,
+            files.iter().copied(),
+            [delete],
+            |part| hash.update(part),
+        )
+        .unwrap();
+        hash.finish().as_ref().try_into().unwrap()
+    };
+    let trusted = TrustedInventory {
+        table_uuid: table,
+        snapshot_id: SNAPSHOT,
+        schema_id: 2,
+        metadata_identity: &MetadataIdentity::Sha256("d2ea".repeat(16)),
+        sha256: digest(&files, 4),
+        tasks: files.len() as u64,
+    };
+    let mut ends = vec![];
+    let mut next = 0;
+    while let Some(tile) = tile_from(&files, next, limits, |f| {
+        f.size.map(|n| u64::try_from(n).unwrap())
+    }) {
+        assert_eq!(tile.tasks.start, next);
+        assert!(tile.tasks.end > next);
+        next = tile.tasks.end;
+        ends.push(next as u64);
+    }
+    assert_eq!(ends, case.ends);
+    assert_eq!((files.len(), ends.len()), (14, 11));
+    assert_eq!((claims.start, claims.end), (0, trusted.tasks));
+    whole
+        .check_inventory(&trusted, ends.iter().copied())
+        .unwrap();
+
+    // A count-preserving replacement or a moved delete cannot reuse this unit.
+    let mut replaced = files.clone();
+    replaced[0].path = "s3://w/t/other.parquet";
+    for sha256 in [digest(&replaced, 4), digest(&files, 5)] {
+        assert_eq!(
+            whole.check_inventory(
+                &TrustedInventory { sha256, ..trusted },
+                ends.iter().copied()
+            ),
+            Err(ScanUnitRefusal::InventoryMismatch)
+        );
+    }
+
+    // Every split covers the same ordinals exactly once, in reverse dispatch
+    // order. Coverage alone cannot detect a split inside a tile.
+    for cut in 1..trusted.tasks {
+        let pair = [(cut, trusted.tasks), (0, cut)].map(|(start, end)| {
+            ScanUnit::new(ScanUnitClaims {
+                start,
+                end,
+                partition: start,
+                ..claims.clone()
+            })
+            .unwrap()
+        });
+        check_coverage(trusted.tasks, &pair).unwrap();
+        let expected = if case.ends.contains(&cut) {
+            Ok(())
+        } else {
+            Err(ScanUnitRefusal::MisalignedInterval)
+        };
+        for unit in pair {
+            assert_eq!(
+                unit.check_inventory(&trusted, ends.iter().copied()),
+                expected,
+                "cut at {cut}"
+            );
+        }
+    }
+}

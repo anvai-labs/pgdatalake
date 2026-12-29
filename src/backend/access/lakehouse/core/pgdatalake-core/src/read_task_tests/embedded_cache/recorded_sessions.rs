@@ -459,6 +459,70 @@ fn host_runtime_drives_recorded_objects_and_keeps_grants_on_the_worker() {
 
 #[test]
 fn host_runtime_cancel_during_fill_releases_capacity_before_origin_replies() {
+    cancel_during_fill(None);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainFirst {
+    version: u8,
+    max_outstanding_batches: usize,
+    first_keys: [i64; 2],
+    slice_index: usize,
+}
+
+#[test]
+fn host_runtime_cancel_during_fill_keeps_the_delivered_slice_charged() {
+    let json = include_str!("../../../tests/fixtures/reader-f5-f6-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let retain: RetainFirst = serde_json::from_str(json).unwrap();
+    assert_eq!(retain.version, 1);
+    assert_eq!(retain.max_outstanding_batches, 2);
+    assert_eq!(retain.slice_index, 1);
+    cancel_during_fill(Some(&retain));
+}
+
+fn read_until_interrupted(f: &Fixture, retain: Option<&RetainFirst>) -> Option<(ArrayRef, usize)> {
+    let pool = f.admission.as_ref().unwrap();
+    let meter = S3RequestMeter::default();
+    let mut retained = None;
+    f.with_stream(
+        f.key,
+        &f.token,
+        &meter,
+        || grant(true),
+        |stream| {
+            if let Some(v) = retain {
+                let batch = stream.next_batch()?.unwrap();
+                let keys = long_column(batch.record_batch(), 0);
+                assert_eq!(keys.iter().collect::<Vec<_>>(), v.first_keys.map(Some));
+                let slice = batch.record_batch().column(0).slice(v.slice_index, 1);
+                retained = Some((slice, pool.retained_bytes()));
+            }
+            for _ in 0..2 {
+                let error = stream.next_batch().unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        VisibleReadError::Storage(StorageError::ReadInterrupted)
+                    ),
+                    "{error:?}"
+                );
+                assert!(stream.completed_observation().is_none());
+                assert_eq!(pool.active_streams(), 0);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let attempts = meter.snapshot().range_get;
+    assert_eq!((attempts.unknown, attempts.in_flight), (1, 0));
+    retained
+}
+
+// Both cases replay the same F6 publication. The F5 extension holds a
+// slice from the first file and cancels a cold range on the second.
+fn cancel_during_fill(retain: Option<&RetainFirst>) {
     use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
     use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
 
@@ -484,6 +548,13 @@ fn host_runtime_cancel_during_fill_releases_capacity_before_origin_replies() {
     // Reuse the exact manifest witness and data generations on both routes.
     let mut f = verified_fixture(false, 1 << 20);
     assert_eq!(case.field_ids, f.fields.as_slice());
+    let path = if let Some(v) = retain {
+        assert_eq!(v.first_keys, case.retry_keys[..2]);
+        f.max_outstanding_batches = v.max_outstanding_batches;
+        SECOND_PATH
+    } else {
+        FIRST_PATH
+    };
     let ranges = RangeAdmission::new(2, 1 << 20).unwrap();
     let pool = f.admission.take().unwrap().with_range_admission(&ranges);
     f.admission = Some(pool.clone());
@@ -502,34 +573,47 @@ fn host_runtime_cancel_during_fill_releases_capacity_before_origin_replies() {
         f.rest = rest;
         let before = f.origin.mark();
         let (tx, rx) = mpsc::channel();
-        f.origin.script(FIRST_PATH, Answer::Hold(tx));
+        f.origin.script(path, Answer::Hold(tx));
         let (done, result) = mpsc::channel();
-        let release = std::thread::scope(|scope| {
-            scope.spawn(|| done.send(f.read()).unwrap());
+        let (release, retained) = std::thread::scope(|scope| {
+            scope.spawn(|| done.send(read_until_interrupted(&f, retain)).unwrap());
             let held = rx.recv_timeout(Duration::from_secs(5));
             let active = ranges.stats().active_bytes;
             let streams = pool.active_streams();
+            let charged = pool.retained_bytes();
+            let sent = f.origin.mark();
             // Even on timeout cancel before unwinding. Dropping the release
             // sender unblocks the origin before the scope joins the worker.
             f.token.cancel();
             let release = held.unwrap();
             assert!(active > 0);
             assert_eq!(streams, 1);
-            assert!(matches!(
-                result.recv_timeout(Duration::from_secs(5)).unwrap(),
-                Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
-            ));
-            release
+            let retained = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(f.origin.mark(), sent);
+            assert_eq!(charged, retained.as_ref().map_or(0, |(_, bytes)| *bytes));
+            (release, retained)
         });
         let calls = f.origin.since(before);
         assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
-        let held = calls.iter().find(|r| r.path == FIRST_PATH).unwrap();
+        let held = calls.iter().find(|r| r.path == path).unwrap();
         assert!(fill(held));
-        assert!(!calls.iter().any(|r| r.path == SECOND_PATH));
+        assert_eq!(
+            calls.iter().any(|r| r.path == SECOND_PATH),
+            retain.is_some()
+        );
         assert_eq!(pool.active_streams(), 0);
+        assert_ranges_returned(&ranges, 2);
+        assert_eq!(retained.is_some(), retain.is_some());
+        if let Some((slice, bytes)) = retained {
+            assert!(bytes > 0);
+            assert_eq!(pool.retained_batches(), 1);
+            assert_eq!(pool.retained_bytes(), bytes);
+            let keys = slice.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(keys.iter().collect::<Vec<_>>(), [Some(case.retry_keys[1])]);
+            drop(slice);
+        }
         assert_eq!(pool.retained_batches(), 0);
         assert_eq!(pool.retained_bytes(), 0);
-        assert_ranges_returned(&ranges, 2);
         release.send(()).unwrap();
         f.token = ReadCancellation::default();
         let before = f.origin.mark();
@@ -538,7 +622,16 @@ fn host_runtime_cancel_during_fill_releases_capacity_before_origin_replies() {
         assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
         assert_eq!(rows, case.retry_keys);
         for path in [FIRST_PATH, SECOND_PATH] {
-            assert!(retry.iter().any(|r| r.path == path && fill(r)));
+            // A delivered first file may already be cached. Require a
+            // conditional check even then, and a fresh fill otherwise.
+            let first = retry.iter().find(|r| r.path == path).unwrap();
+            if path == FIRST_PATH && retain.is_some() {
+                assert_eq!(first.method, Method::Get);
+                assert_eq!(first.status, 206);
+                assert!(first.if_match.is_some());
+            } else {
+                assert!(fill(first));
+            }
         }
         assert_ranges_returned(&ranges, 2);
     }

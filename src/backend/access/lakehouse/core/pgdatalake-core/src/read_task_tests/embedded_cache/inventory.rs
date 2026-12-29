@@ -18,6 +18,7 @@ struct Fixture {
     authority: &'static str,
     key: &'static str,
     fields: Vec<i64>,
+    max_outstanding_batches: usize,
     hints: Vec<IntegerPredicate>,
     token: ReadCancellation,
     runtime: Option<crate::published_reader::ReaderIoRuntime>,
@@ -48,6 +49,7 @@ impl Fixture {
             authority: "trial",
             key: "test-key",
             fields: vec![17, 11],
+            max_outstanding_batches: 1,
             hints: Vec::new(),
             token: ReadCancellation::default(),
             runtime: None,
@@ -126,7 +128,7 @@ impl Fixture {
             alias: "events",
         };
         let mut options = RunReadLimits {
-            max_outstanding_batches: 1,
+            max_outstanding_batches: self.max_outstanding_batches,
             max_retained_bytes: BYTE_BUDGET,
             cancellation: token.clone(),
         }
