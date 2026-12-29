@@ -413,7 +413,8 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 
 	/* Bound paths can carry an integer candidate to the certified pin. */
 	bound = lakehouse_rel_is_capture_bound(rte->relid);
-	if (bound && (appendrel_member || !lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
+	if (bound && (rte->securityQuals != NIL || appendrel_member ||
+				  !lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
 				  root->parse->hasModifyingCTE || root->qual_security_level != 0 ||
 				  contain_volatile_functions((Node *) scan_clauses)))
 	{

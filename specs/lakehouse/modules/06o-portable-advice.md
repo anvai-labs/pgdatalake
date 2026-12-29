@@ -44,6 +44,13 @@ suites. Its historical comparisons separate DuckDB proxy counts from
 PostgreSQL logical reads. It changes no 06l scan fact, 08d gate, authorization policy,
 consumer pin or preferences field. The planning work remains in shadow.
 
+## 2026-12-29 · Capture-bound row security
+
+[03c](03c-managed-rls.md) keeps eligibility, policy evaluation and
+aggregate decisions in PostgreSQL. Reuse existing typed batches and
+conversion. No change to portable evidence, preferences, 08d gates or
+other consumers. Physical row counts cannot answer protected queries.
+
 ## 2026-12-29 · PostgreSQL staged scan checks
 
 [Projected batches](03-managed-visibility.md#projected-staged-batches-2026-12-29)

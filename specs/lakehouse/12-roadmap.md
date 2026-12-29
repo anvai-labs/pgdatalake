@@ -2,6 +2,11 @@
 
 The [release trains](#release-trains) set the order of work. The milestones keep each item's scope, gate and status.
 
+The [capture-bound row security contract](modules/03c-managed-rls.md)
+depends on managed visibility and capture binding. Qualify the fork’s
+serial executor path against a heap before considering pruning, new
+packages or other wrappers. Follow the [phase ledger](PROGRESS.md#capture-bound-row-security).
+
 The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
 
 The [file-reader delivery sequence](modules/02f-file-reader-dispatch.md#delivery-dependencies) gates new file encodings on exact visible rows and resource bounds. A host planner can cost a qualified codec independently of work on a second encoding.
