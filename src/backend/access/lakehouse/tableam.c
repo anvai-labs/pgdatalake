@@ -4327,7 +4327,7 @@ open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 
 /*
  * load_delta_segments (P3 core): one SPI pass over this table's
- * committed unpublished delta rows into a rewindable tuplestore. SPI
+ * committed unpublished rows into rewindable Arrow batches. SPI
  * inside the running executor uses the scan's REGISTERED snapshot (the
  * managed cut's precedent; in READ COMMITTED a fresh GetTransactionSnapshot
  * would be taken at first row instead, breaking cursor semantics), so

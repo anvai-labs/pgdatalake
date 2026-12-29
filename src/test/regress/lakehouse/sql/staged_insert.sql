@@ -256,6 +256,31 @@ END
 $mixed$;
 ROLLBACK;
 
+-- Keep narrowing at delivery even when the entire batch has been validated.
+BEGIN;
+CREATE TABLE stg_narrow (k smallint, t time(3)) USING lakehouse;
+DO $narrow$
+DECLARE
+    first_k smallint;
+    first_t time;
+BEGIN
+    PERFORM lakehouse.attach_table('stg_narrow'::regclass, 'analytics.narrow', 'unreachable_srv');
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    VALUES ('stg_narrow'::regclass, convert_to('[[1,{"t":123456}],[32768,null]]', 'UTF8'), 2);
+    SELECT k, t INTO first_k, first_t FROM stg_narrow LIMIT 1;
+    IF first_k IS DISTINCT FROM 1 OR first_t IS DISTINCT FROM time '00:00:00.123' THEN
+        RAISE EXCEPTION 'wrong first staged row';
+    END IF;
+    BEGIN
+        PERFORM k FROM stg_narrow;
+        RAISE EXCEPTION 'staged smallint overflow accepted';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        NULL;
+    END;
+END
+$narrow$;
+ROLLBACK;
+
 -- #154: infinite date/timestamp values must be refused at the row emitter
 -- (the pre-commit capture), not epoch-shifted into a wrong FINITE value: the
 -- date sentinel wraps into year -5877611 and the timestamp sentinel into year

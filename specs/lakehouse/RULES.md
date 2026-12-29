@@ -198,6 +198,22 @@ outside the table, stop and redesign — or raise it in a spec revision first.
   Avro and engine integrations (DataFusion, Polars) can share the surface.
   Supersedes the naming in the original docs; see 01-architecture.md.)*
 
+### Shared Arrow boundary
+
+**2026-12-29 · Design and review rule.** Apply the
+[architecture](01-architecture.md#shared-arrow-boundary) to new work
+and to paths changed for performance. Implement reusable decoding,
+projection, batching, buffering, lookup reuse and I/O coalescing once
+in Anvai Lake I/O. Use typed Arrow record batches for tabular data.
+Keep PostgreSQL conversions at its adapter boundary.
+
+For each change identify the shared implementation, the host decisions
+and any host-specific constraint that requires local work. Test reusable
+behavior without PostgreSQL and verify adapter parity, including failure
+and resource cleanup where applicable. Review for duplicate processing
+and per-row calls across the boundary. State which consumers actually
+use the change. Existing compatibility and consumer gates still apply.
+
 ## 5. Commit & PR rules (this repo)
 
 - Short imperative subjects: `iceberg: add REST catalog token refresh`,

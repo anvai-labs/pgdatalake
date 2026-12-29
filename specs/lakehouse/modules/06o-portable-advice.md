@@ -29,8 +29,12 @@ The 06l evidence and 08d gates remain unchanged.
 ## 2026-12-29 · PostgreSQL staged scan checks
 
 [Projected batches](03-managed-visibility.md#projected-staged-batches-2026-12-29)
-use the existing host column map after checking visibility. The scan
-retains its validated last batch and rewinds earlier batches locally.
+follow the [shared Arrow boundary](../RULES.md#shared-arrow-boundary).
+Anvai Lake I/O validates, projects and retains an ordered Arrow prefix.
+PostgreSQL selects visible segments and replays the temporary suffix
+after that prefix. The adapter shares published batch conversion.
+The standalone API is tested without host integration. Python and
+ProximaDB pins and adapters remain unchanged.
 A shared retention refusal changes the spill decision only. The decoded
 row count serves ANALYZE. None of these local observations crosses the
 06l input, alters 08d eligibility or changes the preferences wire.

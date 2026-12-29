@@ -15,6 +15,23 @@ independent of all three. See the [delivery tracker][a06e].
 
 The [embedded published reader](modules/02d-embedded-published-reader.md) defines the in-process boundary for host adapters. The PostgreSQL FDW and the managed published arm share admitted Iceberg work. PostgreSQL owns execution permissions, SQL residuals, the managed cut and staged overlay.
 
+## Shared Arrow boundary
+
+Anvai Lake I/O owns reusable algorithms and data structures. For
+tabular work, keep values in typed Arrow record batches through the
+shared path. Make field identity, nulls, logical types, ownership,
+lifetimes and resource limits explicit. Keep metadata and planning
+facts in their typed contracts. Scope any read reuse to the authorized
+identity, snapshot and lifetime. Batch independent reads where safe.
+
+A host supplies authorized inputs, projection, cancellation and resource
+policy. It owns visibility, relational decisions, scheduling and any
+host-managed temporary files. Only the PostgreSQL adapter, including
+its Rust FFI, translates Arrow to and from PostgreSQL Datums, encodings
+and type input conventions. Reuse its batch conversion path. A new
+adapter can consume the same Arrow API without a PostgreSQL runtime.
+Follow the [delivery gates][a06e] before claiming wrapper adoption.
+
 ## 1. Two kinds of Iceberg tables, one core
 
 ```

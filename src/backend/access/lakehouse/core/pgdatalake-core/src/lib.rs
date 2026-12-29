@@ -72,6 +72,7 @@ pub mod scan_work;
 pub mod session;
 #[cfg(feature = "host-integration")]
 pub mod snapshot_write;
+pub mod staged;
 pub mod stat_bounds;
 pub(crate) mod stats_head;
 pub mod storage;

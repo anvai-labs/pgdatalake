@@ -138,9 +138,9 @@ will implement:
   payload. A grant stays with that scan through rewinds and parallel
   claim changes and is queued for release on close or context reset.
   Unavailable credit forces disk storage. The reservation can exceed
-  actual retained bytes, particularly for small reads. PostgreSQL's
-  tuplestore threshold is approximate. Decoder scratch, Arrow and FFI
-  batches, the planner memo (count-bounded), executor memory, allocator
+  actual retained bytes, particularly for small reads. The staged
+  prefix charges Arrow arrays and batch slots against the envelope.
+  Decode scratch, transient Arrow, IPC and FFI buffers, the planner memo (count-bounded), executor memory, allocator
   retention, kernel and socket memory and the page cache stay outside it and
   are reported separately.
 * **Invariant.** Each new grant keeps `owner charged + Σ outstanding grants`
