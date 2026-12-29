@@ -10,7 +10,7 @@ the tested revision and the evidence before closing a phase.
 | --- | --- | --- | --- |
 | P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
 | P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
-| P2 Visibility | P1 | Partial fixture evidence | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
+| P2 Visibility | P1 | Heap and publication drills passed, plan evidence open | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
 | P3 Operations | P2 | Pending | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
 
@@ -23,10 +23,24 @@ The [post-merge contract smoke](https://github.com/anvai-labs/pgdatalake/actions
 passed. P1 covers only the opt-in, direct serial invoker scan and plain
 ungrouped aggregate. Both controls still default to off.
 
-P2 adds a [publication drill](modules/03c-managed-rls.md#publication-drill)
-to the fork integration job. Keep P2 open pending reviewed evidence of
-heap parity across the lost reply, lookup and reused connection. Track
-restore and resource costs separately in P3.
+[PR #791](https://github.com/anvai-labs/pgdatalake/pull/791) landed as
+`973bdf8d4a40bc67cb324dc57027b06886a132f2` with the same tree as
+`c1c29eb959cd643268a046e475c02dfcbf0998a3` from the
+[clean review](https://github.com/anvai-labs/pgdatalake/pull/791#pullrequestreview-6551633074)
+and [passing checks](https://github.com/anvai-labs/pgdatalake/actions/runs/52616584106).
+The [publication job](https://github.com/anvai-labs/pgdatalake/actions/runs/52616584106/job/162820230604)
+ran the [protected drill](modules/03c-managed-rls.md#publication-drill).
+Rows and counts matched the heap at all three held snapshots (0, 1, 2)
+after the reply was lost and again after lookup verified the append.
+The catalog received one POST. Reused prepared reads returned SQLSTATE
+`42501` after SELECT withdrawal and both copies after regrant.
+The [post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52621444928)
+passed.
+
+Before closing P2, record the protected plan shapes for rows and counts
+at each cut alongside the results as required by 03c. P3 still needs
+recovery and resource measurements. The integration run did not measure
+Trino thread utilization or qualify stock packages for protected reads.
 
 The 2026-12-29 [fixture](../../src/test/lakehouse/fixtures/managed-rls-check.py)
 on the assertion-enabled fork based on `356a22b610c` matched a heap for
