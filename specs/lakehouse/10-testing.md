@@ -239,6 +239,13 @@ before each scalar query and retain all heap comparisons and pruning
 assertions. Tests of fresh sessions, request counts, prepared plans and
 recovery retain their own connection boundaries.
 
+In the [page-skipping fixture](../../src/test/lakehouse/fixtures/page-skipping-check.py),
+read the matching heap keys once per predicate and deletion case.
+Use the complete set for unordered membership and the sorted prefix
+for serial file order. A second heap query supplies whole rows through
+the largest ordered `LIMIT`. Reuse these two results across scan modes
+and table access methods. Each reader query still runs separately.
+
 Provision cached fixture images from a registry that GitHub-hosted PR
 runners can read. The fork and stock jobs authenticate to a configured GHCR
 mirror with a job token scoped to package reads. Keep the default digest

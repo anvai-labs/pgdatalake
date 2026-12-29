@@ -198,36 +198,39 @@ def check_limits(db, modes, faces):
     the limit allows and none twice; in a serial scan the first of the file,
     and with an order the first of that order."""
     # Rows in a run, alone, scattered and many: wherever the first one lies.
-    asked = [("run = 37", ), ("run = 20", ), ("run = 1000", ), ("run < 20", ), ("alone = 5", ),
-             ("gaps = 4", ), ("n BETWEEN 30000 AND 30300", ), ("run < 95", )]
+    asked = ["run = 37", "run = 20", "run = 1000", "run < 20", "alone = 5",
+             "gaps = 4", "n BETWEEN 30000 AND 30300", "run < 95"]
+    ordered_limits = (1, 20, 150)
     checked = 0
-    for face in faces:
-        for name, truth in (("runs", "true"), ("deleted_runs", "n % 3 <> 0")):
-            table = face + name
-            for (condition,) in asked:
-                matching = f"FROM run_heap WHERE {truth} AND ({condition})"
-                matches = int(sql(db, f"SELECT count(*) {matching}"))
+    for name, truth in (("runs", "true"), ("deleted_runs", "n % 3 <> 0")):
+        for condition in asked:
+            # Both faces and all modes read the same immutable rows. Any
+            # matching key can appear without ORDER BY in a parallel scan.
+            where = f"WHERE {truth} AND ({condition}) ORDER BY n"
+            heap = sql(db, f"SELECT n FROM run_heap {where}")
+            expected = [int(row) for row in heap.splitlines()]
+            allowed = set(expected)
+            assert len(allowed) == len(expected), (name, condition, "duplicate heap key")
+            ordered = sql(db, f"SELECT * FROM run_heap {where} LIMIT {max(ordered_limits)}").splitlines()
+            assert len(ordered) == min(max(ordered_limits), len(expected)), (name, condition)
+            for face in faces:
+                table = face + name
                 for name_of_mode, mode in modes.items():
                     for limit in (1, 2, 20, 150, 1000):
                         found = sql(db, mode + f"SELECT n FROM {table} WHERE {condition} LIMIT {limit}")
                         keys = [int(row) for row in found.splitlines()]
-                        assert len(keys) == min(limit, matches), (table, name_of_mode, condition, limit, keys, matches)
+                        assert len(keys) == min(limit, len(expected)), (
+                            table, name_of_mode, condition, limit, keys, len(expected))
                         assert len(set(keys)) == len(keys), (table, name_of_mode, condition, limit, "a row twice")
-                        if keys:
-                            heap = sql(db, f"SELECT n {matching} ORDER BY n LIMIT {limit}")
-                            if name_of_mode == "serial":
-                                assert keys == [int(row) for row in heap.splitlines()], (table, condition, limit, keys, heap)
-                            else:
-                                first = ",".join(str(key) for key in keys)
-                                same = sql(db, f"SELECT count(*) {matching} AND n = ANY(ARRAY[{first}]::bigint[])")
-                                assert same == str(len(keys)), (table, name_of_mode, condition, limit, keys)
+                        if name_of_mode == "serial":
+                            assert keys == expected[:limit], (table, condition, limit, keys, expected[:limit])
+                        else:
+                            assert allowed.issuperset(keys), (table, name_of_mode, condition, limit, keys)
                         checked += 1
                     # With an order, the rows are the first of it, whole.
-                    for limit in (1, 20, 150):
-                        query = f"SELECT * FROM {{}} WHERE {truth} AND ({condition}) ORDER BY n LIMIT {limit}"
-                        got = sql(db, mode + query.format(table))
-                        want = sql(db, query.format("run_heap"))
-                        assert got == want, (table, name_of_mode, condition, limit)
+                    for limit in ordered_limits:
+                        got = sql(db, mode + f"SELECT * FROM {table} {where} LIMIT {limit}")
+                        assert got.splitlines() == ordered[:limit], (table, name_of_mode, condition, limit)
                         checked += 1
     return checked
 
