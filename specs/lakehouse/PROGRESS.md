@@ -10,7 +10,7 @@ the tested revision and the evidence before closing a phase.
 | --- | --- | --- | --- |
 | P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
 | P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
-| P2 Visibility | P1 | Heap and publication drills passed, plan evidence open | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
+| P2 Visibility | P1 | Passed for tested fork shapes | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
 | P3 Operations | P2 | Pending | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
 
@@ -37,11 +37,20 @@ The catalog received one POST. Reused prepared reads returned SQLSTATE
 The [post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52621444928)
 passed.
 
-Before closing P2, verify the [protected plan records](modules/03c-managed-rls.md#protected-plan-evidence)
-in both fork jobs on the reviewed revision. Expect 16 reader records
-and 14 publication records for the projection and count pairs. P3 still needs
-recovery and resource measurements. The integration run did not measure
-Trino thread utilization or qualify stock packages for protected reads.
+[PR #794](https://github.com/anvai-labs/pgdatalake/pull/794) landed as
+`e4811cc83ad92096ebf21ee898b807741542cb3b` with the same tree as
+`3d8c3b376acac856cc5eec15ec26d505081824f5` from the
+[clean review](https://github.com/anvai-labs/pgdatalake/pull/794#pullrequestreview-6552311405)
+and [passing checks](https://github.com/anvai-labs/pgdatalake/actions/runs/52627603844).
+The [reader job](https://github.com/anvai-labs/pgdatalake/actions/runs/52627603844/job/162857736192)
+produced 16 [plan records](modules/03c-managed-rls.md#protected-plan-evidence),
+including constant denial and invoker changes. The
+[publication job](https://github.com/anvai-labs/pgdatalake/actions/runs/52627603844/job/162857736202)
+produced 14. Scan cardinalities matched heap-visible counts before
+and after lookup (0, 1, 2) and in the new snapshot (2). The
+[post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52631489438)
+passed. P2 covers the tested serial invoker projections and plain counts.
+It leaves other query shapes, stock packages and operating limits unqualified.
 
 The 2026-12-29 [fixture](../../src/test/lakehouse/fixtures/managed-rls-check.py)
 on the assertion-enabled fork based on `356a22b610c` matched a heap for
