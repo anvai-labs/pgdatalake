@@ -73,8 +73,10 @@ still raise the existing consistency error. A refusal must never silently
 substitute an empty relation, a different snapshot or an unfiltered scan.
 
 The first path accepts a single relation in the running executor frame,
-a direct invoker core SeqScan and optionally an ordinary aggregate above
-that scan. Join, sort and limit plan nodes are outside this initial shape.
+a direct invoker core SeqScan and optionally an ungrouped plain aggregate
+directly above that scan. GROUP BY adds a grouping range table entry even
+when the input to the aggregate is a sequential scan. Grouped aggregates,
+grouping sets, joins, sorts and limits are outside this initial shape.
 A statement optimized to a constant need not open a scan. Existing
 unprotected scans keep their rules. Reload affects new admissions and
 does not revoke a cut already admitted to an open cursor. Keep redirected identities,

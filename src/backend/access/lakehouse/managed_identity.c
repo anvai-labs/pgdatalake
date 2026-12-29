@@ -391,7 +391,7 @@ lakehouse_effective_role(Oid relid)
 /*
  * 03c: a TableAM callback by itself proves neither a user SELECT nor that
  * the executor will apply policy quals.  Accept only a direct, single RTE
- * core SeqScan (optionally below an ordinary aggregate), running in the
+ * core SeqScan (optionally below an ungrouped aggregate), running in the
  * very estate whose invoker passed ExecCheckPermissions.  Do not borrow
  * the outer frame during nested executor startup.
  */
@@ -418,7 +418,13 @@ lakehouse_direct_invoker_scan(Oid relid)
 		return false;
 	plan = stmt->planTree;
 	if (IsA(plan, Agg))
+	{
+		Agg		   *agg = (Agg *) plan;
+
+		if (agg->aggstrategy != AGG_PLAIN || agg->groupingSets || agg->numCols)
+			return false;
 		plan = outerPlan(plan);
+	}
 	if (!plan || !IsA(plan, SeqScan) || plan->parallel_aware ||
 		((SeqScan *) plan)->scan.scanrelid != 1)
 		return false;

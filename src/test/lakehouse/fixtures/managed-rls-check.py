@@ -96,6 +96,8 @@ def check():
             sql(db, "ALTER TABLE managed SET (managed_rls=on)")
             compare(["11", "12"])
             assert run("SELECT extra FROM managed WHERE pad IS NULL") == ["12"]
+            assert run("SELECT id, count(*) FROM reference_rows GROUP BY id") == ["1|2"]
+            refused("SELECT id, count(*) FROM managed GROUP BY id")
             refused("SELECT lakehouse.managed_count_cut('managed'::regclass)")
             # Exercise the same cached plan with duplicates in the local overlay.
             for table in ("managed", "reference_rows"):
