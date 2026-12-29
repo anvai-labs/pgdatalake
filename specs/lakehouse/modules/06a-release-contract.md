@@ -21,6 +21,14 @@ The producer publishes a candidate artifact by digest and a provenance attestati
 
 **Independent red test** Try the stock package on clean released PG with only read capabilities, and a consumer requesting `managed_append`. Expect stock SQL install and published reads to pass and that capability negotiation to fail before startup. Substitute a wrong digest, architecture, PG major or unknown required contract version; emit no traffic or catalog mutation. A consumer can keep serving its previous compatible digest while capability negotiation fails. Test install N, N→N+1 upgrade, logical dump/restore and a mixed-version refusal. Binary rollback after a ledger upgrade is permitted only if the old build can read every live attempt and receipt. Otherwise quiesce, roll forward or restore/reconcile under fencing. Preserve unresolved attempts and payloads across upgrades. Include actual stock and fork receipts before labelling either deliverable supported.
 
+**2026-12-29 · ScanUnit execution.** Apply the [06h version rule][v06a]
+per complete Reader profile. A version must have both qualification
+for the pinned artifact and support from the loaded executor. Omission
+on either side disables it. This design adds no manifest fields,
+execution support or release approval.
+
+[v06a]: 06h-lake-io-frame.md#scanunit-execution-versions
+
 ## Pre-release migration for scan preferences (2026-12-21)
 
 Upgrade the [06l reader](06l-scan-controls.md) and its controller as a unit.

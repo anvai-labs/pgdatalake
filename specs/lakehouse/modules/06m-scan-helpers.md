@@ -628,6 +628,20 @@ synchronous reader waits. The backend and
 [parity](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
 fixtures run live pools through signals, a fork, pruning and managed rows.
 
+**2026-12-29 · Cancellation after a partial grant.** In a Rust
+pool with four helpers, take the first batch and grant only one
+of the three remaining opens. Refuse both extra opens. Hold the
+second file's range GET and interrupt from the caller. Check the
+charged bytes against the requested interval. Before the reply,
+require cancellation, no outstanding range charge, no requests
+for the two pending files and no pruning observation. A stale grant
+must fail and later pulls must return no rows.
+
+A new pool using the same range limit must read all four files.
+The first batch from the canceled pool must keep its live positions
+and values through teardown. These are Rust checks without the
+PostgreSQL memory budget or the backend permit allocator.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)

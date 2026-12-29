@@ -1191,10 +1191,15 @@ mod v3_position_tests {
     }
 
     fn worker_range_leader() -> PreparedReadPlan {
+        worker_range_leader_at("http://127.0.0.1:9000".into(), false)
+    }
+
+    fn worker_range_leader_at(endpoint: String, path_style: bool) -> PreparedReadPlan {
         let mut leader = plan();
         Arc::get_mut(&mut leader.inventory).unwrap().deletes = LoadedDeletes::default();
         leader.s3 = S3Options {
-            endpoint: Some("http://127.0.0.1:9000".into()),
+            endpoint: Some(endpoint),
+            path_style,
             access_key_id: Some("leader-key".into()),
             secret_access_key: Some("leader-secret".into()),
             ..Default::default()
@@ -1208,6 +1213,16 @@ mod v3_position_tests {
 
     #[test]
     fn statement_handle_release_with_idle_scan_helpers() {
+        check_statement_handle_release(None);
+    }
+
+    #[test]
+    fn statement_handle_release_with_a_cancelled_helper_read() {
+        let origin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        check_statement_handle_release(Some(&origin));
+    }
+
+    fn check_statement_handle_release(origin: Option<&tiny_http::Server>) {
         use crate::cache::BlockCache;
         use crate::scan_helpers::{HelperPlan, Limits, ScanPool};
         use std::thread;
@@ -1221,27 +1236,34 @@ mod v3_position_tests {
         let caller = thread::current().id();
         for last in [Last::Statement, Last::Pool, Last::OtherThread] {
             let statement = crate::reuse::scope::implicit();
-            let read = worker_range_leader();
+            let read = if let Some(server) = origin {
+                let endpoint = format!("http://{}", server.server_addr());
+                let mut read = worker_range_leader_at(endpoint, true).with_static_data_grant(false);
+                // Ask for the footer directly, without a preceding HEAD.
+                read.skip_file_head = true;
+                let tasks = &mut Arc::get_mut(&mut read.inventory).unwrap().plan.tasks;
+                tasks[0].entry.data_file.file_size_in_bytes = 4096;
+                read
+            } else {
+                worker_range_leader()
+            };
             let ReadAuthority::Shared { handle, .. } = &read.authority else {
                 panic!("expected a shared statement handle");
             };
             let cache = BlockCache::new(32);
             let scope = Arc::clone(&handle.scope_id);
-            let ended = Arc::clone(&handle.scope_guard.as_ref().unwrap().dropped_on);
+            let guard = handle.scope_guard.as_ref().unwrap();
+            let ended = Arc::clone(&guard.dropped_on);
+            let owners = Arc::downgrade(guard);
             cache.keep_bytes(handle, "key", b"abc", false);
             let still_live = || {
                 assert_eq!(ended.get(), None);
                 assert_eq!(cache.scoped_entries(&scope), (1, 3));
             };
 
-            // Start the real workers but grant no file opens.
-            let plan = HelperPlan::new(
-                &read,
-                vec![],
-                ReadTaskOptions::default(),
-                ReadCancellation::default(),
-            )
-            .unwrap();
+            let token = ReadCancellation::default();
+            let plan =
+                HelperPlan::new(&read, vec![], ReadTaskOptions::default(), token.clone()).unwrap();
             let limits = Limits {
                 workers: 2,
                 batches: 2,
@@ -1249,17 +1271,29 @@ mod v3_position_tests {
                 execution_bytes: 0,
                 caller_bytes: 0,
             };
-            let pool = ScanPool::start(plan, limits).unwrap();
-            assert_eq!(pool.work().batches, [0, 0]);
+            let mut pool = ScanPool::start(plan, limits).unwrap();
+            let mut check_pool = || {
+                if let Some(server) = origin {
+                    cancel_held_open(&mut pool, server, || {
+                        still_live();
+                        owners.strong_count()
+                    });
+                    assert!(token.is_cancelled());
+                }
+                assert_eq!(pool.work().batches, [0, 0]);
+            };
             let expected = match last {
                 Last::Statement => {
-                    drop((read, pool));
+                    drop(read);
+                    check_pool();
+                    drop(pool);
                     still_live();
                     drop(statement);
                     caller
                 }
                 Last::Pool => {
                     drop((read, statement));
+                    check_pool();
                     still_live();
                     drop(pool);
                     caller
@@ -1267,7 +1301,9 @@ mod v3_position_tests {
                 Last::OtherThread => {
                     // Control: an escaped clone moves cleanup to its last owner.
                     let escaped = Arc::clone(handle);
-                    drop((read, pool, statement));
+                    drop(read);
+                    check_pool();
+                    drop((pool, statement));
                     still_live();
                     let worker = thread::spawn(move || drop(escaped));
                     let id = worker.thread().id();
@@ -1279,6 +1315,60 @@ mod v3_position_tests {
             assert_eq!(ended.get(), Some(&expected));
             assert_eq!(cache.scoped_entries(&scope), (0, 0));
         }
+    }
+
+    fn cancel_held_open(
+        pool: &mut crate::scan_helpers::ScanPool,
+        server: &tiny_http::Server,
+        live_handles: impl Fn() -> usize,
+    ) {
+        use crate::scan_helpers::{Pull, UnitError};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        assert!(matches!(
+            pool.next_interruptible(|| false),
+            Ok(Pull::Open(1))
+        ));
+        assert!(server.try_recv().unwrap().is_none());
+        let before = live_handles();
+        std::thread::scope(|scope| {
+            let start = Instant::now();
+            let mut release = None;
+            let result = pool.open(1, || {
+                let Some(get) = server.try_recv().unwrap() else {
+                    assert!(start.elapsed() < TIMEOUT, "helper did not reach the origin");
+                    return false;
+                };
+                assert_eq!(get.method(), &tiny_http::Method::Get);
+                assert_eq!(get.url(), "/warehouse/ns/events/data/a.parquet");
+                assert!(get.headers().iter().any(|h| h.field.equiv("Range")));
+                assert!(get.headers().iter().any(|h| {
+                    h.field.equiv("Authorization")
+                        && h.value.as_str().contains("Credential=leader-key/")
+                }));
+                assert!(
+                    live_handles() > before,
+                    "worker did not borrow the statement handle"
+                );
+
+                // Bound a broken join. Unwinding also releases the request.
+                let (done, wait) = mpsc::channel();
+                release = Some(done);
+                scope.spawn(move || {
+                    let outcome = wait.recv_timeout(TIMEOUT);
+                    let _ = get.respond(tiny_http::Response::empty(404));
+                    assert_ne!(outcome, Err(mpsc::RecvTimeoutError::Timeout));
+                });
+                true
+            });
+            assert!(matches!(result, Err(UnitError::Cancelled)), "{result:?}");
+            assert_eq!(live_handles(), before);
+            assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
+            release.expect("missing GET").send(()).unwrap();
+        });
+        assert!(server.try_recv().unwrap().is_none());
     }
 
     #[test]

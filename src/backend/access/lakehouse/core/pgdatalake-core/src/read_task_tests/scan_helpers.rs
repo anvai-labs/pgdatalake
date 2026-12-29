@@ -697,6 +697,121 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
 }
 
 #[test]
+fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens() {
+    use crate::published_reader::RangeAdmission;
+    use crate::scan_helpers::{Limits, Pull, ScanPool};
+
+    let started = ReadCancellation::default();
+    let (release, held) = mpsc::channel();
+    let fixture = SignedFixture::new(
+        lookahead_objects(),
+        ProviderResponse::Held {
+            object: LATER,
+            cancellation: started.clone(),
+            release: Some(held),
+        },
+    );
+    let owner = RangeAdmission::new(1, BYTE_BUDGET).unwrap();
+    let begin = || {
+        let token = ReadCancellation::for_helpers(1)
+            .unwrap()
+            .with_range_admission(&owner);
+        ScanPool::start(
+            unit(&fixture, &["score"], ReadTaskOptions::default(), token),
+            Limits {
+                workers: 4,
+                batches: 4,
+                bytes: BYTE_BUDGET,
+                caller_bytes: 0,
+                execution_bytes: 0,
+            },
+        )
+        .unwrap()
+    };
+    let mut pool = begin();
+    let first = pool.next().unwrap().unwrap();
+    assert_eq!(first.file, 0);
+    // Even if the first worker is still busy, three workers are idle.
+    assert!(matches!(
+        pool.next_interruptible(|| false),
+        Ok(Pull::Open(3))
+    ));
+    let before = fixture.requests().len();
+    let admitted = owner.stats().admitted;
+    let mut refused = false;
+    let result = pool.open_with(
+        1,
+        || {
+            if !started.is_cancelled() {
+                return false;
+            }
+            let live = owner.stats();
+            assert_eq!(live.active_requests, 1);
+            let requests = object_requests(&fixture, before, LATER);
+            let (start, end) = requests.last().unwrap().range.unwrap();
+            assert_eq!(live.active_bytes, end - start + 1);
+            true
+        },
+        |want, opening| {
+            assert_eq!((want, opening), (2, 1));
+            refused = true;
+            0
+        },
+    );
+    assert!(refused);
+    assert!(matches!(result, Err(UnitError::Cancelled)));
+    let stopped = owner.stats();
+    assert_eq!(stopped.admitted, admitted + 1);
+    assert_eq!((stopped.active_requests, stopped.active_bytes), (0, 0));
+    assert!(pool.pruning_stats().is_none());
+    assert!(pool.failed_file().is_none());
+    let requests = fixture.requests();
+    assert!(requests[before..]
+        .iter()
+        .all(|request| request.name == LATER));
+    assert!(!pool.accepts(1));
+    assert!(matches!(
+        pool.open(1, || false),
+        Err(UnitError::InvalidGrant)
+    ));
+    assert!(matches!(pool.next_interruptible(|| false), Ok(Pull::End)));
+    assert!(pool.next().unwrap().is_none());
+    assert_eq!(owner.stats(), stopped);
+    assert_eq!(fixture.requests(), requests);
+    release.send(()).unwrap();
+
+    // A fresh attempt reuses the same capacity while the old pool still exists.
+    let mut retry = begin();
+    for file in [LOOKAHEAD, LAST] {
+        assert_eq!(object_requests(&fixture, 0, file), []);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let expired = || std::time::Instant::now() > deadline;
+    let mut files = Vec::new();
+    loop {
+        match retry.next_interruptible(expired).unwrap() {
+            Pull::Open(ask) => retry.open(ask, expired).unwrap(),
+            Pull::Batch(batch) => files.push((batch.file, batch.live_idx.len())),
+            Pull::End => break,
+        }
+    }
+    files.sort_unstable();
+    assert_eq!(files, [(0, 2), (1, 3), (2, 3), (3, 3)]);
+    let after = owner.stats();
+    assert!(after.admitted > stopped.admitted);
+    assert_eq!((after.active_requests, after.active_bytes), (0, 0));
+    drop(pool);
+    assert_eq!(first.live_idx, [1, 2]);
+    let scores = first
+        .data
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(&scores.values()[1..], &[20, 20]);
+}
+
+#[test]
 fn a_filtered_file_does_not_enable_speculative_opens() {
     use crate::scan_helpers::{Limits, Pull, ScanPool};
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
