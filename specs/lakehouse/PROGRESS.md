@@ -8,11 +8,24 @@ the tested revision and the evidence before closing a phase.
 
 | Phase | Depends on | State | Exit |
 | --- | --- | --- | --- |
-| P0 Contract | Managed visibility and capture binding | Drafted | Review scope, controls, alternatives and heap oracle. |
-| P1 Fork opt-in | P0 | Local pass, review pending | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
+| P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
+| P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
 | P2 Visibility | P1 | Partial fixture evidence | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
 | P3 Operations | P2 | Pending | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
+
+[PR #789](https://github.com/anvai-labs/pgdatalake/pull/789) landed as
+`6dc394de092e30b274b75879c025e2f7cedebff9`. The merged tree matches
+`34fa58e03eaee7165740e4aae48be91050356ab7` from the
+[clean review](https://github.com/anvai-labs/pgdatalake/pull/789#pullrequestreview-6551248459)
+and [passing PR checks](https://github.com/anvai-labs/pgdatalake/actions/runs/52611128646).
+The [post-merge contract smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52614765036)
+passed. P1 covers only the opt-in, direct serial invoker scan and plain
+ungrouped aggregate. Both controls still default to off.
+
+Next for P2, track a held reader across publication and a lost
+acknowledgement. Compare rows and counts with the heap at each snapshot,
+then recheck after grant withdrawal on a reused connection.
 
 The 2026-12-29 [fixture](../../src/test/lakehouse/fixtures/managed-rls-check.py)
 on the assertion-enabled fork based on `356a22b610c` matched a heap for
