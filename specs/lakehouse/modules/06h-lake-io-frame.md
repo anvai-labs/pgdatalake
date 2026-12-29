@@ -980,6 +980,27 @@ The executor and its version negotiation remain open.
 * Keep the Rust location and format checks alongside the SQL fixture
   and embedded example when implementing the Authority port.
 
+### Port fixtures in the workspace
+
+The Rust tests replay `reader-f5-v1.json` and `reader-f6-v1.json`
+from the core test fixtures in the workspace archive.
+Both are version 1 test inputs. They advertise no runtime capability.
+
+- For F5, reserve 11 bytes of output, 19 of execution and 30 of
+  retention against a 60-byte host pool. Refuse another 30 output
+  bytes without increasing the peak. Drop retention and retry that
+  request while keeping execution credit. Output peaks at 41 bytes.
+  Release everything and require full capacity again.
+- For F6, use the same pinned table and projection on the direct and
+  REST bindings. Hold a conditional data range at the loopback store.
+  Cancel with the stream and range charged. The read must return
+  interrupted and release capacity before the reply. A fresh attempt
+  must read both files and return the expected keys. Check catalog
+  traffic separately on each route.
+
+These cases leave the other admission and runtime checks in place.
+Passing them qualifies neither PostgreSQL helpers nor a release.
+
 ## Group 4 scoped S3 request accounting (2026-12-21)
 
 A tile may yield many SDK calls, a cache hit may need only validation,

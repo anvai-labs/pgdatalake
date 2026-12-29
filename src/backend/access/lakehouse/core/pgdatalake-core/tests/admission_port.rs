@@ -103,6 +103,67 @@ fn one_envelope_funds_every_class_and_refuses_plainly() -> Result<(), CreditUnav
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    version: u8,
+    capacity_bytes: usize,
+    output_bytes: usize,
+    execution_bytes: usize,
+    retention_bytes: usize,
+    peak_output_bytes: usize,
+}
+
+#[test]
+fn releasing_retention_admits_the_refused_output() -> Result<(), CreditUnavailable> {
+    use CreditClass::{Execution, Output, Retention};
+
+    let json = include_str!("fixtures/reader-f5-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let v: Envelope = serde_json::from_str(json).unwrap();
+    assert_eq!(v.version, 1);
+    let charges = [v.output_bytes, v.execution_bytes, v.retention_bytes];
+    assert!(v.output_bytes > 0 && v.output_bytes < v.execution_bytes);
+    assert!(v.execution_bytes < v.retention_bytes);
+
+    let pool = Pool::new(v.capacity_bytes);
+    let owner = host(&pool);
+    let balances = || CLASSES.map(|class| owner.reserved_bytes(class));
+    let first = owner.reserve(Output, v.output_bytes)?;
+    let execution = owner.reserve(Execution, v.execution_bytes)?;
+    let retention = owner.reserve(Retention, v.retention_bytes)?;
+    assert_eq!(balances(), charges);
+    assert_eq!(pool.free(), 0);
+
+    // Another output slot is free but the host's last byte is in use.
+    let request = || owner.reserve(Output, v.retention_bytes);
+    let refused = request().unwrap_err();
+    assert_eq!((refused.class, refused.bytes), (Output, v.retention_bytes));
+    assert_eq!(balances(), charges);
+    assert_eq!((pool.free(), owner.retained_batches()), (0, 1));
+    assert_eq!(owner.peak_retained_bytes(), v.output_bytes);
+
+    drop(retention);
+    assert_eq!(pool.free(), v.retention_bytes);
+    let second = request()?;
+    assert_eq!(second.bytes(), v.retention_bytes);
+    let outputs = v.output_bytes + v.retention_bytes;
+    assert_eq!(balances(), [outputs, v.execution_bytes, 0]);
+    assert_eq!((pool.free(), owner.retained_batches()), (0, 2));
+    assert_eq!(owner.peak_retained_bytes(), v.peak_output_bytes);
+    drop(first);
+    assert_eq!(owner.retained_bytes(), v.retention_bytes);
+    assert_eq!(pool.free(), v.output_bytes);
+    drop((execution, second));
+    assert_eq!(balances(), [0; 3]);
+    assert_eq!(
+        (pool.free(), owner.retained_batches()),
+        (v.capacity_bytes, 0)
+    );
+    assert_eq!(owner.peak_retained_bytes(), v.peak_output_bytes);
+    Ok(())
+}
+
 #[test]
 fn an_owner_without_credit_funding_refuses_the_other_classes() {
     let owner = ReaderAdmission::new(1, 1, 10);

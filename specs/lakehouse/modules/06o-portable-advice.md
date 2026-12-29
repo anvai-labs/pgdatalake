@@ -117,6 +117,11 @@ These tests qualify no external consumer and change no scan estimate.
 [a06o]: 06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 [qt]: 06e-lake-io-transition.md#reader-delivery-tracker
 
+**2026-12-28 · Reader port checks.** The Rust tests replay the
+[F5 and F6 cases](06h-lake-io-frame.md#port-fixtures-in-the-workspace).
+These cover host credit and cancellation. The separate consumer
+and planner gates remain open.
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "capacity_bytes": 60,
+  "output_bytes": 11,
+  "execution_bytes": 19,
+  "retention_bytes": 30,
+  "peak_output_bytes": 41
+}
