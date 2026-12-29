@@ -59,7 +59,16 @@ rethrows the original error after the Rust frame returns.
 
 [Anvai Lake I/O](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/staged.rs)
 takes authorized segments, schema, projection and a retention budget.
-The reader and publisher share cell parsing and positional padding.
+The reader and publisher share typed JSON checks and positional padding.
+The Arrow reader reuses one vector of cell slots within a segment and
+borrows unescaped strings from the input until the builder copies the
+selected values. Escaped text and tagged objects still use JSON storage.
+Omitted binary values pass the same hex checks without allocating the
+decoded byte buffer. Publication retains its owned JSON rows. No scratch
+reference can outlive the segment. This saves work after the ledger read.
+Validation still consumes the entire payload even under LIMIT. The
+[shared-reader comparison](../../../scripts/perf/staged_readers_20261229/README.md)
+measures the local PostgreSQL consumer.
 The reader validates every cell, including omitted fields and interior
 NULs, and builds typed Arrow record batches in schema order. Missing
 trailing values are null. Each field preserves its logical Iceberg type
@@ -290,7 +299,7 @@ against that:
 - **Segments written under an older layout read padded.** A row that
   predates an appended column is a prefix of the column list, so the decoder
   supplies NULL for missing cells. Both the Arrow reader and the publisher's
-  `parse_row_json_padded` consume the same `stored_cells` iterator. A row
+  `parse_row_json_padded` use the same `padded` iterator. A row
   hidden before this rule reappears and still reads NULL once published. The
   own-transaction read pads the same way, as a guard: no DDL reaches that
   state now (a legacy table cannot be written without an identity, and

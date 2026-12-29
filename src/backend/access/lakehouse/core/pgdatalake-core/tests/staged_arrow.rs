@@ -177,3 +177,27 @@ fn signed_hex_is_invalid_even_in_an_omitted_column() {
         }
     }
 }
+
+#[test]
+fn projected_text_and_binary_validate_without_output() {
+    let columns = serde_json::from_str(r#"[{"name":"id","type":"long"},{"name":"s","type":"string"},{"name":"b","type":"binary"}]"#).unwrap();
+    let mut store = StagedScan::new(columns, &[true, false, false], 65536).unwrap();
+    store
+        .append(
+            br#"[[1,"a\nb",{"b":"\\x11ff"}],[2,null],[3]]"#,
+            |_| panic!(),
+            || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(store.rows(), 3);
+    for bad in [
+        r#"[[4,"\u0000"]]"#,
+        r#"[[4,"ok",{"b":"\\x123Z"}]]"#,
+        "[[4,[]]]",
+    ] {
+        store.clear();
+        assert!(store
+            .append(bad.as_bytes(), |_| panic!(), || Ok(()))
+            .is_err());
+    }
+}

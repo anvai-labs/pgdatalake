@@ -1,0 +1,150 @@
+"""Offline checks for the shared staged-reader benchmark."""
+import copy
+import csv
+import json
+import os
+import statistics
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+import staged_readers as bench
+
+
+EVIDENCE = Path(__file__).with_name("staged_readers_20261229")
+
+
+def rows(name):
+    with (EVIDENCE / name).open() as f:
+        return list(csv.DictReader(f))
+
+
+class SharedReaders(unittest.TestCase):
+    def test_private_server_ignores_inherited_libpq_defaults(self):
+        inherited = {"PGHOSTADDR": "invalid", "PGSERVICE": "other", "PGPORT": "1",
+                     "PGOPTIONS": "-c work_mem=2MB", "PGSERVICEFILE": "other.conf"}
+        with patch.dict(os.environ, inherited):
+            with bench.local_environment():
+                self.assertFalse(set(inherited) & os.environ.keys())
+            self.assertEqual({k: os.environ[k] for k in inherited}, inherited)
+
+    def test_schedule(self):
+        self.assertEqual(len(bench.STREAMS), 4)
+        self.assertEqual({len(s) for s in bench.STREAMS}, {16})
+        self.assertEqual(set().union(*bench.STREAMS), set(bench.SQL))
+        self.assertNotIn("wide", bench.STREAMS[2])
+        self.assertLessEqual(set(bench.STREAMS[3]), {"ids", "band"})
+        self.assertEqual(list(bench.schedule()), [
+            (i, phase, arm) for i in range(1, 4) for phase in ("start", "steady")
+            for arm in (("after", "before") if i == 2 else ("before", "after"))])
+
+    def test_wall_span_and_all_answers(self):
+        refs = {key: [1, key] for key in bench.SQL}
+        clients = [dict(start_ns=100 + i, end_ns=200 + 2*i,
+                        results=[refs[q] for q in seq])
+                   for i, seq in enumerate(bench.STREAMS)]
+        self.assertEqual(bench.check_clients(clients, refs), 106)
+        for edit in (
+            lambda c: c.pop(),
+            lambda c: c[0]["results"].pop(),
+            lambda c: c[1]["results"].__setitem__(2, [0, "bad"]),
+            lambda c: c[2].update(end_ns=1),
+        ):
+            bad = copy.deepcopy(clients)
+            edit(bad)
+            with self.assertRaises(ValueError):
+                bench.check_clients(bad, refs)
+
+    def test_record_failed_streams_before_refusing_comparison(self):
+        refs = {key: [1, key] for key in bench.SQL}
+        for status in ("mismatch", "error"):
+            replies = [dict(start_ns=100, end_ns=300, results=[refs[q] for q in seq])
+                       for seq in bench.STREAMS]
+            if status == "mismatch":
+                replies[1]["results"][2] = [0, "wrong"]
+            else:
+                replies[1]["results"] = replies[1]["results"][:2]
+                replies[1]["error"] = "DatabaseError"
+            run = {"blocks": [], "refs": refs}
+            block = dict(pair=2, arm="before", phase="start", clients=replies,
+                         origin=dict.fromkeys(bench.ORIGIN_KEYS, 0))
+            with self.assertRaises(ValueError):
+                bench.record(run, block)
+            self.assertEqual(run["blocks"], [block])
+            self.assertEqual(block["failures"], [
+                dict(client=1, statement=2, query=bench.STREAMS[1][2], status=status)])
+            self.assertEqual(block["elapsed_ns"], 200)
+
+    def test_failed_sql_keeps_peer_results_and_redacts_message(self):
+        class Cursor:
+            def __init__(self, fail):
+                self.fail = fail
+                self.calls = 0
+
+            def execute(self, sql):
+                if self.fail and self.calls == 2:
+                    raise RuntimeError("private details")
+                self.calls += 1
+
+            def fetchall(self):
+                return [(42,)]
+
+        clients = [Cursor(i == 0) for i in range(4)]
+        with bench.ThreadPoolExecutor(max_workers=4) as pool:
+            replies = bench.workload(pool, clients, bench.now())
+        self.assertEqual([len(r["results"]) for r in replies], [2, 16, 16, 16])
+        self.assertEqual(replies[0]["error"], "RuntimeError")
+        self.assertNotIn("private details", json.dumps(replies))
+
+    def test_unqualified_runs_have_no_summary(self):
+        for run in ({"completed": False}, {"completed": True, "blocks": []}):
+            with self.assertRaises(ValueError):
+                bench.summary(run)
+
+    def test_published_receipt(self):
+        run = json.loads((EVIDENCE / "shared.json").read_text())
+        stats = bench.verify(run)
+        self.assertEqual(run["items_sha256"],
+                         "82285929dfdaa65e5bf70caadf83c910c75e48d3c308e2dafa18c73862ed1147")
+        for phase, expected in (("start", [70.34, 75.85]), ("steady", [70.80, 77.35])):
+            self.assertEqual([round(stats[phase][a]["median"], 2) for a in bench.ARMS],
+                             expected)
+        for key, totals in [("leader_ticks", [1870, 1661]),
+                            ("logged_temp_bytes", [476803680, 476803680])]:
+            self.assertEqual([sum(b[key] for b in run["cost"]["blocks"] if b["arm"] == a)
+                              for a in bench.ARMS], totals)
+        for edit in (
+            lambda r: r["cost"]["blocks"][0].update(resident_pages=[1, 0]),
+            lambda r: r["cost"]["blocks"][1].update(offset_ns=1),
+            lambda r: r["cost"]["blocks"][2].update(phase="start"),
+            lambda r: r["cost"]["blocks"][3]["clients"][1]["results"].pop(),
+            lambda r: r["cost"]["on_demand"].update(subtotal_usd=0.0),
+        ):
+            bad = copy.deepcopy(run)
+            edit(bad)
+            with self.assertRaises(ValueError):
+                bench.verify(bad)
+
+    def test_historical_comparisons(self):
+        sweep = [r for r in rows("pr784.csv") if r["phase"] == "sweep"]
+        for arm, seconds in (("base", 629.353), ("head", 635.873)):
+            seq = [r for r in sweep if r["arm"] == arm]
+            self.assertEqual(len(seq), 103)
+            self.assertEqual({int(r["q"]) for r in seq}, set(range(1, 104)))
+            self.assertEqual(round(sum(int(r["wall_ns"]) for r in seq)/1e9, 3), seconds)
+        for left, right in zip(sweep[::2], sweep[1::2]):
+            for key in ("q", "rows", "digest", "sql_sha256"):
+                self.assertEqual(left[key], right[key])
+        for path, expected in (("pr786-shared.csv", [45.14, 70.93]),
+                               ("pr786-evicted.csv", [35.15, 38.98])):
+            timed = [r for r in rows(path) if r["phase"].startswith("pair")]
+            for arm, rate in zip(("base", "head"), expected):
+                seq = [r for r in timed if r["arm"] == arm]
+                self.assertEqual(sum(int(r["verified"]) for r in seq), 399)
+                rates = [64e9/int(r["wall_ns"]) for r in seq if r["q"] == "mix_4"]
+                self.assertEqual(len(rates), 3)
+                self.assertEqual(round(statistics.median(rates), 2), rate)
+        reads = [r for r in rows("pr786-pages.csv") if r["phase"].startswith("pair")]
+        self.assertEqual(len(reads), 798)
+        self.assertEqual({(r["pg_before"], r["os_before"], r["read_bytes"])
+                          for r in reads}, {("0", "0", "6021120")})
