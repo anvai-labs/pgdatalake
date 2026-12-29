@@ -13,6 +13,7 @@
 #include "nodes/primnodes.h"
 #include "port/atomics.h"
 #include "utils/relcache.h"
+#include "utils/hsearch.h"
 #include "utils/uuid.h"
 #include "helper_source.h"
 #include "lakehouse.h"
@@ -143,7 +144,8 @@ typedef struct LakehouseWriteEntry
 	/* own-writes overlay: staged tuples, copied datum-wise into mcxt */
 	Datum	   *staged_values;
 	bool	   *staged_isnull;
-	SubTransactionId *staged_subids;	/* owning subxact per staged row */
+	struct LakehouseStageRun *staged_run;	/* newest contiguous owner */
+	int			staged_capacity;
 	CommandId  *staged_cids;	/* the command that wrote it */
 	int			staged_rows;
 	int			natts;
@@ -155,10 +157,8 @@ typedef struct LakehouseWriteEntry
 	pg_uuid_t	binding_id;
 	CommandId	checked_layout_cid;
 
-	/*
-	 * COW tombstones (slice 28): linear scan over AFFECTED FILES (small:
-	 * files one statement touches), sorted rows + bsearch within a file
-	 */
+	/* The index owns no paths. Keep first-touch order for the rewrite. */
+	HTAB	   *tomb_index;
 	LakehouseTombFile **tomb_files;
 	int			n_tomb_files;
 	int			tomb_cap;

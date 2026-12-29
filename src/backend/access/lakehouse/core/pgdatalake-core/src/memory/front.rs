@@ -71,7 +71,7 @@ enum State {
 
 /// Releases are sent in batches of this many before the next acquisition.
 #[cfg_attr(not(feature = "host-integration"), allow(dead_code))]
-const BATCH: usize = 16;
+pub(crate) const BATCH: usize = 16;
 
 #[cfg(feature = "host-integration")]
 fn client() -> Option<Client> {
@@ -143,6 +143,15 @@ pub(crate) fn acquire(bytes: u64) -> Credit {
 pub(crate) fn acquire(bytes: u64) -> Credit {
     let _ = bytes;
     Credit::Unbudgeted
+}
+
+/// A shared payload only enqueues on final drop. Drain after the
+/// cache lock is released, under the same threshold as direct releases.
+pub(crate) fn flush_if_due() {
+    #[cfg(feature = "host-integration")]
+    if enabled() && ledger().pending_count() >= BATCH {
+        flush_all();
+    }
 }
 
 /// An entry died: its reservation goes back at the next flush.

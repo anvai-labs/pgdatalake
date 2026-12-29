@@ -99,6 +99,16 @@ def check(c):
     for table in ("heap", "direct", "staged"):
         c.sql(f"CREATE TRIGGER first BEFORE UPDATE OR DELETE ON {table} FOR EACH STATEMENT "
               "WHEN (current_setting('own.trigger', true) = 'on' AND pg_trigger_depth() = 0) EXECUTE FUNCTION delete_row_2()")
+    # One full-path index for the transaction. Aborting every deletion
+    # removes the abandoned file before another command targets it again.
+    result = c.sql("BEGIN; INSERT INTO direct VALUES (999, 'parent'); "
+                   "SAVEPOINT gone; DELETE FROM direct WHERE score = 2; "
+                   "SELECT count(*) FROM pg_backend_memory_contexts "
+                   "WHERE name = 'lakehouse tombstone files'; "
+                   "ROLLBACK TO gone; SELECT count(*) FROM direct WHERE score = 2; "
+                   "DELETE FROM direct WHERE score = 2; SELECT count(*) FROM direct WHERE score = 2; "
+                   "ROLLBACK")
+    assert result.splitlines() == ["1", "1", "0"], result
     for table in ("direct", "staged"):
         compare(c.db, table, CHANGES)
         compare(c.db, table, ERRORS, failing=True)

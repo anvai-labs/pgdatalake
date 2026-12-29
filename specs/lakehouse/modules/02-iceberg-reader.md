@@ -8,12 +8,38 @@ For repeated dashboard work, use the [shared published reader and BI reuse contr
 
 The v2/v3 reader uses **Avro for Iceberg manifest lists and manifests** and **Parquet for data files**. ORC row data is unsupported and outside the current roadmap. Avro row data is **TBD**. The physical reader contract also covers delete files and the upstream v4 draft's separate manifest format. [Current read support](02f-file-reader-dispatch.md#current-read-support)
 
+## Selected deletion vectors and helper buffers · 2026-12-29
+
+After applicability and range checks, the reader verifies each selected
+manifest descriptor against its container's directory. It reads adjacent
+selected frames in physical order, up to 16 MiB per request. A gap ends
+a run even if it contains only one byte. Each frame keeps its own checksum,
+cardinality, target and row-bound checks. A helper counts distinct backing
+allocations by pointer and capacity. A separate pointer set identifies the
+values a converted column already shares with its Arrow batch.
+
 ## Implementation
 
 1. Resolve fields and delete keys by Iceberg ID, including historical schema and per-manifest partition spec. Preserve requested SQL slot order. Empty output projection can still require delete keys and physical row ordinals.
 2. Build a deterministic task list for one pin. Establish each applicable delete set before yielding results. Use sequence/partition/path applicability for supported formats. Route unknown required features to a feature/decode error rather than a partial scan. Unsupported pruning evidence retains data and leaves the SQL residual predicate active.
 3. Feed projected column ranges incrementally into typed batches. Preserve absolute file ordinals for the COW consumer even when deletes, projection or page pruning skip rows. Expose ROW/BATCH, EOF and ERROR as distinct outcomes. Keep typed nulls and borrowed buffers valid until advance or close. Report cancellation and release resources without panic-based control flow.
 4. Share the same fallible cursor behavior for full-column scans, delete inputs and projected scans. Expose row groups decoded, delete inputs applied, bytes consumed and FFI batch counts. Keep semantics fixed while tuning range coalescing, parallel scheduling and page indexes.
+
+### File-local indexes (2026-12-29)
+
+After sequence and partition applicability, a file with at least eight
+equality tuples sorts them in place by key columns and typed values.
+Resolve each layout once. Narrow the matching range by one field per
+probe, including hidden columns and synthesized values. Preserve NULL
+equality, signed zero equality, NaN non-matches and distinct cell types.
+Small lists use direct comparisons. Both row and batch consumers apply
+the same test. Exported tuples keep their original representation.
+
+Schema admission indexes field IDs with defaults across all retained
+schemas on the first historical absence. Read windows binary-search the
+unique end offsets of checked disjoint chunks. Group-local lookahead
+narrows to an interval only if the stored group IDs are ordered, otherwise
+it checks each recorded group in physical order.
 
 ### Physical field binding
 

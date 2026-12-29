@@ -263,6 +263,9 @@ struct SnapshotSchema<'a> {
     historical: Vec<&'a Schema>,
 }
 
+#[cfg(test)]
+thread_local! { static DEFAULT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn snapshot_schema<'a>(
     md: &'a TableMetadata,
     snapshot: &Snapshot,
@@ -342,6 +345,8 @@ fn snapshot_schema<'a>(
         // A catalog may restore a lower schema ID after a drop. Retained
         // ancestors supply evidence of files written under a higher ID.
         let ancestors = ancestor_schema_ids(md, snapshot)?;
+        // Only evolved files with absent fields need the cross-schema index.
+        let mut defaulted = None;
         for &historical in schemas.values() {
             let earlier = historical.schema_id < selected.schema_id
                 || (historical.schema_id != selected.schema_id
@@ -360,14 +365,18 @@ fn snapshot_schema<'a>(
                     None if earlier => {
                         // A default in any retained schema prevents us from
                         // interpreting a missing value as NULL.
-                        if *required
-                            || schemas.values().any(|schema| {
-                                schema
-                                    .fields
-                                    .iter()
-                                    .any(|other| other.id == *id && other.initial_default.is_some())
-                            })
-                        {
+                        let defaulted = defaulted.get_or_insert_with(|| {
+                            schemas
+                                .values()
+                                .flat_map(|schema| &schema.fields)
+                                .filter_map(|field| {
+                                    #[cfg(test)]
+                                    DEFAULT_VISITS.update(|count| count + 1);
+                                    field.initial_default.as_ref().map(|_| field.id)
+                                })
+                                .collect::<BTreeSet<_>>()
+                        });
+                        if *required || defaulted.contains(id) {
                             return Err(ReadError::unsupported(
                                 "evolved bound reads require an added field to be optional and without an initial default",
                             ));
@@ -1408,6 +1417,27 @@ mod tests {
     }
     fn id() -> serde_json::Value {
         serde_json::json!({"id": 1, "name": "id", "required": true, "type": "long"})
+    }
+
+    #[test]
+    fn evolution_checks_defaults_once_per_retained_field() {
+        use serde_json::json;
+        let mut fields = vec![id()];
+        fields.extend(
+            (2..=65).map(|i| json!({"id":i,"name":format!("f{i}"),"type":"long","required":false})),
+        );
+        let md = pin_metadata(
+            json!([schema(0, json!([id()])), schema(1, json!(fields))]),
+            1,
+        );
+        DEFAULT_VISITS.set(0);
+        let admitted = snapshot_schema(&md, &md.snapshots[0]).unwrap();
+        assert_eq!(admitted.absent.len(), 64);
+        assert!(
+            DEFAULT_VISITS.get() <= 66,
+            "{} visits",
+            DEFAULT_VISITS.get()
+        );
     }
 
     /// Module 06b, a bound read of a table that evolved (spec 05 §4). A

@@ -14,6 +14,8 @@
 
 use std::ffi::{c_char, CStr, CString};
 
+use std::collections::HashSet;
+
 mod column_budget;
 mod managed_read;
 mod scan_helpers;
@@ -3130,192 +3132,183 @@ pub unsafe extern "C" fn pg_datalake_write_pending_rows(ws: *const WriteSession)
     }
 }
 
-/// Delta-segment payload reader (P3 core, spec 15 §3.3 D1-rev): the
-/// payload is ONE JSON document — an array of row arrays in the write
-/// path's typed row-JSON (bare numbers, quoted strings, null). Cells are
-/// rendered to the EXACT text forms the per-row renderer produces, so
-/// the C consumer feeds them to the same input functions with identical
-/// results.
-pub struct DeltaRowsHandle {
-    rows: Vec<Vec<(CString, bool)>>, // row -> col -> (text, isnull)
-    row_pos: usize,
-}
-
-/// `CellValue` -> text, byte-identical to `render_row`'s match.
-fn cell_text(v: &crate::parquet::CellValue) -> String {
+fn cell_text(v: crate::parquet::CellValue) -> String {
     use crate::parquet::CellValue::{Bool, Bytes, Float64, Int64, Null, Str, TimestampMicros};
     match v {
         Null => String::new(),
         Bool(b) => {
-            if *b {
+            if b {
                 "t".into()
             } else {
                 "f".into()
             }
         }
         Int64(n) => n.to_string(),
-        TimestampMicros(us) => crate::parquet::format_timestamp_micros(*us),
+        TimestampMicros(us) => crate::parquet::format_timestamp_micros(us),
         Float64(f) => f.to_string(),
-        Str(s) => s.clone(),
-        Bytes(b) => crate::parquet::hex_escape_bytes(b),
+        Str(s) => s,
+        Bytes(b) => crate::parquet::hex_escape_bytes(&b),
     }
 }
 
-/// Open a delta payload (JSON array of row arrays). Column names/types
-/// ride in the same schema JSON the write path uses.
-/// # Safety
-/// Both C strings must be valid NUL-terminated pointers; the returned
-/// handle is freed exactly once with `pg_datalake_delta_rows_close`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_open(
-    payload_json: *const c_char,
-    schema_json: *const c_char,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> *mut DeltaRowsHandle {
-    let outcome = std::panic::catch_unwind(|| -> Result<Box<DeltaRowsHandle>, String> {
-        let payload = unsafe { CStr::from_ptr(payload_json) }.to_string_lossy();
-        let schema = unsafe { CStr::from_ptr(schema_json) }.to_string_lossy();
-        let cols: Vec<crate::writer::WriteColumn> =
-            serde_json::from_str(&schema).map_err(|e| format!("delta rows: schema json: {e}"))?;
-        let doc: serde_json::Value =
-            serde_json::from_str(&payload).map_err(|e| format!("delta rows: payload json: {e}"))?;
-        let rows_json = doc
-            .as_array()
-            .ok_or_else(|| "delta rows: payload is not a JSON array".to_string())?;
-        let mut out = Vec::with_capacity(rows_json.len());
-        for (ri, rj) in rows_json.iter().enumerate() {
-            // Stored rows are positional and may predate appended columns
-            // (parse_row_json_padded): the columns they lack read as NULL.
-            let cells = crate::writer::parse_row_json_padded(&cols, rj)
-                .map_err(|e| format!("delta rows: row {ri}: {e}"))?;
-            let mut row = Vec::with_capacity(cols.len());
-            for c in &cells {
-                if matches!(c, crate::parquet::CellValue::Null) {
-                    row.push((CString::new("").unwrap(), true));
-                } else {
-                    row.push((
-                        CString::new(cell_text(c))
-                            .map_err(|_| format!("delta rows: row {ri}: interior NUL in cell"))?,
-                        false,
-                    ));
+/// The table AM owns one schema across all pages of a scan.
+pub struct DeltaDecoder {
+    columns: Vec<crate::writer::WriteColumn>,
+}
+
+impl DeltaDecoder {
+    fn parse(schema: &CStr) -> Result<Self, String> {
+        serde_json::from_str(&schema.to_string_lossy())
+            .map(|columns| Self { columns })
+            .map_err(|e| format!("delta rows: schema json: {e}"))
+    }
+}
+
+// Offset zero denotes NULL. A real empty string has its own terminator.
+// Take pointers only after rendering all cells, since the buffer may move.
+// The largest row of this segment determines the scratch space.
+fn decode_delta_text(
+    payload: &[u8],
+    cols: &[crate::writer::WriteColumn],
+    mut emit: impl FnMut(&[*const c_char]) -> bool,
+) -> Result<(), String> {
+    let mut text = vec![0u8];
+    let mut offsets = Vec::with_capacity(cols.len());
+    let mut pointers = Vec::with_capacity(cols.len());
+    let mut push = |ri: usize, row: &serde_json::Value| {
+        text.truncate(1);
+        offsets.clear();
+        pointers.clear();
+        let cells = crate::writer::parse_row_json_padded(cols, row)
+            .map_err(|e| format!("row {ri}: {e}"))?;
+        for cell in cells {
+            if matches!(cell, crate::parquet::CellValue::Null) {
+                offsets.push(0);
+            } else {
+                let value = cell_text(cell);
+                if value.as_bytes().contains(&0) {
+                    return Err(format!("row {ri}: interior NUL in cell"));
                 }
+                offsets.push(text.len());
+                text.extend_from_slice(value.as_bytes());
+                text.push(0);
             }
-            out.push(row);
         }
-        Ok(Box::new(DeltaRowsHandle {
-            rows: out,
-            row_pos: 0,
-        }))
-    });
-    match outcome {
-        Ok(Ok(h)) => Box::into_raw(h),
-        Ok(Err(e)) => {
-            unsafe { set_err(err_buf, err_len, &e) };
-            std::ptr::null_mut()
-        }
-        Err(panic) => {
-            let m = panic_message(&panic);
-            unsafe { set_err(err_buf, err_len, &m) };
-            std::ptr::null_mut()
-        }
-    }
-}
-
-/// # Safety
-/// `h` must be a live handle from `pg_datalake_delta_rows_open`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_close(h: *mut DeltaRowsHandle) {
-    if !h.is_null() {
-        drop(unsafe { Box::from_raw(h) });
-    }
-}
-
-/// Rewind the existing decoded payload without reading the ledger again.
-///
-/// # Safety
-/// `h` must be a live handle from `pg_datalake_delta_rows_open`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_rewind(h: *mut DeltaRowsHandle) {
-    if let Some(rows) = unsafe { h.as_mut() } {
-        rows.row_pos = 0;
-    }
-}
-
-/// Advance: 0 = row, 1 = EOF, 2 = error (13-review #8 tri-state).
-///
-/// # Safety
-/// `h` must be a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_next(
-    h: *mut DeltaRowsHandle,
-    err_buf: *mut c_char,
-    err_len: usize,
-) -> i32 {
-    if let Some(d) = unsafe { h.as_mut() } {
-        if d.row_pos < d.rows.len() {
-            d.row_pos += 1;
-            0
-        } else {
-            1
-        }
-    } else {
-        unsafe { set_err(err_buf, err_len, "delta rows: NULL handle") };
-        2
-    }
-}
-
-/// # Safety
-/// `h` must be a live handle; call after a 0 from `next()`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_col_null(
-    h: *mut DeltaRowsHandle,
-    idx: u64,
-) -> bool {
-    unsafe { h.as_ref() }
-        .and_then(|d| d.rows.get(d.row_pos.saturating_sub(1)))
-        .and_then(|r| r.get(idx as usize))
-        .is_none_or(|(_, isnull)| *isnull)
-}
-
-/// # Safety
-/// `h` must be a live handle; call after a 0 from `next()`.
-#[no_mangle]
-pub unsafe extern "C" fn pg_datalake_delta_rows_col_text(
-    h: *mut DeltaRowsHandle,
-    idx: u64,
-) -> *const c_char {
-    unsafe { h.as_ref() }
-        .and_then(|d| d.rows.get(d.row_pos.saturating_sub(1)))
-        .and_then(|r| r.get(idx as usize))
-        .map_or(std::ptr::null(), |(t, _)| t.as_ptr())
-}
-
-/// Deserialize a legacy payload incrementally. Never retain the outer
-/// JSON array, and pad columns appended after the segment was captured.
-struct SegmentRows<'a>(&'a mut WriteSession);
-
-impl<'de> serde::de::Visitor<'de> for SegmentRows<'_> {
-    type Value = ();
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("an array of staged rows")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        use serde::de::Error;
-        let mut index = 0;
-        while let Some(row) = seq.next_element::<serde_json::Value>()? {
-            if index % 1024 == 0 {
-                if let Some(probe) = self.0.io.read_interrupt() {
-                    probe.check().map_err(A::Error::custom)?;
-                }
+        pointers.extend(offsets.iter().map(|&offset| {
+            if offset == 0 {
+                std::ptr::null()
+            } else {
+                text[offset..].as_ptr().cast()
             }
-            let cells = crate::writer::parse_row_json_padded(&self.0.columns, &row)
-                .map_err(|e| A::Error::custom(format!("row {index}: {e}")))?;
-            accept_row(self.0, &cells).map_err(A::Error::custom)?;
-            index += 1;
+        }));
+        if !emit(&pointers) {
+            return Err("row sink refused input".into());
         }
         Ok(())
+    };
+    // Preserve the row diagnostic verbatim. Serde adds a byte location
+    // to visitor errors, which belongs only on malformed JSON.
+    let mut row_error = None;
+    visit_segment(payload, |ri, row| {
+        push(ri, row).inspect_err(|e| row_error = Some(format!("delta rows: {e}")))
+    })
+    .map_err(|e| row_error.unwrap_or_else(|| format!("delta rows: payload json: {e}")))
+}
+
+/// Deliver one row at a time. A false return invalidates the entire result,
+/// including rows delivered before malformed trailing bytes.
+///
+/// # Safety
+/// The caller owns a writable, initially NULL decoder pointer, reuses it
+/// only for the same NUL-terminated schema and closes it once. Payload is
+/// readable for len bytes. The callback must consume the nullable C strings
+/// synchronously, never unwind or longjmp, and return false to stop.
+/// The error buffer is NULL or writable for `err_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_delta_rows_stream(
+    decoder: *mut *mut DeltaDecoder,
+    schema_json: *const c_char,
+    payload: *const u8,
+    len: usize,
+    emit: Option<extern "C" fn(*mut std::ffi::c_void, *const *const c_char, usize) -> bool>,
+    context: *mut std::ffi::c_void,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> bool {
+    guarded("delta rows", false, err_buf, err_len, || {
+        let (Some(handle), Some(emit)) = (decoder.as_mut(), emit) else {
+            set_err(err_buf, err_len, "delta rows: missing decoder or sink");
+            return false;
+        };
+        if payload.is_null() || schema_json.is_null() {
+            set_err(err_buf, err_len, "delta rows: missing payload or schema");
+            return false;
+        }
+        if handle.is_null() {
+            match DeltaDecoder::parse(CStr::from_ptr(schema_json)) {
+                Ok(schema) => *handle = Box::into_raw(Box::new(schema)),
+                Err(e) => {
+                    set_err(err_buf, err_len, &e);
+                    return false;
+                }
+            }
+        }
+        let cols = &(**handle).columns;
+        let bytes = std::slice::from_raw_parts(payload, len);
+        let result = decode_delta_text(bytes, cols, |cells| {
+            emit(context, cells.as_ptr(), cells.len())
+        });
+        if let Err(e) = result {
+            set_err(err_buf, err_len, &e);
+            return false;
+        }
+        true
+    })
+}
+
+/// # Safety
+/// The decoder is NULL or was allocated by `pg_datalake_delta_rows_stream`
+/// and has no remaining users.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_delta_decoder_close(decoder: *mut DeltaDecoder) {
+    if !decoder.is_null() {
+        drop(unsafe { Box::from_raw(decoder) });
     }
+}
+
+/// Decode one row at a time for both reads and publication. Always check
+/// the end of the document, even when the SQL caller needs only one row.
+fn visit_segment(
+    bytes: &[u8],
+    accept: impl FnMut(usize, &serde_json::Value) -> Result<(), String>,
+) -> Result<(), String> {
+    use serde::Deserializer;
+    struct SegmentRows<F>(F);
+
+    impl<'de, F> serde::de::Visitor<'de> for SegmentRows<F>
+    where
+        F: FnMut(usize, &serde_json::Value) -> Result<(), String>,
+    {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of staged rows")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+            use serde::de::Error;
+            let mut index = 0;
+            while let Some(row) = seq.next_element::<serde_json::Value>()? {
+                (self.0)(index, &row).map_err(A::Error::custom)?;
+                index += 1;
+            }
+            Ok(())
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    parser
+        .deserialize_seq(SegmentRows(accept))
+        .and_then(|()| parser.end())
+        .map_err(|e| e.to_string())
 }
 
 /// An ordered member of a marker. Only commit drains the final tail. The
@@ -3334,7 +3327,6 @@ pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> bool {
-    use serde::Deserializer;
     let Some(ws) = (unsafe { ws.as_mut() }) else {
         return false;
     };
@@ -3344,11 +3336,16 @@ pub unsafe extern "C" fn pg_datalake_publish_segment_bytes(
     let bytes = unsafe { std::slice::from_raw_parts(payload, len) };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ws.publish_batch_files = Some(batch_files);
-        let mut parser = serde_json::Deserializer::from_slice(bytes);
-        parser
-            .deserialize_seq(SegmentRows(ws))
-            .and_then(|()| parser.end())
-            .map_err(|e| e.to_string())
+        visit_segment(bytes, |index, row| {
+            if index % 1024 == 0 {
+                if let Some(probe) = ws.io.read_interrupt() {
+                    probe.check().map_err(|e| e.to_string())?;
+                }
+            }
+            let cells = crate::writer::parse_row_json_padded(&ws.columns, row)
+                .map_err(|e| format!("row {index}: {e}"))?;
+            accept_row(ws, &cells)
+        })
     }))
     .unwrap_or_else(|p| Err(panic_message(&p)));
     if let Err(e) = result {
@@ -5720,7 +5717,7 @@ fn iceberg_type_to_pg_sql(ty: &crate::catalog::metadata::IcebergType) -> Result<
     })
 }
 
-/// Error class for `pg_datalake_list_namespace_tables`, written through the
+/// Error class for `pg_datalake_list_namespace_tables_with_options`, written through the
 /// `err_kind` out-parameter so the C host can map SQLSTATEs: 0 = other,
 /// 1 = namespace/table not found, 2 = authentication/authorization refused.
 pub const PG_DATALAKE_IMPORT_ERR_NOT_FOUND: i32 = 1;
@@ -5740,8 +5737,9 @@ pub const PG_DATALAKE_IMPORT_ERR_DENIED: i32 = 2;
 /// # Safety
 /// All non-null string pointers must be valid NUL-terminated C strings;
 /// `err_buf` must either be NULL or point to `err_len` writable bytes.
+/// The optional interrupt callback must not unwind or jump out of Rust.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
+pub unsafe extern "C" fn pg_datalake_list_namespace_tables_with_options(
     endpoint: *const c_char,
     warehouse: *const c_char,
     token: *const c_char,
@@ -5750,6 +5748,8 @@ pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
     err_buf: *mut c_char,
     err_len: usize,
     err_kind: *mut i32,
+    concurrency: i32,
+    read_interrupt: Option<extern "C" fn() -> bool>,
 ) -> *mut c_char {
     let set_kind = |k: i32| {
         if !err_kind.is_null() {
@@ -5770,14 +5770,14 @@ pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
         let filter = unsafe { borrow_string(filter) };
         // Filter JSON: "" (all), or {"include": [...]} (LIMIT TO), or
         // {"exclude": [...]} (EXCEPT).  Both are applied BEFORE load_table.
-        let (allow, deny): (Vec<String>, Vec<String>) = if filter.is_empty() {
-            (Vec::new(), Vec::new())
+        let (allow, deny): (HashSet<String>, HashSet<String>) = if filter.is_empty() {
+            (HashSet::new(), HashSet::new())
         } else {
             #[derive(serde::Deserialize, Default)]
             #[serde(default)]
             struct Filter {
-                include: Vec<String>,
-                exclude: Vec<String>,
+                include: HashSet<String>,
+                exclude: HashSet<String>,
             }
             let flt: Filter = serde_json::from_str(&filter)
                 .map_err(|e| (format!("lakehouse import: invalid filter JSON: {e}"), 0))?;
@@ -5822,58 +5822,9 @@ pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
             )
         })?;
 
-        let mut out = Vec::new();
-        let mut first_table = true;
-        for tbl in tables {
-            if !allow.is_empty() && !allow.iter().any(|a| a == &tbl) {
-                continue;
-            }
-            if deny.iter().any(|d| d == &tbl) {
-                continue;
-            }
-            let loaded = rest.load_table(&ns_refs, &tbl).map_err(|e| {
-                // A 404 here is a table that vanished after listTables, not a
-                // missing schema: report it as a generic import failure.
-                let kind = match &e {
-                    crate::catalog::rest::RestError::NotFound(_) => 0,
-                    other => import_err_kind(other),
-                };
-                (format!("lakehouse import load_table({tbl}): {e}"), kind)
-            })?;
-            // loadTable returns metadata inline (REST spec); a missing
-            // schema would silently drop the table from the import.
-            let Some(schema) = loaded.metadata.as_ref().and_then(|m| m.current_schema()) else {
-                return Err((
-                    format!(
-                        "lakehouse import load_table({tbl}): response carried no current schema"
-                    ),
-                    0,
-                ));
-            };
-            if !first_table {
-                out.push(0x1e);
-            }
-            first_table = false;
-            out.extend_from_slice(tbl.as_bytes());
-            for f in &schema.fields {
-                let ty = iceberg_type_to_pg_sql(&f.r#type).map_err(|t| {
-                    (
-                        format!(
-                            "lakehouse import: table \"{tbl}\" column \"{}\" has unsupported Iceberg type {t} (nested/variant types are not readable yet)",
-                            f.name
-                        ),
-                        0,
-                    )
-                })?;
-                out.push(0x1f);
-                out.extend_from_slice(f.name.as_bytes());
-                out.push(0x1f);
-                out.extend_from_slice(ty.as_bytes());
-                out.push(0x1f);
-                out.push(if f.required { b'1' } else { b'0' });
-            }
-        }
-        Ok(out)
+        let names = import_names(&tables, &allow, &deny);
+        let interrupt = read_interrupt.map(crate::storage::ReadInterrupt::Probe);
+        load_import(&rest, &ns_refs, &names, concurrency, interrupt.as_ref())
     };
 
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -5891,6 +5842,117 @@ pub unsafe extern "C" fn pg_datalake_list_namespace_tables(
     }
 }
 
+// Page tokens can be unique while table names repeat. Keep the first
+// occurrence in listing order and never load a rejected name.
+fn import_names<'a>(
+    tables: &'a [String],
+    allow: &HashSet<String>,
+    deny: &HashSet<String>,
+) -> Vec<&'a str> {
+    let mut seen = HashSet::new();
+    tables
+        .iter()
+        .map(String::as_str)
+        .filter(|&name| {
+            (allow.is_empty() || allow.contains(name)) && !deny.contains(name) && seen.insert(name)
+        })
+        .collect()
+}
+
+fn load_import(
+    rest: &crate::catalog::rest::RestCatalog,
+    namespace: &[&str],
+    names: &[&str],
+    concurrency: i32,
+    interrupt: Option<&crate::storage::ReadInterrupt>,
+) -> Result<Vec<u8>, (String, i32)> {
+    use futures_util::stream::{self, StreamExt};
+    let mut out = Vec::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let width = usize::try_from(concurrency)
+        .unwrap_or(1)
+        .clamp(1, crate::catalog_batch::MAX_CONCURRENCY);
+    if interrupt.is_none() && (width == 1 || names.len() == 1) {
+        for &name in names {
+            append_import(&mut out, name, rest.load_table(namespace, name))?;
+        }
+        return Ok(out);
+    }
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
+    let http = crate::catalog::rest::RestCatalog::import_client()
+        .map_err(|e| (format!("lakehouse import client: {e}"), 0))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| (format!("lakehouse import runtime: {e}"), 0))?;
+    // Drain in listing order. Decode errors and unsupported types at an
+    // earlier position win even if a later request fails first.
+    let wave = async {
+        let mut answers = stream::iter(
+            names
+                .iter()
+                .map(|name| rest.load_table_async(&http, namespace, name)),
+        )
+        .buffered(width);
+        for &name in names {
+            let answer = answers.next().await.expect("one request per name");
+            append_import(&mut out, name, answer)?;
+        }
+        Ok(out)
+    };
+    runtime
+        .block_on(crate::storage::wait_for_read(interrupt, wave))
+        .map_err(|e| (format!("lakehouse import: {e}"), 0))?
+}
+
+fn append_import(
+    out: &mut Vec<u8>,
+    tbl: &str,
+    answer: Result<crate::catalog::types::LoadTableResult, crate::catalog::rest::RestError>,
+) -> Result<(), (String, i32)> {
+    let loaded = answer.map_err(|e| {
+        // A 404 here is a table that vanished after listTables, not a
+        // missing schema: report it as a generic import failure.
+        let kind = match &e {
+            crate::catalog::rest::RestError::NotFound(_) => 0,
+            other => import_err_kind(other),
+        };
+        (format!("lakehouse import load_table({tbl}): {e}"), kind)
+    })?;
+    // loadTable returns metadata inline (REST spec); a missing
+    // schema would silently drop the table from the import.
+    let Some(schema) = loaded.metadata.as_ref().and_then(|m| m.current_schema()) else {
+        return Err((
+            format!("lakehouse import load_table({tbl}): response carried no current schema"),
+            0,
+        ));
+    };
+    if !out.is_empty() {
+        out.push(0x1e);
+    }
+    out.extend_from_slice(tbl.as_bytes());
+    for f in &schema.fields {
+        let ty = iceberg_type_to_pg_sql(&f.r#type).map_err(|t| {
+                    (
+                        format!(
+                            "lakehouse import: table \"{tbl}\" column \"{}\" has unsupported Iceberg type {t} (nested/variant types are not readable yet)",
+                            f.name
+                        ),
+                        0,
+                    )
+                })?;
+        out.push(0x1f);
+        out.extend_from_slice(f.name.as_bytes());
+        out.push(0x1f);
+        out.extend_from_slice(ty.as_bytes());
+        out.push(0x1f);
+        out.push(if f.required { b'1' } else { b'0' });
+    }
+    Ok(())
+}
+
 fn import_err_kind(e: &crate::catalog::rest::RestError) -> i32 {
     use crate::catalog::rest::RestError;
     match e {
@@ -5900,11 +5962,11 @@ fn import_err_kind(e: &crate::catalog::rest::RestError) -> i32 {
     }
 }
 
-/// Free a string returned by `pg_datalake_list_namespace_tables`.
+/// Free a string returned by `pg_datalake_list_namespace_tables_with_options`.
 ///
 /// # Safety
 /// `ptr` must be NULL or a pointer returned by
-/// `pg_datalake_list_namespace_tables`, freed exactly once.
+/// `pg_datalake_list_namespace_tables_with_options`, freed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pg_datalake_import_result_free(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -6242,6 +6304,18 @@ mod tests {
         for missing in ["k", "V", "missing"] {
             assert_eq!(projected_types(&schema, &["v", missing]), None);
         }
+    }
+
+    #[test]
+    fn schema_import_filters_unique_names_in_listing_order() {
+        let tables = ["b", "a", "b", "c", "A"].map(str::to_string);
+        let include = ["a", "A", "b"].map(str::to_string).into_iter().collect();
+        let exclude = ["a".to_string()].into_iter().collect();
+        assert_eq!(super::import_names(&tables, &include, &exclude), ["b", "A"]);
+        assert_eq!(
+            super::import_names(&tables, &super::HashSet::new(), &super::HashSet::new()),
+            ["b", "a", "c", "A"]
+        );
     }
 
     #[test]
@@ -9323,61 +9397,112 @@ mod tests {
         assert!(stats.validate_gets < before, "{stats:?} after the reset");
     }
 
-    /// P3 core: delta payload round-trip — rows written in the typed
-    /// row-JSON come back as the per-row renderer's exact text forms,
-    /// nulls flagged, tri-state next.
     #[test]
-    fn delta_rows_roundtrip() {
-        crate::storage::test_allow_local_stores();
-        let payload = CString::new(r#"[[1,"a"],[2,null],[3,"c"]]"#).unwrap();
-        let schema =
-            CString::new(r#"[{"name":"id","type":"long"},{"name":"name","type":"string"}]"#)
-                .unwrap();
-        let mut err = [0 as c_char; 1024];
-        let h = unsafe {
-            pg_datalake_delta_rows_open(
-                payload.as_ptr(),
+    fn staged_rows_validate_all_cells_and_reuse_one_row() {
+        let schema = DeltaDecoder::parse(
+            cr#"[{"name":"id","type":"long"},{"name":"name","type":"string"}]"#,
+        )
+        .unwrap();
+        for bad in [
+            r#"[[1,"ok"],[2,"bad\u0000text"]]"#,
+            "[[1],[2]] extra",
+            "[[1],[false]]",
+        ] {
+            assert!(
+                decode_delta_text(bad.as_bytes(), &schema.columns, |_| true).is_err(),
+                "{bad}"
+            );
+        }
+        let payload = format!(
+            "[{}]",
+            std::iter::repeat_n(r#"[1,""],[2,null],[3]"#, 128)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut first = None;
+        let mut rows = 0;
+        decode_delta_text(payload.as_bytes(), &schema.columns, |cells| {
+            assert_eq!(cells.len(), 2);
+            assert_eq!(*first.get_or_insert(cells[0]), cells[0]);
+            assert_eq!(cells[1].is_null(), rows % 3 != 0);
+            if !cells[1].is_null() {
+                assert!(unsafe { CStr::from_ptr(cells[1]) }.is_empty());
+            }
+            rows += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(rows, 384);
+    }
+
+    #[test]
+    fn delta_rows_stream_stops_on_refusal_and_validates_the_tail() {
+        extern "C" fn accept(
+            ctx: *mut std::ffi::c_void,
+            cells: *const *const c_char,
+            count: usize,
+        ) -> bool {
+            let rows = unsafe { &mut *ctx.cast::<Vec<Vec<Option<Vec<u8>>>>>() };
+            let cells = unsafe { std::slice::from_raw_parts(cells, count) };
+            rows.push(
+                cells
+                    .iter()
+                    .map(|&p| {
+                        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_bytes().to_vec())
+                    })
+                    .collect(),
+            );
+            rows.len() < 3
+        }
+        let schema = cr#"[{"name":"id","type":"long"},{"name":"name","type":"string"}]"#;
+        let mut decoder = std::ptr::null_mut();
+        let mut err = [0 as c_char; 256];
+        let mut rows = Vec::<Vec<Option<Vec<u8>>>>::new();
+        let mut stream = |bytes: &[u8], rows: &mut Vec<Vec<Option<Vec<u8>>>>| unsafe {
+            pg_datalake_delta_rows_stream(
+                &raw mut decoder,
                 schema.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                Some(accept),
+                std::ptr::from_mut(rows).cast(),
                 err.as_mut_ptr(),
                 err.len(),
             )
         };
-        assert!(!h.is_null(), "open: {}", unsafe {
-            CStr::from_ptr(err.as_ptr()).to_string_lossy()
-        });
-        for (id, name) in [("1", "a"), ("2", ""), ("3", "c")] {
+        assert!(stream(br#"[[1,""],[2]]"#, &mut rows));
+        assert_eq!(rows[0][1], Some(vec![]));
+        assert_eq!(rows[1][1], None);
+        assert!(!stream(br#"[[3,null],[4,"never"]]"#, &mut rows));
+        assert_eq!(rows.len(), 3);
+        rows.clear();
+        assert!(!stream(b"[[5]]\0", &mut rows));
+        assert_eq!(rows.len(), 1);
+        assert!(!stream(br#"[[6,"\u0000"]]"#, &mut rows));
+        assert_eq!(rows.len(), 1);
+        unsafe { pg_datalake_delta_decoder_close(decoder) };
+    }
+
+    #[test]
+    fn delta_rows_roundtrip() {
+        let schema = DeltaDecoder::parse(
+            cr#"[{"name":"id","type":"long"},{"name":"name","type":"string"}]"#,
+        )
+        .unwrap();
+        let mut expected = [("1", Some("a")), ("2", None), ("3", Some("c"))].into_iter();
+        decode_delta_text(br#"[[1,"a"],[2,null],[3,"c"]]"#, &schema.columns, |cells| {
+            let (id, name) = expected.next().unwrap();
             assert_eq!(
-                unsafe { pg_datalake_delta_rows_next(h, err.as_mut_ptr().cast(), 1024) },
-                0
+                unsafe { CStr::from_ptr(cells[0]) }.to_bytes(),
+                id.as_bytes()
             );
-            let got_id = unsafe { CStr::from_ptr(pg_datalake_delta_rows_col_text(h, 0)) }
-                .to_string_lossy()
-                .into_owned();
-            let name_null = unsafe { pg_datalake_delta_rows_col_null(h, 1) };
-            assert_eq!(got_id, id);
-            assert_eq!(name_null, name.is_empty() && id == "2", "{id}/{name}");
-            if !name_null {
-                let got = unsafe { CStr::from_ptr(pg_datalake_delta_rows_col_text(h, 1)) }
-                    .to_string_lossy()
-                    .into_owned();
-                assert_eq!(got, name);
-            }
-        }
-        assert_eq!(
-            unsafe { pg_datalake_delta_rows_next(h, err.as_mut_ptr().cast(), 1024) },
-            1,
-            "EOF"
-        );
-        unsafe { pg_datalake_delta_rows_rewind(h) };
-        assert_eq!(
-            unsafe { pg_datalake_delta_rows_next(h, err.as_mut_ptr().cast(), err.len()) },
-            0
-        );
-        assert_eq!(
-            unsafe { CStr::from_ptr(pg_datalake_delta_rows_col_text(h, 0)) }.to_bytes(),
-            b"1"
-        );
-        unsafe { pg_datalake_delta_rows_close(h) };
+            let got = (!cells[1].is_null())
+                .then(|| unsafe { CStr::from_ptr(cells[1]) }.to_str().unwrap());
+            assert_eq!(got, name);
+            true
+        })
+        .unwrap();
+        assert!(expected.next().is_none());
     }
 }
 

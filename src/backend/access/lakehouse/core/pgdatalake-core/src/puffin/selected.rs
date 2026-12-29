@@ -1,3 +1,4 @@
+use crate::scan::DeletionVectorDescriptor;
 use crate::storage::{ReadInterrupt, StorageError, StorageIo};
 use roaring::{RoaringBitmap, RoaringTreemap};
 
@@ -96,6 +97,45 @@ impl PuffinDvReader {
         Ok(Self { io, key, blobs })
     }
 
+    // Only selected, adjacent vectors can share a read. Keep unrelated
+    // bytes out of the request and cap a run at the single-blob ceiling.
+    // The caller carries its own per-target state through the physical sort.
+    pub(crate) fn read_selected<T>(
+        &self,
+        entries: &mut [(DeletionVectorDescriptor<'_>, T)],
+        mut accept: impl FnMut(&str, &T, RoaringTreemap) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        for (dv, _) in entries.iter() {
+            self.validate(dv.target, dv.offset, dv.length, dv.cardinality)?;
+        }
+        entries.sort_unstable_by_key(|(dv, _)| dv.offset);
+        let mut remaining = &*entries;
+        while let Some((first, _)) = remaining.first() {
+            let mut length = first.length;
+            let mut count = 1;
+            for (dv, _) in &remaining[1..] {
+                if first.offset.checked_add(length) != Some(dv.offset)
+                    || dv.length > MAX_DV_BLOB_BYTES - length
+                {
+                    break;
+                }
+                length += dv.length;
+                count += 1;
+            }
+            let bytes = read_exact_range(&self.io, &self.key, first.offset, length)?;
+            let mut rest = bytes.as_slice();
+            for (dv, state) in &remaining[..count] {
+                let frame = take(&mut rest, dv.length as usize)
+                    .ok_or_else(|| decode_error("puffin: short vector range"))?;
+                let positions = self.decode(frame, dv.cardinality)?;
+                accept(dv.target, state, positions)?;
+            }
+            remaining = &remaining[count..];
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "host-integration")]
     pub(crate) fn read_dv(
         &self,
         referenced_data_file: &str,
@@ -103,6 +143,18 @@ impl PuffinDvReader {
         length: u64,
         cardinality: u64,
     ) -> Result<RoaringTreemap, StorageError> {
+        self.validate(referenced_data_file, offset, length, cardinality)?;
+        let bytes = read_exact_range(&self.io, &self.key, offset, length)?;
+        self.decode(&bytes, cardinality)
+    }
+
+    fn validate(
+        &self,
+        referenced_data_file: &str,
+        offset: u64,
+        length: u64,
+        cardinality: u64,
+    ) -> Result<(), StorageError> {
         if !(MIN_DV_BLOB_BYTES..=MAX_DV_BLOB_BYTES).contains(&length) {
             return Err(decode_error(
                 "dv: blob size is outside the supported bounds",
@@ -138,8 +190,11 @@ impl PuffinDvReader {
                 "dv: Puffin footer cardinality differs from the manifest",
             ));
         }
-        let bytes = read_exact_range(&self.io, &self.key, offset, length)?;
-        let positions = decode_checked_dv(&bytes, self.io.read_interrupt())?;
+        Ok(())
+    }
+
+    fn decode(&self, bytes: &[u8], cardinality: u64) -> Result<RoaringTreemap, StorageError> {
+        let positions = decode_checked_dv(bytes, self.io.read_interrupt())?;
         if positions.len() != cardinality {
             return Err(decode_error(
                 "dv: decoded cardinality differs from the manifest",
@@ -805,8 +860,7 @@ mod tests {
                     Some(trailer_start..size),
                     Some(0..4),
                     Some(footer_start..trailer_start),
-                    Some(48..92),
-                    Some(92..136),
+                    Some(48..136),
                 ];
                 if !skip_file_head {
                     expected.insert(0, None);
@@ -816,6 +870,20 @@ mod tests {
                         .recv_timeout(Duration::from_secs(4))
                         .unwrap()
                         .unwrap();
+                    if expected == Some(48..136) {
+                        let range = request
+                            .headers()
+                            .iter()
+                            .find(|h| h.field.equiv("Range"))
+                            .unwrap()
+                            .value
+                            .as_str()
+                            .to_owned();
+                        if range != "bytes=48-135" {
+                            request.respond(tiny_http::Response::empty(403)).unwrap();
+                            panic!("expected one selected range, received {range}");
+                        }
+                    }
                     EnrolledFixture::respond(request, expected, &bytes);
                 }
                 assert!(server
@@ -826,14 +894,28 @@ mod tests {
             let reader =
                 PuffinDvReader::open(fixture.io.clone(), KEY.into(), size as u64, skip_file_head)
                     .unwrap();
-            assert_eq!(
-                reader.read_dv(TRINO_TARGET, 48, 44, 2).unwrap(),
-                [2, 4].into()
-            );
-            assert_eq!(
-                reader.read_dv(OTHER_TARGET, 92, 44, 2).unwrap(),
-                [2, 4].into()
-            );
+            let mut selected = [(OTHER_TARGET, 92), (TRINO_TARGET, 48)].map(|(target, offset)| {
+                (
+                    DeletionVectorDescriptor {
+                        target,
+                        offset,
+                        file_size: size as u64,
+                        length: 44,
+                        cardinality: 2,
+                    },
+                    target,
+                )
+            });
+            let mut seen = 0;
+            reader
+                .read_selected(&mut selected, |target, expected, positions| {
+                    assert_eq!(target, *expected);
+                    assert_eq!(positions, [2, 4].into());
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, 2);
             responder.join().unwrap();
         }
     }

@@ -113,6 +113,14 @@ lakehouse_row_builder_fill(LakehouseRowBuilder *builder, TupleDesc desc,
 
 	MemoryContextReset(builder->row_cxt);
 	oldcxt = MemoryContextSwitchTo(builder->row_cxt);
+	lakehouse_row_builder_fill_current(builder, desc, row, values, isnull);
+	MemoryContextSwitchTo(oldcxt);
+}
+
+void
+lakehouse_row_builder_fill_current(LakehouseRowBuilder *builder, TupleDesc desc,
+								   uint32 row, Datum *values, bool *isnull)
+{
 	memset(isnull, true, builder->nout * sizeof(bool));
 	for (int column = 0; column < builder->ncolumns; column++)
 	{
@@ -130,5 +138,4 @@ lakehouse_row_builder_fill(LakehouseRowBuilder *builder, TupleDesc desc,
 													builder->cell_text(builder->reader, column, row));
 		lakehouse_row_builder_put(builder, i, value, false, values, isnull);
 	}
-	MemoryContextSwitchTo(oldcxt);
 }

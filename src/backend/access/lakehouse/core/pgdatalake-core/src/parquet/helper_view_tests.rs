@@ -277,7 +277,10 @@ fn projected_default(default: super::Absence, private_key: bool) -> ParquetRows 
             values: vec![CellValue::Int64(8)],
             sequence_number: 1,
         });
-        rows.eq_col_indices.push(vec![1]);
+        rows.eq_col_indices.push(super::equality::Layout {
+            end: 1,
+            indices: Box::new([1]),
+        });
     }
     rows.null_columns = fields.len();
     rows.null_schema = Some(Arc::new(Schema::new(fields)));

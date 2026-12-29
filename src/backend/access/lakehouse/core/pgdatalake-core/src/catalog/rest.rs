@@ -613,11 +613,24 @@ impl RestCatalog {
 
     /// The asynchronous client a batch of concurrent table lookups shares
     /// (`crate::catalog_batch`): the read policy of [`Self::new`], same-origin
-    /// redirects and the same request timeout. A scoped client has no batch.
+    /// redirects and the same request timeout. Scoped imports use a separate client.
     #[cfg(feature = "host-integration")]
     pub(crate) fn batch_client() -> Result<reqwest::Client, RestError> {
         reqwest::Client::builder()
             .redirect(same_origin_redirect_policy())
+            .timeout(CATALOG_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| RestError::Http(e.to_string()))
+    }
+
+    /// IMPORT never enters the planning batch. Use the same transport
+    /// restrictions as `new_scoped_with`, even for concurrently issued reads.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn import_client() -> Result<reqwest::Client, RestError> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
             .timeout(CATALOG_REQUEST_TIMEOUT)
             .build()
             .map_err(|e| RestError::Http(e.to_string()))

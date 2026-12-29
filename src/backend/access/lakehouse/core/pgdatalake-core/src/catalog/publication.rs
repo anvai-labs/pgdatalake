@@ -638,16 +638,28 @@ pub fn newest_snapshot(
     landed: &[i64],
     base: i64,
 ) -> i64 {
-    let main: Vec<i64> = main_ancestry(md)
-        .into_iter()
-        .map(|snapshot| snapshot.snapshot_id)
-        .collect();
-    if landed.iter().any(|id| !main.contains(id)) {
-        return 0;
+    newest_in_ancestry(
+        main_ancestry(md)
+            .into_iter()
+            .map(|snapshot| snapshot.snapshot_id),
+        landed,
+        base,
+    )
+}
+
+fn newest_in_ancestry(ids: impl IntoIterator<Item = i64>, landed: &[i64], base: i64) -> i64 {
+    let mut missing: HashSet<i64> = landed.iter().copied().collect();
+    let mut newest = None;
+    for id in ids {
+        // Even a match on the base must retire a pending carrier.
+        if missing.remove(&id) || id == base {
+            let first = *newest.get_or_insert(id);
+            if missing.is_empty() {
+                return first;
+            }
+        }
     }
-    main.into_iter()
-        .find(|id| *id == base || landed.contains(id))
-        .unwrap_or(0)
+    0
 }
 
 /// How many snapshots in `main`'s ancestry were published from `ledger_id`
@@ -1094,6 +1106,16 @@ mod legacy_marker_tests {
     /// ancestry, never by the numeric order of ids — 43 is newer than 42
     /// and both are newer than 41, whatever their size. A set with a member
     /// that is not in the ancestry has none, whatever the base until now is.
+    #[test]
+    fn newest_requires_every_distinct_carrier_and_stops_when_proven() {
+        let ids = [44, 43, 900, 41]
+            .into_iter()
+            .inspect(|id| assert_ne!(*id, 41));
+        assert_eq!(super::newest_in_ancestry(ids, &[900, 43, 43, 900], 44), 44);
+        assert_eq!(super::newest_in_ancestry([44, 43], &[43, 900], 44), 0);
+        assert_eq!(super::newest_in_ancestry([44, 43], &[], 43), 43);
+    }
+
     #[test]
     fn newest_snapshot_follows_the_ancestry_not_the_ids() {
         let mut md = metadata();

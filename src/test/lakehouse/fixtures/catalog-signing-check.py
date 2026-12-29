@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Barrier, BrokenBarrierError, Thread
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -116,7 +116,8 @@ def origin(objects, answers):
                 elif self.command != "GET" or self.path not in answers:
                     self.send_error(404)
                 else:
-                    self.reply(json.dumps(answers[self.path]).encode())
+                    answer = answers[self.path]
+                    self.reply(json.dumps(answer() if callable(answer) else answer).encode())
             elif self.command not in {"GET", "HEAD"}:
                 self.send_error(405)
             elif self.path in objects:
@@ -261,20 +262,44 @@ def exercise(db, directory):
         reads("bearer", BEARER)
 
         # IMPORT FOREIGN SCHEMA signs its requests too.
-        answers[f"/v1/enrolled/namespaces/{db}/tables"] = {
-            "identifiers": [{"namespace": [db], "name": "events"}]}
-        # the import reads the schema from the catalog's own answer
+        listing = f"/v1/enrolled/namespaces/{db}/tables"
+        more = listing + "?page-token=second"
+        answers[listing] = {"identifiers": [{"namespace": [db], "name": "events"}],
+                            "next-page-token": "second"}
+        answers[more] = {"identifiers": [{"namespace": [db], "name": name}
+                                         for name in ("events", "other", "excluded")]}
         plain = answers[route]
-        answers[route] = dict(plain, metadata=json.loads(objects["/" + anchor.removeprefix("s3://")]))
+        pair = Barrier(2)
+
+        def concurrent_load():
+            try:
+                pair.wait(timeout=5)
+            except BrokenBarrierError:
+                return {}  # no current schema when the loads were serialized
+            return dict(plain, metadata=json.loads(objects["/" + anchor.removeprefix("s3://")]))
+
+        answers[route] = answers[listing + "/other"] = concurrent_load
         expect[0] = signed
         mark = len(seen)
-        sql(db, f'CREATE SCHEMA imported; IMPORT FOREIGN SCHEMA "{db}" FROM SERVER signed_srv INTO imported')
+        sql(db, f'CREATE SCHEMA imported; SET lakehouse.catalog_concurrency = 2; '
+            f'IMPORT FOREIGN SCHEMA "{db}" EXCEPT (excluded) FROM SERVER signed_srv INTO imported')
         made = seen[mark:]
         assert made and all(why is None for _, why in made), made
-        assert f"/v1/enrolled/namespaces/{db}/tables" in {target for target, _ in made}, made
-        assert sql(db, "SELECT count(*) FROM imported.events") == "4"
+        targets = [target for target, _ in made]
+        assert targets.count(route) == targets.count(listing + "/other") == 1, made
+        assert more in targets and listing + "/excluded" not in targets, made
+        assert sql(db, "SELECT string_agg(relname, ',' ORDER BY oid) FROM pg_class "
+                       "WHERE relnamespace = 'imported'::regnamespace AND relkind = 'f'") == "events,other"
         answers[route] = plain
-        del answers[f"/v1/enrolled/namespaces/{db}/tables"]
+        assert sql(db, "SELECT count(*) FROM imported.events") == "4"
+        # A name that vanished after the listing is a load failure. The
+        # import must neither retry it nor treat it as a missing namespace.
+        del answers[listing + "/other"]
+        mark = len(seen)
+        refused(db, f'IMPORT FOREIGN SCHEMA "{db}" LIMIT TO (other) FROM SERVER signed_srv INTO imported',
+                "HV00N", "load_table(other)")
+        assert [path for path, _ in seen[mark:] if path.startswith(listing + "/")] == [listing + "/other"]
+        del answers[listing], answers[more]
         results["import"] = len(made)
 
         # What the validator refuses when an object is made.

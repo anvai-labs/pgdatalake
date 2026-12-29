@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    static POINTER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl FileBatch {
     /// Charge retained buffers, including the backing of a sliced array.
     /// Repeated projections of the same array share one charge.
@@ -57,9 +62,16 @@ impl FileBatch {
             }
         }
         if let Some(view) = &self.view {
+            // Allocation accounting distinguishes capacity. Membership of a
+            // converted view depends on the base pointer alone.
+            let pointers: HashSet<_> = seen
+                .into_iter()
+                .map(|(buffer, _)| buffer.as_ptr().cast_const())
+                .collect();
             let shared = |ptr| {
-                seen.iter()
-                    .any(|(buffer, _)| buffer.as_ptr().cast_const() == ptr)
+                #[cfg(test)]
+                POINTER_PROBES.with(|p| p.set(p.get() + 1));
+                pointers.contains(&ptr)
             };
             let extra = view.charge(shared).ok_or(UnitError::ByteOverflow)?;
             bytes = bytes.checked_add(extra).ok_or(UnitError::ByteOverflow)?;

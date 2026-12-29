@@ -261,25 +261,34 @@ impl File {
 /// Disjoint extents missing from an already verified provider response.
 fn uncovered<T>(
     blocks: &BTreeMap<u64, T>,
-    mut cursor: u64,
+    cursor: u64,
     end: u64,
     length: impl Fn(&T) -> usize,
 ) -> Vec<std::ops::Range<u64>> {
+    gaps(blocks, cursor, end, length).collect()
+}
+
+// The sentinel yields a trailing hole. A reader can stop at the first
+// hole, or the second when deciding whether one conditional GET suffices.
+fn gaps<T, F: Fn(&T) -> usize>(
+    blocks: &BTreeMap<u64, T>,
+    mut cursor: u64,
+    end: u64,
+    length: F,
+) -> impl Iterator<Item = std::ops::Range<u64>> + use<'_, T, F> {
     let first = blocks
         .range(..=cursor)
         .next_back()
         .map_or(cursor, |(&k, _)| k);
-    let mut gaps = Vec::new();
-    for (&offset, block) in blocks.range(first..end) {
-        if cursor < offset {
-            gaps.push(cursor..offset);
-        }
-        cursor = cursor.max(offset + length(block) as u64);
-    }
-    if cursor < end {
-        gaps.push(cursor..end);
-    }
-    gaps
+    blocks
+        .range(first..end)
+        .map(move |(&offset, block)| (offset, length(block) as u64))
+        .chain(std::iter::once((end, 0)))
+        .filter_map(move |(offset, size)| {
+            let gap = (cursor < offset).then_some(cursor..offset);
+            cursor = cursor.max(offset + size);
+            gap
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -831,6 +840,26 @@ fn mismatch() -> StorageError {
     )
 }
 
+struct PartialRange {
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+    gap: std::ops::Range<u64>,
+}
+
+impl PartialRange {
+    fn assemble(mut self, middle: Reply) -> Reply {
+        crate::storage::delivery_record(|d| {
+            d.memory_hits += 1;
+            d.memory_bytes += (self.prefix.len() + self.suffix.len()) as u64;
+        });
+        self.prefix
+            .reserve_exact(middle.0.len() + self.suffix.len());
+        self.prefix.extend_from_slice(&middle.0);
+        self.prefix.extend_from_slice(&self.suffix);
+        (self.prefix, middle.1)
+    }
+}
+
 impl Lease {
     /// Before the first response, no previous handle may serve a hit, unless
     /// a check that counts for a while stands for it (spec 23 §6).
@@ -1016,6 +1045,44 @@ impl Lease {
         None
     }
 
+    // Only after admission and a full miss. Take owned slices while
+    // holding the lock, never across I/O. Bound the extra transient copy
+    // to one spill block and the number of origin requests to one.
+    fn partial(&self, pin: &str, start: u64, size: u64) -> Option<PartialRange> {
+        if !matches!(self.backend, Backend::Local)
+            || size > spill::MAX_BLOCK as u64
+            || !self.may_reuse()
+        {
+            return None;
+        }
+        let mut index = locked(&self.pool);
+        let end = start + size;
+        let gap = {
+            let file = index.files.get(&self.id)?;
+            if file.len != self.len || &*file.tag != pin {
+                return None;
+            }
+            let mut holes = gaps(&file.blocks, start, end, |bytes| bytes.len());
+            let gap = holes.next()?;
+            if gap == (start..end) || holes.next().is_some() {
+                return None;
+            }
+            gap
+        };
+        let mut take = |from, to| {
+            if from == to {
+                Some(Vec::new())
+            } else {
+                index.lookup(&self.id, pin, from, to - from)
+            }
+        };
+        Some(PartialRange {
+            prefix: take(start, gap.start)?,
+            suffix: take(gap.end, end)?,
+            gap,
+        })
+    }
+
     async fn read_pinned(
         &self,
         io: &StorageIo,
@@ -1120,6 +1187,8 @@ impl Lease {
             };
         };
         let mut leader = None;
+        let mut partial = None;
+        let mut offset = start;
         let response = if let Some(response) = first {
             response
         } else {
@@ -1156,11 +1225,22 @@ impl Lease {
                     return Ok(hit);
                 }
             }
-            if self.required.is_some() {
-                self.checked_data(io, key, start, size, pin).await?
+            let wanted = if let Some(parts) = self.partial(pin, start, size) {
+                offset = parts.gap.start;
+                let missing = parts.gap.end - offset;
+                if let Some(hit) = self.cached(pin, offset, missing, || true) {
+                    return Ok(parts.assemble(hit));
+                }
+                partial = Some(parts);
+                missing
             } else {
-                let response = io.fetch_range(key, start, size, Some(pin)).await?;
-                if self.check(&response, size)? != &**pin {
+                size
+            };
+            if self.required.is_some() {
+                self.checked_data(io, key, offset, wanted, pin).await?
+            } else {
+                let response = io.fetch_range(key, offset, wanted, Some(pin)).await?;
+                if self.check(&response, wanted)? != &**pin {
                     return Err(mismatch());
                 }
                 response
@@ -1170,19 +1250,22 @@ impl Lease {
             match &self.backend {
                 #[cfg(feature = "host-integration")]
                 Backend::Instance(client) => {
-                    client.publish(self.id, self.len, pin, start, &response.0);
+                    client.publish(self.id, self.len, pin, offset, &response.0);
                 }
                 Backend::Local => owner::credit_back(ReaderCache::from_pool(&self.pool).publish(
                     self.id,
                     self.len,
                     pin,
-                    start,
+                    offset,
                     &response.0,
                 )),
             }
         }
         drop(leader);
-        Ok(response)
+        Ok(match partial {
+            Some(parts) => parts.assemble(response),
+            None => response,
+        })
     }
 }
 

@@ -9,6 +9,37 @@ amend spec 15 §6.2 and spec 09 (reader statement scope); slice 3 amends
 spec 15 §6.3, spec 09 and spec 21 §6. Evidence classes follow RULES §10;
 every claim below names where it was observed.
 
+## Bounded reuse and release acknowledgments · 2026-12-29
+
+- The byte and metadata stores share an ordered eviction index. Each
+  retained key has one position. Handle teardown removes only its own
+  keys. A hit copies bytes after releasing the mutex. The last holder
+  enqueues the retention receipt even when the cache was destroyed first.
+  The byte settings still limit payload. Track host and index overhead
+  separately when sizing the process.
+- The owner accepts the first release ID and up to 15 following IDs
+  within the existing 512-byte request header. It authenticates the peer
+  once and checks each ID under the same generation and epoch. A completed
+  release, completed replay or wrong holder is terminal for that ID. Stop
+  at a retry. The client retires only the acknowledged prefix. An older
+  owner can acknowledge just the first ID. A lost reply retires nothing.
+  The queue remains visible while the exchange runs.
+- For a pinned local demand up to 8 MiB with one missing interval in RAM,
+  try that interval on disk and then conditionally at the provider. A
+  validated reply can fill the gap. Multiple gaps fall back to one full
+  read. No partial delivery is possible. Full cold coverage is checked
+  before opening files, and each served span is verified in full.
+- Each 256-entry configuration and table-answer cache removes expired
+  entries on pressure, then the least recently used live entry if needed.
+  A hit changes recency alone. It cannot extend validity, bypass a grant
+  check or carry a result into another authority.
+- PostgreSQL schema import filters and deduplicates the completed listing
+  before loading metadata. It uses `lakehouse.catalog_concurrency` and a
+  separate scoped transport with redirects, automatic retries and proxies
+  disabled. The backend polls for interruption during table loads, consumes
+  replies in listing order and drops the outstanding work on failure.
+  The procedure does not share the planning cycle's ordinary client.
+
 ## Cold identity · 2026-12-14
 
 Apply the [generation gate](modules/06e-lake-io-transition.md#generation-evidence)

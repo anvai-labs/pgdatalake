@@ -245,6 +245,46 @@ lakehouse_batch_source_next(LakehouseBatchSource *source)
 	}
 }
 
+bool
+lakehouse_batch_source_find_row(const LakehouseBatchSource *source,
+								uint64 task, uint64 position, uint32 *local)
+{
+	const PgDatalakeRowBatch *batch = &source->batch;
+	uint64		offset;
+	uint64		lo = 0;
+	uint64		hi;
+
+	if (!source->valid || source->task != task || position < batch->start_abs)
+		return false;
+	offset = position - batch->start_abs;
+	if (offset >= batch->rows || offset > PG_UINT32_MAX)
+		return false;
+
+	/* Dense batches need one probe. Live indices are strictly ascending. */
+	hi = batch->live_count;
+	if (offset < hi && batch->live_idx[offset] == offset)
+	{
+		*local = (uint32) offset;
+		return true;
+	}
+	while (lo < hi)
+	{
+		uint64		mid = lo + (hi - lo) / 2;
+		uint32		row = batch->live_idx[mid];
+
+		if (row == offset)
+		{
+			*local = row;
+			return true;
+		}
+		if (row < offset)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return false;
+}
+
 const char *
 lakehouse_batch_source_cell_text(LakehouseBatchSource *source, int column, uint32 row)
 {

@@ -11,6 +11,28 @@
 #endif
 
 #include "lakehouse_tid.h"
+#include "managed_overlay.h"
+
+static void
+check_overlay(void)
+{
+	const int64 visible[] = {1, 4, 8, 9};
+	const int64 rows[] = {11, 5, 7, 19};
+	const int64 overlay[] = {4, 9};
+	const int64 missing[] = {4, 6};
+	const int64 duplicate[] = {4, 4};
+	int64		total = 10;
+
+	assert(lakehouse_add_overlay(visible, rows, 4, overlay, 2, &total) == LAKE_OVERLAY_OK);
+	assert(total == 34);
+	assert(lakehouse_add_overlay(visible, rows, 4, missing, 2, &total) == LAKE_OVERLAY_INVALID);
+	assert(lakehouse_add_overlay(visible, rows, 4, duplicate, 2, &total) == LAKE_OVERLAY_INVALID);
+	assert(total == 34);
+	total = PG_INT64_MAX - 23;
+	assert(lakehouse_add_overlay(visible, rows, 4, overlay, 2, &total) == LAKE_OVERLAY_OVERFLOW);
+	assert(total == PG_INT64_MAX - 23);
+}
+
 
 static void
 check_roundtrip(uint64 task, uint64 row, BlockNumber block, OffsetNumber offset)
@@ -59,6 +81,7 @@ main(void)
 	const uint64 last_block_in_task = MaxBlockNumber % MaxOffsetNumber;
 	const OffsetNumber max_offset = 2048;
 
+	check_overlay();
 	check_roundtrip(0, 0, 0, 1);
 	check_roundtrip(0, 2048, 1, 1);
 	check_roundtrip(1, 0, MaxOffsetNumber, 1);

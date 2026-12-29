@@ -5,12 +5,14 @@
 //! updates ride to the catalog; the client never rewrites metadata.json).
 //! [`crate::manifest::encode`] holds the Avro encoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use uuid::Uuid;
 
 mod merge;
+mod overwrite;
 use merge::MergePolicy;
+pub(crate) use overwrite::{Overwrite, RequiredWindow};
 
 use crate::catalog::metadata::Snapshot;
 pub use crate::manifest::encode::{
@@ -32,7 +34,8 @@ pub fn rewrite_manifest_with_deletes(
     deleted_paths: &[String],
 ) -> Result<(Vec<u8>, usize, usize), StorageError> {
     let mut entries = crate::manifest::parse_manifest(bytes)?;
-    let deleted = mark_manifest_deletions(&mut entries, deleted_paths, None);
+    let paths = deleted_paths.iter().map(String::as_str).collect();
+    let deleted = mark_manifest_deletions(&mut entries, &paths, None);
     let bytes = build_manifest_bytes_entries(&entries)?;
     Ok((bytes, entries.len() - deleted, deleted))
 }
@@ -68,6 +71,18 @@ fn manifest_counts(
             .ok_or_else(|| StorageError::Config("invalid retained manifest counts".into()))?;
     }
     Ok(counts)
+}
+
+fn set_counts(
+    mle: &mut crate::manifest::ManifestListEntry,
+    [existing, added, deleted]: [(i64, i64); 3],
+) {
+    mle.existing_files_count = Some(existing.0);
+    mle.existing_rows_count = Some(existing.1);
+    mle.added_files_count = Some(added.0);
+    mle.added_rows_count = Some(added.1);
+    mle.deleted_files_count = Some(deleted.0);
+    mle.deleted_rows_count = Some(deleted.1);
 }
 
 /// The value of an entry's field, with the union around it taken off.
@@ -132,7 +147,7 @@ fn count_manifest_bytes(bytes: &[u8]) -> Result<[(i64, i64); 3], StorageError> {
 /// commit context, so only the snapshot writer stamps the deletion ID.
 fn mark_manifest_deletions(
     entries: &mut Vec<crate::manifest::ManifestEntry>,
-    deleted_paths: &[String],
+    deleted_paths: &HashSet<&str>,
     deletion_snapshot: Option<i64>,
 ) -> usize {
     use crate::manifest::{DataContent, ManifestEntryStatus as Status};
@@ -142,7 +157,7 @@ fn mark_manifest_deletions(
         if e.data_file.content != DataContent::Data {
             continue;
         }
-        if deleted_paths.contains(&e.data_file.file_path) {
+        if deleted_paths.contains(e.data_file.file_path.as_str()) {
             e.status = Status::Deleted;
             if let Some(id) = deletion_snapshot {
                 e.snapshot_id = id;
@@ -198,7 +213,7 @@ pub fn write_snapshot(
     new_files: &[NewDataFile],
     params: SnapshotParams,
 ) -> Result<WrittenSnapshot, StorageError> {
-    write_snapshot_impl(io, location, new_files, params, None, None)
+    write_snapshot_impl(io, location, new_files, params, None, None, None)
 }
 
 pub(crate) fn write_table_snapshot(
@@ -208,6 +223,7 @@ pub(crate) fn write_table_snapshot(
     params: SnapshotParams,
     base: &crate::catalog::metadata::TableMetadata,
     limit: Option<u64>,
+    overwrite: Option<Overwrite<'_>>,
 ) -> Result<WrittenSnapshot, StorageError> {
     let schema = base
         .current_schema()
@@ -233,6 +249,7 @@ pub(crate) fn write_table_snapshot(
         params,
         limit,
         Some((header, policy)),
+        overwrite,
     )
 }
 
@@ -243,6 +260,7 @@ fn write_snapshot_impl(
     params: SnapshotParams,
     manifest_list_max_bytes: Option<u64>,
     table: Option<(ManifestHeader<'_>, MergePolicy)>,
+    overwrite: Option<Overwrite<'_>>,
 ) -> Result<WrittenSnapshot, StorageError> {
     use crate::catalog::metadata::{FormatVersion, PartitionSpec};
     use crate::manifest::{ManifestEntryStatus as Status, ManifestReadProfile};
@@ -293,22 +311,39 @@ fn write_snapshot_impl(
     // never applies cross-manifest deletions, so a DELETED entry in the
     // NEW manifest would resurrect the overwritten file for independent
     // readers (caught live in the slice-28 acceptance run).
-    let mut carried = carried_manifests;
+    let Overwrite {
+        deleted: del_paths,
+        unchanged,
+        list: mut carried,
+        bodies,
+    } = overwrite.unwrap_or_else(|| Overwrite {
+        list: carried_manifests,
+        ..Overwrite::new(&deleted_files)
+    });
     let mut rewritten_manifests = 0usize;
     if !deleted_files.is_empty() {
         let loc_prefix = format!("{loc}/");
-        let del_paths: Vec<String> = deleted_files.iter().map(|d| d.file_path.clone()).collect();
         let mut rewritten = Vec::with_capacity(carried.len());
-        for mut mle in carried {
+        for (ordinal, mut mle) in carried.into_iter().enumerate() {
             let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
                 StorageError::Config(format!(
                     "overwrite commit: carried manifest {} is outside the table location",
                     mle.manifest_path
                 ))
             })?;
-            let bytes = io.get_bytes(&keyed(rel.to_string()))?;
+            if unchanged.get(ordinal) == Some(&true) {
+                rewritten.push(mle);
+                continue;
+            }
+            let fetched;
+            let bytes = if let Some(bytes) = bodies.get(&mle.manifest_path) {
+                bytes
+            } else {
+                fetched = io.get_bytes(&keyed(rel.to_string()))?;
+                &fetched
+            };
             let (mut entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
-                &bytes,
+                bytes,
                 &mle,
                 &PartitionSpec {
                     spec_id: mle.partition_spec_id,
@@ -322,12 +357,7 @@ fn write_snapshot_impl(
             let deleted_count =
                 mark_manifest_deletions(&mut entries, &del_paths, Some(snapshot_id));
             if deleted_count == 0 {
-                mle.existing_files_count = Some(existing.0);
-                mle.existing_rows_count = Some(existing.1);
-                mle.added_files_count = Some(added.0);
-                mle.added_rows_count = Some(added.1);
-                mle.deleted_files_count = Some(deleted.0);
-                mle.deleted_rows_count = Some(deleted.1);
+                set_counts(&mut mle, [existing, added, deleted]);
                 rewritten.push(mle);
                 continue;
             }
@@ -427,13 +457,7 @@ fn write_snapshot_impl(
                         mle.manifest_path
                     ))
                 })?;
-            let [existing, added, deleted] = counted;
-            mle.existing_files_count = Some(existing.0);
-            mle.existing_rows_count = Some(existing.1);
-            mle.added_files_count = Some(added.0);
-            mle.added_rows_count = Some(added.1);
-            mle.deleted_files_count = Some(deleted.0);
-            mle.deleted_rows_count = Some(deleted.1);
+            set_counts(mle, counted);
         }
     }
 
@@ -442,6 +466,7 @@ fn write_snapshot_impl(
     let mut merged = None;
     if let Some((header, policy)) = table {
         let target = merge::Target {
+            bodies: Some(&bodies),
             location: &loc,
             key_prefix: &key_prefix,
             snapshot_id,

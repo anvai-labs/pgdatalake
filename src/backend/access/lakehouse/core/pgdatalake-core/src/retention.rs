@@ -11,7 +11,7 @@
 //!
 //! A host capability: the Reader build does not carry it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anvai_io_contracts::metadata::{PartitionSpec, TableMetadata};
 
@@ -140,48 +140,91 @@ struct StatisticsFile {
     statistics_path: String,
 }
 
-/// Refuse a manifest that is not what its list entry declares: another
-/// length, or fewer entries of a status than the list counts. An Avro
-/// container cut at a block boundary still parses, so a short body would
-/// otherwise read as a manifest with fewer files.
-///
-/// More entries than declared are accepted: before pull request 618 (2026-12-24) this
-/// repository's writer stored a count it did not know as zero when an
-/// append carried a manifest forward. Lists from before keep that zero,
-/// and a zero it made up cannot be told from a true one.
-/// The length it carries is exact, so a cut body is still refused.
-fn check_declared(
-    entry: &ManifestListEntry,
+/// Per-walk observations, independent of what the first list claimed.
+/// Repeated references must agree on the context used to decode the body.
+struct ManifestFacts {
     bytes: usize,
-    statuses: impl Iterator<Item = ManifestEntryStatus>,
-) -> Result<(), StorageError> {
-    let differs = |what: &str| {
-        refuse(format!(
-            "manifest {} does not hold the {what} its manifest list declares",
-            entry.manifest_path
-        ))
-    };
-    if i64::try_from(bytes).ok() != Some(entry.manifest_length) {
-        return Err(differs("length"));
-    }
-    let (mut added, mut existing, mut deleted) = (0i64, 0i64, 0i64);
-    for status in statuses {
-        match status {
-            ManifestEntryStatus::Added => added += 1,
-            ManifestEntryStatus::Existing => existing += 1,
-            ManifestEntryStatus::Deleted => deleted += 1,
+    counts: [i64; 3],
+    spec: i32,
+    content: i32,
+    sequence: Option<i64>,
+    added_by: i64,
+}
+
+impl ManifestFacts {
+    fn observe(
+        entry: &ManifestListEntry,
+        bytes: usize,
+        statuses: impl Iterator<Item = ManifestEntryStatus>,
+    ) -> Self {
+        let mut counts = [0; 3];
+        for status in statuses {
+            counts[status as usize] += 1;
+        }
+        Self {
+            bytes,
+            counts,
+            spec: entry.partition_spec_id,
+            content: entry.content.unwrap_or(0),
+            sequence: entry.sequence_number,
+            added_by: entry.added_snapshot_id,
         }
     }
-    for (declared, found, what) in [
-        (entry.added_files_count, added, "added files"),
-        (entry.existing_files_count, existing, "existing files"),
-        (entry.deleted_files_count, deleted, "deleted files"),
-    ] {
-        if declared.is_some_and(|count| found < count) {
-            return Err(differs(what));
+
+    /// An Avro body cut between blocks can still parse. Require the exact
+    /// length and at least the declared count for each status. Older lists
+    /// from before #618 recorded unknown counts as zero.
+    fn check(
+        &mut self,
+        entry: &ManifestListEntry,
+        strict_sequence: bool,
+    ) -> Result<(), StorageError> {
+        let differs = |what: &str| {
+            refuse(format!(
+                "manifest {} does not hold the {what} its manifest list declares",
+                entry.manifest_path
+            ))
+        };
+        if i64::try_from(self.bytes).ok() != Some(entry.manifest_length) {
+            return Err(differs("length"));
         }
+        if self.spec != entry.partition_spec_id
+            || self.content != entry.content.unwrap_or(0)
+            || (strict_sequence && self.sequence != entry.sequence_number)
+            || self
+                .sequence
+                .zip(entry.sequence_number)
+                .is_some_and(|(a, b)| a != b)
+            || self.added_by != entry.added_snapshot_id
+        {
+            return Err(differs("decoding context"));
+        }
+        // Legacy lists may omit the sequence. Keep the first explicit
+        // value so a missing declaration cannot hide a later contradiction.
+        self.sequence = self.sequence.or(entry.sequence_number);
+        for (declared, status, what) in [
+            (
+                entry.added_files_count,
+                ManifestEntryStatus::Added,
+                "added files",
+            ),
+            (
+                entry.existing_files_count,
+                ManifestEntryStatus::Existing,
+                "existing files",
+            ),
+            (
+                entry.deleted_files_count,
+                ManifestEntryStatus::Deleted,
+                "deleted files",
+            ),
+        ] {
+            if declared.is_some_and(|count| self.counts[status as usize] < count) {
+                return Err(differs(what));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Walk the metadata at `metadata_location`: the metadata file itself, the
@@ -248,14 +291,17 @@ pub fn reachable_objects(
         fields: Vec::new(),
     };
     let reader = ManifestReadProfile::new(metadata.format_version, false);
+    let strict_sequence = metadata.format_version == crate::catalog::metadata::FormatVersion::V3;
     let mut manifest_lists = BTreeSet::new();
-    let mut manifests = BTreeSet::new();
+    let mut manifests = BTreeMap::<String, ManifestFacts>::new();
     for snapshot in &metadata.snapshots {
         if !manifest_lists.insert(keep(&snapshot.manifest_list)?) {
             continue;
         }
         for entry in reader.list(&fetch(&snapshot.manifest_list)?)? {
-            if !manifests.insert(keep(&entry.manifest_path)?) {
+            let path = keep(&entry.manifest_path)?;
+            if let Some(facts) = manifests.get_mut(&path) {
+                facts.check(&entry, strict_sequence)?;
                 continue;
             }
             let spec = match metadata.partition_spec(entry.partition_spec_id) {
@@ -272,7 +318,10 @@ pub fn reachable_objects(
             };
             let bytes = fetch(&entry.manifest_path)?;
             let (files, _) = reader.entries(&bytes, &entry, spec)?;
-            check_declared(&entry, bytes.len(), files.iter().map(|file| file.status))?;
+            let mut facts =
+                ManifestFacts::observe(&entry, bytes.len(), files.iter().map(|file| file.status));
+            facts.check(&entry, strict_sequence)?;
+            manifests.insert(path, facts);
             for file in &files {
                 keep(&file.data_file.file_path)?;
             }
@@ -622,6 +671,64 @@ mod tests {
         "metadata/v1.metadata.json",
         "metadata/v2.metadata.json",
     ];
+
+    #[test]
+    fn shared_manifest_checks_every_declaration() {
+        for bad_first in [true, false] {
+            for change in [
+                "length", "added", "existing", "deleted", "spec", "content", "sequence", "snapshot",
+            ] {
+                let mut declared = manifests();
+                let (metadata, mut objects) = assemble(&declared);
+                let entry = &mut declared[0].0;
+                match change {
+                    "length" => entry.manifest_length += 1,
+                    "added" => entry.added_files_count = Some(3),
+                    "existing" => entry.existing_files_count = Some(1),
+                    "deleted" => entry.deleted_files_count = Some(1),
+                    "spec" => entry.partition_spec_id = 99,
+                    "sequence" => entry.sequence_number = Some(3),
+                    "snapshot" => entry.added_snapshot_id = 1,
+                    _ => entry.content = Some(1),
+                }
+                let (_, mut changed) = assemble(&declared);
+                let key = uri(if bad_first {
+                    "metadata/snap-1.avro"
+                } else {
+                    "metadata/snap-2.avro"
+                });
+                objects.insert(key.clone(), changed.remove(&key).unwrap());
+                let (answer, fetched) = walk(&metadata, &objects);
+                assert!(answer.is_err(), "accepted {change}, bad_first={bad_first}");
+                assert!(
+                    fetched
+                        .iter()
+                        .filter(|k| **k == uri("metadata/m1.avro"))
+                        .count()
+                        <= 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_manifest_checks_actual_counts_instead_of_other_declarations() {
+        let mut declared = manifests();
+        let (metadata, mut objects) = assemble(&declared);
+        declared[0].0.added_files_count = Some(0);
+        let (_, mut changed) = assemble(&declared);
+        let key = uri("metadata/snap-1.avro");
+        objects.insert(key.clone(), changed.remove(&key).unwrap());
+        let (answer, fetched) = walk(&metadata, &objects);
+        assert_eq!(answer.unwrap().manifests, 3);
+        assert_eq!(
+            fetched
+                .iter()
+                .filter(|k| **k == uri("metadata/m1.avro"))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn reaches_every_object_of_every_snapshot_and_fetches_each_once() {

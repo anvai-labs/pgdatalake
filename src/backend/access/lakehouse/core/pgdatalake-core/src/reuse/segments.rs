@@ -5,8 +5,9 @@
 //! ever removed. Limits are ceilings: the last gigabyte of a mount is never
 //! taken, and a write that cannot proceed warns instead of failing a read.
 
+use std::cmp::Reverse;
 use std::collections::btree_map;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1137,6 +1138,50 @@ impl Store {
         matches!(self.mounts[mount].state, State::Active | State::NoRoom)
     }
 
+    // One candidate per readable segment. Heap ties follow the object's
+    // original segment order, including overlapping failover spans. A jump
+    // past another candidate invalidates its predecessor, so seek it again
+    // before deciding which segment wins at this cursor. The store cannot
+    // change between preflight and reading a successful plan.
+    fn read_plan(&self, object: &Object, mut cursor: u64, end: u64) -> Option<Vec<usize>> {
+        let ready = |index: usize, at: u64| {
+            let segment = self.segments.get(&object.segments[index])?;
+            if !self.readable(segment.mount) || at >= end {
+                return None;
+            }
+            let spans = &segment.spans;
+            if let Some((&start, span)) = spans.range(..=at).next_back() {
+                if start + u64::from(span.size) > at {
+                    return Some(Reverse((at, index)));
+                }
+            }
+            spans
+                .range(at..end)
+                .next()
+                .map(|(&offset, _)| Reverse((offset, index)))
+        };
+        let mut heap: BinaryHeap<_> = (0..object.segments.len())
+            .filter_map(|i| ready(i, cursor))
+            .collect();
+        let mut plan = Vec::new();
+        while cursor < end {
+            let Reverse((at, index)) = heap.pop()?;
+            if at > cursor {
+                return None;
+            }
+            if at == cursor {
+                let segment = self.segments.get(&object.segments[index])?;
+                let (&offset, span) = segment.spans.range(..=cursor).next_back()?;
+                cursor = offset + u64::from(span.size);
+                plan.push(index);
+            }
+            if let Some(next) = ready(index, cursor) {
+                heap.push(next);
+            }
+        }
+        Some(plan)
+    }
+
     pub(super) fn lookup(&mut self, id: &Id, tag: &str, start: u64, size: u64) -> Option<Vec<u8>> {
         let end = start.checked_add(size)?;
         let object = self.objects.get(id)?;
@@ -1144,73 +1189,60 @@ impl Store {
             return None;
         }
         let object_len = object.len;
-        let keys = object.segments.clone();
-        let mut result = Vec::with_capacity(size as usize);
+        let plan = self.read_plan(object, start, end)?;
+        let mut result = Vec::with_capacity(usize::try_from(size).ok()?);
         let mut used = Vec::new();
         let mut opened = None;
         let mut cursor = start;
-        'walk: while cursor < end {
-            for key in &keys {
-                let Some(segment) = self.segments.get(key) else {
-                    continue;
-                };
-                if !self.readable(segment.mount) {
-                    continue;
+        for index in plan {
+            let key = object.segments[index];
+            let segment = self.segments.get(&key)?;
+            let (offset, span) = segment.spans.range(..=cursor).next_back()?;
+            let (position, len, hash) = (span.position, span.size, span.hash);
+            let (offset, mount) = (*offset, segment.mount);
+            let stop = end.min(offset + u64::from(len));
+            let read = (|| {
+                // Consecutive spans within a segment share a descriptor
+                // for this lookup. File ownership still ends at the call.
+                if opened
+                    .as_ref()
+                    .is_none_or(|(opened_key, _)| *opened_key != key)
+                {
+                    let directory = self.open_home(mount)?;
+                    let file = relative_file(&directory, &segment.path, false, false)?;
+                    opened = Some((key, file));
                 }
-                let Some((offset, span)) = segment.spans.range(..=cursor).next_back() else {
-                    continue;
-                };
-                let (position, len, hash) = (span.position, span.size, span.hash);
-                let (offset, mount) = (*offset, segment.mount);
-                if offset + u64::from(len) <= cursor {
-                    continue;
+                let (_, file) = opened.as_mut().expect("segment file opened");
+                let len = len as usize;
+                let requested = (cursor - offset) as usize..(stop - offset) as usize;
+                read_span(
+                    file,
+                    position,
+                    len,
+                    requested,
+                    span_context(id, object_len, tag, offset, len),
+                    &mut result,
+                )
+            })();
+            match read {
+                Ok(read) if read.as_ref() == hash => {}
+                Ok(_) => {
+                    self.corrupt(&key, "a span failed its checksum");
+                    return None;
                 }
-                let stop = end.min(offset + u64::from(len));
-                let read = (|| {
-                    // Consecutive spans within a segment share a descriptor
-                    // for this lookup. File ownership still ends at the call.
-                    if opened
-                        .as_ref()
-                        .is_none_or(|(opened_key, _)| opened_key != key)
-                    {
-                        let directory = self.open_home(mount)?;
-                        let file = relative_file(&directory, &segment.path, false, false)?;
-                        opened = Some((*key, file));
-                    }
-                    let (_, file) = opened.as_mut().expect("segment file opened");
-                    let len = len as usize;
-                    let requested = (cursor - offset) as usize..(stop - offset) as usize;
-                    read_span(
-                        file,
-                        position,
-                        len,
-                        requested,
-                        span_context(id, object_len, tag, offset, len),
-                        &mut result,
-                    )
-                })();
-                match read {
-                    Ok(read) if read.as_ref() == hash => {}
-                    Ok(_) => {
-                        self.corrupt(key, "a span failed its checksum");
-                        return None;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        self.corrupt(key, "a segment file is gone");
-                        return None;
-                    }
-                    Err(error) => {
-                        self.io_error(mount, &error);
-                        return None;
-                    }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.corrupt(&key, "a segment file is gone");
+                    return None;
                 }
-                cursor = stop;
-                if used.last() != Some(key) {
-                    used.push(*key);
+                Err(error) => {
+                    self.io_error(mount, &error);
+                    return None;
                 }
-                continue 'walk;
             }
-            return None;
+            cursor = stop;
+            if used.last() != Some(&key) {
+                used.push(key);
+            }
         }
         for key in used {
             self.touch(&key);
@@ -2900,6 +2932,29 @@ mod tests {
         assert!(!path(&a, 1, 0).exists());
         assert!(store.lookup(&id(2), &tag(), 0, 64).is_some());
         assert!(drain(&mut store).iter().any(|w| w.contains("checksum")));
+    }
+
+    #[test]
+    fn a_late_hole_skips_even_the_first_segment_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _) = two(tmp.path());
+        let space = Arc::new(FakeSpace::default());
+        let mut store = open(&[(&a, Limit::Whole)], space);
+        let mut blocks = spaced(1, 300);
+        blocks.blocks.remove(&298);
+        store.spill(id(1), &blocks);
+        let first = path(&a, 1, 0);
+        let mut file = OpenOptions::new().write(true).open(&first).unwrap();
+        file.seek(SeekFrom::Start(HEADER as u64)).unwrap();
+        file.write_all(&[9]).unwrap();
+        drop(file);
+        assert!(store.lookup(&id(1), &tag(), 0, 300).is_none());
+        assert!(
+            first.exists(),
+            "read the corrupt prefix before finding a later gap"
+        );
+        assert!(store.lookup(&id(1), &tag(), 0, 298).is_none());
+        assert!(!first.exists(), "a covered lookup still verifies the span");
     }
 
     #[test]

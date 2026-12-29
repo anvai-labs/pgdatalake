@@ -113,6 +113,10 @@ extern bool lakehouse_batch_source_next(LakehouseBatchSource *source);
 extern void lakehouse_batch_source_add_opens(LakehouseBatchSource *source,
 											 const LakehouseBatchOpens *added);
 
+/* Look up a physical row without advancing or borrowing past this batch. */
+extern bool lakehouse_batch_source_find_row(const LakehouseBatchSource *source,
+											uint64 task, uint64 position, uint32 *local);
+
 /* A live cell of the current batch as text, valid until the next call. */
 extern const char *lakehouse_batch_source_cell_text(LakehouseBatchSource *source,
 													int column, uint32 row);

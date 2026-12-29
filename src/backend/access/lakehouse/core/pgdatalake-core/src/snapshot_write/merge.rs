@@ -102,6 +102,7 @@ impl MergePolicy {
 /// What the snapshot under construction is.
 #[derive(Clone, Copy)]
 pub(super) struct Target<'a> {
+    pub(super) bodies: Option<&'a super::overwrite::Bodies>,
     pub(super) location: &'a str,
     pub(super) key_prefix: &'a str,
     pub(super) snapshot_id: i64,
@@ -123,6 +124,48 @@ impl Target<'_> {
     fn object(&self, manifest: &ManifestListEntry) -> Option<(String, u64)> {
         let length = u64::try_from(manifest.manifest_length).ok()?;
         Some((self.key(&manifest.manifest_path)?, length))
+    }
+
+    /// Preserve the caller's slot order, deadline and declared byte limit.
+    /// An unanswered optional read leaves the original manifest in place.
+    fn read<T>(
+        &self,
+        io: &StorageIo,
+        carried: &[ManifestListEntry],
+        indices: &[usize],
+        end: Instant,
+        decode: impl Fn(&[u8], &ManifestListEntry) -> T,
+    ) -> Result<Vec<Option<T>>, StorageError> {
+        let mut answers: Vec<_> = indices.iter().map(|_| None).collect();
+        let mut slots = Vec::new();
+        let mut objects = Vec::new();
+        for (slot, &index) in indices.iter().enumerate() {
+            if Instant::now() >= end {
+                break;
+            }
+            let item = &carried[index];
+            let Some(object) = self.object(item) else {
+                continue;
+            };
+            if let Some(bytes) = self.bodies.and_then(|b| b.get(&item.manifest_path)) {
+                if bytes.len() as u64 <= object.1 {
+                    answers[slot] = Some(decode(bytes, item));
+                }
+            } else {
+                slots.push(slot);
+                objects.push(object);
+            }
+        }
+        if !objects.is_empty() {
+            let left = end.saturating_duration_since(Instant::now());
+            let fetched = io.read_many(&objects, READ_WIDTH, left, |n, bytes| {
+                decode(&bytes, &carried[indices[slots[n]]])
+            })?;
+            for (slot, answer) in slots.into_iter().zip(fetched) {
+                answers[slot] = answer;
+            }
+        }
+        Ok(answers)
     }
 
     /// A manifest of data files of the current spec inside the table, that
@@ -173,7 +216,7 @@ fn survivors(bytes: &[u8], manifest: &ManifestListEntry) -> Option<Vec<ManifestE
         // file that a tombstone hides for one added again.
         entry.file_sequence_number = entry.file_sequence_number.filter(|n| *n <= own);
     }
-    mark_manifest_deletions(&mut entries, &[], None);
+    mark_manifest_deletions(&mut entries, &std::collections::HashSet::new(), None);
     Some(entries)
 }
 
@@ -226,7 +269,7 @@ fn retire_dead(
     target: Target<'_>,
     end: Instant,
 ) -> Result<(), StorageError> {
-    let (at, objects): (Vec<usize>, Vec<_>) = carried
+    let at: Vec<usize> = carried
         .iter()
         .enumerate()
         .filter(|(_, m)| {
@@ -234,12 +277,11 @@ fn retire_dead(
                 && m.existing_files_count == Some(0)
                 && m.added_snapshot_id != target.snapshot_id
         })
-        .filter_map(|(i, m)| Some((i, target.object(m)?)))
+        .filter_map(|(i, m)| target.object(m).map(|_| i))
         .take(BATCH_MAX)
-        .unzip();
-    let left = end.saturating_duration_since(Instant::now());
-    let spent = io.read_many(&objects, READ_WIDTH, left, |n, bytes| {
-        is_spent(bytes, &carried[at[n]]).unwrap_or(false)
+        .collect();
+    let spent = target.read(io, carried, &at, end, |bytes, item| {
+        is_spent(bytes, item).unwrap_or(false)
     })?;
     let spent: BTreeSet<usize> = at
         .into_iter()
@@ -316,14 +358,7 @@ fn merge_one_batch(
             break batch;
         }
         reads += missing.len();
-        let objects: Vec<_> = missing
-            .iter()
-            .filter_map(|&i| target.object(&carried[i]))
-            .collect();
-        let left = end.saturating_duration_since(Instant::now());
-        let answers = io.read_many(&objects, READ_WIDTH, left, |n, bytes| {
-            survivors(bytes, &carried[missing[n]])
-        })?;
+        let answers = target.read(io, carried, &missing, end, survivors)?;
         for (i, answer) in missing.into_iter().zip(answers) {
             if let Some(entries) = answer.flatten() {
                 read.insert(i, entries);

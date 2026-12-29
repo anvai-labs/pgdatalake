@@ -975,3 +975,43 @@ mod provider_ancestry {
         assert_eq!(bounded.pins().last(), Some(&2));
     }
 }
+
+#[test]
+fn shared_membership_prefixes_visit_each_id_at_most_twice() {
+    let scope = lineage();
+    let ids: Vec<i64> = (1..=128).rev().collect();
+    let chain: Vec<_> = (0..=ids.len())
+        .rev()
+        .map(|n| ManagedPinCandidate {
+            scope: &scope,
+            pin: i64::try_from(n).unwrap() + 1,
+            membership: PinMembership::Complete(&ids[..n]),
+        })
+        .collect();
+    let mut visible: Vec<_> = ids[..40].iter().copied().map(retained).collect();
+    visible[30].payload_retained = false;
+    visible.extend([retained(1000), retained(900)]);
+    MEMBER_VISITS.set(0);
+    let cut = select_compatible_pin(&scope, &chain, &visible).unwrap();
+    assert_eq!(cut.pin, 41);
+    assert_eq!(cut.overlay_segment_ids, [900, 1000]);
+    let visits = MEMBER_VISITS.get();
+    assert!(visits <= 2 * ids.len(), "{visits} visits");
+
+    // A pending head has its own backing store, possibly in another order.
+    let mut pending = ids.clone();
+    pending.sort_unstable();
+    let mut candidates = chain.clone();
+    candidates[0].membership = PinMembership::Complete(&pending);
+    assert_eq!(
+        select_compatible_pin(&scope, &candidates, &visible),
+        Ok(cut)
+    );
+    candidates[60].membership = PinMembership::Expired;
+    candidates[61].membership = PinMembership::Unknown;
+    candidates.swap(95, 96);
+    assert_eq!(
+        select_compatible_pin(&scope, &candidates, &visible),
+        Err(ManagedReadError::InvalidProof)
+    );
+}

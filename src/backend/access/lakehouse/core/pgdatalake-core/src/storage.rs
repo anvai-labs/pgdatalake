@@ -1472,7 +1472,7 @@ impl StorageIo {
         objects: &[(String, u64)],
         width: usize,
         budget: std::time::Duration,
-        take: impl Fn(usize, &[u8]) -> T,
+        take: impl Fn(usize, Vec<u8>) -> T,
     ) -> Result<Vec<Option<T>>, StorageError> {
         use futures_util::StreamExt;
         let mut answers: Vec<Option<T>> = objects.iter().map(|_| None).collect();
@@ -1497,7 +1497,7 @@ impl StorageIo {
                             |chunk| bytes.extend_from_slice(chunk),
                         )
                         .await;
-                    (i, read.map(|()| take(i, &bytes)))
+                    (i, read.map(|()| take(i, bytes)))
                 })
                 .buffer_unordered(width);
             let mut reads = std::pin::pin!(reads);

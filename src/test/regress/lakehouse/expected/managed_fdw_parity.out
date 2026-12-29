@@ -33,6 +33,34 @@ SELECT count(*), sum(val) FROM parity_staged;
     10 | 550
 (1 row)
 
+-- A parent row survives repeated savepoint aborts. The discarded text
+-- must leave the writer context even though the transaction stays open.
+BEGIN;
+INSERT INTO parity_staged VALUES (11, 'parent', 110);
+SAVEPOINT discard_rows;
+INSERT INTO parity_staged VALUES (13, 'discard outer', 130);
+SAVEPOINT inner_rows;
+INSERT INTO parity_staged SELECT i, repeat('x', 32768), NULL FROM generate_series(1, 130) i;
+RELEASE SAVEPOINT inner_rows;
+INSERT INTO parity_staged VALUES (14, 'discard after release', 140);
+ROLLBACK TO discard_rows;
+INSERT INTO parity_staged SELECT i, repeat('y', 32768), NULL FROM generate_series(1, 130) i;
+ROLLBACK TO discard_rows;
+SELECT count(*) = 2 AND sum(used_bytes) < 1048576 AS reclaimed
+FROM pg_backend_memory_contexts WHERE name IN ('lakehouse managed write', 'lakehouse staged values');
+ reclaimed 
+-----------
+ t
+(1 row)
+
+INSERT INTO parity_staged VALUES (12, NULL, 120);
+SELECT count(*) = 12 AND sum(val) = 780 AS intact FROM parity_staged;
+ intact 
+--------
+ t
+(1 row)
+
+ROLLBACK;
 -- Slice 1: ANALYZE populates pg_class.reltuples/relpages and pg_stats
 ANALYZE parity_staged;
 SELECT relpages > 0 AS has_pages, reltuples = 10 AS exact_tuples

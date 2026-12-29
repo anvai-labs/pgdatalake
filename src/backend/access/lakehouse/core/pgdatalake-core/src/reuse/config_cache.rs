@@ -20,7 +20,9 @@
 //! PostgreSQL is the backend's: a parallel worker starts with none, and a
 //! reader that asks from several threads keeps one memory per thread.
 
+use crate::cache::recency::RecencyMap;
 use std::cell::{Cell, RefCell};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -32,8 +34,7 @@ thread_local! {
     /// crate's own tests start from it.
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     /// What was learned, by statement key, and when.
-    static KEPT: RefCell<BTreeMap<[u8; 32], (Instant, CatalogConfig)>> =
-        const { RefCell::new(BTreeMap::new()) };
+    static KEPT: RefCell<RecencyMap<[u8; 32], (Instant, CatalogConfig)>> = RefCell::default();
     /// The host may shorten the lifetime up to [`MAX_AGE`].
     static AGE: Cell<Duration> = const { Cell::new(MAX_AGE) };
 }
@@ -44,9 +45,7 @@ thread_local! {
 /// with the old ones.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(600);
 
-/// The most catalogs one thread keeps a configuration for. Past it, all are
-/// dropped together before the new one is kept: a backend that reaches it
-/// has changed catalogs more often than any plan does.
+/// The most catalog configurations per thread. Evict expired entries first.
 const CAPACITY: usize = 256;
 
 /// Keys whose presence in a configuration response means the catalog sends
@@ -114,7 +113,7 @@ pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
     let age = AGE.with(Cell::get);
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
-        match kept.get(key) {
+        match kept.access(key) {
             Some((at, config)) if at.elapsed() < age => Some(config.clone()),
             Some(_) => {
                 kept.remove(key);
@@ -133,8 +132,8 @@ pub(crate) fn kept_at(key: &[u8; 32]) -> Option<Instant> {
     }
     let age = AGE.with(Cell::get);
     KEPT.with(|kept| {
-        kept.borrow()
-            .get(key)
+        kept.borrow_mut()
+            .get_mut(key)
             .map(|(at, _)| *at)
             .filter(|at| at.elapsed() < age)
     })
@@ -147,10 +146,9 @@ pub(crate) fn remember(key: [u8; 32], config: CatalogConfig) {
     }
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
-        if kept.len() >= CAPACITY && !kept.contains_key(&key) {
-            kept.clear();
-        }
-        kept.insert(key, (Instant::now(), config));
+        let age = AGE.with(Cell::get);
+        kept.make_room(&key, CAPACITY, |(at, _)| at.elapsed() < age);
+        kept.insert(key.into(), (Instant::now(), config));
     });
 }
 
