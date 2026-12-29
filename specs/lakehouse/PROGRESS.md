@@ -29,6 +29,12 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-29 UTC · The [Reader helper tests][names06p] account for
+the Parquet logical name vector through pruning. Remaining schema,
+plan and decoder allocations keep real budgeted helpers disabled.
+
+[names06p]: modules/06m-scan-helpers.md#fund-the-logical-name-vector
+
 2026-12-29 UTC · The [ScanUnit version rule][version] requires
 the requested version on both the qualified artifact and the loaded
 executor for the same profile. This is a design decision only.

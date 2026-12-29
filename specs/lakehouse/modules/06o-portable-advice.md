@@ -161,6 +161,13 @@ checks change no host planning decisions or 08d gates.
 
 [v06o]: 06h-lake-io-frame.md#scanunit-execution-versions
 
+**2026-12-29 · Reader helper memory.** The [logical names][names06o]
+used for row-group pruning now draw on a funded helper's local
+execution credit. These tests change no 06l scan facts, preferences,
+host scheduling or 08d gates. Real budgeted helpers stay disabled.
+
+[names06o]: 06m-scan-helpers.md#fund-the-logical-name-vector
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require
