@@ -59,7 +59,7 @@ pairs or samples must fail with exit code 2 and leave no receipt.
 Check the option and rejected value in the error. Python versions
 can differ in whether they quote the value.
 
-**Pipeline map (2026-12-14)**
+**Pipeline map (2026-12-29)**
 
 ```text
 push to any branch  -> contract-smoke (source list, sync tests and contract vectors)
@@ -67,7 +67,7 @@ PR to either tier   -> sentinel
                     -> changes -> rust-checks
                                -> macos-core
                                -> aws-storage-contract -+
-                               -> fork-tests -----------+-> build-and-test
+                               -> fork-tests (2 lanes) -+-> build-and-test
                                -> stock-tests ----------+
                                -> stock-pg18-tests -----+
                                -> stock-pg17-tests -----+
@@ -169,27 +169,34 @@ process. Run doctests separately with Cargo.
 The four required checks stay unchanged. Linux retains Clippy and the
 standalone Reader checks.
 
-**Parallel qualification (2026-12-14).** One decision selects both integration
-jobs for Rust and native changes, including live Reader vectors, CTE
-parity queries, integration probes and changes to the setup action. Meson
-also enters `config`, `contrib` and `doc/src/sgml` during setup. Keep
-these build inputs in scope and leave specification prose and archived
-performance receipts on the lightweight contract path. The
-fork runs Meson, regression and managed publication tests. Stock builds
-PG19, PGXS, the embedded wheel and its own Reader examples. Both runners
-start independent stores, Lakekeeper and Trino, and calibrate scan capacity
-locally. This trades a second setup and Rust compilation for overlap and
-keeps the stock package independent of the fork installation.
+**Parallel qualification (2026-12-29).** One classifier selects the
+integration jobs for Rust and native changes, including live Reader
+vectors, CTE parity queries, integration probes and setup action changes.
+Meson also enters `config`, `contrib` and `doc/src/sgml` during setup.
+Keep those inputs in scope. Specification prose and archived performance
+receipts stay on the lightweight contract path.
 
-Keep the four required check names. Only a successful classifier identifying
-an unaffected PR may skip integration. On a selected run, the required
-`build-and-test` checks the AWS storage contract and both integration results
-(2026-12-24: and the stock lanes for the older majors, `stock-pg18-tests`
-and `stock-pg17-tests`, [module 06n](modules/06n-pg-compat.md); each builds
-that major at a release tag and the package, and runs 22 stock fixtures
-with the same setup and registry access as the stock job)
-even after a dependency fails. A skipped, cancelled or failed lane cannot pass. Rust remains separately
-required. Keep stock artifact names stable for downstream consumers.
+Bound `fork-tests` to two concurrent runners. Both build the assertion
+enabled fork, install it through Meson and start their own stores,
+Lakekeeper, Trino and PostgreSQL. Keep each lane sequential so restarts,
+ports and publisher state stay local. The publication lane runs the AST,
+regression, C contract, publication and early planner checks. The reader
+lane starts with embedded Reader parity and runs the remaining fixtures
+through extension script hygiene. Keep separate failure logs and allow
+the other lane to finish after a failure. This repeats setup and builds
+to overlap the long fixture sequences.
+
+Stock PG19 builds PGXS, the embedded wheel and its own Reader examples.
+PG17 and PG18 each build their release tag and package and run their
+stock fixtures ([module 06n](modules/06n-pg-compat.md)). Stock runners
+remain independent of the fork. Keep stock artifact names stable.
+
+Keep the four required check names. Only a successful classifier finding
+an unaffected PR may skip integration. On selected runs `build-and-test`
+requires success from the classifier, AWS storage contract, fork matrix
+and all three stock jobs. Require a distinct success output from each
+fork lane as well. A missing output, failure, cancellation or skip blocks
+the gate. Rust remains separately required.
 Compare elapsed time and summed runner time separately on full runs.
 
 Provision cached fixture images from a registry that GitHub-hosted PR
@@ -515,6 +522,12 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-29 · §1a placed all fork fixtures on one runner. The Trino step
+took 44 min 52 s of 53 min 36 s in the fork job of
+`datalake-ci` run 52419269749.
+Split it across two isolated runners to overlap independent work while
+preserving serial access to each cluster.
 
 2026-12-22 · §5 gated scan throughput at 60% or more of a DuckDB-on-S3
 single-node baseline. A review of what one developer can ship found the
