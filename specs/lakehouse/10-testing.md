@@ -224,8 +224,10 @@ statement in order. Rebuild request headers for each statement so that
 a prepared statement survives only in its batch and only until it is
 deallocated. Support simple autocommit batches only. Split outside
 quotes and comments, reject explicit transaction control before sending
-the batch, and escape TSV delimiters in scalar results. Never replay a
-write after an ambiguous result.
+the batch, and escape TSV delimiters in scalar results. Permit only
+`SELECT` as a prepared statement body and reject `EXECUTE IMMEDIATE`
+so indirect transaction control cannot leave an intervening write
+committed. Never replay a write after an ambiguous result.
 
 The publication lane shares one immutable 5,000-row table between sizing
 and ANALYZE. The reader lane shares a 2,000-row table between cache and

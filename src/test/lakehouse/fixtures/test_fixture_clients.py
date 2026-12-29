@@ -4,6 +4,7 @@ import os
 import unittest
 from contextlib import closing
 from unittest.mock import patch
+from uuid import uuid4
 
 import psycopg2
 from pushdown_fixture import ReadSession
@@ -53,11 +54,35 @@ class FixtureClients(unittest.TestCase):
             trino("SELECT 1; SELECT 1 / 0; SELECT 2")
 
     def test_autocommit_only(self):
-        for action in ("-- test\n START/**/TRANSACTION", "commit", "/* plan */ ROLLBACK"):
+        for action in ("-- test\n START/**/TRANSACTION", "commit", "/* plan */ ROLLBACK",
+                       "EXECUTE -- test\n IMMEDIATE 'COMMIT'", 'PREPARE "tx" FROM /**/ ROLLBACK'):
             with self.subTest(action=action), patch("requests.Session.send") as send:
                 with self.assertRaisesRegex(ValueError, "autocommit"):
                     trino(f"SELECT 1; {action}; INSERT INTO t VALUES 42")
                 send.assert_not_called()
+
+    def test_indirect_transactions(self):
+        schema = "iceberg.tx_" + uuid4().hex
+        table = schema + ".events"
+        trino(f"CREATE SCHEMA {schema}")
+        try:
+            trino(f"CREATE TABLE {table} (id bigint)")
+            snapshots = f'SELECT count(*) FROM {schema}."events$snapshots"'
+            initial = trino(snapshots)
+            insert = f"INSERT INTO {table} VALUES (42)"
+            for batch in (
+                f"EXECUTE /**/ IMMEDIATE 'START TRANSACTION'; {insert}; EXECUTE IMMEDIATE 'ROLLBACK'",
+                f'PREPARE "tx" FROM /**/ START TRANSACTION; PREPARE r FROM ROLLBACK; '
+                f'EXECUTE "tx"; {insert}; EXECUTE r',
+                f"{insert}; PREPARE tx FROM EXECUTE IMMEDIATE 'START TRANSACTION'",
+            ):
+                with self.subTest(batch=batch):
+                    with self.assertRaisesRegex(ValueError, "autocommit"):
+                        trino(batch)
+                    self.assertEqual(trino(f"SELECT count(*) FROM {table}"), "0")
+                    self.assertEqual(trino(snapshots), initial)
+        finally:
+            trino(f"DROP TABLE IF EXISTS {table}; DROP SCHEMA {schema}")
 
     def test_tsv(self):
         self.assertEqual(trino("SELECT '', ' ', ''"), "\t \t")

@@ -68,8 +68,10 @@ python3 "$fixtures/fixture_suite.py" counters
 
 The Trino helper accepts simple autocommit DDL, DML and queries, including
 semicolon-separated batches with comments and quoted strings. Keep one
-logical session per batch. Explicit transaction control is rejected before
-dispatch. Use a separate driver transaction for tests of transaction control.
+logical session per batch. The helper accepts prepared SELECT queries.
+It rejects other prepared bodies, `EXECUTE IMMEDIATE` and explicit
+transaction control before dispatching any statement. Use a separate
+driver transaction for tests of transaction control.
 The fixture text format escapes embedded tabs, line endings and backslashes
 and uses `NULL` for missing scalar values.
 

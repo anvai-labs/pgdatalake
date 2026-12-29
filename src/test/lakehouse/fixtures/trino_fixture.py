@@ -49,11 +49,22 @@ def coordinator():
 # Trino doubles quotes and treats backslashes as ordinary characters.
 _TOKEN = re.compile(
     r"""--[^\r\n]*|/\*.*?\*/|\$\$.*?\$\$|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`"""
-    r"""|/\*|\$\$|\S""", re.DOTALL,
+    r"""|/\*|\$\$|[A-Za-z_][A-Za-z_0-9]*|\S""", re.DOTALL,
 )
 
 
+def validate_prefix(prefix):
+    # Inspect only the leading tokens, ignoring comments and retaining
+    # quoted plan names as one token. Autocommit loses transaction IDs,
+    # even for a START hidden behind prepared or dynamically executed SQL.
+    if (prefix[0] in ("START", "BEGIN", "COMMIT", "ROLLBACK")
+            or prefix[:2] == ["EXECUTE", "IMMEDIATE"]
+            or (prefix[0] == "PREPARE" and prefix[2:] != ["FROM", "SELECT"])):
+        raise ValueError("Trino fixtures support autocommit SQL and prepared SELECT only")
+
+
 def statements(batch):
+    prefix = []
     start = None
     for match in _TOKEN.finditer(batch):
         token = match.group()
@@ -63,11 +74,17 @@ def statements(batch):
             continue
         if token == ";":
             if start is not None:
+                validate_prefix(prefix)
                 yield batch[start:match.start()].rstrip()
                 start = None
-        elif start is None:
+                prefix.clear()
+            continue
+        if start is None:
             start = match.start()
+        if len(prefix) < 4:
+            prefix.append(token.upper())
     if start is not None:
+        validate_prefix(prefix)
         yield batch[start:].rstrip()
 
 
@@ -77,11 +94,8 @@ def trino(statement, *, session=None, timeout=90):
     from requests.utils import default_headers
     from trino.dbapi import connect
 
-    # Validate the entire batch before the first write. In autocommit
-    # mode the driver would lose the transaction ID after START.
+    # Validate the entire batch before the first write.
     queries = list(statements(statement))
-    if any(re.match(r"(?i)(START|BEGIN|COMMIT|ROLLBACK)\b", query) for query in queries):
-        raise ValueError("Trino fixtures support autocommit statements only")
     host, port, scheme = coordinator()
     if not hasattr(_local, "http"):
         _local.http = Session()
