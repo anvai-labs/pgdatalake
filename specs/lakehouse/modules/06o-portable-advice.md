@@ -168,6 +168,13 @@ host scheduling or 08d gates. Real budgeted helpers stay disabled.
 
 [names06o]: 06m-scan-helpers.md#fund-the-logical-name-vector
 
+**2026-12-29 · Field identity.** A [funded helper][ids06o] checks
+credit for physical root IDs and string defaults in the file's
+column map. A dropped field cannot supply statistics for its
+replacement. No change to 06l facts, preferences or 08d gates.
+
+[ids06o]: 06m-scan-helpers.md#fund-field-ids-and-string-defaults
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require
