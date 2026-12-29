@@ -44,6 +44,32 @@ fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
     io
 }
 
+#[cfg(feature = "host-integration")]
+pub(crate) fn funded_range_fixture() -> (Origin, StorageIo, &'static str) {
+    let origin = source();
+    origin.replace(DATA, vec![17; 65_536]);
+    let io = open(&origin, "a", 42);
+    io.get_range(KEY, 0, 4096).unwrap();
+    (origin, io, KEY)
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn abandoning_partial_range_releases_gap_credit() {
+    let (_origin, io, _) = funded_range_fixture();
+    let lease = io.data_lease.as_ref().unwrap();
+    let tag = lease.pin.get().unwrap().as_ref().unwrap().as_ref().unwrap();
+    let window = ReadBudget::for_test(8192);
+    let demand = window.claim_local(6144).unwrap();
+    let pending = lease.partial(tag, 0, 6144, Some(&window)).unwrap();
+    assert_eq!(window.free(), 0);
+    assert!(lease.partial(tag, 0, 6144, Some(&window)).is_none());
+    drop(pending);
+    assert_eq!(window.free(), 2048);
+    drop(demand);
+    assert_eq!(window.free(), 8192);
+}
+
 #[test]
 #[cfg(feature = "host-integration")]
 fn probe_is_bound_on_open_bounded_and_never_used_as_data() {

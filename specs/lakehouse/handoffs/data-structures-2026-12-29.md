@@ -20,7 +20,7 @@ follows from them.
 | A07 | Reserve COPY rows, grow arrays geometrically and discard rolled-back value contexts by owner run. | Arrays keep their high-water capacity. Whole-segment serialization and a byte limit for very large transactions remain open. |
 | A08 | Read serial pages with one schema, validate every byte and stream rows into a rewindable PostgreSQL tuplestore. Parallel readers reuse the store per claim. ANALYZE reads its count directly. | work_mem controls the decoded backlog per process. Raw SPI pages, one detoasted payload and decoder scratch for a large row still need memory. Spilling can hit temp_file_limit. |
 | A09 | Shared keyed recency index for block and metadata stores. A scope owns a set of keys. Copy hits outside the mutex with credit tied to the last holder. | Cache limits still count payload, excluding index nodes, keys and spare capacity. Hits now update a tree in logarithmic time. Profile tiny entries and lock contention before changing the budget contract. |
-| A10 | After admission, assemble one local RAM gap from the disk tier or one conditional provider request. Verify the reply before delivery. | Demands over 8 MiB, multiple holes and instance-client partial hits use the full-range fallback. In-flight keys still require exact ranges. |
+| A10 | After admission, assemble one local RAM gap from the disk tier or one conditional provider request. Verify the reply before delivery. | Demands over 8 MiB, insufficient execution credit, multiple holes and instance-client partial hits use the full-range fallback. In-flight keys still require exact ranges. |
 | A11 | Settle up to 16 receipts per authenticated owner exchange. Only terminal per-ID replies advance the prefix. | A legacy owner acknowledges one at a time. The owner still performs each accounting transition separately. |
 | A12 | Match sorted claims by binary search, index linked groups by carrier and check landed IDs against ancestry once. | Claims and SQL matches remain transaction-sized. No change to locks or durable flip boundaries. |
 | A13 | Compute the 48-byte triples from actual emitted bytes and aggregate the sent prefix after rollover. | Recovery must independently verify the ledger against remote notes. A live gateway failure matrix remains outstanding. |
@@ -52,6 +52,7 @@ follows from them.
 | Parquet and schema | 12,287 end probes for three lookups in 4,096 chunks. 4,224 field visits for 64 absent fields. | At most 48 probes and 66 visits respectively. Interleaved and ordered chunk layouts preserve physical order. |
 | Retention credit | Dropping a cache with an outstanding funded entry returned zero receipts. | A shared reader retains credit across cache destruction. The last drop enqueues one receipt. Churn checks one eviction position per live key. |
 | Range reuse | The provider saw `4–27` inclusive for a gap of `8–23`. A corrupt first file was read despite a later hole. | One conditional read of `8–23`. Prefix, suffix, changed generation and fragmented fallback are covered. A later hole avoids opening the corrupt file. A complete request still detects corruption. |
+| Range assembly credit | With no spare bytes a 32 KiB read requested `4096–32767` and held an extra 28 KiB without a debit. | For a 16 KiB demand with a 4 KiB prefix, zero spare bytes or a one-byte shortfall fetch the full demand. Exactly 12 KiB spare enables one conditional gap read. Dropping the pending assembly releases the temporary credit. |
 | Memory owner | After a single connection 15 of 16 records remained live. | A single exchange settles all 16 including the drain slot. Lost replies preserve the queue, a one-ID answer retires only one, and an oversized request is refused. |
 | Publication | A three-segment publish fetched 15 ledger tuples. During a blocked cycle a table which opted out still published. | At most 12 tuple fetches. SQL independently reproduces marker and group bytes for 3 and 257 segments. Two lost flips reconcile without an extra snapshot. Only the opted-out table remains pending and manual publication drains it. |
 | Schema import | The two-request barrier failed on the first table with `HV00N`. | Two signed loads overlap, duplicate pages load each selected name once, excluded names issue no request, and a vanished table still fails with `HV00N`. |
@@ -65,7 +66,8 @@ records the unchanged planning boundary.
 
 ### Local verification
 
-The suite counts below precede the three additional manifest reread tests.
+The Rust suite counts below precede the three additional manifest reread
+tests and two range assembly tests.
 
 | Test configuration | Result |
 | --- | --- |

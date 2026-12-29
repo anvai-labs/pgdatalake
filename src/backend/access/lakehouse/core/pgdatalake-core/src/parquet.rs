@@ -541,7 +541,14 @@ impl RangedReader {
         let len = range.end - range.start;
         let bytes = self
             .cache
-            .get_range(&self.io, "", &self.key, range.start, len)
+            .get_range_in_window(
+                &self.io,
+                "",
+                &self.key,
+                range.start,
+                len,
+                self.read_budget.as_ref(),
+            )
             .and_then(|bytes| {
                 if bytes.len() as u64 == len {
                     Ok(bytes)
@@ -10434,6 +10441,34 @@ mod pos_delete_applicability_tests {
             .set(std::iter::once(4..len - 8).collect())
             .unwrap();
         reader
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn funded_range_gap_must_fit_beside_the_demand() {
+        use crate::memory::front::set_enabled;
+        // Keep the full demand below the loopback server’s chunked threshold.
+        const DEMAND: u64 = 16_384;
+        const GAP: u64 = DEMAND - 4096;
+        for (spare, first) in [(0, 0), (GAP - 1, 0), (GAP, 4096)] {
+            let (origin, io, key) = crate::reuse::ranges::funded_range_fixture();
+            let mut reader = RangedReader::new(&io, crate::cache::global(), key, 65_536);
+            let window = ReadBudget::for_test(DEMAND + 1 + spare);
+            reader.read_budget = Some(window.clone());
+            let mark = origin.mark();
+            set_enabled(true);
+            let reply = reader.get_bytes(0, DEMAND as usize);
+            set_enabled(false);
+            let body = reply.unwrap();
+            let requests = origin.since(mark);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].byte_range, Some((first, Some(DEMAND - 1))));
+            assert!(requests[0].if_match.is_some());
+            assert_eq!(&body[..], &[17; DEMAND as usize]);
+            assert_eq!(window.free(), spare);
+            drop(body);
+            assert_eq!(window.free(), DEMAND + 1 + spare);
+        }
     }
 
     #[test]

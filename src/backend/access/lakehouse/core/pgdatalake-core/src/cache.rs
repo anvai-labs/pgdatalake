@@ -133,14 +133,27 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        self.get_range_in_window(io, scope, key, offset, len, None)
+    }
+
+    /// Only a projected reader can lend its local demand window to gap assembly.
+    pub(crate) fn get_range_in_window(
+        &self,
+        io: &StorageIo,
+        scope: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+        window: Option<&Arc<crate::memory::read::ReadBudget>>,
+    ) -> Result<Vec<u8>, StorageError> {
         if !enabled() {
-            return io.get_range(key, offset, len);
+            return io.get_range_in_window(key, offset, len, window);
         }
         let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
         if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok(bytes);
         }
-        let bytes = io.get_range(key, offset, len)?;
+        let bytes = io.get_range_in_window(key, offset, len, window)?;
         Ok(if Self::handle_only(io) {
             self.fill_read(io, sk(), bytes)
         } else {

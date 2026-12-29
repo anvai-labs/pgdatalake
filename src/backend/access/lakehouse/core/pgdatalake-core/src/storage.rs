@@ -1182,7 +1182,18 @@ impl StorageIo {
     /// equal `&get_bytes(key)[offset..offset+len]` (tested). Out-of-range
     /// is an Http error from `object_store`, surfaced as-is.
     pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
-        self.read(self.get_range_async(key, offset, len))
+        self.get_range_in_window(key, offset, len, None)
+    }
+
+    pub(crate) fn get_range_in_window(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        window: Option<&std::sync::Arc<crate::memory::read::ReadBudget>>,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.read(self.range_with_window(key, offset, len, window))
+            .map(|(bytes, _)| bytes)
     }
 
     pub(crate) async fn get_range_async(
@@ -1216,8 +1227,18 @@ impl StorageIo {
         offset: u64,
         len: u64,
     ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+        self.range_with_window(key, offset, len, None).await
+    }
+
+    async fn range_with_window(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+        window: Option<&std::sync::Arc<crate::memory::read::ReadBudget>>,
+    ) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
         if let Some(lease) = &self.data_lease {
-            return lease.read(self, key, offset, len).await;
+            return lease.read(self, key, offset, len, window).await;
         }
         self.fetch_range(key, offset, len, None).await
     }

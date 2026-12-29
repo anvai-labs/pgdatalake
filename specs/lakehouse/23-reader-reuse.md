@@ -26,8 +26,9 @@ every claim below names where it was observed.
   The queue remains visible while the exchange runs.
 - For a pinned local demand up to 8 MiB with one missing interval in RAM,
   try that interval on disk and then conditionally at the provider. A
-  validated reply can fill the gap. Multiple gaps fall back to one full
-  read. No partial delivery is possible. Full cold coverage is checked
+  validated reply can fill the gap. Multiple gaps or insufficient
+  [execution credit](modules/21a-instance-ranges.md) for the temporary
+  response fall back to one full read. No partial delivery is possible. Full cold coverage is checked
   before opening files, and each served span is verified in full.
 - Each 256-entry configuration and table-answer cache removes expired
   entries on pressure, then the least recently used live entry if needed.
