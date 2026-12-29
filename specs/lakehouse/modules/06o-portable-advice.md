@@ -50,6 +50,9 @@ consumer pin or preferences field. The planning work remains in shadow.
 aggregate decisions in PostgreSQL. Reuse existing typed batches and
 conversion. No change to portable evidence, preferences, 08d gates or
 other consumers. Physical row counts cannot answer protected queries.
+The [publication drill](03c-managed-rls.md#publication-drill) compares
+invoker-visible rows and counts at each cut. Keep the pending proof
+and committed membership in the PostgreSQL visibility layer.
 
 ## 2026-12-29 · PostgreSQL staged scan checks
 
