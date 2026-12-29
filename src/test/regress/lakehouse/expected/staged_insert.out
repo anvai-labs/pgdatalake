@@ -179,6 +179,79 @@ BEGIN
 END
 $rewind$;
 ROLLBACK;
+-- Both identity and published base use the attachment primary key.
+BEGIN;
+DO $attachment$
+BEGIN
+    PERFORM id FROM stg LIMIT 1;
+    IF pg_stat_get_xact_numscans('lakehouse.managed_tables'::regclass) <> 0 THEN
+        RAISE EXCEPTION 'sequential attachment lookup';
+    END IF;
+END
+$attachment$;
+ROLLBACK;
+-- More than one fetch of the serial ledger. A malformed last payload
+-- must fail even when the reader would otherwise stop after one row.
+BEGIN;
+INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+SELECT 'stg'::regclass, convert_to(format('[[%s,"ok"]]', i), 'UTF8'), 1
+FROM generate_series(101, 180) i;
+DO $segments$
+DECLARE
+    n int;
+BEGIN
+    SELECT count(name) INTO n FROM stg WHERE id > 100;
+    IF n <> 80 THEN
+        RAISE EXCEPTION 'staged scan lost rows across fetches';
+    END IF;
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    VALUES ('stg'::regclass, convert_to('[[181,"ok"]]', 'UTF8') || decode('0078', 'hex'), 1);
+    BEGIN
+        PERFORM id FROM stg LIMIT 1;
+        RAISE EXCEPTION 'staged scan accepted a truncated last payload';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
+        NULL;
+    END;
+END
+$segments$;
+ROLLBACK;
+-- Materialized overlay rows respect work_mem. One large segment must
+-- spill before LIMIT can return its first row. Then rewind without SPI.
+BEGIN;
+INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+SELECT 'stg'::regclass,
+       convert_to(json_agg(json_build_array(i, repeat('x', 512)) ORDER BY i)::text, 'UTF8'),
+       2048 FROM generate_series(101, 2148) i;
+SET LOCAL work_mem = '64kB';
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL enable_memoize = off;
+SET LOCAL enable_material = off;
+SET LOCAL enable_seqscan = off;
+SET LOCAL temp_file_limit = 0;
+DO $limit$
+BEGIN
+    PERFORM name FROM stg LIMIT 1;
+    RAISE EXCEPTION 'large staged scan bypassed the temporary file limit';
+EXCEPTION WHEN configuration_limit_exceeded THEN
+    NULL;
+END
+$limit$;
+SET LOCAL temp_file_limit = -1;
+DO $spill$
+DECLARE
+    sums bigint[];
+BEGIN
+    SELECT array_agg(n ORDER BY threshold) INTO sums
+    FROM (VALUES (100), (1124)) AS requested(threshold)
+    CROSS JOIN LATERAL (
+        SELECT sum(length(name)) AS n FROM stg WHERE id > requested.threshold
+    ) AS scanned;
+    IF sums IS DISTINCT FROM ARRAY[1048576,524288]::bigint[] THEN
+        RAISE EXCEPTION 'unexpected spilled rescan result %', sums;
+    END IF;
+END
+$spill$;
+ROLLBACK;
 -- #154: infinite date/timestamp values must be refused at the row emitter
 -- (the pre-commit capture), not epoch-shifted into a wrong FINITE value: the
 -- date sentinel wraps into year -5877611 and the timestamp sentinel into year

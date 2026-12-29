@@ -182,6 +182,7 @@ struct ProjectedChunk {
 struct ReadAhead {
     projected_chunks: OnceLock<Vec<Range<u64>>>,
     chunk_groups: OnceLock<Vec<usize>>,
+    ordered_groups: OnceLock<bool>,
     // Drop both vectors before their credit, on the last shared reader.
     #[cfg(feature = "host-integration")]
     chunk_credit: OnceLock<ExecutionPermit>,
@@ -247,6 +248,9 @@ fn touching_pairs(
         })
         .collect()
 }
+
+#[cfg(test)]
+thread_local! { static END_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[derive(Default)]
 struct ReadWindows {
@@ -351,13 +355,17 @@ impl ReadWindows {
         active_group: usize,
     ) {
         let active = |end: u64, cursors: &BTreeMap<u64, u64>| {
+            // Validated ranges are nonempty and disjoint in offset order.
             chunks
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.end == end)
-                .is_some_and(|(idx, c)| {
+                .binary_search_by_key(&end, |range| {
+                    #[cfg(test)]
+                    END_PROBES.update(|n| n + 1);
+                    range.end
+                })
+                .is_ok_and(|idx| {
                     let group = groups.and_then(|g| g.get(idx).copied()).unwrap_or(0);
-                    group == active_group && cursors.get(&end).copied().unwrap_or(c.start) < c.end
+                    group == active_group
+                        && cursors.get(&end).copied().unwrap_or(chunks[idx].start) < end
                 })
         };
         self.chunks.retain(|(end, _)| {
@@ -533,7 +541,14 @@ impl RangedReader {
         let len = range.end - range.start;
         let bytes = self
             .cache
-            .get_range(&self.io, "", &self.key, range.start, len)
+            .get_range_in_window(
+                &self.io,
+                "",
+                &self.key,
+                range.start,
+                len,
+                self.read_budget.as_ref(),
+            )
             .and_then(|bytes| {
                 if bytes.len() as u64 == len {
                     Ok(bytes)
@@ -818,7 +833,6 @@ impl RangedReader {
         let Some(chunks) = self.ahead.projected_chunks.get() else {
             return;
         };
-        let groups = self.ahead.chunk_groups.get().map(Vec::as_slice);
         let concurrency = self
             .io
             .range_prefetch_concurrency
@@ -835,17 +849,11 @@ impl RangedReader {
 
         // Priority 1: sibling projected chunks in the same row group that need a
         // window fill or whose current window is at least half consumed.
-        for (idx, range) in chunks.iter().enumerate() {
+        for chunk in self.ahead.group_chunks(chunks, demanded.group) {
             if wave.len() >= concurrency {
                 break;
             }
-            let chunk = ProjectedChunk {
-                start: range.start,
-                end: range.end,
-                group: groups.and_then(|g| g.get(idx).copied()).unwrap_or(0),
-            };
-            if chunk.group != demanded.group
-                || chunk.end == demanded.end
+            if chunk.end == demanded.end
                 || self.chunk_covered_by_pair(chunk)
                 || self
                     .own_chunks
@@ -994,11 +1002,9 @@ impl RangedReader {
         let Some(chunks) = self.ahead.projected_chunks.get() else {
             return 0;
         };
-        let others = chunks
-            .iter()
-            .filter_map(|range| self.chunk_for(range.start));
-        others
-            .filter(|chunk| chunk.group == demanded.group && chunk.end != demanded.end)
+        self.ahead
+            .group_chunks(chunks, demanded.group)
+            .filter(|chunk| chunk.end != demanded.end)
             .map(|chunk| {
                 let cursor = windows.cursors.get(&chunk.end).copied();
                 let left = chunk.end - cursor.unwrap_or(chunk.start).max(chunk.start);
@@ -1511,6 +1517,33 @@ fn helper_chunk_bytes(scratch: usize, projected: usize) -> Option<(u64, u64)> {
 }
 
 impl ReadAhead {
+    /// Most physical layouts keep each row group together. Only narrow
+    /// to a contiguous interval if the installed group numbers prove it.
+    fn group_chunks<'a>(
+        &'a self,
+        chunks: &'a [Range<u64>],
+        group: usize,
+    ) -> impl Iterator<Item = ProjectedChunk> + 'a {
+        let groups = self.chunk_groups.get();
+        let bounds = match groups {
+            Some(ids)
+                if ids.len() == chunks.len()
+                    && *self.ordered_groups.get_or_init(|| ids.is_sorted()) =>
+            {
+                ids.partition_point(|&g| g < group)..ids.partition_point(|&g| g <= group)
+            }
+            _ => 0..chunks.len(),
+        };
+        bounds.filter_map(move |index| {
+            let id = groups.and_then(|ids| ids.get(index)).copied().unwrap_or(0);
+            (id == group).then(|| ProjectedChunk {
+                start: chunks[index].start,
+                end: chunks[index].end,
+                group,
+            })
+        })
+    }
+
     fn install_chunks(&self, (ranges, groups): (Vec<Range<u64>>, Vec<usize>)) -> &[Range<u64>] {
         let _ = self.chunk_groups.set(groups);
         self.projected_chunks.get_or_init(|| ranges)
@@ -1962,6 +1995,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
+
+mod equality;
 
 /// One equality-delete tuple: a data row dies when every listed column
 /// matches this entry's value (slice 20, doc 07). `sequence_number` is the
@@ -3330,10 +3365,8 @@ pub struct ParquetRows {
     /// deletes are file-scoped, doc 07).
     batch_start_abs: u64,
     deletes: RowDeletes,
-    /// Arrow schema indices for each equality-delete column (parallel to
-    /// `deletes.equality[*].columns`); eq columns may lie outside the
-    /// projection — they are read internally, never exposed.
-    eq_col_indices: Vec<Vec<usize>>,
+    /// Bound hidden and projected fields per equality-key layout.
+    eq_col_indices: Vec<equality::Layout>,
     // Fields drop in declaration order. A sibling can reuse these bytes
     // only after all index vectors and names have been freed.
     #[cfg(feature = "host-integration")]
@@ -3400,7 +3433,9 @@ fn helper_projection_bytes(
     let bytes = lengths.try_fold(names.checked_add(indices)?, |total, len| {
         total.checked_add(Layout::array::<u8>(len).ok()?.size())
     })?;
-    let keys = Layout::array::<Vec<usize>>(key_widths.len()).ok()?.size();
+    let keys = Layout::array::<equality::Layout>(key_widths.len())
+        .ok()?
+        .size();
     let bytes = key_widths.try_fold(bytes.checked_add(keys)?, |total, width| {
         total.checked_add(Layout::array::<usize>(width).ok()?.size())
     })?;
@@ -3725,12 +3760,22 @@ impl ParquetRows {
         mut ranged: RangedReader,
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
         projection: &[&str],
-        deletes: RowDeletes,
+        mut deletes: RowDeletes,
         predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
+        if deletes
+            .equality
+            .iter()
+            .any(|key| key.columns.len() != key.values.len())
+        {
+            return Err(StorageError::Decode(
+                "equality delete key width differs from its columns".into(),
+            ));
+        }
+        equality::prepare(&mut deletes.equality);
         let last_position = deletes
             .deletion_vector
             .as_ref()
@@ -3801,10 +3846,8 @@ impl ParquetRows {
         let mut read_names: Vec<&str> = Vec::with_capacity(read_capacity);
         let mut read_field_indices = Vec::with_capacity(read_capacity);
         let mut missing: Vec<&str> = Vec::new();
-        let eq_names = deletes
-            .equality
-            .iter()
-            .flat_map(|eq| eq.columns.iter().map(String::as_str));
+        let eq_names = equality::layouts(&deletes.equality)
+            .flat_map(|group| group[0].columns.iter().map(String::as_str));
         let mut projected_fields = 0;
         for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
             match logical_field_index(name, &logical_names, parquet_schema, columns)? {
@@ -4389,11 +4432,12 @@ impl ParquetRows {
         // its initial default -- in every row, exactly as that row's value
         // reads, so the delete matches what it would match in SQL
         // (`col IS NULL` keys match a NULL, any other value none)
-        let mut eq_col_indices = Vec::with_capacity(deletes.equality.len());
-        for eq in &deletes.equality {
-            let mut indices = Vec::with_capacity(eq.columns.len());
-            indices.extend(eq.columns.iter().map(|c| resolve(c)));
-            eq_col_indices.push(indices);
+        let mut eq_col_indices = Vec::with_capacity(equality::layouts(&deletes.equality).count());
+        let mut end = 0;
+        for group in equality::layouts(&deletes.equality) {
+            end += group.len();
+            let indices = group[0].columns.iter().map(|c| resolve(c)).collect();
+            eq_col_indices.push(equality::Layout { end, indices });
         }
         // Both the augmented schema and the final delete-key ranks are
         // complete. The transferred vector still uses the read-set debit.
@@ -4660,25 +4704,20 @@ impl ParquetRows {
         {
             return true;
         }
-        for (eq_idx, eq) in self.deletes.equality.iter().enumerate() {
-            let mut all = true;
-            for (c_i, want) in eq.values.iter().enumerate() {
-                let batch = self.current.as_ref().expect("current row");
-                let arr_idx = self.eq_col_indices[eq_idx][c_i];
-                let col = batch.column(arr_idx);
-                let got = if col.is_null(row) {
+        let mut start = 0;
+        for layout in &self.eq_col_indices {
+            let keys = &self.deletes.equality[start..layout.end];
+            if equality::matches(keys, &layout.indices, |index| {
+                let col = self.current.as_ref().expect("current row").column(index);
+                if col.is_null(row) {
                     CellValue::Null
                 } else {
                     cell_from_arrow(col, row)
-                };
-                if got != *want {
-                    all = false;
-                    break;
                 }
-            }
-            if all {
+            }) {
                 return true;
             }
+            start = layout.end;
         }
         false
     }
@@ -5501,6 +5540,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_lookup_preserves_physical_order_for_interleaved_columns() {
+        for (groups, expected) in [
+            (vec![0, 1, 1, 3], vec![10, 20]),
+            (vec![1, 0, 3, 1], vec![0, 30]),
+        ] {
+            let ahead = ReadAhead::default();
+            let chunks =
+                ahead.install_chunks(((0..4).map(|i| i * 10..i * 10 + 5).collect(), groups));
+            assert_eq!(
+                ahead
+                    .group_chunks(chunks, 1)
+                    .map(|chunk| chunk.start)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(ahead.group_chunks(chunks, 2).count(), 0);
+        }
+    }
+
+    #[test]
+    fn late_chunk_cleanup_uses_the_sorted_end_index() {
+        let ranges: Vec<_> = (0..4096).map(|i| i * 10..i * 10 + 7).collect();
+        let groups: Vec<_> = (0..4096).map(|i| i % 2).collect();
+        let mut windows = ReadWindows::default();
+        windows
+            .chunks
+            .extend([(40957, None), (40947, None), (40958, None)]);
+        END_PROBES.set(0);
+        windows.prune_completed(&ranges, Some(&groups), 1);
+        assert_eq!(windows.chunks.len(), 1);
+        assert_eq!(windows.chunks[0].0, 40957);
+        assert!(END_PROBES.get() <= 48, "{} probes", END_PROBES.get());
+    }
+
+    #[test]
     fn release_batch_before_each_decoder_pull() {
         // Check at entry to the decoder, including pulls hidden by deletes
         // and the final pull that discovers EOF or cancellation.
@@ -5747,7 +5821,10 @@ mod tests {
                 values: vec![CellValue::Int64(3)],
                 sequence_number: 1,
             });
-            rows.eq_col_indices.push(vec![2]);
+            rows.eq_col_indices.push(equality::Layout {
+                end: 1,
+                indices: Box::new([2]),
+            });
             rows
         };
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -6759,7 +6836,8 @@ mod tests {
 
             let mut rows = open().unwrap();
             assert_eq!(credit.free(), read_set + roots);
-            assert_eq!(rows.eq_col_indices, [vec![1, 0], vec![0]]);
+            assert_eq!(&*rows.eq_col_indices[0].indices, &[1, 0]);
+            assert_eq!(&*rows.eq_col_indices[1].indices, &[0]);
             assert_eq!(rows.column_names(), &[] as &[String]);
             assert!(rows.next().unwrap());
             assert_eq!(rows.row, 1);
@@ -8469,9 +8547,19 @@ mod tests {
             sequence_number: 1,
         });
 
+        // A large set of misses should bind this hidden field only once.
+        for key in 10..110 {
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![CellValue::Int64(key)],
+                sequence_number: 2,
+            });
+        }
+
         // project name only: the eq column (id) is read internally
         let mut rows =
             ParquetRows::open_with_deletes(&io, "data.parquet", &["name"], deletes, None).unwrap();
+        assert_eq!(rows.eq_col_indices.len(), 1);
         let mut seen = Vec::new();
         while rows.next().unwrap() {
             match rows.value(0) {
@@ -10526,6 +10614,34 @@ mod pos_delete_applicability_tests {
             .set(std::iter::once(4..len - 8).collect())
             .unwrap();
         reader
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn funded_range_gap_must_fit_beside_the_demand() {
+        use crate::memory::front::set_enabled;
+        // Keep the full demand below the loopback server’s chunked threshold.
+        const DEMAND: u64 = 16_384;
+        const GAP: u64 = DEMAND - 4096;
+        for (spare, first) in [(0, 0), (GAP - 1, 0), (GAP, 4096)] {
+            let (origin, io, key) = crate::reuse::ranges::funded_range_fixture();
+            let mut reader = RangedReader::new(&io, crate::cache::global(), key, 65_536);
+            let window = ReadBudget::for_test(DEMAND + 1 + spare);
+            reader.read_budget = Some(window.clone());
+            let mark = origin.mark();
+            set_enabled(true);
+            let reply = reader.get_bytes(0, DEMAND as usize);
+            set_enabled(false);
+            let body = reply.unwrap();
+            let requests = origin.since(mark);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].byte_range, Some((first, Some(DEMAND - 1))));
+            assert!(requests[0].if_match.is_some());
+            assert_eq!(&body[..], &[17; DEMAND as usize]);
+            assert_eq!(window.free(), spare);
+            drop(body);
+            assert_eq!(window.free(), DEMAND + 1 + spare);
+        }
     }
 
     #[test]

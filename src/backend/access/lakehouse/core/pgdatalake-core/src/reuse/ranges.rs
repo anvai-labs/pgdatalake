@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "host-integration")]
 use super::data_age::{self, DataAge};
 use super::{identity, store};
+use crate::memory::read::{BufferPermit, ReadBudget};
 use crate::storage::{ObjectMetadata, S3Options, StorageError, StorageIo};
 
 #[path = "instance.rs"]
@@ -242,16 +243,25 @@ struct File {
 
 impl File {
     /// Merge only in the caller's output. Never invent bytes across a hole.
-    fn covered(&self, mut cursor: u64, end: u64) -> Option<Vec<u8>> {
+    fn covered(&self, cursor: u64, end: u64) -> Option<Vec<u8>> {
+        let mut output = Vec::new();
+        self.append_covered(cursor, end, &mut output)?;
+        Some(output)
+    }
+
+    fn append_covered(&self, mut cursor: u64, end: u64, output: &mut Vec<u8>) -> Option<()> {
+        if cursor == end {
+            return Some(());
+        }
         let (&first, _) = self.blocks.range(..=cursor).next_back()?;
-        let mut output = Vec::with_capacity(usize::try_from(end.checked_sub(cursor)?).ok()?);
+        output.reserve_exact(usize::try_from(end.checked_sub(cursor)?).ok()?);
         for (&offset, block) in self.blocks.range(first..end) {
             let from = usize::try_from(cursor.checked_sub(offset)?).ok()?;
             let stop = block.len().min(usize::try_from(end - offset).ok()?);
             output.extend_from_slice(block.get(from..stop)?);
             cursor = offset + stop as u64;
             if cursor == end {
-                return Some(output);
+                return Some(());
             }
         }
         None
@@ -261,25 +271,34 @@ impl File {
 /// Disjoint extents missing from an already verified provider response.
 fn uncovered<T>(
     blocks: &BTreeMap<u64, T>,
-    mut cursor: u64,
+    cursor: u64,
     end: u64,
     length: impl Fn(&T) -> usize,
 ) -> Vec<std::ops::Range<u64>> {
+    gaps(blocks, cursor, end, length).collect()
+}
+
+// The sentinel yields a trailing hole. A reader can stop at the first
+// hole, or the second when deciding whether one conditional GET suffices.
+fn gaps<T, F: Fn(&T) -> usize>(
+    blocks: &BTreeMap<u64, T>,
+    mut cursor: u64,
+    end: u64,
+    length: F,
+) -> impl Iterator<Item = std::ops::Range<u64>> + use<'_, T, F> {
     let first = blocks
         .range(..=cursor)
         .next_back()
         .map_or(cursor, |(&k, _)| k);
-    let mut gaps = Vec::new();
-    for (&offset, block) in blocks.range(first..end) {
-        if cursor < offset {
-            gaps.push(cursor..offset);
-        }
-        cursor = cursor.max(offset + length(block) as u64);
-    }
-    if cursor < end {
-        gaps.push(cursor..end);
-    }
-    gaps
+    blocks
+        .range(first..end)
+        .map(move |(&offset, block)| (offset, length(block) as u64))
+        .chain(std::iter::once((end, 0)))
+        .filter_map(move |(offset, size)| {
+            let gap = (cursor < offset).then_some(cursor..offset);
+            cursor = cursor.max(offset + size);
+            gap
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -356,17 +375,30 @@ impl Index {
     }
 
     fn lookup(&mut self, id: &Id, tag: &str, start: u64, size: u64) -> Option<Vec<u8>> {
+        self.serve(id, tag, |file| {
+            let data = file.covered(start, start.checked_add(size)?)?;
+            Some((data, size))
+        })
+    }
+
+    // Account full and partial hits under the same lookup and lock.
+    fn serve<T>(
+        &mut self,
+        id: &Id,
+        tag: &str,
+        read: impl FnOnce(&File) -> Option<(T, u64)>,
+    ) -> Option<T> {
         let file = self.files.get_mut(id)?;
         if &*file.tag != tag {
             return None;
         }
-        let data = file.covered(start, start.checked_add(size)?)?;
-        self.served += data.len() as u64;
+        let (answer, bytes) = read(file)?;
+        self.served += bytes;
         self.tick += 1;
         self.order.remove(&(file.tick, *id));
         file.tick = self.tick;
         self.order.insert((file.tick, *id));
-        Some(data)
+        Some(answer)
     }
 
     /// The exact charge a publish would add: the uncovered extents, and a
@@ -831,6 +863,27 @@ fn mismatch() -> StorageError {
     )
 }
 
+struct PartialRange {
+    output: Vec<u8>,
+    gap: std::ops::Range<u64>,
+    at: usize,
+    // The original demand owns output. Only the overlapping reply needs
+    // extra credit, through the copy or any cancellation/error path.
+    _scratch: Option<BufferPermit>,
+}
+
+impl PartialRange {
+    fn assemble(mut self, (bytes, metadata): Reply) -> Reply {
+        self.output[self.at..self.at + bytes.len()].copy_from_slice(&bytes);
+        crate::storage::delivery_record(|d| {
+            d.memory_hits += 1;
+            d.memory_bytes += (self.output.len() - bytes.len()) as u64;
+        });
+        drop(bytes);
+        (self.output, metadata)
+    }
+}
+
 impl Lease {
     /// Before the first response, no previous handle may serve a hit, unless
     /// a check that counts for a while stands for it (spec 23 §6).
@@ -942,8 +995,9 @@ impl Lease {
         key: &str,
         start: u64,
         size: u64,
+        window: Option<&Arc<ReadBudget>>,
     ) -> Result<Reply, StorageError> {
-        self.read_pinned(io, key, start, size)
+        self.read_pinned(io, key, start, size, window)
             .await
             .inspect_err(|error| {
                 if let Some(grant) = &self.validation_grant {
@@ -1016,12 +1070,65 @@ impl Lease {
         None
     }
 
+    // No owner call or storage I/O under the index lock. Debit only
+    // spare credit in the current read window. On refusal the original
+    // demand is still fully funded and no gap request has been issued.
+    fn partial(
+        &self,
+        pin: &str,
+        start: u64,
+        size: u64,
+        window: Option<&Arc<ReadBudget>>,
+    ) -> Option<PartialRange> {
+        if !matches!(self.backend, Backend::Local)
+            || size > spill::MAX_BLOCK as u64
+            || !self.may_reuse()
+        {
+            return None;
+        }
+        let end = start + size;
+        locked(&self.pool).serve(&self.id, pin, |file| {
+            if file.len != self.len {
+                return None;
+            }
+            let gap = {
+                let mut holes = gaps(&file.blocks, start, end, |bytes| bytes.len());
+                let gap = holes.next()?;
+                if gap == (start..end) || holes.next().is_some() {
+                    return None;
+                }
+                gap
+            };
+            let missing = gap.end - gap.start;
+            let scratch = match window {
+                Some(window) => Some(window.claim_local(missing)?),
+                None if crate::memory::front::enabled() => return None,
+                None => None,
+            };
+            let mut output = Vec::with_capacity(size as usize);
+            file.append_covered(start, gap.start, &mut output)?;
+            let at = output.len();
+            output.resize(at + missing as usize, 0);
+            file.append_covered(gap.end, end, &mut output)?;
+            Some((
+                PartialRange {
+                    output,
+                    at,
+                    gap,
+                    _scratch: scratch,
+                },
+                size - missing,
+            ))
+        })
+    }
+
     async fn read_pinned(
         &self,
         io: &StorageIo,
         key: &str,
         start: u64,
         size: u64,
+        window: Option<&Arc<ReadBudget>>,
     ) -> Result<Reply, StorageError> {
         if self.object != identity::fingerprint(&[key])
             || size == 0
@@ -1120,6 +1227,8 @@ impl Lease {
             };
         };
         let mut leader = None;
+        let mut partial = None;
+        let mut offset = start;
         let response = if let Some(response) = first {
             response
         } else {
@@ -1156,11 +1265,22 @@ impl Lease {
                     return Ok(hit);
                 }
             }
-            if self.required.is_some() {
-                self.checked_data(io, key, start, size, pin).await?
+            let wanted = if let Some(parts) = self.partial(pin, start, size, window) {
+                offset = parts.gap.start;
+                let missing = parts.gap.end - offset;
+                if let Some(hit) = self.cached(pin, offset, missing, || true) {
+                    return Ok(parts.assemble(hit));
+                }
+                partial = Some(parts);
+                missing
             } else {
-                let response = io.fetch_range(key, start, size, Some(pin)).await?;
-                if self.check(&response, size)? != &**pin {
+                size
+            };
+            if self.required.is_some() {
+                self.checked_data(io, key, offset, wanted, pin).await?
+            } else {
+                let response = io.fetch_range(key, offset, wanted, Some(pin)).await?;
+                if self.check(&response, wanted)? != &**pin {
                     return Err(mismatch());
                 }
                 response
@@ -1170,22 +1290,28 @@ impl Lease {
             match &self.backend {
                 #[cfg(feature = "host-integration")]
                 Backend::Instance(client) => {
-                    client.publish(self.id, self.len, pin, start, &response.0);
+                    client.publish(self.id, self.len, pin, offset, &response.0);
                 }
                 Backend::Local => owner::credit_back(ReaderCache::from_pool(&self.pool).publish(
                     self.id,
                     self.len,
                     pin,
-                    start,
+                    offset,
                     &response.0,
                 )),
             }
         }
         drop(leader);
-        Ok(response)
+        Ok(match partial {
+            Some(parts) => parts.assemble(response),
+            None => response,
+        })
     }
 }
 
 #[cfg(test)]
 #[path = "ranges_tests.rs"]
 mod ranges_tests;
+
+#[cfg(all(test, feature = "host-integration"))]
+pub(crate) use ranges_tests::funded_range_fixture;

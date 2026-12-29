@@ -306,6 +306,12 @@ impl Record {
         mut cursor: u64,
         end: u64,
     ) -> std::io::Result<Option<Vec<u8>>> {
+        if super::gaps(&self.spans, cursor, end, |span| span.size)
+            .next()
+            .is_some()
+        {
+            return Ok(None);
+        }
         let Some((&first, _)) = self.spans.range(..=cursor).next_back() else {
             return Ok(None);
         };

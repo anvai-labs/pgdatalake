@@ -731,6 +731,15 @@ explicit intent and never consult it. Pinned by `regress/lakehouse/publisher`
 (the predicate) and `fixtures/publisher-scope-check.sh` (the worker's
 commits, against the live stack).
 
+Discovery joins delay candidates and grouped unpublished legacy rows in
+one statement. Each OID receives one policy resolution, including opted-in
+tables with no pending rows that still bound the sleep. Due tables stay in
+oldest-first order with OID as the tie breaker. Only their OIDs survive
+the discovery transaction. The worker checks opt-in again at the start of
+each publish transaction, since another table can have held up the cycle.
+The isolated [worker fixture](../../src/test/lakehouse/fixtures/publisher-discovery-check.py)
+covers opt-out during such a wait and explicit manual publication.
+
 Two adjacent questions are deliberately OUT of this scope and remain as they
 were: (a) an opted-in table that has no `lakehouse.managed_tables` identity
 row passes the predicate (relam + option only; such a table has no row to

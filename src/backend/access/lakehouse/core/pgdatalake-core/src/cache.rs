@@ -6,17 +6,11 @@
 //! A local profile's entries are keyed by its configured root and stay.
 
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
-use std::collections::HashMap;
+pub(crate) mod recency;
+use crate::reuse::store::Funded;
+use recency::RecencyMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-
-/// One cached entry: bytes + position in the LRU order.
-struct Entry {
-    bytes: Vec<u8>,
-    tick: u64,
-    /// The reservation that funded this entry under the tracked budget
-    /// (memory plan M1); released when the entry dies.
-    budget: Option<u64>,
-}
 
 /// Thread-safe LRU for object bytes and ranges. Keys include the storage
 /// scope, caller namespace, object key and range. Oversized and empty
@@ -47,7 +41,6 @@ pub fn clear() {
     #[cfg(feature = "host-integration")]
     crate::reuse::ranges::clear();
     let _released = global().lock().reset();
-    global().release_reservations();
     crate::memory::front::flush_all();
 }
 
@@ -61,11 +54,9 @@ struct CacheKey {
 
 struct CacheInner {
     max_bytes: u64,
-    map: HashMap<CacheKey, Entry>,
+    map: RecencyMap<CacheKey, Funded>,
+    scopes: HashMap<Arc<str>, HashSet<Arc<CacheKey>>>,
     used: u64,
-    /// Credit of entries that died, returned at the next release pass.
-    reservations: Vec<u64>,
-    tick: u64,
     hits: u64,
     misses: u64,
     fetched: u64,
@@ -84,9 +75,9 @@ impl BlockCache {
         BlockCache {
             inner: Arc::new(Mutex::new(CacheInner {
                 max_bytes,
-                map: HashMap::new(),
+                map: RecencyMap::default(),
+                scopes: HashMap::new(),
                 used: 0,
-                tick: 0,
                 hits: 0,
                 misses: 0,
                 fetched: 0,
@@ -94,7 +85,6 @@ impl BlockCache {
                 evicted: 0,
                 released: 0,
                 rejected: 0,
-                reservations: Vec::new(),
             })),
         }
     }
@@ -104,38 +94,16 @@ impl BlockCache {
     }
 
     /// Change the payload budget without replacing the cache that live
-    /// scope guards registered. Bulk shrink orders victims once, avoiding
-    /// a full hash-table walk per eviction on a large SET LOCAL or RESET.
+    /// scope guards registered. Only visit entries actually retired.
     pub fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
-        if inner.used <= max_bytes {
-            return;
-        }
-        let mut order: Vec<_> = inner
-            .map
-            .values()
-            .map(|entry| (entry.tick, entry.bytes.len() as u64))
-            .collect();
-        order.sort_unstable_by_key(|&(tick, _)| tick);
-        for (tick, cost) in order {
-            inner.used -= cost;
-            inner.released += cost;
-            if inner.used <= max_bytes {
-                inner.remove_where(|entry| entry.tick <= tick);
-                break;
-            }
+        while inner.used > max_bytes {
+            let bytes = inner.remove_oldest();
+            inner.released += bytes;
         }
         drop(inner);
-        self.release_reservations();
-    }
-
-    /// Return the credit of every entry that died since the last call.
-    pub(crate) fn release_reservations(&self) {
-        let reservations = std::mem::take(&mut self.lock().reservations);
-        for reservation in reservations {
-            crate::memory::front::release(reservation);
-        }
+        crate::memory::front::flush_if_due();
     }
 
     fn scoped_key(io: &StorageIo, scope: &str, key: &str, range: Option<(u64, u64)>) -> CacheKey {
@@ -165,14 +133,27 @@ impl BlockCache {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        self.get_range_in_window(io, scope, key, offset, len, None)
+    }
+
+    /// Only a projected reader can lend its local demand window to gap assembly.
+    pub(crate) fn get_range_in_window(
+        &self,
+        io: &StorageIo,
+        scope: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+        window: Option<&Arc<crate::memory::read::ReadBudget>>,
+    ) -> Result<Vec<u8>, StorageError> {
         if !enabled() {
-            return io.get_range(key, offset, len);
+            return io.get_range_in_window(key, offset, len, window);
         }
         let sk = || Self::scoped_key(io, scope, key, Some((offset, len)));
         if let Some(bytes) = Self::handle_only(io).then(|| self.lookup(&sk())).flatten() {
             return Ok(bytes);
         }
-        let bytes = io.get_range(key, offset, len)?;
+        let bytes = io.get_range_in_window(key, offset, len, window)?;
         Ok(if Self::handle_only(io) {
             self.fill_read(io, sk(), bytes)
         } else {
@@ -284,26 +265,22 @@ impl BlockCache {
 
     fn lookup(&self, key: &CacheKey) -> Option<Vec<u8>> {
         let mut inner = self.lock();
-        inner.tick += 1;
-        let tick = inner.tick;
-        let hit = inner.map.get_mut(key).map(|entry| {
-            entry.tick = tick;
-            entry.bytes.clone()
-        });
-        if let Some(bytes) = &hit {
-            inner.hits += 1;
-            inner.copied += bytes.len() as u64;
-            if key.range.is_some() {
-                drop(inner);
-                crate::storage::delivery_record(|d| {
-                    d.handle_hits += 1;
-                    d.handle_bytes += bytes.len() as u64;
-                });
-            }
-        } else {
+        let Some(bytes) = inner.map.access(key).cloned() else {
             inner.misses += 1;
+            return None;
+        };
+        inner.hits += 1;
+        inner.copied += bytes.len() as u64;
+        drop(inner);
+        if key.range.is_some() {
+            crate::storage::delivery_record(|d| {
+                d.handle_hits += 1;
+                d.handle_bytes += bytes.len() as u64;
+            });
         }
-        hit
+        // Eviction can proceed during the copy. The shared payload owns
+        // its credit through the last reader, even after the cache dies.
+        Some(bytes.to_vec())
     }
 
     fn fill_read(&self, io: &StorageIo, key: CacheKey, bytes: Vec<u8>) -> Vec<u8> {
@@ -353,31 +330,16 @@ impl BlockCache {
             return;
         }
         while cost > inner.max_bytes - inner.used {
-            let victim = inner
-                .map
-                .iter()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| k.clone());
-            let Some(victim) = victim else {
-                break;
-            };
-            if let Some(entry) = inner.map.remove(&victim) {
-                inner.used -= entry.bytes.len() as u64;
-                inner.evicted += entry.bytes.len() as u64;
-                // An entry died: its credit goes back at the next release pass.
-                inner.reservations.extend(entry.budget);
-            }
+            let bytes = inner.remove_oldest();
+            inner.evicted += bytes;
         }
-        inner.tick += 1;
-        let tick = inner.tick;
-        inner.map.insert(
-            sk,
-            Entry {
-                bytes: bytes.to_vec(),
-                tick,
-                budget,
-            },
-        );
+        let sk = Arc::new(sk);
+        inner
+            .scopes
+            .entry(sk.storage.clone())
+            .or_default()
+            .insert(sk.clone());
+        inner.map.insert(sk, Funded::new(Arc::from(bytes), budget));
         inner.used += cost;
         // The borrow of io keeps the guard alive through registration.
         // Never hold the cache and registration locks at the same time.
@@ -385,7 +347,7 @@ impl BlockCache {
         if let Some(guard) = &io.scope_guard {
             guard.record(&self.inner);
         }
-        self.release_reservations();
+        crate::memory::front::flush_if_due();
     }
 
     /// (hits, misses) — test/diagnostics only.
@@ -439,13 +401,14 @@ impl BlockCache {
     /// The entry count and the bytes kept under the storage handle `scope`.
     #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn scoped_entries(&self, scope: &str) -> (usize, u64) {
-        let inner = self.lock();
-        inner
-            .map
-            .iter()
-            .filter(|(key, _)| key.storage.as_ref() == scope)
-            .fold((0, 0), |(count, bytes), (_, entry)| {
-                (count + 1, bytes + entry.bytes.len() as u64)
+        let mut inner = self.lock();
+        let CacheInner { scopes, map, .. } = &mut *inner;
+        scopes
+            .get(scope)
+            .into_iter()
+            .flatten()
+            .fold((0, 0), |(count, bytes), key| {
+                (count + 1, bytes + map.get_mut(key).unwrap().len() as u64)
             })
     }
 }
@@ -481,26 +444,26 @@ fn lock_cache(cache: &Mutex<CacheInner>) -> MutexGuard<'_, CacheInner> {
 }
 
 impl CacheInner {
-    /// Remove the entries `doomed` names, retiring each.
-    fn remove_where(&mut self, doomed: impl Fn(&Entry) -> bool) {
-        let mut kept = HashMap::with_capacity(self.map.len());
-        let mut dead = Vec::new();
-        for (key, entry) in self.map.drain() {
-            if doomed(&entry) {
-                dead.push(entry);
-            } else {
-                kept.insert(key, entry);
-            }
+    fn remove_oldest(&mut self) -> u64 {
+        let (key, data) = self.map.pop_oldest().expect("nonempty cache");
+        let keys = self
+            .scopes
+            .get_mut(&key.storage)
+            .expect("live storage scope");
+        keys.remove(&key);
+        if keys.is_empty() {
+            self.scopes.remove(&key.storage);
         }
-        self.map = kept;
-        self.reservations
-            .extend(dead.into_iter().filter_map(|entry| entry.budget));
+        let bytes = data.len() as u64;
+        self.used -= bytes;
+        bytes
     }
 
     /// Forget every entry and keep the counters. Returns the bytes released.
     fn forget_all(&mut self) -> u64 {
         let released = std::mem::take(&mut self.used);
-        self.remove_where(|_| true);
+        self.scopes = HashMap::new();
+        self.map = RecencyMap::default();
         self.released += released;
         released
     }
@@ -520,23 +483,16 @@ impl CacheInner {
     /// are unreachable, so dropping them is no read. Returns the entry
     /// count and the bytes released.
     fn forget_scope(&mut self, scope: &str) -> (usize, u64) {
-        let mut removed = 0usize;
-        let mut freed = 0u64;
-        let mut kept = HashMap::with_capacity(self.map.len());
-        let mut dead = Vec::new();
-        for (key, entry) in self.map.drain() {
-            if key.storage.as_ref() == scope {
-                removed += 1;
-                freed += entry.bytes.len() as u64;
-                dead.push(entry);
-            } else {
-                kept.insert(key, entry);
-            }
+        let Some(keys) = self.scopes.remove(scope) else {
+            return (0, 0);
+        };
+        let removed = keys.len();
+        let mut freed = 0;
+        for key in keys {
+            let data = self.map.remove(&key).expect("live scope entry");
+            freed += data.len() as u64;
         }
-        self.map = kept;
-        self.reservations
-            .extend(dead.into_iter().filter_map(|entry| entry.budget));
-        self.used = self.used.saturating_sub(freed);
+        self.used -= freed;
         self.released += freed;
         (removed, freed)
     }
@@ -585,15 +541,8 @@ impl Drop for ScopeGuard {
             .caches
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut reservations = Vec::new();
         for cache in caches.iter().filter_map(Weak::upgrade) {
-            let mut inner = lock_cache(&cache);
-            inner.forget_scope(&self.scope);
-            // The handle's end is where its credit goes back.
-            reservations.append(&mut inner.reservations);
-        }
-        for reservation in reservations {
-            crate::memory::front::release(reservation);
+            lock_cache(&cache).forget_scope(&self.scope);
         }
         crate::memory::front::flush_all();
         #[cfg(all(test, feature = "host-integration"))]
@@ -993,16 +942,16 @@ mod tests {
         assert!(cache.lookup(&key).is_some());
         {
             let mut inner = cache.inner.lock().unwrap();
-            inner.map.get_mut(&key).unwrap().budget = Some(7);
+            *inner.map.get_mut(&key).unwrap() = Funded::new(Arc::from(&b"0123456789"[..]), Some(7));
             inner.used = 3;
         }
+        let ledger = crate::reuse::ranges::instance::ledger();
+        let pending = ledger.pending_count();
         crate::test_poison::poison(|| cache.inner.lock());
 
         assert_eq!(cache.stats(), (1, 0, 0, 0, 0));
         assert_eq!(cache.memory_stats().charged, 0);
-        assert_eq!(cache.inner.lock().unwrap().reservations, [7]);
-        cache.release_reservations();
-        assert_eq!(cache.lock().reservations, [] as [u64; 0]);
+        assert_eq!(ledger.pending_count(), pending + 1);
 
         // The cache works again: a later fill stays.
         cache.fill(&io, key.clone(), b"0123456789");
@@ -1031,6 +980,22 @@ mod tests {
         drop(io);
         assert!(!cache.inner.is_poisoned());
         assert_eq!(cache.stats(), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn dropping_the_cache_returns_live_retention_credit() {
+        let (_dir, io) = fixture();
+        let ledger = crate::reuse::ranges::instance::ledger();
+        let pending = ledger.pending_count();
+        let cache = BlockCache::new(8);
+        let key = BlockCache::scoped_key(&io, "", "live", None);
+        cache.fill(&io, key.clone(), b"rows");
+        *cache.lock().map.get_mut(&key).unwrap() = Funded::new(Arc::from(&b"rows"[..]), Some(123));
+        let reader = cache.lock().map.access(&key).unwrap().clone();
+        drop(cache);
+        assert_eq!(ledger.pending_count(), pending);
+        drop(reader);
+        assert_eq!(ledger.pending_count(), pending + 1);
     }
 
     #[test]

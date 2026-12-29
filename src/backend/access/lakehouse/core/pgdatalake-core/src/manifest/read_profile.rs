@@ -30,6 +30,16 @@ impl ManifestReadProfile {
         }
     }
 
+    /// The writer must also be able to decode each unpartitioned
+    /// manifest. Keep replacement header checks and require scoped IDs.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn for_overwrite(&self) -> Self {
+        Self {
+            scoped: true,
+            ..*self
+        }
+    }
+
     pub(crate) fn list(&self, bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
         parse_manifest_list_impl(
             bytes,

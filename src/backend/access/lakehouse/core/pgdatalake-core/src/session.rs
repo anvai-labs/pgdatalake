@@ -9,7 +9,6 @@
 use crate::catalog::commit::CommitCatalog as _;
 use crate::catalog::publication::{REWRITE_KEY, REWRITE_LIST, REWRITE_OUTPUTS};
 use crate::catalog::rest::TokenProvider;
-use crate::reuse::authority::ReadAuthority;
 use crate::scan::{ScanPlan, ScanPredicate};
 use crate::storage::S3Options;
 use crate::table_reader::{StatisticsWalk, TableReader};
@@ -356,6 +355,7 @@ impl CatalogClient {
             },
             &base,
             Some(max_bytes),
+            None,
         )?;
         let prepared = self
             .tables
@@ -616,198 +616,184 @@ impl CatalogClient {
         let loc = crate::storage::parse_location(&st.location)?;
         let io = crate::storage::StorageIo::open(&loc, Some(&st.s3))?;
 
-        let landed = self
-            .tables
-            .catalog()
-            .commit_with_retry(
-                namespace,
-                table,
-                |lt| {
-                    // the FRESH base is authoritative per attempt; a
-                    // table replaced under us has a different uuid and
-                    // the requirement fails server-side (never adopted)
-                    let md_owned;
-                    let md = match lt.metadata.as_ref() {
-                        Some(inline) if !matches!(intent, CommitIntent::Replace { .. }) => inline,
-                        _ => {
-                            md_owned = Self::stored_write_view(st, lt).map_err(|e| match e {
-                                StorageError::Conflict(m) => RestError::Conflict(m),
-                                other => RestError::Http(other.to_string()),
-                            })?;
-                            &md_owned
-                        }
-                    };
-                    let parent = st.refreshed_head(md).map_err(|e| RestError::Conflict(e.into()))?;
-                    if reserved.is_some_and(|r| parent != Some(r.parent)) {
-                        return Err(RestError::Conflict(
-                            "another writer moved the table after this commit was prepared".into(),
-                        ));
+        let landed = self.tables.catalog().commit_with_retry(
+            namespace,
+            table,
+            |lt| {
+                // the FRESH base is authoritative per attempt; a
+                // table replaced under us has a different uuid and
+                // the requirement fails server-side (never adopted)
+                let md_owned;
+                let md = match lt.metadata.as_ref() {
+                    Some(inline) if !matches!(intent, CommitIntent::Replace { .. }) => inline,
+                    _ => {
+                        md_owned = Self::stored_write_view(st, lt).map_err(|e| match e {
+                            StorageError::Conflict(m) => RestError::Conflict(m),
+                            other => RestError::Http(other.to_string()),
+                        })?;
+                        &md_owned
                     }
-                    // Never reinterpret a prepared selection. Even a catalog
-                    // reusing a schema, spec or snapshot ID must not change
-                    // the definition behind it between selection and POST.
-                    if let CommitIntent::Replace { base, .. } = intent {
-                        if md != base {
-                            return Err(RestError::Conflict("replacement base changed".into()));
-                        }
+                };
+                let parent = st
+                    .refreshed_head(md)
+                    .map_err(|e| RestError::Conflict(e.into()))?;
+                if reserved.is_some_and(|r| parent != Some(r.parent)) {
+                    return Err(RestError::Conflict(
+                        "another writer moved the table after this commit was prepared".into(),
+                    ));
+                }
+                // Never reinterpret a prepared selection. Even a catalog
+                // reusing a schema, spec or snapshot ID must not change
+                // the definition behind it between selection and POST.
+                if let CommitIntent::Replace { base, .. } = intent {
+                    if md != base {
+                        return Err(RestError::Conflict("replacement base changed".into()));
                     }
-                    // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
-                    // its assertion is derived from — the first included. A
-                    // lost-reply attempt can land between this publisher's
-                    // rule-1 lookup and this load without any Conflict; the
-                    // base check is what finds it.
-                    if let Some(marker) = marker {
-                        // spec 15 §4.3.2: the certified-target refusal on
-                        // the SAME fresh base — a bound publish can land
-                        // between the publisher's own check and this
-                        // commit's Conflict replan, and the replan must not
-                        // commit a legacy carrier above it
-                        if crate::catalog::publication::certified_transport_carrier(md) {
-                            return Err(RestError::CertifiedTarget(
-                                "a snapshot stamped by the bound transport is on main; \
+                }
+                // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
+                // its assertion is derived from — the first included. A
+                // lost-reply attempt can land between this publisher's
+                // rule-1 lookup and this load without any Conflict; the
+                // base check is what finds it.
+                if let Some(marker) = marker {
+                    // spec 15 §4.3.2: the certified-target refusal on
+                    // the SAME fresh base — a bound publish can land
+                    // between the publisher's own check and this
+                    // commit's Conflict replan, and the replan must not
+                    // commit a legacy carrier above it
+                    if crate::catalog::publication::certified_transport_carrier(md) {
+                        return Err(RestError::CertifiedTarget(
+                            "a snapshot stamped by the bound transport is on main; \
                                  a legacy publish here would stop every certified read \
                                  of the table at the last certified pin below it"
-                                    .into(),
-                            ));
-                        }
-                        crate::catalog::publication::check_marker_on_base(md, marker)?;
-                    }
-                    let base_seq = md.last_sequence_number;
-                    if !deleted.is_empty()
-                        && (parent != st.base_snapshot_id
-                            || md.format_version != crate::catalog::metadata::FormatVersion::V2
-                            || Some(md.current_schema_id) != st.schema_id
-                            || md.default_partition_spec_id.unwrap_or(0) != st.partition_spec_id)
-                    {
-                        return Err(RestError::Conflict(
-                            "copy-on-write source snapshot or table definition changed".into(),
+                                .into(),
                         ));
                     }
-                    let base_list = md.current_snapshot().map(|snap| snap.manifest_list.clone());
-
-                    // blocker #1: carry the fresh base's live manifests
-                    let carried = match &base_list {
-                        Some(path) => {
+                    crate::catalog::publication::check_marker_on_base(md, marker)?;
+                }
+                let base_seq = md.last_sequence_number;
+                if !deleted.is_empty()
+                    && (parent != st.base_snapshot_id
+                        || md.format_version != crate::catalog::metadata::FormatVersion::V2
+                        || Some(md.current_schema_id) != st.schema_id
+                        || md.default_partition_spec_id.unwrap_or(0) != st.partition_spec_id)
+                {
+                    return Err(RestError::Conflict(
+                        "copy-on-write source snapshot or table definition changed".into(),
+                    ));
+                }
+                // Carry exactly the list checked for liveness. A retry
+                // has its own fresh base and no evidence from this one.
+                let (carried, overwrite) = if deleted.is_empty() {
+                    let carried = match md.current_snapshot() {
+                        Some(snapshot) => {
                             let (cio, ckey) =
-                                crate::scan::open_for(path, Some(&st.s3)).map_err(|e| {
-                                    RestError::Http(e.to_string())
-                                })?;
-                            crate::manifest::parse_manifest_list(&cio.get_bytes(&ckey).map_err(
-                                |e| RestError::Http(e.to_string()),
-                            )?)
+                                crate::scan::open_for(&snapshot.manifest_list, Some(&st.s3))
+                                    .map_err(|e| RestError::Http(e.to_string()))?;
+                            crate::manifest::parse_manifest_list(
+                                &cio.get_bytes(&ckey)
+                                    .map_err(|e| RestError::Http(e.to_string()))?,
+                            )
                             .map_err(|e| RestError::Http(e.to_string()))?
                         }
                         None => Vec::new(),
                     };
-
-                    // slice 28: lost-update protection — every deleted
-                    // path must still be LIVE in the fresh base (plan_scan
-                    // applies the cross-manifest DELETED exclusion, so a
-                    // path another writer already removed is absent here)
-                    if !deleted.is_empty() {
-                        let plan = if matches!(intent, CommitIntent::Replace { .. }) {
-                            let snapshot = md.current_snapshot().ok_or_else(||
-                                RestError::Conflict("replacement head missing".into()))?;
-                            crate::scan::plan_snapshot(
-                                md, snapshot, md.current_schema(), Some(&st.s3), None,
-                                crate::scan::SnapshotScope::Replacement,
-                                &ReadAuthority::PerOpen,
-                            )
-                        } else {
-                            crate::scan::plan_scan(md, None, Some(&st.s3), None)
-                        }.map_err(|e| match e {
-                            StorageError::Conflict(m) => RestError::Conflict(m),
-                            other => RestError::Http(other.to_string()),
-                        })?;
-                        if plan.relies_on_legacy_mask {
-                            return Err(RestError::Conflict(
-                                "copy-on-write cannot replace a legacy cross-manifest deletion".into()
-                            ));
-                        }
-                        if !plan.delete_tasks.is_empty() {
-                            return Err(RestError::Conflict(
-                                "copy-on-write snapshot contains Iceberg deletes".into()
-                            ));
-                        }
-                        let live: std::collections::HashSet<&str> = plan
-                            .tasks
-                            .iter()
-                            .map(|t| t.entry.data_file.file_path.as_str())
-                            .collect();
-                        for d in deleted {
-                            if !live.contains(d.file_path.as_str()) {
-                                return Err(RestError::Conflict(format!(
-                                    "overwrite conflict: file {} is no longer live in the table's current snapshot (a concurrent writer removed or rewrote it); aborting to avoid a lost update",
-                                    d.file_path
-                                )));
-                            }
-                        }
-                    }
-
-                    let snapshot_id = reserved.map_or_else(new_snapshot_id, |r| r.id);
-
-                    let mut written = crate::snapshot_write::write_table_snapshot(
+                    (carried, None)
+                } else {
+                    let walk = crate::snapshot_write::Overwrite::plan(
+                        md,
                         &io,
-                        &st.location,
-                        new_files,
-                        crate::snapshot_write::SnapshotParams {
-                            snapshot_id,
-                            timestamp_ms: std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_millis() as i64),
-                            parent_snapshot_id: parent,
-                            last_sequence_number: base_seq,
-                            schema_id: st.schema_id,
-                            partition_spec_id: st.partition_spec_id,
-                            carried_manifests: carried,
-                            deleted_files: deleted.to_vec(),
-                        },
-                        md, None,
+                        Some(&st.s3),
+                        deleted,
+                        matches!(intent, CommitIntent::Replace { .. }),
                     )
-                    .map_err(|e| RestError::Http(e.to_string()))?;
-                    if let Some(marker) = marker {
-                        marker.stamp(&mut written.snapshot);
-                    }
-                    if let CommitIntent::Replace {operation, input_bytes, output_digest, ..} = intent {
-                        let summary = &mut written.snapshot.summary;
-                        summary.insert("operation".into(), "replace".into());
-                        summary.insert(REWRITE_KEY.into(), operation.into());
-                        summary.insert(REWRITE_OUTPUTS.into(), output_digest.into());
-                        summary.insert(REWRITE_LIST.into(),
-                            crate::catalog::publication::hex_digest(written.manifest_list_digest));
-                        summary.insert("removed-files-size".into(),input_bytes.to_string());
-                    }
-                    let updates = vec![
-                        TableUpdate::AddSnapshot {
-                            snapshot: written.snapshot.clone(),
-                        },
-                        TableUpdate::advance_main(md, snapshot_id),
-                    ];
-                    let mut requirements = vec![
-                        TableRequirement::AssertTableUUID { uuid: st.table_uuid },
-                        TableRequirement::AssertRefSnapshotId {
-                            r#ref: "main".into(),
-                            snapshot_id: parent,
-                        },
-                    ];
-                    // The schema and default-spec ids are asserted on APPENDS
-                    // too (module 05b §8): the files were built from the
-                    // schema and the unpartitioned spec resolved at open, and
-                    // a table whose current schema or default spec moved in
-                    // between must not take them without a reload. The
-                    // reloaded base re-plans an append; an append that still
-                    // disagrees after the retries is a 40001 at the caller.
-                    requirements.push(TableRequirement::AssertCurrentSchemaId {
-                        current_schema_id: md.current_schema_id,
-                    });
-                    requirements.push(TableRequirement::AssertDefaultSpecId {
-                        default_spec_id: i64::from(st.partition_spec_id),
-                    });
-                    Ok((requirements, updates))
-                },
-                if deleted.is_empty() && reserved.is_none() { retries } else { 0 },
-                std::time::Duration::from_millis(50),
-            );
+                    .map_err(|e| match e {
+                        StorageError::Conflict(m) => RestError::Conflict(m),
+                        other => RestError::Http(other.to_string()),
+                    })?;
+                    (Vec::new(), Some(walk))
+                };
+
+                let snapshot_id = reserved.map_or_else(new_snapshot_id, |r| r.id);
+
+                let mut written = crate::snapshot_write::write_table_snapshot(
+                    &io,
+                    &st.location,
+                    new_files,
+                    crate::snapshot_write::SnapshotParams {
+                        snapshot_id,
+                        timestamp_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as i64),
+                        parent_snapshot_id: parent,
+                        last_sequence_number: base_seq,
+                        schema_id: st.schema_id,
+                        partition_spec_id: st.partition_spec_id,
+                        carried_manifests: carried,
+                        deleted_files: deleted.to_vec(),
+                    },
+                    md,
+                    None,
+                    overwrite,
+                )
+                .map_err(|e| RestError::Http(e.to_string()))?;
+                if let Some(marker) = marker {
+                    marker.stamp(&mut written.snapshot);
+                }
+                if let CommitIntent::Replace {
+                    operation,
+                    input_bytes,
+                    output_digest,
+                    ..
+                } = intent
+                {
+                    let summary = &mut written.snapshot.summary;
+                    summary.insert("operation".into(), "replace".into());
+                    summary.insert(REWRITE_KEY.into(), operation.into());
+                    summary.insert(REWRITE_OUTPUTS.into(), output_digest.into());
+                    summary.insert(
+                        REWRITE_LIST.into(),
+                        crate::catalog::publication::hex_digest(written.manifest_list_digest),
+                    );
+                    summary.insert("removed-files-size".into(), input_bytes.to_string());
+                }
+                let updates = vec![
+                    TableUpdate::AddSnapshot {
+                        snapshot: written.snapshot.clone(),
+                    },
+                    TableUpdate::advance_main(md, snapshot_id),
+                ];
+                let mut requirements = vec![
+                    TableRequirement::AssertTableUUID {
+                        uuid: st.table_uuid,
+                    },
+                    TableRequirement::AssertRefSnapshotId {
+                        r#ref: "main".into(),
+                        snapshot_id: parent,
+                    },
+                ];
+                // The schema and default-spec ids are asserted on APPENDS
+                // too (module 05b §8): the files were built from the
+                // schema and the unpartitioned spec resolved at open, and
+                // a table whose current schema or default spec moved in
+                // between must not take them without a reload. The
+                // reloaded base re-plans an append; an append that still
+                // disagrees after the retries is a 40001 at the caller.
+                requirements.push(TableRequirement::AssertCurrentSchemaId {
+                    current_schema_id: md.current_schema_id,
+                });
+                requirements.push(TableRequirement::AssertDefaultSpecId {
+                    default_spec_id: i64::from(st.partition_spec_id),
+                });
+                Ok((requirements, updates))
+            },
+            if deleted.is_empty() && reserved.is_none() {
+                retries
+            } else {
+                0
+            },
+            std::time::Duration::from_millis(50),
+        );
         match landed {
             Ok((location, id)) => Ok(AppendOutcome::Committed(location, id)),
             Err(RestError::AlreadyCommitted(id)) => Ok(AppendOutcome::AlreadyCommitted(id)),
@@ -1428,9 +1414,12 @@ mod tests {
             record_count: 3,
             file_size_in_bytes: 4096,
         }];
+        crate::storage::begin_origin_capture();
         let (new_loc, _snap) = client
             .commit_append(&st, &["analytics"], "events", &[], &deleted, 3)
             .expect("overwrite commit");
+        // One fresh metadata file, its list and the sole carried manifest.
+        assert_eq!(crate::storage::end_origin_capture().whole_gets, 3);
         assert!(new_loc.contains("00002-x.metadata.json"));
 
         let body = handle.join().unwrap();

@@ -81,6 +81,10 @@ extern void lakehouse_row_builder_set_source(LakehouseRowBuilder *builder, Tuple
 extern void lakehouse_row_builder_fill(LakehouseRowBuilder *builder, TupleDesc desc,
 									   uint32 row, Datum *values, bool *isnull);
 
+/* Allocate values in the caller's context without disturbing the scan row. */
+extern void lakehouse_row_builder_fill_current(LakehouseRowBuilder *builder, TupleDesc desc,
+											   uint32 row, Datum *values, bool *isnull);
+
 /* Put the value of one attribute, from 0, in its place in the row, if any. */
 static inline void
 lakehouse_row_builder_put(const LakehouseRowBuilder *builder, int attno,

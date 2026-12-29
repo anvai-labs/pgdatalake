@@ -44,6 +44,32 @@ fn open(origin: &Origin, key: &str, snapshot: i64) -> StorageIo {
     io
 }
 
+#[cfg(feature = "host-integration")]
+pub(crate) fn funded_range_fixture() -> (Origin, StorageIo, &'static str) {
+    let origin = source();
+    origin.replace(DATA, vec![17; 65_536]);
+    let io = open(&origin, "a", 42);
+    io.get_range(KEY, 0, 4096).unwrap();
+    (origin, io, KEY)
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn abandoning_partial_range_releases_gap_credit() {
+    let (_origin, io, _) = funded_range_fixture();
+    let lease = io.data_lease.as_ref().unwrap();
+    let tag = lease.pin.get().unwrap().as_ref().unwrap().as_ref().unwrap();
+    let window = ReadBudget::for_test(8192);
+    let demand = window.claim_local(6144).unwrap();
+    let pending = lease.partial(tag, 0, 6144, Some(&window)).unwrap();
+    assert_eq!(window.free(), 0);
+    assert!(lease.partial(tag, 0, 6144, Some(&window)).is_none());
+    drop(pending);
+    assert_eq!(window.free(), 2048);
+    drop(demand);
+    assert_eq!(window.free(), 8192);
+}
+
 #[test]
 #[cfg(feature = "host-integration")]
 fn probe_is_bound_on_open_bounded_and_never_used_as_data() {
@@ -299,12 +325,45 @@ fn overlapping_demands_cover_the_union_and_skip_holes() {
     let bytes = origin.object(DATA).unwrap();
     cold.get_range(KEY, 24, 8).unwrap();
     cold.get_range(KEY, 0, 8).unwrap();
-    cold.get_range(KEY, 4, 24).unwrap();
+    let partial = origin.mark();
+    assert_eq!(cold.get_range(KEY, 4, 24).unwrap(), bytes[4..28]);
+    let requests = origin.since(partial);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].byte_range, Some((8, Some(23))));
+    assert!(requests[0].if_match.is_some());
     let mark = origin.mark();
     let warm = open(&origin, "a", 42);
     assert_eq!(warm.get_range(KEY, 0, 32).unwrap(), bytes[..32]);
     assert_eq!(warm.get_range(KEY, 6, 21).unwrap(), bytes[6..27]);
     assert_eq!(origin.since(mark).len(), 1);
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn single_gap_uses_one_conditional_read_and_multiple_holes_fall_back() {
+    let origin = source();
+    let bytes = origin.object(DATA).unwrap();
+    let cold = open(&origin, "a", 42);
+    cold.get_range(KEY, 8, 8).unwrap();
+    for (start, size, interval) in [
+        (0, 24, (0, Some(23))),  // two gaps
+        (20, 8, (24, Some(27))), // suffix missing
+        (31, 4, (31, Some(34))),
+        (28, 6, (28, Some(30))), // prefix missing
+    ] {
+        let mark = origin.mark();
+        let got = cold.get_range(KEY, start, size).unwrap();
+        assert_eq!(got, bytes[start as usize..(start + size) as usize]);
+        let requests = origin.since(mark);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].byte_range, Some(interval));
+        assert!(requests[0].if_match.is_some());
+    }
+    origin.replace(DATA, vec![99; bytes.len()]);
+    assert!(
+        cold.get_range(KEY, 32, 8).is_err(),
+        "a failed gap read must discard the cached prefix"
+    );
 }
 
 #[test]

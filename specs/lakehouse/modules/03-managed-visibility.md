@@ -16,6 +16,56 @@ ledger before the enrollment provider is wired.
 3. Expose one local adapter to claim and finalize exact segments. The ledger schema owns uniqueness, segment/payload integrity, claim lifetime, lease generation checks and retention. Group readers and reclaim data by certified retention/cut validity. A relid drop or rebound must not redirect prior work to a new remote UUID.
 4. Derive metadata COUNT from the same published pin and local overlay proof, with PostgreSQL permissions, view behavior and RLS intact. Fall back to an ordinary scan when proof fails. Keep a single owner for scan-time visibility and COUNT. First delivery is append only.
 
+### Statement and transaction storage (2026-12-29)
+
+The host checks certified additions with one seen-ID set and keeps one
+immutable array of members. Each known pin borrows its prefix until
+selection returns. A known empty prefix at enrollment uses a NULL
+pointer and a zero count, including for the parent of a pending v2
+publication. The membership state distinguishes it from an unknown pin.
+A proved pending head owns independent storage. The
+selector walks newest first, removing suffixes only for shared prefixes.
+It checks arbitrary complete claims in full, including those after the
+chosen pin. A cut requires zero invisible members and zero uncovered
+visible segments with missing payloads. The overlay is emitted in
+ascending order once. COUNT merges it with ordered visible counts and
+refuses unmatched IDs and overflow. A bound reader verifies the ordered
+segment IDs and sealed payload digests before decoding each payload.
+
+The transaction owns geometrically grown slot arrays and reserves the
+remaining COPY batch on demand. Each contiguous run of rows with one
+subtransaction owner holds copies in a child memory context. A parent
+that writes again after RELEASE starts another run. Subtransaction abort
+pops the affected suffix, restores row count and frees its copied values.
+The retained arrays keep their capacity for reuse. Command visibility and
+layout checks still apply on every insert.
+
+Identity and published base use a relation-OID scan key on the
+attachment primary key. The private snapshot and identity lookup's
+command ID remain those of the requesting scan. A missing index allows a
+keyed heap scan. No mapping or authorization decision is cached.
+
+A serial staged scan uses one ordered read-only cursor under the pushed
+snapshot. Fetch at most 32 ledger tuples per call. Parallel readers keep
+their bounded claims. The table AM gives the decoder the exact bytea
+length and reuses one schema per scan. The JSON visitor validates the
+entire document and passes one rendered row at a time to PostgreSQL.
+A serial scan completes the overlay before it can return the first staged
+row, including under LIMIT. A parallel reader validates its whole claim.
+The host catches errors inside the row callback, stops decoding and
+rethrows the original error after the Rust frame returns.
+
+A rewindable tuplestore copies the live columns as C strings with a
+separate NULL bitmap. Type conversion stays at row delivery. The store
+uses work_mem per scan process and spills to PostgreSQL temporary files
+subject to temp_file_limit. A serial rescan rewinds the same store.
+Parallel readers clear their previous claim before refilling. ANALYZE
+uses the store's tuple count without another decoding or counting pass.
+These limits cover the decoded backlog. SPI results, a detoasted payload,
+the largest rendered row and the transaction's own writes use separate
+memory. The C callback copies all fields before the decoder reuses the
+row buffer. A rescan retains no pointers into Rust row storage.
+
 ## Independent test package
 
 ### First red case for managed COUNT
@@ -610,6 +660,16 @@ digest per 16 segments in id order
 A segment is then this ledger's when its rows reproduce the digest of the
 segment's group, which needs every segment of the group.
 
+The legacy publisher keeps 48 bytes per emitted segment in its batch
+buffer. It writes the id and byte length in network order and hashes the
+same payload bytes it passed to the writer. After file rollover fixes the
+sent prefix, the publisher chooses that prefix's group size and hashes
+the whole buffer and each group. No marker query reads the ledger again.
+During recovery, the publisher binary searches the sorted locked claims
+and chains matches by carrier in first-seen order. The base check consumes
+a set of distinct required snapshots in ancestry order. Finding the newest
+one is insufficient until every required snapshot has been accounted for.
+
 Rule 1 maps each claimed segment to the oldest carrier that matches it;
 two carriers can match one segment only if the same rows were committed
 twice, and either then records where they are. A (carrier, segment) pair
@@ -618,7 +678,7 @@ carrier, emits the segment, and arms the marker with the foreign pairs, so
 rule 3 does not read that id of that carrier as an overlap. Its other ids
 still are. A carrier that lands after the rule-1 pass is on no list: rule
 3 still restarts at rule 1, which judges it. Every read of the pass (rule
-1, the batch digest, the emission) runs on one snapshot taken after the
+1 and emission) runs on one snapshot taken after the
 claim, so a segment committed while the publisher waited for the table's
 lock is judged and sent with its rows (scenario L). The rows the lost
 stretch published stay in the remote table: they were committed there, and

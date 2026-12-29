@@ -652,6 +652,7 @@ impl PublicationCatalog for ScopedPublisher {
             },
             &base,
             Some(self.limits.manifest_bytes),
+            None,
         )?;
         self.check_send_lease()?;
         let mut snapshot = written.snapshot;

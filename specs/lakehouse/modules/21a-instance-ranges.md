@@ -276,6 +276,16 @@ The enabled path also skips remote Bloom-filter pruning. Metadata statistics
 continue to prune groups without allocating a remote Bloom-filter payload.
 With accounting disabled the adaptive reader uses its existing policy.
 
+**Partial local range hits (2026-12-29).** A file open can lend spare
+bytes of its own demand window for a single hole in the local range
+cache. The existing demand claim covers the complete destination.
+Copy the cached pieces directly into it. Before requesting the hole
+from disk or the provider, debit its exact size from unclaimed window
+bytes. Keep the debit until the gap response is copied and dropped.
+An error or cancellation releases it as well. With no window or
+insufficient spare credit, use the already funded full demand instead.
+This optimization never requests a separate owner grant.
+
 **Reusing funded header bytes (M2).** Within one projected file open,
 the last sequential page-header read can supply the prefix of the next
 exact page-body request. Keep one reference to that already funded buffer,

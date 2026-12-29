@@ -1017,6 +1017,33 @@ pub(crate) fn plan_snapshot(
     scope: SnapshotScope<'_>,
     authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<ScanPlan, StorageError> {
+    walk_snapshot(
+        md,
+        snapshot,
+        schema,
+        s3,
+        predicate,
+        scope,
+        authority,
+        #[cfg(feature = "host-integration")]
+        None,
+    )
+}
+
+// Keep the commit witness out of ScanPlan and all exported worker state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_snapshot(
+    md: &TableMetadata,
+    snapshot: &Snapshot,
+    schema: Option<&Schema>,
+    s3: Option<&S3Options>,
+    predicate: Option<&ScanPredicate>,
+    scope: SnapshotScope<'_>,
+    authority: &crate::reuse::authority::ReadAuthority,
+    #[cfg(feature = "host-integration")] mut overwrite: Option<
+        &mut crate::snapshot_write::Overwrite<'_>,
+    >,
+) -> Result<ScanPlan, StorageError> {
     let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
     let (bound_root, manifest_sha256, inventory) = match scope {
         SnapshotScope::Bound {
@@ -1040,6 +1067,10 @@ pub(crate) fn plan_snapshot(
     // validate` a one-byte conditional GET of bytes an earlier statement
     // stored. A bound read's handles carry no storage authority and always
     // fetch.
+    #[cfg(feature = "host-integration")]
+    let writing = overwrite.is_some();
+    #[cfg(not(feature = "host-integration"))]
+    let writing = false;
     let list_bytes = if let Some(expected) = manifest_sha256 {
         use crate::catalog::digest::{hex_digest, sha256};
         use crate::read_root::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
@@ -1055,6 +1086,8 @@ pub(crate) fn plan_snapshot(
             ));
         }
         bytes
+    } else if writing {
+        list_io.get_bytes(&list_key)?
     } else {
         crate::reuse::validate::read_list(&list_io, &list_key)?
     };
@@ -1091,7 +1124,7 @@ pub(crate) fn plan_snapshot(
             return Ok(plan);
         }
     }
-    let list_entries = manifests.list(&list_bytes)?;
+    let mut list_entries = manifests.list(&list_bytes)?;
     let mut capture = inventory.map(crate::reuse::inventory::Attempt::collect);
     #[cfg(feature = "host-integration")]
     if matches!(scope, SnapshotScope::Replacement) {
@@ -1152,8 +1185,10 @@ pub(crate) fn plan_snapshot(
         && crate::reuse::validate::window::enabled())
     .then(|| crate::reuse::validate::window::Window::new(crate::cache::global()));
     let mut cold = inventory.and_then(crate::reuse::inventory::Attempt::cold_window);
-    let mut remaining = list_entries.as_slice();
-    while let Some((mle, tail)) = remaining.split_first() {
+    #[cfg(feature = "host-integration")]
+    let mut required = writing.then(crate::snapshot_write::RequiredWindow::default);
+    let mut remaining = list_entries.as_mut_slice();
+    while let Some((mle, tail)) = remaining.split_first_mut() {
         remaining = tail;
         let spec = spec_index
             .get(&mle.partition_spec_id)
@@ -1187,7 +1222,16 @@ pub(crate) fn plan_snapshot(
             bytes
         } else {
             #[cfg(feature = "host-integration")]
-            if let Some(window) = &mut window {
+            if let Some(batch) = &mut required {
+                let later = remaining
+                    .iter()
+                    .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
+                    .map(|entry| {
+                        open_child(&entry.manifest_path)
+                            .map(|(handle, path)| (handle, path, entry.manifest_length))
+                    });
+                batch.read(&io, &key, mle.manifest_length, later)?
+            } else if let Some(window) = &mut window {
                 let later = remaining
                     .iter()
                     .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
@@ -1199,11 +1243,25 @@ pub(crate) fn plan_snapshot(
             #[cfg(not(feature = "host-integration"))]
             crate::reuse::validate::read(&io, &key)?
         };
+        #[cfg(feature = "host-integration")]
+        let writer_profile;
+        #[cfg(feature = "host-integration")]
+        let manifests = if writing && spec.fields.is_empty() {
+            writer_profile = manifests.for_overwrite();
+            &writer_profile
+        } else {
+            &manifests
+        };
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
         #[cfg(feature = "host-integration")]
         if matches!(scope, SnapshotScope::Replacement) {
             check_replacement_sequences(snapshot, mle, &entries)?;
         }
+        #[cfg(feature = "host-integration")]
+        if let Some(walk) = &mut overwrite {
+            walk.observe(mle, &entries, bytes, spec.fields.is_empty())?;
+        }
+        let mle = &*mle;
         let can_prune_by_partition = can_prune_by_partition && !spec.fields.is_empty();
         if can_prune_by_partition {
             partition_specs
@@ -1430,6 +1488,10 @@ pub(crate) fn plan_snapshot(
     };
     if let Some(walk) = capture {
         walk.stage(&plan);
+    }
+    #[cfg(feature = "host-integration")]
+    if let Some(walk) = overwrite {
+        walk.finish(list_entries);
     }
     Ok(plan)
 }
@@ -1811,11 +1873,10 @@ fn load_manifest_deletion_vectors(
             continue;
         };
         if task.sequence_number >= sequence {
-            containers.entry(&file.file_path).or_default().push((
-                descriptor,
-                rows,
-                task.sequence_number,
-            ));
+            containers
+                .entry(&file.file_path)
+                .or_default()
+                .push((descriptor, (rows, task.sequence_number)));
         }
     }
     ranges.validate()?;
@@ -1874,27 +1935,26 @@ fn load_manifest_deletion_vectors(
             (delete_sequence, std::sync::Arc::new(dv.positions)),
         );
     }
-    for (path, entries) in containers {
+    for (path, mut entries) in containers {
         let (io, key) = open(path)?;
         let reader =
             crate::puffin::PuffinDvReader::open(io, key, entries[0].0.file_size, skip_file_head)?;
-        for (descriptor, rows, sequence_number) in entries {
-            let positions = reader.read_dv(
-                descriptor.target,
-                descriptor.offset,
-                descriptor.length,
-                descriptor.cardinality,
-            )?;
-            if positions.max().is_some_and(|last| last >= rows) {
-                return Err(StorageError::Decode(
-                    "deletion vector position exceeds the referenced data file row count".into(),
-                ));
-            }
-            loaded.deletion_vectors.insert(
-                descriptor.target.to_owned(),
-                (sequence_number, std::sync::Arc::new(positions)),
-            );
-        }
+        reader.read_selected(
+            &mut entries,
+            |target, &(rows, sequence_number), positions| {
+                if positions.max().is_some_and(|last| last >= rows) {
+                    return Err(StorageError::Decode(
+                        "deletion vector position exceeds the referenced data file row count"
+                            .into(),
+                    ));
+                }
+                loaded.deletion_vectors.insert(
+                    target.to_owned(),
+                    (sequence_number, std::sync::Arc::new(positions)),
+                );
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }

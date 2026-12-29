@@ -416,7 +416,8 @@ pub struct PgDatalakeManagedPendingMember {
 }
 
 /// Borrowed pending-head proof inputs. All pointers are caller-owned and
-/// readable for the call; buffers never contain credentials.
+/// readable for the call. A zero-length array may be NULL, including
+/// the certified parent before the first publication.
 #[repr(C)]
 pub struct PgDatalakeManagedPendingProof {
     pub parent_pin: i64,
@@ -467,8 +468,8 @@ impl ManagedReadObservation {
         }
         let ancestry = self.certify_ancestry()?;
         let parent_members =
-            unsafe { std::slice::from_raw_parts(proof.parent_members, proof.parent_member_count) };
-        let members = unsafe { std::slice::from_raw_parts(proof.members, proof.member_count) }
+            unsafe { input_slice(proof.parent_members, proof.parent_member_count) };
+        let members = unsafe { input_slice(proof.members, proof.member_count) }
             .iter()
             .map(|member| SealedPendingMember {
                 segment_id: member.segment_id,
@@ -494,9 +495,7 @@ impl ManagedReadObservation {
                 expected_parent: (proof.expected_parent != 0).then_some(proof.expected_parent),
                 snapshot_id: proof.snapshot_id,
                 request_digest: proof.request_digest,
-                request_body: unsafe {
-                    std::slice::from_raw_parts(proof.request_body, proof.request_body_len)
-                },
+                request_body: unsafe { input_slice(proof.request_body, proof.request_body_len) },
             },
             members: &members,
         };

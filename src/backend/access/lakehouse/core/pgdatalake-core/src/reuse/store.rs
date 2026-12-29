@@ -15,8 +15,9 @@
 //! shared across credentials, endpoints or buckets, and no credential is
 //! kept: only the digest.
 
+use crate::cache::recency::RecencyMap;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::metadata_age::Proof;
@@ -142,7 +143,7 @@ impl std::fmt::Debug for Funded {
 }
 
 impl Funded {
-    fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
+    pub(crate) fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
         Self(Arc::new(FundedPayload {
             data,
             budget: budget.map(crate::memory::front::ReleaseOnDrop::new),
@@ -169,7 +170,6 @@ struct Entry {
     e_tag: Arc<str>,
     /// The last request that showed the bytes current.
     proof: Proof,
-    tick: u64,
 }
 
 /// How many objects a provider answered unqualified are remembered. Past it
@@ -178,10 +178,9 @@ pub(crate) const UNQUALIFIED_MEMORY: usize = 1024;
 
 #[derive(Debug, Default)]
 struct Inner {
-    map: HashMap<EntryKey, Entry>,
+    map: RecencyMap<EntryKey, Entry>,
     used: u64,
     max_bytes: u64,
-    tick: u64,
     /// Objects whose probe the provider could not answer as a validator
     /// would: never filled again, and never probed.
     unqualified: HashSet<EntryKey>,
@@ -259,11 +258,9 @@ impl Store {
         if inner.unqualified.contains(&entry_key) {
             return Held::Unqualified;
         }
-        let tick = next_tick(&mut inner);
         let mut served = None;
-        let found = match inner.map.get_mut(&entry_key) {
+        let found = match inner.map.access(&entry_key) {
             Some(entry) => {
-                entry.tick = tick;
                 served = Some(entry.bytes.len() as u64);
                 Held::Stored {
                     bytes: entry.bytes.clone(),
@@ -303,7 +300,11 @@ impl Store {
         // answer is a socket round trip.
         let credit = crate::memory::front::acquire(cost);
         let mut inner = self.lock();
-        if inner.unqualified.contains(&entry_key) {
+        // A resize may race the credit request.
+        if cost > inner.max_bytes || inner.unqualified.contains(&entry_key) {
+            if cost > inner.max_bytes {
+                inner.rejected += cost;
+            }
             drop(inner);
             if let Credit::Granted(reservation) = credit {
                 crate::memory::front::release(reservation);
@@ -332,14 +333,12 @@ impl Store {
                 break;
             }
         }
-        let tick = next_tick(&mut inner);
         inner.map.insert(
-            entry_key,
+            Arc::new(entry_key),
             Entry {
                 bytes: Funded::new(bytes, budget),
                 e_tag,
                 proof,
-                tick,
             },
         );
         inner.used += cost;
@@ -440,29 +439,15 @@ impl Store {
     }
 }
 
-fn next_tick(inner: &mut Inner) -> u64 {
-    inner.tick = inner.tick.wrapping_add(1).max(1);
-    inner.tick
-}
-
 /// Evict the entry used longest ago. Returns whether there was one.
 fn evict_longest_unused(inner: &mut Inner) -> bool {
-    let Some(victim) = inner
-        .map
-        .iter()
-        .min_by_key(|(_, entry)| entry.tick)
-        .map(|(key, _)| key.clone())
-    else {
+    let Some((_, entry)) = inner.map.pop_oldest() else {
         return false;
     };
-    match inner.map.remove(&victim) {
-        Some(entry) => {
-            inner.used -= entry.bytes.len() as u64;
-            inner.evicted += entry.bytes.len() as u64;
-            true
-        }
-        None => false,
-    }
+    let bytes = entry.bytes.len() as u64;
+    inner.used -= bytes;
+    inner.evicted += bytes;
+    true
 }
 
 /// Initial metadata store limit before host configuration.

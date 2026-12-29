@@ -47,7 +47,7 @@ static char message[1024];
 static int	sqlstate;
 
 static void
-note(const char *fmt,...)
+note(const char *fmt, ...)
 {
 	size_t		used = strlen(calls);
 	va_list		args;
@@ -80,13 +80,13 @@ errcode(int code)
 }
 
 int
-errmsg_internal(const char *fmt,...)
+errmsg_internal(const char *fmt, ...)
 {
 	return 0;
 }
 
 int
-errmsg(const char *fmt,...)
+errmsg(const char *fmt, ...)
 {
 	va_list		args;
 
@@ -407,6 +407,32 @@ main(void)
 {
 	LakehouseBatchSource source;
 
+	/* Absolute TIDs on a sparse, borrowed batch never pull or rewind. */
+	{
+		uint32		live[] = {0, 2, 7};
+		uint32		local;
+		uint64		base = ((uint64) 1 << 33);
+
+		source = start();
+		source.task = 2;
+		source.valid = true;
+		source.batch.start_abs = base;
+		source.batch.rows = 8;
+		source.batch.live_idx = live;
+		source.batch.live_count = 3;
+		assert(lakehouse_batch_source_find_row(&source, 2, base + 7, &local) && local == 7);
+		assert(lakehouse_batch_source_find_row(&source, 2, base, &local) && local == 0);
+		assert(lakehouse_batch_source_find_row(&source, 2, base + 2, &local) && local == 2);
+		assert(lakehouse_batch_source_find_row(&source, 2, base + 2, &local) && local == 2);
+		assert(!lakehouse_batch_source_find_row(&source, 1, base, &local));
+		assert(!lakehouse_batch_source_find_row(&source, 2, base + 1, &local));
+		assert(!lakehouse_batch_source_find_row(&source, 2, base + 8, &local));
+		assert(!lakehouse_batch_source_find_row(&source, 2, base - 1, &local));
+		source.valid = false;
+		assert(!lakehouse_batch_source_find_row(&source, 2, base, &local));
+		expect("");
+	}
+
 	/* Files in order, each closed before the next one opens. */
 	source = start();
 	batches[1] = 0;
@@ -495,7 +521,10 @@ main(void)
 	assert(sqlstate == ERRCODE_IO_ERROR && source.rows == NULL && !source.valid);
 	assert(strcmp(message, "lakehouse: could not open task 1 (b): no such object") == 0);
 
-	/* A file the store does not have is a lost object, at the open and at a read. */
+	/*
+	 * A file the store does not have is a lost object, at the open and at a
+	 * read.
+	 */
 	for (said = ReadOk; said <= ReadObjectVersionMismatch; said++)
 	{
 		bool		lost = said == ReadObjectAbsent || said == ReadObjectVersionMismatch;
@@ -549,7 +578,8 @@ main(void)
 		abort();
 	}
 	assert(strcmp(message, "lakehouse: row read failed in task 0: unknown error") == 0);
-	assert(sqlstate == ERRCODE_DATA_EXCEPTION);	/* text says nothing of the file */
+	assert(sqlstate == ERRCODE_DATA_EXCEPTION); /* text says nothing of the
+												 * file */
 
 	/* A provider reads the pass, in its own order, and opens nothing here. */
 	source = start();

@@ -1020,13 +1020,14 @@ lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	 */
 	nspOid = get_namespace_oid(stmt->local_schema, false);
 
-	raw = pg_datalake_list_namespace_tables(endpoint, warehouse, token,
-											stmt->remote_schema,
-											filter.data, errbuf,
-											sizeof(errbuf), &err_kind);
+	raw = pg_datalake_list_namespace_tables_with_options(endpoint, warehouse, token,
+														 stmt->remote_schema,
+														 filter.data, errbuf,
+														 sizeof(errbuf), &err_kind, lakehouse_catalog_concurrency, lakehouse_read_interrupted);
 	pfree(filter.data);
 	if (raw == NULL)
 	{
+		CHECK_FOR_INTERRUPTS();
 		switch (err_kind)
 		{
 			case PG_DATALAKE_IMPORT_ERR_NOT_FOUND:
@@ -1101,6 +1102,8 @@ lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 			if ((OidIsValid(get_relname_relid(tbl_name, nspOid)) ||
 				 lakehouse_import_reserved(reserved, tbl_name)))
 			{
+				int			suffix = 1;
+
 				if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO)
 					ereport(ERROR,
 							(errcode(ERRCODE_DUPLICATE_TABLE),
@@ -1108,7 +1111,6 @@ lakehouse_ImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 									tbl_name, stmt->local_schema),
 							 errdetail("A relation named \"%s\" already exists, and LIMIT TO cannot rename it.",
 									   tbl_name)));
-				int			suffix = 1;
 
 				/*
 				 * Under EXCEPT, core re-filters the emitted CREATE against

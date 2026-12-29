@@ -547,6 +547,47 @@ def partitions(c):
         same(c, body)
 
 
+def replay_publish(c):
+    """Lose local flips twice. The second attempt reconciles and emits a new claim."""
+    checkpoint = "BEGIN; SET LOCAL enable_seqscan = off; SELECT lakehouse.publish_staged('st'); "
+    reads = ("SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables "
+             "WHERE relid = 'lakehouse.lakehouse_delta_segments'::regclass; ROLLBACK")
+    # Independent SQL oracle for the original network-order marker.
+    triples = ("SELECT encode(sha256(string_agg(t, ''::bytea ORDER BY g)), 'hex'), "
+               "string_agg(left(encode(sha256(t), 'hex'), 16), ',' ORDER BY g) "
+               "FROM (SELECT g, string_agg(t, ''::bytea ORDER BY seg_id) AS t FROM "
+               "(SELECT seg_id, int8send(seg_id) || int8send(octet_length(payload)::bigint) "
+               "|| sha256(payload) AS t, (row_number() OVER (ORDER BY seg_id) - 1 - {skip}) / {size} AS g "
+               "FROM lakehouse.lakehouse_delta_segments WHERE relid = 'st'::regclass AND NOT published "
+               "ORDER BY seg_id OFFSET {skip}) raw GROUP BY g) groups_of_ids")
+
+    def check_marker(size, skip, key):
+        digest, groups = c.sql(triples.format(size=size, skip=skip)).split("|")
+        metadata = json.loads(c.origin["state"]["events"]["metadata"])
+        note = next(s["summary"] for s in metadata["snapshots"] if s["snapshot-id"] == head(c))
+        assert note["pgdatalake.input-sha256"] == digest, note
+        assert note[key] == groups, note
+
+    for value in (40001, 40002):
+        both(c, "extra claim", f"INSERT INTO {{0}} VALUES ({value}, 'extra')")
+    count, fetched = c.sql(checkpoint + reads).splitlines()
+    assert count == "3", count
+    check_marker(1, 0, "pgdatalake.segment-digests")
+    # Cross the compact-note threshold and leave a short final group.
+    c.sql("SET synchronous_commit = off;\n" + "\n".join(
+        f"INSERT INTO st VALUES ({v}, 'extra');" for v in range(40003, 40260)))
+    c.sql("INSERT INTO heap SELECT g, 'extra' FROM generate_series(40003, 40259) g")
+    assert c.sql(checkpoint + "ROLLBACK") == "260"
+    check_marker(16, 3, "pgdatalake.segment-group-digests")
+    landed = head(c)
+    assert publish(c) == "260"
+    assert head(c) == landed and base(c) == landed
+    same(c, "two lost flips")
+    both(c, "cleanup", "DELETE FROM {0} WHERE score >= 40001")
+    # Lock, emit, flip and remove. A separate marker scan adds three reads.
+    assert int(fetched) <= 12, fetched
+
+
 def check(c):
     c.sql("CREATE TABLE heap (score bigint, label text); "
           "CREATE TABLE st (score bigint, label text) USING lakehouse WITH (write_mode = 'staged'); "
@@ -555,7 +596,7 @@ def check(c):
     same(c, "adopted")
     both(c, "start", "DELETE FROM {0}")
     both(c, "start", START)
-    publish(c)
+    replay_publish(c)
     same(c, "start")
     changes(c)
     publish(c)

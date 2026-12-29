@@ -255,11 +255,13 @@ impl Ledger {
         let count = self.pending_count();
         let mut sent = 0;
         while sent < count {
-            let id = crate::lock::lock(&self.pending)[sent];
-            if matches!(client.release(id), None | Some(ReleaseOutcome::Retry)) {
+            let end = count.min(sent + crate::memory::front::BATCH);
+            let ids = crate::lock::lock(&self.pending)[sent..end].to_vec();
+            let confirmed = client.release_prefix(&ids);
+            if confirmed == 0 {
                 break;
             }
-            sent += 1;
+            sent += confirmed;
         }
         if sent != 0 {
             crate::lock::lock(&self.pending).drain(..sent);
@@ -305,7 +307,7 @@ enum Operation {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Request {
     op: Operation,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Request::unused_id")]
     id: Id,
     #[serde(default)]
     length: u64,
@@ -324,12 +326,21 @@ struct Request {
     /// The reservation a release names.
     #[serde(default)]
     reservation: u64,
+    /// Additional receipts in the same authenticated generation and epoch.
+    /// Older owners ignore this field and acknowledge just the first ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    following: Vec<u64>,
     /// A reserve request's class (`GrantClass`).
     #[serde(default)]
     class: u8,
 }
 
 impl Request {
+    // Leave room in the fixed header for sixteen full-width receipt IDs.
+    fn unused_id(id: &Id) -> bool {
+        *id == [0; 32]
+    }
+
     fn check(op: Operation, id: Id) -> Self {
         Self {
             op,
@@ -341,6 +352,7 @@ impl Request {
             epoch: 0,
             key: 0,
             reservation: 0,
+            following: Vec::new(),
             class: 0,
         }
     }
@@ -356,6 +368,7 @@ impl Request {
             epoch: EPOCH.with(std::cell::Cell::get),
             key,
             reservation,
+            following: Vec::new(),
             class: class as u8,
         }
     }
@@ -384,6 +397,7 @@ impl Client {
                 epoch: 0,
                 key: 0,
                 reservation: 0,
+                following: Vec::new(),
                 class: 0,
             },
             &[],
@@ -447,6 +461,7 @@ impl Client {
                 epoch: 0,
                 key: 0,
                 reservation: 0,
+                following: Vec::new(),
                 class: 0,
             },
             &[],
@@ -471,6 +486,7 @@ impl Client {
                 epoch: 0,
                 key: 0,
                 reservation: 0,
+                following: Vec::new(),
                 class: 0,
             },
             data,
@@ -595,6 +611,36 @@ impl Client {
             }
         }
         ReserveOutcome::Unresolved
+    }
+
+    /// Only a contiguous run of terminal responses can leave the queue.
+    /// A lost reply leaves the entire request replayable. A short reply
+    /// leaves its suffix in place, including with a single-ID owner.
+    fn release_prefix(&self, ids: &[u64]) -> usize {
+        let mut request = Request::ledger(Operation::Release, 0, ids[0], GrantClass::Execution);
+        request.following.extend_from_slice(&ids[1..]);
+        for attempt in 0..2 {
+            let Some(answer) = self.exchange(&request, &[]) else {
+                return 0;
+            };
+            if attempt == 0
+                && answer.first() == Some(&reply::RELEASE_RETRY)
+                && self.register() == Some(Budget::On)
+            {
+                request.epoch = EPOCH.with(std::cell::Cell::get);
+                continue;
+            }
+            return answer
+                .into_iter()
+                .take_while(|code| {
+                    matches!(
+                        *code,
+                        reply::RELEASED | reply::ALREADY_RELEASED | reply::WRONG_HOLDER
+                    )
+                })
+                .count();
+        }
+        0
     }
 
     /// Acknowledge that the reservation's allocations are free.
@@ -732,7 +778,7 @@ pub(crate) mod local {
             Operation::LookupTier => request.size + 1,
             Operation::Status => STATUS_MAX,
             Operation::Reserve | Operation::Register => 9,
-            Operation::Release => 1,
+            Operation::Release => 1 + request.following.len() as u64,
         };
         if u64::from(size) > limit {
             return Err(io::ErrorKind::InvalidData.into());
@@ -881,15 +927,22 @@ pub(crate) mod local {
                 } else {
                     request.epoch
                 };
-                match host.release_at_epoch(epoch, holder, ReservationId::from(request.reservation))
+                let mut outcomes = Vec::with_capacity(1 + request.following.len());
+                for id in
+                    std::iter::once(request.reservation).chain(request.following.iter().copied())
                 {
-                    Ok(true) => vec![reply::RELEASED],
-                    Ok(false) => vec![reply::ALREADY_RELEASED],
-                    Err(HostError::Ledger(AdmissionError::WrongHolder)) => {
-                        vec![reply::WRONG_HOLDER]
+                    let code = match host.release_at_epoch(epoch, holder, ReservationId::from(id)) {
+                        Ok(true) => reply::RELEASED,
+                        Ok(false) => reply::ALREADY_RELEASED,
+                        Err(HostError::Ledger(AdmissionError::WrongHolder)) => reply::WRONG_HOLDER,
+                        Err(_) => reply::RELEASE_RETRY,
+                    };
+                    outcomes.push(code);
+                    if code == reply::RELEASE_RETRY {
+                        break;
                     }
-                    Err(_) => vec![reply::RELEASE_RETRY],
                 }
+                outcomes
             }
             Operation::Register => {
                 let (answer, epoch) = match &owner.memory {
@@ -915,6 +968,11 @@ pub(crate) mod local {
             .ok_or(io::ErrorKind::InvalidData)?;
         stream.read_exact(buffer)?;
         let request: Request = serde_json::from_slice(buffer)?;
+        if request.following.len() >= crate::memory::front::BATCH
+            || (!request.following.is_empty() && request.op != Operation::Release)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let Request {
             op,
             id,
@@ -1297,6 +1355,7 @@ pub(crate) mod local {
                 epoch: 0,
                 key: 0,
                 reservation: 0,
+                following: Vec::new(),
                 class: 0,
             },
             &[],

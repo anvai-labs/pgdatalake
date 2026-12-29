@@ -131,9 +131,41 @@ rows (`managed-own-writes-check.py`). At PRE-COMMIT, before the staged-row push:
    exclusion); a concurrent writer that removed or rewrote the file aborts
    the commit loudly instead of re-deleting against foreign state.
 
+**Overwrite reads (2026-12-29).** After checking table identity and the
+fresh head, the writer uses one ordered list for liveness and carry.
+Replacement digest, history and sequence checks still precede use. Each
+unpartitioned manifest is decoded with the writer's field checks. Unchanged
+manifests carry measured status counts. The rewrite consults a borrowed
+set of deleted paths and retains the unmodified list order. No evidence
+survives a retry or substitutes for verifying a committed child.
+
+Required manifest reads may overlap within one storage scope. A window
+contains at most eight objects and 8 MiB of declared bytes. A missing,
+short, oversized or timed-out required result fails the attempt. A lone
+object, an object above that window limit, or a declined window uses
+the single-object read with the same length check. An independent
+attempt-local store of at most 256 objects and 8 MiB of body capacity
+plus path bytes supplies rewrite and optional merge reads. A miss there
+uses the original read path. Rewrite and required append recount check
+the exact declared length before decoding, including after a cache miss.
+Optional merge and retirement leave a manifest in place if the length
+differs or a read times out. Length checks assume immutable object names
+and cannot detect a same-length replacement. These bounds exclude the
+decoded scan plan, ordered manifest list and the single object being
+processed.
+
+A full-path hash index locates each transaction's tombstone file. The
+ordered file vector still defines rewrite order. A rollback removes
+abandoned files from both structures. Each survivor visits attributes in
+order and advances its projection ordinal only for live attributes.
+
 Executor contract: non-FDW UPDATE fetches the old row via
 `tuple_fetch_row_version` — a point read of the encoded (task, rowidx) from
-the pinned base file. `SELECT ... FOR UPDATE` (row locking) is still a clean
+the pinned base file. The current scan batch can supply a live row of
+the same task after the usual origin, address and delete checks. Conversion
+uses the caller's memory context and leaves the scan row and cursor intact.
+Other batches and remapped output layouts keep the reopening path.
+`SELECT ... FOR UPDATE` (row locking) is still a clean
 feature error (M3).
 
 **Failure windows are explicit:**

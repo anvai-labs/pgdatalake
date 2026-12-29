@@ -52,6 +52,31 @@ fn drain(mut pool: ScanPool) -> Vec<(u64, u64)> {
 }
 
 #[test]
+fn wide_helper_view_uses_bounded_pointer_probes() {
+    let mut b = batch(0, 0);
+    let names: Vec<_> = (0..128).map(|i| format!("c{i}")).collect();
+    b.data = RecordBatch::try_from_iter(
+        names
+            .iter()
+            .map(|name| (name, Arc::new(Int64Array::from(vec![42])) as ArrayRef)),
+    )
+    .unwrap();
+    let bare = b.charge().unwrap();
+    let cols = crate::parquet::ParquetRows::batch_columns(&b.data, 0..128, &names, &[0]).unwrap();
+    b.view = Some(ColumnViews::new(cols));
+    POINTER_PROBES.set(0);
+    assert_eq!(
+        b.charge().unwrap(),
+        bare + 128 * (size_of::<crate::parquet::BatchColumnView>() + 1)
+    );
+    assert!(
+        POINTER_PROBES.get() <= 256,
+        "{} probes",
+        POINTER_PROBES.get()
+    );
+}
+
+#[test]
 fn a_converted_batch_is_charged_for_its_columns_once() {
     use arrow::array::{BooleanArray, Decimal128Array, Float32Array, StringArray};
     let views = |b: &FileBatch| {

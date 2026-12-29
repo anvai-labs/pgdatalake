@@ -54,6 +54,7 @@
 //! PostgreSQL is the backend's: a parallel worker starts with none, and
 //! imports its leader's plan in any case.
 
+use crate::cache::recency::RecencyMap;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,8 +72,7 @@ pub(crate) const MAX_AGE: Duration = Duration::from_secs(600);
 /// The default of `lakehouse.table_max_age`.
 pub(crate) const DEFAULT_AGE: Duration = Duration::from_secs(300);
 
-/// The most tables one thread keeps an answer for. Past it, all are dropped
-/// together before the new one is kept.
+/// The most table answers per thread. Evict expired entries first.
 const CAPACITY: usize = 256;
 
 /// Keys whose presence in a table's or a catalog's configuration means the
@@ -135,7 +135,7 @@ thread_local! {
     /// host does before the first statement: the crate's own tests start
     /// from it, and a reader without a host keeps nothing.
     static AGE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-    static KEPT: RefCell<BTreeMap<[u8; 32], Kept>> = const { RefCell::new(BTreeMap::new()) };
+    static KEPT: RefCell<RecencyMap<[u8; 32], Kept>> = RefCell::default();
 }
 
 /// The instance-wide write epoch: read and moved through the host's shared
@@ -332,10 +332,12 @@ pub(crate) fn remember(
     };
     KEPT.with(|map| {
         let mut map = map.borrow_mut();
-        if map.len() >= CAPACITY && !map.contains_key(&key) {
-            map.clear();
+        if map.len() >= CAPACITY {
+            let now = epoch();
+            let age = usable_age();
+            map.make_room(&key, CAPACITY, |answer| answer.usable(now, age));
         }
-        map.insert(key, kept);
+        map.insert(key.into(), kept);
     });
 }
 
@@ -377,7 +379,7 @@ fn usable(key: &[u8; 32]) -> Option<(String, S3Options, Instant)> {
     let now = epoch();
     KEPT.with(|map| {
         let mut map = map.borrow_mut();
-        match map.get(key) {
+        match map.access(key) {
             Some(kept) if kept.usable(now, age) => {
                 Some((kept.pointer.clone(), kept.s3.clone(), kept.born))
             }
@@ -494,8 +496,50 @@ mod tests {
         }
     }
 
-    /// Within the age a statement asks the catalog for nothing: no
-    /// load-table request and no configuration request.
+    #[test]
+    fn catalog_churn_keeps_hot_answers_and_config_without_renewal() {
+        let origin = Origin::start(table_objects(), METADATA);
+        let _backend = Backend::new(&origin, DEFAULT_AGE);
+        let config: CatalogConfig =
+            serde_json::from_str(r#"{"defaults":{},"overrides":{}}"#).unwrap();
+        let s3 = origin
+            .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
+            .merged_storage(&config);
+        let insert = |key| {
+            crate::reuse::config_cache::remember(key, config.clone());
+            remember(
+                key,
+                key,
+                &as_load(METADATA.to_string()),
+                &config,
+                &s3,
+                Asked {
+                    config_until: Instant::now() + MAX_AGE,
+                    ..asking(None)
+                },
+            );
+        };
+        for i in 0..=255 {
+            insert([i; 32]);
+        }
+        let hot = [0; 32];
+        let cold = [1; 32];
+        let before = crate::reuse::config_cache::kept_at(&hot).unwrap();
+        let answer_at = scope::as_statement(1, || answer(&hot).unwrap().2);
+        assert!(crate::reuse::config_cache::config(&hot).is_some());
+        let mut extra = hot;
+        extra[1] = 1;
+        insert(extra);
+        assert_eq!(
+            scope::as_statement(2, || answer(&hot).map(|x| x.2)),
+            Some(answer_at)
+        );
+        assert_eq!(crate::reuse::config_cache::kept_at(&hot), Some(before));
+        assert!(scope::as_statement(3, || answer(&cold)).is_none());
+        assert!(crate::reuse::config_cache::config(&cold).is_none());
+        assert_eq!(KEPT.with(|m| m.borrow().len()), CAPACITY);
+    }
+
     #[test]
     fn a_kept_answer_replaces_the_catalog_requests() {
         let origin = Origin::start(table_objects(), METADATA);

@@ -492,6 +492,62 @@ fn missing_schema_id_or_partition_fields_cannot_certify_a_v3_anchor() {
 }
 
 #[test]
+fn v2_pending_proof_accepts_an_empty_parent_prefix() {
+    let (endpoint, worker) = provider(Case::Drop, false);
+    let req = request(&endpoint);
+    let mut status = PgDatalakeReadStatus::ReadUnavailable;
+    let mut owner = unsafe {
+        pg_datalake_managed_read_observe(&raw const req, &raw mut status, std::ptr::null_mut(), 0)
+    };
+    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+    assert_eq!(unsafe { pg_datalake_managed_read_pin_at(owner, 1) }, ANCHOR);
+    // At enrollment the certified parent has no segments. PostgreSQL
+    // supplies NULL,0. An unproved proposal must leave the child unknown.
+    let member = PgDatalakeManagedPendingMember {
+        segment_id: 42,
+        row_count: 1,
+        payload_digest: [1; 32],
+    };
+    let proof = PgDatalakeManagedPendingProof {
+        parent_pin: ANCHOR,
+        parent_members: std::ptr::null(),
+        parent_member_count: 0,
+        schema_id: 3,
+        spec_id: 7,
+        operation_id: [2; 16],
+        input_digest: [3; 32],
+        expected_parent: ANCHOR,
+        snapshot_id: HEAD,
+        request_digest: [4; 32],
+        request_body: b"{}".as_ptr(),
+        request_body_len: 2,
+        members: &raw const member,
+        member_count: 1,
+        s3_endpoint: req.s3_endpoint,
+        s3_access_key: req.s3_access_key,
+        s3_secret_key: req.s3_secret_key,
+        s3_region: req.binding.s3_region,
+    };
+    let mut output = -1;
+    status = PgDatalakeReadStatus::ReadUnavailable;
+    let count = unsafe {
+        pg_datalake_managed_read_prove_pending(
+            owner,
+            &raw const proof,
+            &raw mut output,
+            1,
+            &raw mut status,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    unsafe { pg_datalake_managed_read_observation_drop(&raw mut owner) };
+    worker.join().unwrap();
+    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+    assert_eq!((count, output), (0, -1));
+}
+
+#[test]
 fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
     for plan_selected in [true, false] {
         let case = if plan_selected {

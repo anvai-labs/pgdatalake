@@ -25,6 +25,34 @@ for PostgreSQL checks. Concurrent suites use separate postmasters.
 Their query counts and elapsed times describe
 test execution only. The 06l evidence and 08d gates remain unchanged.
 
+## 2026-12-29 · Local read and overwrite evidence
+
+The [audit follow-up](../handoffs/data-structures-2026-12-29.md#implementation-status)
+covers retention facts, commit-local manifest reads, delete keys,
+Parquet ranges, schema checks, managed visibility, staged writes and
+legacy marker replay. Schema import uses PostgreSQL's existing catalog
+concurrency limit for distinct names in one scoped listing. It shares
+no table result with a planning cycle. The same audit covers cache
+eviction, partial and cold ranges, owner release acknowledgments, helper
+accounting, catalog expiry, selected Puffin ranges and publisher discovery.
+The [reuse rules](../23-reader-reuse.md#bounded-reuse-and-release-acknowledgments--2026-12-29)
+describe their lifetimes. PostgreSQL spools the decoded
+[staged overlay](03-managed-visibility.md#statement-and-transaction-storage-2026-12-29)
+under work_mem. Its local count serves ANALYZE only. A spill does not
+supply a cost estimate or a planning fact. The
+[manifest length check](../07-transactions.md) applies again when the
+writer rereads a body. Local range assembly borrows spare execution
+credit from the file open. The first managed pending publication can
+use a certified empty parent prefix. The loopback tests use the locked
+`tiny_http` 0.12.2 development dependency. These checks add no
+read-planning evidence.
+These are execution checks scoped to their existing owner. The
+[06l evidence input](06l-scan-controls.md#scan-evidence) and
+[08d gates](08d-join-cardinality.md#implementation-gates) still require
+separate qualification before any planning use. No portable preferences,
+advice, worker wire or adapter change. PostgreSQL owns snapshot visibility,
+join decisions, cost and scheduling.
+
 ## Delivery order
 
 1. [x] [Q4 fixture](fixtures/q4-consumers.md). Establish where the

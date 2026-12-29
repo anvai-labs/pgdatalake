@@ -9,7 +9,7 @@ use crate::snapshot_write::{
 
 /// A table on local disk, written the way a commit writes it.
 struct Table {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     location: String,
     io: StorageIo,
     md: TableMetadata,
@@ -37,7 +37,7 @@ impl Table {
         }))
         .unwrap();
         Self {
-            _dir: dir,
+            dir,
             location,
             io,
             md,
@@ -109,6 +109,7 @@ impl Table {
                 deleted_files,
             },
             &self.md,
+            None,
             None,
         )
     }
@@ -593,6 +594,7 @@ fn other_kinds_of_manifests_are_not_merged() {
     let policy = MergePolicy::of(&t.md.properties);
     let schema = t.md.current_schema().unwrap().clone();
     let target = Target {
+        bodies: None,
         location: &t.location,
         key_prefix: "",
         snapshot_id: 1002,
@@ -705,6 +707,7 @@ fn a_list_over_its_limit_leaves_no_object() {
         },
         &t.md,
         Some(10),
+        None,
     );
     assert!(written.is_err());
     assert_eq!(t.objects(), before);
@@ -789,6 +792,7 @@ fn slow_copy(t: &Table, list: &[ManifestListEntry], wait: Duration) -> StorageIo
 /// The commit of a later snapshot.
 fn later<'a>(t: &'a Table, schema: &'a crate::catalog::metadata::Schema) -> Target<'a> {
     Target {
+        bodies: None,
         location: &t.location,
         key_prefix: "",
         snapshot_id: 9999,
@@ -1276,4 +1280,167 @@ fn the_writer_does_not_merge_what_it_wrote_again() {
     assert_eq!(summary["manifests-replaced"], "104");
     assert_eq!(t.list().len(), 2);
     assert_eq!(t.scanned().len(), 120);
+}
+
+#[test]
+fn overwrite_merges_untouched_manifests_from_the_same_walk() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    for name in ["a", "b", "c"] {
+        t.commit(&[name], &[]);
+    }
+    t.md.properties.clear();
+    t.md.properties.insert(COUNT.into(), "2".into());
+    let deleted = vec![DeletedDataFile {
+        file_path: t.path("a"),
+        record_count: 1,
+        file_size_in_bytes: 100,
+    }];
+    crate::storage::begin_origin_capture();
+    let walk = crate::snapshot_write::Overwrite::plan(&t.md, &t.io, None, &deleted, false).unwrap();
+    let operations = crate::storage::end_origin_capture();
+    assert_eq!((operations.whole_gets, operations.stream_gets), (1, 3));
+    // Only the middle object was written after this walk. Exercise a
+    // mixed batch independently of the final merge's all-hit batch.
+    let mut list = t.list();
+    let extra = t.manifest(&[t.entry("extra", Status::Added, 1, Some(1))], 1);
+    list.insert(1, extra);
+    let schema = t.md.current_schema().unwrap();
+    let mut target = later(&t, schema);
+    target.bodies = Some(&walk.bodies);
+    let answers = target
+        .read(&t.io, &list, &[2, 1, 0], soon(), |bytes, _| {
+            crate::manifest::parse_manifest(bytes).unwrap()[0]
+                .data_file
+                .file_path
+                .clone()
+        })
+        .unwrap();
+    assert_eq!(
+        answers,
+        [Some(t.path("b")), Some(t.path("extra")), Some(t.path("a"))]
+    );
+    // Make any accidental second read of the originals observable.
+    for item in t.list() {
+        let path = t.dir.path().join(t.key(&item.manifest_path));
+        std::fs::rename(&path, path.with_extension("moved")).unwrap();
+    }
+    let written = write_table_snapshot(
+        &t.io,
+        &t.location,
+        &[],
+        SnapshotParams {
+            snapshot_id: 77,
+            timestamp_ms: 1,
+            parent_snapshot_id: t.md.current_snapshot_id,
+            last_sequence_number: t.md.last_sequence_number,
+            schema_id: Some(0),
+            partition_spec_id: 0,
+            carried_manifests: Vec::new(),
+            deleted_files: deleted.clone(),
+        },
+        &t.md,
+        None,
+        Some(walk),
+    )
+    .unwrap();
+    assert_eq!(written.snapshot.summary["manifests-replaced"], "2");
+    t.make_current(written.snapshot);
+    assert_eq!(t.scanned(), ["b", "c"]);
+}
+
+#[test]
+fn overwrite_requires_complete_answers_even_for_untouched_files() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    for name in ["a", "b"] {
+        t.commit(&[name], &[]);
+    }
+    let mut list = t.list();
+    // The optional merge can skip an unanswered item. The liveness
+    // walk must not interpret an oversized or short answer as an empty file.
+    let deleted = [DeletedDataFile {
+        file_path: t.path("a"),
+        record_count: 1,
+        file_size_in_bytes: 100,
+    }];
+    let size = list[1].manifest_length;
+    for (seq, length) in [(3, size - 1), (4, size + 1)] {
+        list[1].manifest_length = length;
+        t.install(&list, seq);
+        assert!(
+            crate::snapshot_write::Overwrite::plan(&t.md, &t.io, None, &deleted, false).is_err()
+        );
+    }
+}
+
+/// An object too large to retain has to be read again for rewrite.
+/// Even a decodable Avro body can be missing a live survivor.
+#[test]
+fn manifest_length_on_overwrite_reread() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    t.commit(&["gone", "survivor"], &[]);
+    let deleted = vec![DeletedDataFile {
+        file_path: t.path("gone"),
+        record_count: 1,
+        file_size_in_bytes: 100,
+    }];
+    let mut walk =
+        crate::snapshot_write::Overwrite::plan(&t.md, &t.io, None, &deleted, false).unwrap();
+    walk.bodies = crate::snapshot_write::overwrite::Bodies::default();
+    let item = &walk.list[0];
+    let shorter = build_manifest_bytes_entries(&t.entries(item)[..1]).unwrap();
+    assert!((shorter.len() as i64) < item.manifest_length);
+    std::fs::write(t.dir.path().join(t.key(&item.manifest_path)), shorter).unwrap();
+    let outcome = write_table_snapshot(
+        &t.io,
+        &t.location,
+        &[],
+        SnapshotParams {
+            snapshot_id: 77,
+            timestamp_ms: 1,
+            parent_snapshot_id: t.md.current_snapshot_id,
+            last_sequence_number: t.md.last_sequence_number,
+            schema_id: Some(0),
+            partition_spec_id: 0,
+            carried_manifests: Vec::new(),
+            deleted_files: deleted.clone(),
+        },
+        &t.md,
+        None,
+        Some(walk),
+    );
+    assert!(
+        matches!(outcome, Err(StorageError::Decode(_))),
+        "accepted a shorter rewrite input"
+    );
+}
+
+#[test]
+fn manifest_length_on_optional_merge_hits_and_misses() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    t.commit(&["a"], &[]);
+    let mut list = t.list();
+    let walk = crate::snapshot_write::Overwrite::plan(&t.md, &t.io, None, &[], false).unwrap();
+    let mut target = later(&t, t.md.current_schema().unwrap());
+    list[0].manifest_length += 1;
+    for bodies in [None, Some(&walk.bodies)] {
+        target.bodies = bodies;
+        let answers = target
+            .read(&t.io, &list, &[0], soon(), |_, _| true)
+            .unwrap();
+        assert_eq!(answers, [None]);
+    }
+}
+
+#[test]
+fn manifest_length_on_required_append_recount() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    t.commit(&["a"], &[]);
+    let mut list = t.list();
+    list[0].manifest_length += 1;
+    list[0].added_rows_count = None;
+    t.install(&list, 2);
+    assert!(
+        t.try_commit(&["b"], &[]).is_err(),
+        "accepted a short recount input"
+    );
 }

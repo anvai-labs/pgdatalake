@@ -8,6 +8,10 @@
 #include "postgres.h"
 
 #include "common/int.h"
+#include "common/sha2.h"
+#include "libpq/pqformat.h"
+#include "utils/fmgrprotos.h"
+#include "utils/hsearch.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/table.h"
@@ -331,52 +335,42 @@ pg_lakehouse_start_publisher(PG_FUNCTION_ARGS)
 #define PUBLISHER_MIN_SLEEP_S	1
 
 /*
- * The shortest delay of the tables that opted in, in milliseconds, or
- * PG_INT64_MAX: a cycle at least this often sees each table's new rows before
- * they are due. Asks the tables without pending rows too, for theirs may be
- * committed right after this scan. It asks them the way the status view does,
- * from pg_class, so it never waits for a session that holds a table: a
- * segment committed under such a hold is found as soon as any other.
- * Needs a transaction with SPI connected.
+ * Discover delay candidates and pending groups in one statement. A table
+ * without pending rows still sets the scan interval. A pending group can
+ * also outlive its relation. Resolve each distinct table's policy once,
+ * without taking a relation lock or keeping any policy across transactions.
  */
-static int64
-shortest_table_delay_ms(void)
+static int
+publisher_discovery(bool have_state)
 {
-	int64		shortest = PG_INT64_MAX;
-	SPITupleTable *tables;
-	uint64		ntables;
-
-	/*
-	 * The candidates: a table with the option, and one with the setting of
-	 * lakehouse.set_table_option (extension 0.11; absent before it).
-	 */
-	if (SPI_execute(psprintf("SELECT c.oid FROM pg_catalog.pg_class c"
-							 " WHERE c.relam OPERATOR(pg_catalog.=) %u"
-							 " AND (pg_catalog.array_to_string(c.reloptions, ' ')"
-							 " OPERATOR(pg_catalog.~~) '%%auto_publish=%%'%s)",
-							 lakehouse_am_oid(),
-							 lakehouse_table_settings_exist() ?
-							 " OR EXISTS (SELECT FROM lakehouse.managed_tables m"
-							 " WHERE m.relid OPERATOR(pg_catalog.=) c.oid"
-							 " AND m.auto_publish)" : ""),
-					true, 0) != SPI_OK_SELECT)
-		return shortest;
-	tables = SPI_tuptable;
-	ntables = SPI_processed;
-	for (uint64 i = 0; i < ntables; i++)
-	{
-		bool		isnull;
-		Oid			relid = DatumGetObjectId(SPI_getbinval(tables->vals[i],
-														   tables->tupdesc, 1,
-														   &isnull));
-		bool		auto_publish;
-		LakehousePublishPolicy policy;
-
-		if (lakehouse_publisher_table(relid, &auto_publish, &policy) &&
-			auto_publish && policy.max_delay.value != LAKEHOUSE_PUBLISH_OFF)
-			shortest = Min(shortest, (int64) policy.max_delay.value * 1000);
-	}
-	return shortest;
+	return SPI_execute(psprintf(
+								"WITH candidates AS ("
+								" SELECT c.oid FROM pg_catalog.pg_class c"
+								" WHERE c.relam OPERATOR(pg_catalog.=) %u"
+								" AND (pg_catalog.array_to_string(c.reloptions, ' ')"
+								" OPERATOR(pg_catalog.~~) '%%auto_publish=%%'%s)),"
+								" pending AS ("
+								" SELECT relid, pg_catalog.min(staged_at) AS oldest,"
+								" pg_catalog.sum(pg_catalog.octet_length(payload)) AS bytes,"
+								" %s AS retry"
+								" FROM lakehouse.lakehouse_delta_segments"
+								" WHERE NOT published%s GROUP BY relid)"
+								" SELECT coalesce(p.relid, c.oid), p.oldest, p.bytes, p.retry"
+								" FROM pending p FULL JOIN candidates c ON p.relid OPERATOR(pg_catalog.=) c.oid"
+								" ORDER BY p.oldest, p.relid",
+								lakehouse_am_oid(),
+								lakehouse_table_settings_exist() ?
+								" OR EXISTS (SELECT FROM lakehouse.managed_tables m"
+								" WHERE m.relid OPERATOR(pg_catalog.=) c.oid"
+								" AND m.auto_publish)" : "",
+								have_state ?
+								"(SELECT lakehouse.publisher_retry_after("
+								"s.last_attempt_at, s.consecutive_failures)"
+								" FROM lakehouse.publisher_state s"
+								" WHERE s.relid OPERATOR(pg_catalog.=)"
+								" lakehouse.lakehouse_delta_segments.relid)" :
+								"NULL::pg_catalog.timestamptz",
+								legacy_discovery_filter()), true, 0);
 }
 
 static volatile sig_atomic_t got_sigterm = false;
@@ -485,133 +479,62 @@ lakehouse_publisher_main(Datum main_arg)
 		if (!managed_extension_present())
 			goto sleep_cycle;
 
-		/* one transaction per CYCLE: discover + publish + flip */
+		/* Discovery has its own snapshot. Each due table runs separately. */
 		SetCurrentStatementStartTimestamp();
 		StartTransactionCommand();
 		PushActiveSnapshot(GetTransactionSnapshot());
 		SPI_connect();
 		PG_TRY();
 		{
-			int64		shortest_ms;
-
 			have_state = publisher_state_present();
-
-			/*
-			 * Asked once, outside Min(): the macro would ask again for the
-			 * smaller value, and by then the table may have opted out.
-			 */
-			shortest_ms = shortest_table_delay_ms();
-			scan_ms = Min(scan_ms, shortest_ms);
-			ret = SPI_execute(psprintf("SELECT relid, pg_catalog.min(staged_at),"
-									   " pg_catalog.sum(pg_catalog.octet_length(payload)),"
-									   " %s"
-									   " FROM lakehouse.lakehouse_delta_segments"
-									   " WHERE NOT published%s"
-									   " GROUP BY relid"
-									   " ORDER BY pg_catalog.min(staged_at), relid",
-									   have_state
-									   ? "(SELECT lakehouse.publisher_retry_after("
-									   "s.last_attempt_at, s.consecutive_failures)"
-									   " FROM lakehouse.publisher_state s"
-									   " WHERE s.relid OPERATOR(pg_catalog.=)"
-									   " lakehouse.lakehouse_delta_segments.relid)"
-									   : "NULL::pg_catalog.timestamptz",
-									   legacy_discovery_filter()), true, 0);
+			ret = publisher_discovery(have_state);
 			if (ret == SPI_OK_SELECT && SPI_processed > 0)
 			{
-				/*
-				 * TopMemoryContext: the array must SURVIVE the discovery
-				 * transaction's commit — allocating in the txn context
-				 * freed it before the per-table publish loop read it
-				 * (use-after-free: garbage relids, worker SEGV — the same
-				 * context-lifetime class as the M2 entry bug)
-				 */
-				MemoryContext sc = MemoryContextSwitchTo(TopMemoryContext);
-				TimestampTz *oldest;
-				TimestampTz *retry;
-				int64	   *pending;
+				/* Policy lookups can themselves issue SPI queries. */
+				SPITupleTable *tables = SPI_tuptable;
+				uint64		count = SPI_processed;
+				TimestampTz now = GetCurrentTimestamp();
 
-				relids = (Oid *) palloc(sizeof(Oid) * SPI_processed);
-				MemoryContextSwitchTo(sc);
-				/* read inside this transaction only */
-				oldest = (TimestampTz *) palloc(sizeof(TimestampTz) * SPI_processed);
-				pending = (int64 *) palloc(sizeof(int64) * SPI_processed);
-				retry = (TimestampTz *) palloc(sizeof(TimestampTz) * SPI_processed);
-				for (int i = 0; i < SPI_processed; i++)
+				cycle_at = now;
+				/* Only the selected OIDs survive the discovery commit. */
+				relids = MemoryContextAlloc(TopMemoryContext, mul_size(sizeof(Oid), count));
+				for (uint64 i = 0; i < count; i++)
 				{
+					HeapTuple	row = tables->vals[i];
+					TupleDesc	desc = tables->tupdesc;
 					bool		isnull;
-					bool		agenull;
-					bool		sizenull;
-					bool		retrynull;
-					Datum		age;
-					Datum		size;
-					Datum		after;
+					Oid			relid = DatumGetObjectId(SPI_getbinval(row, desc, 1, &isnull));
+					bool		auto_publish;
+					LakehousePublishPolicy policy;
+					TimestampTz oldest;
+					TimestampTz retry;
+					int64		pending;
 
-					relids[nrels] = DatumGetObjectId(SPI_getbinval(
-																   SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1,
-																   &isnull));
-					age = SPI_getbinval(SPI_tuptable->vals[i],
-										SPI_tuptable->tupdesc, 2, &agenull);
-					size = SPI_getbinval(SPI_tuptable->vals[i],
-										 SPI_tuptable->tupdesc, 3, &sizenull);
-					after = SPI_getbinval(SPI_tuptable->vals[i],
-										  SPI_tuptable->tupdesc, 4, &retrynull);
-					if (isnull)
+					if (isnull || !lakehouse_publisher_table(relid, &auto_publish, &policy) ||
+						!auto_publish)
 						continue;
-					/* a group has a row, so neither aggregate is NULL */
-					oldest[nrels] = agenull ? 0 : DatumGetTimestampTz(age);
-					pending[nrels] = sizenull ? 0 : DatumGetInt64(size);
-					/* no failure on record: retry at any time */
-					retry[nrels] = retrynull ? 0 : DatumGetTimestampTz(after);
-					nrels++;
-				}
+					if (policy.max_delay.value != LAKEHOUSE_PUBLISH_OFF)
+						scan_ms = Min(scan_ms, (int64) policy.max_delay.value * 1000);
 
-				/*
-				 * Scope (spec 15 §4.1): only a table that opted in, with
-				 * WITH (auto_publish = on) or in its row, is drained by the
-				 * worker. Nothing is handed over by default — the ds3 pilot
-				 * flushed dump-restored fixture tables (27-column, 456k rows)
-				 * on the first cycle because every relid with unpublished
-				 * legacy segments qualified. Manual publish_staged(relid) is
-				 * explicit intent and never consults this. The check copies
-				 * each table's options from the catalogs and parses them, so
-				 * it runs back in the TRANSACTION context (the array above is
-				 * already in TopMemoryContext) and compacts in place.
-				 */
-				{
-					int			k = 0;
-					TimestampTz now = GetCurrentTimestamp();
-
-					cycle_at = now;
-
-					for (int i = 0; i < nrels; i++)
+					oldest = DatumGetTimestampTz(SPI_getbinval(row, desc, 2, &isnull));
+					if (isnull)
+						continue;	/* opted in, no pending rows */
+					pending = DatumGetInt64(SPI_getbinval(row, desc, 3, &isnull));
+					if (isnull)
+						pending = 0;
+					retry = DatumGetTimestampTz(SPI_getbinval(row, desc, 4, &isnull));
+					if (isnull)
+						retry = 0;
+					if (lakehouse_publish_policy_due(&policy, now, oldest, pending))
 					{
-						bool		auto_publish;
-						LakehousePublishPolicy policy;
-
-						if (!lakehouse_publisher_table(relids[i], &auto_publish,
-													   &policy) ||
-							!auto_publish)
-							continue;
-						if (lakehouse_publish_policy_due(&policy, now, oldest[i],
-														 pending[i]))
-						{
-							/*
-							 * A due table that keeps failing waits out its
-							 * backoff, and the worker wakes when it ends.
-							 */
-							if (retry[i] > now)
-								next_due_ms = Min(next_due_ms,
-												  (retry[i] - now + 999) / 1000);
-							else
-								relids[k++] = relids[i];
-						}
+						if (retry > now)
+							next_due_ms = Min(next_due_ms, (retry - now + 999) / 1000);
 						else
-							next_due_ms = Min(next_due_ms,
-											  lakehouse_publish_policy_wait_ms(&policy, now,
-																			   oldest[i]));
+							relids[nrels++] = relid;
 					}
-					nrels = k;
+					else
+						next_due_ms = Min(next_due_ms,
+										  lakehouse_publish_policy_wait_ms(&policy, now, oldest));
 				}
 			}
 		}
@@ -649,13 +572,14 @@ lakehouse_publisher_main(Datum main_arg)
 			SPI_connect();
 			PG_TRY();
 			{
-				StringInfoData sql;
-
-				initStringInfo(&sql);
-				appendStringInfo(&sql,
-								 "SELECT lakehouse.publish_staged(%u)",
-								 (unsigned) relids[i]);
-				SPI_execute(sql.data, false, 0);
+				/*
+				 * Discovery may be stale after waiting on an earlier table.
+				 * Only the worker rechecks opt-in. A manual publish remains
+				 * explicit intent, independent of automatic scheduling.
+				 */
+				if (lakehouse_publisher_scoped(relids[i]))
+					SPI_execute(psprintf("SELECT lakehouse.publish_staged(%u)",
+										 (unsigned) relids[i]), false, 0);
 				SPI_finish();
 				PopActiveSnapshot();
 
@@ -932,6 +856,7 @@ typedef struct PublishedSnapshots
 {
 	int64	   *ids;
 	int			n;
+	int			capacity;
 	bool		committed;		/* it committed the last one, and not only
 								 * found it */
 } PublishedSnapshots;
@@ -939,10 +864,16 @@ typedef struct PublishedSnapshots
 static void
 note_snapshot(PublishedSnapshots *snapshots, int64 id, bool committed)
 {
-	if (snapshots->ids == NULL)
-		snapshots->ids = palloc_object(int64);
-	else
-		snapshots->ids = repalloc_array(snapshots->ids, int64, snapshots->n + 1);
+	if (snapshots->n == snapshots->capacity)
+	{
+		int			capacity = snapshots->capacity ? snapshots->capacity * 2 : 8;
+
+		if (snapshots->ids == NULL)
+			snapshots->ids = palloc_array(int64, capacity);
+		else
+			snapshots->ids = repalloc_array(snapshots->ids, int64, capacity);
+		snapshots->capacity = capacity;
+	}
 	snapshots->ids[snapshots->n++] = id;
 	snapshots->committed = committed;
 }
@@ -1066,6 +997,72 @@ refuse_certified_target(Relation rel)
 }
 
 /*
+ * Each match belongs to exactly one carrier (oldest digest match). Link
+ * claims by array index and carriers in first-seen order. Hash entries stay
+ * put until the whole index is destroyed. Unmatched groups never enter it.
+ */
+typedef struct CarrierGroup
+{
+	int64		snapshot;
+	int			first;
+	int			last;
+	int			count;
+	struct CarrierGroup *next;
+} CarrierGroup;
+
+static int
+compare_claims(const void *a, const void *b)
+{
+	return pg_cmp_s64(*(const int64 *) a, *(const int64 *) b);
+}
+
+/* The marker hashes the concatenation of network-order triples. */
+#define MARKER_TRIPLE_BYTES (2 * sizeof(int64) + PG_SHA256_DIGEST_LENGTH)
+
+static bytea *
+marker_hash(bytea *data)
+{
+	return DatumGetByteaP(DirectFunctionCall1(sha256_bytea, PointerGetDatum(data)));
+}
+
+/* Group boundaries are known only after emission may have stopped early. */
+static char *
+marker_digests(bytea *triples, int count, int group_size, char **digest)
+{
+	StringInfoData groups;
+	bytea	   *scratch;
+	bytea	   *hash;
+
+	if (group_size <= 0 || count <= 0 ||
+		VARSIZE_ANY_EXHDR(triples) != count * MARKER_TRIPLE_BYTES)
+		elog(ERROR, "lakehouse: invalid publisher marker batch");
+
+	hash = marker_hash(triples);
+	*digest = palloc(PG_SHA256_DIGEST_STRING_LENGTH);
+	(*digest)[hex_encode(VARDATA(hash), PG_SHA256_DIGEST_LENGTH, *digest)] = '\0';
+	pfree(hash);
+
+	initStringInfo(&groups);
+	scratch = palloc(VARHDRSZ + Min(count, group_size) * MARKER_TRIPLE_BYTES);
+	for (int i = 0; i < count; i += group_size)
+	{
+		Size		bytes = Min(group_size, count - i) * MARKER_TRIPLE_BYTES;
+		char		prefix[16];
+
+		SET_VARSIZE(scratch, VARHDRSZ + bytes);
+		memcpy(VARDATA(scratch), VARDATA(triples) + i * MARKER_TRIPLE_BYTES, bytes);
+		hash = marker_hash(scratch);
+		hex_encode(VARDATA(hash), 8, prefix);
+		pfree(hash);
+		if (i)
+			appendStringInfoChar(&groups, ',');
+		appendBinaryStringInfo(&groups, prefix, sizeof(prefix));
+	}
+	pfree(scratch);
+	return groups.data;
+}
+
+/*
  * Fetch a single locked member at a time. Rust consumes its array one
  * row at a time, carrying the unfinished file across member boundaries.
  * Returns how many of the members were sent: all of them, or those up to the
@@ -1073,7 +1070,7 @@ refuse_certified_target(Relation rel)
  */
 static int
 emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
-			 int64 *ids, int count)
+			 int64 *ids, int count, bytea **triples)
 {
 	char	   *sql = psprintf("SELECT seg_id, payload FROM"
 							   " lakehouse.lakehouse_delta_segments"
@@ -1084,13 +1081,16 @@ emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 												   true, 0);
 	char		errbuf[1024];
 	int			sent = 0;
+	StringInfoData marker;
 
+	pq_begintypsend(&marker);
 	while (sent < count)
 	{
 		bool		isnull;
 		Datum		id;
 		Datum		raw;
 		bytea	   *payload;
+		bytea	   *hash;
 
 		CHECK_FOR_INTERRUPTS();
 		SPI_cursor_fetch(cursor, true, 1);
@@ -1114,6 +1114,11 @@ emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 							errmsg("lakehouse: publisher emission failed for segment %lld: %s",
 								   (long long) ids[sent], errbuf)));
 		}
+		hash = marker_hash(payload);
+		pq_sendint64(&marker, ids[sent]);
+		pq_sendint64(&marker, VARSIZE_ANY_EXHDR(payload));
+		pq_sendbytes(&marker, VARDATA(hash), PG_SHA256_DIGEST_LENGTH);
+		pfree(hash);
 		if ((Pointer) payload != DatumGetPointer(raw))
 			pfree(payload);
 		SPI_freetuptable(SPI_tuptable);
@@ -1123,6 +1128,7 @@ emit_members(LakehouseWriteEntry *entry, Oid relid, char *chunk,
 	}
 	SPI_cursor_close(cursor);
 	pfree(sql);
+	*triples = pq_endtypsend(&marker);
 	return sent;
 }
 
@@ -1259,10 +1265,11 @@ restart:
 			 */
 			{
 				char	   *found_json;
-				int			n_found;
 				int			n_rows;
-				int64	   *found_seg;
-				int64	   *found_snap;
+				HTAB	   *groups = NULL;
+				CarrierGroup *first = NULL;
+				CarrierGroup *last = NULL;
+				int		   *next = NULL;
 				int64		warned = 0;
 				StringInfoData foreign;
 
@@ -1337,9 +1344,6 @@ restart:
 							 errmsg("lakehouse: publisher could not read the"
 									" reconciliation result")));
 				n_rows = (int) SPI_processed;
-				n_found = 0;
-				found_seg = (int64 *) palloc(sizeof(int64) * (n_rows > 0 ? n_rows : 1));
-				found_snap = (int64 *) palloc(sizeof(int64) * (n_rows > 0 ? n_rows : 1));
 				initStringInfo(&foreign);
 				for (int i = 0; i < n_rows; i++)
 				{
@@ -1388,41 +1392,68 @@ restart:
 										 (long long) seg);
 						continue;
 					}
-					found_seg[n_found] = seg;
-					found_snap[n_found] = snap;
-					n_found++;
+					if (groups == NULL)
+					{
+						HASHCTL		ctl = {0};
+
+						ctl.hcxt = CurrentMemoryContext;
+						ctl.keysize = sizeof(int64);
+						ctl.entrysize = sizeof(CarrierGroup);
+						groups = hash_create("lakehouse publication carriers", 16,
+											 &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+						next = palloc_array(int, n_claimed);
+					}
+					{
+						int64	   *match = bsearch(&seg, claimed, n_claimed, sizeof(int64), compare_claims);
+						int			index;
+						CarrierGroup *group;
+						bool		found;
+
+						if (match == NULL || reconciled[match - claimed])
+							elog(ERROR, "lakehouse: unexpected publisher match");
+						index = match - claimed;
+						reconciled[index] = true;
+						next[index] = -1;
+						group = hash_search(groups, &snap, HASH_ENTER, &found);
+						if (!found)
+						{
+							group->first = index;
+							group->count = 0;
+							group->next = NULL;
+							if (last)
+								last->next = group;
+							else
+								first = group;
+							last = group;
+						}
+						else
+							next[group->last] = index;
+						group->last = index;
+						group->count++;
+					}
 				}
+				SPI_freetuptable(SPI_tuptable);
 				pg_datalake_write_set_foreign_segments(entry->ws, foreign.data);
 				pfree(foreign.data);
-				/* one flip per carrying snapshot, grouped; each segment once */
-				for (int g = 0; g < n_found; g++)
+				for (CarrierGroup *group = first; group; group = group->next)
 				{
-					StringInfoData group;
-					int			n_group = 0;
-					int64		gsnap = found_snap[g];
+					StringInfoData ids;
 
-					if (gsnap < 0)
-						continue;	/* consumed by an earlier group */
-					note_snapshot(&snapshots, gsnap, false);
-					initStringInfo(&group);
-					for (int k = g; k < n_found; k++)
-					{
-						if (found_snap[k] != gsnap)
-							continue;
-						appendStringInfo(&group, "%s%lld", n_group ? "," : "",
-										 (long long) found_seg[k]);
-						n_group++;
-						found_snap[k] = -1; /* consumed */
-					}
-					flip_published(&flipped, relid, gsnap, group.data, n_group,
-								   "reconciliation");
-					published_count += n_group;
+					note_snapshot(&snapshots, group->snapshot, false);
+					initStringInfo(&ids);
+					for (int k = group->first; k >= 0; k = next[k])
+						appendStringInfo(&ids, "%s%lld", ids.len ? "," : "",
+										 (long long) claimed[k]);
+					flip_published(&flipped, relid, group->snapshot, ids.data,
+								   group->count, "reconciliation");
+					published_count += group->count;
+					pfree(ids.data);
 				}
-				/* drop the reconciled segments from the emission set */
-				for (int i = 0; i < n_claimed; i++)
-					for (int k = 0; k < n_found; k++)
-						if (found_seg[k] == claimed[i])
-							reconciled[i] = true;
+				if (groups)
+				{
+					hash_destroy(groups);
+					pfree(next);
+				}
 			}
 
 			/*
@@ -1461,6 +1492,7 @@ restart:
 					int			n_chunk;
 					char	   *digest;
 					char	   *segment_digests;
+					bytea	   *triples;
 
 					n_batch = pg_datalake_publish_batch(chunk_ids, n_remaining - start,
 														&group_size);
@@ -1471,7 +1503,7 @@ restart:
 					 * batch early, and its marker names only what it sent.
 					 */
 					n_chunk = emit_members(entry, relid, chunk, chunk_ids,
-										   (int) n_batch);
+										   (int) n_batch, &triples);
 					if (n_chunk < n_batch)
 					{
 						n_batch = pg_datalake_publish_batch(chunk_ids, n_chunk,
@@ -1481,57 +1513,8 @@ restart:
 						chunk = seg_csv(chunk_ids, n_chunk);
 					}
 
-					/*
-					 * the content-derived input digest, computed where the
-					 * rows are
-					 */
-					ret = SPI_execute(psprintf("SELECT encode(sha256(string_agg(t, ''::bytea ORDER BY g)), 'hex'),"
-											   " sum(n)::bigint,"
-											   " string_agg(encode(substr(sha256(t), 1, 8), 'hex'), ',' ORDER BY g)"
-											   " FROM (SELECT g, count(*) AS n,"
-											   " string_agg(t, ''::bytea ORDER BY seg_id) AS t"
-											   " FROM (SELECT seg_id, int8send(seg_id)"
-											   " || int8send(octet_length(payload)::bigint)"
-											   " || sha256(payload) AS t,"
-											   " (row_number() OVER (ORDER BY seg_id) - 1) / %d AS g"
-											   " FROM lakehouse.lakehouse_delta_segments"
-											   " WHERE relid = %u AND seg_id = ANY(ARRAY[%s])) s"
-											   " GROUP BY g) b",
-											   (int) group_size, (unsigned) relid, chunk),
-									  true, 0);
-					if (ret != SPI_OK_SELECT || SPI_processed != 1)
-						ereport(ERROR,
-								(errcode(ERRCODE_IO_ERROR),
-								 errmsg("lakehouse: publisher could not digest the batch")));
-					{
-						bool		digest_isnull;
-						bool		count_isnull;
-						bool		segments_isnull;
-						Datum		d = SPI_getbinval(SPI_tuptable->vals[0],
-													  SPI_tuptable->tupdesc, 1,
-													  &digest_isnull);
-						int64		n = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
-																	SPI_tuptable->tupdesc, 2,
-																	&count_isnull));
-
-						/*
-						 * each column's own null flag: a NULL digest must
-						 * never reach TextDatumGetCString
-						 */
-						Datum		per = SPI_getbinval(SPI_tuptable->vals[0],
-														SPI_tuptable->tupdesc, 3,
-														&segments_isnull);
-
-						if (digest_isnull || count_isnull || segments_isnull ||
-							n != n_chunk)
-							ereport(ERROR,
-									(errcode(ERRCODE_IO_ERROR),
-									 errmsg("lakehouse: publisher batch digest covered"
-											" %lld segments but selected %d",
-											(long long) n, n_chunk)));
-						digest = TextDatumGetCString(d);
-						segment_digests = TextDatumGetCString(per);
-					}
+					segment_digests = marker_digests(triples, n_chunk, (int) group_size, &digest);
+					pfree(triples);
 					if (!pg_datalake_write_set_marker(entry->ws, digest, chunk,
 													  segment_digests,
 													  errbuf, sizeof(errbuf)))

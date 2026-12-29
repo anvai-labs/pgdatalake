@@ -312,6 +312,7 @@ fn a_stale_epoch_on_the_wire_is_refused() {
             epoch: 6,
             key: 0,
             reservation: grant.id,
+            following: Vec::new(),
             class: 0,
         }) == Some(vec![3]),
         "not released: retryable under the current epoch"
@@ -492,6 +493,7 @@ fn a_retry_of_another_shape_is_refused_on_the_wire() {
         epoch: 1,
         key: first.key,
         reservation: 0,
+        following: Vec::new(),
         class: 1,
     });
     assert_eq!(
@@ -534,6 +536,7 @@ fn both_lookup_shapes_serve_the_same_charged_bytes() {
         epoch: 0,
         key: 0,
         reservation: 0,
+        following: Vec::new(),
         class: 0,
     });
     assert_eq!(
@@ -1129,6 +1132,72 @@ fn scan_helpers_keep_a_release_visible_until_the_owner_acknowledges() {
 
 #[path = "helper_output_tests.rs"]
 mod helper_output_tests;
+
+#[test]
+fn one_connection_settles_sixteen_releases_and_a_lost_reply_is_replayable() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let table = Table::new();
+    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    let client = server.client();
+    assert_eq!(client.register(), Some(Budget::On));
+    let ledger = super::Ledger::default();
+    for _ in 1..16 {
+        ledger.enqueue(client.reserve(GrantClass::Execution, 1).unwrap().id);
+    }
+    // The last slot is reserved for draining.
+    ledger.enqueue(client.reserve(GrantClass::Drain, 1).unwrap().id);
+    assert_eq!(server.memory()["records"], 16);
+    let mut largest = super::Request::ledger(
+        super::Operation::Release,
+        0,
+        u64::MAX,
+        GrantClass::Execution,
+    );
+    largest.epoch = u64::MAX;
+    largest.following = vec![u64::MAX; 15];
+    assert!(serde_json::to_vec(&largest).unwrap().len() <= 512);
+    largest.following = vec![0; 16];
+    assert!(client.exchange_raw(&largest).is_none());
+    assert_eq!(server.memory()["records"], 16);
+    let dir = tempfile::tempdir().unwrap();
+    // The relay accepts exactly one connection per pass. First lose the
+    // owner's reply. Then acknowledge only one ID, as an old owner would.
+    for (pass, expected) in [(0, 16), (1, 15), (2, 0)] {
+        let path = dir.path().join(pass.to_string());
+        let socket = UnixListener::bind(&path).unwrap();
+        let owner = server.path.clone();
+        let relay = std::thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            drop(socket);
+            let mut len = [0; 2];
+            stream.read_exact(&mut len).unwrap();
+            let mut body = vec![0; usize::from(u16::from_be_bytes(len))];
+            stream.read_exact(&mut body).unwrap();
+            let request = serde_json::from_slice(&body).unwrap();
+            let mut answer = super::local::exchange(&owner, &request, &[]).unwrap();
+            if pass == 0 {
+                return;
+            }
+            if pass == 1 {
+                answer.truncate(1);
+            }
+            stream
+                .write_all(&(answer.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&answer).unwrap();
+        });
+        ledger.flush(&Client {
+            path: Some(path.to_str().unwrap().into()),
+            partition: [0; 32],
+            permitted: super::PERMITTED.with(Clone::clone),
+        });
+        relay.join().unwrap();
+        assert_eq!(ledger.pending_count(), expected);
+        assert_eq!(server.memory()["records"], 0);
+    }
+}
 
 /// A released credit is queued from destructors, which must not panic while
 /// a statement is already failing.

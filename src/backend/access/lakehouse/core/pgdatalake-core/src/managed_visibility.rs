@@ -165,6 +165,9 @@ pub enum ManagedReadError {
     NoCompatiblePin,
 }
 
+#[cfg(test)]
+thread_local! { static MEMBER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Check exact segment identities and monotone append membership in a chain
 /// already certified by `ManagedAncestry`. The caller holds the chosen pin
 /// and local payloads through execution and accounts for own commands.
@@ -189,7 +192,12 @@ pub(crate) fn select_compatible_pin(
     }
 
     let mut seen_pins = BTreeSet::new();
-    let mut newer_membership: Option<BTreeSet<i64>> = None;
+    let mut previous: Option<&[i64]> = None;
+    let mut included = BTreeSet::new();
+    // A cut is usable when all its members are visible and it covers
+    // every visible segment whose local payload has gone away.
+    let mut invisible = 0;
+    let mut uncovered = missing_payloads.len();
     let mut selected = None;
     for candidate in candidates {
         if candidate.scope != scope {
@@ -201,28 +209,44 @@ pub(crate) fn select_compatible_pin(
         let PinMembership::Complete(members) = candidate.membership else {
             continue;
         };
-        let mut included = BTreeSet::new();
-        for &id in members {
-            if id <= 0 || !included.insert(id) {
-                return Err(ManagedReadError::InvalidProof);
+        if let Some(newer) = previous.filter(|newer| {
+            members.is_empty()
+                || (newer.as_ptr() == members.as_ptr() && members.len() <= newer.len())
+        }) {
+            // Certified prefixes borrow the same immutable array. Every
+            // retained ID was checked at the newer pin. Undo the suffix.
+            for id in &newer[members.len()..] {
+                #[cfg(test)]
+                MEMBER_VISITS.update(|n| n + 1);
+                included.remove(id);
+                invisible -= usize::from(!visible_ids.contains(id));
+                uncovered += usize::from(missing_payloads.contains(id));
             }
+        } else {
+            // Independent claims (including a proved pending head) may
+            // reorder IDs. Validate each one even after selecting a cut.
+            let mut current = BTreeSet::new();
+            invisible = 0;
+            uncovered = missing_payloads.len();
+            for &id in members {
+                #[cfg(test)]
+                MEMBER_VISITS.update(|n| n + 1);
+                if id <= 0 || !current.insert(id) || (previous.is_some() && !included.contains(&id))
+                {
+                    return Err(ManagedReadError::InvalidProof);
+                }
+                invisible += usize::from(!visible_ids.contains(&id));
+                uncovered -= usize::from(missing_payloads.contains(&id));
+            }
+            included = current;
         }
-        if newer_membership
-            .as_ref()
-            .is_some_and(|newer| !included.is_subset(newer))
-        {
-            return Err(ManagedReadError::InvalidProof);
-        }
-        if selected.is_none()
-            && included.is_subset(&visible_ids)
-            && missing_payloads.is_subset(&included)
-        {
+        if selected.is_none() && invisible == 0 && uncovered == 0 {
             selected = Some(ManagedReadCut {
                 pin: candidate.pin,
                 overlay_segment_ids: visible_ids.difference(&included).copied().collect(),
             });
         }
-        newer_membership = Some(included);
+        previous = Some(members);
     }
 
     selected.ok_or(ManagedReadError::NoCompatiblePin)

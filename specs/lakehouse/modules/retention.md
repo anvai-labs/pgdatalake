@@ -437,8 +437,13 @@ Step 1 fixes three rules that every later step inherits.
   are accepted, because before pull request 618 (2026-12-24) an append by this product wrote
   a count it did not know as zero for a manifest it carried forward. An append
   now counts such a manifest, but manifest lists written before keep the zeros.
-  Table metadata
-  declares no length for a manifest list, so whoever fetches one for the walk
+  Every list reference is checked against the measured byte length and
+  counts of the canonical object, including a reference seen after a
+  successful decode. The partition spec, effective content, adding
+  snapshot and explicit sequence must agree. A missing legacy v2
+  sequence leaves the first explicit value in force. A v3 reference
+  must also agree on sequence presence because a row may inherit it.
+  Table metadata declares no length for a manifest list, so whoever fetches one for the walk
   must refuse a body shorter than the object.
 - **One spelling.** Objects are compared by URI. A key that the storage
   client would re-encode (among others a `%`, an empty path segment, a
