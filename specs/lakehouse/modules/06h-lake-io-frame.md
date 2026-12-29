@@ -1,10 +1,10 @@
 # Anvai Lake I/O layering, Arrow contract and partition transforms
 
-See the [scan ledger](06o-portable-advice.md) for the 2026-12-27
-scope. Only evidence and PostgreSQL shadow checks resume here.
+**2026-12-28 · Reader Groups 3–5 resumed.** Follow the
+[roadmap](../12-roadmap.md#frozen-tracks) and the
+[Reader tracker](06e-lake-io-transition.md#reader-delivery-tracker).
+The [scan ledger](06o-portable-advice.md) governs planning.
 Python and ProximaDB adapter changes remain deferred.
-
-*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date, and the remaining first-wave pull requests of the Reader crate plan that the frozen-tracks section lists, land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
 
 **2026-12-17 · Proposed decision.** Keep Anvai Lake I/O a governed table
 I/O kernel, not a query engine. Add an optional **Frame** layer above the
@@ -456,6 +456,10 @@ records are private.
 
 ## Superseded
 
+2026-12-28. The owner resumed the Reader part of Groups 3–5
+to verify the contract and ports before the split. The December 22
+hold still applies to Frame and to Python and ProximaDB adapters.
+
 **2026-12-17 · A funding host counts a retained slice once.** F5 said that
 a host funding `ReaderAdmission` from its envelope counts a retained slice
 once, and its first failure was "A charge transferred to a host is counted
@@ -814,11 +818,44 @@ spends credit that the backend thread reserved before it started.
 4. The files move to `anvai-io-reader`. `pgdatalake_core` keeps the old
    paths as re-exports. SQL and the C header do not change.
 
+### Reader vectors
+
+**2026-12-28 · Groups 3–5 resumed.** The following checks extend
+the December baseline. They leave host qualification open.
+
+- **F2.** The ScanUnit v1 fixture covers both signed 64-bit snapshot
+  limits. Check full unit and inventory bytes, decimal strings and
+  refusal of a different trusted pin. This checks encoding. Proving
+  refusal before object I/O still requires an executor and recorder.
+  Regenerate the fixture from the unpacked workspace source archive
+  and compare its bytes. This checks no installed binding.
+- **F5.** A Rust test host sorts 16 one-row batches. It funds both
+  retained output and sort reservations from one envelope. Verify
+  that the Reader peak equals the original buffer capacities summed
+  across inputs and that both charges drain after release.
+- **F5 on Linux.** Check the retained output budget against the 21a
+  test owner with and without headroom. Require unchanged ledger
+  status through the last slice release. Check that a real execution
+  reservation can exhaust credit and trigger a refusal. This leaves
+  PostgreSQL port integration open. The core test target on Linux
+  ARM64 needs the platform `c_char` buffer for its existing NUL
+  diagnostic check. No exported signature changes.
+- **Before the lease and authority ports.** Two buckets on one
+  loopback endpoint share a cache owner, key, validator and content.
+  Require a cold range per bucket and a conditional one-byte probe
+  on each reopen. A separate catalog test changes the table location
+  with the UUID fixed and expects refusal before the manifest list.
+  Check that published streams report metadata versions 2 and 3.
+
+F1 C Stream delivery, remaining fixture files, capability negotiation,
+F2 execution, port coverage and the isolated build remain open. Follow
+the [group exits](#revised-delivery-order) before extraction.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the
-[release trains](../12-roadmap.md#frozen-tracks) come first. Nothing below
-starts until the owner names it. This section is the place to resume.
+[release trains](../12-roadmap.md#frozen-tracks) come first. This account
+records the baseline before the [restart](#reader-vectors).
 
 **Done from step 1.** Storage has its own identities and value imports
 (#571), the run records are in the contracts crate (#572) and the read root
@@ -926,11 +963,13 @@ Without the feature it still finds 8 in 19 places. `session` and
 `catalog_batch` named `reuse` in 61 places and now name it in one.
 Everything else stays frozen.
 
-**To respect when resuming.**
+**Prerequisites recorded in December.** The
+[Reader vectors](#reader-vectors) now cover bucket isolation,
+catalog location and stream format version.
+The executor and its version negotiation remain open.
 
 * `scoped_data_authority` puts the bucket into the identity of the range
-  cache, and no core test fails if it is the wrong one. Add that test before
-  `RangeLease` changes the file.
+  cache. Preserve the two-bucket check when introducing `RangeLease`.
 * `PreparedReadPlan::prepare` loads delete files before it applies tile
   coverage. A ScanUnit executor must make its six checks before that load,
   so planning needs a split there.
@@ -938,10 +977,8 @@ Everything else stays frozen.
   also has to bind projection and evidence to the schema, which the record
   cannot do.
 * How a host announces the ScanUnit versions it executes is undecided.
-* Two older gaps belong to the Authority port: only an SQL fixture covers
-  the table location that `from_catalog_pointer` compares, and no Rust test
-  pins the format version that a published stream reports. The embedded
-  reader fixture checks that version through the example program.
+* Keep the Rust location and format checks alongside the SQL fixture
+  and embedded example when implementing the Authority port.
 
 ## Group 4 scoped S3 request accounting (2026-12-21)
 

@@ -32,7 +32,11 @@ entries. A check with no drift needs no commit.
 2026-12-28 UTC · The [Reader delivery tracker][rd] separates storage
 proofs, build isolation, binding tests and release. The Python
 callback delivers batches. A public pull stream and additional
-platforms still need qualification. The design opens no new track.
+platforms still need qualification. The owner has since resumed
+Reader Groups 3–5. The [first checks][rv] cover signed snapshot
+limits and retained batch charges. Port and extraction gates stay open.
+
+[rv]: modules/06h-lake-io-frame.md#reader-vectors
 
 [rd]: modules/06e-lake-io-transition.md#reader-delivery-tracker
 

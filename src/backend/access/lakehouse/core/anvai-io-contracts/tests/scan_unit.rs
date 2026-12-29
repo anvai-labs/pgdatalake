@@ -697,10 +697,18 @@ fn inventory(
     files: &[InventoryFile<'_>],
     deletes: &[InventoryDelete<'_>],
 ) -> Result<Vec<u8>, Refusal> {
+    inventory_at(9_007_199_254_740_993, files, deletes)
+}
+
+fn inventory_at(
+    snapshot: i64,
+    files: &[InventoryFile<'_>],
+    deletes: &[InventoryDelete<'_>],
+) -> Result<Vec<u8>, Refusal> {
     let mut bytes = vec![];
     write_inventory(
         input().table_uuid,
-        9_007_199_254_740_993,
+        snapshot,
         2,
         files.iter().copied(),
         deletes.iter().copied(),
@@ -709,8 +717,7 @@ fn inventory(
     Ok(bytes)
 }
 
-#[test]
-fn the_inventory_bytes_follow_the_specification() {
+fn inventory_files() -> ([InventoryFile<'static>; 3], [InventoryDelete<'static>; 2]) {
     let files = [
         data("s3://w/t/a.parquet", Some(1024), 1),
         data("s3://w/t/ü.parquet", None, i64::MAX),
@@ -728,6 +735,59 @@ fn the_inventory_bytes_follow_the_specification() {
             content_length: None,
         },
     ];
+    (files, deletes)
+}
+
+#[test]
+fn signed_snapshot_boundaries_round_trip_through_the_unit_and_inventory() {
+    let vectors: Value = serde_json::from_str(FIXTURE).unwrap();
+    let (files, deletes) = inventory_files();
+    for (name, snapshot, other) in [
+        ("snapshot_min", i64::MIN, i64::MAX),
+        ("snapshot_max", i64::MAX, i64::MIN),
+    ] {
+        let vector = vectors.get(name).expect("missing signed snapshot vector");
+        assert_eq!(vector["predicate_sha256"], vectors["predicate_sha256"]);
+        let bytes = inventory_at(snapshot, &files, &deletes).unwrap();
+        assert_eq!(bytes, hex(vector["inventory_hex"].as_str().unwrap()));
+        let digest = hex(vector["inventory_sha256"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+        let expected = unit(|c| {
+            c.input.snapshot_id = SnapshotPin::Id(snapshot);
+            c.inventory = digest;
+        });
+        let sealed = expected
+            .seal(|message| {
+                assert_eq!(message, hex(vector["message_hex"].as_str().unwrap()));
+                Ok(toy_tag(message))
+            })
+            .unwrap();
+        assert_eq!(sealed.json(), vector["unit"].as_str().unwrap().as_bytes());
+        let opened = sealed.open("reader-a", judge).unwrap();
+        assert_eq!(opened.claims(), expected.claims());
+
+        let input = input();
+        let mut trusted = TrustedInventory {
+            table_uuid: input.table_uuid,
+            snapshot_id: snapshot,
+            schema_id: 2,
+            metadata_identity: input.metadata_identity.as_ref().unwrap(),
+            sha256: digest,
+            tasks: 3,
+        };
+        opened.check_inventory(&trusted, [2, 3]).unwrap();
+        trusted.snapshot_id = other;
+        assert_eq!(
+            opened.check_inventory(&trusted, [2, 3]),
+            Err(Refusal::PinMismatch)
+        );
+    }
+}
+
+#[test]
+fn the_inventory_bytes_follow_the_specification() {
+    let (files, deletes) = inventory_files();
     let bytes = inventory(&files, &deletes).unwrap();
     assert_eq!(bytes, hex(&fixture("inventory_hex")));
     // Moving a file between the lists or changing the order changes the bytes.

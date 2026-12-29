@@ -527,6 +527,104 @@ fn shared_owner_promotes_only_complete_verified_ranges() {
     assert_eq!(cache.lookup(&b, 8192, &tag, 12, 2).unwrap(), vec![8; 2]);
 }
 
+/// Keep the endpoint, grant, domain, pin, key, length, validator and bytes
+/// identical. A cold fetch in each bucket followed by a probe on each reopen
+/// distinguishes bucket isolation from disabling reuse entirely.
+#[test]
+fn scoped_range_reuse_separates_buckets_on_one_endpoint() {
+    use std::time::Duration;
+    use tiny_http::{Header, Method, Response, Server};
+
+    const TAG: &str = "\"12345678901234567890123456789012\"";
+    const BUCKETS: [&str; 4] = ["first", "second", "first", "second"];
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let s3 = S3Options {
+        endpoint: Some(format!("http://{}", server.server_addr())),
+        region: Some("us-east-1".into()),
+        access_key_id: Some("fixture-id".into()),
+        secret_access_key: Some("fixture".into()),
+        path_style: true,
+    };
+    let responder = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in BUCKETS {
+            let request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .expect("each fresh handle checks the origin");
+            assert_eq!(request.method(), &Method::Get);
+            let header = |name: &'static str| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str())
+            };
+            let (range, body) = match header("Range") {
+                Some("bytes=4-7") => ("bytes 4-7/16", "wxyz"),
+                Some("bytes=0-0") => ("bytes 0-0/16", "a"),
+                other => panic!("unexpected range: {other:?}"),
+            };
+            requests.push((
+                request.url().to_owned(),
+                range,
+                header("If-Match").map(str::to_owned),
+            ));
+            let mut response = Response::from_string(body).with_status_code(206);
+            for (name, value) in [
+                ("ETag", TAG),
+                ("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"),
+                ("Content-Range", range),
+            ] {
+                response.add_header(Header::from_bytes(name, value).unwrap());
+            }
+            request.respond(response).unwrap();
+        }
+        requests
+    });
+    let data = RecordedData {
+        owner: ReaderCache::new_with_probe(65536, 0, ValidationProbe::OneByte),
+        domain: [1; 32],
+        validators: None,
+    };
+    let mut authorities = Vec::new();
+    for bucket in BUCKETS {
+        let loc = crate::storage::Location::S3 {
+            bucket: bucket.into(),
+            key: KEY.into(),
+        };
+        let mut io = StorageIo::open_bound_s3(&loc, &s3)
+            .unwrap()
+            .with_declared_len(16);
+        bind_embedded(
+            &mut io,
+            &s3,
+            KEY,
+            (uuid::Uuid::from_u128(41), 42, 1),
+            &data,
+            &format!("s3://{bucket}/{KEY}"),
+        )
+        .unwrap();
+        assert_eq!(io.get_range(KEY, 4, 4).unwrap(), b"wxyz");
+        authorities.push(io.scoped_data_authority.unwrap().bucket);
+    }
+    let requests = responder.join().unwrap();
+    for (i, bucket) in BUCKETS.iter().enumerate() {
+        let (path, range, condition) = &requests[i];
+        assert_eq!(path, &format!("/{bucket}/{KEY}"));
+        assert_eq!(
+            *range,
+            if i < 2 {
+                "bytes 4-7/16"
+            } else {
+                "bytes 0-0/16"
+            }
+        );
+        assert_eq!(condition.as_deref(), (i >= 2).then_some(TAG));
+        assert_eq!(authorities[i].as_ref(), *bucket);
+    }
+}
+
 #[test]
 #[cfg(feature = "host-integration")]
 fn embedded_threads_share_data_but_each_open_checks_provider_access() {

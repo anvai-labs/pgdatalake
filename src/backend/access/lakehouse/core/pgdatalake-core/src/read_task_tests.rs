@@ -2991,6 +2991,51 @@ fn failed_integer_build_cannot_schedule_a_probe() {
 }
 
 #[test]
+fn published_metadata_location_must_match_even_when_the_uuid_matches() {
+    let mut objects = fixture_objects(Some(7));
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["location"] = json!(format!("{ROOT}/other"));
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let result = fixture.published_table().open(
+        &["ns"],
+        "events",
+        fixture_credentials(),
+        VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+    );
+    assert!(matches!(result, Err(VisibleReadError::BindingChanged(_))));
+    assert_eq!(
+        fixture
+            .requests()
+            .iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>(),
+        [CATALOG, "metadata.json"]
+    );
+}
+
+#[test]
+fn published_metadata_format_version_reaches_the_visible_stream() {
+    for format in [2, 3] {
+        let fixture = SignedFixture::new(
+            file_delete_input(format, false),
+            ProviderResponse::Available,
+        );
+        let stream = fixture
+            .published_table()
+            .open(
+                &["ns"],
+                "events",
+                fixture_credentials(),
+                VisibleScanRequest::new(PIN, &[7], 2, BYTE_BUDGET),
+            )
+            .unwrap();
+        assert_eq!(stream.format_version(), format);
+    }
+}
+
+#[test]
 fn owned_visible_stream_refuses_format_v4_before_loading_a_root_manifest() {
     let fixture = SignedFixture::new(
         BTreeMap::from([(

@@ -1,10 +1,10 @@
 # Anvai Lake I/O transition
 
-See the [scan ledger](06o-portable-advice.md) for the 2026-12-27
-scope. Only evidence and PostgreSQL shadow checks resume here.
+**2026-12-28 · Reader Groups 3–5 resumed.** Follow the
+[roadmap](../12-roadmap.md#frozen-tracks) and the
+[Reader tracker](06e-lake-io-transition.md#reader-delivery-tracker).
+The [scan ledger](06o-portable-advice.md) governs planning.
 Python and ProximaDB adapter changes remain deferred.
-
-*(2026-12-22: no new work starts on this track until the owner names it, and the R2 release train passing its gate is the occasion to ask. Pull requests open on that date, and the remaining first-wave pull requests of the Reader crate plan that the frozen-tracks section lists, land under their own gates. [Frozen tracks](../12-roadmap.md#frozen-tracks))*
 
 **2026-12-21 · Proposed [Parquet fetch planning](02h-parquet-fetch-planning.md).**
 Keep physical read selection and optional retention in Anvai Lake I/O.
@@ -343,7 +343,9 @@ PostgreSQL 06q profiles and eligibility run independently
   [backend contract][io06e]. Include the mount and provider failure
   cases for the chosen routes. Require generation proof after owner
   loss for new shared reuse.
-- [ ] **B · Reader maintainers, alongside A.** Complete Groups 3,
+- [ ] **B · Reader maintainers, alongside A.** The owner resumed
+  Reader work on 2026-12-28. Track [vector coverage][v06e] and
+  keep the remaining host checks open. Complete Groups 3,
   4 and 5 in order after the Group 1 decisions. Keep platform calls
   out of the contracts. Test unsupported combinations, revoked
   assignments, exhausted admission and cancellation. Prove the
@@ -366,6 +368,7 @@ Writer work and PostgreSQL [06q](06q-postgres-batch-aggregates.md)
 retain their own dependencies. No platform test substitutes for a
 native SQL reference or authorizes a serving plan change.
 
+[v06e]: 06h-lake-io-frame.md#reader-vectors
 [groups06e]: 06h-lake-io-frame.md#revised-delivery-order
 [hold06e]: ../12-roadmap.md#frozen-tracks
 [s2]: 02d-embedded-published-reader.md#work-packages-and-integration-order
@@ -457,6 +460,10 @@ requiring a catalog proxy. No host connects to another host's private IPC.
   route and do not promote a profile from an emulator result alone.
 
 ## Superseded
+
+2026-12-28. Narrow the December 22 freeze to let Reader B
+verify common contracts before extraction. The original hold required
+the owner to name a restart. Other stages keep their start conditions.
 
 2026-12-14 · The temporary probe required replacing the crate root and cleaning artifacts with the same package identity. A separate Cargo feature selection gives the compiler a distinct build graph and permits direct linting.
 

@@ -1,5 +1,5 @@
 use super::*;
-use arrow::array::Int64Array;
+use arrow::array::{ArrayRef, Int64Array};
 use std::sync::atomic::Ordering::SeqCst;
 
 fn sample() -> RecordBatch {
@@ -21,21 +21,76 @@ fn plan(owner: &ReaderAdmission) -> RetainedBatchBudget {
     budget
 }
 
+fn funding(used: Arc<AtomicUsize>, limit: usize) -> impl Fn(NonZeroUsize) -> Option<Lease> + Clone {
+    move |bytes| {
+        used.try_update(SeqCst, SeqCst, |v| {
+            v.checked_add(bytes.get()).filter(|&x| x <= limit)
+        })
+        .ok()?;
+        Some(Lease(used.clone(), bytes.get()))
+    }
+}
+
+#[test]
+fn statement_peak_bounds_double_charging_for_a_sort_that_keeps_reader_batches() {
+    // One key per batch lets this host sort the inputs in place. Measure
+    // backing capacities before the Reader wraps the Arrow buffers.
+    let inputs: Vec<_> = (1..=16)
+        .rev()
+        .map(|key| {
+            let mut values = Vec::with_capacity(key * 4);
+            values.push(i64::try_from(key).unwrap());
+            let array = Int64Array::from(values);
+            let capacity = array.values().inner().capacity();
+            let column = Arc::new(array) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("k", column)]).unwrap();
+            (batch, capacity)
+        })
+        .collect();
+    let total: usize = inputs.iter().map(|(_, capacity)| capacity).sum();
+    let used = Arc::new(AtomicUsize::new(0));
+    let reserve = funding(used.clone(), 2 * total);
+    let owner = ReaderAdmission::funded(1, inputs.len(), total, reserve.clone());
+    let mut budget = RetainedBatchBudget::new(inputs.len(), total);
+    budget.attach(&owner);
+
+    // The sort reserves each input separately from the same host envelope.
+    let mut sort = Vec::new();
+    for (batch, capacity) in inputs {
+        let retained = budget.retain(batch).unwrap();
+        let lease = reserve(capacity.try_into().unwrap()).unwrap();
+        sort.push((retained.record_batch().clone(), lease));
+    }
+    drop(budget);
+    let key = |(batch, _): &(RecordBatch, Lease)| {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    };
+    sort.sort_unstable_by_key(key);
+    assert!(sort.iter().map(key).eq(1..=16));
+    assert_eq!(owner.retained_batches(), sort.len());
+    assert_eq!(owner.retained_bytes(), total);
+    assert_eq!(used.load(SeqCst), 2 * total);
+    assert!(reserve(NonZeroUsize::MIN).is_none());
+
+    drop(sort);
+    assert_eq!(owner.retained_batches(), 0);
+    assert_eq!(owner.retained_bytes(), 0);
+    assert_eq!(used.load(SeqCst), 0);
+    // Report the statement bound even after the sort has released its inputs.
+    assert_eq!(owner.peak_retained_bytes(), total);
+}
+
 #[test]
 fn funded_slice_and_host_copy_have_independent_lifetimes() {
     let batch = sample();
     let n = batch.column(0).to_data().buffers()[0].capacity();
     let used = Arc::new(AtomicUsize::new(0));
-    let reserve = {
-        let used = used.clone();
-        move |bytes: std::num::NonZeroUsize| {
-            used.try_update(SeqCst, SeqCst, |v| {
-                v.checked_add(bytes.get()).filter(|&x| x <= 2 * n)
-            })
-            .ok()?;
-            Some(Lease(used.clone(), bytes.get()))
-        }
-    };
+    let reserve = funding(used.clone(), 2 * n);
     let owner = ReaderAdmission::funded(2, 3, usize::MAX, reserve.clone());
     let first = plan(&owner).retain(batch).unwrap();
     let slice = first.record_batch().column(0).slice(0, 1);
