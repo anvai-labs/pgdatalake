@@ -8,6 +8,13 @@ what such notes will draw on. The extension's version is the
 named by its pull request. The specifications under `specs/lakehouse/`
 describe each behaviour in full.
 
+**Supported targets.** PostgreSQL 19 is the supported target. PostgreSQL 17
+(17.6 or later) and 18 (18.4 or later) are secondary: their packages are the
+reader alone, and they get fixes but no new features. "Reader" names the foreign
+data wrapper; on all three majors a foreign table that opts in with `writable
+'true'` also takes `INSERT` and `COPY FROM`. Managed tables need PostgreSQL 19.
+The [stock README](stock/README.md) describes the packages.
+
 ## After 0.16, without a version step (December 2026)
 
 - **Commits merge a table's small manifests.** Every commit used to add one
