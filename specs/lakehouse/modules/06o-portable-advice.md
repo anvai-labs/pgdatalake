@@ -53,6 +53,9 @@ other consumers. Physical row counts cannot answer protected queries.
 The [publication drill](03c-managed-rls.md#publication-drill) compares
 invoker-visible rows and counts at each cut. Keep the pending proof
 and committed membership in the PostgreSQL visibility layer.
+[Protected plan evidence](03c-managed-rls.md#protected-plan-evidence)
+compares PostgreSQL executor filters, actual rows and managed cuts.
+Keep these synthetic results out of portable scan statistics.
 
 ## 2026-12-29 · PostgreSQL staged scan checks
 

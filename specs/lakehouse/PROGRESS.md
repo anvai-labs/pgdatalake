@@ -37,8 +37,9 @@ The catalog received one POST. Reused prepared reads returned SQLSTATE
 The [post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52621444928)
 passed.
 
-Before closing P2, record the protected plan shapes for rows and counts
-at each cut alongside the results as required by 03c. P3 still needs
+Before closing P2, verify the [protected plan records](modules/03c-managed-rls.md#protected-plan-evidence)
+in both fork jobs on the reviewed revision. Expect 16 reader records
+and 14 publication records for the projection and count pairs. P3 still needs
 recovery and resource measurements. The integration run did not measure
 Trino thread utilization or qualify stock packages for protected reads.
 
