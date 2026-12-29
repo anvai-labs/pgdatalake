@@ -193,6 +193,45 @@ def check_filter_columns(db, modes, faces, calls):
     return checked, sent
 
 
+def check_limits(db, modes, faces):
+    """A LIMIT stops a scan. What it returns are rows that match, as many as
+    the limit allows and none twice; in a serial scan the first of the file,
+    and with an order the first of that order."""
+    # Rows in a run, alone, scattered and many: wherever the first one lies.
+    asked = [("run = 37", ), ("run = 20", ), ("run = 1000", ), ("run < 20", ), ("alone = 5", ),
+             ("gaps = 4", ), ("n BETWEEN 30000 AND 30300", ), ("run < 95", )]
+    checked = 0
+    for face in faces:
+        for name, truth in (("runs", "true"), ("deleted_runs", "n % 3 <> 0")):
+            table = face + name
+            for (condition,) in asked:
+                matching = f"FROM run_heap WHERE {truth} AND ({condition})"
+                matches = int(sql(db, f"SELECT count(*) {matching}"))
+                for name_of_mode, mode in modes.items():
+                    for limit in (1, 2, 20, 150, 1000):
+                        found = sql(db, mode + f"SELECT n FROM {table} WHERE {condition} LIMIT {limit}")
+                        keys = [int(row) for row in found.splitlines()]
+                        assert len(keys) == min(limit, matches), (table, name_of_mode, condition, limit, keys, matches)
+                        assert len(set(keys)) == len(keys), (table, name_of_mode, condition, limit, "a row twice")
+                        if keys:
+                            heap = sql(db, f"SELECT n {matching} ORDER BY n LIMIT {limit}")
+                            if name_of_mode == "serial":
+                                assert keys == [int(row) for row in heap.splitlines()], (table, condition, limit, keys, heap)
+                            else:
+                                first = ",".join(str(key) for key in keys)
+                                same = sql(db, f"SELECT count(*) {matching} AND n = ANY(ARRAY[{first}]::bigint[])")
+                                assert same == str(len(keys)), (table, name_of_mode, condition, limit, keys)
+                        checked += 1
+                    # With an order, the rows are the first of it, whole.
+                    for limit in (1, 20, 150):
+                        query = f"SELECT * FROM {{}} WHERE {truth} AND ({condition}) ORDER BY n LIMIT {limit}"
+                        got = sql(db, mode + query.format(table))
+                        want = sql(db, query.format("run_heap"))
+                        assert got == want, (table, name_of_mode, condition, limit)
+                        checked += 1
+    return checked
+
+
 def main(db, directory):
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
     data = rows()
@@ -242,6 +281,7 @@ def main(db, directory):
             del modes["helpers"]
         faces = ("", "managed_") if len(tables) > len(files) else ("",)
         first, first_sent = check_filter_columns(db, modes, faces, calls)
+        limits = check_limits(db, modes, faces)
         # Whether pages can be left out of the groups that are read.
         asked = [
             ("up = 15000", True), ("up BETWEEN 15000 AND 15300", True), ("up IN (15000, 15001, 29999)", True),
@@ -320,7 +360,7 @@ def main(db, directory):
             sql(db, SERIAL + f"SELECT * FROM {table} WHERE up = 15000")
             sent.append(pruning.count_data_gets(calls, db, table))
         assert 0 < sent[0] < sent[1], sent
-    return {"answers_checked": checked + first, "requests_with_few_and_many_rows": first_sent, "requests_with_and_without_indexes": sent}
+    return {"answers_checked": checked + first + limits, "limit_answers_checked": limits, "requests_with_few_and_many_rows": first_sent, "requests_with_and_without_indexes": sent}
 
 
 if __name__ == "__main__":
