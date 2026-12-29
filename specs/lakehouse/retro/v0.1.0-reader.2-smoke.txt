@@ -1,0 +1,162 @@
+Anvai Lake staged reader source prerelease v0.1.0-reader.2
+Cold-room evidence, 29 December 2026 UTC, Linux amd64
+
+Checkout from the local Git repository with --no-local --depth=1
+PR head 7fd78f9182f86f45ace7f8e6a24072e6f71a0bbf
+Tree fe6a223a519e7f43c98bc5a121670932bbc3792e
+PostgreSQL base 53f0278cba36102a3a1d05d7fbfb310884780dca
+Fresh build and test directories, compiler cache disabled, GCC.
+Cargo used local locked sources with fresh compiled targets.
+Extracts omit elapsed times, machine paths and connection configuration.
+
+$ make lakehouse-up
+Fixture-only copy with distinct project, subnet, scratch and loopback ports.
+The initial default subnet overlapped another project. The smoke used
+fresh volumes on the separate subnet. Local Linux amd64 image digests
+mcr.microsoft.com/azure-storage/azurite sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+fsouza/fake-gcs-server sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
+quay.io/lakekeeper/catalog sha256:ecb24b8390cc42700ecc0068a424ac27ead626ab821c3a885860efa297ce9991
+postgres sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857
+rclone/rclone sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
+chrislusf/seaweedfs sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+
+lakekeeper: bootstrapped, warehouse 'smoke' ready, /v1/config OK
+lakekeeper: table analytics.events ready (HTTP 200)
+s3: put/get OK
+azurite: put/get OK
+fake-gcs: put/get OK
+fixture smoke: all stores roundtrip OK
+
+$ meson setup build -Ddatalake=enabled -Dcassert=true
+$ ninja -C build -j9
+[2401/2401] Linking target src/backend/access/lakehouse/lakehouse.so
+$ meson test -C build --suite setup
+Ok:                3
+Fail:              0
+$ meson test -C build --suite regress
+243 subtests passed
+
+$ make lakehouse-check
+First run after Cargo tests
+Install data not found. Run this command in build directory root.
+Applied the one-line test Makefile change in the checkpoint to run
+meson install -C against the build tree. No product sources changed.
+$ make lakehouse-check
+Cargo by test binary, (passed, failed, ignored)
+[(1524, 0, 9), (6, 0, 0), (1, 0, 0), (1, 0, 0), (23, 0, 0), (1, 0, 0), (6, 0, 0), (3, 0, 0), (1, 0, 0), (2, 0, 0), (5, 0, 0), (3, 0, 0), (3, 0, 0), (4, 0, 0)]
+Total 1583 passed, 0 failed, 9 ignored
+Setup 3 passed
+Regression 243 subtests passed
+Lakehouse symbol bindings parser passed
+Lakehouse regression 26 subtests passed
+
+$ python3 src/test/lakehouse/fixtures/managed-staged-scan-check.py
+{"case": "managed-staged-scan", "queries": 20, "plans": {"one file and other rows": [["score", "label"], 2], "no file, only other rows": [["score"], 3], "one column": [["f"], 0], "a filter on a column not returned": [["score", "label", "f"], 2]}}
+$ python3 -SB -m unittest discover -s scripts/perf -p test_staged_readers.py
+8 tests passed
+
+$ psql -X -P format=unaligned -P footer=off
+Fresh socket-only server with lakehouse preloaded and publisher off.
+The first four commands set up the local fixture. Their input is omitted.
+The permission error after REVOKE is expected.
+CREATE EXTENSION
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER
+CREATE USER MAPPING
+SELECT current_setting('server_version'),extversion FROM pg_extension WHERE extname='lakehouse';
+current_setting|extversion
+20devel|0.16
+SET lakehouse.write_mode = 'staged';
+SET
+CREATE TABLE events (id bigint NOT NULL, at timestamptz) USING lakehouse;
+CREATE TABLE
+SELECT lakehouse.attach_table('events','analytics.events','fixture');
+attach_table
+
+INSERT INTO events VALUES (10,NULL),(20,NULL),(20,NULL),(30,NULL);
+INSERT 0 4
+SELECT array_agg(id ORDER BY id) FROM events;
+array_agg
+{10,20,20,30}
+SELECT lakehouse.publish_staged('events') IS NOT NULL AS published;
+published
+t
+CREATE FOREIGN TABLE external_events (id bigint, at timestamptz) SERVER fixture OPTIONS ("table" 'analytics.events');
+CREATE FOREIGN TABLE
+SELECT array_agg(id ORDER BY id) FROM external_events;
+array_agg
+{10,20,20,30}
+SELECT array_agg(id ORDER BY id) FROM events;
+array_agg
+{10,20,20,30}
+CREATE TABLE ledger(id bigint, label text, payload bytea) USING lakehouse;
+CREATE TABLE
+SELECT lakehouse.attach_table('ledger','analytics.release_checks','fixture');
+attach_table
+
+INSERT INTO ledger VALUES (1,'plain',decode('00ff','hex')),(2,E'line\nbreak',NULL);
+INSERT 0 2
+INSERT INTO ledger VALUES (3,'α',decode('0a','hex')),(4,NULL,NULL);
+INSERT 0 2
+SELECT id, length(label), encode(payload,'hex') FROM ledger ORDER BY id;
+id|length|encode
+1|5|00ff
+2|10|
+3|1|0a
+4||
+CREATE ROLE limited_reader;
+CREATE ROLE
+GRANT USAGE ON FOREIGN SERVER fixture TO limited_reader;
+GRANT
+CREATE USER MAPPING FOR limited_reader SERVER fixture;
+CREATE USER MAPPING
+GRANT SELECT(id) ON ledger TO limited_reader;
+GRANT
+SET ROLE limited_reader;
+SET
+SELECT sum(id) FROM ledger WHERE id > 0;
+sum
+10
+RESET ROLE;
+RESET
+REVOKE SELECT(id) ON ledger FROM limited_reader;
+REVOKE
+SET ROLE limited_reader;
+SET
+SELECT sum(id) FROM ledger;
+ERROR:  permission denied for table ledger
+SQLSTATE 42501
+RESET ROLE;
+RESET
+GRANT SELECT(id) ON ledger TO limited_reader;
+GRANT
+SET ROLE limited_reader;
+SET
+SELECT sum(id) FROM ledger WHERE id > 0;
+sum
+10
+RESET ROLE;
+RESET
+SET work_mem = '64kB';
+SET
+INSERT INTO ledger SELECT i,repeat('x',80),NULL FROM generate_series(5,5000) AS i;
+INSERT 0 4996
+SELECT n,(SELECT sum(id) FROM ledger WHERE id>n) FROM (VALUES (0),(2500)) AS t(n) ORDER BY n;
+n|sum
+0|12502500
+2500|9376250
+
+$ python3 scripts/check_core_allowlist.py
+37 changed PostgreSQL files match 28 entries. No new core edits.
+$ scripts/check_postgres_sync.sh upstream/master origin/main 7fd78f9182f86f45ace7f8e6a24072e6f71a0bbf
+Upstream bd97ae1a9c2a3ac788eeb2c432009e1501f29af4
+108 commits after the pin, 378 paths changed.
+Both explicit-base trial merges were textually clean. Core overlaps
+doc/src/sgml/tableam.sgml
+src/backend/commands/tablecmds.c
+src/backend/commands/vacuum.c
+src/backend/utils/adt/ruleutils.c
+src/include/access/tableam.h
+src/include/nodes/parsenodes.h
+
+The disposable servers stopped and the isolated fixture project was removed.

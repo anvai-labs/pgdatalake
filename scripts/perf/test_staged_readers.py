@@ -1,6 +1,7 @@
 """Offline checks for the shared staged-reader benchmark."""
 import copy
 import csv
+import hashlib
 import json
 import os
 import statistics
@@ -148,3 +149,68 @@ class SharedReaders(unittest.TestCase):
         self.assertEqual(len(reads), 798)
         self.assertEqual({(r["pg_before"], r["os_before"], r["read_bytes"])
                           for r in reads}, {("0", "0", "6021120")})
+
+    def test_release_sweep_against_archived_first_pass(self):
+        receipt = json.loads((EVIDENCE / "published.json").read_text())
+        run = rows("published.csv")
+        self.assertTrue(receipt["completed"])
+        self.assertEqual(len(receipt["pins"]), 24)
+        self.assertEqual(receipt["statistics"], 435)
+        self.assertEqual(receipt["build"], json.loads(
+            (EVIDENCE / "shared.json").read_text())["builds"]["after"])
+        self.assertEqual([int(r["q"]) for r in run], list(range(1, 104)))
+        archive = {(r["arm"], r["q"]): r for r in rows("pr784.csv") if r["phase"] == "sweep"}
+        end = 0
+        for r in run:
+            sql = EVIDENCE.parent / "tpcds" / "queries99" / ("query" + r["q"] + ".sql")
+            self.assertEqual(r["sql_sha256"], hashlib.sha256(sql.read_bytes().strip()).hexdigest())
+            self.assertEqual(r["status"], "ok")
+            for arm in ("base", "head"):
+                for key in ("sql_sha256", "rows", "digest"):
+                    self.assertEqual(r[key], archive[arm, r["q"]][key])
+            self.assertGreaterEqual(int(r["offset_ns"]), end)
+            self.assertGreaterEqual(int(r["elapsed_ns"]), int(r["wall_ns"]))
+            end = int(r["offset_ns"]) + int(r["elapsed_ns"])
+        self.assertEqual(sum(int(r["wall_ns"]) for r in run), 624526933520)
+        self.assertEqual(sum(int(r["body_bytes"]) for r in run), 3131028544)
+        self.assertEqual(sum(int(r["get"]) for r in run), 18634)
+        self.assertEqual(sum(int(r["wall_ns"]) < int(archive["head", r["q"]]["wall_ns"])
+                             for r in run), 55)
+        cost = receipt["aws_cost"]
+        self.assertLessEqual(end, cost["measured_ns"])
+        self.assertEqual(sum(int(r["elapsed_ns"]) for r in run) + cost["unallocated_ns"],
+                         cost["measured_ns"])
+        for op in ("get", "head"):
+            self.assertEqual(sum(int(r[op]) for r in run), cost["logical_operations"][op])
+        for market in ("spot", "on_demand"):
+            self.assertAlmostEqual(sum(float(r[market + "_usd"]) for r in run)
+                                   + cost[market]["unallocated_usd"],
+                                   cost[market]["subtotal_usd"])
+
+    def test_archived_duckdb_comparison(self):
+        pg = rows("published.csv")
+        duck = rows("duckdb-20261214.csv")
+        self.assertEqual([d["q"] for d in duck], [str(i) for i in range(1, 104)])
+        same = []
+        exact = []
+        for a, d in zip(pg, duck, strict=True):
+            self.assertEqual(a["q"], d["q"])
+            self.assertEqual(a["sql_sha256"], d["sql_sha256"])
+            self.assertEqual((d["status"], d["counted_status"]), ("ok", "ok"))
+            self.assertEqual(d["list"], "0")
+            if (a["rows"], a["digest"]) == (d["rows"], d["digest"]):
+                same.append(d["q"])
+                if a["sql_sha256"] == d["executed_sql_sha256"]:
+                    exact.append(d["q"])
+        self.assertEqual([a["q"] for a, d in zip(pg, duck) if a["rows"] != d["rows"]],
+                         ["37", "77"])
+        self.assertEqual([d["q"] for d in duck if d["sql_sha256"] != d["executed_sql_sha256"]],
+                         ["22", "76", "81", "94"])
+        self.assertEqual((len(same), len(exact)), (69, 66))
+        self.assertEqual(sum(int(d["wall_ms"]) for d in duck), 357969)
+        self.assertEqual(sum(int(d["whole_get"]) + int(d["range_get"]) for d in duck), 52175)
+        self.assertEqual(sum(int(d["head"]) for d in duck), 509)
+        self.assertEqual(sum(int(d["whole_bytes"]) + int(d["range_bytes"]) for d in duck),
+                         21275343454)
+        self.assertEqual(sum(int(d["wall_ms"]) for d in duck if d["q"] in exact), 229122)
+        self.assertEqual(sum(int(a["wall_ns"]) for a in pg if a["q"] in exact), 370535579868)

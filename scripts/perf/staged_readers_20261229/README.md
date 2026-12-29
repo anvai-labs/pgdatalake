@@ -165,3 +165,58 @@ Do not stack the percentages or use them as a prediction interval.
   effects. Each had three pairs per setting. The old drivers were local
   experiments. The CSVs preserve observations. The original environments
   are unavailable for exact replay.
+
+## Release sweep of published tables
+
+See the [source checkpoint](../../../specs/lakehouse/retro/v0.1.0-reader.2.md#full-sf10-published-table-comparison)
+for the separate single-session SF10 experiment. The [statement observations](published.csv)
+and [launch receipt](published.json) cover one run of the merged build.
+The offline tests above compare the SQL hashes, counts and digests with
+both historical arms in [pr784.csv](pr784.csv). They also check that
+blocks do not overlap and that their costs reconcile to the launch.
+
+To compare another deployment, use the [103 statements](../tpcds/queries99)
+in numeric order, a persistent connection and the recorded settings.
+Pin the snapshot option for every foreign table, including aliases.
+Use the same schema and statistics, start with a new instance cache,
+and reset server origin and leader request counters before each query.
+Time execute through final fetch, including planning. Hash stripped UTF-8
+SQL with SHA-256 and fetched values with
+[result_digest](../pinned_receipt.py) after timing. The catalog column
+counts leader configuration, load-table and list calls. Logical GETs
+sum completed whole, range and stream reads across the server. Origin
+MB uses decimal units. No LIST wire attempts were measured.
+
+The archive CSV hash in the launch receipt identifies the separate
+December 21 local reference. That private rig, its catalog, its statistics
+dump and its Iceberg objects are not distributed. Freshly generated SF10
+data can have different pins, statistics, answers at ties and physical
+layout. The checked-in records support auditing the published comparison.
+Independent timing reproduction depends on those inputs and host load.
+
+## DuckDB archive
+
+The [DuckDB extract](duckdb-20261214.csv) comes from the 14 December
+2026 Iceberg run of [the driver](https://github.com/anvai-labs/pgdatalake/blob/83163b8c7038ae4bb9dae611d17da531d34ff61f/scripts/perf/duckdb_tpcds.py).
+The private JSON receipt has SHA-256
+`9ad59aab74687327bdd1b3129a9471f0eae5699bfd05ab5e17cacfefbcef1bcd`.
+Its 24 snapshot IDs matched published.json before and after the run,
+including five additional bindings to the same snapshots. The receipt
+contains local configuration and plans and is not distributed here.
+
+Each row retains one timed sample from the 16-thread arm in milliseconds,
+the original and executed SQL hashes, the row count and sorted row JSON
+digest. The driver rewrote IDs 22 (integer division), 76 (qualification),
+81 and 94 (quoting). IDs are file numbers. Join on q and sql_sha256,
+then require identical rows and digest for the matching subset. Also
+require executed_sql_sha256 to equal sql_sha256 for the stricter subset.
+The [release table](../../../specs/lakehouse/retro/v0.1.0-reader.2.md#archived-duckdb-comparison)
+includes every mismatch in its full totals. The offline test verifies
+both subset sizes and the SQL totals of the stricter subset.
+
+The request counters come from a separate counted execution through
+the HTTP proxy. Add whole_get and range_get for GETs, whole_bytes
+and range_bytes for response bodies. Counted status describes that
+execution. No catalog cost or end-to-end launch cost can be recovered
+from this extract. The older [December 13 comparison](../../../specs/lakehouse/modules/fixtures/sf10-gap/README.md)
+used different arms, samples and exclusions and stays separate.
