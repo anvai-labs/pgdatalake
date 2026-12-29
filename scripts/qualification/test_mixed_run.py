@@ -176,29 +176,34 @@ class LakeReaderTests(unittest.TestCase):
     def test_the_reader_s_two_modes_are_entered_with_a_request_on_the_input(self):
         # the run enters the reader through main with one mode and its input;
         # PyIceberg is not installed here, so a table with no snapshot stands in
-        rows = mock.Mock()
-        rows.column.return_value.to_pylist.return_value = []
-        table = mock.Mock(metadata=mock.Mock(location="s3://w/t0", snapshots=[]))
-        table.current_snapshot.return_value = None
-        table.scan.return_value.to_arrow.return_value = rows
-        catalog = mock.Mock()
-        catalog.load_table.return_value = table
-        file_io = mock.Mock(name="file_io")
-        stubs = {"pyiceberg": mock.Mock(__path__=[]),
-                 "pyiceberg.catalog": mock.Mock(load_catalog=mock.Mock(return_value=catalog)),
-                 "pyiceberg.io": mock.Mock(load_file_io=mock.Mock(return_value=file_io))}
         properties = {"type": "rest", "s3.access-key-id": "GKasked",
                       "s3.secret-access-key": "asked-on-the-input"}
         request = json.dumps({"properties": properties, "tables": ["t0"]})
         for mode, more in (("--lake-counts", {}), ("--lake-keys", {"rows": 0})):
+            # the stand-ins are made for each mode alone, so that one mode
+            # cannot pass on what the other left behind
+            rows = mock.Mock()
+            rows.column.return_value.to_pylist.return_value = []
+            table = mock.Mock(metadata=mock.Mock(location="s3://w/t0", snapshots=[]))
+            table.current_snapshot.return_value = None
+            table.scan.return_value.to_arrow.return_value = rows
+            catalog = mock.Mock()
+            catalog.load_table.return_value = table
+            file_io = mock.Mock(name="file_io")
+            stubs = {"pyiceberg": mock.Mock(__path__=[]),
+                     "pyiceberg.catalog": mock.Mock(load_catalog=mock.Mock(return_value=catalog)),
+                     "pyiceberg.io": mock.Mock(load_file_io=mock.Mock(return_value=file_io))}
             with self.subTest(mode=mode), mock.patch.dict(sys.modules, stubs), \
                     mock.patch("sys.stdin", io.StringIO(request)), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 code = mixed_run.main([mode])
                 # the reader opens the catalog and the files with what it was
-                # asked, and the table reads through those files
+                # asked, loads the table once and opens its files once, and
+                # the table reads through those files
                 self.assertEqual(stubs["pyiceberg.catalog"].load_catalog.call_args,
                                  mock.call("mixrun", **properties))
+                self.assertEqual(catalog.load_table.call_count, 1)
+                self.assertEqual(stubs["pyiceberg.io"].load_file_io.call_count, 1)
                 given = stubs["pyiceberg.io"].load_file_io.call_args.args[0]
                 self.assertEqual(given, {"s3.access-key-id": "GKasked",
                                          "s3.secret-access-key": "asked-on-the-input",
