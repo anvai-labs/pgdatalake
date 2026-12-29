@@ -547,6 +547,8 @@ impl CacheInner {
 /// on global initialization.
 pub(crate) struct ScopeGuard {
     pub(crate) admissions: crate::reuse::ranges::Admissions,
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(crate) dropped_on: Arc<std::sync::OnceLock<std::thread::ThreadId>>,
     scope: Arc<str>,
     caches: Mutex<Vec<Weak<Mutex<CacheInner>>>>,
 }
@@ -556,6 +558,8 @@ impl ScopeGuard {
         Self {
             scope,
             admissions: crate::reuse::ranges::Admissions::default(),
+            #[cfg(all(test, feature = "host-integration"))]
+            dropped_on: Arc::default(),
             caches: Mutex::default(),
         }
     }
@@ -592,6 +596,8 @@ impl Drop for ScopeGuard {
             crate::memory::front::release(reservation);
         }
         crate::memory::front::flush_all();
+        #[cfg(all(test, feature = "host-integration"))]
+        let _ = self.dropped_on.set(std::thread::current().id());
     }
 }
 

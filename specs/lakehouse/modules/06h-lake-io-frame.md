@@ -690,6 +690,18 @@ opens for itself also ends there, but nothing funded its entries. A test
 must pin which thread ends the statement's own handle before helpers and
 the budget may run together.
 
+**2026-12-29 · Statement handle lifetime.** The Rust host test starts
+two idle scan helpers under the same statement handle with the memory
+budget off. Seed one cache entry. Drop the original read and end the
+statement and pool in both orders. The entry must survive the first
+owner's release. The caller must retire it on the last release.
+As a control, send an extra clone to another thread and drop it
+there last. The same cleanup must then run on that thread.
+
+This covers pool startup and shutdown without file dispatch. Keep
+budgeted helpers disabled pending the 06m bounds, return of credit
+to the granting ledger and PostgreSQL integration tests.
+
 Whether a helper may exchange data with the instance cache is a question
 of reuse and not of credit. The instance client decides it and
 `CreditOwner` does not.

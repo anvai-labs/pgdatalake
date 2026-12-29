@@ -145,6 +145,13 @@ loading deletes. A stale Arrow projection now stops at that boundary.
 Cancellation during a delete read releases the stream permit. No new
 scan facts, preferences or 08d decisions follow.
 
+**2026-12-29 · Reader helper lifetime.** The Rust host test checks
+[statement handle cleanup][scope06o] in both shutdown orders with
+idle helpers. It leaves the 21a and 06m gates open. No change to
+planning evidence, preferences or scheduling follows.
+
+[scope06o]: 06h-lake-io-frame.md#internal-ports
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require
