@@ -129,6 +129,7 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 						   LakehouseBatchMap *map)
 {
 	map->target = LAKE_FAST_NONE;
+	map->input_overwidth = false;
 	map->in_func = in_func;
 	map->typioparam = typioparam;
 	map->typmod = attr->atttypmod;
@@ -303,17 +304,32 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 }
 
 /*
- * Over-width UTF-8 spans need the type's clipping rules. varcharin and
- * bpcharin allow excess spaces, and namein clips at a character boundary.
- * The Arrow span has no terminator. Give the input function a writable
- * copy in the row context just as the regular fallback does.
+ * Published values must fit the pinned descriptor, even when the column
+ * is only read to preserve a conversion error (#303). Staged rows use the
+ * original type input rules: accept excess spaces and clip names at a
+ * character boundary. The Arrow span needs a writable terminated copy.
  */
 static Datum
 overwidth_text_input(const LakehouseBatchMap *map, const BatchSpan *span)
 {
-	char	   *value = pnstrdup((const char *) span->ptr, span->len);
-
-	return InputFunctionCall(map->in_func, value, map->typioparam, map->typmod);
+	if (!map->input_overwidth)
+	{
+		if (map->target == LAKE_FAST_NAME)
+			ereport(ERROR,
+					(errcode(ERRCODE_NAME_TOO_LONG),
+					 errmsg("identifier too long")));
+		if (map->target == LAKE_FAST_VARCHAR)
+			ereport(ERROR,
+					(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+					 errmsg("value too long for type character varying(%d)",
+							map->typmod - VARHDRSZ)));
+		ereport(ERROR,
+				(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+				 errmsg("value too long for type character(%d)",
+						map->typmod - VARHDRSZ)));
+	}
+	return InputFunctionCall(map->in_func, pnstrdup((const char *) span->ptr, span->len),
+							 map->typioparam, map->typmod);
 }
 
 Datum

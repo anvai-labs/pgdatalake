@@ -74,9 +74,12 @@ capture all live columns because a bound scan can narrow the map later.
 The adapter uses the published reader's batch mapping and Datum conversion.
 PostgreSQL input functions, narrowing checks and typmods apply at delivery.
 For over-width UTF-8 spans the shared [batch adapter](../../../src/backend/access/lakehouse/batch_fill.c)
-calls the type input function. It accepts excess spaces for varchar and
-char, rejects other excess characters and clips name at a complete
-character boundary.
+uses the type input function for staged values. It accepts excess spaces
+for varchar and char, rejects other excess characters and clips name at
+a complete character boundary. Published values must still fit the
+pinned descriptor. The [managed projection guard](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+checks that an over-width published name raises 42622 even when omitted.
+The adapter resets this policy when mapping each batch.
 Borrowed views expire on advance, clear or close.
 
 A batch ends at a segment boundary, 1,024 rows or after the row that

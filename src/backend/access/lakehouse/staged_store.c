@@ -217,6 +217,9 @@ lakehouse_delta_fill(LakehouseDeltaStore *store, LakehouseRowBuilder *builder,
 		store->output.cols = store->columns;
 		lakehouse_row_builder_set_batch(builder, desc, &store->output,
 										delta_cell_text, store);
+		/* Keep the staged type input contract for exceptional UTF-8 spans. */
+		for (int i = 0; i < builder->ncolumns; i++)
+			builder->maps[builder->attnos[i]].input_overwidth = true;
 	}
 	lakehouse_row_builder_fill(builder, desc, store->next - 1,
 							   slot->tts_values, slot->tts_isnull);
