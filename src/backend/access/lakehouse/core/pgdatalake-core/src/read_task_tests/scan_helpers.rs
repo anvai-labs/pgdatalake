@@ -932,13 +932,21 @@ fn helper_projection_keeps_the_original_name_storage_through_join() {
 /// and 10..12 (kept). One kept file has no metrics. Refuse range reads on
 /// the first excluded file so a late decision cannot silently pass.
 pub(crate) fn join_gap_fixture() -> (PreparedReadPlan, impl Fn() -> Vec<&'static str>) {
+    gaps(false)
+}
+
+pub(crate) fn leading_gap_fixture() -> (PreparedReadPlan, impl Fn() -> Vec<&'static str>) {
+    gaps(true)
+}
+
+fn gaps(skip_first: bool) -> (PreparedReadPlan, impl Fn() -> Vec<&'static str>) {
     let mut objects = fixture_objects(Some(7));
     add_position_delete(&mut objects, 1);
     let source = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
     let mut entries = Vec::new();
     for (index, name) in [
         LATER,
-        FIRST,
+        if skip_first { "skip1.parquet" } else { FIRST },
         "skip2.parquet",
         "skip3.parquet",
         "keep4.parquet",
