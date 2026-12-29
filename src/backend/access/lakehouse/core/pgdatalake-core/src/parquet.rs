@@ -2950,21 +2950,45 @@ fn logical_parquet_names<'a>(
     Ok(names)
 }
 
+// The vector must drop before the local debit on every return path.
+struct RootFieldIds {
+    ids: Vec<Option<i64>>,
+    #[cfg(feature = "host-integration")]
+    _credit: ExecutionPermit,
+}
+
 /// The Iceberg field ID of each root field of a Parquet schema, in file
 /// order: `None` where the field carries none (an ID starts at 1: anything
 /// else is no ID).
-fn root_field_ids(parquet: &parquet::schema::types::SchemaDescriptor) -> Vec<Option<i64>> {
-    parquet
-        .root_schema()
-        .get_fields()
-        .iter()
-        .map(|field| {
-            let info = field.get_basic_info();
-            info.has_id()
-                .then(|| i64::from(info.id()))
-                .filter(|id| *id > 0)
-        })
-        .collect()
+#[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+fn root_field_ids(
+    parquet: &parquet::schema::types::SchemaDescriptor,
+) -> Result<RootFieldIds, StorageError> {
+    let fields = parquet.root_schema().get_fields();
+    #[cfg(feature = "host-integration")]
+    let credit = if front::on_helper() && front::enabled() {
+        let bytes = std::alloc::Layout::array::<Option<i64>>(fields.len())
+            .ok()
+            .and_then(|layout| u64::try_from(layout.size()).ok())
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper field IDs too large".into())
+            })?;
+        ExecutionPermit::take(bytes)?
+    } else {
+        ExecutionPermit::Free
+    };
+    let mut ids = Vec::with_capacity(fields.len());
+    ids.extend(fields.iter().map(|field| {
+        let info = field.get_basic_info();
+        info.has_id()
+            .then(|| i64::from(info.id()))
+            .filter(|id| *id > 0)
+    }));
+    Ok(RootFieldIds {
+        ids,
+        #[cfg(feature = "host-integration")]
+        _credit: credit,
+    })
 }
 
 /// Resolve a column of the table's schema against a file this read
@@ -2992,34 +3016,36 @@ fn logical_field_index(
     parquet: &parquet::schema::types::SchemaDescriptor,
     columns: Option<SchemaColumns<'_>>,
 ) -> Result<Option<usize>, StorageError> {
-    let by_name: Vec<usize> = logical_names
+    // Walk matching positions in place. Collecting a filtered iterator
+    // can grow a vector beyond the number of matching roots.
+    let mut by_name = logical_names
         .iter()
         .enumerate()
         .filter(|(_, logical)| !logical.is_empty() && **logical == name)
         .map(|(index, _)| index)
-        .collect();
-    let fields = parquet.root_schema().get_fields();
-    // an ID-bearing file: every root field carries an Iceberg field ID
-    let file_ids: Option<Vec<i64>> = root_field_ids(parquet).into_iter().collect();
-    let by_name_alone = by_name
-        .first()
-        .copied()
-        .map(Some)
-        .ok_or_else(|| absent_column(name, logical_names));
+        .peekable();
+    let first = by_name.peek().copied();
+    let by_name_alone = || {
+        first
+            .map(Some)
+            .ok_or_else(|| absent_column(name, logical_names))
+    };
     let Some(column) = columns.and_then(|columns| columns.get(name)) else {
-        return by_name_alone;
+        return by_name_alone();
     };
-    let Some(file_ids) = file_ids else {
-        return by_name_alone;
-    };
-    // the field that carries the column's ID under the column's name
-    if let Some(&index) = by_name.iter().find(|&&index| file_ids[index] == column.id) {
+    let fields = parquet.root_schema().get_fields();
+    let file_ids = root_field_ids(parquet)?;
+    if file_ids.ids.iter().any(Option::is_none) {
+        return by_name_alone();
+    }
+    // Check every spelling match against the original ID vector.
+    if let Some(index) = by_name.find(|&index| file_ids.ids[index] == Some(column.id)) {
         return Ok(Some(index));
     }
     if let Some(spelling) = fields
         .iter()
-        .zip(&file_ids)
-        .find_map(|(field, &file_id)| (file_id == column.id).then(|| field.name()))
+        .zip(&file_ids.ids)
+        .find_map(|(field, &file_id)| (file_id == Some(column.id)).then(|| field.name()))
     {
         return Err(StorageError::Config(format!(
             "column {name:?} (Iceberg field ID {}) is written as {spelling:?} in this file; \
@@ -3027,7 +3053,7 @@ fn logical_field_index(
             column.id
         )));
     }
-    if let Some(&index) = by_name.first() {
+    if let Some(old_id) = first.and_then(|index| file_ids.ids[index]) {
         // the name is a dropped column's here, spelled under another ID;
         // this column is absent
         return if column.absent.is_some() {
@@ -3037,7 +3063,7 @@ fn logical_field_index(
                 "column {name:?} (Iceberg field ID {}) is written in this file under field ID {}, \
                  a dropped column of that name; a required column, or one whose default this \
                  reader does not carry, a file lacks does not read as NULL",
-                column.id, file_ids[index]
+                column.id, old_id
             )))
         };
     }
@@ -3827,11 +3853,16 @@ impl ParquetRows {
         // drop and re-add. Even an ID-bearing file may have a different
         // physical type under schema evolution. Read those files under
         // the producer's ordinary predicate only.
-        let shared = guarded.filter(|guard| {
-            root_field_ids(parquet_schema)
-                .into_iter()
-                .all(|id| id.is_some())
-                && read_names
+        let shared = if guarded.is_some()
+            && root_field_ids(parquet_schema)?
+                .ids
+                .iter()
+                .any(Option::is_none)
+        {
+            None
+        } else {
+            guarded.filter(|guard| {
+                read_names
                     .iter()
                     .zip(&read_field_indices)
                     .all(|(name, &index)| {
@@ -3848,7 +3879,8 @@ impl ParquetRows {
                                 )
                             })
                     })
-        });
+            })
+        };
         let combined;
         let predicate = match (predicate, shared) {
             (Some(own), Some(shared)) => {
@@ -4094,14 +4126,14 @@ impl ParquetRows {
                     // field and to no other ([`logical_field_index`]). A
                     // file without field IDs is pruned by name, as it
                     // always was -- there the read resolves by name too.
-                    let field_ids = root_field_ids(md.file_metadata().schema_descr());
-                    if field_ids.iter().all(Option::is_some) {
+                    let field_ids = root_field_ids(md.file_metadata().schema_descr())?;
+                    if field_ids.ids.iter().all(Option::is_some) {
                         for (index, name) in names.iter_mut().enumerate() {
                             if name.is_empty() {
                                 continue;
                             }
                             if let Some(column) = columns.get(*name) {
-                                if field_ids[index] != Some(column.id) {
+                                if field_ids.ids[index] != Some(column.id) {
                                     *name = "";
                                 }
                             }
@@ -6174,6 +6206,147 @@ mod tests {
         assert_eq!(layout(3, 1, &[usize::MAX]), Some((3, 3 * stride)));
         assert_eq!(layout(2, usize::MAX, &[1]), Some((2, 2 * stride)));
         assert_eq!(layout(usize::MAX, usize::MAX, &[]), None);
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_field_ids_charge_one_lookup_and_preserve_evolution() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let descriptor = |key, third| {
+                write_evolution_file(dir.path(), key, Some([1, 2]), Some(("extra", third)));
+                let file = std::fs::File::open(dir.path().join(key)).unwrap();
+                ParquetRecordBatchReaderBuilder::try_new(file).unwrap()
+            };
+            let all = descriptor("all.parquet", Some(3));
+            let mixed = descriptor("mixed.parquet", None);
+            let names = ["id", "val", "extra"];
+            let columns = BTreeMap::from([
+                (
+                    "extra".into(),
+                    SchemaColumn {
+                        id: 7,
+                        absent: Some(Absence::Null(DataType::Utf8)),
+                    },
+                ),
+                (
+                    "val".into(),
+                    SchemaColumn {
+                        id: 2,
+                        absent: None,
+                    },
+                ),
+                (
+                    "renamed".into(),
+                    SchemaColumn {
+                        id: 3,
+                        absent: None,
+                    },
+                ),
+            ]);
+            let lookup =
+                |name, logical: &[&str], file: &ParquetRecordBatchReaderBuilder<std::fs::File>| {
+                    logical_field_index(name, logical, file.parquet_schema(), Some(&columns))
+                };
+            let bytes = (3 * size_of::<Option<i64>>()) as u64;
+            let credit = ReadBudget::for_test(bytes);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            for file in [&all, &mixed] {
+                assert!(
+                    matches!(
+                        lookup("extra", &names, file),
+                        Err(StorageError::MemoryBudgetExhausted(_))
+                    ),
+                    "field lookup ran one ID byte short"
+                );
+            }
+            // An unknown name needs no ID comparison.
+            assert_eq!(lookup("id", &names, &all).unwrap(), Some(0));
+            drop(held);
+            assert_eq!(credit.free(), bytes);
+            // Complete IDs prove a dropped name. A single missing ID
+            // restores name-only lookup even for an earlier root.
+            assert_eq!(lookup("extra", &names, &all).unwrap(), None);
+            assert_eq!(lookup("extra", &names, &mixed).unwrap(), Some(2));
+            let repeated = ["val", "val", "extra"];
+            assert_eq!(lookup("val", &repeated, &all).unwrap(), Some(1));
+            assert_eq!(lookup("val", &repeated, &mixed).unwrap(), Some(0));
+            assert!(matches!(
+                lookup("renamed", &names, &all),
+                Err(StorageError::Config(message)) if message.contains("written as \"extra\"")
+            ));
+            assert_eq!(credit.free(), bytes);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_field_ids_fund_guards_and_pruning_even_without_outputs() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "ids.parquet", Some([1, 2]), None);
+            let io = evolution_io(dir.path());
+            let predicate = ScanPredicate::Ge {
+                field: "id".into(),
+                value: 4.into(),
+            };
+            let schema = serde_json::from_value(serde_json::json!({
+                "type":"struct", "schema-id":0, "fields":[
+                    {"id":1, "name":"id", "required":false, "type":"long"}
+                ]
+            }))
+            .unwrap();
+            // The name was reused. Pruning under the new ID must keep
+            // the group even though the old maximum is below 4.
+            let columns = BTreeMap::from([(
+                "id".into(),
+                SchemaColumn {
+                    id: 7,
+                    absent: Some(Absence::Null(DataType::Int64)),
+                },
+            )]);
+            let open = |guarded: bool| {
+                ParquetRows::open_with_guarded_row_groups(
+                    &io,
+                    "ids.parquet",
+                    &[],
+                    RowDeletes::default(),
+                    (!guarded).then_some(&predicate),
+                    None,
+                    (!guarded).then_some(&columns),
+                    guarded.then_some(GuardedRowGroups {
+                        predicate: &predicate,
+                        schema: &schema,
+                    }),
+                )
+            };
+            let names = 2 * size_of::<&str>();
+            let ids = 2 * size_of::<Option<i64>>();
+            let pruning = (2 * size_of::<bool>() + size_of::<usize>()) as u64;
+            let total = front::MINIMUM_WINDOW + (names + ids) as u64 + pruning;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            for guarded in [true, false] {
+                let spare = if guarded { pruning } else { 0 };
+                let hold = ExecutionPermit::take(spare).unwrap();
+                let byte = ExecutionPermit::take(1).unwrap();
+                assert!(
+                    matches!(open(guarded), Err(StorageError::MemoryBudgetExhausted(_))),
+                    "group check ran one ID byte short, guarded={guarded}"
+                );
+                drop(byte);
+                let rows = open(guarded).unwrap();
+                assert_eq!(rows.row_groups_pruned, usize::from(guarded));
+                drop(rows);
+                drop(hold);
+                assert_eq!(credit.free(), total);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[cfg(feature = "host-integration")]
