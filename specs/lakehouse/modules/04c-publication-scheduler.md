@@ -717,8 +717,10 @@ the store: it runs the same file as the lake reader, which opens the files
 with the store's own keys and not through the catalog's signer. The reader
 takes what it is asked, the store's key included, from its input and never
 from its command line: no other process reads the key there, and a read
-that did not answer repeats none of it in its message. A key that is not
-the fixture's public pair comes from the environment,
+that did not answer repeats none of it in its message. A command that
+starts a container keeps its input open (`docker run -i`); without it the
+reader is asked nothing, and the run is refused at its first read. A key
+that is not the fixture's public pair comes from the environment,
 `MIXRUN_S3_ACCESS_KEY_ID` and `MIXRUN_S3_SECRET_ACCESS_KEY`, both or
 neither; the script has no option for it, and the server is given it
 through psql's input. A last read or a count that gives no answer is made

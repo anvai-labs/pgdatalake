@@ -115,8 +115,15 @@ class ManifestTests(unittest.TestCase):
                   " print(json.dumps({'t0': {'manifests': 3, 'manifest_bytes': 300}}))")
         self.assertEqual(lake_counts([sys.executable, "-c", reader], {"type": "rest"}, ["t0"]),
                          {"t0": {"manifests": 3, "manifest_bytes": 300}})
-        with self.assertRaisesRegex(RuntimeError, "the lake reader failed: no"):
-            lake_counts([sys.executable, "-c", "raise SystemExit('no')"], {}, ["t0"])
+        # what a reader that fails says is the run's record: none of the key
+        failing = [sys.executable, "-c", "raise SystemExit('no')"]
+        marked = {"s3.access-key-id": "GKasked", "s3.secret-access-key": "asked-on-the-input"}
+        for ask in (lake_counts, read_lake):
+            with self.subTest(ask=ask.__name__), self.assertRaises(RuntimeError) as caught:
+                ask(failing, marked, ["t0"])
+            self.assertIn("the lake reader failed: no", str(caught.exception))
+            self.assertNotIn("GKasked", str(caught.exception))
+            self.assertNotIn("asked-on-the-input", str(caught.exception))
 
 
 class ExtensionTests(unittest.TestCase):
@@ -179,7 +186,9 @@ class LakeReaderTests(unittest.TestCase):
         stubs = {"pyiceberg": mock.Mock(__path__=[]),
                  "pyiceberg.catalog": mock.Mock(load_catalog=mock.Mock(return_value=catalog)),
                  "pyiceberg.io": mock.Mock(load_file_io=mock.Mock(return_value=None))}
-        request = json.dumps({"properties": {"type": "rest"}, "tables": ["t0"]})
+        properties = {"type": "rest", "s3.access-key-id": "GKasked",
+                      "s3.secret-access-key": "asked-on-the-input"}
+        request = json.dumps({"properties": properties, "tables": ["t0"]})
         for mode, more in (("--lake-counts", {}), ("--lake-keys", {"rows": 0})):
             with self.subTest(mode=mode), mock.patch.dict(sys.modules, stubs), \
                     mock.patch("sys.stdin", io.StringIO(request)), \
@@ -189,11 +198,21 @@ class LakeReaderTests(unittest.TestCase):
             expected = {"manifests": 0, "manifest_bytes": 0, **more}
             self.assertEqual((code, {name: side[name] for name in expected}),
                              (0, expected))
+            # the reader opens the catalog and the files with what it was asked
+            self.assertEqual(stubs["pyiceberg.catalog"].load_catalog.call_args,
+                             mock.call("mixrun", **properties))
+            given = stubs["pyiceberg.io"].load_file_io.call_args.args[0]
+            self.assertEqual((given.get("s3.access-key-id"), given.get("s3.secret-access-key")),
+                             ("GKasked", "asked-on-the-input"))
 
     def test_a_read_that_did_not_answer_says_nothing_of_the_key(self):
         # the message of such a read is written into the run's record
         def never(command, **options):
-            raise subprocess.TimeoutExpired(command, options["timeout"])
+            # the reader's last words are made to carry the key: the message
+            # must not repeat them
+            raise subprocess.TimeoutExpired(command, options["timeout"],
+                                            output=b"GKshown",
+                                            stderr=b"not-on-a-command-line")
         properties = {"s3.access-key-id": "GKshown",
                       "s3.secret-access-key": "not-on-a-command-line"}
         said = []

@@ -1147,7 +1147,9 @@ def main(argv=None):
     ap.add_argument("--warehouse", default="smoke")
     ap.add_argument("--lake-python", default=sys.executable,
                     help="the command that runs this file as the lake reader: a"
-                         " Python with PyIceberg that can reach the store")
+                         " Python with PyIceberg that can reach the store. The"
+                         " reader is asked on its input, so a command that starts"
+                         " a container keeps it open: docker run -i")
     ap.add_argument("--lake-property", action="append", default=[],
                     help="name=value for PyIceberg's catalog, replacing a default;"
                          " repeat for each")
