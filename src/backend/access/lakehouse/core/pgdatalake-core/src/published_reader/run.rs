@@ -551,22 +551,22 @@ pub(super) fn open_recorded<'a>(
                 validators: None,
             }),
     };
-    let mut prepared = plan.prepare_visible(
-        &fields,
+    let prepared = plan.prepare_visible(
+        (&fields, expected_schema.as_ref()),
         limits.max_outstanding_batches,
         limits.max_retained_bytes,
         &io_token,
         preferences,
         Some(super::pruning::Coverage::Filter(&hints)),
-    )?;
-    if let Some(expected) = expected_schema {
+    );
+    // Recheck the live grant before reporting a projection mismatch or
+    // publishing the result of a successful preparation.
+    if expected_schema.is_some()
+        && matches!(&prepared, Ok(_) | Err(VisibleReadError::BindingChanged(_)))
+    {
         check()?;
-        if prepared.schema() != &expected {
-            return Err(VisibleReadError::BindingChanged(
-                "published projection changed".into(),
-            ));
-        }
     }
+    let mut prepared = prepared?;
     // Install only on the newly admitted private plan, before the first
     // data task and after ordinary delete loading and projection checks.
     if let Some(data) = recorded {

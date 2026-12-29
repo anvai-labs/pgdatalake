@@ -884,6 +884,25 @@ authorized open must load the delete and return all five keys.
 These checks exercise recorded runs. They leave the ScanUnit executor
 and host capability advertisement open.
 
+**2026-12-29 · The boundary before delete reads.** The F2 Rust
+fixture builds a unit from the writer's inputs. Compare it with the
+inventory that the statistics head derives from an unfiltered,
+pinned manifest walk. Swapping the two data tasks or changing the
+effective delete sequence must fail the inventory check even though
+the file and row counts stay fixed. The recorder sees only catalog,
+metadata and manifest requests through these checks. Opening the
+ordinary Reader on the same plan reads the equality delete and both
+data files and yields the five visible keys. The test uses the host
+build and exercises no ScanUnit executor or worker dispatch.
+
+On a recorded open, compare the enrolled Arrow schema before loading
+deletes. Even a change confined to the field ID in Arrow metadata
+must refuse without a delete or data request. With a valid projection,
+F6 holds the equality delete GET on direct and REST opens, with cold
+and warm manifests. Cancel while the stream permit is held. Require
+interruption, no data requests and release of the permit before the
+reply. A fresh open must still read the expected rows.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

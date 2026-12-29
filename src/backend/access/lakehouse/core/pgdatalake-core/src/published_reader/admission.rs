@@ -25,7 +25,7 @@ impl BoundReadObservation {
 impl BoundSnapshotPlan {
     pub(crate) fn prepare_visible(
         self,
-        field_ids: &[i64],
+        (field_ids, expected): (&[i64], Option<&super::SchemaRef>),
         max_batches: usize,
         max_bytes: usize,
         cancellation: &ReadCancellation,
@@ -39,6 +39,13 @@ impl BoundSnapshotPlan {
             ));
         }
         let schema = transport_schema(self.schema(), field_ids)?;
+        // Preparing the plan reads deletes even if pruning will exclude
+        // every data file. Check the full enrolled projection first.
+        if expected.is_some_and(|enrolled| enrolled != &schema) {
+            return Err(VisibleReadError::BindingChanged(
+                "published projection changed".into(),
+            ));
+        }
         let format_version = self.format_version();
         let mut plan = self.prepare_owned(cancellation)?;
         let coverage = match coverage {
@@ -85,7 +92,7 @@ impl BoundSnapshotPlan {
         growth: super::ReadWindowGrowth,
     ) -> Result<super::VisibleBatchStream, VisibleReadError> {
         self.prepare_visible(
-            field_ids,
+            (field_ids, None),
             max_batches,
             max_bytes,
             &cancellation,
@@ -184,9 +191,14 @@ mod tests {
             let plan = observation
                 .plan_snapshot(PIN, filtered.then_some(&filter))
                 .unwrap();
-            let Err(error) =
-                plan.prepare_visible(&[999], batches, 1, &token, ReadPreferences::default(), None)
-            else {
+            let Err(error) = plan.prepare_visible(
+                (&[999], None),
+                batches,
+                1,
+                &token,
+                ReadPreferences::default(),
+                None,
+            ) else {
                 panic!("an unknown transport field was admitted");
             };
             error
@@ -225,7 +237,7 @@ mod tests {
                 .plan_for_host(PIN, &token)
                 .unwrap()
                 .prepare_visible(
-                    fields,
+                    (fields, None),
                     1,
                     1,
                     &token,

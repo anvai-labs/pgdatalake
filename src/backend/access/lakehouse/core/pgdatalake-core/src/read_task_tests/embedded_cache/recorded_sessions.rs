@@ -113,6 +113,82 @@ fn a_grant_lost_after_the_manifest_walk_stops_before_delete_io() {
     }
 }
 
+// An eager delete fetch runs under the stream permit, before the first pull.
+#[test]
+fn cancellation_during_an_eager_delete_returns_the_stream_slot() {
+    let delete = format!("/warehouse/ns/events/{DELETE}");
+    for rest in [false, true] {
+        let mut f = verified_fixture(rest, 1 << 20);
+        let pool = f.admission.as_ref().unwrap();
+        for warm in [false, true] {
+            let before = f.origin.mark();
+            let cache = f.cache.stats();
+            let meter = S3RequestMeter::default();
+            let (hold, held) = mpsc::channel();
+            f.origin.script(&delete, Answer::Hold(hold));
+            let (done, result) = mpsc::channel();
+            let release = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let open = f.with_stream(
+                        f.key,
+                        &f.token,
+                        &meter,
+                        || grant(true),
+                        |_| panic!("opened a stream before the delete returned"),
+                    );
+                    done.send(open).unwrap();
+                });
+                let reply = held.recv_timeout(Duration::from_secs(5));
+                let active = pool.active_streams();
+                let in_flight = meter.snapshot().whole_get.in_flight;
+                f.token.cancel();
+                let release = reply.unwrap();
+                let error = result
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        VisibleReadError::Storage(StorageError::ReadInterrupted)
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!((active, in_flight), (1, 1));
+                release
+            });
+            let calls = f.origin.since(before);
+            assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
+            for path in [DATA_MANIFEST, DELETE_MANIFEST] {
+                let read = calls.iter().find(|r| r.path == path).unwrap();
+                assert_eq!(read.byte_range, warm.then_some((0, Some(0))));
+            }
+            for r in &calls {
+                assert!(
+                    r.path != FIRST_PATH && r.path != SECOND_PATH,
+                    "unexpected {} {}",
+                    r.method,
+                    r.path
+                );
+            }
+            let held = calls.last().unwrap();
+            assert_eq!(held.path, delete);
+            assert_eq!(held.method, Method::Get);
+            assert_eq!(held.byte_range, None);
+            assert_eq!(pool.active_streams(), 0);
+            assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+            let whole = meter.snapshot().whole_get;
+            assert_eq!((whole.in_flight, whole.unknown), (0, 1));
+            let after = f.cache.stats();
+            assert_eq!((after.fills, after.hits), (cache.fills, cache.hits));
+
+            release.send(()).unwrap();
+            f.token = ReadCancellation::default();
+            f.check(warm);
+        }
+    }
+}
+
 // Two storage identities share the host budget and immutable publication.
 // Keep separate live grants and meters even when both read the same offsets.
 #[test]

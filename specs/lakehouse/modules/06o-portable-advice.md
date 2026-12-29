@@ -139,6 +139,12 @@ no planning evidence, preferences or consumer gates.
 
 [grant06o]: 06h-lake-io-frame.md#reader-vectors
 
+**2026-12-29 · Reader manifest checks.** The [Rust fixture][grant06o]
+compares the existing 06l inventory digest with an F2 record before
+loading deletes. A stale Arrow projection now stops at that boundary.
+Cancellation during a delete read releases the stream permit. No new
+scan facts, preferences or 08d decisions follow.
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

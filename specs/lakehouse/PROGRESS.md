@@ -29,6 +29,11 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-29 UTC · The [Reader checks][rv] now compare the F2 record
+with a planned manifest inventory. Recorded Rust opens reject stale
+Arrow projections before delete reads. Cancellation during a delete
+returns the stream slot. Executor and host gates remain open.
+
 2026-12-29 UTC · The [recorded Reader][rv] checks the storage
 route for a supplied S3 validator map before resolution. Direct
 and REST controls cover grant loss between manifest and delete
