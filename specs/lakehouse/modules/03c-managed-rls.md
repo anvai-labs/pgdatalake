@@ -113,6 +113,38 @@ rows. Keep existing source and recovery paths available. Never infer
 stock compatibility, direct object isolation or a performance improvement
 from fork query parity alone.
 
+## Resource observations
+
+For P3 use separate fresh Linux cgroup v2 leaves for the actual disposable
+postmaster and Trino container. Verify the fixture identities and network
+isolation before starting. A second database launched by the memory harness
+cannot measure a postmaster created inside a fixture. Run the
+[observer](../../../scripts/perf/memory_budget/fixture_cpu.py) outside
+both leaves in the host PID and cgroup namespaces. For each service, pass
+the absolute path of its populated domain leaf and keep it alive throughout.
+
+```sh
+python3 scripts/perf/memory_budget/fixture_cpu.py "$fixture_leaf" --interval 1 --windows 5
+```
+
+Require a successful exit and the requested number of JSON lines.
+Discard incomplete runs. Keep the fixture phase and service label with
+the observation. Do not publish host paths or process identities.
+
+| Question | Evidence | Limit |
+| --- | --- | --- |
+| How much CPU could it use? | Effective CPU set size and tightest visible quota in CPUs | Ancestors can share quotas. Affinity and contention can reduce actual capacity. |
+| How much did it use? | Change in cgroup CPU microseconds divided by elapsed microseconds, plus throttling deltas | Mean busy CPUs includes all work in the leaf. Missing optional counters are unknown. |
+| How many threads did work? | Matched per-task CPU tick changes, clock frequency and unmatched counts | Endpoint samples miss transient tasks and sub-tick work. They cannot prove simultaneous execution or attribute work to a query. |
+| How much memory was charged? | Current bytes and kernel peak at both endpoints | Peak covers the cgroup lifetime since creation or last reset. Use fresh leaves for comparisons. |
+
+Keep the observation span small relative to each window. Check for
+unmatched tasks and changing capacity before drawing conclusions.
+These measurements complement object request and byte counters,
+recovery checks and independent result comparisons. Follow the
+[shared machine rules](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)
+before collecting benchmark evidence.
+
 ## Reproduce the functional check
 
 Run `python3 src/test/lakehouse/fixtures/managed-rls-check.py` with the

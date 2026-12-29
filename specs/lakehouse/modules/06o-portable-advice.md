@@ -44,6 +44,13 @@ suites. Its historical comparisons separate DuckDB proxy counts from
 PostgreSQL logical reads. It changes no 06l scan fact, 08d gate, authorization policy,
 consumer pin or preferences field. The planning work remains in shadow.
 
+## 2026-12-29 · Fixture resource accounting
+
+[CPU and thread observations](03c-managed-rls.md#resource-observations)
+describe the workload in a Linux cgroup. Keep them outside the portable
+scan model. A shared service can spend CPU on unrelated queries or
+background work during the observation window.
+
 ## 2026-12-29 · Capture-bound row security
 
 [03c](03c-managed-rls.md) keeps eligibility, policy evaluation and
