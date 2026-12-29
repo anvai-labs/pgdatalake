@@ -41,6 +41,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -123,16 +124,18 @@ def check_sections(origin, name):
                 chunk = group.column(c)
                 assert chunk.has_column_index and chunk.has_offset_index, (name, g, column[0], "page indexes")
                 stats, data = chunk.statistics, table.column(c)[first:first + group.num_rows]
-                assert stats.has_null_count, (name, g, column[0], "statistics")
+                assert stats is not None and stats.has_null_count, (name, g, column[0], "statistics")
                 assert stats.null_count == data.null_count, (name, g, column[0], "NULLs", stats.null_count, data.null_count)
-                values = [value for value in data.to_pylist() if value is not None]
-                if values and stats.has_min_max:
-                    assert (stats.min, stats.max) == (min(values), max(values)), (name, g, column[0], stats.min, stats.max, min(values), max(values))
+                if data.null_count < len(data) and not pa.types.is_floating(column[1]):
+                    assert stats.has_min_max, (name, g, column[0], "missing bounds")
+                if stats.has_min_max:
+                    bounds = pc.min_max(data).as_py()
+                    assert (stats.min, stats.max) == (bounds["min"], bounds["max"]), (name, g, column[0], stats, bounds)
                 bounded += stats.has_min_max
                 checked += 1
             first += group.num_rows
         assert first == file.metadata.num_rows
-    assert checked and 0 < bounded < checked, (name, checked, bounded)
+    assert checked, (name, "no column chunks")
     return checked, bounded
 
 

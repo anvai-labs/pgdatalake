@@ -146,6 +146,14 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
             Arc::new(StringArray::from_iter((0..ROWS).map(|i| text(i, 0)))) as ArrayRef,
         ),
         (
+            "text64",
+            Arc::new(StringArray::from_iter((0..ROWS).map(|i| text(i, 58)))) as ArrayRef,
+        ),
+        (
+            "text65",
+            Arc::new(StringArray::from_iter((0..ROWS).map(|i| text(i, 59)))) as ArrayRef,
+        ),
+        (
             "long_text",
             Arc::new(StringArray::from_iter((0..ROWS).map(|i| text(i, 2_000)))) as ArrayRef,
         ),
@@ -212,21 +220,9 @@ fn whole(group: &RecordBatch, c: usize) -> Option<(i128, i128)> {
     }
 }
 
-/// The place of a float in the order of IEEE 754: NaN is above every other
-/// value, and every NaN is above the ones of a smaller signand.
-fn key(value: f64) -> i128 {
-    let bits = value.to_bits();
-    if bits >> 63 == 0 {
-        i128::from(bits)
-    } else {
-        !i128::from(bits)
-    }
-}
-
-/// The least and the greatest float of a column, and its number of NaN, as the
-/// library orders them: by IEEE 754, where NaN is above every other value. A
-/// column with other values bounds those alone and counts its NaN; one of NaN
-/// alone is bounded by its least and its greatest NaN.
+/// Count NaNs but exclude them from mixed-column bounds. For NaNs alone,
+/// IEEE 754 total order places negative NaNs below negative infinity and
+/// positive NaNs above positive infinity.
 fn floats(group: &RecordBatch, c: usize) -> Option<(f64, f64, u64)> {
     let column = group.column(c);
     let mut values = (0..column.len())
@@ -248,12 +244,12 @@ fn floats(group: &RecordBatch, c: usize) -> Option<(f64, f64, u64)> {
     let nans = values.iter().filter(|v| v.is_nan()).count();
     let only = nans == values.len();
     values.retain(|v| !v.is_nan() || only);
-    let least = values.iter().min_by_key(|v| key(**v)).copied()?;
-    let most = values.iter().max_by_key(|v| key(**v)).copied()?;
+    let least = values.iter().copied().min_by(f64::total_cmp)?;
+    let most = values.iter().copied().max_by(f64::total_cmp)?;
     Some((least, most, u64::try_from(nans).unwrap()))
 }
 
-/// Whether a float is false and whether it is true: its least and its greatest.
+/// The least and greatest non-null Boolean values.
 fn flags(group: &RecordBatch, c: usize) -> Option<(bool, bool)> {
     let column = group.column(c).as_any().downcast_ref::<BooleanArray>()?;
     let (mut least, mut most, mut any) = (true, false, false);
@@ -396,17 +392,17 @@ fn check(mut spool: File, rows: &RecordBatch, way: &str) {
                 Statistics::ByteArray(t) => {
                     let (least, most) = byte_values(&group, c).unwrap();
                     let (low, high) = (t.min_bytes_opt().unwrap(), t.max_bytes_opt().unwrap());
-                    assert!(low <= least.as_slice() && most.as_slice() <= high, "{said}");
-                    assert_eq!(
-                        t.min_is_exact(),
-                        low.len() == least.len(),
-                        "{said}: mark of the minimum"
-                    );
-                    assert_eq!(
-                        t.max_is_exact(),
-                        high.len() == most.len(),
-                        "{said}: mark of the maximum"
-                    );
+                    if matches!(name.as_str(), "text65" | "long_text") {
+                        // The fixture uses ASCII with an 'x' suffix. Cutting
+                        // at 64 bytes increments the last byte of the upper bound.
+                        let mut upper = most[..64].to_vec();
+                        upper[63] += 1;
+                        assert_eq!((low, high), (&least[..64], upper.as_slice()), "{said}");
+                        assert!(!t.min_is_exact() && !t.max_is_exact(), "{said}");
+                    } else {
+                        assert_eq!((low, high), (least.as_slice(), most.as_slice()), "{said}");
+                        assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+                    }
                 }
                 Statistics::FixedLenByteArray(t) => {
                     let (low, high) = (t.min_bytes_opt().unwrap(), t.max_bytes_opt().unwrap());

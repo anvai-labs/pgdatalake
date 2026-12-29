@@ -139,8 +139,9 @@ word. Since W2 it takes them, as described below.
 A test in the writer's crate writes every type the writer takes, by each of its
 four ways of writing, and reads each file with the reader's library:
 
-- Every column chunk has its least and its greatest value, marked exact, and
-  the count of its NULLs. A text longer than 64 bytes is cut and not marked.
+- Every column chunk has bounds and the count of its NULLs. The test checks
+  exact extrema through 64 bytes of ASCII text. At 65 bytes and for longer
+  text it checks both bounds cut at 64 bytes and both marked inexact.
 - Of a float column the bounds are those of the values that are not NaN, with
   the count of NaN beside them; of a column of NaN alone they are NaN.
 - The column index and the offset index are there, the counts of NULLs in the
@@ -149,11 +150,13 @@ four ways of writing, and reads each file with the reader's library:
 - In the manifest the counts of every column, and the bounds of whole numbers,
   floats, dates, times, timestamps and text, are those of the rows.
 
-`bloom-writer-check.py` makes the same check through SQL, with five column
-types, on every path that writes a file: an insert into a foreign table, a
-managed table that writes straight to the lake, one that publishes what was
-staged, each also with the table's own options, and a rewrite of the files. It
-reads with PyArrow 27, which shows the bounds of every column but the float one.
+`bloom-writer-check.py` checks both page indexes and the count of NULLs in
+each column chunk through SQL. It requires bounds for every nonempty integer
+and text column in each group and compares every visible bound to the rows.
+It checks five column types before and after rewriting the files. It covers
+inserts into foreign tables, managed tables that write straight to the lake
+and managed tables that publish staged rows, each with and without local
+options. PyArrow 27 shows the bounds of every column but the float one.
 
 **The bounds of a float column are in an order that not every reader knows.**
 Our library declares the IEEE 754 total order for a float column. The format
