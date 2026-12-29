@@ -25,6 +25,26 @@ The [stock README](stock/README.md) describes the packages.
   name makes the key ambiguous. It is off by default.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff).
 
+- **A commit merges the manifests it wrote again.** When an `UPDATE` or a
+  `DELETE` touches files of many manifests, the commit writes each of them
+  again. It now merges those with the others in the same commit, as Iceberg's
+  writer does, and the merged manifest keeps what the commit deleted. Before,
+  a run of such commits put one more manifest on the table's list each time:
+  in a test 99 became 104 after five. On a table of 99 commits of four files,
+  the second and third `UPDATE` of a row of every commit took 1.7 and 1.5 s
+  instead of 12.5 and 10.3 s (medians of three tables, on one host with a
+  local store;
+  [figures](../../../../specs/lakehouse/modules/05d-parquet-emission.md)). A
+  manifest that the commit writes again and merges is not stored, so such a
+  commit sends fewer objects than before; past 256 manifests written again in
+  one commit, or 8 MiB of memory for them (their buffers count, so somewhat
+  less data), the rest are stored first and can stay in the store unlisted. A
+  manifest that the commit leaves without a live file is not merged: it goes
+  with the next commit, as before. A deletion in a manifest that keeps a live
+  file can stay listed for longer than before, because the merged manifest is
+  not merged again soon; that matters only for a file without a file sequence
+  number, which a writer older than Iceberg 1.1.0 leaves.
+
 - **`min`, `max` and `count(column)` of a whole foreign table can skip the
   data files, if you ask.** Set `lakehouse.metadata_aggregates = on`. For
   integer columns, and for `count` of the other types that always convert,

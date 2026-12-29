@@ -205,32 +205,65 @@ impl RequiredWindow {
 
 /// The optional byte cache is bounded independently of the ordered list.
 /// A miss always falls back to the caller's original storage read.
+///
+/// The manifests the commit wrote again have room of their own, of the same
+/// size: what the walk read must not take it, or a table with many manifests
+/// would have none left for them.
 #[derive(Default)]
 pub(super) struct Bodies {
     used: usize,
-    objects: BTreeMap<String, (Vec<u8>, ExecutionPermit)>,
+    objects: BTreeMap<String, (Vec<u8>, usize, ExecutionPermit)>,
+    again: Option<Box<Bodies>>,
 }
 
 impl Bodies {
     const MAX_BYTES: usize = 8 * 1024 * 1024;
     const MAX_OBJECTS: usize = 256;
 
-    fn remember(&mut self, path: &str, bytes: Vec<u8>) {
+    /// Holds the body if it fits, and gives it back if it does not.
+    fn remember(&mut self, path: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
         let size = bytes.capacity().saturating_add(path.len());
         if self.objects.len() >= Self::MAX_OBJECTS
             || size > Self::MAX_BYTES - self.used
             || self.objects.contains_key(path)
         {
-            return;
+            return Some(bytes);
         }
-        if let Ok(permit) = ExecutionPermit::take(size as u64) {
-            self.objects.insert(path.to_owned(), (bytes, permit));
-            self.used += size;
+        let Ok(permit) = ExecutionPermit::take(size as u64) else {
+            return Some(bytes);
+        };
+        self.objects.insert(path.to_owned(), (bytes, size, permit));
+        self.used += size;
+        None
+    }
+
+    /// A manifest this commit wrote again, held for the merge step of the
+    /// same commit. The commit stores a held body only after that step, and
+    /// only if the new list still names it: a manifest the merge replaced is
+    /// never stored. The body the manifest had is of no further use and
+    /// gives its memory back, whether or not the new one fits. One that does
+    /// not fit comes back, and the commit stores it at once.
+    #[must_use]
+    pub(super) fn rewrote(&mut self, old: &str, new: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        if let Some((_, size, _permit)) = self.objects.remove(old) {
+            self.used -= size;
         }
+        self.again.get_or_insert_default().remember(new, bytes)
+    }
+
+    /// Takes a body written again out, to store it.
+    pub(super) fn take(&mut self, path: &str) -> Option<Vec<u8>> {
+        let again = self.again.as_mut()?;
+        let (bytes, size, _permit) = again.objects.remove(path)?;
+        again.used -= size;
+        Some(bytes)
     }
 
     pub(super) fn get(&self, path: &str) -> Option<&[u8]> {
-        self.objects.get(path).map(|(bytes, _)| bytes.as_slice())
+        self.objects
+            .get(path)
+            .or_else(|| self.again.as_ref()?.objects.get(path))
+            .map(|(bytes, _, _)| bytes.as_slice())
     }
 }
 
@@ -247,5 +280,56 @@ mod tests {
         }
         assert_eq!(bodies.get("0"), Some(&[1][..]));
         assert!(bodies.get(&Bodies::MAX_OBJECTS.to_string()).is_none());
+    }
+
+    /// A manifest written again takes the place of the body it had: that
+    /// one goes with its bytes, so a new body of the same size fits. One
+    /// that does not fit comes back to be stored at once.
+    #[test]
+    fn a_body_written_again_takes_the_place_of_the_old_one() {
+        let large = || Vec::with_capacity(Bodies::MAX_BYTES - 16);
+        let again = |b: &Bodies| {
+            let a = b.again.as_ref().unwrap();
+            (a.objects.len(), a.used)
+        };
+        let mut bodies = Bodies::default();
+        assert!(bodies.remember("old", large()).is_none());
+        assert_eq!(bodies.used, Bodies::MAX_BYTES - 16 + 3);
+        assert!(bodies.rewrote("old", "new", large()).is_none());
+        assert!(bodies.get("old").is_none());
+        assert!(bodies.get("new").is_some());
+        assert_eq!((bodies.objects.len(), bodies.used), (0, 0));
+        assert_eq!(again(&bodies), (1, Bodies::MAX_BYTES - 16 + 3));
+        // No room beside it among those written again: the body comes
+        // back, and the old one is gone all the same.
+        assert!(bodies.remember("small", vec![1]).is_none());
+        let back = bodies.rewrote("small", "next", large());
+        assert_eq!(back.map(|b| b.capacity()), Some(Bodies::MAX_BYTES - 16));
+        assert!(bodies.get("small").is_none() && bodies.get("next").is_none());
+        assert_eq!((bodies.objects.len(), bodies.used), (0, 0));
+        // Taking a body out gives its bytes back too.
+        assert_eq!(
+            bodies.take("new").map(|b| b.capacity()),
+            Some(Bodies::MAX_BYTES - 16)
+        );
+        assert_eq!(again(&bodies), (0, 0));
+        assert!(bodies.take("new").is_none());
+    }
+
+    /// What the walk read does not take the room of the manifests written
+    /// again: with the walk's bodies at their limit, one written again is
+    /// held all the same.
+    #[test]
+    fn the_walks_bodies_leave_room_for_those_written_again() {
+        let mut bodies = Bodies::default();
+        let walked = Vec::with_capacity(Bodies::MAX_BYTES - 16);
+        assert!(bodies.remember("walked", walked).is_none());
+        assert!(bodies.remember("more", vec![1; 64]).is_some());
+        assert!(bodies.rewrote("other", "new", vec![1; 64]).is_none());
+        assert_eq!(bodies.get("new"), Some(&[1; 64][..]));
+        assert!(bodies.get("walked").is_some());
+        assert_eq!(bodies.take("new"), Some(vec![1; 64]));
+        // The walk's bodies are not taken out to be stored.
+        assert!(bodies.take("walked").is_none());
     }
 }

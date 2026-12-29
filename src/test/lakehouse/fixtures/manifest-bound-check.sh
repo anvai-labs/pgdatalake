@@ -4,7 +4,8 @@
 # manifests"). PyIceberg is the judge: it creates the table with a low
 # commit.manifest.min-count-to-merge, and reads the count, the rows and every
 # earlier snapshot after appends, a rewrite, a publication of staged rows and
-# an append of its own.
+# an append of its own. At the end it reads a manifest that a commit merged
+# from the ones it wrote again, with that commit's own deletions in it.
 #
 # Requires what staged-publish-check.sh requires, and explains there:
 # the fixture stack, PGHOST/PGPORT/PGUSER/PGDATABASE, PSQL, PDI_VENV,
@@ -153,5 +154,48 @@ t = cat.load_table("$REMTBL")
 ids = t.scan().to_arrow().to_pydict()["id"]
 assert sorted(ids) == [n for n in range(1, 26) if n != 20], ids
 assert len(t.current_snapshot().manifests(t.io)) < $COUNT
+PYEOF
+
+# A commit merges the manifests it wrote again. Each of three updates of one
+# row writes one manifest again and adds one; the count goes 2, 3, 2, 3, so
+# at least one of them finds three manifests and merges them, its own among
+# them. PyIceberg reads that merged manifest: the commit's deletions are in
+# it, and its entries are what the list says.
+run <<EOF
+UPDATE manifest_bound SET val = 'again' WHERE id = 6;
+UPDATE manifest_bound SET val = 'again' WHERE id = 7;
+UPDATE manifest_bound SET val = 'again' WHERE id = 8;
+EOF
+ROWS=$(run -c "SELECT count(*), sum(id), count(*) FILTER (WHERE val = 'again') FROM manifest_bound")
+[ "$ROWS" = "24|305|3" ] || { echo "FAIL: rows after the three updates: $ROWS"; exit 1; }
+PDI <<PYEOF
+from pyiceberg.manifest import ManifestEntryStatus as Status
+$CAT_PY
+t = cat.load_table("$REMTBL")
+seen = 0
+for s in t.metadata.snapshots:
+    rows = t.scan(snapshot_id=s.snapshot_id).to_arrow().num_rows
+    total = int(s.summary.additional_properties["total-records"])
+    assert rows == total, (s.snapshot_id, rows, total)
+    if "manifests-replaced" not in s.summary.additional_properties:
+        continue
+    for m in s.manifests(t.io):
+        if not (m.manifest_path.endswith("-mm0.avro") and m.added_snapshot_id == s.snapshot_id
+                and m.deleted_files_count):
+            continue
+        entries = m.fetch_manifest_entry(t.io, discard_deleted=False)
+        by = lambda status: [e for e in entries if e.status == status]
+        counts = (len(by(Status.ADDED)), len(by(Status.EXISTING)), len(by(Status.DELETED)))
+        listed = (m.added_files_count, m.existing_files_count, m.deleted_files_count)
+        assert counts == listed, (m.manifest_path, counts, listed)
+        assert all(e.snapshot_id == s.snapshot_id for e in by(Status.DELETED)), m.manifest_path
+        gone = int(s.summary.additional_properties["deleted-data-files"])
+        assert len(by(Status.DELETED)) == gone, (m.manifest_path, gone)
+        seen += 1
+assert seen >= 1, "no commit merged a manifest it wrote again"
+got = t.scan().to_arrow().to_pydict()
+assert sorted(got["id"]) == [n for n in range(1, 26) if n != 20], got["id"]
+assert sorted(n for n, v in zip(got["id"], got["val"]) if v == "again") == [6, 7, 8]
+print(f"{seen} merged manifests with their commit's own deletions, read by PyIceberg OK")
 PYEOF
 echo "manifest bound: ALL CHECKS PASSED"

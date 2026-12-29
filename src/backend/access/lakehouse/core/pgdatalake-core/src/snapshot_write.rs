@@ -313,7 +313,10 @@ impl Placement<'_> {
 struct Deletions<'a> {
     paths: &'a HashSet<&'a str>,
     unchanged: &'a [bool],
-    bodies: &'a overwrite::Bodies,
+    bodies: &'a mut overwrite::Bodies,
+    /// The manifests written again whose bodies wait to be stored: path
+    /// and store key.
+    held: Vec<(String, String)>,
 }
 
 /// The counts a snapshot summary reports beside its files.
@@ -360,8 +363,32 @@ fn merge_carried(
         pending,
         policy,
         target,
-        merge::READ_BUDGET,
+        merge::commit_read_budget(),
     )
+}
+
+/// Stores the manifests written again that the merge step left in the
+/// list. One that it merged is named by no list, and is not stored.
+fn put_held(
+    place: &Placement<'_>,
+    held: Vec<(String, String)>,
+    carried: &[crate::manifest::ManifestListEntry],
+    bodies: &mut overwrite::Bodies,
+) -> Result<(), StorageError> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    let listed: HashSet<&str> = carried.iter().map(|m| m.manifest_path.as_str()).collect();
+    for (path, key) in held {
+        if !listed.contains(path.as_str()) {
+            continue;
+        }
+        let bytes = bodies.take(&path).ok_or_else(|| {
+            StorageError::Config(format!("the body of manifest {path} is not held"))
+        })?;
+        place.io.put_bytes_new(&key, bytes)?;
+    }
+    Ok(())
 }
 
 /// The manifest list, refused when it is longer than the caller allows.
@@ -391,12 +418,13 @@ fn store_key_prefix(location: &str) -> Result<String, StorageError> {
 }
 
 /// Rewrites every carried manifest that names a deleted file, flipping
-/// that entry to DELETED and its survivors to EXISTING, and stores it as a
-/// new object. Returns the list in its order and how many were rewritten.
+/// that entry to DELETED and its survivors to EXISTING. The new body is
+/// held for `put_held`, or stored at once when the commit cannot hold it.
+/// Returns the list in its order and how many were rewritten.
 fn rewrite_for_deletions(
     place: &Placement<'_>,
     carried: Vec<crate::manifest::ManifestListEntry>,
-    deletions: &Deletions<'_>,
+    deletions: &mut Deletions<'_>,
     header: Option<ManifestHeader<'_>>,
 ) -> Result<(Vec<crate::manifest::ManifestListEntry>, usize), StorageError> {
     use crate::catalog::metadata::{FormatVersion, PartitionSpec};
@@ -447,20 +475,23 @@ fn rewrite_for_deletions(
             rewritten.push(mle);
             continue;
         }
-        rewritten.push(put_rewritten(place, &entries, deleted_count, &mle, header)?);
+        let again = put_rewritten(place, &entries, deleted_count, &mle, header, deletions)?;
+        rewritten.push(again);
         rewritten_manifests += 1;
     }
     Ok((rewritten, rewritten_manifests))
 }
 
-/// Stores the rewritten form of the manifest behind `mle` and returns its
-/// entry for the new list.
+/// Builds the rewritten form of the manifest behind `mle` and returns its
+/// entry for the new list. A body the commit can hold is stored after the
+/// merge step, if the list still names it then; another is stored here.
 fn put_rewritten(
     place: &Placement<'_>,
     entries: &[crate::manifest::ManifestEntry],
     deleted_count: usize,
     mle: &crate::manifest::ManifestListEntry,
     header: Option<ManifestHeader<'_>>,
+    deletions: &mut Deletions<'_>,
 ) -> Result<crate::manifest::ManifestListEntry, StorageError> {
     use crate::manifest::ManifestEntryStatus as Status;
     let &Placement {
@@ -490,10 +521,19 @@ fn put_rewritten(
         }
     }
     let new_rel = format!("metadata/{}-rn0.avro", Uuid::new_v4());
-    io.put_bytes_new(&place.keyed(new_rel.clone()), new_bytes.clone())?;
+    let new_path = format!("{loc}/{new_rel}");
+    let new_length = crate::num::recorded(new_bytes.len(), "manifest length")?;
+    let key = place.keyed(new_rel);
+    match deletions
+        .bodies
+        .rewrote(&mle.manifest_path, &new_path, new_bytes)
+    {
+        None => deletions.held.push((new_path.clone(), key)),
+        Some(bytes) => io.put_bytes_new(&key, bytes)?,
+    }
     Ok(crate::manifest::ManifestListEntry {
-        manifest_path: format!("{loc}/{new_rel}"),
-        manifest_length: crate::num::recorded(new_bytes.len(), "manifest length")?,
+        manifest_path: new_path,
+        manifest_length: new_length,
         partition_spec_id: mle.partition_spec_id,
         content: Some(0),
         added_snapshot_id: snapshot_id,
@@ -762,32 +802,33 @@ fn write_snapshot_impl(
         deleted: del_paths,
         unchanged,
         list: mut carried,
-        bodies,
+        mut bodies,
     } = overwrite.unwrap_or_else(|| Overwrite {
         list: carried_manifests,
         ..Overwrite::new(&deleted_files)
     });
     let mut rewritten_manifests = 0usize;
-    if !deleted_files.is_empty() {
-        let deletions = Deletions {
-            paths: &del_paths,
-            unchanged: &unchanged,
-            bodies: &bodies,
-        };
-        (carried, rewritten_manifests) =
-            rewrite_for_deletions(&place, carried, &deletions, header)?;
-    }
+    let mut deletions = Deletions {
+        paths: &del_paths,
+        unchanged: &unchanged,
+        bodies: &mut bodies,
+        held: Vec::new(),
+    };
     if deleted_files.is_empty() {
-        // The overwrite above counts every manifest it keeps. An append
-        // must do it for the ones that need it.
+        // An overwrite counts every manifest it keeps. An append must do
+        // it for the ones that need it.
         recount_carried(&place, &mut carried)?;
+    } else {
+        (carried, rewritten_manifests) =
+            rewrite_for_deletions(&place, carried, &mut deletions, header)?;
     }
 
     // Both branches above have settled the counts these two steps rest on.
     // A merge needs the table's own schema and spec for the new manifest.
     let pending = usize::from(!new_files.is_empty());
-    let merged = merge_carried(&place, &mut carried, pending, table, &bodies)?;
+    let merged = merge_carried(&place, &mut carried, pending, table, deletions.bodies)?;
     let replaced_manifests = merged.as_ref().map_or(0, |m| m.replaced);
+    put_held(&place, deletions.held, &carried, deletions.bodies)?;
 
     // manifest avro (the ADDED entries of this snapshot; deletions ride
     // in the rewritten carried manifests). A deletion-only commit (every

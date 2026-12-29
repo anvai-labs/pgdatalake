@@ -210,12 +210,13 @@ the number down. The rules are those of Iceberg's own writer
 1. *Leave out* a carried manifest without a live file. One that the snapshot
    wrote itself stays, since it records what the snapshot deleted. The list's
    counts only name the candidates; the manifest itself decides.
-2. *Merge* small carried manifests of data files of the table's spec. They
-   are packed from the newest back into bins of
-   `commit.manifest.target-size-bytes` (8 MB), by the lengths in the list:
-   "small" is what fits into a bin with others. The newest bin is merged once
-   it holds `commit.manifest.min-count-to-merge` manifests (100), those of
-   this commit counted; an older bin once it holds two.
+2. *Merge* small carried manifests of data files of the table's spec, those
+   the commit wrote again included (2026-12-30). They are packed from the
+   newest back into bins of `commit.manifest.target-size-bytes` (8 MB), by the
+   lengths in the list: "small" is what fits into a bin with others. The newest
+   bin is merged once it holds `commit.manifest.min-count-to-merge` manifests
+   (100), counting the manifest this commit adds and those it left without a
+   live file; an older bin once it holds two.
    `commit.manifest-merge.enabled` with any value but `true` turns this step
    off. These are the table's own Iceberg properties; there is no setting of
    ours. A number that cannot be read counts as the default.
@@ -233,7 +234,8 @@ tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/snapshot_w
 A rewrite replaces each manifest it touches by one, and those left without a
 live file go with the next commit.
 
-This holds with four exceptions. A backlog, or a store too slow for the time
+This holds with four exceptions. *(Superseded 2026-12-30: with three. The
+fourth is closed, see below.)* A backlog, or a store too slow for the time
 below, takes several commits to come down to it, or never does if it delivers
 no more than two manifests in that time. Manifests that have to stay or are of
 another kind (below) come on top. Where 255 have to stay, or as many as the
@@ -251,13 +253,94 @@ alone merges a bin of them, and a longer run comes down as a backlog does. In
 a test of the writer 99 became 104 after five such commits, and the next
 commit left 2. Whether a commit merges the manifests it wrote again, as
 Iceberg's writer does and keeping its own deletions, is the owner's decision
-and is not made here.
+and is not made here. *(Superseded 2026-12-30 for the fourth exception: the
+owner decided it that day, and a commit now merges the manifests it wrote
+again, as Iceberg's writer does. The merged manifest keeps the deletions of
+that snapshot, so what the snapshot deleted is still told by its manifests.
+A test of the writer, at a merge count of 10, has 110 commits that each write
+again every carried manifest; they stay within the limit.)*
 
 In a merged manifest every file is EXISTING with its own
 snapshot ID and sequence numbers, and earlier deletions are gone. It is
 compressed, as those of other engines are, and so is one that a rewrite writes
 again. The manifests replaced stay in the store for the snapshots that list
-them. The summary says `manifests-replaced`.
+them. The summary says `manifests-replaced`. *(2026-12-30: "every file" is
+every live file, and "earlier deletions" are those of earlier snapshots. The
+deletions of the snapshot that merges stay in the merged manifest as the
+commit wrote them, as the record of what it deleted. The merged manifest has
+the sequence of the manifest a deletion was in, and a planner tells what a
+deletion hides by that sequence, so it hides the same files there.)*
+
+A manifest that a commit writes again and merges in the same commit is named
+by no list. The commit does not store it: it holds the bodies of the
+manifests it writes again, merges from them, and stores only those the new
+list names. It holds at most 256 such bodies and 8 MiB of them, counted as
+allocated, apart from the bodies it read. A manifest written again past that
+is stored at once, and if the merge takes it, it is read back and stays in
+the store, named by no list, for the
+[orphan report](retention.md#the-orphan-candidate-report) to find. Iceberg's
+writer stores every such manifest and deletes it after the commit.
+
+A manifest that a commit wrote again and left without a live file is not
+merged. It stays as it is and goes with the next commit, as before, and its
+deletions with it. It counts towards the merge count, also as before. In a
+merged manifest its deletions would stay for as long as that manifest does,
+and a listed deletion is not without effect: while one names a path, the
+unbound planner hides a file of that path whose file sequence number is
+unknown, and refuses to overwrite
+([legacy heads and restored files](08-file-inventory.md#legacy-heads-and-restored-files--2026-12-13)).
+Where the manifest written again keeps a live file, its deletions stay until
+a later commit merges it or writes it again. That rule is the old one, but
+the time can be longer now. Before, such a manifest was not merged by its own
+commit, so the next commit that reached the merge count merged it and dropped
+the deletions. Now its own commit can merge it, and the deletions then sit in
+a large merged manifest, which the following commits do not merge again until
+its bin holds the merge count of manifests again; one that fills a bin by
+itself is not merged again. In a test with 99 manifests of two files, a path
+that a writer without file sequence numbers brought back was readable after
+one more commit before this change, and after 97 with it. Iceberg's writer
+keeps such deletions in the same way. Only a file of unknown file sequence
+number is affected, which a writer older than Iceberg 1.1.0 leaves.
+
+Rows too many for the list's count stop the merging of their bin, in every
+later commit too. Only counts that are not valid get there.
+
+A commit merges before it writes the manifest of the files it adds, so none
+of those files is in a merged manifest of the same commit. Were one, it would
+stay ADDED there, as in Iceberg's writer; the list reports a merged manifest
+by what its entries say.
+
+**Measured (2026-12-31).** Two servers with the stock PostgreSQL 19 package,
+one built from `lakehouse-dev` at `f481dd4b73ad` and one from the same commit
+with this change merged in, on one Linux host of 32 CPUs with the catalog and
+the object store on that host. Each table got 99 commits of four files, then
+three `UPDATE`s of one row of every commit, a `count(*)` after each, and one
+`INSERT` of a row. The first `UPDATE` writes 99 manifests again on both sides;
+the later ones do so only without the change. Three tables a side, one sample
+each, the sides taking turns; median and range in seconds:
+
+| Statement | Before | With the change |
+| --- | --- | --- |
+| `UPDATE` 1 | 9.63 (9.62 to 10.57) | 8.11 (8.03 to 8.31) |
+| `UPDATE` 2 | 12.49 (11.97 to 13.44) | 1.70 (1.66 to 1.75) |
+| `UPDATE` 3 | 10.27 (9.59 to 11.40) | 1.47 (1.43 to 1.52) |
+| `count(*)` after `UPDATE` 1 | 1.81 (1.70 to 1.86) | 1.49 (1.45 to 1.53) |
+| `count(*)` after `UPDATE` 2 | 1.39 (1.34 to 1.40) | 1.02 (0.98 to 1.04) |
+| `count(*)` after `UPDATE` 3 | 0.74 (0.74 to 0.76) | 0.54 (0.53 to 0.56) |
+| `INSERT` | 0.36 (0.33 to 0.37) | 0.17 (0.16 to 0.18) |
+
+The table's list had 100, 101, 101 and 2 manifests after the four statements
+before, and 2, 3, 4 and 5 with the change; 297 and 2 manifests written again
+were in the store, and none that no list names. The 99 commits of the build
+show no difference (medians of 0.144 and 0.147 s a commit, with ranges that
+overlap). The gain is that of tables whose updates touch many manifests, and
+of the statements after them; this shape was chosen to show it. The host was
+reserved from 10:17 to 10:33 UTC, and the runs took from 10:21:40 to 10:26:53.
+The reservation was not a quiet one: other services of the host ran on, among
+them a database server and the store itself, at a load of 3.4 to 5.2, and no
+compiler ran in any sample taken every ten seconds. The figures do not compare
+with those of other hosts. No cost is claimed: requests by class, bytes moved
+and the CPU and memory used were not recorded.
 
 **Where this differs from Iceberg's writer**
 
@@ -271,10 +354,14 @@ them. The summary says `manifests-replaced`.
   sooner, and concurrent writers of one table meet more conflicts. A
   publication's send has the same two seconds within its own deadline, and
   checks its credentials again after them.
-- This commit's own manifests are not merged. Manifests of delete files, of
+- This commit's own manifests are not merged. *(Superseded 2026-12-30: they
+  are merged like any others while they have a live file, see above. One the
+  commit left without a live file is not merged, only counted, and goes with
+  the next commit; Iceberg's writer merges it.)* Manifests of delete files, of
   another partition spec, or outside the table's location are not either.
 - A manifest that this writer cannot decode or write again stays, and the
-  commit goes on. One that the store does not have fails the commit.
+  commit goes on. So does one with a file whose row count is below zero
+  (2026-12-30). One that the store does not have fails the commit.
 - A merged manifest is not used again by a retry, and not deleted when its
   commit fails. It is then an orphan like the attempt's list.
 

@@ -10,6 +10,12 @@
 //! of this writer put it into another manifest instead, and the unbound
 //! planner still hides the file by it (module 08, "Legacy heads and restored
 //! files"). A manifest that holds such a tombstone stays as it is.
+//!
+//! The second step takes the manifests this commit wrote again too, as
+//! Iceberg's writer does: what a snapshot deletes is then told by the
+//! merged manifest, which keeps the deletions of that snapshot. Unlike
+//! Iceberg's, it leaves one that the commit left without a live file as it
+//! is, for the next commit to leave out, and only counts it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use super::{avro_field, mark_manifest_deletions, materialize_sequences};
+use super::{avro_field, materialize_sequences};
 use crate::catalog::metadata::{FormatVersion, PartitionSpec};
 use crate::manifest::encode::{build_manifest_bytes_entries_with_header, ManifestHeader};
 use crate::manifest::{ManifestEntry, ManifestEntryStatus, ManifestListEntry, ManifestReadProfile};
@@ -31,6 +37,16 @@ const BATCH_MAX: usize = 256;
 /// could not read in time is left to a later commit. Nothing interrupts a
 /// statement while it commits, so this is short.
 pub(super) const READ_BUDGET: Duration = Duration::from_secs(2);
+
+/// The time a commit gives the two steps. The tests that commit take a long
+/// one: a loaded machine must not decide what they merge.
+pub(super) fn commit_read_budget() -> Duration {
+    if cfg!(test) {
+        Duration::from_secs(600)
+    } else {
+        READ_BUDGET
+    }
+}
 
 /// When and into what size to merge, from the table's properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,13 +187,23 @@ impl Target<'_> {
         Ok(answers)
     }
 
-    /// A manifest of data files of the current spec inside the table, that
-    /// an earlier snapshot wrote. This commit's own record what it deletes.
+    /// A manifest of data files of the current spec inside the table: one
+    /// that an earlier snapshot wrote, or one that this commit wrote again
+    /// and that still has a live file. One it left without a live file
+    /// stays as it is and goes with the next commit, and its deletions with
+    /// it: in a merged manifest they would stay for as long as that one.
     fn may_merge(&self, manifest: &ManifestListEntry) -> bool {
         manifest.content.unwrap_or(0) == 0
             && manifest.partition_spec_id == self.header.spec_id
-            && manifest.added_snapshot_id != self.snapshot_id
+            && !self.spent_here(manifest)
             && self.object(manifest).is_some()
+    }
+
+    /// A manifest this commit wrote again and left without a live file.
+    fn spent_here(&self, manifest: &ManifestListEntry) -> bool {
+        manifest.added_snapshot_id == self.snapshot_id
+            && manifest.added_files_count == Some(0)
+            && manifest.existing_files_count == Some(0)
     }
 }
 
@@ -192,25 +218,52 @@ fn is_tombstone(sequence: Option<i64>, file_sequence: Option<i64>, manifest: i64
     manifest != 0 && file_sequence.is_none() && sequence.is_none_or(|n| n >= manifest)
 }
 
-/// The live entries of one manifest as a later manifest records them:
-/// EXISTING, with the sequence numbers they had inherited. None if the
-/// manifest has to stay.
-fn survivors(bytes: &[u8], manifest: &ManifestListEntry) -> Option<Vec<ManifestEntry>> {
+/// The entries of one manifest as the merged manifest records them. None if
+/// the manifest has to stay.
+///
+/// A live file of an earlier snapshot is EXISTING with the sequence numbers
+/// it had inherited. A file the snapshot that merges added stays ADDED, as
+/// in Iceberg's writer: the manifest then still tells what the snapshot
+/// added. A deletion of an earlier snapshot is left out, as Iceberg's writer
+/// leaves it out. A deletion of the snapshot that merges stays as it is,
+/// since it is the record of what the snapshot deleted. The merged manifest
+/// has the sequence of the manifest the deletion was in, and a planner tells
+/// what a deletion hides by that sequence, so it hides the same files there.
+/// A file with a row count below zero is not valid, and its manifest stays.
+/// So does one with a deletion of this snapshot that has no data sequence.
+fn survivors(
+    bytes: &[u8],
+    manifest: &ManifestListEntry,
+    snapshot_id: i64,
+) -> Option<Vec<ManifestEntry>> {
     let spec = PartitionSpec {
         spec_id: manifest.partition_spec_id,
         fields: Vec::new(),
     };
-    let (mut entries, _) = ManifestReadProfile::new(FormatVersion::V2, true)
+    let (entries, _) = ManifestReadProfile::new(FormatVersion::V2, true)
         .entries(bytes, manifest, &spec)
         .ok()?;
     let own = manifest.sequence_number.unwrap_or(0);
-    for entry in &mut entries {
-        if entry.status == ManifestEntryStatus::Deleted
-            && is_tombstone(entry.sequence_number, entry.file_sequence_number, own)
-        {
+    let mut out = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        // The list counts rows by status, and cannot count these.
+        if entry.data_file.record_count < 0 {
             return None;
         }
-        materialize_sequences(entry, manifest.sequence_number);
+        if entry.status == ManifestEntryStatus::Deleted {
+            // A tombstone of the first writer hides a file that another
+            // manifest may still list: its manifest stays as it is.
+            if is_tombstone(entry.sequence_number, entry.file_sequence_number, own) {
+                return None;
+            }
+            if entry.snapshot_id == snapshot_id {
+                // A commit records a deletion with the file's data sequence.
+                entry.sequence_number?;
+                out.push(entry);
+            }
+            continue;
+        }
+        materialize_sequences(&mut entry, manifest.sequence_number);
         // Without one it would inherit another sequence from its new manifest.
         entry.sequence_number?;
         // Until #304 this writer stored the file's ordinal here. The planner
@@ -218,9 +271,17 @@ fn survivors(bytes: &[u8], manifest: &ManifestListEntry) -> Option<Vec<ManifestE
         // moves to is later, so there it would pass for a sequence, and a
         // file that a tombstone hides for one added again.
         entry.file_sequence_number = entry.file_sequence_number.filter(|n| *n <= own);
+        // Adds of this snapshot are still adds. Every other live file is
+        // existing in the merged manifest, as in Iceberg's writer.
+        let added = entry.status == ManifestEntryStatus::Added && entry.snapshot_id == snapshot_id;
+        entry.status = if added {
+            ManifestEntryStatus::Added
+        } else {
+            ManifestEntryStatus::Existing
+        };
+        out.push(entry);
     }
-    mark_manifest_deletions(&mut entries, &std::collections::HashSet::new(), None);
-    Some(entries)
+    Some(out)
 }
 
 /// Whether a manifest holds nothing but deletions that a later snapshot need
@@ -312,9 +373,11 @@ pub(super) struct Merged {
     pub(super) replaced: usize,
 }
 
-/// Replace one batch of `carried` by a manifest of its live files, at the
-/// place of the oldest one. `pending` is how many manifests the commit still
-/// adds to the list.
+/// Replace one batch of `carried` by a manifest of its live files and of
+/// the deletions of this snapshot, at the place of the oldest one. `pending`
+/// is how many manifests the commit still adds to the list. Those it wrote
+/// again and left without a live file are in the list too, and count with
+/// them towards the merge count.
 ///
 /// Merging changes no row, so a manifest that has to stay is no reason to
 /// refuse a commit: the batch is chosen again without it. At `end`, or at the
@@ -329,14 +392,10 @@ fn merge_one_batch(
     target: Target<'_>,
     end: Instant,
 ) -> Result<Option<Merged>, StorageError> {
-    // The manifests this commit rewrote count as well.
-    let own = carried
-        .iter()
-        .filter(|m| m.added_snapshot_id == target.snapshot_id)
-        .count();
     let mut eligible: Vec<usize> = (0..carried.len())
         .filter(|&i| target.may_merge(&carried[i]))
         .collect();
+    let pending = pending + carried.iter().filter(|m| target.spent_here(m)).count();
     let mut read: BTreeMap<usize, Vec<ManifestEntry>> = BTreeMap::new();
     let mut reads = 0;
     let mut batch = loop {
@@ -344,7 +403,7 @@ fn merge_one_batch(
             .iter()
             .map(|&i| u64::try_from(carried[i].manifest_length).unwrap_or(u64::MAX))
             .collect();
-        let Some(batch) = policy.batch(&sizes, pending + own) else {
+        let Some(batch) = policy.batch(&sizes, pending) else {
             return Ok(None);
         };
         let batch: Vec<usize> = eligible[batch].to_vec();
@@ -361,7 +420,9 @@ fn merge_one_batch(
             break batch;
         }
         reads += missing.len();
-        let answers = target.read(io, carried, &missing, end, survivors)?;
+        let answers = target.read(io, carried, &missing, end, |bytes, item| {
+            survivors(bytes, item, target.snapshot_id)
+        })?;
         for (i, answer) in missing.into_iter().zip(answers) {
             if let Some(entries) = answer.flatten() {
                 read.insert(i, entries);
@@ -385,14 +446,23 @@ fn merge_one_batch(
         return Ok(None);
     };
 
-    let mut rows = 0_i64;
+    // Files and rows by status: EXISTING, ADDED, DELETED. The list must
+    // report exact counts for the manifest it names. Rows it cannot count
+    // are no reason to refuse the commit: nothing is merged.
+    let mut counts = [(0_i64, 0_i64); 3];
     let mut min_sequence = target.sequence;
     for entry in &entries {
-        rows = rows
-            .checked_add(entry.data_file.record_count)
-            .ok_or_else(|| StorageError::Config("merged manifest row count overflow".into()))?;
-        min_sequence = min_sequence.min(entry.sequence_number.unwrap_or(0));
+        let (files, rows) = &mut counts[entry.status as usize];
+        *files += 1;
+        let Some(sum) = rows.checked_add(entry.data_file.record_count) else {
+            return Ok(None);
+        };
+        *rows = sum;
+        if entry.status != ManifestEntryStatus::Deleted {
+            min_sequence = min_sequence.min(entry.sequence_number.unwrap_or(0));
+        }
     }
+    let [existing, added, deleted] = counts;
     let path = format!("{}/metadata/{}-mm0.avro", target.location, Uuid::new_v4());
     let key = target
         .key(&path)
@@ -403,12 +473,12 @@ fn merge_one_batch(
         partition_spec_id: target.header.spec_id,
         content: Some(0),
         added_snapshot_id: target.snapshot_id,
-        added_files_count: Some(0),
-        existing_files_count: Some(crate::num::recorded(entries.len(), "merged file count")?),
-        deleted_files_count: Some(0),
-        added_rows_count: Some(0),
-        existing_rows_count: Some(rows),
-        deleted_rows_count: Some(0),
+        added_files_count: Some(added.0),
+        existing_files_count: Some(existing.0),
+        deleted_files_count: Some(deleted.0),
+        added_rows_count: Some(added.1),
+        existing_rows_count: Some(existing.1),
+        deleted_rows_count: Some(deleted.1),
         sequence_number: Some(target.sequence),
         min_sequence_number: Some(min_sequence),
     };
