@@ -63,6 +63,17 @@ accepts a trusted typed map. SQL defaults are unchanged. A host
 cannot rely on this mechanism for a switch until it can recover the
 trusted mapping and refuse its absence across retries and rollback.
 
+**2026-12-29 · Recorded Rust opens.** Supplying a validator map
+requires a compatible route even when the host sets no separate
+limits on the map. Keep the v1 assignment, cancellation and live
+grant checks first. Then refuse a directory or a native S3 catalog
+without a resolver identity with `Unsupported`. Do this before taking
+a stream slot, acquiring a directory, resolving metadata or reading
+objects. The presence of a map selects this check even if it has no
+files. Opens with neither a map nor a requirement keep their existing
+route options. A compatible route still needs the publication and
+inventory checks above.
+
 ### Required evidence and admission limits · 2026-12-14
 
 A retry may recover the assignment and lose the separate validator map.

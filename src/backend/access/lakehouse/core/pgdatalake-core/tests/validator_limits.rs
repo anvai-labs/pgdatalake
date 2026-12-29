@@ -7,7 +7,7 @@ use pgdatalake_core::{
             S3DataValidatorLimits, S3DataValidators,
         },
         s3_run::S3PublishedTable,
-        ReadCancellation, StorageCredentials, VisibleReadError,
+        ReadCancellation, ReaderAdmission, StorageCredentials, VisibleReadError,
     },
 };
 use serde_json::json;
@@ -68,7 +68,8 @@ fn admit(options: RunReadOptions, identified: bool) -> VisibleReadError {
     if identified {
         table = table.with_catalog_identity(&["orders"]);
     }
-    table
+    let mut resolutions = 0;
+    let error = table
         .open(
             &enrollment,
             RecordedRun {
@@ -83,21 +84,58 @@ fn admit(options: RunReadOptions, identified: bool) -> VisibleReadError {
             },
             options,
             || Ok(RunAccess::Direct { generation: 1 }),
-            || Err(VisibleReadError::CatalogNotFound("resolver reached".into())),
+            || {
+                resolutions += 1;
+                Err(VisibleReadError::CatalogNotFound("resolver reached".into()))
+            },
         )
         .err()
-        .expect("the resolver never returns a pointer")
+        .expect("the resolver never returns a pointer");
+    assert_eq!(
+        resolutions,
+        usize::from(matches!(error, VisibleReadError::CatalogNotFound(_)))
+    );
+    error
+}
+
+fn options() -> RunReadOptions {
+    RunReadOptions::from(RunReadLimits {
+        max_outstanding_batches: 1,
+        max_retained_bytes: 1,
+        cancellation: ReadCancellation::default(),
+    })
+}
+
+#[test]
+fn supplied_validators_need_an_identified_route_before_resolution() {
+    let verified = || options().with_data_validators(evidence());
+    assert!(matches!(
+        admit(verified(), true),
+        VisibleReadError::CatalogNotFound(_)
+    ));
+    assert!(matches!(
+        admit(options(), false),
+        VisibleReadError::CatalogNotFound(_)
+    ));
+    // Saturation cannot mask an unsupported route.
+    let busy = ReaderAdmission::new(0, 1, 1);
+    assert!(matches!(
+        admit(verified().with_admission(&busy), true),
+        VisibleReadError::Unavailable(_)
+    ));
+    assert!(matches!(
+        admit(verified().with_admission(&busy), false),
+        VisibleReadError::Unsupported(_)
+    ));
+    let error = admit(verified(), false);
+    assert!(
+        matches!(error, VisibleReadError::Unsupported(_)),
+        "{error:?}"
+    );
 }
 
 #[test]
 fn validator_limits_charge_owned_buffers_before_resolution() {
-    let options = || {
-        RunReadOptions::from(RunReadLimits {
-            max_outstanding_batches: 1,
-            max_retained_bytes: 1,
-            cancellation: ReadCancellation::default(),
-        })
-    };
     for count in [0, 1] {
         let proof = || {
             let mut e = evidence();
@@ -146,4 +184,77 @@ fn validator_limits_charge_owned_buffers_before_resolution() {
             VisibleReadError::Unsupported(_)
         ));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_replay_rejects_s3_evidence_after_grant_before_directory() {
+    use pgdatalake_core::{
+        catalog::run_input::MetadataIdentity, published_reader::local_run::LocalRunBinding,
+    };
+
+    let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
+    let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
+    let input = &record.inputs()["orders"];
+    let Some(MetadataIdentity::Sha256(hash)) = &input.metadata_identity else {
+        panic!("expected a static assignment");
+    };
+    let enrollment = RunEnrollment {
+        installation: "tenant-a",
+        authority: &input.authority,
+        profile: &input.profile,
+        binding_id: &input.binding_id,
+        generation: input.generation,
+        reference: &input.reference,
+        table_uuid: input.table_uuid,
+    };
+    let open = |allowed: bool, supplied: bool| {
+        let mut options = options();
+        if supplied {
+            options = options.with_data_validators(evidence());
+        }
+        let mut grants = 0;
+        let mut directories = 0;
+        let error = LocalRunBinding::open_with_table(
+            &enrollment,
+            RecordedRun {
+                request: &request,
+                record: &record,
+                run_id: "nightly-17",
+                alias: "orders",
+            },
+            "file:///orders/metadata/v1.json",
+            hash,
+            options,
+            || {
+                grants += 1;
+                if !allowed {
+                    return Err(VisibleReadError::PermissionDenied("revoked".into()));
+                }
+                Ok(RunAccess::Direct {
+                    generation: input.generation,
+                })
+            },
+            || {
+                directories += 1;
+                Err(VisibleReadError::Unavailable("directory reached".into()))
+            },
+        )
+        .err()
+        .expect("the directory callback never returns a handle");
+        assert_eq!(grants, 1);
+        (error, directories)
+    };
+    assert!(matches!(
+        open(true, false),
+        (VisibleReadError::Unavailable(_), 1)
+    ));
+    assert!(matches!(
+        open(false, true),
+        (VisibleReadError::PermissionDenied(_), 0)
+    ));
+    assert!(matches!(
+        open(true, true),
+        (VisibleReadError::Unsupported(_), 0)
+    ));
 }

@@ -131,6 +131,14 @@ The checks change no preference, planning evidence or host gate.
 [tiles06o]: 06h-lake-io-frame.md#reader-vectors
 [hold06o]: 06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
+**2026-12-29 · Reader admission.** The [recorded Rust checks][grant06o]
+refuse S3 validators on incompatible routes before resolution.
+After the manifest walk, loss of the live grant prevents both delete
+and data reads, including on a warm inventory. These controls change
+no planning evidence, preferences or consumer gates.
+
+[grant06o]: 06h-lake-io-frame.md#reader-vectors
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

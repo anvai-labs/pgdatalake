@@ -62,19 +62,7 @@ pub struct S3DataValidatorLimits {
 }
 
 impl S3DataValidatorLimits {
-    fn admit(
-        self,
-        catalog: Option<&CatalogReplay<'_>>,
-        evidence: Option<&S3DataValidators>,
-    ) -> Result<(), VisibleReadError> {
-        if !matches!(
-            catalog.map(|c| &c.route),
-            Some(CatalogRoute::Native(Some(_)) | CatalogRoute::Rest(_))
-        ) {
-            return Err(VisibleReadError::Unsupported(
-                "required data validators need an identified S3 catalog route".into(),
-            ));
-        }
+    fn admit(self, evidence: Option<&S3DataValidators>) -> Result<(), VisibleReadError> {
         let proof = evidence.ok_or_else(|| {
             VisibleReadError::BindingChanged("required published data validators are absent".into())
         })?;
@@ -255,6 +243,7 @@ impl RunReadOptions {
 
     /// Require the supplied generation on every data file, including
     /// cold reads, independent of whether this attempt retains ranges.
+    /// Requires REST or a native S3 catalog with an explicit identity.
     #[must_use]
     pub fn with_data_validators(mut self, validators: S3DataValidators) -> Self {
         self.data_validators = Some(validators);
@@ -496,8 +485,20 @@ pub(super) fn open_recorded<'a>(
         grant_token.check().map_err(VisibleReadError::from)
     };
     check()?;
+    // A supplied map binds the read even without a separate limits policy.
+    // Reject incompatible routes before reserving a stream or resolving metadata.
+    if (required_validators.is_some() || data_validators.is_some())
+        && !matches!(
+            catalog.as_ref().map(|c| &c.route),
+            Some(CatalogRoute::Native(Some(_)) | CatalogRoute::Rest(_))
+        )
+    {
+        return Err(VisibleReadError::Unsupported(
+            "required data validators need an identified S3 catalog route".into(),
+        ));
+    }
     if let Some(budget) = required_validators {
-        budget.admit(catalog.as_ref(), data_validators.as_ref())?;
+        budget.admit(data_validators.as_ref())?;
         check()?;
     }
     let permit = admission
