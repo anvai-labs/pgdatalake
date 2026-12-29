@@ -25,6 +25,9 @@ Pins:
      cannot be done as they say is an error before anything is uploaded. A name
      that needs double quotes reaches its column, and a rate from the row counts
      as one from the option.
+  7. Every file of every path, a rewrite included, carries what a reader skips
+     pages by: the bounds and the count of NULLs of each column, and both page
+     indexes (module 05e, W1).
 """
 
 from importlib import import_module
@@ -38,6 +41,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -102,6 +106,37 @@ def check_files(db, origin, name, writer, rows):
     assert len(want) == rows
     trimmed = [(k, t, c.rstrip(" "), n, d) for k, t, c, n, d in found]
     assert sorted(trimmed, key=lambda r: r[4]) == [(k, t, c.rstrip(" "), n, d) for k, t, c, n, d in want], name
+
+
+def check_sections(origin, name):
+    """The count of NULLs of each column of each file is that of its rows, and
+    both page indexes are there. The bounds are those of the rows where PyArrow
+    shows them: of a float column it shows none, because our writer declares
+    the IEEE 754 total order for it, which Arrow 27 does not know."""
+    checked = bounded = 0
+    for body in committed(origin, name):
+        file = pq.ParquetFile(io.BytesIO(body))
+        table = file.read()
+        first = 0
+        for g in range(file.metadata.num_row_groups):
+            group = file.metadata.row_group(g)
+            for c, column in enumerate(COLUMNS):
+                chunk = group.column(c)
+                assert chunk.has_column_index and chunk.has_offset_index, (name, g, column[0], "page indexes")
+                stats, data = chunk.statistics, table.column(c)[first:first + group.num_rows]
+                assert stats is not None and stats.has_null_count, (name, g, column[0], "statistics")
+                assert stats.null_count == data.null_count, (name, g, column[0], "NULLs", stats.null_count, data.null_count)
+                if data.null_count < len(data) and not pa.types.is_floating(column[1]):
+                    assert stats.has_min_max, (name, g, column[0], "missing bounds")
+                if stats.has_min_max:
+                    bounds = pc.min_max(data).as_py()
+                    assert (stats.min, stats.max) == (bounds["min"], bounds["max"]), (name, g, column[0], stats, bounds)
+                bounded += stats.has_min_max
+                checked += 1
+            first += group.num_rows
+        assert first == file.metadata.num_rows
+    assert checked, (name, "no column chunks")
+    return checked, bounded
 
 
 def check_answers(db, name, plain, groups):
@@ -240,6 +275,7 @@ def main(db, root):
             CREATE TABLE done (app text);
             INSERT INTO heap VALUES (NULL, NULL, NULL, NULL, NULL);
             INSERT INTO heap SELECT {VALUES} FROM generate_series(1, {rows}) g""")
+        sections = bounded = 0
         made = ["plain", "foreign_", "local_foreign"]
         for name in made:
             local = ", parquet_bloom_columns 'k, t', parquet_bloom_fpp '0.1'" if name == "local_foreign" else ""
@@ -267,6 +303,7 @@ def main(db, root):
                 assert sorted(lines) == ([] if quiet(name) else sorted(want)), (name, lines)
             check_files(db, origin, name, NO_FILTER if name == "plain" else FILTERS, rows)
             check_answers(db, name, "plain", GROUPS)
+            sections, bounded = map(sum, zip((sections, bounded), check_sections(origin, name)))
         check_rate(origin, made)
         check_names(db, origin, "quoted")
         for name in made:
@@ -277,11 +314,12 @@ def main(db, root):
             assert committed(origin, name) != before, name
         for name in made:
             check_answers(db, name, "plain", GROUPS)
+            sections, bounded = map(sum, zip((sections, bounded), check_sections(origin, name)))
         for name in {"foreign_", "cow"}.intersection(made):
             check_discarded(db, name)
             check_interrupted(db, origin, name)
         check_refused(db, origin)
-    return {"tables": made, "rows": rows}
+    return {"tables": made, "rows": rows, "column_chunks_checked": sections, "with_bounds_pyarrow_shows": bounded}
 
 
 if __name__ == "__main__":
