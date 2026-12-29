@@ -571,17 +571,13 @@ pub fn parse_row_json_padded(
     columns: &[WriteColumn],
     row: &serde_json::Value,
 ) -> Result<Vec<CellValue>, StorageError> {
-    let arr = crate::staged::stored_cells(row, columns.len())?;
-    let mut out = parse_row_json(&columns[..arr.len()], row)?;
-    out.resize(columns.len(), CellValue::Null);
-    Ok(out)
+    parse_cells(columns, crate::staged::stored_cells(row, columns.len())?)
 }
 
 pub fn parse_row_json(
     columns: &[WriteColumn],
     row: &serde_json::Value,
 ) -> Result<Vec<CellValue>, StorageError> {
-    use IcebergType as IT;
     let arr = row
         .as_array()
         .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
@@ -592,9 +588,18 @@ pub fn parse_row_json(
             columns.len()
         )));
     }
+    parse_cells(columns, arr.iter())
+}
+
+fn parse_cells<'a>(
+    columns: &[WriteColumn],
+    cells: impl ExactSizeIterator<Item = &'a serde_json::Value>,
+) -> Result<Vec<CellValue>, StorageError> {
+    use IcebergType as IT;
+    debug_assert_eq!(columns.len(), cells.len());
     columns
         .iter()
-        .zip(arr)
+        .zip(cells)
         .map(|(col, cell)| {
             Ok(match (parse_cell(col, cell)?, &col.ty) {
                 (Value::Int64(n), IT::Date) => CellValue::Str(format_date_days(n)),

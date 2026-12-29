@@ -38,7 +38,7 @@ pub(crate) enum Value<'a> {
 pub(crate) fn stored_cells(
     row: &serde_json::Value,
     width: usize,
-) -> Result<&[serde_json::Value], StorageError> {
+) -> Result<impl ExactSizeIterator<Item = &serde_json::Value>, StorageError> {
     let arr = row
         .as_array()
         .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
@@ -49,7 +49,7 @@ pub(crate) fn stored_cells(
             width
         )));
     }
-    Ok(arr)
+    Ok((0..width).map(move |i| arr.get(i).unwrap_or(&serde_json::Value::Null)))
 }
 
 /// Decode hex text; `None` on odd length or a non-hex digit.
@@ -357,12 +357,11 @@ impl StagedScan {
             if rows == 0 {
                 check()?;
             }
-            let arr =
+            let cells =
                 stored_cells(row, self.columns.len()).map_err(|e| format!("row {index}: {e}"))?;
             let mut output = builders.iter_mut();
-            for (i, col) in self.columns.iter().enumerate() {
-                let value = parse_cell(col, arr.get(i).unwrap_or(&serde_json::Value::Null))
-                    .map_err(|e| format!("row {index}: {e}"))?;
+            for (i, (col, cell)) in self.columns.iter().zip(cells).enumerate() {
+                let value = parse_cell(col, cell).map_err(|e| format!("row {index}: {e}"))?;
                 if matches!(&value, Value::Str(s) if s.as_bytes().contains(&0)) {
                     return Err(format!("row {index}: interior NUL in cell"));
                 }
@@ -430,5 +429,23 @@ impl StagedScan {
             self.overflow = true;
         }
         spill(&batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stored_cells;
+    use serde_json::json;
+
+    #[test]
+    fn stored_segments_supply_the_full_width_to_both_consumers() {
+        let short = json!([1, null]);
+        let cells = stored_cells(&short, 4).unwrap();
+        assert_eq!(cells.len(), 4);
+        assert_eq!(
+            cells.cloned().collect::<Vec<_>>(),
+            [json!(1), json!(null), json!(null), json!(null)]
+        );
+        assert!(stored_cells(&short, 1).is_err());
     }
 }

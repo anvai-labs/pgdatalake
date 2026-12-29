@@ -289,9 +289,9 @@ against that:
   shape is published, or read, on the bound path without that approval.
 - **Segments written under an older layout read padded.** A row that
   predates an appended column is a prefix of the column list, so the decoder
-  pads the cells it lacks with NULL (`parse_row_json_padded`, read and
-  publish path alike); rows hidden before this rule reappear, and the same
-  row reads NULL from the table's files once published. The
+  supplies NULL for missing cells. Both the Arrow reader and the publisher's
+  `parse_row_json_padded` consume the same `stored_cells` iterator. A row
+  hidden before this rule reappears and still reads NULL once published. The
   own-transaction read pads the same way, as a guard: no DDL reaches that
   state now (a legacy table cannot be written without an identity, and
   with one ADD COLUMN is refused; a capture-bound table's read under a

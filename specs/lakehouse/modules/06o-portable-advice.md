@@ -32,6 +32,7 @@ The 06l evidence and 08d gates remain unchanged.
 follow the [shared Arrow boundary](../RULES.md#shared-arrow-boundary).
 Anvai Lake I/O validates, projects and retains an ordered Arrow prefix.
 Malformed binary pairs in omitted columns still invalidate the segment.
+Reads and publication share the same iterator for positional padding.
 PostgreSQL selects visible segments and replays the temporary suffix
 after that prefix. The adapter shares published batch conversion.
 The host preserves staged type input semantics and strict published
