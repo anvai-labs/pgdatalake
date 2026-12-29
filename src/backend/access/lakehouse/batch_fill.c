@@ -302,6 +302,20 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 	}
 }
 
+/*
+ * Over-width UTF-8 spans need the type's clipping rules. varcharin and
+ * bpcharin allow excess spaces, and namein clips at a character boundary.
+ * The Arrow span has no terminator. Give the input function a writable
+ * copy in the row context just as the regular fallback does.
+ */
+static Datum
+overwidth_text_input(const LakehouseBatchMap *map, const BatchSpan *span)
+{
+	char	   *value = pnstrdup((const char *) span->ptr, span->len);
+
+	return InputFunctionCall(map->in_func, value, map->typioparam, map->typmod);
+}
+
 Datum
 lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 						  const PgDatalakeBatchColumn *col,
@@ -386,10 +400,7 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 															 (int) sp->len);
 
 					if (chars > maxlen)
-						ereport(ERROR,
-								(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
-								 errmsg("value too long for type character varying(%d)",
-										maxlen)));
+						return overwidth_text_input(map, sp);
 				}
 				t = (text *) palloc(VARHDRSZ + sp->len);
 				SET_VARSIZE(t, VARHDRSZ + sp->len);
@@ -415,15 +426,8 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 														 (int) sp->len);
 				text	   *t;
 
-				/*
-				 * bpchar semantics: shorter values pad with spaces, longer
-				 * values error (same as varchar's length check).
-				 */
 				if (chars > maxlen)
-					ereport(ERROR,
-							(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
-							 errmsg("value too long for type character(%d)",
-									maxlen)));
+					return overwidth_text_input(map, sp);
 
 				/*
 				 * Data area = byte length + pad: the pad count is the
@@ -446,12 +450,11 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 		case LAKE_FAST_NAME:
 			{
 				const BatchSpan *sp = &col->spans[r];
-				Name		n = (Name) palloc0(NAMEDATALEN);
+				Name		n;
 
 				if (sp->len >= NAMEDATALEN)
-					ereport(ERROR,
-							(errcode(ERRCODE_NAME_TOO_LONG),
-							 errmsg("identifier too long")));
+					return overwidth_text_input(map, sp);
+				n = (Name) palloc0(NAMEDATALEN);
 				memcpy(NameStr(*n), sp->ptr, sp->len);
 				return NameGetDatum(n);
 			}

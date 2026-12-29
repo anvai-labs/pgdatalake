@@ -336,6 +336,56 @@ BEGIN
 END
 $narrow$;
 ROLLBACK;
+-- Compare over-width Arrow text to the type input functions. Only excess
+-- spaces can be discarded from varchar and char. A name clips by byte.
+BEGIN;
+CREATE TABLE stg_width (v varchar(2), c char(2), n name) USING lakehouse;
+CREATE TEMP TABLE ref_width (LIKE stg_width) ON COMMIT DROP;
+SET LOCAL work_mem = '64kB';
+DO $width$
+DECLARE
+    label text := repeat('a', 64);
+BEGIN
+    IF getdatabaseencoding() = 'UTF8' THEN
+        label := repeat(chr(233), 32);
+    END IF;
+    PERFORM lakehouse.attach_table('stg_width'::regclass, 'analytics.width', 'unreachable_srv');
+    INSERT INTO ref_width VALUES ('ab ', 'cd ', label);
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    VALUES ('stg_width'::regclass,
+            convert_to(json_build_array(json_build_array('ab ', 'cd ', label))::text, 'UTF8'), 1);
+    IF EXISTS (TABLE ref_width EXCEPT ALL TABLE stg_width) THEN
+        RAISE EXCEPTION 'staged character clipping differs from heap';
+    END IF;
+    -- Repeat the comparison with an oversized second batch on disk.
+    INSERT INTO ref_width VALUES ('xy', 'z', label);
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    VALUES ('stg_width'::regclass,
+            convert_to(json_build_array(json_build_array('xy' || repeat(' ', 80000),
+                                                         'z  ', label))::text, 'UTF8'), 1);
+    IF EXISTS (TABLE ref_width EXCEPT ALL TABLE stg_width) THEN
+        RAISE EXCEPTION 'spilled character clipping differs from heap';
+    END IF;
+    DELETE FROM lakehouse.lakehouse_delta_segments WHERE relid = 'stg_width'::regclass;
+    INSERT INTO lakehouse.lakehouse_delta_segments (relid, payload, row_count)
+    VALUES ('stg_width'::regclass, convert_to('[["abx",null,null]]', 'UTF8'), 1);
+    BEGIN
+        PERFORM v FROM stg_width;
+        RAISE EXCEPTION 'staged varchar discarded a non-space';
+    EXCEPTION WHEN string_data_right_truncation THEN
+        NULL;
+    END;
+    UPDATE lakehouse.lakehouse_delta_segments SET payload = convert_to('[[null,"cdy",null]]', 'UTF8')
+    WHERE relid = 'stg_width'::regclass;
+    BEGIN
+        PERFORM c FROM stg_width;
+        RAISE EXCEPTION 'staged char discarded a non-space';
+    EXCEPTION WHEN string_data_right_truncation THEN
+        NULL;
+    END;
+END
+$width$;
+ROLLBACK;
 -- #154: infinite date/timestamp values must be refused at the row emitter
 -- (the pre-commit capture), not epoch-shifted into a wrong FINITE value: the
 -- date sentinel wraps into year -5877611 and the timestamp sentinel into year

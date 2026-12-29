@@ -73,6 +73,10 @@ includes residual inputs in the projection. Whole-row and bound reads
 capture all live columns because a bound scan can narrow the map later.
 The adapter uses the published reader's batch mapping and Datum conversion.
 PostgreSQL input functions, narrowing checks and typmods apply at delivery.
+For over-width UTF-8 spans the shared [batch adapter](../../../src/backend/access/lakehouse/batch_fill.c)
+calls the type input function. It accepts excess spaces for varchar and
+char, rejects other excess characters and clips name at a complete
+character boundary.
 Borrowed views expire on advance, clear or close.
 
 A batch ends at a segment boundary, 1,024 rows or after the row that

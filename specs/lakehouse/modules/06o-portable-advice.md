@@ -33,6 +33,7 @@ follow the [shared Arrow boundary](../RULES.md#shared-arrow-boundary).
 Anvai Lake I/O validates, projects and retains an ordered Arrow prefix.
 PostgreSQL selects visible segments and replays the temporary suffix
 after that prefix. The adapter shares published batch conversion.
+Over-width text goes through the PostgreSQL input function on both paths.
 The standalone API is tested without host integration. Python and
 ProximaDB pins and adapters remain unchanged.
 A shared retention refusal changes the spill decision only. The decoded
