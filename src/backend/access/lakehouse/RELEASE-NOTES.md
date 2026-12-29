@@ -17,6 +17,17 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Staged reads use a bounded Arrow prefix** ([#786](https://github.com/anvai-labs/pgdatalake/pull/786)
+  and [#787](https://github.com/anvai-labs/pgdatalake/pull/787)).
+  Scans of unpublished segments check every stored value even for a narrow
+  projection or LIMIT. The reader retains projected batches up to its grant
+  and uses PostgreSQL temporary storage for overflow. Budget refusal can
+  force the entire scan to spill. Check temp_file_limit and available space
+  when moving from an earlier build. The grant excludes input, decoding and
+  conversion scratch. It does not cap backend RSS. Serial rescans reuse
+  the prefix and spill within the scan. This adds no authorization cache
+  and requires no extension SQL upgrade from 0.16.
+
 - **Commits merge a table's small manifests.** Every commit used to add one
   and none ever went away. A commit now leaves out those whose files are all
   deleted, and merges small ones once there are 100. To choose other values,
