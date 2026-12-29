@@ -78,6 +78,14 @@ The original scripts still work independently. For example, run
 decimal matrix alone. The suite prints each check's elapsed seconds.
 The predicate matrices also print how many scalar queries they ran.
 
+In CI, [ci-suites.sh](fixtures/ci-suites.sh) runs two suites at a time.
+Each has its own PostgreSQL cluster. The step streams the main suite,
+then prints the other suite’s log so individual JSON records stay intact.
+Both must pass. A failure in either suite stops its remaining commands
+and allows the other suite to finish. The stock and fork jobs retain
+the extra server log on failure. To reproduce an individual check,
+use the standalone command on a fresh cluster with the same settings.
+
 ## Fixture registry
 
 The integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).
