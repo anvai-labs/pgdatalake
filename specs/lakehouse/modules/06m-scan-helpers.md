@@ -1529,6 +1529,31 @@ value and refunds the mask at open. Empty projections also release the
 mask before returning. Logical schema lookup, absent-field metadata
 and plan copies still require independent bounds. Eligibility is unchanged.
 
+### Fund the logical name vector
+
+A funded helper reserves one borrowed string reference per top-level
+Arrow field before resolving Parquet names. Check the vector layout
+and byte count first. Include omitted fields and unknown IDs even
+with no output columns. Names borrow the underlying strings. Count
+the references separately from the temporary read set.
+
+Hold this debit through row-group pruning. It overlaps the leaf mask,
+chunk map, original group list and any selected row runs. Drop the
+vector before returning its credit, including on a failed lookup.
+Release it before the reader copies group indices per projected leaf.
+
+The cursor tests withhold one byte, then restore it.
+With exact credit, missing field IDs and an unknown private key
+still produce their original errors. Keep the mask live through
+reader construction even when the group copy exceeds the cost of
+the names. The worker test reads a private equality key with
+no public columns and checks the surviving row positions
+and the final credit balance.
+
+This covers the logical name vector in the projected reader only.
+ID maps, lookup scratch, absent-field metadata, decoder storage and
+plan copies still need bounds. Real budgeted helpers remain disabled.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

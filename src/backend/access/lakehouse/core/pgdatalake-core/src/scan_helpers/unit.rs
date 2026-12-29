@@ -319,6 +319,58 @@ mod tests {
     }
 
     #[test]
+    fn helper_funds_all_logical_names_for_a_private_key_only() {
+        let (read, _requests) = ffi_fixture(false, None);
+        let plan = HelperPlan::new(
+            &read,
+            vec![],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            // File zero has three renamed roots. Only the private label
+            // enters the read set, but all names overlap the group list.
+            let names = 3 * size_of::<&str>();
+            let mask = 3 * size_of::<bool>();
+            let slot = size_of::<&str>() + size_of::<usize>();
+            let map = size_of::<std::ops::Range<u64>>() + size_of::<usize>();
+            let group = size_of::<usize>();
+            let total = front::MINIMUM_WINDOW + (names + mask + slot + map + group) as u64;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+
+            let held = ExecutionPermit::take(1).unwrap();
+            let short = plan.run_file(0, |_| Ok(()));
+            assert!(
+                matches!(
+                    short,
+                    Err(UnitError::Task(TaskOpenError::Storage(
+                        StorageError::MemoryBudgetExhausted(_)
+                    )))
+                ),
+                "private key opened one logical name byte short: {short:?}"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+
+            // Refund the names before allocating the page iterator's
+            // group copy. The equality delete still excludes row zero.
+            let mut live = Vec::new();
+            plan.run_file(0, |batch| {
+                assert_eq!(batch.data.num_columns(), 0);
+                live.extend_from_slice(&batch.live_idx);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(live, [1, 2]);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn helper_projection_shares_credit_with_open_only() {
         let (read, _requests) = ffi_fixture(false, None);
         let plan = HelperPlan::new(

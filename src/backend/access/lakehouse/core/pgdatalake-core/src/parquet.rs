@@ -3725,7 +3725,23 @@ impl ParquetRows {
             }
         }
         let arrow_schema = builder.schema().clone();
-        let logical_names =
+        // One borrowed name per Arrow root, even for omitted columns and
+        // unknown IDs. Declare the debit first so it drops last.
+        #[cfg(feature = "host-integration")]
+        let funded_helper = front::on_helper() && front::enabled();
+        #[cfg(feature = "host-integration")]
+        let logical_credit = if funded_helper {
+            let bytes = std::alloc::Layout::array::<&str>(arrow_schema.fields().len())
+                .ok()
+                .and_then(|layout| u64::try_from(layout.size()).ok())
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted("helper logical names too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
+        let mut logical_names =
             logical_parquet_names(builder.parquet_schema(), &arrow_schema, binding)?;
 
         // Internal read set — names and their arrow-schema positions, in
@@ -3740,8 +3756,6 @@ impl ParquetRows {
         let parquet_schema = builder.parquet_schema();
         // Both temporary vectors drop before their credit on errors and
         // unwind. Borrow the names from the projection and delete keys.
-        #[cfg(feature = "host-integration")]
-        let funded_helper = front::on_helper() && front::enabled();
         #[cfg(feature = "host-integration")]
         let (read_capacity, read_credit) = if funded_helper {
             let (capacity, bytes) = helper_read_set_layout(
@@ -4056,7 +4070,7 @@ impl ParquetRows {
                     .iter()
                     .all(|column| column.path().parts().len() == 1 && column.max_rep_level() == 0);
             if flat {
-                let mut names = logical_names;
+                let names = logical_names.as_mut_slice();
                 if binding.is_some() {
                     // Missing and repeated projections add no physical
                     // field. Everything beyond this prefix is read only
@@ -4096,7 +4110,7 @@ impl ParquetRows {
                 }
                 let mut keep = Vec::with_capacity(group_capacity);
                 for rg_idx in 0..md.num_row_groups() {
-                    match rg_pred_truth(pred, md.row_group(rg_idx), &names) {
+                    match rg_pred_truth(pred, md.row_group(rg_idx), names) {
                         RgTruth::NoMatch => {}
                         _ => keep.push(rg_idx),
                     }
@@ -4106,7 +4120,7 @@ impl ParquetRows {
                         &ranged,
                         md,
                         &arrow_schema,
-                        &names,
+                        names,
                         pred,
                         &mut keep,
                         membership::MAX_SPAN,
@@ -4115,7 +4129,7 @@ impl ParquetRows {
                 if let Some(mask) = &page_projection {
                     let options =
                         ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-                    let question = pages::Question::new(md, mask, &names, pred, &keep);
+                    let question = pages::Question::new(md, mask, names, pred, &keep);
                     page_choice = question.choose(&ranged, options, tail)?;
                     if let Some(choice) = &page_choice {
                         keep.clone_from(&choice.groups);
@@ -4144,6 +4158,12 @@ impl ParquetRows {
         } else {
             builder
         };
+
+        // Pruning is the last consumer. Refund before the reader copies
+        // the selected group list for each projected leaf.
+        drop(logical_names);
+        #[cfg(feature = "host-integration")]
+        drop(logical_credit);
 
         let all_or =
             |kept: Option<Vec<usize>>| kept.unwrap_or_else(|| (0..row_groups_total).collect());
@@ -6158,6 +6178,53 @@ mod tests {
 
     #[cfg(feature = "host-integration")]
     #[test]
+    fn helper_logical_names_precede_field_id_checks_and_refund_on_error() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "no_ids.parquet", None, None);
+            let io = evolution_io(dir.path());
+            let fields = IcebergFields::from([("id".into(), (1, IcebergType::Long))]);
+            let binding = ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &NO_ABSENT_FIELDS,
+            };
+            let open = || {
+                ParquetRows::open_with_field_ids(
+                    &io,
+                    "no_ids.parquet",
+                    &[],
+                    RowDeletes::default(),
+                    None,
+                    Some(binding),
+                    None,
+                )
+            };
+
+            // Two file roots even with one expected field and no outputs.
+            let total = front::MINIMUM_WINDOW + (2 * size_of::<&str>()) as u64;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "field ID validation ran without credit for both logical names"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            assert!(matches!(
+                open(),
+                Err(StorageError::Decode(message))
+                    if message.contains("require Parquet root field IDs")
+            ));
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
     fn helper_read_set_precedes_lookup_and_releases_partial_results() {
         std::thread::spawn(|| {
             let dir = tempfile::tempdir().unwrap();
@@ -6175,13 +6242,16 @@ mod tests {
             // Two requested names in a three-field file. Resolving the
             // private key fails after the public field was appended.
             let slots = (2 * (size_of::<&str>() + size_of::<usize>())) as u64;
-            let total = front::MINIMUM_WINDOW + slots;
+            // All three logical names stay live during lookup, including
+            // the two file fields outside the projection.
+            let names = (3 * size_of::<&str>()) as u64;
+            let total = front::MINIMUM_WINDOW + names + slots;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let held = ExecutionPermit::take(1).unwrap();
             assert!(
                 matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
-                "private lookup began without funding both read-set slots"
+                "private lookup began without funding logical names and the read set"
             );
             drop(held);
             assert_eq!(credit.free(), total);
@@ -6219,15 +6289,21 @@ mod tests {
             let file = std::fs::File::create(dir.path().join("mask.parquet")).unwrap();
             let mut writer =
                 parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
-            writer.write(&batch).unwrap();
+            // Make the iterator copy larger than the two logical names
+            // it replaces, so the peak still tests the mask during build.
+            let groups = 5;
+            for _ in 0..groups {
+                writer.write(&batch).unwrap();
+                writer.flush().unwrap();
+            }
             writer.close().unwrap();
             let io = evolution_io(dir.path());
             let open = || ParquetRows::open(&io, "mask.parquet", &["id"]);
             let read_set = size_of::<&str>() + size_of::<usize>();
-            let map = size_of::<Range<u64>>() + size_of::<usize>();
-            let groups = 2 * size_of::<usize>(); // source and one leaf
+            let map = groups * (size_of::<Range<u64>>() + size_of::<usize>());
+            let list = groups * size_of::<usize>();
             let mask = 33 * size_of::<bool>();
-            let total = front::MINIMUM_WINDOW + (read_set + map + groups + mask) as u64;
+            let total = front::MINIMUM_WINDOW + (read_set + map + 2 * list + mask) as u64;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let held = ExecutionPermit::take(1).unwrap();
@@ -6239,10 +6315,7 @@ mod tests {
             assert_eq!(credit.free(), total);
             let mut rows = open().unwrap();
             let retained = size_of::<String>() + size_of::<usize>() + 2;
-            assert_eq!(
-                credit.free(),
-                (read_set + mask + size_of::<usize>() - retained) as u64
-            );
+            assert_eq!(credit.free(), (read_set + mask + list - retained) as u64);
             assert!(rows.next().unwrap());
             assert_eq!(rows.value(0), CellValue::Int64(42));
             drop(rows);
@@ -6285,13 +6358,13 @@ mod tests {
                 value: 19.into(),
             };
             let names = ["id", "id", "val"];
-            let open = || {
+            let open = |pred: &ScanPredicate| {
                 ParquetRows::open_with_deletes(
                     &io,
                     "groups.parquet",
                     &names,
                     RowDeletes::default(),
-                    Some(&pred),
+                    Some(pred),
                 )
             };
             let original = (20 * size_of::<usize>()) as u64;
@@ -6306,13 +6379,13 @@ mod tests {
             front::install_helper(Some(credit.clone()));
             let held = front::ExecutionPermit::take(1).unwrap();
             assert!(
-                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                matches!(open(&pred), Err(StorageError::MemoryBudgetExhausted(_))),
                 "selected-group builder opened one byte short"
             );
             drop(held);
             assert_eq!(credit.free(), total);
             for discard in [true, false] {
-                let mut rows = open().unwrap();
+                let mut rows = open(&pred).unwrap();
                 assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (20, 18));
                 assert_eq!(credit.free(), original + read_set - retained);
                 assert!(rows.next().unwrap());
@@ -6330,10 +6403,32 @@ mod tests {
                 assert_eq!(credit.free(), total);
             }
 
+            // With just one kept group the page iterators need fewer
+            // bytes than the names. Pruning still needs both names when
+            // it reserves the selected run.
+            let last = ScanPredicate::Ge {
+                field: "id".into(),
+                value: 20.into(),
+            };
+            let logical = (2 * size_of::<&str>()) as u64;
+            let held = ExecutionPermit::take(copies - logical + 1).unwrap();
+            assert!(matches!(
+                open(&last),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(held);
+            assert_eq!(credit.free(), total);
+            let mut rows = open(&last).unwrap();
+            assert_eq!(rows.row_groups_pruned, 19);
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(0), CellValue::Int64(20));
+            drop(rows);
+            assert_eq!(credit.free(), total);
+
             // No predicate and no projected leaves: Arrow still needs the
             // original list during build, but no page iterator retains it.
             let mask = (2 * size_of::<bool>()) as u64;
-            let spare = copies + runs + map + read_set - mask;
+            let spare = copies + runs + map + read_set - mask - logical;
             let hold = front::ExecutionPermit::take(spare + 1).unwrap();
             assert!(matches!(
                 ParquetRows::open(&io, "groups.parquet", &[]),
@@ -6342,7 +6437,7 @@ mod tests {
             drop(hold);
             let hold = front::ExecutionPermit::take(spare).unwrap();
             let empty = ParquetRows::open(&io, "groups.parquet", &[]).unwrap();
-            assert_eq!(credit.free(), original + mask);
+            assert_eq!(credit.free(), original + mask + logical);
             drop(empty);
             drop(hold);
             assert_eq!(credit.free(), total);
@@ -12118,7 +12213,8 @@ mod pos_delete_applicability_tests {
             let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
             let read_set = (size_of::<&str>() + size_of::<usize>()) as u64;
             let mask = (2 * size_of::<bool>()) as u64;
-            let full = front::MINIMUM_WINDOW + scratch + map + read_set + mask;
+            let logical = (2 * size_of::<&str>()) as u64;
+            let full = front::MINIMUM_WINDOW + scratch + map + read_set + mask + logical;
             let credit = ReadBudget::for_test(full);
             front::install_helper(Some(credit.clone()));
             let open = |indices: [usize; 2]| {
