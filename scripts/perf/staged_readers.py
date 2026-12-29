@@ -62,6 +62,7 @@ def schedule():
 def check_clients(clients, refs):
     require(len(clients) == len(STREAMS), "missing client")
     for client, stream in zip(clients, STREAMS):
+        require(not client.get("error"), "client failed")
         require(0 <= client["start_ns"] < client["end_ns"], "invalid clock")
         require(client["results"] == [refs[key] for key in stream], "result mismatch")
     require(max(c["start_ns"] for c in clients) < min(c["end_ns"] for c in clients),
@@ -83,6 +84,7 @@ def summary(run):
     rates = {phase: {arm: [] for arm in ARMS} for phase in ("start", "steady")}
     end = 0
     for block, expected in zip(blocks, schedule()):
+        require(not block.get("failures"), "failed queries")
         pair, phase, arm = expected
         require((block["pair"], block["phase"], block["arm"]) == expected, "wrong pair")
         require(block["offset_ns"] >= end, "overlapping measurements")
@@ -106,6 +108,19 @@ def summary(run):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+@contextmanager
+def local_environment():
+    # libpq can use PGHOSTADDR or service defaults even with an explicit
+    # socket path. Enter once in the standalone driver before starting threads.
+    saved = {key: value for key, value in os.environ.items() if key.startswith("PG")}
+    try:
+        for key in saved:
+            del os.environ[key]
+        yield
+    finally:
+        os.environ.update(saved)
 
 
 @contextmanager
@@ -136,9 +151,13 @@ def cluster(prefix, root):
                 conn = stack.enter_context(closing(psycopg2.connect(
                     host=str(root), port=5432, user=role, dbname="postgres")))
                 conn.autocommit = True
+                require(conn.info.host == str(root) and conn.info.user == role,
+                        "unexpected session endpoint")
                 return conn.cursor()
 
             admin = connect("postgres")
+            admin.execute("SHOW data_directory")
+            require(Path(admin.fetchone()[0]).resolve() == data.resolve(), "unexpected cluster")
             library = lib / "lakehouse.so"
             pid = admin.connection.get_backend_pid()
             require(str(library) in Path(f"/proc/{pid}/maps").read_text(), "library mismatch")
@@ -270,7 +289,7 @@ def residency(admin, data, evict):
     return pages
 
 
-def workload(pool, clients, refs, origin):
+def workload(pool, clients, origin):
     # A single launch barrier. No coordination, cache work or digesting between SQLs.
     gate = Barrier(len(clients), timeout=30)
 
@@ -278,17 +297,39 @@ def workload(pool, clients, refs, origin):
         rows = []
         gate.wait()
         start = now() - origin
-        for key in queries:
-            cur.execute(SQL[key])
-            rows.append(cur.fetchall())
-        return start, now() - origin, rows
+        try:
+            for key in queries:
+                cur.execute(SQL[key])
+                rows.append(cur.fetchall())
+        except Exception as exc:
+            # Do not put raw SQL errors or connection details in a public receipt.
+            return start, now() - origin, rows, type(exc).__name__
+        return start, now() - origin, rows, None
 
     pending = [pool.submit(stream, cur, seq) for cur, seq in zip(clients, STREAMS)]
     responses = [job.result() for job in pending]
-    results = [dict(start_ns=start, end_ns=end,
-                    results=[list(result_digest(rows)) for rows in answers])
-               for start, end, answers in responses]
-    return results, check_clients(results, refs)
+    return [dict(start_ns=start, end_ns=end, error=error,
+                 results=[list(result_digest(rows)) for rows in answers])
+            for start, end, answers, error in responses]
+
+
+def record(run, block):
+    """Preserve measured work even if a query or a later counter read failed."""
+    clients = block["clients"]
+    start = min(c["start_ns"] for c in clients)
+    failures = []
+    block.update(offset_ns=start, elapsed_ns=max(c["end_ns"] for c in clients) - start,
+                 failures=failures, basis="logical", head=None, get=None, list=None)
+    run["blocks"].append(block)
+    for i, (reply, queries) in enumerate(zip(clients, STREAMS)):
+        answers = reply["results"]
+        for j, key in enumerate(queries):
+            if j == len(answers):
+                failures.append(dict(client=i, statement=j, query=key, status="error"))
+                break
+            if answers[j] != run["refs"][key]:
+                failures.append(dict(client=i, statement=j, query=key, status="mismatch"))
+    check_clients(clients, run["refs"])
 
 
 def resources(clients, data):
@@ -303,7 +344,8 @@ def resources(clients, data):
 
 
 def run_pair(args, run, start):
-    with tempfile.TemporaryDirectory(prefix="readers-", dir="/tmp") as d, ExitStack() as stack:
+    with local_environment(), ExitStack() as stack:
+        d = stack.enter_context(tempfile.TemporaryDirectory(prefix="readers-", dir="/tmp"))
         servers = {}
         items = stack.enter_context(args.items.open("rb"))
         for arm in ARMS:
@@ -335,16 +377,18 @@ def run_pair(args, run, start):
                 pages = residency(admin, data, phase == "start")
                 admin.execute("SELECT lakehouse.server_origin_stats_reset()")
                 ticks, temp = resources(clients, data)
-                replies, elapsed = workload(pool, clients, refs, start)
+                block = dict(pair=pair, phase=phase, arm=arm, resident_pages=pages,
+                             clients=workload(pool, clients, start))
+                try:
+                    record(run, block)
+                finally:
+                    admin.execute(ORIGIN_SQL.format("server_"))
+                    counters = dict(zip(ORIGIN_KEYS, admin.fetchone()))
+                    block.update(origin=counters, head=counters["head_gets"],
+                                 get=sum(counters[k] for k in
+                                         ("whole_gets", "range_gets", "stream_gets")))
                 after_ticks, after_temp = resources(clients, data)
-                admin.execute(ORIGIN_SQL.format("server_"))
-                counters = dict(zip(ORIGIN_KEYS, admin.fetchone()))
-                run["blocks"].append(dict(
-                    pair=pair, phase=phase, arm=arm, resident_pages=pages, clients=replies,
-                    elapsed_ns=elapsed, offset_ns=min(c["start_ns"] for c in replies),
-                    leader_ticks=after_ticks-ticks, logged_temp_bytes=after_temp-temp,
-                    origin=counters, basis="logical", head=counters["head_gets"], list=None,
-                    get=sum(counters[k] for k in ("whole_gets", "range_gets", "stream_gets"))))
+                block.update(leader_ticks=after_ticks - ticks, logged_temp_bytes=after_temp - temp)
                 require(not any(counters.values()), "unexpected origin traffic")
                 print(pair, phase, arm, "verified", flush=True)
 

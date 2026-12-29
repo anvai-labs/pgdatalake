@@ -2,8 +2,10 @@
 import copy
 import csv
 import json
+import os
 import statistics
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import staged_readers as bench
@@ -18,6 +20,14 @@ def rows(name):
 
 
 class SharedReaders(unittest.TestCase):
+    def test_private_server_ignores_inherited_libpq_defaults(self):
+        inherited = {"PGHOSTADDR": "invalid", "PGSERVICE": "other", "PGPORT": "1",
+                     "PGOPTIONS": "-c work_mem=2MB", "PGSERVICEFILE": "other.conf"}
+        with patch.dict(os.environ, inherited):
+            with bench.local_environment():
+                self.assertFalse(set(inherited) & os.environ.keys())
+            self.assertEqual({k: os.environ[k] for k in inherited}, inherited)
+
     def test_schedule(self):
         self.assertEqual(len(bench.STREAMS), 4)
         self.assertEqual({len(s) for s in bench.STREAMS}, {16})
@@ -44,6 +54,47 @@ class SharedReaders(unittest.TestCase):
             edit(bad)
             with self.assertRaises(ValueError):
                 bench.check_clients(bad, refs)
+
+    def test_record_failed_streams_before_refusing_comparison(self):
+        refs = {key: [1, key] for key in bench.SQL}
+        for status in ("mismatch", "error"):
+            replies = [dict(start_ns=100, end_ns=300, results=[refs[q] for q in seq])
+                       for seq in bench.STREAMS]
+            if status == "mismatch":
+                replies[1]["results"][2] = [0, "wrong"]
+            else:
+                replies[1]["results"] = replies[1]["results"][:2]
+                replies[1]["error"] = "DatabaseError"
+            run = {"blocks": [], "refs": refs}
+            block = dict(pair=2, arm="before", phase="start", clients=replies,
+                         origin=dict.fromkeys(bench.ORIGIN_KEYS, 0))
+            with self.assertRaises(ValueError):
+                bench.record(run, block)
+            self.assertEqual(run["blocks"], [block])
+            self.assertEqual(block["failures"], [
+                dict(client=1, statement=2, query=bench.STREAMS[1][2], status=status)])
+            self.assertEqual(block["elapsed_ns"], 200)
+
+    def test_failed_sql_keeps_peer_results_and_redacts_message(self):
+        class Cursor:
+            def __init__(self, fail):
+                self.fail = fail
+                self.calls = 0
+
+            def execute(self, sql):
+                if self.fail and self.calls == 2:
+                    raise RuntimeError("private details")
+                self.calls += 1
+
+            def fetchall(self):
+                return [(42,)]
+
+        clients = [Cursor(i == 0) for i in range(4)]
+        with bench.ThreadPoolExecutor(max_workers=4) as pool:
+            replies = bench.workload(pool, clients, bench.now())
+        self.assertEqual([len(r["results"]) for r in replies], [2, 16, 16, 16])
+        self.assertEqual(replies[0]["error"], "RuntimeError")
+        self.assertNotIn("private details", json.dumps(replies))
 
     def test_unqualified_runs_have_no_summary(self):
         for run in ({"completed": False}, {"completed": True, "blocks": []}):

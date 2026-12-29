@@ -83,7 +83,13 @@ support neither a tail percentile nor a service-level guarantee.
 Run from the repository root with Python 3.11 or newer. The tests replay
 the workload order, answer digests, wall intervals and price arithmetic.
 This checks the internal consistency of the submitted observations.
-Independent replication requires running the experiment.
+Independent replication requires running the experiment. The
+[measured driver](https://github.com/anvai-labs/pgdatalake/blob/2c8b0d5199a3fe6614f17a12aac182c067c919c8/scripts/perf/staged_readers.py)
+is identified by its digest in the receipt. Use the current driver for
+reruns. Review added isolation from inherited libpq variables, a cluster
+identity check and partial receipts for failed streams. The measured
+driver ran successfully on private sockets. No timing was repeated to
+incorporate those safeguards.
 
 ```sh
 python3 -B -m unittest discover -s scripts/perf -p test_staged_readers.py
