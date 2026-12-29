@@ -12,6 +12,7 @@ pub(crate) mod emission;
 
 use crate::catalog::metadata::IcebergType;
 use crate::parquet::CellValue;
+use crate::staged::{parse_cell, Value};
 use crate::storage::{StorageError, StorageIo};
 
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
@@ -38,17 +39,7 @@ pub struct WrittenFile {
     pub upper_bounds: std::collections::BTreeMap<i64, Vec<u8>>,
 }
 
-/// One column of the write schema. `field_id` stamps the parquet footer
-/// with `PARQUET:field_id` — other engines' readers (Trino, pyiceberg)
-/// map parquet columns to the Iceberg schema BY FIELD ID, so without it
-/// they read empty columns (27b live-cycle finding).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct WriteColumn {
-    pub name: String,
-    #[serde(alias = "type")]
-    pub ty: IcebergType,
-    pub field_id: Option<i64>,
-}
+pub use crate::staged::Column as WriteColumn;
 
 /// Columnar accumulator accepting rows of `CellValue` (M2 insert path).
 pub struct BatchWriter {
@@ -580,26 +571,13 @@ pub fn parse_row_json_padded(
     columns: &[WriteColumn],
     row: &serde_json::Value,
 ) -> Result<Vec<CellValue>, StorageError> {
-    let arr = row
-        .as_array()
-        .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
-    if arr.len() > columns.len() {
-        return Err(StorageError::Config(format!(
-            "write path: row has {} cells, schema has {} columns",
-            arr.len(),
-            columns.len()
-        )));
-    }
-    let mut out = parse_row_json(&columns[..arr.len()], row)?;
-    out.resize(columns.len(), CellValue::Null);
-    Ok(out)
+    parse_cells(columns, crate::staged::stored_cells(row, columns.len())?)
 }
 
 pub fn parse_row_json(
     columns: &[WriteColumn],
     row: &serde_json::Value,
 ) -> Result<Vec<CellValue>, StorageError> {
-    use IcebergType as IT;
     let arr = row
         .as_array()
         .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
@@ -610,90 +588,32 @@ pub fn parse_row_json(
             columns.len()
         )));
     }
-    let mut out = Vec::with_capacity(arr.len());
-    for (col, cell) in columns.iter().zip(arr) {
-        let cv = match (&col.ty, cell) {
-            (_, serde_json::Value::Null) => CellValue::Null,
-            (IT::Boolean, serde_json::Value::Bool(b)) => CellValue::Bool(*b),
-            (IT::Int | IT::Long, serde_json::Value::Number(n)) => CellValue::Int64(
-                n.as_i64()
-                    .ok_or_else(|| StorageError::Config(format!("write path: bad int {n}")))?,
-            ),
-            (IT::Float | IT::Double, serde_json::Value::Number(n)) => CellValue::Float64(
-                n.as_f64()
-                    .ok_or_else(|| StorageError::Config(format!("write path: bad float {n}")))?,
-            ),
-            (IT::String, serde_json::Value::String(v)) => CellValue::Str(v.clone()),
-            (IT::Date, serde_json::Value::Object(o)) if o.contains_key("d") => {
-                let days = o
-                    .get("d")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| StorageError::Config("write path: bad date cell".into()))?;
-                CellValue::Str(format_date_days(days))
-            }
-            (IT::Time, serde_json::Value::Object(o)) if o.contains_key("t") => {
-                let us = o
-                    .get("t")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| StorageError::Config("write path: bad time cell".into()))?;
-                CellValue::Str(format_time_us(us))
-            }
-            (IT::Timestamp | IT::Timestamptz, serde_json::Value::Object(o))
-                if o.contains_key("ts") =>
-            {
-                let micros = o
-                    .get("ts")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| StorageError::Config("write path: bad timestamp cell".into()))?;
-                CellValue::TimestampMicros(micros)
-            }
-            (IT::Decimal { .. }, serde_json::Value::Object(o)) if o.contains_key("dec") => {
-                let text = o
-                    .get("dec")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| StorageError::Config("write path: bad decimal cell".into()))?;
-                CellValue::Str(text.to_string())
-            }
-            (IT::Uuid, serde_json::Value::Object(o)) if o.contains_key("u") => {
-                let text = o
-                    .get("u")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| StorageError::Config("write path: bad uuid cell".into()))?;
-                CellValue::Str(text.to_string())
-            }
-            (IT::Binary, serde_json::Value::Object(o)) if o.contains_key("b") => {
-                let text = o
-                    .get("b")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| StorageError::Config("write path: bad binary cell".into()))?;
-                let hex = text.strip_prefix("\\x").ok_or_else(|| {
-                    StorageError::Config(format!(
-                        "write path: binary cell must be \\x-prefixed: {text:?}"
-                    ))
-                })?;
-                if hex.len() % 2 != 0 {
-                    return Err(StorageError::Config(format!(
-                        "write path: bad binary hex length: {text:?}"
-                    )));
-                }
-                let mut bytes = Vec::with_capacity(hex.len() / 2);
-                for i in (0..hex.len()).step_by(2) {
-                    bytes.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| {
-                        StorageError::Config(format!("write path: bad binary hex: {text:?}"))
-                    })?);
-                }
-                CellValue::Bytes(bytes)
-            }
-            (ty, v) => {
-                return Err(StorageError::Config(format!(
-                    "write path: column {} (type {ty:?}) got unexpected cell {v}",
-                    col.name
-                )))
-            }
-        };
-        out.push(cv);
-    }
-    Ok(out)
+    parse_cells(columns, arr.iter())
+}
+
+fn parse_cells<'a>(
+    columns: &[WriteColumn],
+    cells: impl ExactSizeIterator<Item = &'a serde_json::Value>,
+) -> Result<Vec<CellValue>, StorageError> {
+    use IcebergType as IT;
+    debug_assert_eq!(columns.len(), cells.len());
+    columns
+        .iter()
+        .zip(cells)
+        .map(|(col, cell)| {
+            Ok(match (parse_cell(col, cell)?, &col.ty) {
+                (Value::Int64(n), IT::Date) => CellValue::Str(format_date_days(n)),
+                (Value::Int64(n), IT::Time) => CellValue::Str(format_time_us(n)),
+                (Value::Int64(n), IT::Timestamp | IT::Timestamptz) => CellValue::TimestampMicros(n),
+                (Value::Int64(n), _) => CellValue::Int64(n),
+                (Value::Bool(v), _) => CellValue::Bool(v),
+                (Value::Float64(v), _) => CellValue::Float64(v),
+                (Value::Str(v), _) => CellValue::Str(v.to_owned()),
+                (Value::Bytes(v), _) => CellValue::Bytes(v),
+                (Value::Null, _) => CellValue::Null,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

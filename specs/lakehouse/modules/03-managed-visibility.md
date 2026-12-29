@@ -49,22 +49,57 @@ A serial staged scan uses one ordered read-only cursor under the pushed
 snapshot. Fetch at most 32 ledger tuples per call. Parallel readers keep
 their bounded claims. The table AM gives the decoder the exact bytea
 length and reuses one schema per scan. The JSON visitor validates the
-entire document and passes one rendered row at a time to PostgreSQL.
+entire document and builds projected Arrow batches.
 A serial scan completes the overlay before it can return the first staged
 row, including under LIMIT. A parallel reader validates its whole claim.
-The host catches errors inside the row callback, stops decoding and
+The host catches errors inside the spill or interrupt callback, stops decoding and
 rethrows the original error after the Rust frame returns.
 
-A rewindable tuplestore copies the live columns as C strings with a
-separate NULL bitmap. Type conversion stays at row delivery. The store
-uses work_mem per scan process and spills to PostgreSQL temporary files
-subject to temp_file_limit. A serial rescan rewinds the same store.
-Parallel readers clear their previous claim before refilling. ANALYZE
-uses the store's tuple count without another decoding or counting pass.
-These limits cover the decoded backlog. SPI results, a detoasted payload,
-the largest rendered row and the transaction's own writes use separate
-memory. The C callback copies all fields before the decoder reuses the
-row buffer. A rescan retains no pointers into Rust row storage.
+### Projected staged batches (2026-12-29)
+
+[Anvai Lake I/O](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/staged.rs)
+takes authorized segments, schema, projection and a retention budget.
+The reader and publisher share cell parsing and positional padding.
+The reader validates every cell, including omitted fields and interior
+NULs, and builds typed Arrow record batches in schema order. Missing
+trailing values are null. Each field preserves its logical Iceberg type
+and any supplied field ID. Integers and floats keep wire precision.
+Date days and time microseconds use signed 64-bit values. Decimal and
+UUID spellings retain their original UTF-8 until type input. Binary and
+microsecond timestamp values remain typed. The reader and publisher use
+the same strict binary decoder. After the hex prefix each byte requires
+two ASCII hex digits. A sign is invalid even on an omitted column.
+
+The [PostgreSQL adapter](../../../src/backend/access/lakehouse/staged_store.c)
+includes residual inputs in the projection. Whole-row and bound reads
+capture all live columns because a bound scan can narrow the map later.
+The adapter uses the published reader's batch mapping and Datum conversion.
+PostgreSQL input functions, narrowing checks and typmods apply at delivery.
+For over-width UTF-8 spans the shared [batch adapter](../../../src/backend/access/lakehouse/batch_fill.c)
+uses the type input function for staged values. It accepts excess spaces
+for varchar and char, rejects other excess characters and clips name at
+a complete character boundary. Published values must still fit the
+pinned descriptor. The [managed projection guard](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+checks that an over-width published name raises 42622 even when omitted.
+The adapter resets this policy when mapping each batch.
+Borrowed views expire on advance, clear or close.
+
+A batch ends at a segment boundary, 1,024 rows or after the row that
+brings estimated values to 64 KiB. The scan retains an ordered prefix
+under its byte limit. Once a batch does not fit, the adapter writes it
+and the whole suffix as Arrow IPC batches to a rewindable, zero-budget
+PostgreSQL tuplestore. Rescans replay the prefix and spill in order.
+Parallel readers discard both before refilling a claim. ANALYZE uses
+the decoded row count. The [standalone tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/staged_arrow.rs)
+exercise the Arrow API with host integration disabled. PostgreSQL is the
+only integrated consumer of this overlay.
+
+Each scan process requests the [tracked retention budget](21a-instance-ranges.md#memory-budget--2026-12-15)
+when enabled. Refusal spills every batch. PostgreSQL enforces
+temp_file_limit. The budget accounts for retained Arrow arrays and batch
+slots. Schema, SPI pages, detoasting, decode and delivery scratch, the
+largest row, IPC buffers, tuple storage overhead, allocator overhead and
+transaction-owned writes can require additional memory.
 
 ## Independent test package
 
@@ -254,9 +289,9 @@ against that:
   shape is published, or read, on the bound path without that approval.
 - **Segments written under an older layout read padded.** A row that
   predates an appended column is a prefix of the column list, so the decoder
-  pads the cells it lacks with NULL (`parse_row_json_padded`, read and
-  publish path alike); rows hidden before this rule reappear, and the same
-  row reads NULL from the table's files once published. The
+  supplies NULL for missing cells. Both the Arrow reader and the publisher's
+  `parse_row_json_padded` consume the same `stored_cells` iterator. A row
+  hidden before this rule reappears and still reads NULL once published. The
   own-transaction read pads the same way, as a guard: no DDL reaches that
   state now (a legacy table cannot be written without an identity, and
   with one ADD COLUMN is refused; a capture-bound table's read under a
@@ -1335,6 +1370,11 @@ selection of Parquet ranges.
 
 ## Superseded
 
+2026-12-29 · The first staged store copied every live field as a C string
+into one minimal tuple per row and counted tuples for ANALYZE. Even an ID
+projection spilled unused text. Projected batches keep validation intact,
+reserve retention across scans and count rows before batching.
+
 2026-12-20. The multi-relation projection gate admitted only inner joins.
 The semi-join qualification above admits independent scans after pull-up
 and preserves exact PostgreSQL evaluation for duplicate and NULL keys.
@@ -1377,3 +1417,11 @@ descriptor. The independent projection path retains the original proofs.
 v2 types forced a full read. Retaining that attribute in the slot map
 preserves its conversion errors while still allowing other fields to be
 omitted. The original v2 list excluded both floating-point types.
+
+
+## Superseded · 2026-12-29
+
+The initial staged reader rendered each row for a PostgreSQL callback.
+That incurred per-row calls and kept buffering specific to one host.
+The shared Arrow scan replaces that delivery path while preserving
+the complete validation pass and the host visibility rules.

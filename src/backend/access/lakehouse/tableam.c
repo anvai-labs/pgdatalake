@@ -89,7 +89,6 @@
 #include "utils/jsonb.h"
 #include "utils/numeric.h"
 #include "utils/typcache.h"
-#include "utils/tuplestore.h"
 #include "utils/rls.h"
 #include "utils/uuid.h"
 #include "varatt.h"
@@ -97,6 +96,7 @@
 #include "batch_fill.h"
 #include "batch_source.h"
 #include "row_builder.h"
+#include "staged_store.h"
 #include "lakehouse_tableam.h"
 #include "publish_policy.h"
 #include "cte_stats_hook.h"
@@ -2983,15 +2983,6 @@ typedef struct ManagedReadAdmission
 
 static bool managed_v3_tombstone = false;
 
-/* Live columns in schema order. Keep conversion to PG types at delivery. */
-typedef struct LakehouseDeltaStore
-{
-	DeltaDecoder *decoder;
-	Tuplestorestate *rows;
-	TupleTableSlot *slot;
-	bool		failed;
-} LakehouseDeltaStore;
-
 typedef struct LakehouseTableScanDescData
 {
 	TableScanDescData rs_base;
@@ -3030,7 +3021,7 @@ typedef struct LakehouseTableScanDescData
 	 * staged-delta read side (P3 core, D1-rev): committed unpublished
 	 * segments of this table, loaded once per scan via SPI
 	 */
-	LakehouseDeltaStore delta;
+	LakehouseDeltaStore *delta;
 	bool		delta_loaded;
 	LakehouseSegmentClaim segments; /* parallel: a few at a time instead */
 
@@ -3398,77 +3389,15 @@ lakehouse_slot_callbacks(Relation rel)
 	return &TTSOpsHeapTuple;
 }
 
-/*
- * Rust lends these pointers for one call. A minimal tuple copies every
- * cstring before the decoder advances. Never longjmp through a Rust frame:
- * stop the visitor, then rethrow the original PG error in append_delta.
- */
-static bool
-store_delta_row(void *arg, const char *const *cells, uintptr_t count)
-{
-	LakehouseDeltaStore *delta = arg;
-	TupleTableSlot *slot = delta->slot;
-
-	PG_TRY();
-	{
-		CHECK_FOR_INTERRUPTS();
-		if (count != slot->tts_tupleDescriptor->natts)
-			elog(ERROR, "lakehouse: unexpected staged row width");
-		for (int i = 0; i < count; i++)
-		{
-			slot->tts_isnull[i] = cells[i] == NULL;
-			slot->tts_values[i] = CStringGetDatum(cells[i]);
-		}
-		tuplestore_putvalues(delta->rows, slot->tts_tupleDescriptor,
-							 slot->tts_values, slot->tts_isnull);
-	}
-	PG_CATCH();
-	{
-		delta->failed = true;
-	}
-	PG_END_TRY();
-	return !delta->failed;
-}
-
 static bool
 append_delta(LakehouseTableScanDesc scan, TupleDesc tupdesc,
 			 const char *schema_json, bytea *payload, char *err, Size errlen)
 {
-	LakehouseDeltaStore *delta = &scan->delta;
-	bool		ok;
-
-	if (delta->rows == NULL)
-	{
-		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(scan));
-		int			width = 0;
-		TupleDesc	desc;
-
-		for (int i = 0; i < tupdesc->natts; i++)
-			if (!TupleDescAttr(tupdesc, i)->attisdropped)
-				width++;
-		desc = CreateTemplateTupleDesc(width);
-		for (int i = 0; i < width; i++)
-			TupleDescInitEntry(desc, i + 1, NULL, CSTRINGOID, -1, 0);
-		TupleDescFinalize(desc);
-		delta->slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
-		delta->rows = tuplestore_begin_heap(false, false, work_mem);
-		MemoryContextSwitchTo(old);
-	}
-
-	ok = pg_datalake_delta_rows_stream(&delta->decoder, schema_json,
-									   (const uint8 *) VARDATA_ANY(payload),
-									   VARSIZE_ANY_EXHDR(payload),
-									   store_delta_row, delta, err, errlen);
-	if (delta->failed)
-		PG_RE_THROW();
-	return ok;
-}
-
-static void
-drop_delta_segments(LakehouseTableScanDesc scan)
-{
-	if (scan->delta.rows != NULL)
-		tuplestore_clear(scan->delta.rows);
+	/* A bound overlay is decoded before its slot map is finalized. */
+	if (scan->delta == NULL)
+		scan->delta = lakehouse_delta_create(GetMemoryChunkContext(scan), tupdesc,
+											 scan->capture_bound ? NULL : scan->projection_bms);
+	return lakehouse_delta_append(scan->delta, schema_json, payload, err, errlen);
 }
 
 /* Also runs when an ERROR discards the executor context before EndScan. */
@@ -3483,7 +3412,7 @@ lakehouse_scan_release(void *arg)
 		pg_datalake_managed_read_observation_drop(&scan->read_observation);
 	lakehouse_batch_source_close(&scan->source);
 	pg_datalake_scan_free(scan->session);
-	pg_datalake_delta_decoder_close(scan->delta.decoder);
+	lakehouse_delta_release(scan->delta);
 }
 
 /* `leader_attach_cid` is for a plan importer, a parallel worker, alone. */
@@ -3845,7 +3774,7 @@ lakehouse_scan_unshare_segments(TableScanDesc bscan)
 
 	if (scan->segments.next == NULL)
 		return;
-	drop_delta_segments(scan);
+	lakehouse_delta_clear(scan->delta);
 	if (scan->segments.count > 0)
 		scan->delta_loaded = false;
 	memset(&scan->segments, 0, sizeof(scan->segments));
@@ -4028,11 +3957,7 @@ lakehouse_scan_end(TableScanDesc bscan)
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
 
 	/* On ERROR, the resource owner and executor context reclaim these. */
-	if (scan->delta.rows != NULL)
-	{
-		tuplestore_end(scan->delta.rows);
-		ExecDropSingleTupleTableSlot(scan->delta.slot);
-	}
+	lakehouse_delta_end(scan->delta);
 	lakehouse_slot_profile_flush(&scan->slot_profile);
 	MemoryContextUnregisterResetCallback(GetMemoryChunkContext(scan), &scan->cleanup);
 	lakehouse_scan_release(scan);
@@ -4060,9 +3985,9 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	scan->batch_cursor = 0;
 	scan->staged_pos = 0;
 	if (scan->segments.next != NULL)
-		drop_delta_segments(scan);
-	else if (scan->delta.rows != NULL)
-		tuplestore_rescan(scan->delta.rows);
+		lakehouse_delta_clear(scan->delta);
+	else
+		lakehouse_delta_rewind(scan->delta);
 }
 
 /*
@@ -4118,7 +4043,6 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	Relation	rel = scan->rs_base.rs_rd;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	instr_time	slot_start;
-	MemoryContext oldcxt;
 
 	/*
 	 * Files are read in one direction only.  Core takes every table scan for
@@ -4149,7 +4073,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	{
 		scan->source.tasks = 0;
 		scan->source.task = 0;
-		drop_delta_segments(scan);
+		lakehouse_delta_clear(scan->delta);
 		scan->delta_loaded = true;
 		scan->staged_installed = true;	/* never install a base for it */
 	}
@@ -4234,45 +4158,21 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 				 */
 				if (scan->segments.next != NULL || scan->staged_mode)
 				{
-					TupleTableSlot *source;
+					bool		have_row;
 
 					if (!scan->delta_loaded)
 						load_delta_segments(scan, tupdesc);
-					for (;;)
+					do
 					{
-						source = scan->delta.slot;
-						if (source && tuplestore_gettupleslot(scan->delta.rows,
-															  true, false, source))
-							break;
-						if (!claim_delta_segments(scan, tupdesc))
-							break;
-					}
-					if (!TupIsNull(source))
+						have_row = lakehouse_delta_next(scan->delta);
+					} while (!have_row && claim_delta_segments(scan, tupdesc));
+					if (have_row)
 					{
-						int			dcol = 0;
-
-						slot_getallattrs(source);
 						ExecClearTuple(slot);
 						lakehouse_overlay_tid(scan, slot);
 						slot_start = lakehouse_slot_profile_start();
-						MemoryContextReset(scan->row.row_cxt);
-						oldcxt = MemoryContextSwitchTo(scan->row.row_cxt);
-						for (int k = 0; k < tupdesc->natts; k++)
-						{
-							int			col = TupleDescAttr(tupdesc, k)->attisdropped ? -1 : dcol++;
-							bool		null = col < 0 || scan->row.slot_index[k] < 0 ||
-								source->tts_isnull[col];
-							Datum		value = PointerGetDatum(NULL);
-
-							if (!null)
-								value = lakehouse_row_builder_from_text(&scan->row, tupdesc, k,
-																		DatumGetCString(source->tts_values[col]));
-							lakehouse_row_builder_put(&scan->row, k, value, null,
-													  slot->tts_values, slot->tts_isnull);
-						}
-						MemoryContextSwitchTo(oldcxt);
+						lakehouse_delta_fill(scan->delta, &scan->row, tupdesc, slot);
 						lakehouse_store_slot(slot, rel);
-						ExecClearTuple(source);
 						lakehouse_slot_profile_record(&scan->slot_profile, slot_start);
 						return true;
 					}
@@ -4427,7 +4327,7 @@ open_publish_session(LakehouseWriteEntry *entry, TupleDesc tupdesc)
 
 /*
  * load_delta_segments (P3 core): one SPI pass over this table's
- * committed unpublished delta rows into a rewindable tuplestore. SPI
+ * committed unpublished rows into rewindable Arrow batches. SPI
  * inside the running executor uses the scan's REGISTERED snapshot (the
  * managed cut's precedent; in READ COMMITTED a fresh GetTransactionSnapshot
  * would be taken at first row instead, breaking cursor semantics), so
@@ -4467,7 +4367,7 @@ claim_delta_segments(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 		return false;
 	mine.ids += first;
 	mine.count = Min(take, mine.count - first);
-	drop_delta_segments(scan);
+	lakehouse_delta_clear(scan->delta);
 	SPI_connect();
 	PushActiveSnapshot(scan->rs_base.rs_snapshot);
 	load_delta_segments_in_snapshot(scan, tupdesc, &mine);
@@ -5918,7 +5818,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							 errmsg("managed read overlay payload is unavailable in this snapshot")));
 
-				Assert(scan->delta.rows == NULL);
+				Assert(scan->delta == NULL);
 				for (int o = 0; o < SPI_processed; o++)
 				{
 					bool		isnull;
@@ -7848,9 +7748,9 @@ lakehouse_scan_row_count(LakehouseTableScanDesc lscan, TupleDesc tupdesc)
 	{
 		if (!lscan->delta_loaded)
 			load_delta_segments(lscan, tupdesc);
-		if (lscan->delta.rows != NULL)
+		if (lscan->delta != NULL)
 		{
-			int64		n = tuplestore_tuple_count(lscan->delta.rows);
+			int64		n = lakehouse_delta_count(lscan->delta);
 
 			if (n < 0 || n > PG_INT64_MAX - rows)
 				return -1;

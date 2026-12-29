@@ -18,7 +18,8 @@ and then compares with the same statement at 0:
 Run with PG* and psql pointing to a disposable fork cluster that preloads the
 module, on at least three CPUs. A `lakehouse.scan_helper_server_limit` of 1 or
 2 also runs the case where one session holds every permit. On a cluster with
-`lakehouse.memory_budget` on, only that refusal is checked.
+`lakehouse.memory_budget` on, check the helper refusal and the managed
+staged store's fallback when retention credit is unavailable.
 """
 from collections import Counter
 from contextlib import contextmanager
@@ -568,6 +569,20 @@ def damage(path):
     return bytes(data)
 
 
+def check_staged_budget(db):
+    """A staged scan must not retain its backlog on execution credit."""
+    sql(db, "SET lakehouse.write_mode = 'staged'; "
+            "INSERT INTO loose SELECT i, 'x' FROM generate_series(1, 300) i")
+    # One KiB beyond the entire cluster budget is always refused, even
+    # if the other tests have dropped all their reservations.
+    kb = int(sql(db, "SELECT pg_size_bytes(current_setting('lakehouse.memory_total')) / 1024"))
+    settings = ("SET lakehouse.write_mode = 'staged'; SET max_parallel_workers_per_gather = 0; "
+                f"SET work_mem = '{max(64, kb + 1)}kB'; ")
+    query = "SELECT sum(score), count(label) FROM loose"
+    sql(db, settings + "SET temp_file_limit = 0; " + query, error="53400")
+    assert sql(db, settings + "SET temp_file_limit = -1; " + query) == "45150|300"
+
+
 def exercise(db, directory, foreign):
     global GRANTED
     GRANTED = min(GRANTED, int(sql(db, "SHOW lakehouse.scan_helper_server_limit")))
@@ -633,6 +648,9 @@ def exercise(db, directory, foreign):
             plan = sql(db, SERIAL + ON + ANALYZED + query)
             assert helpers(plan)[1:] == (0, "memory budget"), plan
             assert sql(db, SERIAL + ON + query) == sql(db, SERIAL + query)
+            if not foreign:
+                check_staged_budget(db)
+                receipt["unfunded_staged_spill"] = True
             print(json.dumps(receipt | {"declined": ["memory budget"]}))
             return
         receipt["equal_to_serial"] = check_parity(db, calls, foreign)

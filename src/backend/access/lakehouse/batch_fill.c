@@ -129,6 +129,7 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 						   LakehouseBatchMap *map)
 {
 	map->target = LAKE_FAST_NONE;
+	map->input_overwidth = false;
 	map->in_func = in_func;
 	map->typioparam = typioparam;
 	map->typmod = attr->atttypmod;
@@ -302,6 +303,35 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 	}
 }
 
+/*
+ * Published values must fit the pinned descriptor, even when the column
+ * is only read to preserve a conversion error (#303). Staged rows use the
+ * original type input rules: accept excess spaces and clip names at a
+ * character boundary. The Arrow span needs a writable terminated copy.
+ */
+static Datum
+overwidth_text_input(const LakehouseBatchMap *map, const BatchSpan *span)
+{
+	if (!map->input_overwidth)
+	{
+		if (map->target == LAKE_FAST_NAME)
+			ereport(ERROR,
+					(errcode(ERRCODE_NAME_TOO_LONG),
+					 errmsg("identifier too long")));
+		if (map->target == LAKE_FAST_VARCHAR)
+			ereport(ERROR,
+					(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+					 errmsg("value too long for type character varying(%d)",
+							map->typmod - VARHDRSZ)));
+		ereport(ERROR,
+				(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+				 errmsg("value too long for type character(%d)",
+						map->typmod - VARHDRSZ)));
+	}
+	return InputFunctionCall(map->in_func, pnstrdup((const char *) span->ptr, span->len),
+							 map->typioparam, map->typmod);
+}
+
 Datum
 lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 						  const PgDatalakeBatchColumn *col,
@@ -386,10 +416,7 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 															 (int) sp->len);
 
 					if (chars > maxlen)
-						ereport(ERROR,
-								(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
-								 errmsg("value too long for type character varying(%d)",
-										maxlen)));
+						return overwidth_text_input(map, sp);
 				}
 				t = (text *) palloc(VARHDRSZ + sp->len);
 				SET_VARSIZE(t, VARHDRSZ + sp->len);
@@ -415,15 +442,8 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 														 (int) sp->len);
 				text	   *t;
 
-				/*
-				 * bpchar semantics: shorter values pad with spaces, longer
-				 * values error (same as varchar's length check).
-				 */
 				if (chars > maxlen)
-					ereport(ERROR,
-							(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
-							 errmsg("value too long for type character(%d)",
-									maxlen)));
+					return overwidth_text_input(map, sp);
 
 				/*
 				 * Data area = byte length + pad: the pad count is the
@@ -446,12 +466,11 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 		case LAKE_FAST_NAME:
 			{
 				const BatchSpan *sp = &col->spans[r];
-				Name		n = (Name) palloc0(NAMEDATALEN);
+				Name		n;
 
 				if (sp->len >= NAMEDATALEN)
-					ereport(ERROR,
-							(errcode(ERRCODE_NAME_TOO_LONG),
-							 errmsg("identifier too long")));
+					return overwidth_text_input(map, sp);
+				n = (Name) palloc0(NAMEDATALEN);
 				memcpy(NameStr(*n), sp->ptr, sp->len);
 				return NameGetDatum(n);
 			}

@@ -92,6 +92,7 @@ typedef enum LakehouseFastTarget
 typedef struct LakehouseBatchMap
 {
 	LakehouseFastTarget target;
+	bool		input_overwidth;	/* use type input rules for staged text */
 	FmgrInfo   *in_func;		/* fallback input function */
 	Oid			typioparam;
 	int32		typmod;

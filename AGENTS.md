@@ -1,5 +1,14 @@
 # Lakehouse contribution rules
 
+## Shared Arrow boundary
+
+Follow the [Anvai Lake I/O rule](specs/lakehouse/RULES.md#shared-arrow-boundary).
+Implement reusable data processing and I/O optimizations once in Anvai
+Lake I/O. Exchange typed Arrow batches. Convert to PostgreSQL values
+only in its adapter. Keep visibility, policy and execution in the host.
+Test the shared path without PostgreSQL and check adapter parity.
+Distinguish a reusable API from adoption by each wrapper.
+
 ## Portable planning
 
 Follow the [scan ledger](specs/lakehouse/modules/06o-portable-advice.md)

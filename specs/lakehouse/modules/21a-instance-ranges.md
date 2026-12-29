@@ -132,8 +132,15 @@ will implement:
   the owner's resident entries (payload plus the 1 KiB charge per file and
   per range), its transfer buffers, its retired-but-unwritten spill bytes (a
   charge is released only after the bytes are actually free), and every
-  backend's and worker's front-end grants. Decoder scratch, Arrow and FFI
-  batches, the planner memo (count-bounded), executor memory, allocator
+  backend's and worker's front-end grants. A
+  [staged store](03-managed-visibility.md#projected-staged-batches-2026-12-29)
+  requests its work_mem envelope in retention bytes once at the first
+  payload. A grant stays with that scan through rewinds and parallel
+  claim changes and is queued for release on close or context reset.
+  Unavailable credit forces disk storage. The reservation can exceed
+  actual retained bytes, particularly for small reads. The staged
+  prefix charges Arrow arrays and batch slots against the envelope.
+  Decode scratch, transient Arrow, IPC and FFI buffers, the planner memo (count-bounded), executor memory, allocator
   retention, kernel and socket memory and the page cache stay outside it and
   are reported separately.
 * **Invariant.** Each new grant keeps `owner charged + Σ outstanding grants`

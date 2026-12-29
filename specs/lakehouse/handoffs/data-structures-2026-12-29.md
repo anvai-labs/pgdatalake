@@ -2,6 +2,14 @@
 
 29 December 2026 · `lakehouse-dev` · `0fb931b6136221db46c71e984320ae073830cfb5`
 
+## A08 follow-up on PR #786
+
+The [staged Arrow scan](../modules/03-managed-visibility.md#projected-staged-batches-2026-12-29)
+revises A08 below. Anvai Lake I/O validates the full segment and retains
+projected batches up to the grant. PostgreSQL spools only the overflow.
+ANALYZE uses the decoded row count across both parts. The earlier
+tuplestore approach and its measurements below describe #784.
+
 ## Implementation status
 
 The findings below describe the pinned baseline. The following table

@@ -1,4 +1,5 @@
 tableam.c
+staged_store.c
 publisher.c
 orphan_report.c
 publish_policy.c
