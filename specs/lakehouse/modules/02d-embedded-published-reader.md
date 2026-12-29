@@ -764,7 +764,9 @@ The shared file-open coordinator can overlap HEAD and footer-range requests
 for adjacent files in an authorized tile. PostgreSQL opts in with
 `lakehouse.file_open_concurrency` from 1 through 32. Embedded readers use
 `PublishedReadPlan::with_file_open_concurrency`. A width of 1 is the default.
-The first file of a cursor opens on demand. Continued demand for a second
+The first file of a cursor opens on demand, even when join pruning skips
+the leading tasks. Asking for permits or failing to open a file does not
+advance the cursor. Rewind restores this rule. Continued demand for a later
 file can start a wave within the current tile. The unopened files in the
 wave contribute footer metadata only. Their rows are decoded when demanded.
 Both PostgreSQL access methods invoke the coordinator on the

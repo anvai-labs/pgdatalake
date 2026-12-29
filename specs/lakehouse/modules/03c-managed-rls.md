@@ -181,3 +181,22 @@ then revoke SELECT and require SQLSTATE `42501` on both prepared reads
 with no new catalog request. Regrant and recover both copies of 20.
 This drill covers SQL privileges. Object access and deployment recovery
 require their own evidence.
+
+## Protected plan evidence
+
+In both fork drills, compare ordinary results with the heap first.
+Repeat the managed projection and count under the same policy using
+`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)`.
+For each execution require a single serial Seq Scan with the fixture
+policy filter, one loop, the expected visible and removed row counts,
+and the same pin, overlay and pending proof state as the ordinary read.
+For a count require a simple plain Aggregate directly above that scan.
+With no applicable policy the fixture expects a constant false Result
+and no scan. Never attribute a previous cut to that execution.
+
+Each `protected-plan` record identifies the phase, relation, root,
+input node, filter, cardinalities and cut. The reader job includes
+prepared projection reuse, role changes and staged-only data. The
+publication job repeats the checks on three snapshots before and after
+lookup and once on a new snapshot. These repeated executions measure
+functional correctness only. Exclude them from performance comparisons.
