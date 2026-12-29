@@ -10,6 +10,8 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use serde::de::{value::MapAccessDeserializer, DeserializeSeed, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
 
 /// One column of the segment schema. `field_id` stamps the parquet footer
@@ -35,6 +37,7 @@ pub(crate) enum Value<'a> {
 
 // Stored rows may predate an appended column. Extra cells would shift
 // field positions after a drop and must fail before any delivery.
+#[cfg(any(feature = "host-integration", test))]
 pub(crate) fn stored_cells(
     row: &serde_json::Value,
     width: usize,
@@ -42,6 +45,14 @@ pub(crate) fn stored_cells(
     let arr = row
         .as_array()
         .ok_or_else(|| StorageError::Config("write path: row is not a JSON array".into()))?;
+    padded(arr, width, &serde_json::Value::Null)
+}
+
+fn padded<'a, T>(
+    arr: &'a [T],
+    width: usize,
+    null: &'a T,
+) -> Result<impl ExactSizeIterator<Item = &'a T>, StorageError> {
     if arr.len() > width {
         return Err(StorageError::Config(format!(
             "write path: row has {} cells, schema has {} columns",
@@ -49,11 +60,16 @@ pub(crate) fn stored_cells(
             width
         )));
     }
-    Ok((0..width).map(move |i| arr.get(i).unwrap_or(&serde_json::Value::Null)))
+    Ok((0..width).map(move |i| arr.get(i).unwrap_or(null)))
 }
 
 /// Decode hex text; `None` on odd length or a non-hex digit.
+#[cfg(feature = "host-integration")]
 pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    binary_bytes(text, true)
+}
+
+fn binary_bytes(text: &str, keep: bool) -> Option<Vec<u8>> {
     let value = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
@@ -63,17 +79,20 @@ pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| Some((value(pair[0])? << 4) | value(pair[1])?))
-        .collect()
+    let mut bytes = Vec::with_capacity(if keep { text.len() / 2 } else { 0 });
+    for [high, low] in text.as_bytes().as_chunks::<2>().0 {
+        let byte = (value(*high)? << 4) | value(*low)?;
+        if keep {
+            bytes.push(byte);
+        }
+    }
+    Some(bytes)
 }
 
 pub(crate) fn parse_cell<'a>(
     col: &Column,
     cell: &'a serde_json::Value,
+    keep: bool,
 ) -> Result<Value<'a>, StorageError> {
     Ok(match (&col.ty, cell) {
         (_, serde_json::Value::Null) => Value::Null,
@@ -137,7 +156,7 @@ pub(crate) fn parse_cell<'a>(
                     "write path: bad binary hex length: {text:?}"
                 )));
             }
-            let bytes = decode_hex(hex).ok_or_else(|| {
+            let bytes = binary_bytes(hex, keep).ok_or_else(|| {
                 StorageError::Config(format!("write path: bad binary hex: {text:?}"))
             })?;
             Value::Bytes(bytes)
@@ -151,18 +170,95 @@ pub(crate) fn parse_cell<'a>(
     })
 }
 
-/// Decode one row at a time for both reads and publication. Always check
-/// the end of the document, even when the SQL caller needs only one row.
+// Plain JSON strings can point into the segment until the builder consumes
+// them. Escaped strings and tagged cells still need serde_json's storage.
+enum Cell<'a> {
+    Borrowed(&'a str),
+    Json(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for Cell<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReadCell;
+        impl<'de> Visitor<'de> for ReadCell {
+            type Value = Cell<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a staged cell")
+            }
+
+            fn visit_borrowed_str<E>(self, s: &'de str) -> Result<Self::Value, E> {
+                Ok(Cell::Borrowed(s))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(Cell::Json(s.into()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Cell::Json(serde_json::Value::Null))
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Cell::Json(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Cell::Json(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Cell::Json(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(Cell::Json(v.into()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde_json::Value::deserialize(MapAccessDeserializer::new(map)).map(Cell::Json)
+            }
+        }
+        deserializer.deserialize_any(ReadCell)
+    }
+}
+
+impl Cell<'_> {
+    fn parse(&self, col: &Column, keep: bool) -> Result<Value<'_>, StorageError> {
+        match self {
+            Self::Borrowed(text) if matches!(col.ty, IT::String) => Ok(Value::Str(text)),
+            Self::Borrowed(text) => Err(StorageError::Config(format!(
+                "write path: column {} (type {:?}) got unexpected cell {text:?}",
+                col.name, col.ty
+            ))),
+            Self::Json(cell) => parse_cell(col, cell, keep),
+        }
+    }
+}
+
+#[cfg(feature = "host-integration")]
 pub(crate) fn visit_segment(
     bytes: &[u8],
     accept: impl FnMut(usize, &serde_json::Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    use serde::Deserializer;
-    struct SegmentRows<F>(F);
+    visit_rows(bytes, serde_json::Value::Null, accept)
+}
 
-    impl<'de, F> serde::de::Visitor<'de> for SegmentRows<F>
+/// Keep one scratch row across the segment. The Arrow reader uses Vec's
+/// in-place deserializer. Publication keeps its existing JSON row API.
+fn visit_rows<'de, T: Deserialize<'de>>(
+    bytes: &'de [u8],
+    scratch: T,
+    accept: impl FnMut(usize, &T) -> Result<(), String>,
+) -> Result<(), String> {
+    struct InPlace<'a, T>(&'a mut T);
+    impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for InPlace<'_, T> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            T::deserialize_in_place(d, self.0)
+        }
+    }
+
+    struct SegmentRows<T, F>(T, F);
+    impl<'de, T: Deserialize<'de>, F> Visitor<'de> for SegmentRows<T, F>
     where
-        F: FnMut(usize, &serde_json::Value) -> Result<(), String>,
+        F: FnMut(usize, &T) -> Result<(), String>,
     {
         type Value = ();
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -171,8 +267,8 @@ pub(crate) fn visit_segment(
         fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
             use serde::de::Error;
             let mut index = 0;
-            while let Some(row) = seq.next_element::<serde_json::Value>()? {
-                (self.0)(index, &row).map_err(A::Error::custom)?;
+            while seq.next_element_seed(InPlace(&mut self.0))?.is_some() {
+                (self.1)(index, &self.0).map_err(A::Error::custom)?;
                 index += 1;
             }
             Ok(())
@@ -181,7 +277,7 @@ pub(crate) fn visit_segment(
 
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     parser
-        .deserialize_seq(SegmentRows(accept))
+        .deserialize_seq(SegmentRows(scratch, accept))
         .and_then(|()| parser.end())
         .map_err(|e| e.to_string())
 }
@@ -353,15 +449,21 @@ impl StagedScan {
         let mut bytes = 0;
         let mut rows = 0;
         let mut error = None;
-        let mut push = |index: usize, row: &serde_json::Value| {
+        let mut push = |index: usize, row: &[Cell<'_>]| {
             if rows == 0 {
                 check()?;
             }
-            let cells =
-                stored_cells(row, self.columns.len()).map_err(|e| format!("row {index}: {e}"))?;
+            let cells = padded(
+                row,
+                self.columns.len(),
+                &Cell::Json(serde_json::Value::Null),
+            )
+            .map_err(|e| format!("row {index}: {e}"))?;
             let mut output = builders.iter_mut();
             for (i, (col, cell)) in self.columns.iter().zip(cells).enumerate() {
-                let value = parse_cell(col, cell).map_err(|e| format!("row {index}: {e}"))?;
+                let value = cell
+                    .parse(col, self.selected[i])
+                    .map_err(|e| format!("row {index}: {e}"))?;
                 if matches!(&value, Value::Str(s) if s.as_bytes().contains(&0)) {
                     return Err(format!("row {index}: interior NUL in cell"));
                 }
@@ -377,7 +479,7 @@ impl StagedScan {
             }
             Ok(())
         };
-        visit_segment(payload, |i, row| {
+        visit_rows(payload, Vec::<Cell<'_>>::new(), |i, row| {
             push(i, row).inspect_err(|e| error = Some(e.clone()))
         })
         .map_err(|e| error.unwrap_or_else(|| format!("payload json: {e}")))?;
@@ -447,5 +549,36 @@ mod tests {
             [json!(1), json!(null), json!(null), json!(null)]
         );
         assert!(stored_cells(&short, 1).is_err());
+    }
+
+    #[test]
+    fn omitted_binary_has_no_decoded_buffer() {
+        let hex = "ff00aB".repeat(100);
+        assert_eq!(super::binary_bytes(&hex, false).unwrap().capacity(), 0);
+        assert_eq!(
+            super::binary_bytes(&hex, true).unwrap(),
+            [255, 0, 171].repeat(100)
+        );
+    }
+
+    #[test]
+    fn scan_reuses_row_slots_and_borrows_unescaped_text() {
+        let bytes = br#"[["alpha",1],["beta",2],["a\nb",3]]"#;
+        let mut slots = None;
+        let mut seen = Vec::new();
+        super::visit_rows(bytes, Vec::<super::Cell<'_>>::new(), |i, row| {
+            assert_eq!(*slots.get_or_insert(row.as_ptr()), row.as_ptr());
+            match &row[0] {
+                super::Cell::Borrowed(text) => {
+                    assert!(bytes.as_ptr_range().contains(&text.as_ptr()));
+                    seen.push(text.to_string());
+                }
+                super::Cell::Json(serde_json::Value::String(s)) if i == 2 => seen.push(s.clone()),
+                super::Cell::Json(_) => panic!("unexpected text representation"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["alpha", "beta", "a\nb"]);
     }
 }

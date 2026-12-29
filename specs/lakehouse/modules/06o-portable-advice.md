@@ -33,6 +33,10 @@ follow the [shared Arrow boundary](../RULES.md#shared-arrow-boundary).
 Anvai Lake I/O validates, projects and retains an ordered Arrow prefix.
 Malformed binary pairs in omitted columns still invalidate the segment.
 Reads and publication share the same iterator for positional padding.
+The shared decoder reuses row slots and borrows plain text during one
+segment. The [local four-role experiment](../../../scripts/perf/staged_readers_20261229/README.md)
+checks heap answers, grants and starting page residency. Its elapsed
+times describe local execution and supply no portable costing input.
 PostgreSQL selects visible segments and replays the temporary suffix
 after that prefix. The adapter shares published batch conversion.
 The host preserves staged type input semantics and strict published

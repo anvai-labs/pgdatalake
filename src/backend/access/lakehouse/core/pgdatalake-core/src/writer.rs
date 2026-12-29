@@ -601,7 +601,7 @@ fn parse_cells<'a>(
         .iter()
         .zip(cells)
         .map(|(col, cell)| {
-            Ok(match (parse_cell(col, cell)?, &col.ty) {
+            Ok(match (parse_cell(col, cell, true)?, &col.ty) {
                 (Value::Int64(n), IT::Date) => CellValue::Str(format_date_days(n)),
                 (Value::Int64(n), IT::Time) => CellValue::Str(format_time_us(n)),
                 (Value::Int64(n), IT::Timestamp | IT::Timestamptz) => CellValue::TimestampMicros(n),

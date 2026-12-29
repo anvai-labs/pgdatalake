@@ -10,6 +10,11 @@ projected batches up to the grant. PostgreSQL spools only the overflow.
 ANALYZE uses the decoded row count across both parts. The earlier
 tuplestore approach and its measurements below describe #784.
 
+The [next comparison](../../../scripts/perf/staged_readers_20261229/README.md)
+isolates row scratch reuse and text borrowing on the Arrow reader.
+It includes the earlier PR data, distinct workload definitions and
+remaining I/O limits. The projected scan still validates complete rows.
+
 ## Implementation status
 
 The findings below describe the pinned baseline. The following table

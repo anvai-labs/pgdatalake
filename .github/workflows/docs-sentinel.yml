@@ -65,6 +65,7 @@ jobs:
         if: github.event_name != 'push'
         run: |
           python3 -m unittest discover -s scripts/perf -p test_pinned_receipt.py -v
+          python3 -B -m unittest discover -s scripts/perf -p test_staged_readers.py -v
           python3 -m unittest discover -s scripts/perf -p test_native_result_audit.py -v
           python3 -m unittest discover -s scripts/perf -p test_rebaseline.py -v
           python3 -m unittest discover -s scripts/perf -p test_coalescing_geometry.py -v
