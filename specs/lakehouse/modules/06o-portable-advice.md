@@ -152,6 +152,15 @@ planning evidence, preferences or scheduling follows.
 
 [scope06o]: 06h-lake-io-frame.md#internal-ports
 
+**2026-12-29 · Reader versions and cancellation.** Keep the approved
+[ScanUnit version rule][v06o] separate from the 06l preferences
+and scan evidence. No host advertises execution. In the Rust tests,
+canceling a dispatched helper returns range capacity and leaves
+the shared handle alive until its last owner releases it. These
+checks change no host planning decisions or 08d gates.
+
+[v06o]: 06h-lake-io-frame.md#scanunit-execution-versions
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

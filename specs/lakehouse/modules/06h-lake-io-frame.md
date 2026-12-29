@@ -456,6 +456,11 @@ records are private.
 
 ## Superseded
 
+2026-12-29. Resolve the open version rule for ScanUnit execution.
+A codec can read a unit that its host cannot run. Require the exact
+version in both the qualified profile and the loaded executor.
+The announcement mechanism remains open.
+
 2026-12-28. The owner resumed the Reader part of Groups 3–5
 to verify the contract and ports before the split. The December 22
 hold still applies to Frame and to Python and ProximaDB adapters.
@@ -702,9 +707,63 @@ This covers pool startup and shutdown without file dispatch. Keep
 budgeted helpers disabled pending the 06m bounds, return of credit
 to the granting ledger and PostgreSQL integration tests.
 
+**2026-12-29 · Cancellation during a file open.** Start the pool,
+then drop the original read. In one case end the statement before
+dispatch. In another keep it through pool shutdown. Repeat the
+extra clone control. In each case hold the first range request at
+the test origin. The helper must borrow the shared handle and
+release its clone before cancellation returns to the caller.
+The cache entry must remain until the final release. The separate
+[partial grant test][g06h] checks pending opens and range
+charges with delivered output still held. Both tests keep the
+memory budget off.
+
+[g06h]: 06m-scan-helpers.md#file-opens-and-outstanding-helper-requests-s4c
+
 Whether a helper may exchange data with the instance cache is a question
 of reuse and not of credit. The instance client decides it and
 `CreditOwner` does not.
+
+### ScanUnit execution versions
+
+**2026-12-29 · Design approved.** To admit a request, require the
+exact ScanUnit version in two places for the same complete Reader
+profile. The [06a manifest][m06h] must record qualification for the
+pinned artifact. The loaded executor must support that version.
+
+Match target and architecture, binding, operation, catalog resolver,
+storage route, authorization mode, format and delete handling, and
+delivery together. Verify that the loaded executor belongs to the
+pinned artifact generation. A package and its binary can have
+different digests. The [switch checks][switch06h] still apply.
+
+Missing support on either side disables execution. Never infer a
+version from a range, a shared codec or a different profile. Never
+downgrade the request. Require the 06a matrix for each version.
+
+Check the host's requested profile and version before dispatch,
+grant callbacks, resolution or storage access. Refuse unsupported
+combinations at that point. Do not inspect the sealed claims to
+perform this check. For a supported request, verify the tag first,
+then require the authenticated version to match the request during
+decoding. All [six checks](#scanunit-v1) still precede delete and
+data reads. Existing recorded reads retain their grant order.
+
+In a future test, give the artifact and executor v1 on route A
+and v2 on route B. A request for v1 on A may proceed to the six
+checks. Swap only the executor's routes. Both sides still list
+v1 and A, but the same request must now fail. Also test missing
+support, a different loaded generation and a request for v2 on A.
+Require zero dispatches, grant callbacks and origin requests on
+each refusal at this stage. Even a matching pair must refuse a
+revoked grant. Synthetic profiles qualify no artifact and imply
+no v2 codec.
+
+This decision selects no wire format or discovery interface.
+No runtime advertises ScanUnit execution. The v1 record codec and
+the source kit establish no such support.
+
+[switch06h]: 06e-lake-io-transition.md#switch-checklist
 
 ### ScanUnit v1
 
@@ -1030,7 +1089,7 @@ Everything else stays frozen.
 **Prerequisites recorded in December.** The
 [Reader vectors](#reader-vectors) now cover bucket isolation,
 catalog location and stream format version.
-The executor and its version negotiation remain open.
+The executor and version negotiation remain unimplemented.
 
 * `scoped_data_authority` puts the bucket into the identity of the range
   cache. Preserve the two-bucket check when introducing `RangeLease`.
@@ -1040,7 +1099,8 @@ The executor and its version negotiation remain open.
 * An executor derives the tile boundaries from the limits in the unit. It
   also has to bind projection and evidence to the schema, which the record
   cannot do.
-* How a host announces the ScanUnit versions it executes is undecided.
+* Follow the [version rule](#scanunit-execution-versions). How a
+  host announces its supported versions remains undecided.
 * Keep the Rust location and format checks alongside the SQL fixture
   and embedded example when implementing the Authority port.
 

@@ -29,6 +29,14 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-29 UTC · The [ScanUnit version rule][version] requires
+the requested version on both the qualified artifact and the loaded
+executor for the same profile. This is a design decision only.
+The [helper tests][scope] now cancel a dispatched read and check
+cleanup. Budgeted helpers and ScanUnit execution remain disabled.
+
+[version]: modules/06h-lake-io-frame.md#scanunit-execution-versions
+
 2026-12-29 UTC · A [Reader helper test][scope] verifies which thread
 retires a shared statement handle when the pool or statement ends
 last. This covers idle workers only. Budgeted helpers stay off.
