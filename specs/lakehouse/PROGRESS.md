@@ -29,6 +29,12 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-29 UTC · A [Reader helper test][scope] verifies which thread
+retires a shared statement handle when the pool or statement ends
+last. This covers idle workers only. Budgeted helpers stay off.
+
+[scope]: modules/06h-lake-io-frame.md#internal-ports
+
 2026-12-29 UTC · The [Reader checks][rv] now compare the F2 record
 with a planned manifest inventory. Recorded Rust opens reject stale
 Arrow projections before delete reads. Cancellation during a delete

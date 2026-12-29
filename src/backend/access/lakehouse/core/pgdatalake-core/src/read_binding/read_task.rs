@@ -1207,6 +1207,81 @@ mod v3_position_tests {
     }
 
     #[test]
+    fn statement_handle_release_with_idle_scan_helpers() {
+        use crate::cache::BlockCache;
+        use crate::scan_helpers::{HelperPlan, Limits, ScanPool};
+        use std::thread;
+
+        enum Last {
+            Statement,
+            Pool,
+            OtherThread,
+        }
+
+        let caller = thread::current().id();
+        for last in [Last::Statement, Last::Pool, Last::OtherThread] {
+            let statement = crate::reuse::scope::implicit();
+            let read = worker_range_leader();
+            let ReadAuthority::Shared { handle, .. } = &read.authority else {
+                panic!("expected a shared statement handle");
+            };
+            let cache = BlockCache::new(32);
+            let scope = Arc::clone(&handle.scope_id);
+            let ended = Arc::clone(&handle.scope_guard.as_ref().unwrap().dropped_on);
+            cache.keep_bytes(handle, "key", b"abc", false);
+            let still_live = || {
+                assert_eq!(ended.get(), None);
+                assert_eq!(cache.scoped_entries(&scope), (1, 3));
+            };
+
+            // Start the real workers but grant no file opens.
+            let plan = HelperPlan::new(
+                &read,
+                vec![],
+                ReadTaskOptions::default(),
+                ReadCancellation::default(),
+            )
+            .unwrap();
+            let limits = Limits {
+                workers: 2,
+                batches: 2,
+                bytes: 1024,
+                execution_bytes: 0,
+                caller_bytes: 0,
+            };
+            let pool = ScanPool::start(plan, limits).unwrap();
+            assert_eq!(pool.work().batches, [0, 0]);
+            let expected = match last {
+                Last::Statement => {
+                    drop((read, pool));
+                    still_live();
+                    drop(statement);
+                    caller
+                }
+                Last::Pool => {
+                    drop((read, statement));
+                    still_live();
+                    drop(pool);
+                    caller
+                }
+                Last::OtherThread => {
+                    // Control: an escaped clone moves cleanup to its last owner.
+                    let escaped = Arc::clone(handle);
+                    drop((read, pool, statement));
+                    still_live();
+                    let worker = thread::spawn(move || drop(escaped));
+                    let id = worker.thread().id();
+                    worker.join().unwrap();
+                    assert_ne!(id, caller);
+                    id
+                }
+            };
+            assert_eq!(ended.get(), Some(&expected));
+            assert_eq!(cache.scoped_entries(&scope), (0, 0));
+        }
+    }
+
+    #[test]
     fn an_ordinary_read_lends_helpers_its_statement_handle_and_caches() {
         use crate::reuse::ranges::Host;
         use crate::storage::test_remote_opens;
