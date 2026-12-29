@@ -52,6 +52,25 @@ pub(crate) fn stored_cells(
     Ok(arr)
 }
 
+/// Decode hex text; `None` on odd length or a non-hex digit.
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((value(pair[0])? << 4) | value(pair[1])?))
+        .collect()
+}
+
 pub(crate) fn parse_cell<'a>(
     col: &Column,
     cell: &'a serde_json::Value,
@@ -113,17 +132,14 @@ pub(crate) fn parse_cell<'a>(
                     "write path: binary cell must be \\x-prefixed: {text:?}"
                 ))
             })?;
-            if !hex.is_ascii() || hex.len() % 2 != 0 {
+            if !hex.len().is_multiple_of(2) {
                 return Err(StorageError::Config(format!(
                     "write path: bad binary hex length: {text:?}"
                 )));
             }
-            let mut bytes = Vec::with_capacity(hex.len() / 2);
-            for i in (0..hex.len()).step_by(2) {
-                bytes.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| {
-                    StorageError::Config(format!("write path: bad binary hex: {text:?}"))
-                })?);
-            }
+            let bytes = decode_hex(hex).ok_or_else(|| {
+                StorageError::Config(format!("write path: bad binary hex: {text:?}"))
+            })?;
             Value::Bytes(bytes)
         }
         (ty, v) => {

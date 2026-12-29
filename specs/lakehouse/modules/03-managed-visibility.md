@@ -66,7 +66,9 @@ trailing values are null. Each field preserves its logical Iceberg type
 and any supplied field ID. Integers and floats keep wire precision.
 Date days and time microseconds use signed 64-bit values. Decimal and
 UUID spellings retain their original UTF-8 until type input. Binary and
-microsecond timestamp values remain typed.
+microsecond timestamp values remain typed. The reader and publisher use
+the same strict binary decoder. After the hex prefix each byte requires
+two ASCII hex digits. A sign is invalid even on an omitted column.
 
 The [PostgreSQL adapter](../../../src/backend/access/lakehouse/staged_store.c)
 includes residual inputs in the projection. Whole-row and bound reads

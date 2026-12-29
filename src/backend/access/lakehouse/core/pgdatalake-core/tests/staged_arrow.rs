@@ -156,3 +156,24 @@ fn wire_types_keep_precision_and_logical_identity() {
         )
         .is_err());
 }
+
+#[test]
+fn signed_hex_is_invalid_even_in_an_omitted_column() {
+    for keep in [false, true] {
+        for bad in ["+1", "00+1", "a", "0é0", " g", "-0"] {
+            let columns = serde_json::from_str(
+                r#"[{"name":"id","type":"long"},{"name":"b","type":"binary"}]"#,
+            )
+            .unwrap();
+            let mut store = StagedScan::new(columns, &[true, keep], 65536).unwrap();
+            let input = format!(r#"[[1,{{"b":"\\x4F"}}],[2,{{"b":"\\x{bad}"}}]]"#);
+            let error = store
+                .append(input.as_bytes(), |_| panic!(), || Ok(()))
+                .unwrap_err();
+            assert!(
+                error.contains("row 1:") && error.contains("bad binary hex"),
+                "{error}"
+            );
+        }
+    }
+}

@@ -258,7 +258,7 @@ ROLLBACK;
 
 -- Keep narrowing at delivery even when the entire batch has been validated.
 BEGIN;
-CREATE TABLE stg_narrow (k smallint, t time(3)) USING lakehouse;
+CREATE TABLE stg_narrow (k smallint, t time(3), b bytea) USING lakehouse;
 DO $narrow$
 DECLARE
     first_k smallint;
@@ -275,6 +275,15 @@ BEGIN
         PERFORM k FROM stg_narrow;
         RAISE EXCEPTION 'staged smallint overflow accepted';
     EXCEPTION WHEN numeric_value_out_of_range THEN
+        NULL;
+    END;
+    UPDATE lakehouse.lakehouse_delta_segments
+    SET payload = convert_to('[[1,null,{"b":"\\x41"}],[2,null,{"b":"\\x+1"}]]', 'UTF8')
+    WHERE relid = 'stg_narrow'::regclass;
+    BEGIN
+        PERFORM k FROM stg_narrow WHERE k > 0 LIMIT 1;
+        RAISE EXCEPTION 'staged projection accepted a signed hex pair';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
         NULL;
     END;
 END

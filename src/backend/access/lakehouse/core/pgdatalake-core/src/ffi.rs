@@ -3134,7 +3134,7 @@ pub unsafe extern "C" fn pg_datalake_write_pending_rows(ws: *const WriteSession)
     }
 }
 
-use crate::staged::visit_segment;
+use crate::staged::{decode_hex, visit_segment};
 
 /// An ordered member of a marker. Only commit drains the final tail. The
 /// caller ends a batch when it has `batch_files` files
@@ -3252,25 +3252,6 @@ unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
         .to_str()
         .ok()
         .map(std::borrow::ToOwned::to_owned)
-}
-
-/// Decode hex text; `None` on odd length or a non-hex digit.
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let value = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    };
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| Some((value(pair[0])? << 4) | value(pair[1])?))
-        .collect()
 }
 
 /// Spec 15 §4.3.1 rule 2: name the LEDGER this session publishes for, before
