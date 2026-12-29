@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -15,11 +16,17 @@ def trino_command(statement):
     return [sys.executable, str(Path(__file__).resolve()), "--", statement]
 
 
+_ESCAPES = str.maketrans({"\\": r"\\", "\t": r"\t", "\n": r"\n", "\r": r"\r",
+                          "\b": r"\b", "\f": r"\f", "\0": r"\0"})
+
+
 def cell(value):
-    # The fixtures consume scalar fields and tab-separated rows.
+    # Keep an explicit NULL for the integer reference decoder.
     if value is None:
         return "NULL"
-    return str(value).lower() if isinstance(value, bool) else str(value)
+    if isinstance(value, bool):
+        return str(value).lower()
+    return str(value).translate(_ESCAPES)
 
 
 def coordinator():
@@ -37,13 +44,44 @@ def coordinator():
     return host, url.port or (443 if url.scheme == "https" else 80), url.scheme
 
 
+# Simple fixture DDL/DML and queries, without procedural blocks. Match
+# quoted spans and comments before looking for statement terminators.
+# Trino doubles quotes and treats backslashes as ordinary characters.
+_TOKEN = re.compile(
+    r"""--[^\r\n]*|/\*.*?\*/|\$\$.*?\$\$|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`"""
+    r"""|/\*|\$\$|\S""", re.DOTALL,
+)
+
+
+def statements(batch):
+    start = None
+    for match in _TOKEN.finditer(batch):
+        token = match.group()
+        if token in ("/*", "$$", "'", '"', "`"):
+            raise ValueError("unterminated Trino fixture comment or quote")
+        if token.startswith(("--", "/*")):
+            continue
+        if token == ";":
+            if start is not None:
+                yield batch[start:match.start()].rstrip()
+                start = None
+        elif start is None:
+            start = match.start()
+    if start is not None:
+        yield batch[start:].rstrip()
+
+
 def trino(statement, *, session=None, timeout=90):
     # Import lazily. Other fixtures use the catalog helpers without Trino.
     from requests import Session
     from requests.utils import default_headers
-    from sqlparse import split
     from trino.dbapi import connect
 
+    # Validate the entire batch before the first write. In autocommit
+    # mode the driver would lose the transaction ID after START.
+    queries = list(statements(statement))
+    if any(re.match(r"(?i)(START|BEGIN|COMMIT|ROLLBACK)\b", query) for query in queries):
+        raise ValueError("Trino fixtures support autocommit statements only")
     host, port, scheme = coordinator()
     if not hasattr(_local, "http"):
         _local.http = Session()
@@ -57,7 +95,7 @@ def trino(statement, *, session=None, timeout=90):
         max_attempts=1, request_timeout=timeout, legacy_primitive_types=True,
     )
     lines = []
-    for query in split(statement, strip_semicolon=True):
+    for query in queries:
         # The driver copies optional Trino headers onto the HTTP session
         # when it creates a cursor. Rebuild them from the logical session
         # even when a header (e.g. a deallocated plan) is now absent.
@@ -70,7 +108,7 @@ def trino(statement, *, session=None, timeout=90):
                 lines.extend("\t".join(map(cell, row)) for row in rows)
         finally:
             cursor.close()
-    return "\n".join(lines).strip()
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

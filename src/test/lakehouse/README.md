@@ -57,7 +57,7 @@ optional. Include the published port unless it is 80 for HTTP or 443
 for HTTPS. The driver runs on the host.
 
 ```sh
-python3 -m pip install trino==0.336.0 sqlparse==0.5.5 psycopg2-binary==2.9.9
+python3 -m pip install trino==0.336.0 psycopg2-binary==2.9.9
 fixtures=src/test/lakehouse/fixtures
 # Fork or stock, with the PyArrow and Avro packages from CI
 python3 "$fixtures/fixture_suite.py" pushdown
@@ -65,6 +65,13 @@ python3 "$fixtures/fixture_suite.py" pushdown
 python3 "$fixtures/fixture_suite.py" planner
 python3 "$fixtures/fixture_suite.py" counters
 ```
+
+The Trino helper accepts simple autocommit DDL, DML and queries, including
+semicolon-separated batches with comments and quoted strings. Keep one
+logical session per batch. Explicit transaction control is rejected before
+dispatch. Use a separate driver transaction for tests of transaction control.
+The fixture text format escapes embedded tabs, line endings and backslashes
+and uses `NULL` for missing scalar values.
 
 The original scripts still work independently. For example, run
 `python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py` for the

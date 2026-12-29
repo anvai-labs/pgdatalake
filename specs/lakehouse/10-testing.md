@@ -206,7 +206,10 @@ origin, preserving its scheme and port. Pool HTTP connections per thread.
 Each call starts with independent session properties and drains every
 statement in order. Rebuild request headers for each statement so that
 a prepared statement survives only in its batch and only until it is
-deallocated. Never replay a write after an ambiguous result.
+deallocated. Support simple autocommit batches only. Split outside
+quotes and comments, reject explicit transaction control before sending
+the batch, and escape TSV delimiters in scalar results. Never replay a
+write after an ambiguous result.
 
 The publication lane shares one immutable 5,000-row table between sizing
 and ANALYZE. The reader lane shares a 2,000-row table between cache and

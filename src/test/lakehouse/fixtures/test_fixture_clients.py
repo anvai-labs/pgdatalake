@@ -52,6 +52,24 @@ class FixtureClients(unittest.TestCase):
         with self.assertRaisesRegex(TrinoUserError, "DIVISION_BY_ZERO"):
             trino("SELECT 1; SELECT 1 / 0; SELECT 2")
 
+    def test_autocommit_only(self):
+        for action in ("-- test\n START/**/TRANSACTION", "commit", "/* plan */ ROLLBACK"):
+            with self.subTest(action=action), patch("requests.Session.send") as send:
+                with self.assertRaisesRegex(ValueError, "autocommit"):
+                    trino(f"SELECT 1; {action}; INSERT INTO t VALUES 42")
+                send.assert_not_called()
+
+    def test_tsv(self):
+        self.assertEqual(trino("SELECT '', ' ', ''"), "\t \t")
+        self.assertEqual(trino("SELECT 'a'||chr(9)||'b'||chr(10)||'c'||chr(92)||'d'||chr(13)||"
+                               "'e'||chr(8)||'f'||chr(0)||'g'||chr(12)||'h', 42"),
+                         r"a\tb\nc\\d\re\bf\0g\fh" + "\t42")
+
+    def test_statement_boundaries(self):
+        self.assertEqual(trino("SELECT 'a;b'; -- comment;\n SELECT 2; /* tail; */"), "a;b\n2")
+        self.assertEqual(trino("""SELECT 'a'';b' AS "semi;colon"; ; /* ; */ SELECT 3"""), "a';b\n3")
+        self.assertEqual(trino(r"SELECT 'end\'; SELECT 'next'"), "end\\\\\nnext")
+
     def test_prepared_statements_are_local_to_one_batch(self):
         self.assertEqual(trino("PREPARE local_plan FROM SELECT 42; EXECUTE local_plan"), "42")
         with self.assertRaisesRegex(TrinoUserError, "NOT_FOUND"):
