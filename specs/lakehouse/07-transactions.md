@@ -146,9 +146,13 @@ object, an object above that window limit, or a declined window uses
 the single-object read with the same length check. An independent
 attempt-local store of at most 256 objects and 8 MiB of body capacity
 plus path bytes supplies rewrite and optional merge reads. A miss there
-uses the original read path. Merge timeouts can still leave a manifest
-for a later commit. These bounds exclude the decoded scan plan, ordered
-manifest list and the single object being processed.
+uses the original read path. Rewrite and required append recount check
+the exact declared length before decoding, including after a cache miss.
+Optional merge and retirement leave a manifest in place if the length
+differs or a read times out. Length checks assume immutable object names
+and cannot detect a same-length replacement. These bounds exclude the
+decoded scan plan, ordered manifest list and the single object being
+processed.
 
 A full-path hash index locates each transaction's tombstone file. The
 ordered file vector still defines rewrite order. A rollback removes

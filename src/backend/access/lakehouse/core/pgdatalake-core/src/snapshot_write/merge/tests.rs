@@ -1371,3 +1371,76 @@ fn overwrite_requires_complete_answers_even_for_untouched_files() {
         );
     }
 }
+
+/// An object too large to retain has to be read again for rewrite.
+/// Even a decodable Avro body can be missing a live survivor.
+#[test]
+fn manifest_length_on_overwrite_reread() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    t.commit(&["gone", "survivor"], &[]);
+    let deleted = vec![DeletedDataFile {
+        file_path: t.path("gone"),
+        record_count: 1,
+        file_size_in_bytes: 100,
+    }];
+    let mut walk =
+        crate::snapshot_write::Overwrite::plan(&t.md, &t.io, None, &deleted, false).unwrap();
+    walk.bodies = crate::snapshot_write::overwrite::Bodies::default();
+    let item = &walk.list[0];
+    let shorter = build_manifest_bytes_entries(&t.entries(item)[..1]).unwrap();
+    assert!((shorter.len() as i64) < item.manifest_length);
+    std::fs::write(t.dir.path().join(t.key(&item.manifest_path)), shorter).unwrap();
+    let outcome = write_table_snapshot(
+        &t.io,
+        &t.location,
+        &[],
+        SnapshotParams {
+            snapshot_id: 77,
+            timestamp_ms: 1,
+            parent_snapshot_id: t.md.current_snapshot_id,
+            last_sequence_number: t.md.last_sequence_number,
+            schema_id: Some(0),
+            partition_spec_id: 0,
+            carried_manifests: Vec::new(),
+            deleted_files: deleted.clone(),
+        },
+        &t.md,
+        None,
+        Some(walk),
+    );
+    assert!(
+        matches!(outcome, Err(StorageError::Decode(_))),
+        "accepted a shorter rewrite input"
+    );
+}
+
+#[test]
+fn manifest_length_on_optional_merge_hits_and_misses() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    t.commit(&["a"], &[]);
+    let mut list = t.list();
+    let walk = crate::snapshot_write::Overwrite::plan(&t.md, &t.io, None, &[], false).unwrap();
+    let mut target = later(&t, t.md.current_schema().unwrap());
+    list[0].manifest_length += 1;
+    for bodies in [None, Some(&walk.bodies)] {
+        target.bodies = bodies;
+        let answers = target
+            .read(&t.io, &list, &[0], soon(), |_, _| true)
+            .unwrap();
+        assert_eq!(answers, [None]);
+    }
+}
+
+#[test]
+fn manifest_length_on_required_append_recount() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    t.commit(&["a"], &[]);
+    let mut list = t.list();
+    list[0].manifest_length += 1;
+    list[0].added_rows_count = None;
+    t.install(&list, 2);
+    assert!(
+        t.try_commit(&["b"], &[]).is_err(),
+        "accepted a short recount input"
+    );
+}

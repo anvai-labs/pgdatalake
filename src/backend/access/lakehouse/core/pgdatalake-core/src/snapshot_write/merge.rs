@@ -136,6 +136,11 @@ impl Target<'_> {
         end: Instant,
         decode: impl Fn(&[u8], &ManifestListEntry) -> T,
     ) -> Result<Vec<Option<T>>, StorageError> {
+        let complete = |bytes: &[u8], item: &ManifestListEntry| {
+            super::checked_manifest_body(bytes, item)
+                .ok()
+                .map(|body| decode(body, item))
+        };
         let mut answers: Vec<_> = indices.iter().map(|_| None).collect();
         let mut slots = Vec::new();
         let mut objects = Vec::new();
@@ -148,9 +153,7 @@ impl Target<'_> {
                 continue;
             };
             if let Some(bytes) = self.bodies.and_then(|b| b.get(&item.manifest_path)) {
-                if bytes.len() as u64 <= object.1 {
-                    answers[slot] = Some(decode(bytes, item));
-                }
+                answers[slot] = complete(bytes, item);
             } else {
                 slots.push(slot);
                 objects.push(object);
@@ -159,10 +162,10 @@ impl Target<'_> {
         if !objects.is_empty() {
             let left = end.saturating_duration_since(Instant::now());
             let fetched = io.read_many(&objects, READ_WIDTH, left, |n, bytes| {
-                decode(&bytes, &carried[indices[slots[n]]])
+                complete(&bytes, &carried[indices[slots[n]]])
             })?;
             for (slot, answer) in slots.into_iter().zip(fetched) {
-                answers[slot] = answer;
+                answers[slot] = answer.flatten();
             }
         }
         Ok(answers)

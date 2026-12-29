@@ -24,6 +24,23 @@ use crate::manifest::encode::{
 };
 use crate::storage::{StorageError, StorageIo};
 
+/// The initial walk can fill its byte budget before a later rewrite,
+/// recount or merge. Check the declaration again at the point of use.
+/// A valid Avro document can still be shorter than the listed object.
+fn checked_manifest_body<'a>(
+    bytes: &'a [u8],
+    item: &crate::manifest::ManifestListEntry,
+) -> Result<&'a [u8], StorageError> {
+    if bytes.is_empty() || usize::try_from(item.manifest_length) != Ok(bytes.len()) {
+        return Err(StorageError::Decode(format!(
+            "manifest length mismatch: expected {} bytes, read {}",
+            item.manifest_length,
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Manifest REWRITE for overwrite commits (M2 slice 28): flip every entry
 /// whose path is in `deleted_paths` to DELETED (identity preserved) and
 /// survivors to EXISTING. Returns the new manifest bytes plus
@@ -343,7 +360,7 @@ fn write_snapshot_impl(
                 &fetched
             };
             let (mut entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
-                bytes,
+                checked_manifest_body(bytes, &mle)?,
                 &mle,
                 &PartitionSpec {
                     spec_id: mle.partition_spec_id,
@@ -450,7 +467,7 @@ fn write_snapshot_impl(
             })?;
             let counted = io
                 .get_bytes(&keyed(rel.to_string()))
-                .and_then(|bytes| count_manifest_bytes(&bytes))
+                .and_then(|bytes| count_manifest_bytes(checked_manifest_body(&bytes, mle)?))
                 .map_err(|e| {
                     StorageError::Config(format!(
                         "append commit: cannot count carried manifest {}: {e}",

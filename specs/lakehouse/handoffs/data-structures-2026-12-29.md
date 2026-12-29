@@ -42,6 +42,7 @@ follows from them.
 | --- | --- | --- |
 | Retention | A later bad length or count succeeded. The first new order test reported `accepted content, bad_first=true`. | Both orders refuse incompatible spec, content, adding snapshot, explicit sequence, length or per-status overcount. Missing legacy counts and undercounts remain accepted. |
 | Overwrite | `left: 5, right: 3` whole GETs for one overwrite. A merge with the originals moved failed with `NotFound`. A three-manifest walk reported `(4, 0)` whole and stream GETs. | Three whole reads including fresh metadata in the first case. The three-manifest walk reads a list and three bounded streams. A mixed hit/miss merge preserves order. Missing, short and oversized required inputs fail. |
+| Manifest rereads | A shorter valid Avro object produced `accepted a shorter rewrite input` and `accepted a short recount input`. Optional merge returned `[Some(true)]` instead of `[None]`. | All 47 snapshot writer tests pass. A required length mismatch fails before decoding. Optional merge skips it on both hits and misses. Same-length changes still rely on object immutability. |
 | Equality | `left: 101, right: 1` hidden-field bindings. | One layout binding. Differential tests cover NULL, signed zero, NaN, duplicate keys, strings, bytes and distinct numeric types. |
 | Managed selection | 8,256 ID visits for prefixes of 128 IDs. | At most 256 visits. A reordered independent head remains valid and a non-monotone ancestor is refused after selection. |
 | Staging | The savepoint check returned `reclaimed = f`. A payload with bytes after an embedded NUL produced `staged scan accepted a truncated last payload`. | The parent row survives nested release and repeated abort. An invalid last segment fails before a LIMIT can return a row. The original DDL diagnostic is preserved. |
@@ -63,6 +64,8 @@ describe the ownership and failure rules. The [scan ledger](../modules/06o-porta
 records the unchanged planning boundary.
 
 ### Local verification
+
+The suite counts below precede the three additional manifest reread tests.
 
 | Test configuration | Result |
 | --- | --- |

@@ -34,7 +34,9 @@ The [reuse rules](../23-reader-reuse.md#bounded-reuse-and-release-acknowledgment
 describe their lifetimes. PostgreSQL spools the decoded
 [staged overlay](03-managed-visibility.md#statement-and-transaction-storage-2026-12-29)
 under work_mem. Its local count serves ANALYZE only. A spill does not
-supply a cost estimate or a planning fact.
+supply a cost estimate or a planning fact. The
+[manifest length check](../07-transactions.md) applies again when the
+writer rereads a body. It supplies no new read-planning evidence.
 These are execution checks scoped to their existing owner. The
 [06l evidence input](06l-scan-controls.md#scan-evidence) and
 [08d gates](08d-join-cardinality.md#implementation-gates) still require
