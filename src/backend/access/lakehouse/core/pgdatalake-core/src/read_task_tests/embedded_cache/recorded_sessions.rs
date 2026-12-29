@@ -39,6 +39,80 @@ fn consume_all(
     Ok(())
 }
 
+// Change only the live grant, keeping the record and enrollment fixed.
+// The two observed manifest requests anchor the check on both routes,
+// which need different numbers of callbacks to resolve the table.
+#[test]
+fn a_grant_lost_after_the_manifest_walk_stops_before_delete_io() {
+    for rest in [false, true] {
+        let f = verified_fixture(rest, 1 << 20);
+        let pool = f.admission.as_ref().unwrap();
+        for warm in [false, true] {
+            for changed in [false, true] {
+                let before = f.origin.mark();
+                let cache = f.cache.stats();
+                let mut checked = false;
+                let authorize = || {
+                    let calls = f.origin.since(before);
+                    let seen = |path: &str| calls.iter().any(|r| r.path == path);
+                    if !seen(DATA_MANIFEST) || !seen(DELETE_MANIFEST) {
+                        return grant(true);
+                    }
+                    checked = true;
+                    if changed {
+                        Ok(RunAccess::Direct {
+                            generation: f.generation + 1,
+                        })
+                    } else {
+                        grant(false)
+                    }
+                };
+                let error = f
+                    .with_stream(
+                        f.key,
+                        &f.token,
+                        &S3RequestMeter::default(),
+                        authorize,
+                        |_| panic!("opened a stream after losing the grant"),
+                    )
+                    .unwrap_err();
+                assert!(checked);
+                if changed {
+                    assert!(matches!(error, VisibleReadError::BindingChanged(_)));
+                } else {
+                    assert!(matches!(error, VisibleReadError::PermissionDenied(_)));
+                }
+                let calls = f.origin.since(before);
+                assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
+                for r in &calls {
+                    assert!(
+                        !r.path.ends_with(".parquet"),
+                        "unexpected {} {}",
+                        r.method,
+                        r.path
+                    );
+                }
+                for path in [DATA_MANIFEST, DELETE_MANIFEST] {
+                    let mut reads = calls.iter().filter(|r| r.path == path);
+                    let read = reads.next().unwrap();
+                    assert!(reads.next().is_none());
+                    assert_eq!(read.method, Method::Get);
+                    assert_eq!(read.if_match.is_some(), warm);
+                    assert_eq!(read.byte_range, warm.then_some((0, Some(0))));
+                    assert_eq!(read.status, if warm { 206 } else { 200 });
+                }
+                assert_eq!(pool.active_streams(), 0);
+                assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+                let after = f.cache.stats();
+                assert_eq!((after.fills, after.hits), (cache.fills, cache.hits));
+            }
+            // A fresh grant reads the delete and both files. The first
+            // successful open also supplies the warm inventory.
+            f.check(warm);
+        }
+    }
+}
+
 // Two storage identities share the host budget and immutable publication.
 // Keep separate live grants and meters even when both read the same offsets.
 #[test]

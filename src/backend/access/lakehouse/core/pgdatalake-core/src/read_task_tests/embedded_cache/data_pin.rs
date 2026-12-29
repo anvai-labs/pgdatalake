@@ -231,7 +231,9 @@ fn recorded_data_pin_refuses_rebound_enrollment_and_anonymous_routes() {
     assert!(f.read().is_err());
     f.generation -= 1;
     f.route.clear();
-    assert!(f.read().is_err());
+    let before = f.origin.mark();
+    assert!(matches!(f.read(), Err(VisibleReadError::Unsupported(_))));
+    assert_eq!(f.origin.mark(), before);
 }
 
 #[test]

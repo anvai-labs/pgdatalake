@@ -29,6 +29,11 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-29 UTC · The [recorded Reader][rv] checks the storage
+route for a supplied S3 validator map before resolution. Direct
+and REST controls cover grant loss between manifest and delete
+reads. ScanUnit execution and host qualification remain open.
+
 2026-12-29 UTC · The [Reader vectors][rv] now check ScanUnit
 boundaries against the portable file planner. On both recorded Rust
 routes, canceling a second file leaves the first Arrow slice charged.

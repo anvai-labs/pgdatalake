@@ -866,6 +866,24 @@ F1 C Stream delivery, remaining fixture files, capability negotiation,
 F2 execution, port coverage and the isolated build remain open. Follow
 the [group exits](#revised-delivery-order) before extraction.
 
+**2026-12-29 · Recorded Rust admission.** The existing v1
+[validator checks](../23-reader-reuse.md#recorded-s3-data-validators)
+apply to a supplied map with or without a separate limits policy.
+Check that incompatible routes reach neither the metadata resolver
+nor the directory callback. A denied grant still wins on this
+interface. New profiles still need a separate capability check
+before grant callbacks.
+
+With a compatible route, change the live grant after the loopback
+origin sees both manifest requests. Test revocation and a new grant
+generation on direct and REST reads, first with cold manifests and
+then with conditional one-byte probes. Require `PermissionDenied` and
+`BindingChanged` respectively, no delete or data file requests, no
+delivered stream and no outstanding stream or output charge. A fresh
+authorized open must load the delete and return all five keys.
+These checks exercise recorded runs. They leave the ScanUnit executor
+and host capability advertisement open.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the
