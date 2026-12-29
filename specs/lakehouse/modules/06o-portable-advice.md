@@ -26,6 +26,13 @@ Page-skipping checks reuse heap results for each predicate and deletion
 case. Query counts and elapsed times describe test execution only.
 The 06l evidence and 08d gates remain unchanged.
 
+## 2026-12-29 · Capture-bound row security
+
+[03c](03c-managed-rls.md) keeps eligibility, policy evaluation and
+aggregate decisions in PostgreSQL. Reuse existing typed batches and
+conversion. No change to portable evidence, preferences, 08d gates or
+other consumers. Physical row counts cannot answer protected queries.
+
 ## 2026-12-29 · PostgreSQL staged scan checks
 
 [Projected batches](03-managed-visibility.md#projected-staged-batches-2026-12-29)

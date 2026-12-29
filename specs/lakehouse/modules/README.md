@@ -13,6 +13,7 @@ Start with the module you are implementing and [the shared contracts](00-integra
 | Published scan cost and latency | [02e-read-window-policy](02e-read-window-policy.md) | Reader decision boundaries and offline evidence | Pinned per-action measurements, hard budgets and the cost–latency frontier |
 | TPC-DS query planning and scan cost | [08c-tpcds-hotspots](08c-tpcds-hotspots.md) | PostgreSQL rewrite and path costing, shared reader geometry | Cross-engine EXPLAINs, matched-result controls and per-cohort SF1 ranks |
 | Managed PostgreSQL visibility | [03-managed-visibility](03-managed-visibility.md) | TableAM read/transaction capture, local ledger schema and managed COUNT | Managed base + overlay evaluated against a fake pinned view |
+| Capture-bound row security | [03c-managed-rls](03c-managed-rls.md) | PostgreSQL admission and executor policy checks | Serial invoker read and count against a matching heap |
 | Staged publication | [04-staged-publisher](04-staged-publisher.md) | Publisher worker, durable claims and receipt transitions | [Lost-reply recovery](04a-publisher-recovery.md) with deterministic ledger and catalog checkpoints |
 | Direct Iceberg mutations | [05-iceberg-mutations](05-iceberg-mutations.md) | Rust writer and snapshot assembly, direct COW orchestration | Delete-safe rewrite or explicit decline with an independent oracle |
 | SQL and stock FDW package | [06-sql-and-packaging](06-sql-and-packaging.md) | FDW planner/executor, SQL diagnostics, extension install/build packaging | Stock PostgreSQL read package and fork ABI/install smoke |

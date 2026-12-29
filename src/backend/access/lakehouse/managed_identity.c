@@ -24,6 +24,7 @@
 #include "postgres.h"
 
 #include "access/parallel.h"
+#include "access/xact.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/pathnodes.h"
@@ -385,6 +386,45 @@ lakehouse_effective_role(Oid relid)
 	Oid			checked = lakehouse_checked_role_for_rel(relid);
 
 	return OidIsValid(checked) ? checked : GetUserId();
+}
+
+/*
+ * 03c: a TableAM callback by itself proves neither a user SELECT nor that
+ * the executor will apply policy quals.  Accept only a direct, single RTE
+ * core SeqScan (optionally below an ordinary aggregate), running in the
+ * very estate whose invoker passed ExecCheckPermissions.  Do not borrow
+ * the outer frame during nested executor startup.
+ */
+bool
+lakehouse_direct_invoker_scan(Oid relid)
+{
+	LakehouseIdentityFrame *frame;
+	PlannedStmt *stmt;
+	Plan	   *plan;
+	RangeTblEntry *rte;
+
+	if (starting_pstmt != NULL || executing_estate == NULL || IsInParallelMode())
+		return false;
+	frame = lakehouse_identity_frame_for(executing_estate);
+	if (frame == NULL || frame->invoker != GetUserId() ||
+		frame->nroles != 1 || frame->roles[0].relid != relid ||
+		OidIsValid(frame->roles[0].role))
+		return false;
+
+	stmt = executing_estate->es_plannedstmt;
+	if (stmt->commandType != CMD_SELECT || stmt->parallelModeNeeded ||
+		stmt->hasModifyingCTE || stmt->rowMarks || stmt->subplans ||
+		stmt->appendRelations || list_length(stmt->rtable) != 1)
+		return false;
+	plan = stmt->planTree;
+	if (IsA(plan, Agg))
+		plan = outerPlan(plan);
+	if (!plan || !IsA(plan, SeqScan) || plan->parallel_aware ||
+		((SeqScan *) plan)->scan.scanrelid != 1)
+		return false;
+	rte = rt_fetch(1, stmt->rtable);
+	return rte->rtekind == RTE_RELATION && rte->relid == relid &&
+		rte->perminfoindex == 1 && !rte->inh && !rte->tablesample;
 }
 
 void
