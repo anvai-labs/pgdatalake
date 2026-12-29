@@ -183,9 +183,10 @@ class LakeReaderTests(unittest.TestCase):
         table.scan.return_value.to_arrow.return_value = rows
         catalog = mock.Mock()
         catalog.load_table.return_value = table
+        file_io = mock.Mock(name="file_io")
         stubs = {"pyiceberg": mock.Mock(__path__=[]),
                  "pyiceberg.catalog": mock.Mock(load_catalog=mock.Mock(return_value=catalog)),
-                 "pyiceberg.io": mock.Mock(load_file_io=mock.Mock(return_value=None))}
+                 "pyiceberg.io": mock.Mock(load_file_io=mock.Mock(return_value=file_io))}
         properties = {"type": "rest", "s3.access-key-id": "GKasked",
                       "s3.secret-access-key": "asked-on-the-input"}
         request = json.dumps({"properties": properties, "tables": ["t0"]})
@@ -194,16 +195,20 @@ class LakeReaderTests(unittest.TestCase):
                     mock.patch("sys.stdin", io.StringIO(request)), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 code = mixed_run.main([mode])
+                # the reader opens the catalog and the files with what it was
+                # asked, and the table reads through those files
+                self.assertEqual(stubs["pyiceberg.catalog"].load_catalog.call_args,
+                                 mock.call("mixrun", **properties))
+                given = stubs["pyiceberg.io"].load_file_io.call_args.args[0]
+                self.assertEqual(given, {"s3.access-key-id": "GKasked",
+                                         "s3.secret-access-key": "asked-on-the-input",
+                                         "s3.region": "us-east-1",
+                                         "py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO"})
+                self.assertIs(table.io, file_io)
             side = json.loads(out.getvalue())["t0"]
             expected = {"manifests": 0, "manifest_bytes": 0, **more}
             self.assertEqual((code, {name: side[name] for name in expected}),
                              (0, expected))
-            # the reader opens the catalog and the files with what it was asked
-            self.assertEqual(stubs["pyiceberg.catalog"].load_catalog.call_args,
-                             mock.call("mixrun", **properties))
-            given = stubs["pyiceberg.io"].load_file_io.call_args.args[0]
-            self.assertEqual((given.get("s3.access-key-id"), given.get("s3.secret-access-key")),
-                             ("GKasked", "asked-on-the-input"))
 
     def test_a_read_that_did_not_answer_says_nothing_of_the_key(self):
         # the message of such a read is written into the run's record
