@@ -67,8 +67,11 @@ then ERROR. Tokens live only in backend-local memory (never in shared memory).
 - Row/column security on external tables: v1 OFF (`CREATE FOREIGN TABLE … RLS`
   → warning "evaluated in Postgres after fetch — do not rely for data
   exfiltration protection across tenants"). Column grants work (projection
-  respects ACLs). Row-level security on managed tables: works (enforced in
-  AM scan, rows filtered before slot return).
+  respects ACLs).
+- PostgreSQL evaluates row policies in the executor. For capture-bound
+  managed reads with row security, the [03c contract](modules/03c-managed-rls.md)
+  requires explicit eligibility and defaults to refusal. No file or ledger count
+  may answer a protected query.
 - Superuser-only operations: catalog create/drop, credential resolution changes,
   maintenance force flags.
 
@@ -239,3 +242,10 @@ a scan that reads through the instance cache meets the refusal of a data file,
 but only the age is a bound to rely on. This one is an access decision, so an
 ordinary role cannot make it
 ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
+
+## Superseded · 2026-12-29
+
+The original managed-table description said the access method applied
+row security before returning slots. That was too broad for capture-bound
+scans and placed policy evaluation in the wrong layer. Module 03c limits
+the proposed path to core executor enforcement.

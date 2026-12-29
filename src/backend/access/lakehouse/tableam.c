@@ -1568,6 +1568,7 @@ static const char *lakehouse_relopt_keys[] = {
 	"parquet_row_group_size", "parquet_row_group_rows",
 	"parquet_bloom_columns", "parquet_bloom_fpp",
 	LAKEHOUSE_PUBLISH_MAX_DELAY, LAKEHOUSE_PUBLISH_TARGET_BYTES,
+	"managed_rls",
 };
 #define LAKEHOUSE_NUM_RELOPTS lengthof(lakehouse_relopt_keys)
 
@@ -1631,7 +1632,8 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 			{
 				if (strcmp(key, lakehouse_relopt_keys[k]) == 0)
 				{
-					if (validate && lakehouse_write_option(key, val, NULL) &&
+					if (validate && (strcmp(key, "managed_rls") == 0 ||
+									 lakehouse_write_option(key, val, NULL)) &&
 						values[k] != NULL)
 						ereport(ERROR,
 								(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1646,13 +1648,19 @@ lakehouse_relation_reloptions(Datum reloptions, bool validate)
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						 errmsg("lakehouse: unrecognized option \"%s\"", key),
 						 errhint("Known options: table, endpoint, warehouse, "
-								 "s3_endpoint, write_mode, auto_publish, "
+								 "s3_endpoint, write_mode, auto_publish, managed_rls, "
 								 "target_file_size, parquet_compression, "
 								 "parquet_row_group_size, parquet_row_group_rows, "
 								 "parquet_bloom_columns, parquet_bloom_fpp, "
 								 "publish_max_delay, publish_target_bytes "
 								 "(credentials come from the attach row or "
 								 "secure settings, never table options).")));
+
+			if (validate && strcmp(key, "managed_rls") == 0 &&
+				strcmp(val, "on") != 0 && strcmp(val, "off") != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("lakehouse: managed_rls must be on or off")));
 
 			/*
 			 * auto_publish's value is validated here, at SET time, so a typo
@@ -2982,6 +2990,9 @@ typedef struct ManagedReadAdmission
 } ManagedReadAdmission;
 
 static bool managed_v3_tombstone = false;
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
+static bool managed_rls = false;
+#endif
 
 typedef struct LakehouseTableScanDescData
 {
@@ -3415,6 +3426,36 @@ lakehouse_scan_release(void *arg)
 	lakehouse_delta_release(scan->delta);
 }
 
+/*
+ * Recheck both controls at scan start, before admitting an origin. Never
+ * widen admission for exempt roles, custom scans or metadata-only counts.
+ * Stock servers have no managed table reloptions and retain the refusal.
+ */
+static bool
+lakehouse_bound_scan_allowed(Relation rel, uint32 flags)
+{
+	Oid			relid = RelationGetRelid(rel);
+	int			rls = check_enable_rls(relid, lakehouse_effective_role(relid), false);
+
+	if (rls == RLS_NONE)
+		return true;
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
+	if (managed_rls && rls == RLS_ENABLED && rel->rd_rel->relforcerowsecurity &&
+		(flags & SO_TYPE_SEQSCAN) && lakehouse_direct_invoker_scan(relid))
+	{
+		Datum		options;
+
+		if (lakehouse_stored_reloptions(relid, &options))
+		{
+			const char *value = lakehouse_reloptions_option(options, "managed_rls");
+
+			return value && strcmp(value, "on") == 0;
+		}
+	}
+#endif
+	return false;
+}
+
 /* `leader_attach_cid` is for a plan importer, a parallel worker, alone. */
 static TableScanDesc
 lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
@@ -3507,7 +3548,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support inheritance scans")));
-			if (check_enable_rls(RelationGetRelid(rel), lakehouse_effective_role(RelationGetRelid(rel)), false) != RLS_NONE)
+			if (!lakehouse_bound_scan_allowed(rel, flags))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support row-level security scans")));
@@ -8217,6 +8258,13 @@ _PG_init(void)
 							 "Permit one local tombstone at a certified managed v3 anchor.",
 							 NULL, &managed_v3_tombstone, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
+
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
+	DefineCustomBoolVariable("lakehouse.managed_rls",
+							 "Permit opted-in capture-bound scans under PostgreSQL row security.",
+							 NULL, &managed_rls, false, PGC_SIGHUP, 0,
+							 NULL, NULL, NULL);
+#endif
 
 	lakehouse_writer_guc_init();
 
