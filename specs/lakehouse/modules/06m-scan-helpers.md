@@ -1554,6 +1554,40 @@ This covers the logical name vector in the projected reader only.
 ID maps, lookup scratch, absent-field metadata, decoder storage and
 plan copies still need bounds. Real budgeted helpers remain disabled.
 
+### Fund field IDs and string defaults
+
+A funded helper checks the layout and reserves one optional 64-bit
+ID per physical Parquet root before allocating the vector. Keep
+the debit with the vector. Each lookup, shared predicate check or
+pruning pass releases its own vector before returning the credit.
+These checks can run even with no output columns.
+
+Walk matching names without collecting their positions. Without a
+table column to check, use the first nonempty match directly. With
+a table column, check all roots for positive IDs before trusting
+any one ID. One missing ID restores name lookup. With complete IDs
+check every matching position against the original vector. Preserve
+the rename error and the rules for dropped and reused names. A
+shared predicate still needs complete IDs and compatible types.
+Keep statistics for a dropped field out of pruning on its replacement.
+
+When a file needs a column map, first reserve the combined UTF-8
+payload of the optional string defaults it copies. Include fields
+outside the projection. Skip required fields and numeric defaults
+written as strings. The debit overlaps the projected open and lasts
+until the map drops. Later copies of absent values in the cursor
+need separate bounds.
+
+Tests withhold one byte for lookup, shared predicate checks and
+pruning. Exact credit covers repeated names and mixed IDs. A
+synthetic unsupported format stops after the map and before file
+access. A second test opens a local Parquet file with no projected
+columns and checks the refund before the first batch.
+
+Tree nodes, field names, scoped ID maps, diagnostics, plan copies
+and decoder storage still need bounds. Keep real helpers disabled
+when the memory budget is on.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
