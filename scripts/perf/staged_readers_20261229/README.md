@@ -165,3 +165,31 @@ Do not stack the percentages or use them as a prediction interval.
   effects. Each had three pairs per setting. The old drivers were local
   experiments. The CSVs preserve observations. The original environments
   are unavailable for exact replay.
+
+## Release sweep of published tables
+
+See the [source checkpoint](../../../specs/lakehouse/retro/v0.1.0-reader.2.md#full-sf10-published-table-comparison)
+for the separate single-session SF10 experiment. The [statement observations](published.csv)
+and [launch receipt](published.json) cover one run of the merged build.
+The offline tests above compare the SQL hashes, counts and digests with
+both historical arms in [pr784.csv](pr784.csv). They also check that
+blocks do not overlap and that their costs reconcile to the launch.
+
+To compare another deployment, use the [103 statements](../tpcds/queries99)
+in numeric order, a persistent connection and the recorded settings.
+Pin the snapshot option for every foreign table, including aliases.
+Use the same schema and statistics, start with a new instance cache,
+and reset server origin and leader request counters before each query.
+Time execute through final fetch, including planning. Hash stripped UTF-8
+SQL with SHA-256 and fetched values with
+[result_digest](../pinned_receipt.py) after timing. The catalog column
+counts leader configuration, load-table and list calls. Logical GETs
+sum completed whole, range and stream reads across the server. Origin
+MB uses decimal units. No LIST wire attempts were measured.
+
+The archive CSV hash in the launch receipt identifies the separate
+December 21 local reference. That private rig, its catalog, its statistics
+dump and its Iceberg objects are not distributed. Freshly generated SF10
+data can have different pins, statistics, answers at ties and physical
+layout. The checked-in records support auditing the published comparison.
+Independent timing reproduction depends on those inputs and host load.

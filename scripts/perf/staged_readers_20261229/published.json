@@ -1,0 +1,298 @@
+{
+  "archive_csv_sha256": "19618fe28501a3ea623427e06654d8c20bd34e8301cfae1e8b58874c0e8b53f2",
+  "aws_cost": {
+    "billed_seconds": 626,
+    "cache_volume_usd": 0.0,
+    "exclusions": [
+      "launch time outside the pass unless supplied",
+      "unmetered requests",
+      "catalog, encryption, logs, control plane, extra IOPS and throughput",
+      "cross-AZ traffic, client egress and taxes"
+    ],
+    "extra_seconds": 0,
+    "gateway_and_transfer_usd": 0,
+    "gp3_usd": 0.0006182716049382716,
+    "logical_operations": {
+      "get": 18634,
+      "head": 0,
+      "list": null
+    },
+    "logical_operations_usd": 0.0074536,
+    "measured_ns": 625043486347,
+    "missing_request_counts": [
+      "get",
+      "head",
+      "list"
+    ],
+    "model": "aws-linux-single-start-v1",
+    "month_seconds": 2592000,
+    "observed_attempts": {
+      "get": null,
+      "head": null,
+      "list": null
+    },
+    "observed_attempts_usd": 0.0,
+    "on_demand": {
+      "compute_usd": 0.2313696,
+      "subtotal_usd": 0.23944147160493828,
+      "unallocated_usd": 0.0001240827554959862
+    },
+    "os_volume_usd": 0.0006182716049382716,
+    "profile": {
+      "cache_gib": 32,
+      "cache_medium": "instance_nvme",
+      "ec2_offer": "20261214215958",
+      "get_head_usd_per_1000": 0.0004,
+      "gp3_usd_gib_month": 0.08,
+      "instance": "r8id.4xlarge",
+      "instance_nvme_gb": 950,
+      "list_usd_per_1000": 0.005,
+      "memory_gib": 128,
+      "on_demand_usd_hour": 1.33056,
+      "os_gib": 32,
+      "region": "us-east-1",
+      "s3_offer": "20261214230727",
+      "spot_observed_utc": "2026-12-16T05:38:27Z",
+      "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+      "spot_usd_hour": 0.464,
+      "standard_usd_gib_month": 0.023,
+      "vcpu": 16
+    },
+    "route": "private EC2 to same-region S3 Standard via gateway endpoint",
+    "s3_requests_usd": 0.0074536,
+    "s3_storage_usd": null,
+    "scope": "modeled subtotal, one estimated request per logical operation",
+    "spot": {
+      "compute_usd": 0.08068444444444445,
+      "subtotal_usd": 0.08875631604938272,
+      "unallocated_usd": 4.3486174371627804e-05
+    },
+    "stored_gib": null,
+    "unallocated_ns": 334315400
+  },
+  "build": {
+    "library": "12ff17f09b04cf5da99000bfc24e14d14f10d9e4d22d1e76b8ff89bb132e4233",
+    "server": "854ce5a5951b7ea2f19877bc52cf9c1928fdb744f5929d710938561a0c2e92e5"
+  },
+  "completed": true,
+  "end": "2026-12-29T20:00:33+00:00",
+  "pins": {
+    "call_center": "4083824742173127210",
+    "catalog_page": "370344863866477970",
+    "catalog_returns": "78187580099251117",
+    "catalog_sales": "1016580327535227548",
+    "customer": "4729625969012059599",
+    "customer_address": "2302188698582503303",
+    "customer_demographics": "7804384206197382274",
+    "date_dim": "4331476042592330844",
+    "household_demographics": "7174936470916228749",
+    "income_band": "7134245223515424962",
+    "inventory": "2596033857488900221",
+    "item": "3689458578731196815",
+    "promotion": "1331939337897206289",
+    "reason": "2958194243440652317",
+    "ship_mode": "1782321225831312243",
+    "store": "2947563152956253264",
+    "store_returns": "6174734757306391082",
+    "store_sales": "4463670873295696396",
+    "time_dim": "7071667606722235831",
+    "warehouse": "2605855826461065131",
+    "web_page": "2820232633518758817",
+    "web_returns": "8898703620189360826",
+    "web_sales": "9170420233320273276",
+    "web_site": "5470357211137517483"
+  },
+  "reference": "pr784.csv/head/sweep",
+  "settings": {
+    "enable_nestloop": [
+      "on",
+      "default"
+    ],
+    "hash_mem_multiplier": [
+      "2",
+      "default"
+    ],
+    "jit": [
+      "off",
+      "session"
+    ],
+    "lakehouse.agg_pullup": [
+      "on",
+      "default"
+    ],
+    "lakehouse.cache_catalog_config": [
+      "on",
+      "default"
+    ],
+    "lakehouse.cache_enabled": [
+      "on",
+      "default"
+    ],
+    "lakehouse.catalog_concurrency": [
+      "8",
+      "default"
+    ],
+    "lakehouse.cross_execution_cache": [
+      "65536",
+      "default"
+    ],
+    "lakehouse.cte_pivot": [
+      "on",
+      "default"
+    ],
+    "lakehouse.cte_predicate_pushdown": [
+      "on",
+      "default"
+    ],
+    "lakehouse.cte_stats_hook": [
+      "on",
+      "default"
+    ],
+    "lakehouse.data_validation_max_age": [
+      "0",
+      "default"
+    ],
+    "lakehouse.disk_cache_max_bytes": [
+      "4194304",
+      "default"
+    ],
+    "lakehouse.group_estimates": [
+      "off",
+      "default"
+    ],
+    "lakehouse.grouped_membership": [
+      "auto",
+      "default"
+    ],
+    "lakehouse.instance_cache": [
+      "on",
+      "default"
+    ],
+    "lakehouse.instance_cache_dirs": [
+      "configured:5GB",
+      "command line"
+    ],
+    "lakehouse.instance_cache_memory": [
+      "524288",
+      "default"
+    ],
+    "lakehouse.join_count_capture": [
+      "off",
+      "default"
+    ],
+    "lakehouse.join_count_estimates": [
+      "off",
+      "default"
+    ],
+    "lakehouse.join_count_session": [
+      "off",
+      "default"
+    ],
+    "lakehouse.join_count_shadow": [
+      "off",
+      "default"
+    ],
+    "lakehouse.join_key_pruning": [
+      "on",
+      "default"
+    ],
+    "lakehouse.manifest_validation_concurrency": [
+      "1",
+      "default"
+    ],
+    "lakehouse.nestloop_guard": [
+      "on",
+      "default"
+    ],
+    "lakehouse.plan_rows_max": [
+      "1e+12",
+      "default"
+    ],
+    "lakehouse.plan_rows_mode": [
+      "default",
+      "default"
+    ],
+    "lakehouse.plan_rows_scale": [
+      "1",
+      "default"
+    ],
+    "lakehouse.range_validation_prefix": [
+      "off",
+      "default"
+    ],
+    "lakehouse.read_window_growth": [
+      "budgeted",
+      "default"
+    ],
+    "lakehouse.reuse_metadata": [
+      "auto",
+      "default"
+    ],
+    "lakehouse.reuse_scope": [
+      "statement",
+      "default"
+    ],
+    "lakehouse.rowgroup_pruning": [
+      "on",
+      "default"
+    ],
+    "lakehouse.scan_parallelism": [
+      "4",
+      "default"
+    ],
+    "lakehouse.scan_stats_sample_rate": [
+      "0",
+      "default"
+    ],
+    "lakehouse.skip_file_head": [
+      "on",
+      "default"
+    ],
+    "lakehouse.stats_memo_tables": [
+      "64",
+      "default"
+    ],
+    "lakehouse.stats_source": [
+      "dynamic",
+      "session"
+    ],
+    "lakehouse.table_max_age": [
+      "300",
+      "default"
+    ],
+    "lakehouse.telemetry": [
+      "off",
+      "default"
+    ],
+    "lakehouse.telemetry_plan_rows": [
+      "off",
+      "default"
+    ],
+    "lakehouse.telemetry_storage_attempts": [
+      "off",
+      "default"
+    ],
+    "lakehouse.validation_max_age": [
+      "300",
+      "default"
+    ],
+    "max_parallel_workers": [
+      "8",
+      "default"
+    ],
+    "max_parallel_workers_per_gather": [
+      "2",
+      "default"
+    ],
+    "statement_timeout": [
+      "130000",
+      "session"
+    ],
+    "work_mem": [
+      "4096",
+      "session"
+    ]
+  },
+  "start": "2026-12-29T19:50:08+00:00",
+  "statistics": 435
+}
