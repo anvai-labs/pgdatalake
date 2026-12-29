@@ -6,7 +6,6 @@ in the same backend. Wire attempts and REST catalog calls use separate
 evidence.
 """
 
-import importlib
 import json
 import os
 from uuid import uuid4
@@ -16,8 +15,7 @@ from uuid import uuid4
 # manifest metrics (module 06d) and a backend's first plan makes a walk of its
 # own, so every statement here runs on the recorded source.
 from publication_fixture import sql_recorded as sql
-
-trino = importlib.import_module("bound-publication-restart").trino
+from statistics_fixture import events
 
 CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
 S3 = os.getenv("LH_S3", "http://localhost:9000")
@@ -25,18 +23,9 @@ S3_AK = os.getenv("LH_S3_ACCESS_KEY", "lakehouse-test")
 S3_SK = os.getenv("LH_S3_SECRET_KEY", "lakehouse-test-password")
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError("the origin-stats fixture requires Python assertions")
-    ns = "ost_" + uuid4().hex[:12]
+def main(shared=None):
     name = "ost_" + uuid4().hex[:8]
-    table = f"iceberg.{ns}.events"
-    trino(f"CREATE SCHEMA iceberg.{ns}")
-    trino(f"CREATE TABLE {table} (id bigint, grp varchar) "
-          "WITH (format_version = 2)")
-    trino(f"INSERT INTO {table} "
-          "SELECT x, CAST(x % 5 AS varchar) FROM UNNEST(sequence(1, 2000)) u(x)")
-    try:
+    with events("counters", shared) as ns:
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
@@ -171,8 +160,6 @@ def main():
                   flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
-    finally:
-        trino(f"DROP TABLE IF EXISTS {table}; DROP SCHEMA iceberg.{ns}")
 
 
 if __name__ == "__main__":

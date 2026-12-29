@@ -20,6 +20,11 @@ gates below unchanged.
 
 [batch]: 06q-postgres-batch-aggregates.md
 
+The [CI fixture clients](../10-testing.md) share immutable inputs
+for PostgreSQL checks. Concurrent suites use separate postmasters.
+Their query counts and elapsed times describe
+test execution only. The 06l evidence and 08d gates remain unchanged.
+
 ## 2026-12-29 · Local read and overwrite evidence
 
 The [audit follow-up](../handoffs/data-structures-2026-12-29.md#implementation-status)

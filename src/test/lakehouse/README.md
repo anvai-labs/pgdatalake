@@ -46,6 +46,48 @@ Hub images in Sept 2026; see the Superseded note in specs/lakehouse/10-testing.m
 server + the `lakehouse` extension; see specs/lakehouse/12-roadmap.md for the
 milestone gates and specs/lakehouse/RULES.md §9 for the smoke-test ceremony.
 
+## Running the grouped fixtures
+
+With the same disposable PostgreSQL cluster and environment as the CI job,
+install the client packages from the shared setup action. The Trino checks
+also need the Compose Trino profile running. They use the published
+coordinator at `http://127.0.0.1:18081`. For a custom `TRINO_CONTAINER`,
+set `TRINO_URL` to its published HTTP or HTTPS origin. A root slash is
+optional. Include the published port unless it is 80 for HTTP or 443
+for HTTPS. The driver runs on the host.
+
+```sh
+python3 -m pip install trino==0.336.0 psycopg2-binary==2.9.9
+fixtures=src/test/lakehouse/fixtures
+# Fork or stock, with the PyArrow and Avro packages from CI
+python3 "$fixtures/fixture_suite.py" pushdown
+# Fork, with the external catalog and writer
+python3 "$fixtures/fixture_suite.py" planner
+python3 "$fixtures/fixture_suite.py" counters
+```
+
+The Trino helper accepts simple autocommit DDL, DML and queries, including
+semicolon-separated batches with comments and quoted strings. Keep one
+logical session per batch. The helper accepts prepared SELECT queries.
+It rejects other prepared bodies, `EXECUTE IMMEDIATE` and explicit
+transaction control before dispatching any statement. Use a separate
+driver transaction for tests of transaction control.
+The fixture text format escapes embedded tabs, line endings and backslashes
+and uses `NULL` for missing scalar values.
+
+The original scripts still work independently. For example, run
+`python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py` for the
+decimal matrix alone. The suite prints each check's elapsed seconds.
+The predicate matrices also print how many scalar queries they ran.
+
+In CI, [ci-suites.sh](fixtures/ci-suites.sh) runs two suites at a time.
+Each has its own PostgreSQL cluster. The step streams the main suite,
+then prints the other suite’s log so individual JSON records stay intact.
+Both must pass. A failure in either suite stops its remaining commands
+and allows the other suite to finish. The stock and fork jobs retain
+the extra server log on failure. To reproduce an individual check,
+use the standalone command on a fresh cluster with the same settings.
+
 ## Fixture registry
 
 The integration jobs default to the checked-in [CI image manifest](fixtures/ci-images.json).

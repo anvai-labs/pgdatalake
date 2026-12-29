@@ -4,13 +4,11 @@ Each statement must read through its current storage authority. Cache hits
 within a handle remain covered by the Rust loopback and range tests.
 """
 
-import importlib
 import os
 from uuid import uuid4
 
 from publication_fixture import sql
-
-trino = importlib.import_module("bound-publication-restart").trino
+from statistics_fixture import events
 
 CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
 S3 = os.getenv("LH_S3", "http://localhost:9000")
@@ -41,18 +39,9 @@ def statement_cache_receipts(name, query):
     return parse(lines[0]), parse(lines[1]), parse(lines[2])
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError("the cache fixture requires Python assertions")
-    ns = "ccs_" + uuid4().hex[:12]
+def main(shared=None):
     name = "ccs_" + uuid4().hex[:8]
-    table = f"iceberg.{ns}.events"
-    trino(f"CREATE SCHEMA iceberg.{ns}")
-    trino(f"CREATE TABLE {table} (id bigint, grp varchar) "
-          "WITH (format_version = 2)")
-    trino(f"INSERT INTO {table} "
-          "SELECT x, CAST(x % 5 AS varchar) FROM UNNEST(sequence(1, 2000)) u(x)")
-    try:
+    with events("counters", shared) as ns:
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
@@ -89,8 +78,6 @@ def main():
                   flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
-    finally:
-        trino(f"DROP TABLE IF EXISTS {table}; DROP SCHEMA iceberg.{ns}")
 
 
 if __name__ == "__main__":

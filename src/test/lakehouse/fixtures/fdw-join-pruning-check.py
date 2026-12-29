@@ -73,11 +73,16 @@ def enc_i64(v: int) -> bytes:
 
 
 @contextmanager
-def delayed_origins(objects, delays):
+def delayed_origins(objects, delays, *, keep_alive=False):
     """Fake REST catalog + object store; GETs of a path in `delays` sleep first."""
     calls = []
 
     class Origin(BaseHTTPRequestHandler):
+        # Reuse sockets in the immutable predicate matrices only. Existing
+        # request, concurrency and delay probes keep one socket per request.
+        protocol_version = "HTTP/1.1" if keep_alive else "HTTP/1.0"
+        disable_nagle_algorithm = keep_alive
+
         def respond(self):
             calls.append((self.command, self.path))
             if self.command in {"POST", "PUT", "DELETE"}:
@@ -116,7 +121,7 @@ def delayed_origins(objects, delays):
             pass
 
     class Server(ThreadingHTTPServer):
-        # Each request is a connection. One that finds the queue full is tried
+        # A new connection that finds the queue full is tried
         # again only after a second, and then after two and four.
         request_queue_size = 128
 

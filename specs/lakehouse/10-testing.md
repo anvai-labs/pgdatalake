@@ -178,8 +178,8 @@ receipts stay on the lightweight contract path.
 
 Bound `fork-tests` to two concurrent runners. Both build the assertion
 enabled fork, install it through Meson and start their own stores,
-Lakekeeper, Trino and PostgreSQL. Keep each lane sequential so restarts,
-ports and publisher state stay local. The publication lane runs the AST,
+Lakekeeper, Trino and PostgreSQL. Keep checks on the same server
+sequential so restarts, ports and publisher state stay local. The publication lane runs the AST,
 regression, C contract, publication and early planner checks. The reader
 lane starts with embedded Reader parity and runs the remaining fixtures
 through extension script hygiene. Keep separate failure logs and allow
@@ -198,6 +198,46 @@ and all three stock jobs. Require a distinct success output from each
 fork lane as well. A missing output, failure, cancellation or skip blocks
 the gate. Rust remains separately required.
 Compare elapsed time and summed runner time separately on full runs.
+
+**Concurrent fixture suites (2026-12-29).** Pair at most two suites
+on each runner. [The Bash helper](../../src/test/lakehouse/fixtures/ci-suites.sh)
+waits for both and propagates a failure from either before the job
+can succeed. Use separate PostgreSQL clusters and logs. The publication
+lane runs worker scope, reload, deadlines and standby alongside the
+manual publication and planner checks. The worker tests use distinct
+catalog namespaces. The staged append and manifest checks wait for
+both suites, including the refusal to run beside an active worker.
+
+On the reader and all stock runners, overlap text ordering, scalar
+matrices and boolean conditions with the main suite. These checks
+provide their own HTTP origins. The reader and PG19 also move start
+values, Bloom reads and writes and page skipping to this cluster.
+PG17 and PG18 retain start values, Bloom reads and page skipping
+on the main cluster. Keep the same ICU, preload and helper settings.
+
+**Fixture clients (2026-12-29).** The [grouped fixtures](../../src/test/lakehouse/README.md#running-the-grouped-fixtures)
+run serially within each suite. Keep real Trino commits, snapshot boundaries and external
+reads in the interoperability gates. Use the published coordinator
+origin, preserving its scheme and port. Pool HTTP connections per thread.
+Each call starts with independent session properties and drains every
+statement in order. Rebuild request headers for each statement so that
+a prepared statement survives only in its batch and only until it is
+deallocated. Support simple autocommit batches only. Split outside
+quotes and comments, reject explicit transaction control before sending
+the batch, and escape TSV delimiters in scalar results. Permit only
+`SELECT` as a prepared statement body and reject `EXECUTE IMMEDIATE`
+so indirect transaction control cannot leave an intervening write
+committed. Never replay a write after an ambiguous result.
+
+The publication lane shares one immutable 5,000-row table between sizing
+and ANALYZE. The reader lane shares a 2,000-row table between cache and
+origin counters. Each check still owns its database and backends. Keep
+the 15 separate writes for the multi-file ANALYZE check. On the reader
+and three stock jobs, give each date, timestamp and decimal matrix its
+own database, origin and autocommit read connection. Reset settings
+before each scalar query and retain all heap comparisons and pruning
+assertions. Tests of fresh sessions, request counts, prepared plans and
+recovery retain their own connection boundaries.
 
 Provision cached fixture images from a registry that GitHub-hosted PR
 runners can read. The fork and stock jobs authenticate to a configured GHCR
@@ -522,6 +562,10 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-29 · The two fork lanes previously kept all fixtures sequential
+to isolate restarts and publisher state. Independent clusters now let
+publisher waits and predicate checks overlap other work on each runner.
 
 2026-12-29 · §1a placed all fork fixtures on one runner. The Trino step
 took 44 min 52 s of 53 min 36 s in the fork job of
