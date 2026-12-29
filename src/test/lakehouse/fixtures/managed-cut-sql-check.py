@@ -72,27 +72,31 @@ def install_reader_grant(db, binding, reader, prefix, *, purpose="read", server=
 def protected_reads(db, reader, worker, operation, approval, posts, reads, windows):
     # The heap shares both writer transactions and each reader's snapshot.
     # Each new row has the same value, so losing multiplicity fails parity.
-    def compare(run, size, pin, overlay, *, pending):
+    check_plan = importlib.import_module("managed-rls-check").check_plan
+
+    def compare(run, size, pin, overlay, *, pending, phase):
         expected = {"pin": int(pin), "proved": pending, "overlay": [int(i) for i in overlay]}
         for query, want in (("id", ["20"] * size), ("count(*)", [str(size)])):
             assert run(f"SELECT {query} FROM reference_rows") == want
             assert run(f"SELECT {query} FROM events") == want
             state = json.loads(run("SELECT lakehouse.managed_read_cut_evidence()")[0])
             assert state == expected, (state, expected)
+            check_plan(run, f"SELECT {query} FROM events", "events", size, 1, 20,
+                       phase, count=query == "count(*)", cut=state)
 
     for window in windows:
-        compare(*window, pending=True)
+        compare(*window, pending=True, phase="pending")
     lookup = json.loads(sql(db, "SELECT row_to_json(c) FROM "
                                 "lakehouse.discover_managed_publication_claims(NULL, 16) c"))
     assert (lookup["operation_id"], lookup["mode"]) == (operation, "lookup")
     fresh, size, child, overlay = windows[-1]
     assert cut.run_worker(worker, db, operation, approval, lookup) == f"verified {child} 2"
     for window in windows:
-        compare(*window, pending=False)
+        compare(*window, pending=False, phase="verified")
 
     # Reuse the backend after advancing to a snapshot that sees verification.
     fresh("COMMIT")
-    compare(fresh, size, child, overlay, pending=False)
+    compare(fresh, size, child, overlay, pending=False, phase="new-snapshot")
     fresh("SET plan_cache_mode = force_generic_plan")
     for table in ("events", "reference_rows"):
         fresh(f"PREPARE read_{table} AS SELECT id FROM {table}")
