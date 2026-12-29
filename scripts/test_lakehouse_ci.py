@@ -168,6 +168,30 @@ class Qualification(unittest.TestCase):
                     self.assertNotEqual(invalid.returncode, 0)
                     self.assertEqual(environment.read_text(), "")
 
+    def test_grouped_fixtures(self):
+        for job in ("fork-tests", "stock-tests", "stock-pg18-tests", "stock-pg17-tests"):
+            commands = "\n".join(step.get("run", "") for step in JOBS[job]["steps"])
+            expected = ["planner", "pushdown", "counters"] if job == "fork-tests" else ["pushdown"]
+            self.assertEqual(re.findall(r"fixture_suite\.py (\w+)", commands), expected, job)
+
+        # Exercise suite dispatch without the live services or client packages.
+        script = """
+from contextlib import nullcontext
+import fixture_suite
+fixture_suite.events = lambda name: nullcontext(name)
+fixture_suite.run = lambda name, *args: print(name, *args)
+fixture_suite.main()
+"""
+        for suite, cases in (
+            ("pushdown", ["date-pushdown-check", "timestamp-pushdown-check", "decimal-pushdown-check"]),
+            ("planner", ["relsize-check planner", "analyze-check planner"]),
+            ("counters", ["cache-counters-check counters", "origin-stats-check counters"]),
+        ):
+            result = subprocess.run(["python3", "-B", "-c", script, suite],
+                                    cwd=ROOT / "src/test/lakehouse/fixtures",
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), cases)
+
     def test_fork_lanes(self):
         job = JOBS["fork-tests"]
         self.assertEqual(job.get("strategy"), {

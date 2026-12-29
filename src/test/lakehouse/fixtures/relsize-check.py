@@ -5,7 +5,6 @@ succeeds with the origin offline. An opted-in operator can measure
 metadata estimates and provider failures fall back to local estimates.
 """
 
-import importlib
 import os
 import re
 from uuid import uuid4
@@ -14,8 +13,7 @@ from uuid import uuid4
 # they are the only way a table is sized before ANALYZE; the default source
 # (module 06d) is pinned beside them, through `sql_default`.
 from publication_fixture import sql as sql_default, sql_recorded as sql
-
-trino = importlib.import_module("bound-publication-restart").trino
+from statistics_fixture import events
 
 # CI defaults (compose lakekeeper + seaweed); a profile can override —
 # the user mapping must carry credentials the S3 endpoint accepts.
@@ -35,18 +33,9 @@ def plan_rows(name, query, mode):
     return [int(x) for x in m]
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError("the relsize fixture requires Python assertions")
-    ns = "rsz_" + uuid4().hex[:12]
+def main(shared=None):
     name = "rsz_" + uuid4().hex[:8]
-    table = f"iceberg.{ns}.events"
-    trino(f"CREATE SCHEMA iceberg.{ns}")
-    trino(f"CREATE TABLE {table} (id bigint, grp varchar) "
-          "WITH (format_version = 2)")
-    trino(f"INSERT INTO {table} "
-          "SELECT x, CAST(x % 7 AS varchar) FROM UNNEST(sequence(1, 5000)) u(x)")
-    try:
+    with events("planner", shared) as ns:
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
@@ -126,8 +115,6 @@ def main():
                   flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
-    finally:
-        trino(f"DROP TABLE IF EXISTS {table}; DROP SCHEMA iceberg.{ns}")
 
 
 if __name__ == "__main__":

@@ -24,15 +24,7 @@ import uuid
 # here runs on the recorded source — except the mixed-format check, which
 # sets both sources itself.
 from publication_fixture import sql_recorded as sql
-
-
-def trino_command(statement, *options):
-    return ["docker", "exec", os.getenv("TRINO_CONTAINER", "pgdatalake-trino-1"),
-           "trino", "--output-format", "TSV", *options, "--execute", statement]
-
-
-def trino(statement):
-    return subprocess.check_output(trino_command(statement), text=True, timeout=90).strip()
+from trino_fixture import trino, trino_command
 
 
 def check_view_mappings(db):
@@ -468,9 +460,8 @@ def check_demand_window(db):
               "FROM UNNEST(sequence(1, 4096)) t(x)")
     trino(f"CREATE TABLE {table} (id bigint, payload varchar) WITH (format='PARQUET')")
     try:
-        command = trino_command(insert, "--session", "iceberg.parquet_writer_batch_size=1024",
-                               "--session", "iceberg.parquet_writer_page_value_count=1024")
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=90)
+        trino(insert, session={"iceberg.parquet_writer_batch_size": "1024",
+                               "iceberg.parquet_writer_page_value_count": "1024"})
         _, _, enrolled = import_module("scoped-read-check").catalog_identity(db, "window_input")
         pin = enrolled["metadata"]["current-snapshot-id"]
         payloads = "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(1, 4097))

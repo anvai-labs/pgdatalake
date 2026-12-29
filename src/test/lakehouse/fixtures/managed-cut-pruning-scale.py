@@ -34,8 +34,8 @@ COLUMNS = "grp bigint, item bigint, qty bigint"
 ARMS = ("managed_off", "managed_on", "fdw_on")
 
 
-def trino(statement):
-    return subprocess.check_output(fdw.trino_command(statement), text=True, timeout=900).strip()
+def trino(statement, *, session=None):
+    return fdw.trino(statement, session=session, timeout=900)
 
 
 def grouped(table, predicate):

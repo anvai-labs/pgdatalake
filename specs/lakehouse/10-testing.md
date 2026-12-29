@@ -199,6 +199,22 @@ fork lane as well. A missing output, failure, cancellation or skip blocks
 the gate. Rust remains separately required.
 Compare elapsed time and summed runner time separately on full runs.
 
+**Fixture clients (2026-12-29).** The [grouped fixtures](../../src/test/lakehouse/README.md#running-the-grouped-fixtures)
+run serially. Keep real Trino commits, snapshot boundaries and external
+reads in the interoperability gates. Pool HTTP connections per thread.
+Each call starts with independent session properties and drains every
+statement in order. Never replay a write after an ambiguous result.
+
+The publication lane shares one immutable 5,000-row table between sizing
+and ANALYZE. The reader lane shares a 2,000-row table between cache and
+origin counters. Each check still owns its database and backends. Keep
+the 15 separate writes for the multi-file ANALYZE check. On the reader
+and three stock jobs, give each date, timestamp and decimal matrix its
+own database, origin and autocommit read connection. Reset settings
+before each scalar query and retain all heap comparisons and pruning
+assertions. Tests of fresh sessions, request counts, prepared plans and
+recovery retain their own connection boundaries.
+
 Provision cached fixture images from a registry that GitHub-hosted PR
 runners can read. The fork and stock jobs authenticate to a configured GHCR
 mirror with a job token scoped to package reads. Keep the default digest

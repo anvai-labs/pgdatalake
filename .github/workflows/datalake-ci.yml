@@ -375,6 +375,7 @@ jobs:
           case "$FORK_LANE" in
             publication)
               python3 src/test/lakehouse/fixtures/test_publication_inventory.py
+              python3 src/test/lakehouse/fixtures/test_fixture_clients.py
               python3 src/test/lakehouse/fixtures/publication-claim-check.py --live --restart-fixture "$PGHOST/data"
               python3 src/test/lakehouse/fixtures/publication-chain-check.py
               python3 src/test/lakehouse/fixtures/publication-reenrol-check.py
@@ -519,8 +520,7 @@ jobs:
               python3 src/test/lakehouse/fixtures/publish-table-check.py
               python3 src/test/lakehouse/fixtures/cte-barrier-check.py
               AGG_PULLUP_OTHER_FDW=required AGG_PULLUP_MANAGED=required python3 src/test/lakehouse/fixtures/agg-pullup-check.py
-              python3 src/test/lakehouse/fixtures/relsize-check.py
-              python3 src/test/lakehouse/fixtures/analyze-check.py
+              python3 src/test/lakehouse/fixtures/fixture_suite.py planner
               python3 src/test/lakehouse/fixtures/fdw-analyze-spread-check.py
               # planner statistics from the snapshot's manifest metrics (spec 19 §6.5, module 06d)
               python3 src/test/lakehouse/fixtures/fdw-dynamic-stats-check.py
@@ -581,10 +581,8 @@ jobs:
               python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
               # which text comparisons reach the reader, and by which collation each is decided
               python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py --require-icu
-              # date comparisons at every layer of the reader, against a heap table
-              python3 src/test/lakehouse/fixtures/date-pushdown-check.py
-              python3 src/test/lakehouse/fixtures/timestamp-pushdown-check.py
-              python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
+              # Date, timestamp and decimal comparisons against independent heap tables.
+              python3 src/test/lakehouse/fixtures/fixture_suite.py pushdown
               python3 src/test/lakehouse/fixtures/condition-pushdown-check.py
               python3 src/test/lakehouse/fixtures/start-value-pushdown-check.py --require-icu
               python3 src/test/lakehouse/fixtures/bloom-pushdown-check.py
@@ -631,8 +629,7 @@ jobs:
               pg_ctl -D "$HOLD_PGHOST/data" -l "$HOLD_PGHOST/server.log" -o "-k $HOLD_PGHOST -p 52599 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
               PGHOST="$HOLD_PGHOST" PGPORT=52599 python3 src/test/lakehouse/fixtures/table-answers-hold-check.py
               pg_ctl -D "$HOLD_PGHOST/data" -m fast -w stop
-              python3 src/test/lakehouse/fixtures/cache-counters-check.py
-              python3 src/test/lakehouse/fixtures/origin-stats-check.py
+              python3 src/test/lakehouse/fixtures/fixture_suite.py counters
               python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
               python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm on
               # validated cross-statement reuse of stored metadata (spec 23 §6)
@@ -823,9 +820,7 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
           # fdw_plan.c is a shared source: the stock package decides by the same collation rules
           python3 src/test/lakehouse/fixtures/text-order-pushdown-check.py
-          python3 src/test/lakehouse/fixtures/date-pushdown-check.py
-          python3 src/test/lakehouse/fixtures/timestamp-pushdown-check.py
-          python3 src/test/lakehouse/fixtures/decimal-pushdown-check.py
+          python3 src/test/lakehouse/fixtures/fixture_suite.py pushdown
           python3 src/test/lakehouse/fixtures/condition-pushdown-check.py
           python3 src/test/lakehouse/fixtures/start-value-pushdown-check.py
           python3 src/test/lakehouse/fixtures/bloom-pushdown-check.py
@@ -955,9 +950,7 @@ jobs:
           python3 $fixtures/fdw-decimal-virtual-slot-check.py
           python3 $fixtures/fdw-join-pruning-check.py
           python3 $fixtures/text-order-pushdown-check.py
-          python3 $fixtures/date-pushdown-check.py
-          python3 $fixtures/timestamp-pushdown-check.py
-          python3 $fixtures/decimal-pushdown-check.py
+          python3 $fixtures/fixture_suite.py pushdown
           python3 $fixtures/condition-pushdown-check.py
           python3 $fixtures/start-value-pushdown-check.py
           python3 $fixtures/bloom-pushdown-check.py
@@ -1051,9 +1044,7 @@ jobs:
           python3 $fixtures/fdw-decimal-virtual-slot-check.py
           python3 $fixtures/fdw-join-pruning-check.py
           python3 $fixtures/text-order-pushdown-check.py
-          python3 $fixtures/date-pushdown-check.py
-          python3 $fixtures/timestamp-pushdown-check.py
-          python3 $fixtures/decimal-pushdown-check.py
+          python3 $fixtures/fixture_suite.py pushdown
           python3 $fixtures/condition-pushdown-check.py
           python3 $fixtures/start-value-pushdown-check.py
           python3 $fixtures/bloom-pushdown-check.py

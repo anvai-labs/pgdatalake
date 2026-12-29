@@ -7,14 +7,14 @@ populates real per-column statistics: 5000 rows over 7 distinct grp values
 should plan grp = '1' at ~1/7 selectivity after ANALYZE.
 """
 
-import importlib
+from contextlib import contextmanager
 import os
 import re
 from uuid import uuid4
 
 from publication_fixture import sql, sql_recorded
-
-trino = importlib.import_module("bound-publication-restart").trino
+from statistics_fixture import events
+from trino_fixture import trino
 
 CATALOG = os.getenv("LH_CATALOG", "http://localhost:8181/catalog")
 S3 = os.getenv("LH_S3", "http://localhost:9000")
@@ -29,31 +29,29 @@ def plan_rows(name, query):
     return [int(x) for x in m]
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError("the analyze fixture requires Python assertions")
-    ns = "ana_" + uuid4().hex[:12]
-    name = "ana_" + uuid4().hex[:8]
-    table = f"iceberg.{ns}.events"
+@contextmanager
+def multiple_files(ns):
     big = f"iceberg.{ns}.events_big"
-    trino(f"CREATE SCHEMA iceberg.{ns}")
-    trino(f"CREATE TABLE {table} (id bigint, grp varchar) "
-          "WITH (format_version = 2)")
-    trino(f"INSERT INTO {table} "
-          "SELECT x, CAST(x % 7 AS varchar) FROM UNNEST(sequence(1, 5000)) u(x)")
-    # multi-task table: 15 INSERTs = 15 data files = 15 scan tasks, well
-    # within lakehouse.analyze_budget_mb. The reservoir sees all fifteen
-    # tasks. The single-batch table covers only one task. The budget-limited
-    # case lives in fdw-analyze-spread-check.py. Trino caps sequence()
-    # at 10k entries, hence 10k per INSERT.
-    trino(f"CREATE TABLE {big} (id bigint, grp varchar) "
-          "WITH (format_version = 2)")
-    for part in range(15):
-        lo = part * 10000 + 1
-        trino(f"INSERT INTO {big} "
-              f"SELECT x + {part * 10000}, CAST(x % 7 AS varchar) FROM "
-              f"UNNEST(sequence(1, 10000)) u(x)")
     try:
+        # multi-task table: 15 INSERTs = 15 data files = 15 scan tasks, well
+        # within lakehouse.analyze_budget_mb. The reservoir sees all fifteen
+        # tasks. The single-batch table covers only one task. The budget-limited
+        # case lives in fdw-analyze-spread-check.py. Trino caps sequence()
+        # at 10k entries, hence 10k per INSERT.
+        trino(f"CREATE TABLE {big} (id bigint, grp varchar) "
+              "WITH (format_version = 2)")
+        for part in range(15):
+            trino(f"INSERT INTO {big} "
+                  f"SELECT x + {part * 10000}, CAST(x % 7 AS varchar) FROM "
+                  f"UNNEST(sequence(1, 10000)) u(x)")
+        yield
+    finally:
+        trino(f"DROP TABLE IF EXISTS {big}")
+
+
+def main(shared=None):
+    name = "ana_" + uuid4().hex[:8]
+    with events("planner", shared) as ns, multiple_files(ns):
         sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0 "
                         f"ENCODING 'UTF8' LOCALE 'C'")
         try:
@@ -120,9 +118,6 @@ def main():
                   flush=True)
         finally:
             sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
-    finally:
-        trino(f"DROP TABLE IF EXISTS {big}; DROP TABLE IF EXISTS {table}; "
-              f"DROP SCHEMA iceberg.{ns}")
 
 
 if __name__ == "__main__":

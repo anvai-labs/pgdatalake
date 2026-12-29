@@ -5,9 +5,9 @@ set -eu
 
 name=cow_guard_$(date +%s)_$$
 table=iceberg.$name.events
-export TRINO_CONTAINER=${TRINO_CONTAINER:-pgdatalake-trino-1}
+export TRINO_FIXTURE="$(dirname "$0")/trino_fixture.py"
 trino() {
-    docker exec "$TRINO_CONTAINER" trino --output-format TSV --execute "$1"
+    python3 "$TRINO_FIXTURE" "$1"
 }
 
 trino "CREATE SCHEMA iceberg.$name"
@@ -53,7 +53,7 @@ CREATE TABLE ${name}_clean (id bigint) USING lakehouse;
 SELECT lakehouse.attach_table('${name}_clean'::regclass, '$name.clean', '$name');
 DELETE FROM ${name}_clean WHERE id = 30;
 -- The source file is still live after the external writer adds a position delete.
-\! docker exec "\$TRINO_CONTAINER" trino --execute "DELETE FROM iceberg.$name.clean WHERE id = 20"
+\! python3 "\$TRINO_FIXTURE" "DELETE FROM iceberg.$name.clean WHERE id = 20"
 \set ON_ERROR_STOP off
 COMMIT;
 \set commit_state :SQLSTATE
