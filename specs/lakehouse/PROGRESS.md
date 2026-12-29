@@ -50,6 +50,10 @@ including a duplicated value. Cached execution followed policy and
 privilege changes. Publication transitions, concurrent snapshots, restore,
 performance and stock packages receive no credit from this run.
 
+P3 preparation includes a [fixture sampler](modules/03c-managed-rls.md#resource-observations)
+for isolated Linux workloads. The synthetic checks exercise accounting
+and failure handling. They grant no performance or operations credit.
+
 ## Stock package provenance
 
 The December 27 [unsigned run][plain] at `a6e73563086` passed
