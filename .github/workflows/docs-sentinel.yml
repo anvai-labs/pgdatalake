@@ -94,6 +94,9 @@ jobs:
       - name: Check the publication load drill's verdict rules
         if: github.event_name != 'push'
         run: python3 -m unittest discover -s scripts/qualification -p test_publication_load_drill.py -v
+      - name: Check the mixed run's verdict rules
+        if: github.event_name != 'push'
+        run: python3 -m unittest discover -s scripts/qualification -p test_mixed_run.py -v
       - uses: actions/setup-python@v5
         if: github.event_name != 'push'
         with:

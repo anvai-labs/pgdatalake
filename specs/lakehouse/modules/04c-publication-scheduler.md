@@ -656,6 +656,75 @@ Not shown by these receipts:
 - an independent read of the remote table (the read-back is through the
   extension's reader).
 
+## The mixed run
+
+**2026-12-28.** [mixed_run.py](../../../scripts/qualification/mixed_run.py)
+is the script of the R2 gate's 24-hour item, a mixed append, publish and
+rewrite run on staged tables. Its unit tests,
+[test_mixed_run.py](../../../scripts/qualification/test_mixed_run.py), run
+in the `docs-sentinel` workflow. No 24-hour run has been made on any build.
+The one-hour trial of 2026-12-27 was made by an earlier version of the
+script, whose receipt is not in the tree; the script in the tree also starts
+on the stock package, reads the lake with the store's own keys and judges
+the manifests, which that version did not.
+
+**The workload.** Writers insert one row per transaction into staged tables
+with `auto_publish` on, each writer at a declared rate, and the worker
+publishes. Each table is rewritten once per `--rewrite-interval` by
+`lakehouse.rewrite_data_files` with `dry_run => false` and otherwise the
+call's defaults. Before a rewrite
+the script holds that table's writers and waits until the worker has
+published what is pending, because the rewrite refuses a table with a
+pending segment and takes its locks without waiting. Every setting goes
+through `lakehouse.set_table_option` and none through `WITH`: the stock
+package has no table options, so one form serves both builds.
+
+**What it judges.** Each invariant has its own verdict in the receipt, with
+what it does not show:
+
+- rows: none lost or doubled at every check through the extension, and at
+  the end the table and the lake hold exactly the inserted keys, the lake
+  read by PyIceberg;
+- publication_age: the [drill's verdict](#the-load-drill), a commit's age
+  when its publication starts;
+- rewrite: the row count and a checksum are equal before and after each
+  rewrite, and the data-file count does not rise;
+- errors: no insert fails, the status view shows no failed publish, and a
+  rewrite fails only with a state the specs name and only until a retry
+  succeeds;
+- ledger: pending segments stay under a ceiling the script derives from the
+  rate, the bound and the sample interval;
+- manifests: the current snapshot of each table holds no more manifests than
+  the bound of [module 05d](05d-parquet-emission.md#a-bounded-number-of-manifests--2026-12-28)
+  for a table at the default properties of Iceberg's writer, which the owner
+  chose as that gate item's limit. A reader of its own counts them at every
+  row check and at the end.
+
+Memory is sampled and reported. The run fails when it did less than 95% of
+the rate, samples or checks it declares, when a sample or a check failed, and
+when a thread of the run ended with an exception or was still running when
+the verdict was made. An insert that has not answered in 300 seconds, or a
+rewrite in 1800, is an error.
+
+**Running it.** The script reserves nothing. It loads a machine for its
+whole duration, so the machine is reserved first (RULES section 10.2) and
+the reservation is given to the receipt with `--reservation-start`,
+`--reservation-end` and `--also-ran`. On the stock package the server
+preloads the library and names the database in
+`lakehouse.publish_database`; the script refuses a database that has the
+reader alone. `--lake-python` names a Python with PyIceberg that can reach
+the store: it runs the same file as the lake reader, which opens the files
+with the store's own keys and not through the catalog's signer. The reader
+takes what it is asked, the store's key included, from its input and never
+from its command line: no other process reads the key there, and a read
+that did not answer repeats none of it in its message. A key that is not
+the fixture's public pair comes from the environment,
+`MIXRUN_S3_ACCESS_KEY_ID` and `MIXRUN_S3_SECRET_ACCESS_KEY`, both or
+neither; the script has no option for it, and the server is given it
+through psql's input. A last read or a count that gives no answer is made
+again, three times in all. One that never came fails the run, and the tries
+are counted in the receipt.
+
 ## Acceptance cases
 
 Each is written to fail first.
