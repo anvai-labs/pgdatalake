@@ -181,6 +181,35 @@ file bytes for each managed query. Compare the totals without treating
 the fraction of visible rows as an estimate of bytes fetched.
 No timing, pruning or capacity conclusion follows from this fixture.
 
+## Paired PostgreSQL canary
+
+Use [protected_reads.py](../../../scripts/perf/memory_budget/protected_reads.py)
+with the same fork binaries and dependencies as the selectivity preflight.
+The default is a dry run. Reserve the host under §10.2 before passing
+`--measure` on Linux with a systemd user session and cgroup v2. Use the
+reviewed revision and a fresh build. Record revision, build options,
+reservation and workload context with the results. Discard incomplete
+runs. Do not include local paths in public receipts.
+
+| Fixed before launch | Canary rule |
+| --- | --- |
+| Workload | Use the 10,100-row mixed cut above. Require zero result differences and the original membership for each read. |
+| Isolation | Give the disposable postmaster scope four CPUs of quota, 2 GiB of memory and zero swap. Reject OOM events. The client and object emulator run outside. |
+| Order | One untimed warm-up per arm. Then three matched pairs per policy and query, alternating heap-first, managed-first, heap-first. |
+| Client | Fresh restricted backend per query, JIT off and no parallel query workers. Compare effective settings across sessions. |
+| Summary | Report all samples and min, median and max per arm. No tail percentile estimate from three samples. |
+
+Only the last JSON line after a successful exit is the comparison
+report. Client latency covers submission through complete result
+collection by the local psql driver. Connection setup and result
+validation are outside the interval. CPU is the whole PostgreSQL scope
+delta around that interval. The kernel memory peak is for the combined
+cluster through the final query, including setup. Do not assign it to a
+single query or arm. Report origin response bytes separately from
+Parquet response bytes. This small canary checks accounting and
+correctness. It sets no production latency, throughput or cost threshold
+and cannot close P3. Set those budgets before running a scale test.
+
 ## Resource observations
 
 P3 measures the PostgreSQL client path through pgdatalake and Arrow

@@ -5,11 +5,11 @@ import json
 from unittest.mock import patch
 
 
-def check():
+def check(*, observer=None):
     if not __debug__:
         raise RuntimeError("preflight requires Python assertions")
     rls = import_module("managed-rls-check")
-    with rls.cluster() as reload_gate:
+    with rls.cluster(scope=observer.scope if observer else None) as reload_gate:
         fixture = import_module("managed-projection-check")
         login = import_module("scoped-read-check").login
         # Duplicate the first hundred payloads in staging. Every policy
@@ -54,7 +54,8 @@ def check():
                 rows = sorted(i for i in published + staged if i % 100 < percent)
                 assert len(rows) == 101 * percent
                 for query, expected in (("extra", rows), ("count(*)", [len(rows)])):
-                    for table in ("reference_rows", "managed"):
+                    schedule = observer.schedule() if observer else [(0, "reference_rows"), (0, "managed")]
+                    for pair, table in schedule:
                         with login(db, role) as reader:
                             assert reader("SHOW lakehouse.managed_rls") == ["on"]
                             assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
@@ -62,8 +63,17 @@ def check():
                             assert reader("SHOW max_parallel_workers_per_gather") == ["0"]
                             calls.clear()
                             responses.clear()
-                            actual = reader(f"SELECT {query} FROM {table}")
+                            statement = f"SELECT {query} FROM {table}"
+                            if observer:
+                                observer.prepare(reader)
+                            if observer and pair:
+                                actual, metrics = observer.execute(reader, statement)
+                            else:
+                                actual, metrics = reader(statement), {}
                             assert sorted(map(int, actual)) == expected
+                            if observer:
+                                assert len(calls) == len(responses)
+                                observer.record(pair, percent, query, table, metrics, responses, len(rows))
                             if table == "reference_rows":
                                 assert not calls and not responses
                                 continue

@@ -13,13 +13,13 @@ import time
 
 
 @contextmanager
-def cluster():
-    with controlled_cluster() as (reload_gate, _, _):
+def cluster(*, scope=None):
+    with controlled_cluster(scope=scope) as (reload_gate, _, _):
         yield reload_gate
 
 
 @contextmanager
-def controlled_cluster():
+def controlled_cluster(*, scope=None):
     # No inherited service, host, credentials or connection options.
     for name in list(os.environ):
         if name.startswith("PG") or name == "PSQL":
@@ -44,7 +44,13 @@ include = 'gate.conf'
         backup = root / "backup"
 
         def ctl(*args):
-            subprocess.run(["pg_ctl", "-D", data, "-w", *args], check=True)
+            command = ["pg_ctl", "-D", data, "-w", *args]
+            if scope is not None and args[-1] == "start":
+                with scope.run(command) as process:
+                    if process.wait() != 0:
+                        raise RuntimeError("scoped startup failed")
+            else:
+                subprocess.run(command, check=True)
 
         def reload_gate(run, value):
             (data / "gate.conf").write_text(f"lakehouse.managed_rls = {value}\n")
@@ -77,6 +83,9 @@ include = 'gate.conf'
 
         ctl("-l", root / "server.log", "start")
         try:
+            if scope is not None:
+                pid = (data / "postmaster.pid").read_text().splitlines()[0]
+                assert pid in (scope.dir / "cgroup.procs").read_text().split()
             yield reload_gate, save, restart
         finally:
             ctl("-m", "fast", "stop")

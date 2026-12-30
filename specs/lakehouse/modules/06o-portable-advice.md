@@ -89,6 +89,13 @@ suites. Its historical comparisons separate DuckDB proxy counts from
 PostgreSQL logical reads. It changes no 06l scan fact, 08d gate, authorization policy,
 consumer pin or preferences field. The planning work remains in shadow.
 
+## Paired protected reads
+
+[Client measurements](03c-managed-rls.md#paired-postgresql-canary)
+cover the complete SQL response. Keep PostgreSQL scope cost and the
+combined memory peak separate from portable Arrow inputs. No change
+to portable planning, gates or preferences.
+
 ## Protected data file loss
 
 [Published object replay](03c-managed-rls.md#loss-of-a-published-data-file)

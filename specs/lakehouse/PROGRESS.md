@@ -84,6 +84,9 @@ declared budgets and deployment review open. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.
 Synthetic byte counts grant no capacity credit.
+The [paired canary](modules/03c-managed-rls.md#paired-postgresql-canary)
+starts untimed. A reserved Linux run is still required for CPU,
+client latency and whole-cluster memory observations.
 
 ## Stock package provenance
 
