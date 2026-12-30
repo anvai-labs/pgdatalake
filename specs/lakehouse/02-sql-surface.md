@@ -610,6 +610,10 @@ report it. Never infer a width from the scale factor or the arm name.
 
 ### Automatic read policy · 2026-12-13
 
+The experimental [Parquet metadata cache](modules/21b-parquet-metadata.md#evidence-and-rollout)
+is off by default. Only administrators or roles granted SET can enable
+`lakehouse.parquet_metadata_cache`. It does not change any validation TTL.
+
 Both PostgreSQL packages install the following settings. These are
 per-backend limits. Multiply by concurrent backends for capacity planning.
 Disk space is claimed only as data is evicted from RAM.

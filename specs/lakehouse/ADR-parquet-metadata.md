@@ -187,6 +187,16 @@ arithmetic, conservative estimates and a hard entry bound. If accounting
 or funding is unavailable, skip insertion. A smaller cache is preferable
 to hiding memory from the owner. Avoid an extra raw data cache.
 
+The first opt-in implementation uses a 10% ceiling within the block
+budget and at most 4,096 entries. Raw data can borrow the entire unused
+share. The reader charges the library's physical size estimate, exact
+owned input, scope bytes and a conservative 2 KiB per entry for keys and
+indexes. These are estimated retained bytes, not allocator RSS. Memory
+pressure can refuse admission. A mode change or clear fences publication,
+and a capacity reduction that no longer fits retires the directory.
+Concurrent misses parse independently and publish once. No waiter
+depends on another backend, and no process shares Rust pointers.
+
 Use a soft metadata target inside available capacity. Try 0%, 5%, 10%
 and 20% in qualification only. Allow borrowing unused capacity. Shed
 one-pass data first under scan pressure, then low-value auxiliary entries.

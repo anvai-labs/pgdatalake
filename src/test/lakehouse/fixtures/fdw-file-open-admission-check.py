@@ -125,7 +125,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
 
         # Compare the same two scans in fresh backends. Bind the privileged
         # diagnostic locally for stock, which has no public SQL wrapper.
-        def observe(profile):
+        def observe(profile, mode="off"):
             requests.clear()
             conditional.clear()
             query = "SELECT json_agg(score ORDER BY score) FROM age_events;"
@@ -139,6 +139,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
                 SET lakehouse.file_open_concurrency=1;
                 SET lakehouse.stats_source=dynamic;
                 SET lakehouse.read_profile={profile};
+                SET lakehouse.parquet_metadata_cache={mode};
                 SET ROLE batch;
                 EXPLAIN (COSTS OFF) {query}
                 {query}
@@ -150,10 +151,18 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
             assert all(json.loads(row) == expected for row in output[-3:-1]), output
             assert len(conditional) == len(data_paths) and set(conditional) == data_paths, conditional
             n = 2 * len(data_paths) if profile == "on" else 0
-            assert work["opens"] == work["parses"] == work["parsed"] == n, work
+            hits = len(data_paths) if mode == "footer" else 0
+            assert work["opens"] == n and work["hits"] == hits, work
+            assert work["parses"] == work["parsed"] == n - hits, work
+            if mode != "off":
+                assert work["matches"] == work["admissions"] == len(data_paths), work
             return output[:-1], sorted(requests)
 
-        assert observe("off") == observe("on")
+        assert sql("SHOW lakehouse.parquet_metadata_cache") == "off"
+        sql("SET lakehouse.parquet_metadata_cache=footer", user="batch", error="42501")
+        control = observe("off")
+        for mode in ("off", "shadow", "footer"):
+            assert observe("on", mode) == control, mode
 
 
 # What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,

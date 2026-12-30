@@ -31,6 +31,12 @@ pub(crate) struct MetadataWork {
     pub footer_bytes: u64,
     pub parses: u64,
     pub parsed: u64,
+    pub matches: u64,
+    pub hits: u64,
+    pub admissions: u64,
+    pub evictions: u64,
+    pub bypasses: u64,
+    pub duplicate_loads: u64,
 }
 
 pub(crate) fn metadata_work() -> MetadataWork {

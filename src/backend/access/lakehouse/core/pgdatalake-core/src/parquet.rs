@@ -3334,11 +3334,17 @@ enum BatchSource {
     Failed(StorageError),
 }
 
+struct ParsedFooter {
+    metadata: ArrowReaderMetadata,
+    pin: Option<Arc<crate::cache::descriptors::Entry>>,
+}
+
 /// Projected row iterator over one parquet object.
 pub struct ParquetRows {
     /// Scans decode row groups on demand. `open_all` validates the entire
     /// delete file at open and supplies an eager iterator.
     batches: BatchSource,
+    footer_pin: Option<Arc<crate::cache::descriptors::Entry>>,
     current: Option<RecordBatch>,
     row: usize,
     column_names: Vec<String>,
@@ -3503,6 +3509,7 @@ impl ParquetRows {
         batches: impl Iterator<Item = Result<RecordBatch, StorageError>> + Send + 'static,
     ) -> Self {
         Self {
+            footer_pin: None,
             batches: BatchSource::Reading(Box::new(batches)),
             current: None,
             row: 0,
@@ -3671,7 +3678,7 @@ impl ParquetRows {
         } = footer;
         let ranged = RangedReader::new(&io, crate::cache::global(), &key, footer.file_len);
         ranged.observe_declared_footer(&footer);
-        let metadata = Self::parse_footer(&footer, binding)?;
+        let metadata = Self::parse_footer(&ranged, &footer, binding)?;
         // The slot guards the retained footer bytes: released once parsed.
         drop(footer);
         drop(slot);
@@ -3682,33 +3689,55 @@ impl ParquetRows {
 
     /// Parse a footer already read at `footer.file_len`.
     fn parse_footer(
+        ranged: &RangedReader,
         footer: &crate::read_parallel::ParquetFooter,
         binding: Option<ScopedFields<'_>>,
-    ) -> Result<ArrowReaderMetadata, StorageError> {
+    ) -> Result<ParsedFooter, StorageError> {
+        use crate::cache::descriptors::Lookup;
+
         crate::read_profile::observe_metadata(|work| {
             work.opens += 1;
             work.footer_bytes += footer.bytes.len() as u64;
-            work.parses += 1;
         });
-        let mut reader = ParquetMetaDataReader::new();
-        reader
-            .try_parse_sized(&footer.bytes, footer.file_len)
-            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
-        let metadata = reader
-            .finish()
-            .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
-        crate::read_profile::observe_metadata(|work| work.parsed += 1);
+        let lookup =
+            ranged
+                .cache
+                .lookup_footer(&ranged.io, &ranged.key, footer.file_len, &footer.bytes);
+        let (metadata, pin) = match lookup {
+            Lookup::Hit(pin) => (pin.metadata.clone(), Some(pin)),
+            lookup => {
+                crate::read_profile::observe_metadata(|work| work.parses += 1);
+                let mut reader = ParquetMetaDataReader::new();
+                reader
+                    .try_parse_sized(&footer.bytes, footer.file_len)
+                    .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+                let physical = reader
+                    .finish()
+                    .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+                crate::read_profile::observe_metadata(|work| work.parsed += 1);
+                let metadata = Arc::new(physical);
+                let pin = if let Lookup::Load(miss) = lookup {
+                    ranged
+                        .cache
+                        .publish_footer(&ranged.io, miss, &footer.bytes, metadata.clone())
+                } else {
+                    None
+                };
+                (metadata, pin)
+            }
+        };
         // An embedded Arrow schema is a hint, so read scoped types from the
         // physical Parquet schema instead of accepting reinterpretations.
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        ArrowReaderMetadata::try_new(Arc::new(metadata), options)
+        ArrowReaderMetadata::try_new(metadata, options)
+            .map(|metadata| ParsedFooter { metadata, pin })
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn open_with_metadata(
         ranged: RangedReader,
-        metadata: ArrowReaderMetadata,
+        parsed: ParsedFooter,
         projection: &[&str],
         deletes: RowDeletes,
         predicate: Option<&ScanPredicate>,
@@ -3716,10 +3745,13 @@ impl ParquetRows {
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
-        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), metadata);
-        Self::open_projected(
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), parsed.metadata);
+        let mut rows = Self::open_projected(
             ranged, builder, projection, deletes, predicate, binding, columns, guarded,
-        )
+        )?;
+        rows.footer_pin = parsed.pin;
+        Ok(rows)
     }
 
     /// Open with no schema-evolution context: a projected column absent
@@ -3799,7 +3831,7 @@ impl ParquetRows {
             })?;
         let ranged = RangedReader::new(io, cache, key, footer.file_len);
         ranged.observe_declared_footer(&footer);
-        let metadata = Self::parse_footer(&footer, binding)?;
+        let metadata = Self::parse_footer(&ranged, &footer, binding)?;
         Self::open_with_metadata(
             ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
         )
@@ -4537,6 +4569,7 @@ impl ParquetRows {
         let mut column_names = Vec::with_capacity(projection_len);
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(Self {
+            footer_pin: None,
             num_rows_in_current: 0,
             read_rows: false,
             batches: match (placed, selected_rows) {
@@ -4620,6 +4653,7 @@ impl ParquetRows {
         let indices: Vec<usize> = (0..names.len()).collect();
         let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
         Ok(Self {
+            footer_pin: None,
             num_rows_in_current: 0,
             read_rows: false,
             batches: BatchSource::Reading(batches),
@@ -12898,7 +12932,10 @@ mod pos_delete_applicability_tests {
                 let ahead = ranged.ahead.clone();
                 let rows = ParquetRows::open_with_metadata(
                     ranged,
-                    metadata,
+                    super::ParsedFooter {
+                        metadata,
+                        pin: None,
+                    },
                     &["id"],
                     RowDeletes::default(),
                     None,
@@ -14137,6 +14174,116 @@ mod pos_delete_applicability_tests {
             .lock()
             .unwrap();
         assert_eq!(retained.len(), pairs[0].len());
+    }
+
+    #[test]
+    fn footer_reuse_rebinds_and_keeps_pins_charged_after_reset() {
+        use crate::cache::MetadataMode;
+        let file = advance_failure_fixture(32);
+        let len = file.len();
+        let fixture = RangeFixture::new(file);
+        let io = fixture.io.clone().with_declared_len(len as u64);
+        let cache = Box::leak(Box::new(BlockCache::new(256 * 1024)));
+        cache.set_metadata_mode(MetadataMode::Footer);
+        crate::read_profile::set_enabled(true);
+        let first = open_advance_fixture(&io, &["id"], cache).unwrap();
+        let second = open_advance_fixture(&io, &["score"], cache).unwrap();
+        assert_eq!(first.column_names, ["id"]);
+        assert_eq!(second.column_names, ["score"]);
+        let work = crate::read_profile::metadata_work();
+        assert_eq!((work.opens, work.parses, work.hits), (2, 1, 1));
+        let live = cache.metadata_stats();
+        assert_eq!(live.entries, 1);
+        assert!(live.charged > 0);
+        cache.set_max_bytes(0);
+        assert_eq!(cache.metadata_stats().entries, 0);
+        assert_eq!(cache.metadata_stats().charged, live.charged);
+        drop(first);
+        assert_eq!(cache.metadata_stats().charged, live.charged);
+        drop(second);
+        assert_eq!(cache.metadata_stats().charged, 0);
+        cache.set_max_bytes(256 * 1024);
+        cache.set_metadata_mode(MetadataMode::Shadow);
+        for _ in 0..2 {
+            open_advance_fixture(&io, &["id"], cache).unwrap();
+        }
+        let work = crate::read_profile::metadata_work();
+        assert_eq!(
+            (work.opens, work.parses, work.matches, work.hits),
+            (4, 3, 2, 1)
+        );
+        cache.set_metadata_mode(MetadataMode::Off);
+        assert_eq!(cache.metadata_stats().charged, 0);
+        crate::read_profile::set_enabled(false);
+    }
+
+    #[test]
+    fn footer_publication_is_scoped_and_fenced() {
+        use crate::cache::{descriptors::Lookup, MetadataMode};
+        let file = advance_failure_fixture(32);
+        let len = file.len() as u64;
+        let fixture = RangeFixture::new(file.clone());
+        let other = RangeFixture::new(file.clone());
+        let cache = BlockCache::new(256 * 1024);
+        cache.set_metadata_mode(MetadataMode::Footer);
+        let io = &fixture.io;
+        let physical = Arc::new(
+            ParquetMetaDataReader::new()
+                .parse_and_finish(&Bytes::from(file.clone()))
+                .unwrap(),
+        );
+        let load = || match cache.lookup_footer(io, "data", len, &file) {
+            Lookup::Load(miss) => miss,
+            _ => panic!("expected an empty directory"),
+        };
+        let stale = load();
+        cache.set_metadata_mode(MetadataMode::Off);
+        cache.set_metadata_mode(MetadataMode::Footer);
+        assert!(cache
+            .publish_footer(io, stale, &file, physical.clone())
+            .is_none());
+        let mut misses: Vec<_> = (0..8).map(|_| load()).collect();
+        let installed = std::thread::scope(|s| {
+            let jobs: Vec<_> = misses
+                .drain(..)
+                .map(|miss| {
+                    let (cache, data, metadata) = (&cache, &file, physical.clone());
+                    s.spawn(move || cache.publish_footer(io, miss, data, metadata).is_some())
+                })
+                .collect();
+            jobs.into_iter()
+                .filter_map(|job| job.join().unwrap().then_some(()))
+                .count()
+        });
+        assert_eq!(installed, 1);
+        assert!(matches!(
+            cache.lookup_footer(io, "data", len, &file),
+            Lookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup_footer(io, "data", len, &file[1..]),
+            Lookup::Parse
+        ));
+        assert!(matches!(
+            cache.lookup_footer(io, "data", len + 1, &file),
+            Lookup::Load(_)
+        ));
+        assert!(matches!(
+            cache.lookup_footer(&other.io, "data", len, &file),
+            Lookup::Load(_)
+        ));
+        let block = vec![0; 32768];
+        for n in 0..9 {
+            cache.keep_bytes(io, &format!("block-{n}"), &block, true);
+        }
+        assert!(cache.memory_stats().evicted > 0);
+        assert!(cache.memory_stats().charged + cache.metadata_stats().charged <= 256 * 1024);
+        assert!(matches!(
+            cache.lookup_footer(io, "data", len, &file),
+            Lookup::Hit(_)
+        ));
+        drop(fixture);
+        assert_eq!(cache.metadata_stats().charged, 0);
     }
 
     #[test]

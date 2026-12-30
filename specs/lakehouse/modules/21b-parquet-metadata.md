@@ -125,6 +125,27 @@ including trailers, `parses` physical decode attempts and `parsed` successful
 decodes. The generic Arrow builder and discarded speculation are outside
 this scope. Reset with the read profile where available.
 
+### Experimental physical descriptors
+
+`lakehouse.parquet_metadata_cache` defaults to `off`. With `shadow` the
+reader retains and compares, then parses normally. With `footer` a match
+reuses only the Parquet descriptor. Enable `read_profile` to see `matches`,
+`hits` (parses saved), `admissions`, pressure `evictions`, identity or
+input `bypasses` and lost publication races (`duplicate_loads`).
+`parquet_retention` reports entries, resident, pinned and total charged
+bytes at sampling time. Pinned and resident overlap. These charges share
+`cache_max_bytes` with `block_cache` and consume retention credit where
+the owner applies. All modes respect `cache_enabled`.
+
+The shared Rust entry point is `BlockCache::set_metadata_mode`.
+Cross-handle remote reuse requires the existing successful range lease
+and validator. Otherwise a handle without a lease can match only its own
+remote scope. Local immutable roots keep the block cache scope. A failed
+or unpinned lease bypasses. Exact bytes and length must still agree.
+The decoder always binds the current Arrow schema, projection, deletes
+and predicates. The generic Arrow builder, including budgeted opens,
+does not participate. No request savings are assumed.
+
 Require these controls before enabling each path.
 
 - Test shared code without PostgreSQL. Compare fork and stock FDW and

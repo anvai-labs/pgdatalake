@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-30 UTC)* The 76 settings visible on a Linux fork that preloads the library
+*(2026-12-30 UTC)* The 77 settings visible on a Linux fork that preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -19,7 +19,7 @@ superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
 **In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19,
-74 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
+75 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
 shared settings have different defaults. `cte_pivot`,
 `cte_predicate_pushdown` and `cte_stats_hook` are off there.
 `publish_database` is empty: no publisher starts until it names a database and
@@ -34,9 +34,9 @@ These are
 `scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
-**On PostgreSQL 18** the package has 53: `catalog_table_ttl_sec`, `nestloop_guard`,
+**On PostgreSQL 18** the package has 54: `catalog_table_ttl_sec`, `nestloop_guard`,
 `join_count_capture`, `join_count_mode`, `join_count_session`
-and `reader_shadow` are absent. **On 17** it has 49.
+and `reader_shadow` are absent. **On 17** it has 50.
 `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `metadata_validation_ttl_sec` and `parquet_validation_ttl_sec` exist on both, and no
@@ -88,6 +88,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `nestloop_guard` | on | on, off | user | Avoid unmaterialized Nested Loop rescans over remote lakehouse inner inputs when safer join strategies exist. |
 | `parallel_small_ranges` | off | on, off | user | Overlap bounded small Parquet ranges requested for one batch. |
 | `parquet_compression` | zstd | zstd, snappy, uncompressed | user | Compression codec for Parquet data. |
+| `parquet_metadata_cache` | off | off, shadow, footer | superuser | Retain backend-local Parquet descriptors after ordinary acquisition. |
 | `parquet_range_gap_bytes` | 16384 | 0 to 65536 | superuser | Maximum extra bytes between demanded Parquet ranges in a continued row group. |
 | `parquet_row_group_rows` | 262144 | 1 to 1048576 | user | Maximum rows in one Parquet row group. |
 | `parquet_row_group_size` | 32 MB | 1 to 131072 kB | user | Uncompressed byte budget of one Parquet row group. |
