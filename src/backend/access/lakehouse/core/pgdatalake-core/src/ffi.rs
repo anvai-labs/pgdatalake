@@ -371,7 +371,9 @@ pub struct ScanSession {
     paired_open_end: usize,
     // Pruning can skip task zero. A permit request is not a successful open.
     last_tiled_task: Option<u64>,
-    join_hint: Option<crate::scan::ScanPredicate>,
+    // The session publishes immutable hints. A helper opening a file may
+    // still own the previous snapshot after narrowing or rewind.
+    join_hint: Option<Arc<crate::scan::ScanPredicate>>,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
@@ -400,7 +402,7 @@ impl ScanSession {
     fn read_options<'a>(
         &self,
         read_interrupt: Option<extern "C" fn() -> bool>,
-        join_predicate: Option<&'a crate::scan::ScanPredicate>,
+        join_predicate: Option<&'a Arc<crate::scan::ScanPredicate>>,
     ) -> ReadTaskOptions<'a> {
         ReadTaskOptions {
             interrupt: read_interrupt,
@@ -413,7 +415,7 @@ impl ScanSession {
     }
 
     fn join_keeps_task(&self, index: usize) -> bool {
-        self.read.join_keeps_task(index, self.join_hint.as_ref())
+        self.read.join_keeps_task(index, self.join_hint.as_deref())
     }
 
     fn from_read_plan(read: PreparedReadPlan) -> Self {
@@ -1139,14 +1141,14 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
         let name = borrow_string(field);
         match crate::scan::join_range_narrowed(
             s.read.schema(),
-            s.join_hint.clone(),
+            s.join_hint.as_deref().cloned(),
             &name,
             lo,
             hi,
             is_date,
         ) {
             Some(hint) => {
-                s.join_hint = Some(hint);
+                s.join_hint = Some(Arc::new(hint));
                 true
             }
             None => false,
@@ -1188,7 +1190,7 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
         let name = unsafe { CStr::from_ptr(field) }.to_str().ok()?;
         crate::scan::join_domain_narrowed(
             s.read.schema(),
-            s.join_hint.clone(),
+            s.join_hint.as_deref().cloned(),
             name,
             &domain,
             false,
@@ -1197,7 +1199,7 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
     let Ok(Some(hint)) = candidate else {
         return false;
     };
-    s.join_hint = Some(hint);
+    s.join_hint = Some(Arc::new(hint));
     true
 }
 

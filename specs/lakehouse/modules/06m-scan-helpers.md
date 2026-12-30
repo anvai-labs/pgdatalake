@@ -1664,6 +1664,34 @@ This covers string contents only. Tree nodes, allocation overhead,
 escaping fields, plans and decoder storage still need bounds. Keep
 real budgeted helpers disabled.
 
+### Borrow predicates during file open
+
+The PostgreSQL scan session shares an immutable join hint with its
+helper plan. Starting the plan or narrowing it shares the accepted
+tree, including nested integer lists. An open in progress can finish
+with the previous hint. The worker releases its reference on return
+from open, before reporting the open or delivering a batch. Failed
+opens also release the reference. Rejected offers leave the session
+hint intact.
+
+Serial and helper opens use the same [Parquet reader][pred-open].
+It borrows the base predicate and join hint. Only the existing file
+ID and projected type checks can admit the shared restriction.
+Visit these roots in order as one conjunction, including after a
+speculative footer read. Any root can exclude a row group. Intersect
+page candidates and keep one ordered set of Bloom candidates under
+the same file limits. Preserve alternatives within each root.
+Pruning-only evidence cannot remove an individual row from a
+surviving batch. Both early and final Arrow filters use the same
+rule compiler.
+
+This removes temporary predicate trees at open. Building a replacement
+hint can still copy the previous tree. Prepared plans, compiled rules,
+map nodes, escaping metadata and decoder storage still need bounds.
+Retain the pre-open refusal for real budgeted helpers.
+
+[pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

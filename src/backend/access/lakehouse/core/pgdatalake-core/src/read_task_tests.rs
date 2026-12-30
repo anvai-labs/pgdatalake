@@ -3615,10 +3615,10 @@ fn dropped_key_predicates_keep_files_and_row_groups() {
         field: "score".into(),
         value: json!(20),
     };
-    let nested = ScanPredicate::And(vec![
+    let nested = Arc::new(ScanPredicate::And(vec![
         visible,
         ScanPredicate::PruningOnly(Box::new(hidden.clone())),
-    ]);
+    ]));
     // Suppressed columns use an empty name internally. It must not
     // become a way to match an unprojected field's statistics.
     let unnamed = ScanPredicate::Eq {
@@ -3628,7 +3628,7 @@ fn dropped_key_predicates_keep_files_and_row_groups() {
     for (base, join) in [
         (Some(&unnamed), None),
         (Some(&hidden), None),
-        (Some(&nested), None),
+        (Some(nested.as_ref()), None),
         (None, Some(&nested)),
     ] {
         let read = fixture.plan(base).prepare().unwrap();

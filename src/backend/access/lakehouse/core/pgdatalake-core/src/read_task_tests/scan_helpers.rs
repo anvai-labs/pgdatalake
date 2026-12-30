@@ -69,10 +69,10 @@ fn one_file_preserves_serial_positions_filters_and_projected_values() {
     let fixture = SignedFixture::ordinary();
     for file in 0..=1 {
         let projection = ["label", "score", "score"];
-        let predicate = ScanPredicate::Eq {
+        let predicate = Arc::new(ScanPredicate::Eq {
             field: "score".into(),
             value: json!(20),
-        };
+        });
         let options = ReadTaskOptions {
             join_predicate: Some(&predicate),
             preferences: crate::read_policy::ReadPreferences {
@@ -305,10 +305,10 @@ fn positions_survive_both_delete_kinds_and_empty_filters_emit_nothing() {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].start_abs, 0);
     assert_eq!(batches[0].live_idx, [2]);
-    let predicate = ScanPredicate::Eq {
+    let predicate = Arc::new(ScanPredicate::Eq {
         field: "score".into(),
         value: json!(99),
-    };
+    });
     let filtered = unit(
         &fixture,
         &["score"],
@@ -815,10 +815,10 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
 fn a_filtered_file_does_not_enable_speculative_opens() {
     use crate::scan_helpers::{Limits, Pull, ScanPool};
     let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
-    let predicate = ScanPredicate::Eq {
+    let predicate = Arc::new(ScanPredicate::Eq {
         field: "score".into(),
         value: json!(9999),
-    };
+    });
     let plan = unit(
         &fixture,
         &["score"],
@@ -1022,10 +1022,10 @@ fn join_skip_polls_long_gaps_and_joins_without_an_open() {
     let fixture = SignedFixture::new(objects, ProviderResponse::Available);
     let read = fixture.plan(None).prepare_managed().unwrap();
     let before = fixture.requests();
-    let hint = ScanPredicate::Eq {
+    let hint = Arc::new(ScanPredicate::Eq {
         field: "prefix".into(),
         value: json!(100),
-    };
+    });
     // Poll before scanning, after each 128-task window, including the short
     // tail, and before waiting for a batch.
     for cancel_at in [None, Some(2), Some(4)] {
@@ -1076,9 +1076,11 @@ fn join_skip_polls_long_gaps_and_joins_without_an_open() {
 fn a_bound_after_the_first_row_skips_the_files_not_opened_yet() {
     use crate::scan_helpers::{Limits, ScanPool};
     let (read, requests) = join_gap_fixture();
-    let equals = |value: i64| ScanPredicate::Eq {
-        field: "prefix".into(),
-        value: json!(value),
+    let equals = |value: i64| {
+        Arc::new(ScanPredicate::Eq {
+            field: "prefix".into(),
+            value: json!(value),
+        })
     };
     let plan = HelperPlan::new(
         &read,
@@ -1119,10 +1121,10 @@ fn a_bound_after_the_first_row_skips_the_files_not_opened_yet() {
 fn join_skip_keeps_physical_ordinals_at_every_width() {
     use crate::scan_helpers::{Limits, ScanPool};
     let (read, requests) = join_gap_fixture();
-    let hint = ScanPredicate::Eq {
+    let hint = Arc::new(ScanPredicate::Eq {
         field: "prefix".into(),
         value: json!(12),
-    };
+    });
     for workers in [1, 3, 4, 10] {
         let plan = HelperPlan::new(
             &read,
@@ -1200,15 +1202,17 @@ fn helper_pruning_distinguishes_three_empty_scans() {
         (Some("score"), (0, 1, 1, 1)),
         (None, (0, 1, 1, 0)),
     ] {
-        let hint = field.map(|field| ScanPredicate::Eq {
-            field: field.into(),
-            value: json!(100),
+        let hint = field.map(|field| {
+            Arc::new(ScanPredicate::Eq {
+                field: field.into(),
+                value: json!(100),
+            })
         });
         let options = ReadTaskOptions {
             join_predicate: hint.as_ref(),
             ..Default::default()
         };
-        let serial = if read.join_keeps_task(0, hint.as_ref()) {
+        let serial = if read.join_keeps_task(0, hint.as_deref()) {
             let mut rows = read.open_task(0, &["score"], options).unwrap();
             assert!(rows.next_batch().unwrap().is_none());
             (

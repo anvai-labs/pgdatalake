@@ -8,8 +8,8 @@ use crate::manifest::{DataContent, DataFile};
 #[cfg(feature = "host-integration")]
 use crate::memory::front;
 use crate::parquet::{
-    Absence, AbsentFields, CellValue, GuardedRowGroups, IcebergFields, LoadedDeletes, ParquetRows,
-    ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
+    Absence, AbsentFields, CellValue, FilePredicates, GuardedRowGroups, IcebergFields,
+    LoadedDeletes, ParquetRows, ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
 use crate::read_parallel::{skip_file_head, FileOpenQueue};
 use crate::reuse::authority::ReadAuthority;
@@ -19,7 +19,6 @@ use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 use crate::storage::ReadInterruptProbe;
 use crate::storage::{ReadCancellation, RowDemand, S3Options, StorageError, StorageIo};
 use std::collections::BTreeMap;
-#[cfg(feature = "host-integration")]
 use std::sync::Arc;
 
 struct TaskScope {
@@ -136,7 +135,7 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) preferences: crate::read_policy::ReadPreferences,
     pub(crate) continued_file: bool,
     pub(crate) rows_given: bool,
-    pub(crate) join_predicate: Option<&'a ScanPredicate>,
+    pub(crate) join_predicate: Option<&'a Arc<ScanPredicate>>,
 }
 
 impl Default for ReadTaskOptions<'_> {
@@ -762,14 +761,10 @@ impl PreparedReadPlan {
             mode: scope.field_mode,
             absent: &scope.absent,
         });
-        let combined;
-        let predicate = match (&self.predicate, options.join_predicate) {
-            (Some(base), Some(hint)) => {
-                combined = ScanPredicate::And(vec![base.clone(), hint.clone()]);
-                Some(&combined)
-            }
-            (base, hint) => base.as_ref().or(hint),
-        };
+        let predicate = FilePredicates::new(
+            self.predicate.as_ref(),
+            options.join_predicate.map(Arc::as_ref),
+        );
         let open = |index: usize| {
             let file = &plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
