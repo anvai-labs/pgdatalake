@@ -212,7 +212,7 @@ runs. Do not include local paths in public receipts.
 | Workload | Use the 10,100-row mixed cut above. Require zero result differences and the original membership for each read. |
 | Isolation | Give the disposable postmaster scope four CPUs of quota, 2 GiB of memory and zero swap. Verify all three limits around every sample. Reject OOM events and decreasing peak counters. The client and object emulator run outside. |
 | Order | One untimed warm-up per arm. Then three matched pairs per policy and query, alternating heap-first, managed-first, heap-first. |
-| Client | Fresh restricted backend per query, JIT off and no parallel query workers. Compare effective settings across sessions. |
+| Client | Fresh restricted backend per arm, JIT off and no parallel query workers. Compare effective settings across sessions. |
 | Summary | Report all samples and min, median and max per arm. No tail percentile estimate from three samples. |
 
 Only the last JSON line after a successful exit is the comparison
@@ -228,6 +228,28 @@ and cannot close P3. Set those budgets before running a scale test.
 Withhold execution cost. This canary lacks full launch-to-teardown
 duration, provider request classes, storage and network accounting
 and a priced machine shape.
+
+### Same-connection comparison
+
+Pass `--reuse` to execute the identical statement twice in each arm,
+including warm-up. Use separate autocommit statements on one restricted
+backend. Check the PID and exact result each time. Clear origin counters
+before each statement. A retained cut alone cannot prove a new read.
+Require a fresh catalog and metadata GET and the original cut on each
+managed read. Allow zero Parquet bytes on repeat. Keep the heap silent.
+
+Report 48 observations in 16 groups instead of 24 in eight. For each
+metric subtract first from repeat **within each pair**, then summarize
+the three differences by policy, query and table. The fixed order mixes
+connection reuse with cache effects and elapsed time. The first read
+has no cold-cache guarantee. These observations cannot identify a cause.
+
+After sampling, use a separate restricted connection for an untimed
+control. Read both managed queries at 90%, revoke SELECT from another
+connection and require `42501` without origin access. Restore SELECT
+under the 1% policy and check both results and membership again on
+the same backend. Reject the whole run on failure. The reported peak
+ends before this control. CI exercises this mode without timing.
 
 ## Resource observations
 

@@ -1,8 +1,47 @@
 """Untimed PostgreSQL protected query preflight on a disposable fork cluster."""
 
+from collections import Counter
 from importlib import import_module
 import json
 from unittest.mock import patch
+
+
+def check_origin(db, calls, responses):
+    assert Counter(calls) == Counter((method, path) for method, path, _ in responses)
+    for route in (f"/v1/enrolled/namespaces/{db}/tables/events",
+                  f"/warehouse/{db}/metadata/metadata.json"):
+        assert calls.count(("GET", route)) == 1
+        assert any(method == "GET" and path == route and size > 0
+                   for method, path, size in responses)
+
+
+def check_policy_change(reader, sql, db, role, calls, responses, rls, baseline, broad, narrow):
+    pid = reader("SELECT pg_backend_pid()")
+    reader("SET max_parallel_workers_per_gather=0")
+
+    def verify(rows):
+        for query, expected in (("extra", rows), ("count(*)", [len(rows)])):
+            calls.clear()
+            responses.clear()
+            assert sorted(map(int, reader(f"SELECT {query} FROM managed"))) == expected
+            check_origin(db, calls, responses)
+            assert rls.current_cut(reader) == baseline
+
+    verify(broad)
+    sql(db, f"REVOKE SELECT ON managed FROM {role}")
+    for query in ("extra", "count(*)"):
+        calls.clear()
+        responses.clear()
+        reader(f"SELECT {query} FROM managed", "42501")
+        assert not calls and not responses
+    sql(db, f"""
+        BEGIN;
+        ALTER POLICY visible ON managed USING (id < 1);
+        GRANT SELECT ON managed TO {role};
+        COMMIT;
+    """)
+    verify(narrow)
+    assert reader("SELECT pg_backend_pid()") == pid
 
 
 def check(*, observer=None):
@@ -61,34 +100,45 @@ def check(*, observer=None):
                             assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
                             reader("SET max_parallel_workers_per_gather=0")
                             assert reader("SHOW max_parallel_workers_per_gather") == ["0"]
-                            calls.clear()
-                            responses.clear()
                             statement = f"SELECT {query} FROM {table}"
                             if observer:
                                 observer.prepare(reader)
-                            if observer and pair:
-                                actual, metrics = observer.execute(reader, statement)
-                            else:
-                                actual, metrics = reader(statement), {}
-                            assert sorted(map(int, actual)) == expected
-                            if observer:
-                                assert len(calls) == len(responses)
-                                observer.record(pair, percent, query, table, metrics, responses, len(rows))
-                            if table == "reference_rows":
-                                assert not calls and not responses
-                                continue
-                            cut = rls.current_cut(reader)
-                            assert cut["pin"] == fixture.analyze.HEAD and len(cut["overlay"]) == 1
-                            if baseline is None:
-                                baseline = cut
-                            assert cut == baseline
-                            assert len(calls) == len(responses)
-                            payload = sum(n for _, path, n in responses if path.endswith(".parquet"))
-                            assert payload > 0
-                            print(json.dumps({"case": "protected-preflight", "percent": percent,
-                                              "query": query, "authorized_rows": len(rows),
-                                              "requests": len(calls), "parquet_bytes": payload,
-                                              "file_bytes": file_size, "cut": cut}), flush=True)
+                            pid = reader("SELECT pg_backend_pid()")
+                            phases = ("first", "repeat") if observer and observer.reuse else ("first",)
+                            for phase in phases:
+                                calls.clear()
+                                responses.clear()
+                                if observer and pair:
+                                    actual, metrics = observer.execute(reader, statement)
+                                else:
+                                    actual, metrics = reader(statement), {}
+                                assert reader("SELECT pg_backend_pid()") == pid
+                                assert sorted(map(int, actual)) == expected
+                                if table == "reference_rows":
+                                    assert not calls and not responses
+                                else:
+                                    # Last-cut evidence persists between statements. Require
+                                    # an independent catalog observation in this window.
+                                    check_origin(db, calls, responses)
+                                    cut = rls.current_cut(reader)
+                                    assert cut["pin"] == fixture.analyze.HEAD and len(cut["overlay"]) == 1
+                                    if baseline is None:
+                                        baseline = cut
+                                    assert cut == baseline
+                                    payload = sum(n for _, path, n in responses if path.endswith(".parquet"))
+                                    assert payload > 0 or phase == "repeat"
+                                    if not observer or not observer.reuse:
+                                        print(json.dumps({"case": "protected-preflight", "percent": percent,
+                                                          "query": query, "authorized_rows": len(rows),
+                                                          "requests": len(calls), "parquet_bytes": payload,
+                                                          "file_bytes": file_size, "cut": cut}), flush=True)
+                                if observer:
+                                    observer.record(pair, percent, query, table, metrics, responses,
+                                                    len(rows), phase)
+            if observer and observer.reuse:
+                with login(db, role) as reader:
+                    check_policy_change(reader, sql, db, role, calls, responses, rls, baseline,
+                                        rows, sorted(i for i in published + staged if i % 100 == 0))
 
 
 if __name__ == "__main__":
