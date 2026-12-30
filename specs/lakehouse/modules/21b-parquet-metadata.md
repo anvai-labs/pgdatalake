@@ -139,6 +139,14 @@ bytes at sampling time. Pinned and resident overlap. These charges share
 `cache_max_bytes` with `block_cache` and consume retention credit where
 the owner applies. All modes respect `cache_enabled`.
 
+Use total outstanding charges to calculate the shortfall, including
+retired pins. Under pressure select only idle victims, optional entries
+first. An optional insertion cannot evict a footer. If no eligible set
+can supply both the slot and the bytes, decline without unlinking
+anything. Release outside the directory lock and recheck before
+publication. A racing reset, resize or insertion can prevent publication
+even after a feasible eviction. The ordinary parse remains usable.
+
 The shared Rust entry point is `BlockCache::set_metadata_mode`.
 Cross-handle remote reuse requires the existing successful range lease
 and validator. Otherwise a handle without a lease can match only its own
@@ -173,8 +181,18 @@ The fork and stock 19 export the diagnostic implementation. Stock
 17 and 18 omit it. On those versions the fixture checks results,
 plans, requests, error codes and permissions directly. Only builds
 exporting the diagnostic supply evidence about parse and pin counts.
-These checks do not qualify concurrent live catalog commits or relax
-the deployment gates.
+
+The [catalog append fixture](../../../src/test/lakehouse/fixtures/table-answers-other-engine-check.py)
+runs as `CASES=parquet_commit` with the existing CI catalog setup.
+Use `--stock` for the stock adapter. Two independent FDW readers with
+`off` and `full` each warm a snapshot and pause a serial cursor after
+one row. A third connection appends through the FDW. Check REST parentage,
+file inventory, completion on the old snapshot and two fresh reads of
+the child with duplicate values and NULLs. Disable table-answer reuse
+where supported and keep strict data validation. On builds with counters,
+require warm hits only inside a snapshot, including for unchanged files.
+This tests a commit between fetches. It does not exercise concurrent
+replacement during a provider request or qualify a live deployment.
 
 Require these controls before enabling each path.
 

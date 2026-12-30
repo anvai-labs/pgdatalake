@@ -117,6 +117,14 @@ impl<K: Eq + Hash, V> RecencyMap<K, V> {
         Some(value)
     }
 
+    /// Inspect potential victims without changing their positions.
+    pub(crate) fn oldest_first(&self) -> impl Iterator<Item = (&Arc<K>, &V)> {
+        self.by_time.values().map(|key| {
+            let value = self.peek(key).expect("position names a live key");
+            (key, value)
+        })
+    }
+
     pub(crate) fn pop_oldest(&mut self) -> Option<(Arc<K>, V)> {
         let (_, key) = self.by_time.pop_first()?;
         let (_, value) = self.by_key.remove(&key).expect("position names a live key");

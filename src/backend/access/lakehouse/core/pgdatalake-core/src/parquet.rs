@@ -14392,6 +14392,65 @@ mod pos_delete_applicability_tests {
     }
 
     #[test]
+    fn footer_pressure_reclaims_only_idle_entries() {
+        use crate::cache::{descriptors::Lookup, MetadataMode};
+        let file = advance_failure_fixture(32);
+        let len = file.len() as u64;
+        let fixture = RangeFixture::new(file.clone());
+        let io = &fixture.io;
+        let physical = Arc::new(
+            ParquetMetaDataReader::new()
+                .parse_and_finish(&Bytes::from(file.clone()))
+                .unwrap(),
+        );
+        let cache = BlockCache::new(1024 * 1024);
+        cache.set_metadata_mode(MetadataMode::Footer);
+        let lookup = |path: &str| cache.lookup_footer(io, path, len, &file);
+        let publish = |path: &str| {
+            let Lookup::Load(miss) = lookup(path) else {
+                panic!("expected a miss for {path}");
+            };
+            cache.publish_footer(io, miss, &file, physical.clone())
+        };
+
+        let first = publish("first").unwrap();
+        let unit = cache.metadata_stats().charged;
+        cache.set_max_bytes(20 * unit);
+        drop(publish("second").unwrap());
+        // One extra byte needs both slots. No partial eviction on refusal.
+        let Lookup::Load(miss) = lookup("large") else {
+            panic!("expected a miss");
+        };
+        let mut larger = file.clone();
+        larger.push(0);
+        assert!(cache
+            .publish_footer(io, miss, &larger, physical.clone())
+            .is_none());
+        assert_eq!(cache.metadata_stats().entries, 2);
+
+        // The oldest entry has an active reader. Replacing the idle
+        // entry should succeed without unpublishing the first one.
+        let third = publish("third").expect("idle second footer can fund third");
+        assert!(matches!(lookup("second"), Lookup::Load(_)));
+        assert!(publish("fourth").is_none());
+        assert!(matches!(lookup("first"), Lookup::Hit(_)));
+        assert!(matches!(lookup("third"), Lookup::Hit(_)));
+        assert_eq!(cache.metadata_stats().pinned, 2 * unit);
+
+        // A reset hides both entries but does not refund their pins.
+        cache.set_metadata_mode(MetadataMode::Full);
+        assert!(publish("fourth").is_none());
+        drop(first);
+        drop(publish("fourth").unwrap());
+        // One retired pin and one idle entry. Reclaim the latter.
+        drop(publish("fifth").expect("retired bytes count against the cap"));
+        assert!(matches!(lookup("fourth"), Lookup::Load(_)));
+        assert_eq!(cache.metadata_stats().charged, 2 * unit);
+        drop(third);
+        assert_eq!(cache.metadata_stats().charged, unit);
+    }
+
+    #[test]
     fn footer_publication_is_scoped_and_fenced() {
         use crate::cache::{descriptors::Lookup, MetadataMode};
         let file = advance_failure_fixture(32);

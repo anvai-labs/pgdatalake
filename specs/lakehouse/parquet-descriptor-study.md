@@ -96,8 +96,58 @@ single-page bypass. It keeps eight footers at 1,377,968 estimated bytes
 per backend with no optional entry eviction. The cold pressure case
 still merits investigation for range planning. No request savings.
 
+## Retention under pressure
+
+Run the shared reader tests from `src/backend/access/lakehouse/core`.
+No PostgreSQL installation or external objects are required.
+
+```sh
+cargo test --locked --release -p pgdatalake-core --lib --no-default-features metadata_capacity_sweep -- --nocapture
+cargo test --locked --release -p pgdatalake-core --lib --no-default-features footer_pressure_reclaims_only_idle_entries
+```
+
+The untimed sweep fixes the total at 112 KiB and varies the descriptor
+ceiling only in the test build. A sorted 20,000-row integer column has
+one row group and 16 pages. Read row 5, change the predicate to row
+19,999, then read row 5 again after replacing every raw range with a
+disjoint entry. Each open checks the exact output and page pruning.
+The last two opens gave the same hit counts per open on local Linux.
+
+| Test ceiling | Estimated bytes held | Footer hits | Offset hits | Column hits |
+|---:|---:|---:|---:|---:|
+| 0% | 0 | 0 | 0 | 0 |
+| 5% | 3,844 | 1 | 0 | 0 |
+| 10% | 6,483 | 1 | 1 | 0 |
+| 20% | 19,591 | 1 | 1 | 1 |
+
+For every ceiling the raw cache filled 10,948 bytes on the first open,
+10,022 on the changed predicate and 10,948 after eviction. This excludes
+the deliberate replacement. No reader
+pin remained after each close. The larger share paid for an extra index
+on this layout. It provides no evidence of request, latency or cloud
+savings. Keep the 10% ceiling and disabled default.
+
+The separate pressure regression fits two equal entries. With one
+pinned, a candidate one byte larger used to remove both entries and
+then fail admission. Now both survive. An equal-size candidate replaces
+only the idle entry, including when the other reader has outlived a
+directory reset.
+
+## Commit between fetches
+
+The [FDW cursor check](modules/21b-parquet-metadata.md#experimental-physical-descriptors)
+passed locally on the fork and stock PostgreSQL 17–19 with a loopback
+REST and object fixture using synthetic validators. The parent had
+five rows across two files. The child had eight across three. Both
+cursors finished on the parent. Each fresh scan returned all eight
+rows, including both NULLs and both copies of 5. The fork and stock 19
+reported ten opens per reader. The disabled reader had no hits. Full
+mode had two hits while reading the parent again and three on the
+second child scan. The first child scan parsed all three files.
+
 ## Remaining qualification
 
-A capacity sweep, broader workload coverage, production memory and cost
-evidence, and a live catalog commit race remain open. Keep the existing
-strict default and all mandatory validation.
+A single layout cannot determine an optimal capacity. Broader workload
+coverage, production memory and cost evidence and provider-specific
+concurrent write qualification remain open. Keep the existing strict
+default and all mandatory validation.

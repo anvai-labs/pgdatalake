@@ -15,10 +15,12 @@ A kept answer may delay when a read sees another engine's commit. It may not:
   code of another extension, and whatever runs inside any of them, ask the
   catalog as they did before.
 
-Each case first proves that the kept answer is in play: a plain read after
+Each table-answer case first proves that the kept answer is in play: a plain read after
 Trino's commit still shows the old count. `--stock` runs the cases the stock
 package has: no managed table, no FOR VERSION AS OF and no request ledger.
 On stock PostgreSQL 17 and 18, which keep no answer, one case checks just that.
+The separate parquet_commit case uses a PostgreSQL writer on every version
+and asks the catalog for the current snapshot on new scans.
 """
 
 import argparse
@@ -1311,6 +1313,83 @@ def other_code_reads(t):
         t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
 
 
+def parquet_commit(t):
+    """A direct FDW append advances the catalog between fetches of two
+    serial scans. The cursors keep their pin. New scans rebind even the
+    files that both snapshots reference (module 21b)."""
+    t.foreign()
+    db, = t.run("SELECT current_database()")
+    user = os.environ.get("PGUSER", "postgres")
+    diagnostic = int(t.run("SHOW server_version_num")[0]) >= 190000
+    module = "anvai_lake_fdw" if t.stock else "lakehouse"
+    query = f"SELECT coalesce(k::text, 'NULL') FROM {t.name}"
+    # Add a second file so FETCH 1 leaves an unopened file. No ORDER BY
+    # or aggregate can drain the scan before the concurrent commit.
+    t.run(f"INSERT INTO {t.name} VALUES (4), (NULL)")
+    old = ["1", "2", "3", "4", "NULL"]
+    new = sorted(old + ["5", "5", "NULL"])
+
+    def head():
+        _, _, table = provider.catalog_identity(t.ns, t.name)
+        md = table["metadata"]
+        pin = md["current-snapshot-id"]
+        snap, = [s for s in md["snapshots"] if s["snapshot-id"] == pin]
+        files = t.run("SELECT file_path, record_count, file_size_in_bytes "
+                      f"FROM lakehouse.data_files('{t.name}') WHERE snapshot_id_resolved = {pin}")
+        assert len(files) == len(set(files)) >= 2, (pin, files)
+        return md["table-uuid"], snap, set(files)
+
+    def check_work(run, mode, opens, repeated):
+        # Totals in a fresh backend. A file counts as repeated only on
+        # the same snapshot, even when the append preserved its bytes.
+        if diagnostic:
+            hits = repeated if mode == "full" else 0
+            work = json.loads(run("SELECT pg_temp.reader_memory()->'parquet_metadata'")[0])
+            got = work["opens"], work["hits"], work["parsed"]
+            assert got == (opens, hits, opens - hits), (mode, opens, hits, work)
+
+    table, parent, before = head()
+    n = len(before)
+    with provider.login(db, user) as off, provider.login(db, user) as full:
+        readers = (("off", off), ("full", full))
+        prefix = {}
+        for mode, run in readers:
+            run(f"LOAD '{module}'")
+            if diagnostic:
+                run("SET lakehouse.catalog_table_ttl_sec = 0")
+                run("CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb "
+                    f"AS '{module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C")
+                run("SET lakehouse.read_profile = on")
+            run("SET max_parallel_workers_per_gather = 0")
+            run("SET lakehouse.file_open_concurrency = 1")
+            run("SET lakehouse.parquet_validation_ttl_sec = 0")
+            run(f"SET lakehouse.parquet_metadata_cache = {mode}")
+            assert run("SHOW lakehouse.parquet_metadata_cache") == [mode]
+            assert sorted(run(query)) == old, (mode, "warm-up")
+            check_work(run, mode, n, 0)
+            run("BEGIN")
+            run(f"DECLARE c NO SCROLL CURSOR FOR {query}")
+            prefix[mode] = run("FETCH 1 FROM c")
+            assert len(prefix[mode]) == 1
+            check_work(run, mode, n + 1, 1)
+
+        t.run(f"INSERT INTO {t.name} VALUES (5), (5), (NULL)")
+        same, child, after = head()
+        assert same == table and child["parent-snapshot-id"] == parent["snapshot-id"]
+        assert child["snapshot-id"] != parent["snapshot-id"] and child["summary"]["operation"] == "append"
+        assert before < after and len(after) == n + 1, (before, after)
+
+        for mode, run in readers:
+            rows = sorted(prefix[mode] + run("FETCH ALL FROM c"))
+            assert rows == old, (mode, "cursor", rows)
+            run("COMMIT")
+            check_work(run, mode, 2 * n, n)
+            for scan in (1, 2):
+                rows = sorted(run(query))
+                assert rows == new, (mode, scan, rows)
+                check_work(run, mode, 2 * n + scan * len(after), n + (scan - 1) * len(after))
+
+
 def nothing_is_kept(t):
     """PostgreSQL 17 and 18 have no place for the mark in a plan (module 06n): the
     setting does not exist, and the next statement sees another engine's
@@ -1331,7 +1410,7 @@ def nothing_is_kept(t):
         assert t.run(f"SELECT max(k) FROM {t.name}") == [str(value)], ("a fresh answer", value)
 
 
-STOCK = [new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
+STOCK = [parquet_commit, new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
          rollback_keeps, execute_select_asks, execute_params, execute_params_cte,
          explain_execute_params, cursor_asks, routine_asks, deferred_trigger_loop, rule_through_utility,
          event_trigger, rule_actions, rule_in_function, failed_revalidation, cursor_in_a_write, planned_function,
@@ -1356,7 +1435,7 @@ def main():
     name = "taoe_" + uuid4().hex[:8]
     cases = STOCK if stock else STOCK + FORK
     if int(sql("postgres", "SHOW server_version_num")) < 190000:
-        cases = [nothing_is_kept]
+        cases = [nothing_is_kept, parquet_commit]
     # a run that breaks one rule may name the cases that pin it (CASES=a,b)
     picked = [case for case in cases if case.__name__ in os.getenv("CASES", "").split(",")]
     cases = picked or cases
