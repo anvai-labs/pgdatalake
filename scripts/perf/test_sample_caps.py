@@ -1,11 +1,12 @@
 """RULES §10: timing runners refuse more than three samples per arm.
 
-Each command stops at argument parsing, before it connects or writes. The
+CLI tests stop at argument parsing, before a runner connects or writes.
+The descriptor receipt tests also replay completed local records. The
 runners import their engines (DuckDB, PyArrow, psycopg2, Avro) at module top,
 and the docs-sentinel image has none of them, so the child process gets inert
 stand-ins for exactly those modules: argument parsing is reached everywhere,
 and a missing first-party module still fails the test. The stand-ins accept
-any call, so this test checks argument handling only, never engine use.
+any call and the CLI tests never exercise the engines.
 
 Acceptance is shown by where a run stops after its cap check: the join
 runners' next step (a temporary directory) exits 77 under
@@ -15,6 +16,7 @@ the source. lakehouse_perf.py's cap is tested in test_pinned_receipt.py.
 """
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -114,6 +116,75 @@ class SampleCapTest(unittest.TestCase):
             run = self.parse(script, *args, *extra, stop=True)
             self.assertEqual(run.returncode, 77, run.stderr)
         self.refuse(script, *args, "--warm", "3", message="unrecognized arguments", stop=True)
+
+    def test_full_pair_cap(self):
+        script = "scripts/perf/parquet_descriptor_check.py"
+        args = ("--baseline", ".", "--candidate", ".", "--source", ".", "--full-pair")
+        self.refuse(script, *args, "--rounds", "4", message="invalid choice", stop=True)
+        run = self.parse(script, *args, "--timed", stop=True)
+        self.assertEqual(run.returncode, 77, run.stderr)
+
+    def test_full_pair_summary(self):
+        from parquet_descriptor_summary import summarize
+
+        path = ROOT / "scripts/perf/parquet_descriptor_ceiling_20261230.jsonl"
+        waves = [json.loads(line) for line in path.read_text().splitlines()]
+
+        def summary():
+            return list(summarize(map(json.dumps, waves)))
+
+        cells = summary()
+        self.assertEqual(len(cells), 8)
+        self.assertEqual({(r["mode"], r["timed_samples"]) for r in cells},
+                         {("previous_full", 3), ("full", 3)})
+        spans = sorted(r["wave_ms"] for r in waves if r["clients"] == 1
+                       and r["turn"] == 0 and r["mode"] == "previous_full")
+        self.assertEqual([cells[0][key] for key in ("wave_ms_min", "wave_ms", "wave_ms_max")], spans)
+        # Equal aggregate counts must not hide a missing client in one round.
+        waves[11]["work"].append(waves[2]["work"].pop())
+        with self.assertRaises(ValueError):
+            summary()
+        waves[2]["work"].append(waves[11]["work"].pop())
+        waves[0]["layout"] = "pressure"
+        with self.assertRaises(ValueError):
+            summary()
+        waves[0]["layout"] = "dense"
+        waves[6:12] = waves[9:12] + waves[6:9]
+        with self.assertRaises(ValueError):
+            summary()
+
+    def test_descriptor_receipts(self):
+        """Replay every archived sample, including the raw per-reader diagnostics."""
+        root = ROOT / "scripts/perf"
+        for study, count in (("modes", 270), ("ceiling", 36)):
+            stem = root / f"parquet_descriptor_{study}_20261230"
+            raw = stem.with_suffix(".jsonl").read_bytes()
+            records = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual(len(records), count)
+            result = subprocess.run([sys.executable, "-B", str(root / "parquet_descriptor_summary.py")],
+                                    input=raw, check=True, capture_output=True)
+            self.assertEqual(result.stdout, stem.with_suffix(".csv").read_bytes())
+            for r in records:
+                with self.subTest(layout=r["layout"], mode=r["mode"], turn=r["turn"]):
+                    clients = r["clients"]
+                    if not r["diagnostic"]:
+                        self.assertGreater(r["first_ms"], 0)
+                        self.assertLessEqual(r["first_ms"], r["complete_ms"])
+                        self.assertLessEqual(r["complete_ms"], r["wave_ms"])
+                        continue
+                    self.assertEqual(r["counts"], {"catalog": clients, "GET": 11 * clients})
+                    self.assertEqual(r["bytes"], 11 * clients)
+                    if r["mode"] == "baseline":
+                        continue
+                    self.assertEqual(len(r["work"]), clients)
+                    self.assertEqual(len(r["memory"]), clients)
+                    for work, held in zip(r["work"], r["memory"]):
+                        self.assertEqual(work["opens"], 8)
+                        self.assertEqual(work["hits"] + work["parsed"], 8)
+                        self.assertEqual(held["pinned"], 0)
+                        pct = 10 if r["mode"] == "previous_full" else 13
+                        self.assertLessEqual(held["charged"], (32 << 20) * pct // 100)
+                        self.assertEqual(work["hits"], 8 if r["mode"] in ("footer", "full") else 0)
 
     def test_join_runners_refuse_four_rounds(self):
         for script in ("published_join.py", "published_join_batch.py", "published_join_resources.py"):

@@ -1864,11 +1864,15 @@ mod tests {
             (0, (0, 0, 0)),
             (5, (1, 0, 0)),
             (10, (1, 1, 0)),
+            (13, (1, 1, 0)),
             (20, (1, 1, 1)),
         ] {
             let cache = Box::leak(Box::new(BlockCache::new(TOTAL)));
             cache.set_metadata_mode(crate::cache::MetadataMode::Full);
-            cache.set_metadata_percent_for_test(percent);
+            // Exercise the shipping ceiling without an override.
+            if percent != 13 {
+                cache.set_metadata_percent_for_test(percent);
+            }
             let entries = expected_hits.0 + expected_hits.1 + expected_hits.2;
             let scan = |phase: &str, row, expected: (u64, u64, u64), admissions: u64| {
                 let before = cache.fetched_bytes();

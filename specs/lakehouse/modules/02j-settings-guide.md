@@ -61,6 +61,11 @@ validation age still permits serving the validated bytes.
 
 ## Cache capacity
 
+When Parquet metadata retention is enabled, parsed descriptors may
+use up to **13% of the Lakehouse block budget per backend**. At the
+256 MiB default that is about 33.28 MiB. Raw blocks can use all
+unused capacity. PostgreSQL `shared_buffers` is separate.
+
 [PostgreSQL attachment checks](../../../src/backend/access/lakehouse/instance_cache.c) ·
 [Range ownership and counters](21a-instance-ranges.md)
 

@@ -14466,8 +14466,9 @@ mod pos_delete_applicability_tests {
 
         let first = publish("first").unwrap();
         let unit = cache.metadata_stats().charged;
-        cache.set_max_bytes(20 * unit);
-        drop(publish("second").unwrap());
+        // The shipping ceiling fits two entries exactly, with no spare byte.
+        cache.set_max_bytes((200 * unit).div_ceil(13));
+        drop(publish("second").expect("13% fits the second footer"));
         // One extra byte needs both slots. No partial eviction on refusal.
         let Lookup::Load(miss) = lookup("large") else {
             panic!("expected a miss");
