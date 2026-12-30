@@ -738,6 +738,11 @@ impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
 change or 08d qualification.
 
+**2026-12-30 · Prepared schema.** [Helpers][inventory06o] share
+the selected Iceberg schema within one admission. Independent plans
+and worker exports own their schemas. No change to visibility,
+06l evidence, preferences or 08d gates.
+
 **2026-12-30 · Block cache setting.** PostgreSQL derives the existing
 Boolean scan report from a positive [block limit][cache06o]. Both
 managed and foreign adapters use the same policy. Keep capacity in

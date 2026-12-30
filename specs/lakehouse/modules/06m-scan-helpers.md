@@ -808,8 +808,8 @@ before its row filter.)*
 ### Sharing one admitted inventory with helpers (S4j)
 
 The [Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
-keeps the ordered scan plan, loaded delete membership, base predicate
-and guarded row-group restriction together.
+keeps the ordered scan plan, selected Iceberg schema, loaded delete
+membership, base predicate and guarded row-group restriction together.
 A caller and its local helper pools reference one inventory for the
 lifetime of that admission. Independent admissions get separate inventories.
 The original session may close first. The last reference releases the
@@ -840,10 +840,16 @@ already share their prepared plan and keep the inventory inside it.
   cancellation. The [pruning tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/integer_filter.rs)
   cover late refusal and private in-place selection.
 
-Sharing removes the per-pool copies of tasks, loaded deletes and
-prepared predicates. Before enabling budgeted plans, charge the
-inventory through its last reference and bound remaining allocations,
-including schema, projection, compiled rules and root state. Until
+Sharing removes the per-pool copies of tasks, loaded deletes, prepared
+predicates and the selected schema, including nested fields and initial
+defaults. The schema test drops the original and one of two helpers.
+The remaining helper must still export the original bytes. An independent
+admission, worker export and import each own their schema. Scoped field
+maps and absence rules stay with each helper.
+
+Before enabling budgeted plans, charge the inventory through its last
+reference and bound remaining allocations, including scoped field maps,
+projection, compiled rules and root state. Until
 then a budgeted scan starts no helper.
 
 ### Owning projection names once (S4k)
