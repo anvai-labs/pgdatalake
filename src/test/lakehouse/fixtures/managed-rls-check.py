@@ -297,6 +297,28 @@ def check_loss(fixture, objects, calls, login, db, role):
                       "count": "LD001", "digest_matched": True}), flush=True)
 
 
+def check_catalog_loss(catalog, calls, login, db, role):
+    """Lose only the table entry, keeping the original object tree intact."""
+    route = f"/v1/enrolled/namespaces/{db}/tables/events"
+    trusted = catalog.pop(route)
+    assert json.loads(trusted) == {"metadata-location": f"s3://warehouse/{db}/metadata/metadata.json"}
+    for state in ("0A000", "42501"):
+        if state == "42501":
+            catalog[route] = json.dumps({
+                "metadata-location": f"s3://warehouse/{db}-other/metadata/metadata.json"
+            }).encode()
+        for query in ("extra", "count(*)"):
+            with login(db, role) as reader:
+                assert reader("SHOW lakehouse.managed_rls") == ["on"]
+                assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
+                assert sorted(reader("SELECT extra FROM reference_rows")) == ["13", "15"]
+                calls.clear()
+                reader(f"SELECT {query} FROM managed", state)
+                assert calls == [("GET", route)], calls
+                assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
+    catalog[route] = trusted
+
+
 def check_recovery():
     """Keep the object origin alive while replacing the disposable postmaster."""
     if not __debug__:
@@ -306,7 +328,9 @@ def check_recovery():
         login = import_module("scoped-read-check").login
         responses = []
         objects = {}
-        with fixture.enrolled_database(responses=responses, object_store=objects) as (db, role, calls):
+        catalog = {}
+        with fixture.enrolled_database(responses=responses, object_store=objects,
+                                       catalog=catalog) as (db, role, calls):
             sql = fixture.sql
             sql(db, f"""
                 ALTER ROLE {role} LOGIN;
@@ -345,6 +369,11 @@ def check_recovery():
                     assert cut["pin"] == fixture.analyze.HEAD and len(cut["overlay"]) == 1
                     parquet = sum(n for _, path, n in responses if path.endswith(".parquet"))
                     assert parquet > 0 and len(calls) == len(responses)
+                    if phase == "catalog-restored":
+                        assert calls[:2] == [
+                            ("GET", f"/v1/enrolled/namespaces/{db}/tables/events"),
+                            ("GET", f"/warehouse/{db}/metadata/metadata.json"),
+                        ]
                     print(json.dumps({"case": "protected-object-reads", "phase": phase,
                                       "query": query, "requests": len(calls),
                                       "parquet_bytes": parquet, "cut": cut,
@@ -392,6 +421,10 @@ def check_recovery():
                 assert compare(run, ["13", "15"], "reconciled") == original
                 check_loss(fixture, objects, calls, login, db, role)
                 assert compare(run, ["13", "15"], "rebuilt") == original
+                check_catalog_loss(catalog, calls, login, db, role)
+                assert compare(run, ["13", "15"], "catalog-restored") == original
+                print(json.dumps({"case": "protected-catalog-loss", "missing": "0A000",
+                                  "wrong_root": "42501", "restored": 2, "cut": original}), flush=True)
                 reload_gate(run, "off")
                 run("SELECT extra FROM managed", "0A000")
             print(json.dumps({"case": "protected-recovery", "before": 3,
