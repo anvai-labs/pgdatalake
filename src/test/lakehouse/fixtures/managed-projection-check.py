@@ -3,6 +3,7 @@
 import argparse
 from collections import ChainMap
 from contextlib import ExitStack, contextmanager, closing
+from decimal import Decimal
 from importlib import import_module
 import json
 import os
@@ -34,7 +35,8 @@ def disposable():
 
 
 @contextmanager
-def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None, row_group_size=None):
+def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None,
+            row_group_size=None, field_ids=True):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -42,7 +44,8 @@ def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=N
         fields, arrays = [], []
         for i, (name, ice, arrow, values) in enumerate(columns, 1):
             fields.append({"id": i, "name": name, "type": ice, "required": False})
-            arrays.append(pa.field(name, arrow, metadata={"PARQUET:field_id": str(i)}))
+            metadata = {"PARQUET:field_id": str(i)} if field_ids else None
+            arrays.append(pa.field(name, arrow, metadata=metadata))
         rows = pa.Table.from_arrays([col[3] for col in columns], schema=pa.schema(arrays))
         paths, metrics = [], {} if bands else None
         for offset, evidence in (bands or {0: None}).items():
@@ -268,13 +271,15 @@ def floating_masks():
         print("passed floating side fields, validity and SQL comparisons", ice, flush=True)
 
 
+def physical_decimals(ty, values):
+    # Bypass the Python precision check to exercise malformed input.
+    raw = b"".join(v.to_bytes(16, "little", signed=True) for v in values)
+    return pa.Array.from_buffers(ty, len(values), [None, pa.py_buffer(raw)])
+
+
 def decimal_input(invalid):
-    # Build unscaled physical values directly so the malformed input
-    # reaches the reader without being rejected by the Python constructor.
     ty = pa.decimal128(4, 2)
-    raw = b"".join(v.to_bytes(16, "little", signed=True)
-                   for v in (10000 if invalid else 9999, -9999))
-    amounts = pa.Array.from_buffers(ty, 2, [None, pa.py_buffer(raw)])
+    amounts = physical_decimals(ty, [10000 if invalid else 9999, -9999])
     columns = [("id", "long", pa.int64(), [1, 2]), ("amount", "decimal(4, 2)", ty, amounts),
                ("extra", "long", pa.int64(), [11, 12])]
     return dict(columns=columns, descriptor="id bigint, amount numeric(4,2), extra bigint")
@@ -291,6 +296,7 @@ def decimal_error_parity():
                     for stmt, base, local in (
                         ("SELECT extra FROM managed WHERE id=2 ORDER BY extra", ["12"], ["13"]),
                         ("SELECT amount FROM managed WHERE id=9", [], []),
+                        ("SELECT id FROM managed WHERE amount IS NULL", [], []),
                         ("SELECT amount FROM managed WHERE id>0 ORDER BY extra", ["99.99", "-99.99"], ["5.21"]),
                     ):
                         if invalid:
@@ -298,6 +304,87 @@ def decimal_error_parity():
                         else:
                             assert run(stmt) == base + (local if mixed else []), stmt
     print("passed numeric projection and disjoint group error parity", flush=True)
+
+
+def decimal_masks():
+    """Every group must reach validation, even in a disjoint file."""
+    amounts = ("amount", "decimal(4, 2)", pa.decimal128(4, 2),
+               [Decimal("-99.99"), None, Decimal("99.99")])
+    bands = {i: bounds(i + 1, i + 3) for i in (0, 10)}
+    columns = [("id", "long", pa.int64(), [1, 2, 3]), amounts, EXTRA]
+    with enrolled(columns=columns, descriptor="id bigint, amount numeric(4,2), extra bigint",
+                  bands=bands, row_group_size=2) as (db, _, run, _):
+        for mixed in (False, True):
+            if mixed:
+                sql(db, "INSERT INTO managed VALUES (1,-99.99,14),(42,NULL,15)")
+            for where, base, local, rejected in (
+                ("id=1", [1], [1], 5),
+                ("id=42", [], [42], 6),
+                ("amount IS NULL", [2, 12], [42], 4),
+                # Numeric comparison operators lack PostgreSQL's leakproof flag.
+                ("amount=-99.99", [1, 11], [1], None),
+                ("id=1 AND amount=-99.99", [1], [1], None),
+            ):
+                stmt = "SELECT id FROM managed WHERE " + where + " ORDER BY id"
+                for mode in ("off", "on"):
+                    run("SET lakehouse.rowgroup_pruning=" + mode)
+                    assert run(stmt) == list(map(str, sorted(base + (local if mixed else [])))), stmt
+                    scan, = scans(run, stmt)
+                    if mode == "off" or rejected is None:
+                        assert "Iceberg Arrow mask rows examined" not in scan, scan
+                        continue
+                    assert scan["Iceberg Arrow mask rows examined"] == 6, scan
+                    assert scan["Iceberg Arrow mask rows rejected"] == rejected, scan
+                    assert scan["Rows Removed by Filter"] == int(mixed), scan
+                    assert "Iceberg files pruned" not in scan, scan
+                    assert scan["Iceberg row groups pruned"] == 0, scan
+                    assert "Iceberg rows skipped by page" not in scan, scan
+                    assert "Iceberg rows skipped by filter columns" not in scan, scan
+    # Without physical IDs, matching names cannot admit this optimization.
+    with enrolled(**decimal_input(False), field_ids=False) as (_, _, run, _):
+        stmt = "SELECT id FROM managed WHERE id=2"
+        assert run(stmt) == ["2"]
+        scan, = scans(run, stmt)
+        assert "Iceberg Arrow mask rows examined" not in scan, scan
+
+    # An invalid sibling late in the same batch must neither be masked by
+    # the first field nor raise ahead of a LIMIT that never reaches it.
+    options = decimal_input(False)
+    amounts = physical_decimals(pa.decimal128(4, 2), [1, -10000])
+    options["columns"].append(("fee", "decimal(4, 2)", amounts.type, amounts))
+    options["descriptor"] += ", fee numeric(4,2)"
+    with enrolled(**options) as (_, _, run, _):
+        for mode in ("off", "on"):
+            run("SET lakehouse.rowgroup_pruning=" + mode)
+            stmt = "SELECT id FROM managed WHERE id=1"
+            assert run(stmt + " LIMIT 1") == ["1"]
+            run(stmt, "22003")
+    print("passed decimal batch masks and full input coverage", flush=True)
+
+
+def decimal_batch_boundary():
+    """An earlier valid batch must never confer proof on a later one."""
+    edge = 10**38 - 1
+    for last in (0, -edge - 1):
+        amounts = physical_decimals(pa.decimal128(38, 10), [edge, -edge] * 2048 + [last])
+        size = len(amounts)
+        columns = [("id", "long", pa.int64(), list(range(size))),
+                   ("amount", "decimal(38, 10)", amounts.type, amounts)]
+        with enrolled(columns=columns, descriptor="id bigint, amount numeric(38,10)",
+                      row_group_size=512) as (_, _, run, _):
+            for mode in ("off", "on"):
+                run("SET lakehouse.rowgroup_pruning=" + mode)
+                stmt = "SELECT id FROM managed WHERE id=0"
+                assert run(stmt + " LIMIT 1") == ["0"]
+                if last:
+                    run(stmt, "22003")
+                    continue
+                assert run(stmt) == ["0"]
+                scan, = scans(run, stmt)
+                assert scan.get("Iceberg Arrow mask rows examined", 0) == (size if mode == "on" else 0), scan
+                assert scan.get("Iceberg Arrow mask rows rejected", 0) == (size - 1 if mode == "on" else 0), scan
+                assert scan.get("Iceberg row groups pruned", 0) == 0, scan
+    print("passed precision 38, late overflow and LIMIT across groups", flush=True)
 
 
 def cut_mask_rescan():
@@ -716,6 +803,8 @@ if __name__ == "__main__":
     mask_evidence()
     boolean_masks()
     decimal_error_parity()
+    decimal_masks()
+    decimal_batch_boundary()
     floating_masks()
     cut_mask_rescan()
     v3_conversion()

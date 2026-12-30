@@ -178,7 +178,8 @@ retain an enabled and disabled control.
 | SP10a | SP8, 02d, 03c | [Published v2 masks](06r-scan-predicates.md#published-v2-masks) on integer schemas, SQL rechecks and cached plan fallback | Fork mask and fallback controls passed |
 | SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Fork mixed and Boolean controls passed |
 | SP10b.2 | SP10b, 03c | [Scalar conversion parity](06r-scan-predicates.md#scalar-conversion-parity) for floating-point fields and malformed decimals | Fork ordinary, mixed and protected controls passed |
-| SP10b.3 | SP10b.2, 21b | [Shared validation before decimal omission](06r-scan-predicates.md#where-to-apply-a-predicate). Require stale, partial and wrong-field negative controls and measure avoided I/O | Open, no proof source enabled |
+| SP10b.3a | SP10b.2 | [Validate the current decimal batch](06r-scan-predicates.md#decimal-batch-validation) before a final mask. Preserve every input and host error | Ordinary and mixed masks passed with overflow and protected controls |
+| SP10b.3b | SP10b.3a, 21b | [Validation before storage exclusion](06r-scan-predicates.md#where-to-apply-a-predicate). Require generation, stale, partial and wrong-field controls and measure avoided I/O | Open, no proof for unread bytes |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP11 | SP2 | [Integer min and max and count(column) from manifests](06r-scan-predicates.md#aggregates-from-file-statistics), with the scan's own plan as the fallback. Damaged, partial and deleted controls, zero data requests when proved | Fork and stock 17, 18 and 19 controls passed. Off by default. [Iceberg Java and PyIceberg](06r-scan-predicates.md#aggregates-from-file-statistics) record exact integers for values they write, and copy the footers of files they import or join by row groups. Dates, timestamps and decimals open |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
@@ -214,7 +215,16 @@ retain an enabled and disabled control.
   22003 on published, mixed and protected controls. Ordinary float and
   double validity masks preserve SQL comparisons and both signs of zero.
   Protected masks remain disabled.
-- SP10b.3 evidence. The [reader range test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/pages.rs)
+- SP10b.3a. In the [managed projection fixture](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+  each of two published files contains two groups. Arrow examined all six
+  rows and rejected five for one ID, six for a staged-only ID and four for
+  a decimal NULL test. The overlay still reached PostgreSQL. With pruning
+  off or field IDs missing, no mask ran. A late negative overflow in a
+  second column preserved both LIMIT and the full scan error. Across nine
+  groups with precision 38, the mask rejected 4,096 of 4,097 valid rows.
+  Replacing only the last amount with an overflow still raised 22003
+  on exhaustion with pruning on and off.
+- SP10b.3b evidence. The [reader range test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/pages.rs)
   compares a signed decimal equality at -0.01 with page statistics
   and group statistics alone. Both keep physical row 11,999. This
   exercises the portable kernel independently of managed admission.

@@ -1373,8 +1373,10 @@ the existing schema error even when the query omits that field. The check
 reuses the existing name lookup for legacy files without field IDs.
 For both v2 and v3 the host can omit boolean, integer, bigint, real and
 double precision. The descriptor and footer checks establish the Iceberg
-type. The host keeps numeric columns and withholds v2 pruning on their
-presence to preserve [conversion errors](06r-scan-predicates.md#scalar-conversion-parity).
+type. A numeric column requires full storage coverage. Ordinary v2 cuts
+may apply a [final Arrow mask](06r-scan-predicates.md#decimal-batch-validation)
+only after validating all decimal values in that batch. Protected cuts
+retain all numeric conversions.
 *(Superseded 2026-12-30: a matching precision and scale previously
 allowed numeric omission. Malformed values can exceed that precision.)*
 The host retains every other column even when the query omits it.

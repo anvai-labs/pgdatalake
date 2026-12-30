@@ -44,6 +44,7 @@ mod absent_tests;
 mod coalescing;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
+mod decimal_mask;
 mod direct;
 mod filter_first;
 #[cfg(all(test, feature = "host-integration"))]
@@ -95,6 +96,7 @@ mod row_positions;
 use anvai_io_contracts::predicate::date_literal;
 #[cfg(feature = "host-integration")]
 pub(crate) use batch_parts::BatchParts;
+use decimal_mask::DecimalCoverage;
 #[cfg(test)]
 use group_ranges::GroupReadPolicy;
 #[cfg(any(test, feature = "host-integration"))]
@@ -2773,6 +2775,8 @@ pub(crate) struct FilePredicates<'a> {
     base: Option<&'a ScanPredicate>,
     join: Option<&'a ScanPredicate>,
     guarded: Option<&'a ScanPredicate>,
+    // Deliberately absent from iter(), including at filter-first planning.
+    decimal_batch_mask: Option<&'a ScanPredicate>,
 }
 
 impl<'a> FilePredicates<'a> {
@@ -2781,12 +2785,27 @@ impl<'a> FilePredicates<'a> {
             base,
             join,
             guarded: None,
+            decimal_batch_mask: None,
+        }
+    }
+
+    pub(crate) fn with_decimal_batch_mask(self, mask: Option<&'a ScanPredicate>) -> Self {
+        match mask {
+            Some(_) => Self {
+                decimal_batch_mask: mask,
+                ..Self::default()
+            },
+            None => self,
         }
     }
 
     // Only the Parquet opener can admit this root, after the schema checks.
     fn with_guarded(self, guarded: Option<&'a ScanPredicate>) -> Self {
-        Self { guarded, ..self }
+        if self.decimal_batch_mask.is_some() {
+            self
+        } else {
+            Self { guarded, ..self }
+        }
     }
 
     fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {
@@ -3565,6 +3584,7 @@ pub struct ParquetRows {
     pub(crate) mask_rejected: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
+    decimal_coverage: Option<DecimalCoverage>,
     // Drop the filter before refunding its copied UTF-8 contents.
     #[cfg(feature = "host-integration")]
     _filter_text_credit: ExecutionPermit,
@@ -3800,6 +3820,7 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
+            decimal_coverage: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             num_rows_in_current: 0,
@@ -4331,6 +4352,10 @@ impl ParquetRows {
                     })
             })
         };
+        let decimal_mask = predicate.decimal_batch_mask.and_then(|mask| {
+            let coverage = DecimalCoverage::bind(binding?, parquet_schema)?;
+            Some((mask, coverage))
+        });
         let roots = predicate.with_guarded(shared.map(|guard| guard.predicate));
         let predicate = roots.iter().next().map(|_| roots);
 
@@ -4881,6 +4906,7 @@ impl ParquetRows {
             ExecutionPermit::Free
         };
         let row_filter = predicate
+            .or_else(|| decimal_mask.map(|(p, _)| FilePredicates::new(Some(p), None)))
             .map(|p| RowFilter::compile_all(p, projection))
             .filter(|f| !f.is_empty());
 
@@ -4940,6 +4966,7 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter,
+            decimal_coverage: decimal_mask.map(|(_, coverage)| coverage),
             #[cfg(feature = "host-integration")]
             _filter_text_credit: filter_text_credit,
             null_columns,
@@ -5024,6 +5051,7 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
+            decimal_coverage: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             batch_start_abs: 0,
@@ -5201,9 +5229,14 @@ impl ParquetRows {
     /// The rows the conditions of the scan do not exclude, before deletes.
     fn filter_mask(&self) -> Option<arrow::buffer::BooleanBuffer> {
         let batch = self.current.as_ref().expect("just set");
-        self.row_filter
-            .as_ref()?
-            .keeps(batch, &self.column_indices[..self.projection_len])
+        let filter = self.row_filter.as_ref()?;
+        if self
+            .decimal_coverage
+            .is_some_and(|check| !check.permits_mask(batch))
+        {
+            return None;
+        }
+        filter.keeps(batch, &self.column_indices[..self.projection_len])
     }
 
     /// Rows of `mask`, or of the whole batch, that no delete covers. Room is
@@ -9434,6 +9467,16 @@ mod tests {
         );
 
         assert!(!rows.next().unwrap(), "exhausted");
+    }
+
+    #[test]
+    fn decimal_batch_mask_excludes_all_storage_roots() {
+        let hint = ScanPredicate::NotNull { field: "id".into() };
+        let roots = FilePredicates::new(Some(&hint), Some(&hint))
+            .with_decimal_batch_mask(Some(&hint))
+            .with_guarded(Some(&hint));
+        assert!(roots.iter().next().is_none());
+        assert!(RowFilter::compile_all(roots, &["id"]).is_empty());
     }
 
     #[test]

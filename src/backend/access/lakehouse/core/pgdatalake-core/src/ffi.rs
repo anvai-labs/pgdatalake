@@ -1161,6 +1161,9 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
         let Some(s) = (unsafe { session.as_mut() }) else {
             return false;
         };
+        if !s.read.permits_join_coverage() {
+            return false;
+        }
         let name = borrow_string(field);
         let range = crate::published_reader::IntegerBuildDomain::range(lo, hi);
         crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, &name, &range, is_date)
@@ -1188,7 +1191,8 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
         let Some(s) = (unsafe { session.as_mut() }) else {
             return false;
         };
-        if field.is_null()
+        if !s.read.permits_join_coverage()
+            || field.is_null()
             || keys.is_null()
             || !(1..=crate::published_reader::pruning::PG_DATALAKE_JOIN_BUILD_MAX).contains(&count)
         {
@@ -9922,6 +9926,31 @@ mod scan_advance_tests {
         assert!(!completed.load(Ordering::Relaxed));
         assert!(exhausted.advance_batch().unwrap().is_none());
         assert!(completed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn decimal_batch_mask_declines_late_join_coverage() {
+        let (mut read, requests) = crate::read_task_tests::scan_helpers::join_gap_fixture();
+        read.set_decimal_batch_mask(crate::scan::ScanPredicate::NotNull {
+            field: "prefix".into(),
+        })
+        .unwrap();
+        let mut session = ScanSession::from_read_plan(read);
+        let ptr = &raw mut session;
+        let keys = [10, 12, 20];
+        let field = c"prefix".as_ptr();
+        // SAFETY: exclusive session, static name and complete key slice.
+        unsafe {
+            assert!(!pg_datalake_join_add_range(ptr, field, 10, 12, false));
+            assert!(!pg_datalake_join_add_keys(
+                ptr,
+                field,
+                keys.as_ptr(),
+                keys.len()
+            ));
+        }
+        assert!(session.join_hint.is_none());
+        assert_eq!(requests(), [] as [&str; 0]);
     }
 
     #[test]
