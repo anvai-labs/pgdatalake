@@ -47,6 +47,45 @@ existing exact execution proofs separately. A pruning hint never grants
 authority to remove a host check. A missing mandatory object, invalid
 capture or revoked grant fails even if no row could qualify.
 
+## Where to apply a predicate
+
+The host describes semantics, snapshot, required fields, error obligations
+and permitted exclusions. Anvai Lake I/O owns physical placement. Reuse
+a typed predicate at every eligible layer where the expected work avoided
+pays for acquiring the evidence. Keep uncertain candidates for the next
+layer. The residual runs after conversion, while policy and exact SQL
+checks remain mandatory wherever the host requires them.
+
+```text
+  authorized snapshot + typed predicate + required conversions
+       |
+  partition / file bounds  -> skip a whole object when permitted
+       |
+  footer statistics/Bloom  -> skip whole row groups
+       |
+  page and offset indexes  -> skip aligned row ranges when supported
+       |
+  decode filter columns    -> select candidates before wider decoding
+       |
+  Arrow batch mask         -> avoid converting rejected rows
+       |
+  host                     -> residual, exact checks and policy
+```
+
+Projection acts across these layers. Read only output, predicate,
+identity, delete, policy and conversion dependencies. A row-group Bloom
+miss can exclude a group. A hit still needs evaluation. A page index
+can cost more requests than it saves. Count file opens, requests,
+bytes and decoded rows separately from mask rejections.
+
+**Future decimal admission.** A shared reader could consume trusted
+validation tied to immutable object identity, physical field ID, logical
+precision and scale, and the exact covered ranges. It must cover all
+values the host would have converted in each skipped range. Never infer
+that proof from a type tag, cache hit or statistics alone. A missing,
+stale or partial proof keeps the conversion. An adapter still supplies
+the target type, rounding and error rules. No such proof is used today.
+
 ## Shared Arrow filtering and evidence
 
 The shared compiler consumes the existing typed predicate tree. Host

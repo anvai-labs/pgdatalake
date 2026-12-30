@@ -52,6 +52,7 @@ retain an enabled and disabled control.
 | SP10a | SP8, 02d, 03c | [Published v2 masks](06r-scan-predicates.md#published-v2-masks) on integer schemas, SQL rechecks and cached plan fallback | Fork mask and fallback controls passed |
 | SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Fork mixed and Boolean controls passed |
 | SP10b.2 | SP10b, 03c | [Scalar conversion parity](06r-scan-predicates.md#scalar-conversion-parity) for floating-point fields and malformed decimals | Fork ordinary, mixed and protected controls passed |
+| SP10b.3 | SP10b.2, 21b | [Shared validation before decimal omission](06r-scan-predicates.md#where-to-apply-a-predicate). Require stale, partial and wrong-field negative controls and measure avoided I/O | Open, no proof source enabled |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
 
