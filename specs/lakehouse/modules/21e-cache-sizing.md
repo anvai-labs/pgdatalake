@@ -146,8 +146,10 @@ capacity. Do not tie either disk limit to RAM.
   body plus 2,048 bytes to fit its local cap even when only one small
   gap is missing. It then prices the gaps and any new file. A smaller
   cap can therefore refuse a useful partial fill. Measure this loss
-  before relaxing the guard. Recompute on self-eviction and never
-  publish a plan whose final cost exceeds its funding.
+  before relaxing the guard. [C2a](21c-range-payloads.md#c2a--pricing-a-scoped-fill)
+  recomputes after self-eviction and rejects a final charge above the
+  carried receipt. A cheaper fill keeps its original receipt, so measure
+  outstanding grants separately from resident bytes.
 - Use actual outstanding grants for pressure. A grant can fund several
   extents or unused staged capacity. A retired file stays charged through
   pending spill. Eviction counters alone cannot prove release.

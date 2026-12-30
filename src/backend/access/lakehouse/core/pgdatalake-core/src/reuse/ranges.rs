@@ -337,6 +337,42 @@ enum TrimReason {
     CapacityChange,
 }
 
+/// A complete provider response with checked bounds. This borrows the
+/// caller's payload only for the synchronous plan or publication.
+struct Fill<'a> {
+    id: Id,
+    len: u64,
+    tag: &'a Arc<str>,
+    offset: u64,
+    end: u64,
+    data: &'a [u8],
+}
+
+impl<'a> Fill<'a> {
+    fn new(id: Id, len: u64, tag: &'a Arc<str>, offset: u64, data: &'a [u8]) -> Option<Self> {
+        let end = offset.checked_add(data.len() as u64)?;
+        (offset < end && end <= len).then_some(Self {
+            id,
+            len,
+            tag,
+            offset,
+            end,
+            data,
+        })
+    }
+
+    fn whole_charge(&self) -> u64 {
+        2 * OVERHEAD + self.data.len() as u64
+    }
+}
+
+enum Skip {
+    /// No new coverage, a conflicting file, or an unrepresentable charge.
+    Unchanged,
+    /// Preserve the rejected-byte counter for disabled or oversize fills.
+    Rejected(u64),
+}
+
 impl Index {
     fn discard(&mut self, id: &Id) -> bool {
         if let Some(file) = self.files.remove(id) {
@@ -351,7 +387,11 @@ impl Index {
     }
 
     fn trim(&mut self, extra: u64, reason: TrimReason) {
-        while self.used + extra > self.capacity {
+        while self
+            .used
+            .checked_add(extra)
+            .is_none_or(|needed| needed > self.capacity)
+        {
             let Some(&(_, id)) = self.order.first() else {
                 break;
             };
@@ -401,122 +441,86 @@ impl Index {
         Some(answer)
     }
 
-    /// The exact charge a publish would add: the uncovered extents, and a
-    /// new file's own record. None when nothing would be retained.
-    fn plan(&self, id: Id, len: u64, tag: &Arc<str>, offset: u64, data: &[u8]) -> Option<u64> {
-        let cost = OVERHEAD + data.len() as u64;
-        if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
-            return None;
+    /// Price one publication under the current lock. A funding request
+    /// only counts gaps. Commit repeats the walk after any intervening
+    /// publication or spill and collects exactly the extents it priced.
+    fn plan(
+        &self,
+        fill: &Fill<'_>,
+        mut record: impl FnMut(std::ops::Range<u64>),
+    ) -> Result<u64, Skip> {
+        if self.disqualified || fill.whole_charge() > self.capacity {
+            return Err(Skip::Rejected(OVERHEAD + fill.data.len() as u64));
         }
-        let end = offset + data.len() as u64;
-        let mut gaps: Vec<std::ops::Range<u64>> = match self.files.get(&id) {
-            Some(file) => {
-                if file.tag != *tag || file.len != len {
-                    return None;
-                }
-                uncovered(&file.blocks, offset, end, |block| block.len())
-            }
-            None => Vec::new(),
+        let Some(file) = self.files.get(&fill.id) else {
+            record(fill.offset..fill.end);
+            return Ok(fill.whole_charge());
         };
-        if !self.files.contains_key(&id) {
-            gaps.push(offset..end);
+        if file.tag != *fill.tag || file.len != fill.len {
+            return Err(Skip::Unchanged);
         }
-        if gaps.is_empty() {
-            return None;
+        let mut charge = 0_u64;
+        for gap in gaps(&file.blocks, fill.offset, fill.end, |block| block.len()) {
+            let bytes = gap.end - gap.start;
+            charge = charge
+                .checked_add(OVERHEAD + bytes)
+                .ok_or(Skip::Unchanged)?;
+            record(gap);
         }
-        let extents: u64 = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
-        let file = if self.files.contains_key(&id) {
-            0
-        } else {
-            OVERHEAD
-        };
-        Some(extents + file)
+        (charge > 0).then_some(charge).ok_or(Skip::Unchanged)
     }
 
     /// Retain a range funded by `reservation`. Every final refusal returns
     /// the reservation with the dead credit; a spill pending in this pool
     /// carries it to the caller's retry.
-    fn insert(
-        &mut self,
-        id: Id,
-        len: u64,
-        tag: &Arc<str>,
-        offset: u64,
-        data: &[u8],
-        reservation: Option<RetentionReservation>,
-    ) -> Insert {
-        let cost = OVERHEAD + data.len() as u64;
-        if self.disqualified || data.is_empty() || cost + OVERHEAD > self.capacity {
-            if !data.is_empty() {
-                self.rejected_bytes += cost;
+    fn insert(&mut self, fill: &Fill<'_>, reservation: Option<RetentionReservation>) -> Insert {
+        let id = fill.id;
+        let mut extents = Vec::new();
+        let charge = match self.plan(fill, |gap| extents.push(gap)) {
+            Ok(charge) => charge,
+            Err(skip) => {
+                if let Skip::Rejected(bytes) = skip {
+                    self.rejected_bytes += bytes;
+                }
+                self.give_back(reservation);
+                return Insert::Returned;
             }
+        };
+        self.trim(charge, TrimReason::Admission);
+        if !self.evicted.is_empty() {
+            // The trim may have retired the very file whose gaps we
+            // priced. Keep the original whole-file eviction order, then
+            // replan after the spill before allocating a replacement.
+            if !self.files.contains_key(&id) {
+                self.trim(fill.whole_charge(), TrimReason::Admission);
+            }
+            return Insert::Carried;
+        }
+        if reservation.is_some_and(|credit| charge > credit.bytes) {
             self.give_back(reservation);
             return Insert::Returned;
         }
-        let end = offset + data.len() as u64;
-        let mut gaps = Vec::new();
-        if let Some(file) = self.files.get(&id) {
-            if file.tag != *tag || file.len != len {
-                self.give_back(reservation);
-                return Insert::Returned;
-            }
-            gaps = uncovered(&file.blocks, offset, end, |block| block.len());
-            if gaps.is_empty() {
-                self.give_back(reservation);
-                return Insert::Returned;
-            }
-            let extra = gaps.iter().map(|r| OVERHEAD + (r.end - r.start)).sum();
-            self.trim(extra, TrimReason::Admission);
-        }
-        // Reserving for gaps can evict their own file. In that case this
-        // response is the only retained piece and needs its file charge.
-        if !self.files.contains_key(&id) {
-            self.trim(cost + OVERHEAD, TrimReason::Admission);
-            gaps.clear();
-            gaps.push(offset..end);
-        }
-        // Release retired payload before allocating a replacement. The owner
-        // will retry against the remaining coverage after the spill, with
-        // the reservation carried.
-        if !self.evicted.is_empty() {
-            return Insert::Carried;
-        }
-        if let Some(credit) = reservation {
-            let file_charge = if self.files.contains_key(&id) {
-                0
-            } else {
-                OVERHEAD
-            };
-            let actual = file_charge + gaps.iter().map(|r| OVERHEAD + r.end - r.start).sum::<u64>();
-            if actual > credit.bytes {
-                self.give_back(reservation);
-                return Insert::Returned;
-            }
-        }
         self.tick += 1;
-        let file = self.files.entry(id).or_insert_with(|| {
-            self.used += OVERHEAD;
-            File {
-                tag: tag.clone(),
-                len,
-                tick: self.tick,
-                cost: OVERHEAD,
-                blocks: BTreeMap::new(),
-                reservations: Vec::new(),
-            }
+        let file = self.files.entry(id).or_insert_with(|| File {
+            tag: fill.tag.clone(),
+            len: fill.len,
+            tick: self.tick,
+            cost: 0,
+            blocks: BTreeMap::new(),
+            reservations: Vec::new(),
         });
         self.order.remove(&(file.tick, id));
         file.tick = self.tick;
         self.order.insert((file.tick, id));
-        for gap in gaps {
+        for gap in extents {
             // Both indices lie within the received slice.
-            let from = usize::try_from(gap.start - offset).unwrap();
-            let to = usize::try_from(gap.end - offset).unwrap();
-            let charge = OVERHEAD + (gap.end - gap.start);
-            file.blocks.insert(gap.start, Box::from(&data[from..to]));
-            file.cost += charge;
-            self.used += charge;
+            let from = usize::try_from(gap.start - fill.offset).unwrap();
+            let to = usize::try_from(gap.end - fill.offset).unwrap();
+            file.blocks
+                .insert(gap.start, Box::from(&fill.data[from..to]));
         }
+        file.cost += charge;
+        self.used += charge;
         file.reservations
             .extend(reservation.map(|credit| credit.id));
         Insert::Retained

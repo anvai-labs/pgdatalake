@@ -41,6 +41,30 @@ These are deterministic model cases. The implementation still needs an
 independent event trace for actual reservations, multiple gaps, pressure
 and cancellation inside the owner. No PostgreSQL or release credit.
 
+### C2a partitioned owner cases
+
+Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
+from the [core workspace](../../../src/backend/access/lakehouse/core/Cargo.toml)
+with both feature profiles.
+
+```sh
+cargo test --locked -p pgdatalake-core --lib --no-default-features reuse::ranges::
+cargo test --locked -p pgdatalake-core --lib reuse::ranges::
+```
+
+| Case | Independent expectation |
+|---|---|
+| Four bytes ending at `u64::MAX` | Charge 2,052 bytes and read back all four. Refuse an overflowing end. The synthetic coordinate exercises integer arithmetic only |
+| Nine publications over 16 bytes | Maintain a flat presence map. Price new contiguous runs and the first file header. Check every nonempty interval after every publication, including holes and covered replays (1,224 lookups) |
+| Competing publisher between plan and commit | A nine-byte file initially needs 2,057 bytes. One-byte fills at positions two and five leave three gaps totaling seven bytes. Their cost is 3,079 bytes. Return the original receipt, publish nothing from it, then retry with full funding. Discard returns exactly the three retained receipts |
+| Invalid response with previously queued release | Empty, out-of-bounds and overflowing inputs return only the incoming receipt. Preserve the queued release |
+| Self-eviction during trim | Keep the existing spill retry control. Gap credit alone cannot fund a replacement file |
+
+These checks cover parts of R3 and R4 on independent files with
+synthetic receipts. Keep actual ledger replay, racing linked fills,
+provider evidence and adapter qualification open.
+
+
 ## Opener and request counts
 
 Qualify the [dispatch decision](21c-range-payloads.md#one-dispatch-point-per-file)

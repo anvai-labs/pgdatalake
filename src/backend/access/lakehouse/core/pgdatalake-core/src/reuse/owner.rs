@@ -1,7 +1,7 @@
 //! Host-neutral ownership and policy. Neither a session nor a cache entry
 //! carries authority to serve bytes to the next open.
 use super::{
-    cold, locked, Id, Index, Insert, Pool, RangeWaitMeter, RetentionReservation, Tier,
+    cold, locked, Fill, Id, Index, Insert, Pool, RangeWaitMeter, RetentionReservation, Tier,
     ValidationProbe,
 };
 use std::sync::Arc;
@@ -297,17 +297,12 @@ impl ReaderCache {
         offset: u64,
         data: &[u8],
     ) -> Option<u64> {
-        if data.is_empty()
-            || offset
-                .checked_add(data.len() as u64)
-                .is_none_or(|end| end > len)
-        {
+        let fill = Fill::new(id, len, tag, offset, data)?;
+        let index = locked(&self.pool);
+        if index.pending_spill != 0 {
             return None;
         }
-        let index = locked(&self.pool);
-        (index.pending_spill == 0)
-            .then(|| index.plan(id, len, tag, offset, data))
-            .flatten()
+        index.plan(&fill, |_| {}).ok()
     }
 
     /// Retain a range, asking the owner for credit for the exact charge
@@ -358,14 +353,10 @@ impl ReaderCache {
         reservation: Option<RetentionReservation>,
     ) -> Vec<u64> {
         let mut dead = Vec::new();
-        if data.is_empty()
-            || offset
-                .checked_add(data.len() as u64)
-                .is_none_or(|end| end > len)
-        {
+        let Some(fill) = Fill::new(id, len, tag, offset, data) else {
             dead.extend(reservation.map(|credit| credit.id));
             return dead;
-        }
+        };
         let mut index = locked(&self.pool);
         // A slow disk must not leave a retired cache per publisher. Misses
         // racing the spill may still return their authorized provider data.
@@ -375,7 +366,7 @@ impl ReaderCache {
             return dead;
         }
         loop {
-            match index.insert(id, len, tag, offset, data, reservation) {
+            match index.insert(&fill, reservation) {
                 Insert::Retained | Insert::Returned => break,
                 // A spill is pending in this pool: the reservation is
                 // carried to the retry, funded once.

@@ -388,7 +388,15 @@ aggregate prerequisite.
 [rt12]: modules/06e-lake-io-transition.md#reader-delivery-tracker
 [a12]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 
-**2026-12-30 · Cache design only.** Follow the
+**2026-12-30 · Scoped cache accounting.** [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
+uses the existing Reader owner and independent scope boundaries.
+Follow the [dependency order](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
+before changing backing lifetimes. This leaves the sharing proposal,
+elastic sizing and adapter rollout gated.
+
+**2026-12-30 · Cache design only.** *(Superseded 2026-12-30 for
+partitioned range accounting only. C2a fixes a charge overflow and
+removes duplicate arithmetic without enabling sharing.)* Follow the
 [range payload ledger](modules/06o-portable-advice.md#shared-range-payloads)
 from an offline model to owner qualification and PostgreSQL shadow
 checks. A RAM decision does not authorize disk sharing or a change to

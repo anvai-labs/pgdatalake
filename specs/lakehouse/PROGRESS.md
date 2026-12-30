@@ -1,5 +1,14 @@
 # Lakehouse progress and release gates
 
+## Shared range accounting
+
+2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
+uses one gap calculation in the Anvai Lake I/O Reader for funding and
+publication. The [owner checks](modules/21d-payload-tests.md#c2a-partitioned-owner-cases)
+reproduce and guard an overflow at the last representable end offset.
+The owner still retains files independently. No new sharing domain,
+provider behavior, wrapper adoption or configuration change.
+
 ## Shared immutable range proposal
 
 2026-12-30 · [C0 design](modules/21c-range-payloads.md) separates

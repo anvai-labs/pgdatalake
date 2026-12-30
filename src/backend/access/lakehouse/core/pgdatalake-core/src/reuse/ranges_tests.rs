@@ -471,7 +471,10 @@ fn the_range_index_counts_hits_refusals_and_clears() {
     let mut held = 0;
     super::with_test_pool(|index| {
         assert_eq!(
-            index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None),
+            index.insert(
+                &Fill::new([3; 32], 8192, &tag, 12, &[9; 1800]).unwrap(),
+                None
+            ),
             Insert::Retained
         );
         held = index.used;
@@ -488,7 +491,10 @@ fn the_range_index_counts_hits_refusals_and_clears() {
     super::set_capacity(4096);
     super::with_test_pool(|index| {
         assert_eq!(
-            index.insert([3; 32], 8192, &tag, 12, &[9; 1800], None),
+            index.insert(
+                &Fill::new([3; 32], 8192, &tag, 12, &[9; 1800]).unwrap(),
+                None
+            ),
             Insert::Retained
         );
     });
@@ -1477,4 +1483,142 @@ fn a_confirmed_body_still_saves_its_probe_after_pressure() {
     grant.revoke();
     read();
     assert_eq!(origin.since(mark).len(), 1);
+}
+
+#[test]
+fn funded_extent_at_the_last_valid_offset_charges_its_length() {
+    let owner = ReaderCache::new(4 * OVERHEAD, 0);
+    let id = [1; 32];
+    let tag: Arc<str> = "generation".into();
+    let end = u64::MAX;
+    let start = end - 4;
+    let bytes = owner.plan(id, end, &tag, start, b"last").unwrap();
+    assert_eq!(bytes, 2 * OVERHEAD + 4);
+    let credit = RetentionReservation { id: 1, bytes };
+    assert_eq!(
+        owner.publish_funded(id, end, &tag, start, b"last", Some(credit)),
+        Vec::<u64>::new()
+    );
+    assert_eq!(owner.memory_stats().charged, bytes);
+    assert_eq!(owner.lookup(&id, end, &tag, start, 4).unwrap(), b"last");
+    assert_eq!(owner.plan(id, end, &tag, start, b"extra"), None);
+    assert_eq!(
+        owner.plan(id, end, &tag, start - 1, b"first"),
+        Some(OVERHEAD + 1)
+    );
+}
+
+#[test]
+fn funded_extent_reprices_all_gaps_after_a_competing_fill() {
+    let owner = ReaderCache::new(8 * OVERHEAD, 0);
+    let id = [2; 32];
+    let tag: Arc<str> = "generation".into();
+    let data = b"abcdefghi";
+    let bytes = owner.plan(id, 9, &tag, 0, data).unwrap();
+    // Another publisher creates three holes. Their bookkeeping costs
+    // more than the original full-file reservation.
+    let other = owner.clone();
+    for start in [2, 5] {
+        let pos = start as usize;
+        let credit = RetentionReservation {
+            id: start,
+            bytes: other.plan(id, 9, &tag, start, &data[pos..=pos]).unwrap(),
+        };
+        assert_eq!(
+            other.publish_funded(id, 9, &tag, start, &data[pos..=pos], Some(credit)),
+            Vec::<u64>::new()
+        );
+    }
+    let fresh = owner.plan(id, 9, &tag, 0, data).unwrap();
+    assert_eq!(fresh, 3 * OVERHEAD + 7);
+    let before = owner.memory_stats().charged;
+    let credit = RetentionReservation { id: 9, bytes };
+    assert_eq!(
+        owner.publish_funded(id, 9, &tag, 0, data, Some(credit)),
+        [9]
+    );
+    assert_eq!(owner.memory_stats().charged, before);
+    assert_eq!(owner.lookup(&id, 9, &tag, 0, 2), None);
+    let retry = RetentionReservation {
+        id: 10,
+        bytes: fresh,
+    };
+    assert_eq!(
+        owner.publish_funded(id, 9, &tag, 0, data, Some(retry)),
+        Vec::<u64>::new()
+    );
+    assert_eq!(owner.memory_stats().charged, before + fresh);
+    assert_eq!(owner.lookup(&id, 9, &tag, 0, 9).unwrap(), data);
+    let mut index = locked(&owner.pool);
+    assert!(index.discard(&id));
+    assert_eq!(index.reservations, [2, 5, 10]);
+    assert_eq!(index.used, 0);
+}
+
+#[test]
+fn funded_range_publication_matches_a_byte_map() {
+    let owner = ReaderCache::new(64 * 1024, 0);
+    let id = [1; 32];
+    let tag = Arc::<str>::from(r#""0123456789abcdef0123456789abcdef""#);
+    let object = b"0123456789abcdef";
+    let len = object.len() as u64;
+    let mut resident = [None; 16];
+    let mut total = 0;
+
+    // Form islands, extend from either side, bridge several gaps in one
+    // publish, then replay a fully covered range across extent boundaries.
+    let trace = [2..5, 8..11, 13..15, 4..7, 12..14, 9..10, 1..16, 0..4, 0..16];
+    for (step, range) in trace.into_iter().enumerate() {
+        let offset = range.start as u64;
+        let data = &object[range.clone()];
+        // One file record, then a record per run of newly covered bytes.
+        let mut charge = u64::from(total == 0) * 1024;
+        let mut in_gap = false;
+        for (slot, &byte) in resident[range].iter_mut().zip(data) {
+            let missing = slot.is_none();
+            if missing {
+                charge += 1 + u64::from(!in_gap) * 1024;
+                *slot = Some(byte);
+            }
+            in_gap = missing;
+        }
+        let expected = (charge != 0).then_some(charge);
+        assert_eq!(owner.plan(id, len, &tag, offset, data), expected);
+        let credit = expected.map(|bytes| RetentionReservation {
+            id: step as u64 + 1,
+            bytes,
+        });
+        let dead = owner.publish_funded(id, len, &tag, offset, data, credit);
+        assert_eq!(dead, Vec::<u64>::new());
+        total += charge;
+        assert_eq!(owner.memory_stats().charged, total);
+
+        for start in 0..resident.len() {
+            for end in start + 1..=resident.len() {
+                let expected: Option<Vec<_>> = resident[start..end].iter().copied().collect();
+                let actual = owner.lookup(&id, len, &tag, start as u64, (end - start) as u64);
+                assert_eq!(actual, expected, "step {step}, {start}..{end}");
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_fill_returns_only_its_own_credit() {
+    let owner = ReaderCache::new(4096, 0);
+    let tag = Arc::from("generation");
+    // A previous release pass has work queued. Invalid input should
+    // never enter the index or take ownership of that work.
+    locked(&owner.pool).reservations.push(17);
+    for (start, data) in [(0, &b""[..]), (9, &b"a"[..]), (u64::MAX, &b"ab"[..])] {
+        let credit = RetentionReservation {
+            id: 18,
+            bytes: 2050,
+        };
+        assert_eq!(
+            owner.publish_funded([2; 32], 9, &tag, start, data, Some(credit)),
+            [18]
+        );
+        assert_eq!(locked(&owner.pool).reservations, [17]);
+    }
 }

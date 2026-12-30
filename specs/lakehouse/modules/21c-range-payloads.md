@@ -1,10 +1,11 @@
 # 21c · Can two grants retain one Parquet range?
 
-**2026-12-30 · Design only.** Yes, for a restricted set of complete RAM
+**2026-12-30 · Sharing proposal.** Yes, for a restricted set of complete RAM
 fills, if the host can prove the domain and the owner can preserve
 independent admission and eviction. Neither prerequisite is established
 for a live profile. Keep [21a](21a-instance-ranges.md) in force everywhere.
-No SQL switch, default, new right, production path or release change.
+No new serving authority or release change. [C2a](#c2a--pricing-a-scoped-fill)
+implements shared accounting logic on the existing partitioned path only.
 
 ## Decision
 
@@ -472,6 +473,11 @@ implement this as a faster branch of allocation linking.
 
 ## Owner transitions
 
+Follow the [owner prerequisites](06o-portable-advice.md#order-of-work-and-stop-conditions).
+Only [scoped publication](#c2a--pricing-a-scoped-fill) below describes
+the C2a implementation. The reference and pin transitions are future
+work.
+
 Use [ReaderCache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
 for both adapters. Keep one scoped file LRU and its existing coverage
 logic. A lease pins a generation. A reference retains a body. A temporary
@@ -494,6 +500,60 @@ the changed directory revision and decline or repeat once under a fresh
 plan. On cancellation after commit, drop transient resources and respect
 any revocation fence. Retrying cannot install a second edge. Drain and
 disable on identifier exhaustion. No wraparound.
+
+### C2a · Pricing a scoped fill
+
+**2026-12-30 · Shared Reader implementation.** The existing scoped
+owner uses one [range calculation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs)
+for both admission and publication. It fixes overflow when a valid
+extent ends near the maximum file offset. Price the **length** of
+each gap before adding overhead. The calculation applies to the
+current partitioned path. The cross-grant transitions above remain
+proposed.
+
+```text
+ verified response + file ID + length + validator
+            |
+      checked Fill ------- invalid --> return incoming credit only
+            |
+      estimate under lock             (funded path)
+            |                          count gaps without storing them
+      unlock, request credit --------> refusal skips optional retention
+            |
+      lock and replan <---------------------------+
+            |                                     |
+      price current holes                         |
+            |                                     |
+      trim if needed ------> retire, unlock, spill+
+            |
+      compare final charge with carried credit
+            |
+      fits -> publish all gaps       insufficient -> return credit
+```
+
+[ReaderCache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
+accepts a borrowed response for a synchronous operation. Its caller
+supplies previously validated bytes, authority and version evidence.
+The internal fill checks bounds only. It conveys no new authority.
+A dry run never retains the response or a gap vector. Commit walks
+current coverage under the owner lock, collects the extents it prices
+and applies that charge once to the file and resident total. Unbudgeted
+publication starts with the commit walk. A conflicting file or complete
+coverage skips insertion.
+
+Keep the whole-body capacity guard and whole-file eviction order from
+[21e](21e-cache-sizing.md#charge-the-right-quantity). Trimming may retire
+the file being extended. After a spill, rediscover coverage and the
+file header cost. Carry the original receipt until success or final
+refusal. A refusal can follow eviction. It cannot install a subset of
+the incoming gaps. Retain unused funded slack with the file through
+its existing release path. No provider calls, new owner messages,
+aliases, settings or automatic resizing are introduced.
+
+[Owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) exercise
+this prerequisite to separating receipts. The existing scope, clocks,
+validation, disk format and serving decisions stay in force.
+
 
 ### Funding and fairness
 
