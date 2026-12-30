@@ -1,4 +1,4 @@
-"""Share only the locked, default-feature Rust examples within a CI run."""
+"""Share locked Rust fixture examples within a CI run."""
 
 import argparse
 from hashlib import file_digest, sha256
@@ -11,7 +11,9 @@ import subprocess
 
 COMMON = ("published_reader_fixture", "managed_deletion_vector_fixture")
 FORK = (*COMMON, "bound_publication_fixture")
-STOCK = (*COMMON, "catalog_run_fixture", "local_run_arrow_fixture")
+STREAM = "recorded_stream_fixture"
+STANDALONE = ("--offline", "-p", "pgdatalake-core", "--no-default-features", "--example", STREAM)
+STOCK = (*COMMON, "catalog_run_fixture", "local_run_arrow_fixture", STREAM)
 ALL = tuple(dict.fromkeys(FORK + STOCK))
 BUILD = ("cargo", "build", "--locked", "--release")
 CORE = Path("src/backend/access/lakehouse/core")
@@ -50,14 +52,17 @@ def identity(core):
     versions = [subprocess.check_output(command, cwd=core, text=True) for command in
                 (("rustc", "-vV"), ("cargo", "-Vv"), (env["CC"], "--version"))]
     # Keep environment values out of logs and artifacts.
-    inputs = json.dumps([BUILD, ALL, run, sources, settings, env, versions], sort_keys=True)
+    inputs = json.dumps([BUILD, STANDALONE, ALL, run, sources, settings, env, versions], sort_keys=True)
     return sha256(inputs.encode()).hexdigest()
 
 
 def build(core, target, examples):
-    subprocess.run([*BUILD, "--target-dir", target,
-                    *(part for name in examples for part in ("--example", name))],
-                   cwd=core, check=True)
+    command = [*BUILD, "--target-dir", target]
+    defaults = [part for name in examples if name != STREAM for part in ("--example", name)]
+    subprocess.run([*command, *defaults], cwd=core, check=True)
+    # Reuse the compiled dev dependencies without unifying host features.
+    if STREAM in examples:
+        subprocess.run([*command, *STANDALONE], cwd=core, check=True)
     return target / "release/examples"
 
 

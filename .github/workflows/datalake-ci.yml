@@ -768,13 +768,12 @@ jobs:
             echo "$core"
             test "$core" = 'pgdatalake_core|'
             maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels"
-            cargo build --locked --release --offline -p pgdatalake-core --no-default-features --example recorded_stream_fixture
           )
           python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-package-check.py"
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py" \
             "$EMULATOR" \
-            "$CARGO_TARGET_DIR/release/examples/recorded_stream_fixture"
+            "$RUNNER_TEMP/examples/recorded_stream_fixture"
           export PG_BINDIR="$RUNNER_TEMP/stock-pg19/bin"
           make -s -C build/stock-pg19-src/contrib/file_fdw install
           python src/test/lakehouse/examples/airflow/run_demo.py --lakekeeper

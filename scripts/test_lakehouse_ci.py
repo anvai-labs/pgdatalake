@@ -65,7 +65,17 @@ done
         self.assertEqual(self.produce.returncode, 0, self.produce.stderr)
         self.builds = self.temp / "builds"
         self.assertIn("build --locked --release", self.builds.read_text())
-        self.assertEqual(self.builds.read_text().count("--example "), 5)
+        self.check_stock_build(5)
+
+    def check_stock_build(self, default_count):
+        commands = self.builds.read_text().splitlines()
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0].count("--example "), default_count)
+        self.assertNotIn("--no-default-features", commands[0])
+        self.assertNotIn("recorded_stream_fixture", commands[0])
+        self.assertIn("build --locked --release", commands[1])
+        self.assertTrue(commands[1].endswith(
+            "--offline -p pgdatalake-core --no-default-features --example recorded_stream_fixture"))
 
     def invoke(self, mode, **overrides):
         env = dict(RUNNER_TEMP=str(self.temp), GITHUB_SHA="a" * 40, GITHUB_RUN_ID="42",
@@ -78,16 +88,16 @@ done
 
     def test_reuse(self):
         names = {"bound_publication_fixture", "published_reader_fixture", "managed_deletion_vector_fixture",
-                 "catalog_run_fixture", "liblocal_run_arrow_fixture.so"}
+                 "catalog_run_fixture", "liblocal_run_arrow_fixture.so", "recorded_stream_fixture"}
         for name in names:
             (self.upload / name).chmod(0o644)  # Actions downloads drop executable bits.
         for mode in ("stock", "fork"):
             result = self.invoke(mode)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("reused", result.stdout)
-            self.assertEqual(len(self.builds.read_text().splitlines()), 1)
+            self.check_stock_build(5)
             selected = names - ({"bound_publication_fixture"} if mode == "stock" else
-                                {"catalog_run_fixture", "liblocal_run_arrow_fixture.so"})
+                                {"catalog_run_fixture", "liblocal_run_arrow_fixture.so", "recorded_stream_fixture"})
             self.assertEqual({file.name for file in self.used.iterdir()}, selected)
             for name in selected:
                 self.assertTrue(os.access(self.used / name, os.X_OK))
@@ -134,7 +144,7 @@ done
         result = self.invoke("stock", **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("building locally", result.stdout)
-        self.assertEqual(self.builds.read_text().count("--example "), 4)
+        self.check_stock_build(4)
         self.assertNotIn("bound_publication_fixture", self.builds.read_text())
         for path in self.used.iterdir():
             self.assertEqual(path.read_text().strip(), path.name)
@@ -230,6 +240,8 @@ class Qualification(unittest.TestCase):
         self.assertIn("specs/lakehouse/modules/fixtures/stock-heap-equality-sf10.json", filters["native"])
         self.assertIn("specs/lakehouse/modules/fixtures/stock-native-inputs-sf10.json", filters["native"])
         stock = "\n".join(step.get("run", "") for step in JOBS["stock-tests"]["steps"])
+        self.assertIn('"$RUNNER_TEMP/examples/recorded_stream_fixture"', stock)
+        self.assertNotIn("--example recorded_stream_fixture", stock)
         self.assertIn("R1_TEST_DSN=", stock)
         self.assertIn("scripts/qualification/test_stock_reference.py", stock)
         self.assertIn("scripts/perf/test_stock_results.py", stock)

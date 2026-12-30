@@ -193,19 +193,21 @@ stock fixtures ([module 06n](modules/06n-pg-compat.md)). Stock runners
 remain independent of the fork. Keep stock artifact names stable.
 
 **Rust fixture examples (2026-12-30).** Start one optional Ubuntu build
-of five locked release examples from the verified Reader workspace at
+of six locked release examples from the verified Reader workspace at
 the same time as the integration jobs. Each fork lane and stock PG19
 tries one download after building its own server, Rust archive, generated
 header and C module. Allow a minute for the download. Never wait for the
 producer to finish. Keep publication's local Cargo dependencies for the
-instrumented backend and keep the standalone wheel and recorded stream
-builds separate from these default-feature examples.
+instrumented backend. Build the recorded stream example offline in a
+second Cargo invocation with default features disabled. This reuses
+the test dependencies from the other five examples without enabling
+host integration. Keep the wheel build and feature check on stock PG19.
 
 Use only the current workflow run and attempt. The
 [example helper](../../scripts/ci_rust_examples.py) compares the checkout
 or unpacked workspace bytes, compiler versions, flags, target and runner
 identity. PG19 also checks its own candidate manifest digest. Check the
-five file names and digests before copying the required files to a fresh
+six file names and digests before copying the required files to a fresh
 directory with executable permissions. These checks detect drift and
 damage. Origin relies on the same-run Actions transfer. Never use the
 examples for release or across runs. A failed transfer or mismatch
@@ -595,7 +597,10 @@ stays `#[ignore]`d for explicit re-runs.
 2026-12-30 · Each fork lane and stock PG19 previously compiled its own
 default-feature Rust examples. The repeated builds delayed fixtures.
 Share verified examples within one attempt and retain local builds on
-a miss. Every server and extension still builds independently.
+a miss. The recorded stream example previously built after the wheel
+on PG19. Building it beside the other examples avoids a second cold
+build of test dependencies. Every server and extension still builds
+independently.
 
 2026-12-29 · The two fork lanes previously kept all fixtures sequential
 to isolate restarts and publisher state. Independent clusters now let
