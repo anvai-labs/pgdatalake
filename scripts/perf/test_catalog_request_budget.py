@@ -106,8 +106,12 @@ class FakeCursor:
     def __init__(self, rows):
         self.rows, self.last = rows, None
 
-    def execute(self, text):
+    def execute(self, text, params=None):
         self.last = text
+        if "lakehouse.version()" in text:
+            self.loaded = True
+        if "FROM pg_settings" in text:
+            self.requested = params[0] if getattr(self, "loaded", False) else []
 
     def fetchone(self):
         if "request_stats()" in self.last:
@@ -115,6 +119,9 @@ class FakeCursor:
         return ["x"]
 
     def fetchall(self):
+        if "FROM pg_settings" in self.last:
+            values = {"lakehouse.cache_catalog_config": "on", "lakehouse.catalog_config_ttl": "0"}
+            return [(name, value) for name, value in values.items() if name in self.requested]
         return self.rows
 
 
@@ -122,6 +129,13 @@ class MeasureTests(unittest.TestCase):
     def measured(self, rows):
         with contextlib.redirect_stdout(io.StringIO()):
             return measure_database(FakeCursor(rows), "sf1", "smoke", [96], 2, repr)["queries"][0]
+
+    def test_captures_both_catalog_controls_after_module_load(self):
+        cur = FakeCursor([(1,)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = measure_database(cur, "sf1", "smoke", [96], 1, repr)
+        self.assertEqual(record["settings"]["lakehouse.cache_catalog_config"], "on")
+        self.assertEqual(record["settings"]["lakehouse.catalog_config_ttl"], "0")
 
     def test_a_result_of_nulls_only_is_marked(self):
         record = self.measured([(None, None)])

@@ -138,7 +138,7 @@ pub(crate) const CONFIRMED_FOR: Duration = Duration::from_secs(2);
 /// itself, as the first walk through a catalog does.
 pub(crate) struct BatchedLoad {
     pub(crate) answer: Result<LoadTableResult, RestError>,
-    pub(crate) config: CatalogConfig,
+    pub(crate) config: Arc<CatalogConfig>,
     pub(crate) s3: S3Options,
     pub(crate) fresh_config: bool,
     /// The instance's catalog change count before the batch was sent
@@ -149,7 +149,7 @@ pub(crate) struct BatchedLoad {
 
 /// What the first scan through a catalog learned from it.
 pub(crate) struct CatalogBootstrap {
-    pub(crate) config: CatalogConfig,
+    pub(crate) config: Arc<CatalogConfig>,
     /// Shares its route prefix and its HTTP pool with every later scan of
     /// the statement through the same catalog and token.
     pub(crate) rest: RestCatalog,
@@ -712,7 +712,7 @@ fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
 
 /// The catalog config the statement already learned under `key`; outside a
 /// statement, the one the planning cycle learned.
-pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
+pub(crate) fn config(key: &[u8; 32]) -> Option<Arc<CatalogConfig>> {
     bootstrap(key).map(|known| known.config.clone())
 }
 
@@ -744,7 +744,7 @@ fn in_a_statement() -> bool {
 /// the scope of the statement being run; outside a statement, the planning
 /// cycle's scope, else the scope that ends with the scan. A key already kept
 /// is replaced: a walk that found the kept response stale asked again.
-pub(crate) fn remember_config(key: [u8; 32], config: CatalogConfig, rest: RestCatalog) {
+pub(crate) fn remember_config(key: [u8; 32], config: Arc<CatalogConfig>, rest: RestCatalog) {
     let known = Arc::new(CatalogBootstrap { config, rest });
     let keep = |scope: &mut Scope| {
         if scope.configs.len() < CAPACITY || scope.configs.contains_key(&key) {

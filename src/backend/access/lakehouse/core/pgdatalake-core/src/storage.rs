@@ -191,14 +191,34 @@ impl S3Options {
     /// Keys per the Iceberg REST config conventions (`s3.*`).
     #[must_use]
     pub fn from_config(cfg: &std::collections::BTreeMap<String, String>) -> Self {
+        Self::from_lookup(&S3ClientOptions::default(), |key| cfg.get(key))
+    }
+
+    /// An explicit client value wins. Copy only selected fields into
+    /// the owned options, keeping the original path-style default.
+    pub(crate) fn from_lookup<'a>(
+        client: &S3ClientOptions,
+        get: impl Fn(&str) -> Option<&'a String>,
+    ) -> Self {
         Self {
-            endpoint: cfg.get("s3.endpoint").cloned(),
-            region: cfg.get("s3.region").cloned(),
-            access_key_id: cfg.get("s3.access-key-id").cloned(),
-            secret_access_key: cfg.get("s3.secret-access-key").cloned(),
-            path_style: cfg
-                .get("s3.path-style-access")
-                .is_none_or(|v| v == "true" || v == "1"),
+            endpoint: client
+                .endpoint
+                .as_ref()
+                .or_else(|| get("s3.endpoint"))
+                .cloned(),
+            region: client.region.as_ref().or_else(|| get("s3.region")).cloned(),
+            access_key_id: client
+                .access_key_id
+                .as_ref()
+                .or_else(|| get("s3.access-key-id"))
+                .cloned(),
+            secret_access_key: client
+                .secret_access_key
+                .as_ref()
+                .or_else(|| get("s3.secret-access-key"))
+                .cloned(),
+            path_style: client.path_style
+                || get("s3.path-style-access").is_none_or(|v| v == "true" || v == "1"),
         }
     }
 }

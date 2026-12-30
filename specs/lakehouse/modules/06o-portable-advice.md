@@ -45,6 +45,14 @@ can use two within the tile. Rewind clears that history. PostgreSQL still
 grants the permits. The default width stays at one. This correction leaves
 the 06l input, 08d gates and preferences wire unchanged.
 
+## 2026-12-29 · Catalog response ownership
+
+The shared Rust [configuration owner](../23-reader-reuse.md#rest-configuration-lifetime-2026-12-20)
+resolves one lifetime for cross-statement reuse. Eligible batched lookups
+share a response while retaining their own storage options. This changes
+neither the scope of scan evidence nor the 06l input, 08d gates, scheduling
+or preferences wire.
+
 ## 2026-12-29 · Validation records under pressure
 
 Anvai Lake I/O uses one bounded eviction policy for the

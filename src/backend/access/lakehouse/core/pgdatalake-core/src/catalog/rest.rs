@@ -899,15 +899,9 @@ impl RestCatalog {
             defaults: wire.defaults,
             overrides: wire.overrides,
         };
-        // Effective config = defaults overlaid by overrides (doc 03 §2 merge
-        // order: overrides > table properties > defaults > client). Table
-        // properties and client settings are applied by later layers; the
-        // table-route prefix resolves from the merged server view.
-        let mut effective = cfg.defaults.clone();
-        effective.extend(cfg.overrides.clone());
         // The response is the route's authority: a prefix it does not name
         // is no longer the route, whatever the client used before.
-        self.set_prefix(effective.get("prefix").cloned());
+        self.set_prefix(cfg.value("prefix").cloned());
         Ok(cfg)
     }
 }
