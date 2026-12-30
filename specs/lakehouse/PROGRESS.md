@@ -205,6 +205,10 @@ Real helper eligibility stays unchanged.
 2026-12-30 UTC · [Recorded Rust reads][sequence06p] borrow
 projection IDs at admission. Arrow metadata funding remains open.
 
+2026-12-30 UTC · [Manifest checks][sequence06p] use the published
+tile iterator before delete reads. File sizes beyond a full tile
+stay unread during that step. No ScanUnit executor.
+
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
 tile prefixes before reading more boundaries. Local helpers share a
 selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)

@@ -40,7 +40,8 @@ pub struct ReadTileCoverage {
 /// or zero length means unknown. Return None if start is past the last task.
 ///
 /// The accessor must report stable manifest sizes without performing I/O.
-/// It may inspect the first rejected task, but never beyond the file cap.
+/// It may inspect the first rejected task while below the byte target.
+/// It stops at the file cap or as soon as the target is reached.
 pub fn tile_from<T>(
     tasks: &[T],
     start: usize,
@@ -66,8 +67,12 @@ fn tile_sizes(
         return Some((1, None));
     };
     let mut count = 1;
-    for size in sizes.take(limits.max_files.get() - 1) {
-        let Some(next_total) = size.and_then(|bytes| total.checked_add(bytes)) else {
+    while count < limits.max_files.get() && total < limits.target_file_bytes {
+        let Some(next_total) = sizes
+            .next()
+            .flatten()
+            .and_then(|bytes| total.checked_add(bytes))
+        else {
             break;
         };
         if next_total > limits.target_file_bytes {

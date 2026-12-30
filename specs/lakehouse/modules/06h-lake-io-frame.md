@@ -1128,6 +1128,19 @@ three interior tile cuts must fail. The host supplies the planner
 output for these limits and enforces statement-wide uniqueness.
 This adds no dispatch, authority check or executor.
 
+**2026-12-30 · Manifest byte targets.** Stop consulting file sizes
+as soon as the tile reaches the target or an oversized first file
+fills it. A file that would exceed a partially filled tile can
+still be inspected again when planning the next one. Preserve
+unknown lengths, file limits, overflow handling and boundaries.
+
+Use the same lazy iterator for published Rust tiles and the F2
+manifest test. Keep both data files and the equality delete fixed.
+At the combined size the two files belong together. A cut between
+them must fail. Reduce only the target by one byte and accept the
+cut. The recorder still sees no delete or data request before the
+ordinary Reader control. No executor or scheduling change.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

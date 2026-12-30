@@ -779,6 +779,11 @@ gates.
 borrow field IDs. Direct reads keep full-width validation. No
 change to 06l facts, preferences or 08d gates.
 
+**2026-12-30 · Manifest byte targets.** [F2 checks][grant06o]
+exercise both sides of a one-byte change with the Rust Reader's
+tile iterator. Keep the same 06l evidence, preferences and 08d
+gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

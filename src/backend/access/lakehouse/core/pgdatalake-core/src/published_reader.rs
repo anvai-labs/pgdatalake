@@ -563,14 +563,9 @@ impl PublishedReadPlan {
     /// Derive one disjoint covering of the plan without reading objects. Hosts
     /// distribute the yielded tiles once each and assemble any required ordering.
     pub fn tiles(&self, limits: ReadTileLimits) -> impl Iterator<Item = PublishedReadTile> + '_ {
-        let mut next = 0;
-        std::iter::from_fn(move || {
-            let coverage = crate::read_tile::tile_from(&self.plan.plan().tasks, next, limits)?;
-            next = coverage.tasks.end;
-            Some(PublishedReadTile {
-                coverage,
-                read: self.clone(),
-            })
+        crate::read_tile::tiles(&self.plan.plan().tasks, limits).map(|coverage| PublishedReadTile {
+            coverage,
+            read: self.clone(),
         })
     }
 
