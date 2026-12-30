@@ -327,6 +327,33 @@ The tiles run only in Python tests, never in the database. List them with
 `python3 -B -m unittest discover -s scripts -p test_read_planning_ratchet.py -k RP06 -v`.
 Omit `-k RP06` to run the full suite, as CI does.
 
+### Check overlap before publishing
+
+**2026-12-30.** While local tests run, check for overlap before opening
+a PR into `lakehouse-dev` or pushing a replacement head. Compare your
+changed paths with other open PRs targeting that branch. Use each
+head's diff from its merge base with the target. Include both names
+of a rename, deletions and shared specs. For local refs, use
+`git diff --no-renames --name-only -z origin/lakehouse-dev...HEAD`
+and substitute the other head for `HEAD` to get its paths.
+
+Use local refs and cached PR data first. Batch any GitHub status
+queries with the next scheduled poll. Keep one poller across agents
+and at least 300 seconds between polls. Treat stale or incomplete
+lists as uncertain. Do not add a poll or hold publication just to
+refresh the list.
+
+If paths overlap, flag the PRs and files to the coordinator. When a
+related PR is about to land, agree on landing order where practical.
+Keep testing locally and consolidate pending changes into one push
+after reconciling the landed base. Leave unrelated PRs moving in
+parallel. A shared path alone requires no delay, rebase or CI rerun.
+
+This check is advisory. Keep all merge holds, required head checks,
+independent review and the
+[full delta comparison](#reusing-green-ci-and-a-clean-review).
+A clean textual merge alone cannot establish reuse.
+
 ### Reusing green CI and a CLEAN review
 
 **When only the target branch advances, keep the feature head unchanged.**

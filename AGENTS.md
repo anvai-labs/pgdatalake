@@ -28,6 +28,12 @@ immediately before posting a verdict or merging.
 
 ## Landing
 
+Before opening a PR or updating its head, [check for overlapping
+paths](specs/lakehouse/RULES.md#check-overlap-before-publishing)
+during local tests. Use cached information or the scheduled poll.
+Flag shared paths and coordinate landing order where practical.
+This advisory check leaves the merge gates below unchanged.
+
 Follow [the repository rules](specs/lakehouse/RULES.md) for this fork.
 
 When `lakehouse-dev` advances, keep the PR head unchanged. Reuse green
