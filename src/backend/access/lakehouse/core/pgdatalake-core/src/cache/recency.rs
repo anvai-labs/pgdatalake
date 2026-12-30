@@ -1,5 +1,5 @@
 //! A keyed store with exactly one eviction position per live key.
-//! Hits move a key. Administrative inspection and proof renewal do not.
+//! Access and insertion move a key. Inspection and in-place edits do not.
 //! The reverse index and any scope directory share the same key allocation.
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -41,7 +41,6 @@ impl<K: Eq + Hash, V> RecencyMap<K, V> {
         self.by_key.values_mut().map(|(_, value)| value)
     }
 
-    #[cfg(feature = "host-integration")]
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
@@ -67,6 +66,28 @@ impl<K: Eq + Hash, V> RecencyMap<K, V> {
                 self.pop_oldest();
             }
         }
+    }
+
+    /// Inspect without moving the key in the eviction order.
+    pub(crate) fn peek(&self, key: &K) -> Option<&V> {
+        self.by_key.get(key).map(|(_, value)| value)
+    }
+
+    /// Record a confirmation in a fixed-size set. Reconfirmation moves
+    /// only its own position and reuses the existing key allocation.
+    pub(crate) fn record(&mut self, key: K, value: V, limit: usize) {
+        if limit == 0 {
+            return;
+        }
+        let owned = if let Some((owned, _)) = self.by_key.get_key_value(&key) {
+            owned.clone()
+        } else {
+            if self.len() >= limit {
+                self.pop_oldest();
+            }
+            Arc::new(key)
+        };
+        self.insert(owned, value);
     }
 
     pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {

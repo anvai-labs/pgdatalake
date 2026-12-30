@@ -45,6 +45,17 @@ can use two within the tile. Rewind clears that history. PostgreSQL still
 grants the permits. The default width stays at one. This correction leaves
 the 06l input, 08d gates and preferences wire unchanged.
 
+## 2026-12-29 · Validation records under pressure
+
+Anvai Lake I/O uses one bounded eviction policy for the
+[instance checks](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)
+and [host grants](../23-reader-reuse.md#host-validation-max-age).
+A new file at capacity displaces the least recently recorded confirmation.
+A hit leaves the deadline and eviction position unchanged. The two owners
+retain their own scopes and invalidation rules. These records convey no
+06l scan evidence, cost advice or change to the preferences wire. The
+08d gates and host scheduling remain unchanged.
+
 ## 2026-12-29 · Staged reader source checkpoint
 
 The [source checkpoint](../retro/v0.1.0-reader.2.md) records local
